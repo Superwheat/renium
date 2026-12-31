@@ -65,6 +65,7 @@ Size small = baseplate fixture. All rows run on Windows, macOS and Linux.
 | TOOL-012 | terrain | a world file with props, `terrain --push` | ground and props in Studio |
 | TOOL-013 | turns | `turn NAME MINUTES WHY` by three agents, a command without a turn, `turn`, `-x`, `turn … -- COMMAND` | the order of asking; whose turn it is and why; files stay readable; free at the end |
 | TOOL-014 | checks that stay true | a number that is never the same; another base value; a function renamed or called with too few arguments | a range, then a failure; `brokenChecks` in `ck`, `ck --types`, `se` and `ps`; found by `sg` |
+| TOOL-015 | Studio's own windows | `sp --all`, `sp Explorer --shot`, a name typed into Properties, `sp "Beta Features"`, `sp Cancel` | windows and commands listed; what a panel shows and its picture; the part has the name; the dialog opens and closes |
 
 ## E. Pictures and films (areas/looks.py)
 

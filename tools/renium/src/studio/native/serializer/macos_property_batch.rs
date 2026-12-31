@@ -26,6 +26,24 @@ impl NativePropertyBatch {
         memory.deadline = deadline;
         memory.place = memory.selected_place(title)?;
         let targets = resolve_paths(&memory, paths)?;
+        Self::prepared(memory, title, targets)
+    }
+
+    /// For instances of the place in `memory` that were just read, each behind
+    /// the one whose place it comes with.
+    pub(super) fn of_tree(
+        memory: Memory,
+        title: &str,
+        tree: &[(Option<usize>, (u64, u64))],
+    ) -> Result<Self> {
+        let mut targets = Targets::default();
+        for (above, entry) in tree {
+            targets.add(*above, *entry);
+        }
+        Self::prepared(memory, title, targets)
+    }
+
+    fn prepared(memory: Memory, title: &str, targets: Targets<(u64, u64)>) -> Result<Self> {
         let classes = targets.ends().map(|(at, _)| (at + memory.place.class, 8));
         let classes = memory.read_each(&classes.collect::<Vec<_>>())?;
         let classes = classes.iter().map(|class| read_u64(class, 0).unwrap());

@@ -17,7 +17,7 @@
 #include <vector>
 #include <atomic>
 #include <dlfcn.h>
-#include "renium_studio_plugins.h"
+#include "renium_studio_windows.h"
 
 namespace {
 // Laid out like QtPrivate::QSlotObjectBase, which Qt frees after its call.
@@ -217,7 +217,7 @@ void ReniumStudioPluginsRequest(const std::string& payload, std::vector<unsigned
     auto answer = std::make_shared<std::string>();
     // This is asked again and again, and other requests wait for its end.
     const std::chrono::milliseconds limit(payload == "question" ? 250 : 3000);
-    RunOnUiThread([answer, payload] { *answer = renium_plugins::ReniumStudioPlugins(payload); }, limit);
+    RunOnUiThread([answer, payload] { *answer = renium_plugins::ReniumStudioWindows(payload); }, limit);
     output.assign(answer->begin(), answer->end());
 }
 

@@ -1,6 +1,7 @@
 //! `rbx sp`: what the plugins in Studio show, and the use of it. Their buttons,
 //! menus and questions belong to the window or to the engine that has none, and
-//! their panels to Renium's own plugin.
+//! their panels to Renium's own plugin. Studio's own windows are in
+//! `own_windows.rs`.
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -14,6 +15,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::input::panel_commands;
+use super::own_windows::{Shows, Studio, Window, title_of};
 use super::{absolute_from_cwd, compact_input_result, wait_for_player_bridge};
 use crate::app::output;
 use crate::automation::commands::{daemon_result, input_actions};
@@ -26,6 +28,8 @@ use crate::system::LockRecover;
 
 /// The ID of what closes a menu, a question or a file dialog.
 const CANCEL: &str = "cancel";
+/// Begins the ID of an answer that Studio draws, before its window and its name.
+const DRAWN: &str = "drawn:";
 /// What the 3D view is called, where the tools of plugins take their clicks.
 const VIEW: &str = "view";
 /// What is said of a question that takes no answer from here.
@@ -37,11 +41,15 @@ const SETTLE_LIMIT: Duration = Duration::from_secs(2);
 const FILE_LIMIT: Duration = Duration::from_secs(10);
 const PANEL_LIMIT: Duration = Duration::from_secs(30);
 const MOST_NAMED: usize = 30;
+/// A window of Studio with more changes than that shows something else.
+const MOST_CHANGED: usize = 30;
+/// How much of a question is told, in characters.
+const MOST_ASKED: usize = 1000;
 
 #[derive(Args)]
 pub(crate) struct StudioPluginsArgs {
     #[arg(
-        help = "Press the button, menu item or answer with this text, or open this panel; with ACTIONS the panel they are for, or `view` for the 3D view. Without it: list all of them",
+        help = "Press the button, command, menu item or answer with this text, or open this panel, also of Studio itself; with ACTIONS the panel or window they are for, or `view` for the 3D view. Without it: list all of them",
         value_name = "NAME"
     )]
     name: Option<String>,
@@ -71,7 +79,7 @@ pub(crate) struct StudioPluginsArgs {
     )]
     pub(crate) player: Option<String>,
     #[arg(
-        help = "Also Studio's own buttons, and what a panel has scrolled out of view",
+        help = "Also Studio's own windows and commands, and what a panel has scrolled out of view",
         long
     )]
     all: bool,
@@ -99,6 +107,7 @@ pub(crate) fn command(args: StudioPluginsArgs, project: Option<&Path>) -> Result
         "files": args.file.into_iter().map(absolute_from_cwd).collect::<Vec<_>>(),
         "player": args.player,
         "all": args.all,
+        "shot": args.shot.clone().map(|file| json!({ "file": file.map(absolute_from_cwd) })),
     });
     let mut result = daemon_result(
         op::STUDIO_PLUGINS,
@@ -108,7 +117,9 @@ pub(crate) fn command(args: StudioPluginsArgs, project: Option<&Path>) -> Result
         Some(&args.bridge),
     )?;
     let mut text = words(&result);
-    if let Some(file) = args.shot {
+    if let Some(shot) = result["shot"].as_str() {
+        let _ = write!(text, "\n{}", json!({ "shot": shot }));
+    } else if let Some(file) = args.shot {
         let panel = (result["opened"].as_array())
             .and_then(|opened| opened.first())
             .unwrap_or(&result)["panel"]
@@ -154,30 +165,15 @@ fn words(result: &Value) -> String {
     if result["panels"].is_array() {
         say(format!("Panels: {}", joined(&result["panels"])));
     }
-    if let Some(panel) = result["panel"].as_str() {
-        let size = match (&result["width"], &result["height"]) {
-            (Value::Null, _) => String::new(),
-            (width, height) => format!(" ({width}x{height})"),
-        };
-        let (lines, what) = match (&result["shows"], &result["changed"]) {
-            (Value::Null, Value::Null) => (&Value::Null, ""),
-            (Value::Null, changed) if changed == &json!([]) => (changed, ": nothing changed"),
-            (Value::Null, changed) => (changed, " changed:"),
-            (shows, _) if shows == &json!([]) => (shows, ": empty"),
-            (shows, _) => (shows, ":"),
-        };
-        if result["closed"] != true && !(panel == VIEW && what.is_empty()) {
-            say(format!("{panel}{size}{what}"));
-        }
-        for line in lines.as_array().into_iter().flatten() {
-            say(format!("  {}", line.as_str().unwrap_or_default()));
-        }
-        if let Some(away) = result["away"].as_u64().filter(|away| *away > 0) {
-            say(format!("  {away} more out of view: scroll, or --all"));
-        }
-        if result["closed"] == true {
-            say(format!("Closed {panel}"));
-        }
+    if result["windows"].is_array() {
+        say(format!("Studio's own: {}", joined(&result["windows"])));
+        say(format!(
+            "Studio's commands: {}",
+            joined(&result["commands"])
+        ));
+    }
+    for line in panel_words(result) {
+        say(line);
     }
     if result["hits"].is_array() {
         say(format!("Clicked {}", joined(&result["hits"])));
@@ -210,6 +206,47 @@ fn words(result: &Value) -> String {
     text
 }
 
+/// What the panel of an answer shows, or what has changed in it.
+fn panel_words(result: &Value) -> Vec<String> {
+    let mut said = Vec::new();
+    let Some(panel) = result["panel"].as_str() else {
+        return said;
+    };
+    let size = match (&result["width"], &result["height"]) {
+        (Value::Null, _) => String::new(),
+        (width, height) => format!(" ({width}x{height})"),
+    };
+    let (lines, what) = match (&result["shows"], &result["changed"]) {
+        (Value::Null, Value::Null) => (&Value::Null, ""),
+        (Value::Null, changed) if changed == &json!([]) => match does_more(result) {
+            true => (changed, ""),
+            false => (changed, ": nothing changed"),
+        },
+        (Value::Null, changed) => (changed, " changed:"),
+        (shows, _) if shows == &json!([]) => (shows, ": empty"),
+        (shows, _) => (shows, ":"),
+    };
+    if result["closed"] != true && !(panel == VIEW && what.is_empty()) {
+        said.push(format!("{panel}{size}{what}"));
+    }
+    for line in lines.as_array().into_iter().flatten() {
+        said.push(format!("  {}", line.as_str().unwrap_or_default()));
+    }
+    if let Some(away) = result["away"].as_u64().filter(|away| *away > 0) {
+        said.push(format!("  {away} more out of view: scroll, or --all"));
+    }
+    if result["closed"] == true {
+        said.push(format!("Closed {panel}"));
+    }
+    said
+}
+
+/// Whether something opened, closed or was switched.
+fn does_more(result: &Value) -> bool {
+    let kinds = ["opened", "nowClosed", "now", "question", "menu"];
+    kinds.iter().any(|kind| !result[*kind].is_null())
+}
+
 fn joined(items: &Value) -> String {
     let items = items.as_array().into_iter().flatten();
     items
@@ -220,8 +257,8 @@ fn joined(items: &Value) -> String {
 
 #[derive(Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
-struct Item {
-    id: String,
+pub(super) struct Item {
+    pub(super) id: String,
     text: String,
     enabled: Option<bool>,
     checked: bool,
@@ -251,7 +288,7 @@ impl Item {
     }
 
     /// Qt marks a letter of a text for the keyboard, and some texts are HTML.
-    fn make_plain(&mut self) {
+    pub(super) fn make_plain(&mut self) {
         self.text = plain(&self.text);
         self.items.iter_mut().for_each(Self::make_plain);
     }
@@ -262,6 +299,12 @@ impl Item {
             [] => vec![self],
             items => items.iter().flat_map(Self::pressable).collect(),
         }
+    }
+
+    /// The item with this text in here, or this itself.
+    fn called(&self, name: &str) -> Option<&Self> {
+        let is_it = self.text.eq_ignore_ascii_case(name);
+        (is_it.then_some(self)).or_else(|| self.items.iter().find_map(|item| item.called(name)))
     }
 
     /// The plugin a button of Studio's window is of: its file, or its number
@@ -283,7 +326,7 @@ impl Item {
     }
 }
 
-fn plain(text: &str) -> String {
+pub(super) fn plain(text: &str) -> String {
     let mut told = String::new();
     let mut in_tag = false;
     let html = text.starts_with('<');
@@ -330,6 +373,8 @@ fn told(items: &[Item]) -> Vec<String> {
 #[derive(Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
 struct Question {
+    /// Of its window.
+    id: String,
     /// Whether it is a file dialog.
     file: bool,
     name: String,
@@ -337,38 +382,46 @@ struct Question {
     text: String,
     texts: Vec<String>,
     answers: Vec<Item>,
+    /// Whether an engine draws the window.
+    #[serde(skip)]
+    is_drawn: bool,
 }
 
 impl Question {
-    /// Whether Studio draws the window with Luau, so that nobody can read or
-    /// press what is in it from here.
-    fn is_drawn(&self) -> bool {
+    /// Whether an engine draws the window and nobody has read it from here.
+    fn is_unread(&self) -> bool {
         let has_none = |items: &[Item]| items.iter().all(|item| item.id == CANCEL);
         !self.file && !self.name.is_empty() && self.texts.is_empty() && has_none(&self.answers)
     }
 
-    /// Studio still waits for the answer when one of these is only hidden.
-    fn is_closed_by_answer_alone(&self) -> bool {
-        self.is_drawn() && self.name.contains("DataModel:Standalone")
+    fn read_drawn(&mut self, studio: Studio) {
+        let Ok(shows) = studio.read_widget(&self.id) else {
+            return;
+        };
+        let (texts, answers) = shows.asked();
+        let answers = answers.into_iter().map(|(text, name)| Item {
+            id: format!("{DRAWN}{}:{name}", self.id),
+            text,
+            ..Item::default()
+        });
+        self.answers = answers.collect();
+        self.texts = texts;
     }
 
-    /// What a window without a title is called, as `_ItemId:SavePlaceDialog`.
-    fn drawn_name(&self) -> String {
-        let name = self.name.rsplit([':', '_']).next().unwrap_or_default();
-        let mut told = String::new();
-        for letter in name.chars() {
-            if letter.is_uppercase() && !told.is_empty() {
-                told.push(' ');
-            }
-            told.push(letter);
-        }
-        told
+    /// Whether it has more to fill in than answers.
+    fn is_form(&self) -> bool {
+        !self.file && self.answers.iter().any(|answer| answer.text.is_empty())
+    }
+
+    /// Studio still waits for the answer when one of these is only hidden.
+    fn is_closed_by_answer_alone(&self) -> bool {
+        self.name.contains("DataModel:Standalone")
     }
 
     /// Whether somebody has to answer it before Studio goes on.
     fn waits(&self) -> bool {
         self.file
-            || self.is_drawn()
+            || self.is_unread()
             || (self.answers.iter())
                 .any(|answer| answer.enabled != Some(false) && answer.text != "Cancel")
     }
@@ -377,14 +430,21 @@ impl Question {
         if self.file {
             return format!("{}. Give it with --file PATH", self.title);
         }
-        if self.is_drawn() && self.title.is_empty() {
-            return self.drawn_name();
-        }
-        let mut parts = vec![plain(&self.title), plain(&self.text)];
+        let is_drawn = self.is_drawn || self.is_unread();
+        let title = match self.title.is_empty() && is_drawn {
+            true => title_of(&self.name),
+            false => plain(&self.title),
+        };
+        let mut parts = vec![title, plain(&self.text)];
         parts.extend(self.texts.iter().map(|text| plain(text)));
         parts.retain(|part| !part.is_empty());
         parts.dedup();
-        parts.join(": ")
+        let mut told = parts.join(": ");
+        if let Some((end, _)) = told.char_indices().nth(MOST_ASKED) {
+            told.truncate(end);
+            told.push_str("...");
+        }
+        told
     }
 }
 
@@ -428,7 +488,7 @@ impl Shown {
 
 /// Where the buttons of the plugins are.
 enum Host {
-    Window(u32, String),
+    Window(u32),
     /// And whether a plugin asked for a file that nobody had given: without a
     /// window it hears so at once.
     Engine(Session, AtomicBool),
@@ -439,16 +499,32 @@ impl Host {
         let pid = bridge.studio_pid_for_selector(target, player)?;
         Ok(match headless::of(pid) {
             Some(session) => Self::Engine(session, AtomicBool::new(false)),
-            None => Self::Window(pid, serializer::target_name(pid, "")?),
+            None => Self::Window(pid),
         })
     }
 
     /// Has Studio's window do this request about its plugins.
     fn window(&self, request: &str) -> Result<String> {
         match self {
-            Self::Window(pid, title) => serializer::studio_plugins(*pid, title, request),
+            Self::Window(pid) => serializer::studio_plugins(*pid, request),
             Self::Engine(..) => Ok(String::new()),
         }
+    }
+
+    fn studio(&self) -> Option<Studio> {
+        match self {
+            Self::Window(pid) => Some(Studio { pid: *pid }),
+            Self::Engine(..) => None,
+        }
+    }
+
+    /// Presses what has this ID in the window or its question.
+    fn press(&self, id: &str) -> Result<()> {
+        let drawn = id.strip_prefix(DRAWN).and_then(|id| id.split_once(':'));
+        if let (Some((window, name)), Some(studio)) = (drawn, self.studio()) {
+            return studio.press(window, name);
+        }
+        self.window(&format!("press\n{id}")).map(drop)
     }
 
     /// Has the engine do this request.
@@ -467,11 +543,26 @@ impl Host {
     }
 
     fn shown(&self) -> Result<Shown> {
-        let shown: Shown = match self {
-            Self::Window(..) => serde_json::from_str(&self.window("list")?)?,
-            Self::Engine(..) => serde_json::from_value(self.engine("plugins", json!({}))?)?,
-        };
-        Ok(shown.made_plain(matches!(self, Self::Window(..))))
+        match self {
+            Self::Window(..) => self.window_shown("list", true),
+            Self::Engine(..) => {
+                let shown = self.engine("plugins", json!({}))?;
+                Ok(serde_json::from_value::<Shown>(shown)?.made_plain(false))
+            }
+        }
+    }
+
+    /// What the window shows, with the texts of a question that an engine draws
+    /// where it is to be `read` too.
+    fn window_shown(&self, request: &str, read: bool) -> Result<Shown> {
+        let mut shown: Shown = serde_json::from_str(&self.window(request)?)?;
+        if let (Some(studio), Some(question)) = (self.studio(), &mut shown.question) {
+            question.is_drawn = question.is_unread();
+            if question.is_drawn && read {
+                question.read_drawn(studio);
+            }
+        }
+        Ok(shown.made_plain(true))
     }
 
     /// What it shows at first: an engine that has just opened its place loads the
@@ -544,13 +635,13 @@ impl Host {
 /// Closes the box with which Studio's window has just told something, by the
 /// one answer it takes.
 pub(crate) fn close_notice(pid: u32) -> Result<()> {
-    let host = Host::Window(pid, serializer::target_name(pid, "")?);
+    let host = Host::Window(pid);
     let until = Instant::now() + SETTLE_LIMIT;
     loop {
         if let Some(mut question) = host.shown()?.question {
             question.answers.retain(|answer| answer.id != CANCEL);
             if let [answer] = question.answers.as_slice() {
-                return host.window(&format!("press\n{}", answer.id)).map(drop);
+                return host.press(&answer.id);
             }
         }
         ensure!(Instant::now() < until, "it was not found");
@@ -563,7 +654,7 @@ pub(crate) fn close_notice(pid: u32) -> Result<()> {
 pub(crate) struct OpenQuestion {
     pub(crate) text: String,
     pub(crate) answers: Vec<String>,
-    /// Whether nobody can read from here what stands in the window.
+    /// Whether an engine draws the window.
     pub(crate) is_drawn: bool,
 }
 
@@ -571,8 +662,16 @@ pub(crate) struct OpenQuestion {
 /// place yet. A window that only tells how far something is has nothing to
 /// press, or nothing but Cancel.
 pub(crate) fn open_question(pid: u32) -> Result<Option<OpenQuestion>> {
-    let title = serializer::target_name(pid, "").unwrap_or_default();
-    let question = asked_by(&Host::Window(pid, title))?;
+    question_of(pid, true)
+}
+
+/// Such a question, unless an engine draws it.
+pub(crate) fn question_of_qt(pid: u32) -> Result<Option<OpenQuestion>> {
+    Ok(question_of(pid, false)?.filter(|question| !question.is_drawn))
+}
+
+fn question_of(pid: u32, read: bool) -> Result<Option<OpenQuestion>> {
+    let question = asked_by(&Host::Window(pid), read)?;
     let question = question.filter(Question::waits);
     Ok(question.map(|question| OpenQuestion {
         text: match question.file {
@@ -580,14 +679,13 @@ pub(crate) fn open_question(pid: u32) -> Result<Option<OpenQuestion>> {
             false => question.told(),
         },
         answers: told(&question.answers),
-        is_drawn: question.is_drawn(),
+        is_drawn: question.is_drawn,
     }))
 }
 
 /// What the window asks, without a list of all buttons.
-fn asked_by(host: &Host) -> Result<Option<Question>> {
-    let shown = serde_json::from_str::<Shown>(&host.window("question")?)?;
-    Ok(shown.made_plain(true).question)
+fn asked_by(host: &Host, read: bool) -> Result<Option<Question>> {
+    Ok(host.window_shown("question", read)?.question)
 }
 
 /// Whether an `rbx sp` with these parameters lists what is open or gives an
@@ -620,8 +718,8 @@ pub(crate) fn answer_beside(pid: u32, name: Option<&str>) -> Result<Option<Value
 /// Gives the open question the answer called `name`, and says whether that
 /// closed it without an answer.
 pub(crate) fn answer_question(pid: u32, name: &str) -> Result<bool> {
-    let host = Host::Window(pid, serializer::target_name(pid, "")?);
-    let question = asked_by(&host)?;
+    let host = Host::Window(pid);
+    let question = asked_by(&host, true)?;
     let question = question.context("Studio's window asks nothing now")?;
     let answers = told(&question.answers).join(", ");
     let shown = Shown {
@@ -631,9 +729,9 @@ pub(crate) fn answer_question(pid: u32, name: &str) -> Result<bool> {
     let answer = find(&shown, name)?
         .filter(|answer| answer.enabled != Some(false))
         .with_context(|| format!("Studio takes no answer \"{name}\" now, only: {answers}"))?;
-    host.window(&format!("press\n{}", answer.id))?;
+    host.press(&answer.id)?;
     let until = Instant::now() + SETTLE_LIMIT;
-    while Instant::now() < until && asked_by(&host)?.as_ref() == Some(&question) {
+    while Instant::now() < until && asked_by(&host, true)?.as_ref() == Some(&question) {
         thread::sleep(POLL);
     }
     Ok(answer.id == CANCEL || answer.text == "Cancel")
@@ -649,6 +747,14 @@ struct Asked {
     files: Vec<PathBuf>,
     player: Option<String>,
     all: bool,
+    shot: Option<Shot>,
+}
+
+/// The picture that is asked for, and the file to keep it in.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Shot {
+    file: Option<PathBuf>,
 }
 
 /// The plugins of one side of Studio: of the edited place or a play client.
@@ -808,14 +914,19 @@ pub(crate) fn plugins_result(parameters: &Value, bridge: &BridgeServer) -> Resul
         },
         player,
     };
-    if let Some(name) = &asked.name {
-        if asked.look {
-            return side.look(name, asked.all);
-        }
-        if asked.close {
+    if let Some(name) = asked.name.as_ref().filter(|_| asked.look || asked.close) {
+        let done = if asked.look {
+            side.look(name, asked.all)
+        } else {
             let close = json!({ "panel": name, "close": true });
-            return side.call("pluginPanel", close, PANEL_LIMIT);
-        }
+            side.call("pluginPanel", close, PANEL_LIMIT)
+        };
+        return done.or_else(|problem| {
+            let host = Host::of(bridge, side.target, player)?;
+            let own =
+                Own::of(&host, &asked).map(|own| own.look_or_close(name, asked.close, asked.all));
+            own.transpose()?.flatten().ok_or(problem)
+        });
     }
     let host = Host::of(bridge, side.target, player)?;
     let (shown, problem) = match host.first_shown() {
@@ -829,7 +940,13 @@ pub(crate) fn plugins_result(parameters: &Value, bridge: &BridgeServer) -> Resul
     let files: Vec<_> = asked.files.iter().map(|file| file_name(file)).collect();
     let name = match (&asked.name, files.is_empty()) {
         (Some(name), _) => name,
-        (None, true) => return Ok(listing(&before, problem, asked.all)),
+        (None, true) => {
+            let mut listed = listing(&before, problem, asked.all);
+            if let Some(own) = Own::of(&host, &asked) {
+                own.list(&before, asked.all, &mut listed)?;
+            }
+            return Ok(listed);
+        }
         (None, false) => {
             ensure!(
                 matches!(host, Host::Window(..)),
@@ -854,8 +971,27 @@ pub(crate) fn plugins_result(parameters: &Value, bridge: &BridgeServer) -> Resul
             name != VIEW,
             "Say what to do in the 3D view: `rbx sp view click Workspace.Part`"
         );
-        ensure_known(&before, problem, name)?;
-        return side.look(name, asked.all);
+        let Err(unknown) = ensure_known(&before, problem, name) else {
+            return side.look(name, asked.all);
+        };
+        let own = Own::of(&host, &asked)
+            .map(|own| own.open(&side, &host, &before, name, (asked.all, &files)));
+        return own.transpose()?.flatten().ok_or(unknown);
+    }
+    let of_plugins = |panel: &Panel| panel.name.eq_ignore_ascii_case(name);
+    if name != VIEW
+        && !before.panels.iter().any(of_plugins)
+        && let Some(own) = Own::of(&host, &asked)
+        && let Some(window) = own.window(name)?
+    {
+        let shows = own.studio.read(&window)?;
+        return own.act(
+            &side,
+            &host,
+            &before,
+            (&window, shows),
+            (&asked.actions, &files),
+        );
     }
     if name != VIEW && before.open(name).is_none() {
         side.look(name, false)?;
@@ -873,6 +1009,306 @@ pub(crate) fn plugins_result(parameters: &Value, bridge: &BridgeServer) -> Resul
         side.settled(&host)?
     };
     told_after(&side, &host, (&before, &after), done)
+}
+
+/// Studio's own windows and commands, as `name` can also mean one of these.
+struct Own<'a> {
+    studio: Studio,
+    shot: Option<&'a Shot>,
+}
+
+impl<'a> Own<'a> {
+    fn of(host: &'a Host, asked: &'a Asked) -> Option<Self> {
+        host.studio().map(|studio| Self {
+            studio,
+            shot: asked.shot.as_ref(),
+        })
+    }
+
+    fn picture(&self, window: &Window, done: &mut Value) -> Result<()> {
+        if let Some(shot) = self.shot {
+            let file = match &shot.file {
+                Some(file) => file.clone(),
+                None => crate::system::captures::new_file("shot", "png")?,
+            };
+            let blank = (self.studio.picture(window, &file))
+                .context("The rest is done; only the picture failed")?;
+            done["shot"] = json!(file);
+            if !blank.is_empty() {
+                done["note"] = json!(format!(
+                    "Blank in the picture, for Studio does not draw it now: {}",
+                    blank.join(", ")
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Those that are no panel of a plugin.
+    fn windows(&self, state: &State) -> Result<Vec<Window>> {
+        let mut windows = self.studio.windows()?;
+        let plugins = |window: &Window| {
+            state
+                .panels
+                .iter()
+                .any(|panel| window.is_called(&panel.name))
+        };
+        windows.retain(|window| !plugins(window));
+        Ok(windows)
+    }
+
+    /// The same, and which of Studio's commands are on, with no menu open.
+    fn without_menus(&self, state: &State) -> Result<(Vec<Window>, Vec<Item>)> {
+        let mut windows = self.windows(state)?;
+        if windows.iter().any(Window::is_menu) {
+            self.studio.close_menus(windows)?;
+            windows = self.windows(state)?;
+        }
+        Ok((windows, self.studio.commands()?))
+    }
+
+    fn list(&self, state: &State, all: bool, listed: &mut Value) -> Result<()> {
+        if !all {
+            listed["note"] = match listed["note"].take() {
+                Value::Null => json!("--all lists Studio's own windows and commands too"),
+                note => note,
+            };
+            return Ok(());
+        }
+        let windows = self.windows(state)?.into_iter();
+        let windows = windows.filter(|window| !window.called().is_empty());
+        let windows = windows.map(|window| {
+            let behind = if window.shown { "" } else { " (behind)" };
+            format!("{}{behind}", window.called())
+        });
+        listed["windows"] = json!(windows.collect::<Vec<_>>());
+        listed["commands"] = json!(told(&self.studio.commands()?));
+        Ok(())
+    }
+
+    /// The window called `name`, in front of the others there and opened by its
+    /// command where it is closed.
+    fn window(&self, name: &str) -> Result<Option<Window>> {
+        let find = || -> Result<_> {
+            let windows = self.studio.windows()?;
+            let main = windows
+                .iter()
+                .find(|window| window.is_called("Studio"))
+                .cloned();
+            let mut called = windows.into_iter().filter(|window| window.is_called(name));
+            let first = called.next();
+            Ok((called.find(|window| window.shown).or(first), main))
+        };
+        let (found, main) = find()?;
+        if found.as_ref().is_some_and(|window| window.shown) {
+            return Ok(found);
+        }
+        let _lent = self.studio.lent();
+        match (found, main) {
+            (Some(window), Some(main)) => self.studio.click(&main, &window.called())?,
+            _ => match command_called(name, self.studio.commands()?)? {
+                Some(command) if !command.checked => self.studio.trigger(&command)?,
+                _ => return Ok(None),
+            },
+        }
+        let until = Instant::now() + SETTLE_LIMIT;
+        loop {
+            let (found, _) = find()?;
+            if found.as_ref().is_some_and(|window| window.shown) {
+                return Ok(found);
+            }
+            ensure!(Instant::now() < until, "Studio did not open \"{name}\"");
+            thread::sleep(POLL);
+        }
+    }
+
+    fn look_or_close(&self, name: &str, close: bool, all: bool) -> Result<Option<Value>> {
+        if !close {
+            let Some(window) = self.window(name)? else {
+                return Ok(None);
+            };
+            let shows = self.studio.settled(&window)?;
+            let mut done = self.studio.told(&window, &shows, all);
+            self.picture(&window, &mut done)?;
+            return Ok(Some(done));
+        }
+        let mut windows = self.studio.windows()?.into_iter();
+        let Some(window) = windows.find(|window| window.is_called(name)) else {
+            return Ok(None);
+        };
+        self.close(&window).map(Some)
+    }
+
+    fn close(&self, window: &Window) -> Result<Value> {
+        self.studio.close(window)?;
+        Ok(json!({ "ok": true, "panel": window.called(), "closed": true }))
+    }
+
+    /// Shows an open window of Studio's own, runs its command, or presses what
+    /// has this name in a menu, a dialog or the main window.
+    fn open(
+        &self,
+        side: &Side,
+        host: &Host,
+        before: &State,
+        name: &str,
+        (all, files): (bool, &[String]),
+    ) -> Result<Option<Value>> {
+        let windows = self.windows(before)?;
+        if windows.iter().any(|window| window.is_called(name)) {
+            return self.look_or_close(name, false, all);
+        }
+        let command = match command_called(name, self.studio.commands()?)? {
+            Some(command) => command,
+            None => {
+                let (front, others): (Vec<_>, Vec<_>) =
+                    windows.iter().partition(|window| window.is_in_front());
+                let main = (others.into_iter()).filter(|window| window.is_called("Studio"));
+                for window in front.iter().copied().chain(main) {
+                    let shows = self.studio.read(window)?;
+                    if shows.takes(name)? {
+                        let click = [json!({ "action": "click", "path": name })];
+                        let done =
+                            self.act(side, host, before, (window, shows), (&click, files))?;
+                        return Ok(Some(done));
+                    }
+                }
+                if let Some(window) = front.last().filter(|_| name == CANCEL) {
+                    return self.close(window).map(Some);
+                }
+                let menus = self.studio.menus()?;
+                match menus.iter().find_map(|menu| menu.called(name)) {
+                    None => return Ok(None),
+                    Some(item) if item.items.is_empty() => item.clone(),
+                    Some(menu) => {
+                        return Ok(Some(json!({ "ok": true, "menu": told(&menu.items) })));
+                    }
+                }
+            }
+        };
+        ensure!(
+            command.enabled != Some(false),
+            "\"{}\" is disabled right now",
+            command.named()
+        );
+        let done = json!({ "ok": true, "pressed": command.named() });
+        let (windows, commands) = self.without_menus(before)?;
+        let _lent = self.studio.lent();
+        let after = host.with_files(files, || {
+            self.studio.trigger(&command)?;
+            side.settled(host)
+        })?;
+        let done = told_after(side, host, (before, &after), done)?;
+        self.told_after(&after, (&windows, &commands), None, done)
+            .map(Some)
+    }
+
+    fn act(
+        &self,
+        side: &Side,
+        host: &Host,
+        before: &State,
+        (window, shows): (&Window, Shows),
+        (actions, files): (&[Value], &[String]),
+    ) -> Result<Value> {
+        let (windows, commands) = if window.is_menu() {
+            (self.windows(before)?, self.studio.commands()?)
+        } else {
+            self.without_menus(before)?
+        };
+        let was = shows.lines(true).0;
+        let _lent = self.studio.lent();
+        let after = host.with_files(files, || {
+            self.studio.act(window, shows, actions)?;
+            side.settled(host)
+        })?;
+        let mut done = json!({ "ok": true, "panel": window.called() });
+        let stays = |other: &Window| other.is_same(window);
+        if self.windows(&after)?.iter().any(stays)
+            && let Ok(shows) = self.studio.settled(window)
+        {
+            let changed = changed_lines(&was, &shows.lines(true).0);
+            if changed.len() > MOST_CHANGED {
+                done = self.studio.told(window, &shows, false);
+            } else {
+                done["changed"] = json!(changed);
+            }
+        }
+        let done = told_after(side, host, (before, &after), done)?;
+        self.told_after(&after, (&windows, &commands), Some(window), done)
+    }
+
+    /// Adds which windows opened and closed, and what is switched on or off.
+    fn told_after(
+        &self,
+        after: &State,
+        (windows, commands): (&[Window], &[Item]),
+        window: Option<&Window>,
+        mut done: Value,
+    ) -> Result<Value> {
+        let now = self.windows(after)?;
+        let asked = after.shown.iter().find_map(|shown| shown.question.as_ref());
+        let is_new = |window: &&Window| window.shown && !windows.contains(window);
+        // What came to the front is what the picture is of.
+        let front = now.iter().find(is_new).or(window);
+        let front = front.or_else(|| now.iter().find(|window| window.is_called("Studio")));
+        for window in now.iter().filter(is_new) {
+            if let Some(question) = asked.filter(|question| window.is(&question.id)) {
+                if !question.is_form() {
+                    continue;
+                }
+                (done["question"], done["answers"]) = (Value::Null, Value::Null);
+            }
+            // Some are there for a moment only.
+            if let Ok(shows) = self.studio.settled(window) {
+                add(&mut done, "opened", self.studio.told(window, &shows, false));
+            }
+        }
+        // Whoever works in a dialog knows of it.
+        if (asked.zip(window)).is_some_and(|(question, window)| window.is(&question.id)) {
+            (done["question"], done["answers"]) = (Value::Null, Value::Null);
+        }
+        let stays = |window: &&Window| now.iter().any(|other| other.is_same(window));
+        for window in windows.iter().filter(|window| !stays(window)) {
+            add(&mut done, "nowClosed", json!(window.called()));
+        }
+        for command in self.studio.commands()? {
+            let mut was = commands.iter().filter(|was| was.id == command.id);
+            if was.any(|was| was.checked != command.checked) {
+                let state = if command.checked { "on" } else { "off" };
+                add(
+                    &mut done,
+                    "now",
+                    json!(format!("{} ({state})", command.named())),
+                );
+            }
+        }
+        if ["opened", "nowClosed", "now"]
+            .iter()
+            .any(|key| done[key].is_array())
+        {
+            done["note"].take();
+        }
+        if let Some(window) = front {
+            self.picture(window, &mut done)?;
+        }
+        Ok(done)
+    }
+}
+
+fn command_called(name: &str, commands: Vec<Item>) -> Result<Option<Item>> {
+    let shown = Shown {
+        buttons: commands,
+        ..Shown::default()
+    };
+    find(&shown, name).map(|item| item.cloned())
+}
+
+fn add(done: &mut Value, key: &str, what: Value) {
+    match &mut done[key] {
+        Value::Array(all) => all.push(what),
+        none => *none = json!([what]),
+    }
 }
 
 fn press(side: &Side, host: &Host, before: &State, item: &Item, files: &[String]) -> Result<Value> {
@@ -896,8 +1332,9 @@ fn press(side: &Side, host: &Host, before: &State, item: &Item, files: &[String]
             side.settled(host)?
         }
         Host::Window(..) => {
+            let _lent = host.studio().map(Studio::lent);
             let after = host.with_files(files, || {
-                host.window(&format!("press\n{}", item.id))?;
+                host.press(&item.id)?;
                 side.settled(host)
             })?;
             if files.is_empty() {
@@ -1003,8 +1440,10 @@ fn add_open(result: &mut Value, shown: &Shown) {
         result["menu"] = json!(told(&shown.menu));
     }
     if let Some(question) = &shown.question {
+        let mut answers = question.answers.clone();
+        answers.retain(|answer| !answer.text.is_empty());
         result["question"] = json!(question.told());
-        result["answers"] = json!(told(&question.answers));
+        result["answers"] = json!(told(&answers));
     }
 }
 
@@ -1101,7 +1540,7 @@ mod tests {
             let shown = json!({ "question": { "name": name, "title": title } });
             let shown = serde_json::from_value::<Shown>(shown).unwrap();
             let question = shown.made_plain(true).question.unwrap();
-            assert!(question.waits() && question.is_drawn());
+            assert!(question.waits() && question.is_unread());
             (question.told(), told(&question.answers))
         };
         let refused = "<p>No &quot;a&amp;b.rbxl&quot; &lt;&lt; chunk</p>";

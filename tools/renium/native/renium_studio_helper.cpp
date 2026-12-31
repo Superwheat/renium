@@ -1971,7 +1971,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI ReniumReadProperty(PropertyReadPar
 }
 
 #include "renium_studio_reader.h"
-#include "renium_studio_plugins.h"
+#include "renium_studio_windows.h"
 
 // Studio's menu and ribbon commands are QActions owned by the main window.
 // Triggering one by object name runs the same code as the user's click, which
@@ -2275,7 +2275,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI ReniumStudioPlugins(StudioPluginsP
         auto params = static_cast<StudioPluginsParams*>(context);
         try
         {
-            const auto answer = renium_plugins::ReniumStudioPlugins(std::string(params->text, params->length));
+            const auto answer = renium_plugins::ReniumStudioWindows(std::string(params->text, params->length));
             if (answer.size() > params->capacity)
                 throw std::length_error("Studio's plugins have too many buttons to list");
             memcpy(params->text, answer.data(), answer.size());

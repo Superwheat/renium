@@ -234,6 +234,11 @@ static bool isHeld() { return isTold(heldName(std::to_string(GetCurrentProcessId
 // as a test lacks panels.
 static bool hasTools() { return isTold("Local\\renium-studio-tools"); }
 
+// An agent has asked for Studio's own windows in this process, and waits while
+// the other event is there.
+static bool isWanted() { return isTold("Local\\renium-panels-wanted-" + std::to_string(GetCurrentProcessId())); }
+static std::string comingName() { return "Local\\renium-panels-coming-" + std::to_string(GetCurrentProcessId()); }
+
 static void watch()
 {
     static std::atomic<bool> watching = false;
@@ -241,11 +246,13 @@ static void watch()
         return;
     std::thread([] {
         const HANDLE missing = CreateEventA(nullptr, TRUE, FALSE, "Local\\renium-panels-missing");
+        const HANDLE coming = CreateEventA(nullptr, TRUE, FALSE, comingName().c_str());
         Look last;
         do
             Sleep(250);
-        while (!complete(isUsed(last) || (lacksTools() && hasTools())));
+        while (!complete(isUsed(last) || isWanted() || (lacksTools() && hasTools())));
         CloseHandle(missing);
+        CloseHandle(coming);
         watching = false;
         if (!complete(false))
             watch();

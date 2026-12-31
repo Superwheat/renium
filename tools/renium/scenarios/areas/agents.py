@@ -312,6 +312,35 @@ def plugins_of_studio(ctx: Context):
     ctx.expect_in("No Such Button", missing.error, "a button that is not there")
 
 
+def windows_of_studio(ctx: Context):
+    """TOOL-015: sp reads and uses Studio's own panels, commands and dialogs, and shows what came of it."""
+    ctx.open_studio()
+    if HEADLESS:
+        ctx.expect(ctx.rbx("sp", "--all", timeout=120).get("windows") is None, "a Studio without a window has none")
+        return
+
+    def shows(*args: str) -> str:
+        return json.dumps(ctx.rbx("sp", *args, timeout=120).json)
+
+    listed = ctx.rbx("sp", "--all", timeout=120)
+    ctx.expect("Explorer" in listed.get("windows") and "Beta Features" in listed.get("commands"), str(listed.json)[-1500:])
+    ctx.expect_in("Workspace [button]", shows("Explorer", "look"), "the Explorer")
+    ctx.luau("local part = Instance.new('Part', workspace) part.Name = 'Wall' game.Selection:Set({ part }) return true")
+    ctx.expect_in("Name.Value [item", shows("Properties", "wait-for", "Name.Value", "5s", "--all"), "the properties of a part")
+    ctx.rbx("sp", "Properties", "click", "Name.Value", "text", "Fence", "key", "Return", timeout=120)
+    ctx.expect(ctx.luau("return workspace:FindFirstChild('Fence') ~= nil") is True, "the name typed into the panel")
+    picture = ctx.root.parent / f"{ctx.root.name}-explorer.png"
+    ctx.rbx("sp", "Explorer", "look", "--shot", str(picture), timeout=120)
+    ctx.expect(picture.stat().st_size > 2000, "a picture of the Explorer")
+    picture.unlink()
+    opened = shows("Beta Features")
+    ctx.expect_in("Save [button]", opened, "the dialog")
+    ctx.rbx("sp", "Cancel", timeout=120)
+    ctx.expect("Beta Features" not in ctx.rbx("sp", "--all", timeout=120).get("windows"), "the dialog closed")
+    missing = ctx.rbx("sp", "Explorer", "click", "No Such Row", ok=False, timeout=120)
+    ctx.expect_in("Workspace", missing.error, "what the panel has instead")
+
+
 def serve_while_it_runs(ctx: Context):
     """TOOL-007: serve keeps files and Studio in sync both ways while it runs, and Ctrl+C ends that."""
     ctx.open_studio()
@@ -375,5 +404,6 @@ SCENARIOS = [
     Scenario("TOOL-007", "serve while it runs", "small", serve_while_it_runs),
     Scenario("TOOL-013", "turns in one Studio", "small", turns_in_one_studio),
     Scenario("TOOL-014", "kept checks stay true", "small", kept_checks_stay_true),
+    Scenario("TOOL-015", "windows of Studio", "small", windows_of_studio),
     Scenario("TOOL-008", "store asset into the place", "small", store_asset_into_the_place),
 ]

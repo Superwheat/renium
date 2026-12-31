@@ -291,7 +291,7 @@ static bool complete(bool came)
     bool lacks = false;
     for (auto& loader : loaders)
     {
-        if (!loader->self || loader->missing.empty())
+        if (!loader->self || (loader->missing.empty() && loader->coming.empty()))
             continue;
         lacks = true;
         loader->came |= came;

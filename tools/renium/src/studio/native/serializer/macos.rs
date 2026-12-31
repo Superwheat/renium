@@ -307,7 +307,9 @@ pub(crate) use properties::{
     capture_live_instances, observe_terrain, prepare_context, prepare_property, prepare_publish_as,
     prepare_terrain, register_history, set_permission, studio_post,
 };
-pub(super) use properties::{platform_package_action, platform_package_status};
+pub(super) use properties::{
+    platform_package_action, platform_package_status, platform_studio_drawn,
+};
 pub(crate) use saves::{restore_saves, separate_saves, separate_saves_port};
 pub(crate) use undo_selection::keep_selection_across_undo;
 pub(crate) use weak::weaken;
@@ -661,11 +663,7 @@ pub(super) fn platform_trigger_studio_action(
     properties::studio_action::NativeMacStudioAction::trigger_action(pid, action)
 }
 
-pub(super) fn platform_studio_plugins(
-    pid: u32,
-    _studio_title: &str,
-    request: &str,
-) -> Result<String> {
+pub(super) fn platform_studio_plugins(pid: u32, request: &str) -> Result<String> {
     properties::studio_action::studio_plugins(pid, request)
 }
 

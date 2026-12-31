@@ -414,9 +414,8 @@ pub fn close_device_emulator_toolbar(pid: u32) -> Result<bool> {
     if !has_studio_window(pid) {
         return Ok(false);
     }
-    let title = serializer::target_name(pid, "")?;
     let shown = |request: &str| -> Result<bool> {
-        let said = serializer::studio_plugins(pid, &title, request);
+        let said = serializer::studio_plugins(pid, request);
         Ok(serializer::optional_native(said)?.as_deref() == Some("true"))
     };
     if !shown("device-toolbar\nclose")? {
