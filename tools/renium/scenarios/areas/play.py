@@ -25,6 +25,7 @@ from pathlib import Path
 from run import HEADLESS, ScenarioSkip, RBX, Context, Scenario, terminate_pids
 from recording_fps import recording_keeps_its_rate_unfocused
 
+MOST_PLAYERS = 50 if HEADLESS else 8
 MAIN = "src/ServerScriptService/Main.server.luau"
 SAMPLER = (
     # Measured by the clock, not by counting waits: a client below 60 fps
@@ -332,20 +333,20 @@ def run_and_server_modes(ctx: Context):
 
 
 def play_refusals_before_studio(ctx: Context):
-    """PLAY-004: conflicting play flags are refused before any Studio is reached, and more than 8 players by
-    the start once Studio answers, without launching anything; one player is ordinary Play."""
+    """PLAY-004: conflicting play flags are refused before any Studio is reached, and more players than a
+    test takes by the start once Studio answers, without launching anything; one player is ordinary Play."""
     cases = [
         (("-s", "-x"), "Use either --start or --stop"),
         (("-x", "-p", "2"), "A stop ends the whole session: `rbx play -x`. `rbx play --leave -p N` takes out one client"),
         (("-s", "--mode", "foo"), "Invalid play mode"),
         (("-s", "--mode", "run", "-p", "2"), "only be used with --mode play"),
-        (("-s", "-p", "0"), "from 1 to 8"),
+        (("-s", "-p", "0"), "give a number of players"),
     ]
     for args, needle in cases:
         refused = ctx.rbx("play", *args, "-w", "2", ok=False, timeout=60)
         ctx.expect_in(needle, refused.error, f"play {' '.join(args)}")
     ctx.open_studio()
-    ctx.expect_in("between 1 and 8", ctx.rbx("play", "-s", "-p", "9", ok=False, timeout=120).error, "play -s -p 9")
+    ctx.expect_in(f"at most {MOST_PLAYERS} players", ctx.rbx("play", "-s", "-p", str(MOST_PLAYERS + 1), ok=False, timeout=120).error, "play -s with one player too many")
     listing = ctx.rbx("cs", timeout=60)
     ctx.expect(not _own_test_windows(ctx, listing), f"test windows after the refusals: {listing.json}")
     try:
@@ -401,7 +402,7 @@ def a_trial_runs_in_one_test_alone(ctx: Context):
             (tried / "Main.server.luau").write_text('print("tried")\n', encoding="utf-8")
             (tried / "Extra.server.luau").write_text('print("extra")\n', encoding="utf-8")
             started = ctx.rbx("play", "-s", "--with", other, timeout=300)
-            _trial(ctx, started, "multi" if HEADLESS else "play")
+            _trial(ctx, started, "play")
             apart = ctx.rbx("play", "-r", "-p", "1", "--mode", "play", "--with", other, timeout=300)
             _trial(ctx, apart, "multi")
         ctx.expect_in("new: src/ServerScriptService/Extra.server.luau", str(started.get("trial")), "trial")
@@ -498,14 +499,14 @@ def client_selectors(ctx: Context):
 
 
 def add_players_limits(ctx: Context):
-    """PLAY-022: --add-players joins clients to a multi-client test, refuses more than Studio's eight, and
+    """PLAY-022: --add-players joins clients to a multi-client test, refuses more than a test takes, and
     fails without a test or in ordinary Play instead of answering an empty list."""
     _play(ctx, "-p", "2")
     try:
         added = ctx.rbx("play", "--add-players", "1", timeout=240)
         ctx.expect(added.get("added") == ["Player3"] and added.get("clients") == 3, f"add-players 1: {added.json}")
-        too_many = ctx.rbx("play", "--add-players", "7", ok=False, timeout=120)
-        ctx.expect_in("add at most 5", too_many.error, "add-players 7")
+        too_many = ctx.rbx("play", "--add-players", str(MOST_PLAYERS - 2), ok=False, timeout=120)
+        ctx.expect_in(f"at most {MOST_PLAYERS} players", too_many.error, "one player too many")
     finally:
         _stop(ctx)
     none = ctx.rbx("play", "--add-players", "1", "-w", "2", ok=False, timeout=120)
