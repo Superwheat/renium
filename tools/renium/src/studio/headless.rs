@@ -1386,7 +1386,9 @@ impl Session {
     /// The 3D view of the process `pid`, or of the client that a test of one
     /// player runs in it.
     pub(crate) fn view(self, pid: u32, client: bool) -> Result<View> {
-        let mut processes = self.processes()?.into_iter();
+        // What it said last can be from before this one came.
+        let now = self.call("status", json!({}), CAPTURE_LIMIT)?;
+        let mut processes = processes_in(&now).into_iter();
         let (name, _) = processes
             .find(|(_, own)| *own == pid)
             .with_context(|| format!("Headless Studio runs no process {pid} now"))?;
@@ -1588,6 +1590,19 @@ mod tests {
         };
         // One that hung is no longer listened to.
         let _ = writeln!(stream, "{answer}");
+    }
+
+    fn a_late_answer_names_a_new_process(session: &Session, home: &Path) {
+        let [hangs, engine] = ["hangs", "engine"].map(|name| home.join(name));
+        let own = fs::read(&engine).unwrap();
+        fs::write(&engine, "5").unwrap();
+        let answers = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            fs::remove_file(hangs).unwrap();
+        });
+        assert!(session.clone().view(5, false).is_ok());
+        answers.join().unwrap();
+        fs::write(engine, own).unwrap();
     }
 
     fn one_too_busy_to_answer_is_named_by_its_opening(
@@ -1935,7 +1950,7 @@ mod tests {
             assert_eq!(session.tests(), [7]);
             assert!(asked.elapsed() < limit, "{:?}", asked.elapsed());
         }
-        fs::remove_file(&hangs).unwrap();
+        a_late_answer_names_a_new_process(&session, &home.0);
         for (client, tint) in [(false, 7), (true, 9)] {
             let view = session.clone().view(pid, client).unwrap();
             assert_eq!(view.picture(None).unwrap(), (2, 1, vec![tint; 8]));
