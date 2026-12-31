@@ -4982,6 +4982,7 @@ fn start_attempt(
         (Some(studio), Some(_)) => Trial::end(studio),
         _ => Ok(()),
     };
+    let launched = launched.map_err(|error| trial::with_cause(error, &tried));
     let note = || {
         sessions::began(
             requested,
