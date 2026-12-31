@@ -1,31 +1,13 @@
 # rbx_reflector
 Generates the reflection database delivered as part of rbx_dom_lua and rbx_reflection_database.
 
-## Requirements
-* Roblox Studio
+[`tools/renew-classes.sh`](../../../renew-classes.sh) runs it for a new version of Studio. Its steps:
 
-## Usage
-```bash
-rbx_reflector generate [--patches <PATCHES>] [OUTPUTS]
-```
+1. Roblox publishes the API dump of each Studio version, `VERSION-Full-API-Dump.json`.
+2. `rbx_reflector defaults-place DUMP OUTPUT.rbxlx` writes a place with one instance of each class.
+3. That Studio opens and saves the place, which then holds the default values.
+4. `rbx_reflector generate --studio 0.751.0.7511608 --api-dump DUMP --defaults-place PLACE --patches patches OUTPUTS`
+   merges the dump, those defaults and the [patches](../patches). An output is the database as MessagePack
+   (`.msgpack`) or JSON (`.json`), or the list of methods, events and callbacks (`.txt`).
 
-## Example
-```bash
-rbx_reflector generate --patches patches rbx_reflection_database/database.msgpack rbx_dom_lua/src/database.json
-```
-
-## How's it work?
-1. Locate Roblox Studio installation
-2. Generate API dump via `RobloxStudioBeta -FullAPI <output>`
-	- The dump is written to a temporary file which we immediately read back.
-	- At this point, we have a lot of information like a list of all instances and their properties, including types!
-3. Generate a _derived_ reflection database by merging the JSON API dump with artisanal heuristics defined in [patches](patches).
-4. Execute Roblox Studio to get information accessible to Lua
-	1. Generate a place file with one copy of every instance in it. It has no properties defined.
-	2. Generate a plugin file from [plugin.lua](plugin.lua).
-	3. Install our plugin into Studio's `Plugins` folder
-	4. Start an HTTP server to receive messages from the plugin
-	5. Start Roblox Studio, opening the generated place
-	6. The plugin indicates over HTTP that Studio has opened successfully.
-    7. The place is automatically saved on Windows or requires you to press crtl+s to save.
-5. Output the requested reflection databases in msgpack or JSON.
+A saved property that Studio no longer has or no longer saves stays in the database: older places hold it.

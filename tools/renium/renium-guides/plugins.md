@@ -1,6 +1,6 @@
 # Plugins
 
-`rbx sp` uses the plugins in Studio. Plugins of `rbx` itself add commands: `rbx PLUGIN COMMAND`.
+`rbx sp` uses the plugins in Studio, and Studio's own menus, panels and dialogs. Plugins of `rbx` itself add commands: `rbx PLUGIN COMMAND`.
 
 ## Use Studio's plugins
 
@@ -19,6 +19,24 @@ rbx sp view click Workspace.Wall drag 400,300 520,300    # the 3D view, for the 
 - `--shot` is a picture of the panel, or of the 3D view where there is none.
 - Many plugins work on the selection: `rbx l --edit 'game.Selection:Set({workspace.Wall})'` first. What they print or get wrong is in `rbx co`, and `rbx pl` brings what they did to the place into the files.
 - In Play `-p 1` is for the plugins in that client.
+
+## Use Studio's own windows
+
+What a person does in Studio's window, `rbx sp` does too: menus, ribbon, panels, settings, dialogs. The user sees nothing of it: their mouse and keyboard stay theirs, and what opens stays out of sight until they come to Studio.
+
+```powershell
+rbx sp --all                                             # adds Studio's own windows and all its commands
+rbx sp "Show Welds"                                      # a command by its name in the menus or the ribbon
+rbx sp File                                              # opens the menu: the answer lists it
+rbx sp "Beta Features"                                   # an item of it: the answer shows the dialog
+rbx sp Explorer                                          # what a panel shows, opened where it was closed; --shot adds a picture of it
+rbx sp Properties click Name.Value text Wall key Return
+```
+
+- NAME is a window or panel, a command, or what a person reads on a button. After it come the same ACTIONS as for plugins, and `close`. `Studio` is the main window with menus, ribbon and command bar; its `--shot` shows only the 3D view.
+- Things are called by their text. Where several say the same, what stands around them comes first: `Workspace.Expand`, `Part.ArrowButton`, `Party Simulator.checkbox`. In a table that is row and column: `Size.Value`.
+- A button that has only a picture goes by its name; `move NAME wait 1s` brings up its tooltip as for a person. The same `click` twice in a row is a double click.
+- Use the command of `rbx` where there is one: it is faster and tells more. Values go through `rbx l --edit` and the files, saving through `rbx save`, publishing through `rbx publish`, pictures of the place through `rbx sc`.
 
 ## Use a plugin of rbx
 

@@ -255,8 +255,7 @@ fn named_push(
 
 /// A full push whose files match the last verified one answers "unchanged"
 /// when Studio still carries that push's proof; otherwise the candidate is
-/// handed on so the new push can continue its native observers. Where the
-/// record of the last sync is gone (`git clean`), it is written again.
+/// handed on so the new push can continue its native observers.
 fn reuse_verified_full_push(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -269,6 +268,9 @@ fn reuse_verified_full_push(
     } else {
         None
     };
+    if let Some(candidate) = &candidate {
+        write_lost_record(context, bridge, &candidate.cached)?;
+    }
     if candidate
         .as_ref()
         .is_some_and(|candidate| candidate.files_unchanged && !sent_again)
@@ -282,17 +284,6 @@ fn reuse_verified_full_push(
         log_global(5, format_args!("[renium] baseline: full push unchanged"));
         let left = &candidate.cached.left;
         let answer = own_changes::unchanged_answer(context, bridge, services, left)?;
-        let key = PairIdentity::from_context(context, bridge)?.pair_key();
-        let record = pull_state_path(Path::new(&context.root), &key);
-        super::common_state::wait_until_settled(&record);
-        if left.changed.is_empty() && !record.exists() {
-            let (paths, held) = (&candidate.cached.paths, &candidate.cached.project);
-            let same = MergeChanges::default();
-            let same = Some((&paths[..], &same));
-            let learned = super::open_place::learn_studio(context, bridge, (held, held), same)?;
-            remember_pushed(context, bridge, paths, held)?;
-            learned.keep(context, bridge)?;
-        }
         if let Some(runtime) = context.runtime_id.as_deref() {
             candidate.cached.renew();
             bridge
@@ -309,6 +300,35 @@ fn reuse_verified_full_push(
         })
     });
     Ok(VerifiedFullPushReuse::Continue(candidate.map(Box::new)))
+}
+
+/// Writes the record of the last sync again from what is `held` of it, where
+/// that is gone (`git clean`).
+fn write_lost_record(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    held: &VerifiedFullPush,
+) -> Result<()> {
+    let key = PairIdentity::from_context(context, bridge)?.pair_key();
+    let record = pull_state_path(Path::new(&context.root), &key);
+    if !held.left.changed.is_empty()
+        || record.exists()
+        || !synced_files(context, bridge)?.hashes.is_empty()
+    {
+        return Ok(());
+    }
+    let (paths, mut files) = (&held.paths, held.project.clone());
+    for (path, was) in &held.left.files {
+        match was {
+            Some(was) => files.entries.insert(path.clone(), was.clone()),
+            None => files.entries.remove(path),
+        };
+    }
+    let same = MergeChanges::default();
+    let (same, sides) = (Some((&paths[..], &same)), (&files, &files));
+    let learned = super::open_place::learn_studio(context, bridge, sides, same)?;
+    remember_pushed(context, bridge, paths, &files)?;
+    learned.keep(context, bridge)
 }
 
 type ReadForPush = (ExportProjectStage, Option<ProjectSnapshot>);
@@ -2955,6 +2975,7 @@ fn push_compared_project(
             Some(SnapshotEntry::File(was)) => Some((path.clone(), was.clone())),
             _ => None,
         })
+        .chain(left.iter().flat_map(|left| left.named.clone()))
         .collect::<studio_order::HeldNames>();
     let last = synced_files(context, bridge)?;
     let is_synced = |path: &Path, entry: Option<&SnapshotEntry>| {

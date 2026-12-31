@@ -16,13 +16,10 @@ edition = "2018"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
-[features]
-debug_always_use_bundled = []
-
 [dependencies]
 rbx_reflection = { version = "7.0.0", path = "../rbx_reflection" }
+rbx_types = { version = "3.1.0", path = "../rbx_types", features = ["serde"] }
 
-serde = "1.0.137"
+serde = { version = "1.0.137", features = ["derive"] }
 rmp-serde = "1.1.1"
-dirs = "6.0.0"
 log = "0.4.20"

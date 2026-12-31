@@ -448,14 +448,7 @@ impl<'a> Explainer<'a> {
         }
         let mut looks = looks.iter();
         nil.retain(|_| looks.next() != Some(&json!(true)));
-        match nil.as_slice() {
-            [] => None,
-            [only] => Some(format!("`{}` is nil", only.text)),
-            several => {
-                let texts = several.iter().map(|read| format!("`{}`", read.text));
-                Some(format!("nil is {}", texts.collect::<Vec<_>>().join(" or ")))
-            }
-        }
+        own_lines::told_nil(&nil)
     }
 
     /// What each of `paths` leads to that starts at a global or at a name `code`

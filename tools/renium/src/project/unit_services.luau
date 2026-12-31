@@ -18,6 +18,25 @@ local function gives(value)
 end
 local function nothing() end
 
+-- Meshes and pictures that scripts make: a part that few tests load.
+local Assets = service("AssetService")
+local editables
+for _, name in
+	{
+		"CreateEditableImage",
+		"CreateEditableImageAsync",
+		"CreateEditableMesh",
+		"CreateEditableMeshAsync",
+		"CreateMeshPartAsync",
+		"CreateDataModelContentAsync",
+	}
+do
+	Assets[name] = function(_, ...)
+		editables = editables or host.part("editables")(kit)
+		return editables[name](...)
+	end
+end
+
 -- The game -------------------------------------------------------------------
 
 local Game, GameGet = service("DataModel")
@@ -750,6 +769,7 @@ end
 of(methods, "GuiService").GetGuiInset = function()
 	return Vector2.new(0, inset()), Vector2.zero
 end
+of(methods, "GuiService").IsTenFootInterface = gives(false)
 local GuiGet = of(getters, "GuiService")
 function GuiGet.TopbarInset()
 	return if kit.side == "server" then Rect.new(0, 0, 0, 0) else Rect.new(164, 0, 1280, inset())
@@ -790,6 +810,9 @@ end
 -- Input ----------------------------------------------------------------------
 
 local Input = service("UserInputService")
+function Input.GetLastInputType()
+	return Enum.UserInputType.MouseMovement
+end
 Input.IsKeyDown, Input.IsMouseButtonPressed, Input.IsGamepadButtonDown = gives(false), gives(false), gives(false)
 for _, name in { "GetKeysPressed", "GetMouseButtonsPressed", "GetConnectedGamepads", "GetNavigationGamepads" } do
 	Input[name] = function()
@@ -1029,6 +1052,26 @@ of(methods, "DataStore").ListKeysAsync = function(store, prefix, size)
 end
 
 -- Text and bytes -------------------------------------------------------------
+
+local Messages = service("MessagingService")
+local topics = {}
+local function needsServer()
+	if kit.side ~= "server" then
+		error("MessagingService can only be executed by game server", 3)
+	end
+end
+function Messages.SubscribeAsync(_, topic, run)
+	needsServer()
+	topics[topic] = topics[topic] or newSignal("MessagingService")
+	return topics[topic]:Connect(run)
+end
+-- What a server tells all servers it hears itself.
+function Messages.PublishAsync(_, topic, message)
+	needsServer()
+	if topics[topic] then
+		fire(topics[topic], { Data = kit.carry(true, message), Sent = kit.epoch() })
+	end
+end
 
 local Http = service("HttpService")
 -- What Renium's side answers, or its error in Roblox's words.

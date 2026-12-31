@@ -6145,7 +6145,7 @@ struct ProtectedWritePlan {
     supplemental: usize,
 }
 
-// Saved fields with no plugin API (Lighting.Technology, Players.BanningEnabled,
+// Saved fields with no plugin API (Lighting.Technology, ServerScriptService.LoadStringEnabled,
 // Path2D.Transparency, ...) are ordinary settings a user can change in Studio,
 // so the push writes them natively without an approval; whatever cannot be
 // written is named in the result.
@@ -8023,7 +8023,7 @@ fn resolve_editor_property_source_file(args: &mut ApplyEditorPropertyArgs) -> Re
 }
 
 /// A saved field with no plugin API (`Lighting.Technology`,
-/// `Workspace.StreamingMinRadius`) is written through the native property
+/// `Workspace.PhysicsSteppingMethod`) is written through the native property
 /// writer, as a push writes it; the plugin would only report it as a
 /// protected write it cannot apply.
 fn apply_direct_saved_field(

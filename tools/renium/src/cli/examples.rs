@@ -254,7 +254,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ),
     (
         "do",
-        "Examples:\n  rbx do shop\n  rbx ps && rbx do shop trade\n  rbx do buy item=Dog price=50\n  rbx do shop --accept\n\n  rbx do --keep 'buy item=Dog: buying takes the price' <<'EOF'\n  play -s --until 'workspace:FindFirstChild(\"Shop\")'\n  inp -p 1 click Shop wait-for Shop.{item} 5s click Shop.{item}\n  l --server 'return game.Players:GetPlayers()[1].leaderstats.Coins.Value'\n  EOF\n\nThe checks are RENIUM/checks/NAME.txt: a line per command and, after |, its answer. A run\nstarts Play when the check needs it, restarts a session that is older than the place and\nleaves a session that was open. A difference counts once two fresh runs agree on it.",
+        "Examples:\n  rbx do shop\n  rbx ps && rbx do shop trade\n  rbx do buy item=Dog price=50\n  rbx do shop --accept\n  rbx do shop --with try/new-shop\n\n  rbx do --keep 'buy item=Dog: buying takes the price' <<'EOF'\n  play -s --until 'workspace:FindFirstChild(\"Shop\")'\n  inp -p 1 click Shop wait-for Shop.{item} 5s click Shop.{item}\n  l --server 'return game.Players:GetPlayers()[1].leaderstats.Coins.Value'\n  EOF\n\nThe checks are RENIUM/checks/NAME.txt: a line per command and, after |, its answer. A run\nstarts Play when the check needs it, restarts a session that is older than the place and\nleaves a session that was open. A difference counts once two fresh runs agree on it.",
     ),
     (
         "wait",
@@ -278,7 +278,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ),
     (
         "sp",
-        "Without NAME it lists every button by plugin, every panel, and the menu or question that is open now. NAME presses what has this text (or the ID an answer gives), and the answer tells the panels it opened with what they show, the menu or the question. Items in a panel go by their name or their text. ACTIONS are those of `rbx inp` for mouse and keyboard; `text` after a click on a box replaces what the box says. `cancel` closes a menu or a question.\n\nExamples:\n  rbx sp\n  rbx sp \"Resize\"\n  rbx sp \"Tag Editor\" look\n  rbx sp \"Tag Editor\" click Search text Lava click Create --shot\n  rbx sp \"Import list\" --file fruits.csv\n  rbx sp view click Workspace.Wall drag 400,300 520,300\n  rbx sp Yes\n  rbx sp \"Tag Editor\" close",
+        "Without NAME it lists every button by plugin, every panel, and the menu or question that is open now. NAME presses what has this text (or the ID an answer gives), and the answer tells the panels it opened with what they show, the menu or the question. Items in a panel go by their name or their text. ACTIONS are those of `rbx inp` for mouse and keyboard; `text` after a click on a box replaces what the box says. `cancel` closes a menu or a question. Studio's own menus, ribbon, panels, settings and dialogs work the same way, out of the user's sight: --all lists its windows and commands, and `Studio` is its main window.\n\nExamples:\n  rbx sp\n  rbx sp \"Resize\"\n  rbx sp \"Tag Editor\" look\n  rbx sp \"Tag Editor\" click Search text Lava click Create --shot\n  rbx sp \"Import list\" --file fruits.csv\n  rbx sp view click Workspace.Wall drag 400,300 520,300\n  rbx sp Yes\n  rbx sp \"Tag Editor\" close\n  rbx sp --all\n  rbx sp File\n  rbx sp \"Show Welds\"\n  rbx sp Explorer --shot\n  rbx sp Properties click Name.Value text Wall key Return",
     ),
     (
         "rs",

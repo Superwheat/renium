@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use rbx_dom_weak::types::VariantType;
@@ -95,13 +96,22 @@ fn address(id: u64) -> String {
     format!("rbxassetid://{id}")
 }
 
-/// What `url` answers anyone, an error status included. An edit goes on
-/// without its check when that takes too long.
-#[cfg(not(test))]
+/// An edit goes on without its check when that takes longer.
+const ANSWER_WITHIN: Duration = Duration::from_secs(3);
+/// For what does not go on without an answer, on a bad connection.
+const SLOW_ANSWER: Duration = Duration::from_secs(10);
+
+/// What `url` answers anyone, an error status included.
 pub(super) fn public(url: &str) -> Result<Value> {
-    const ANSWER_WITHIN: std::time::Duration = std::time::Duration::from_secs(3);
-    let response = match crate::cloud::agent().get(url).timeout(ANSWER_WITHIN).call() {
+    public_within(url, ANSWER_WITHIN)
+}
+
+#[cfg(not(test))]
+fn public_within(url: &str, limit: Duration) -> Result<Value> {
+    let asked = std::time::Instant::now();
+    let response = match crate::cloud::agent().get(url).timeout(limit).call() {
         Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+        Err(_) if asked.elapsed() >= limit => bail!("no answer within {} s", limit.as_secs()),
         Err(error) => bail!("{error}"),
     };
     let response = crate::cloud::read_response(response).map_err(anyhow::Error::msg)?;
@@ -109,7 +119,7 @@ pub(super) fn public(url: &str) -> Result<Value> {
 }
 
 #[cfg(test)]
-pub(super) use tests::public;
+use tests::public_within;
 
 /// What is said of sounds and videos of `owner` that other games may not play.
 pub(crate) fn not_public(names: &[String], owner: &str) -> String {
@@ -134,9 +144,12 @@ fn store_record(id: u64) -> Result<Value> {
 impl Asset {
     /// The asset `id`, or None where Roblox says it has none.
     pub(crate) fn of(id: u64) -> Result<Option<Self>> {
-        let told = public(&format!(
-            "https://economy.roblox.com/v2/assets/{id}/details"
-        ))?;
+        Self::of_within(id, ANSWER_WITHIN)
+    }
+
+    fn of_within(id: u64, limit: Duration) -> Result<Option<Self>> {
+        let url = format!("https://economy.roblox.com/v2/assets/{id}/details");
+        let told = public_within(&url, limit)?;
         if matches!(told["errors"][0]["code"].as_u64(), Some(5 | 20)) {
             return Ok(None);
         }
@@ -453,7 +466,7 @@ pub(crate) fn script_faults(texts: &[(&str, &str)]) -> Vec<String> {
 pub(crate) fn inserted_kind(id: u64, wanted: Option<&str>) -> Result<String> {
     // Without an answer nothing is inserted, so a slow one gets a second try.
     let asset = Asset::of(id)
-        .or_else(|_| Asset::of(id))
+        .or_else(|_| Asset::of_within(id, SLOW_ANSWER))
         .with_context(|| format!("Could not ask Roblox what asset {id} is"))?;
     let Some(asset) = asset else {
         bail!("Roblox has no asset {id}; `rbx as \"TEXT\"` finds ones to insert");
@@ -506,7 +519,7 @@ mod tests {
     use super::*;
 
     /// Answers in the form of Roblox's own, for a few ids.
-    pub(in crate::cloud::assets) fn public(url: &str) -> Result<Value> {
+    pub(super) fn public_within(url: &str, _limit: Duration) -> Result<Value> {
         let mut ids = url.split('/').filter_map(|part| part.parse::<u64>().ok());
         let id = ids.next_back().unwrap();
         if url.contains("/toolbox-service/") {

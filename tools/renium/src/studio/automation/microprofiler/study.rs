@@ -3241,6 +3241,9 @@ mod tests {
                 "0.04: 2 10 10 - | -",
             ])
         );
+        for (word, number) in [("second", "1"), ("0.02s", "0.02")] {
+            assert_eq!(table(word, None), table(number, None));
+        }
     }
 
     #[test]

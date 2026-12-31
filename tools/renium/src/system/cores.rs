@@ -5,7 +5,7 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
@@ -71,9 +71,17 @@ pub(crate) fn hold(pid: u32) -> Option<Held> {
         let processors = hold.group.clone();
         return Some(Held { pid, processors });
     }
+    // A chunk that goes on timing outlives a Studio that is closed meanwhile.
+    holds.retain(|pid, hold| {
+        hold.lives(*pid) || {
+            forget(*pid);
+            false
+        }
+    });
     let groups = GROUPS.get_or_init(platform::groups).clone();
     let before = platform::allowed(pid).unwrap_or_default();
-    let group = choose(groups, &before, holds.values().map(|hold| &hold.group[..]));
+    let used = holds.values().map(|hold| &hold.group[..]);
+    let group = choose(groups, &before, used, &platform::asleep());
     let mut hold = Hold {
         identity: update::process_start_identity(pid)?,
         by: std::process::id(),
@@ -95,8 +103,8 @@ pub(crate) fn hold(pid: u32) -> Option<Held> {
 fn measured() -> Option<Vec<usize>> {
     let notes = fs::read_dir(notes().ok()?).ok()?.flatten();
     let holds = notes.filter_map(|note| {
-        let hold = serde_json::from_slice::<Hold>(&fs::read(note.path()).ok()?).ok()?;
-        crate::daemon::is_process_alive(hold.by).then_some(hold.group)
+        let (pid, hold) = read(&note.path())?;
+        (crate::daemon::is_process_alive(hold.by) && hold.lives(pid)).then_some(hold.group)
     });
     holds.reduce(|all, group| [all, group].concat())
 }
@@ -164,12 +172,7 @@ pub(crate) fn release_left() -> Result<()> {
         return Ok(());
     };
     for note in notes.flatten().map(|note| note.path()) {
-        let pid = note
-            .file_stem()
-            .and_then(|name| name.to_str()?.parse().ok());
-        let hold = fs::read(&note).ok();
-        let hold = hold.and_then(|hold| serde_json::from_slice::<Hold>(&hold).ok());
-        if let Some((pid, hold)) = pid.zip(hold) {
+        if let Some((pid, hold)) = read(&note) {
             if hold.by != std::process::id() && crate::daemon::is_process_alive(hold.by) {
                 continue;
             }
@@ -178,6 +181,12 @@ pub(crate) fn release_left() -> Result<()> {
         let _ = fs::remove_file(note);
     }
     Ok(())
+}
+
+/// The program that a note is about, and where it is held.
+fn read(note: &Path) -> Option<(u32, Hold)> {
+    let pid = note.file_stem()?.to_str()?.parse().ok()?;
+    Some((pid, serde_json::from_slice(&fs::read(note).ok()?).ok()?))
 }
 
 fn forget(pid: u32) {
@@ -194,10 +203,14 @@ impl Hold {
         Ok(())
     }
 
+    /// Whether the program still runs.
+    fn lives(&self, pid: u32) -> bool {
+        update::process_start_identity(pid).as_deref() == Some(&self.identity)
+    }
+
     /// Unless somebody has chosen other processors meanwhile.
     fn let_go(&self, pid: u32) {
-        let same = update::process_start_identity(pid).as_deref() == Some(&self.identity);
-        if same && platform::allowed(pid).as_ref() == Some(&self.group) {
+        if self.lives(pid) && platform::allowed(pid).as_ref() == Some(&self.group) {
             platform::keep_on(pid, &self.group, &self.before);
         }
     }
@@ -209,12 +222,21 @@ impl Held {
     }
 
     pub(crate) fn said(&self) -> Option<String> {
-        let groups = GROUPS.get().into_iter().flatten();
-        let all = groups.map(|group| group.processors.len()).sum::<usize>();
-        let held = ranges(&self.processors()?);
-        Some(format!(
+        let groups = GROUPS.get()?;
+        let on = self.processors()?;
+        let all = groups.iter().map(|group| group.processors.len());
+        let (held, all) = (ranges(&on), all.sum::<usize>());
+        let mut said = format!(
             "Studio was held on {held} of {all} meanwhile, which share a cache: compare only with numbers from the same ones"
-        ))
+        );
+        let asleep = platform::asleep();
+        let most = groups.iter().map(|group| awake(&group.processors, &asleep));
+        if 2 * awake(&on, &asleep) < most.max()? {
+            said.push_str(
+                ". The system has put most of them to sleep since, so Studio was slower than it can be: measure again",
+            );
+        }
+        Some(said)
     }
 }
 
@@ -253,12 +275,20 @@ pub(crate) fn slowed(before: Worked, now: Worked) -> Option<String> {
     })
 }
 
+fn awake(processors: &[usize], asleep: &[usize]) -> usize {
+    (processors.iter())
+        .filter(|one| !asleep.contains(one))
+        .count()
+}
+
 /// The group with the largest cache of those that have room and hold the fewest
-/// programs already.
+/// programs already. One that the system lets sleep is left out: it wakes one or
+/// two of its processors for a program held there, and all of that shares those.
 fn choose<'a>(
     mut groups: Vec<Group>,
     allowed: &[usize],
     used: impl Iterator<Item = &'a [usize]>,
+    asleep: &[usize],
 ) -> Option<Vec<usize>> {
     for group in &mut groups {
         group.processors.retain(|one| allowed.contains(one));
@@ -268,7 +298,11 @@ fn choose<'a>(
         return None;
     }
     let used = Vec::from_iter(used);
-    groups.retain(|group| group.processors.len() >= ENOUGH);
+    let most = groups.iter().map(|group| awake(&group.processors, asleep));
+    let most = most.max()?;
+    groups.retain(|group| {
+        group.processors.len() >= ENOUGH && 2 * awake(&group.processors, asleep) >= most
+    });
     let best = groups.into_iter().min_by_key(|group| {
         let users = used.iter().filter(|used| **used == group.processors);
         (
@@ -347,6 +381,11 @@ mod platform {
         of(pid as i32).as_ref().map(numbers)
     }
 
+    /// Linux wakes the processors a program is held on.
+    pub(super) fn asleep() -> Vec<usize> {
+        Vec::new()
+    }
+
     /// The two processors of a core are often far apart in their numbers.
     fn core(processor: usize) -> usize {
         let core = format!("/sys/devices/system/cpu/cpu{processor}/topology/thread_siblings_list");
@@ -402,7 +441,7 @@ mod platform {
     use super::Group;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::System::SystemInformation::{
-        GetLogicalProcessorInformationEx, RelationCache,
+        GetLogicalProcessorInformationEx, GetSystemCpuSetInformation, RelationCache,
     };
     use windows_sys::Win32::System::Threading::{
         GetProcessAffinityMask, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -461,6 +500,41 @@ mod platform {
         match filled {
             0 => Vec::new(),
             _ => read(&Vec::from_iter(bytes.take(length as usize))),
+        }
+    }
+
+    /// The sleeping ones in what Windows tells: the length of each entry stands at
+    /// 0, the number of the processor at 14, and at 19 whether it sleeps.
+    fn sleeping(told: &[u8]) -> Vec<usize> {
+        let mut processors = Vec::new();
+        let mut left = told;
+        while let Some([a, b, c, d]) = left.first_chunk().copied() {
+            let length = u32::from_le_bytes([a, b, c, d]) as usize;
+            let Some((entry, next)) = left.split_at_checked(length).filter(|_| length > 19) else {
+                break;
+            };
+            if entry[19] & 1 == 1 {
+                processors.push(entry[14].into());
+            }
+            left = next;
+        }
+        processors
+    }
+
+    pub(super) fn asleep() -> Vec<usize> {
+        let none = std::ptr::null_mut();
+        let mut length = 0;
+        // SAFETY: without a buffer Windows only tells how long it has to be.
+        unsafe { GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut length, none, 0) };
+        let mut told = vec![0u64; (length as usize).div_ceil(8)];
+        // SAFETY: the buffer has the length that Windows asked for.
+        let filled = unsafe {
+            GetSystemCpuSetInformation(told.as_mut_ptr().cast(), length, &mut length, none, 0)
+        };
+        let bytes = told.iter().flat_map(|word| word.to_le_bytes());
+        match filled {
+            0 => Vec::new(),
+            _ => sleeping(&Vec::from_iter(bytes.take(length as usize))),
         }
     }
 
@@ -530,6 +604,22 @@ mod platform {
         assert_eq!(read(&told.concat()), [first, second]);
         assert!(!allowed(std::process::id()).unwrap().is_empty());
     }
+
+    #[test]
+    fn the_sleep_that_windows_tells_is_read() {
+        let entry = |processor: u8, flags: u8| {
+            let mut entry = vec![0; 32];
+            entry[0] = 32;
+            entry[14] = processor;
+            entry[19] = flags;
+            entry
+        };
+        let told = [entry(0, 1), entry(1, 0), entry(2, 3), entry(3, 2)];
+        assert_eq!(sleeping(&told.concat()), [0, 2]);
+        assert!(sleeping(&told.concat()[..20]).is_empty() && sleeping(&[]).is_empty());
+        let all = std::thread::available_parallelism().unwrap().get();
+        assert!(asleep().len() < all.max(2));
+    }
 }
 
 /// macOS lets nobody choose the processors of a program.
@@ -543,6 +633,10 @@ mod platform {
 
     pub(super) fn allowed(_: u32) -> Option<Vec<usize>> {
         None
+    }
+
+    pub(super) fn asleep() -> Vec<usize> {
+        Vec::new()
     }
 
     pub(super) fn keep_on(_: u32, _: &[usize], _: &[usize]) -> bool {
@@ -600,13 +694,24 @@ mod tests {
         let halves = || vec![group(32, 16, 16), group(96, 0, 16)];
         let [large, small] = [Vec::from_iter(0..16), Vec::from_iter(16..32)];
         let none = std::iter::empty;
-        assert_eq!(choose(halves(), &all, none()), Some(large.clone()));
-        let used = [&large[..]].into_iter();
-        assert_eq!(choose(halves(), &all, used), Some(small.clone()));
-        assert_eq!(choose(halves(), &small, none()), None, "somebody chose");
-        assert_eq!(choose(vec![group(96, 0, 32)], &all, none()), None);
+        let chosen = |used: &[&[usize]], asleep: &[usize]| {
+            choose(halves(), &all, used.iter().copied(), asleep).unwrap()
+        };
+        assert_eq!(chosen(&[], &[]), large);
+        assert_eq!(chosen(&[&large], &[]), small);
+        assert_eq!(chosen(&[], &large[2..]), small, "the large one sleeps");
+        assert_eq!(chosen(&[&small], &large), small, "two share what is awake");
+        assert_eq!(chosen(&[], &all[8..]), large);
+        assert_eq!(chosen(&[], &[&all[4..16], &all[20..]].concat()), large);
+        assert_eq!(chosen(&[], &all), large);
+        assert_eq!(
+            choose(halves(), &small, none(), &[]),
+            None,
+            "somebody chose"
+        );
+        assert_eq!(choose(vec![group(96, 0, 32)], &all, none(), &[]), None);
         let quarters = [0, 8, 16, 24].map(|from| group(16, from, 8));
-        assert_eq!(choose(quarters.into(), &all, none()), None, "no room");
+        assert_eq!(choose(quarters.into(), &all, none(), &[]), None, "no room");
         assert_eq!(slowed([10.0, 8.0], [20.0, 17.5]), None);
         let said = slowed([10.0, 8.0], [20.0, 14.0]).unwrap();
         assert!(said.starts_with("Studio did 40% "), "{said}");
@@ -707,6 +812,14 @@ mod tests {
         assert_eq!(now(), all, "nobody holds it any more");
         let note = notes().unwrap().join(format!("{pid}.json"));
         assert!(!note.exists());
+
+        let gone = held(0, 1);
+        HOLDS.lock_recover().insert(0, gone);
+        fs::rename(&note, note.with_file_name("0.json")).unwrap();
+        assert_eq!(measured(), None, "a program that ended is not measured");
+        drop(hold(pid).unwrap());
+        assert!(HOLDS.lock_recover().is_empty());
+        assert!(!note.with_file_name("0.json").exists());
 
         let hold = held(0, 1);
         assert!(platform::keep_on(pid, group, &all[..1]));

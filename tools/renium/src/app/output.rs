@@ -89,10 +89,15 @@ pub(crate) fn record_plugin_watchdog_incident(entry: &Value) {
         .and_then(|inc| inc.get("error"))
         .and_then(Value::as_str)
         .unwrap_or("");
+    // All that is known of a stall is what was open while it lasted.
+    let named = match kind {
+        "heartbeat_stall" => "open",
+        _ => "source",
+    };
     log_global(
         1,
         format_args!(
-            "[renium-watchdog] kind={kind} source={source} phase={phase} elapsedMs={elapsed_ms} maxSliceMs={max_slice_ms} error={error}"
+            "[renium-watchdog] kind={kind} {named}={source} phase={phase} elapsedMs={elapsed_ms} maxSliceMs={max_slice_ms} error={error}"
         ),
     );
 }

@@ -146,6 +146,7 @@ Give steps that prove something a name, and run it after every later change:
 rbx do                                       # list the kept checks
 rbx do shop trade                            # one after the other, each in its own session; what you changed goes first with rbx ps
 rbx do shop --accept                         # what it answers now is right
+rbx do shop trade --with try/new-shop        # on changed scripts that are not in the project yet, as `play --with` takes them
 rbx do --keep 'buy item=Dog price=50: buying takes the price'   # stdin: a command per line, with {item} and {price} in it
 rbx do buy item=Cat price=80                 # with other values
 ```
@@ -174,13 +175,14 @@ Most game code is tried this way in a second, also while Studio is busy: `return
 - Scripts have the project's instances and those they make themselves, with events, attributes, tags, `Clone`, `PivotTo`, `ScaleTo` and `QueryDescendants`, and Roblox's value types. Values, errors, the order of events and `Random` with a seed come out as in Studio. Specs also have `describe`, `it` and `expect` as in TestEZ and Jest.
 - `Raycast`, `Spherecast`, `Blockcast`, `Shapecast` and the `GetPart...` calls meet the parts of the place by their shape, with filters and collision groups. A union or mesh is met by the collision shape saved with it. `notes` in the answer name what stood in as a box, and say when the place has Terrain, which casts pass through.
 - Also there: frames (`Heartbeat`, `BindToRenderStep`), tweens, `Debris`, bindables and remotes, attribute and tag signals, the camera's points and rays, health and damage, sounds as states, data stores in memory, JSON, Base64 and hashes.
+- `EditableMesh` and `EditableImage` work: scripts build meshes, draw pictures and read them back, and `CreateMeshPartAsync` makes a part with its size. How they look is seen in Studio. Casts meet such a part as a box.
 - `me`, `p2`, `char()`, `root()` and `hum()` make players with a character, as in [live Luau](runtime.md). A script outside the project also has the modules and services by name.
 - A test is the server's. Name it `Camera.client.spec.luau`, or keep it below StarterPlayer or StarterGui, and it is a client's: with `LocalPlayer`, `PlayerGui` and `RenderStepped`. Remotes reach whoever listens in the test, on both sides.
 - `fire(signal, ...)` sets off any event: `fire(part.Touched, root())`, `fire(remote.OnServerEvent, me, "buy")`, `fire(UserInputService.InputBegan, { KeyCode = Enum.KeyCode.E }, false)`.
 - `fake(instance, { Member = value })` stands in for what only a running game or Roblox has: `fake(MarketplaceService, { UserOwnsGamePassAsync = function() return true end })`. Without it such a member fails and says so. Physics, pathfinding, animations and the layout of UI are tested in Play.
 - `model("map.rbxm")` gives the instances of a model file, to put into `workspace`. `rbx mep Workspace.Map -o map.rbxm --server` writes one out of the test that runs, with what scripts built there.
 - Scripts of the game do not run by themselves: require the module you test.
-- Waits take no time, and the clock moves only with them, `os.clock` too. `took(function() Path.find(a, b) end)` measures code by the real one: it runs it often enough, prints the milliseconds with their noise and returns them. `took({ old = function() ... end, new = function() ... end })` lets several take turns for a second and says how many times as long the slower ones take. That decides between two ways to write something; what it takes of a frame is measured in Play ([live Luau](runtime.md)), where `--!native` runs faster than here.
+- Waits take no time, and the clock moves only with them, `os.clock` too. `took(function() Path.find(a, b) end)` measures code by the real one: it runs it often enough, prints the milliseconds with their noise and returns them. `took({ old = function() ... end, new = function() ... end })` lets several take turns for a second and says how many times as long the slower ones take. That decides between two ways to write something; what it takes of a frame is measured in Play ([live Luau](runtime.md)). As in Roblox, only scripts with `--!native` run as machine code there. A run without `took` makes machine code of all that takes long, so that it ends sooner.
 - A long answer is cut in the middle and names the file that has all of it.
 
 ## What a joining player waits for

@@ -123,7 +123,7 @@ pub(crate) struct MonitorArgs {
     #[arg(
         long,
         value_name = "WHAT",
-        help = "analyze: a table over time with a line for each frame (frame), for so many seconds (0.5) or for each label of a name ('MARK_*'); --scope gives it columns"
+        help = "analyze: a table over time with a line for each frame (frame), each second (second), so many seconds (0.5) or for each label of a name ('MARK_*'); --scope gives it columns"
     )]
     each: Option<String>,
     #[arg(

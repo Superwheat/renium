@@ -1162,7 +1162,7 @@ pub(super) enum Commands {
     #[command(
         name = "sp",
         alias = "studio-plugins",
-        about = "List and use what Studio's plugins show: press their buttons and menu items, type and click in their panels, answer their questions and file dialogs"
+        about = "List and use what Studio and its plugins show: press buttons, commands and menu items, type and click in panels, answer questions and file dialogs"
     )]
     StudioPlugins(crate::studio::automation::plugins::StudioPluginsArgs),
     #[command(
@@ -2986,6 +2986,14 @@ pub(crate) struct DoArgs {
         conflicts_with = "names"
     )]
     pub(crate) keep: Option<String>,
+    #[arg(
+        help = "Run them on other scripts than the project's, as `rbx play --with` does, before a change goes in: a folder laid out like the project, or one script, as in Shop=try/Shop.luau. What the checks keep stays as it is. Repeatable",
+        long,
+        value_name = "FOLDER|SCRIPT=FILE",
+        requires = "names",
+        conflicts_with = "accept"
+    )]
+    pub(crate) with: Vec<String>,
 }
 
 #[derive(Parser)]

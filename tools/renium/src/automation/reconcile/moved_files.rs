@@ -789,6 +789,36 @@ pub(super) fn left_by_a_move(root: &Path, path: &Path, followed: &[Followed]) ->
     at.is_some_and(|at| followed.iter().any(|moved| place_key(&moved.from) == at))
 }
 
+/// The stores of `services` that the files lost and moved scripts of, where the
+/// files say what became of all their scripts and the last sync kept them: none
+/// where a script changed its service or the files changed another store too.
+pub(crate) fn lost_stores_moved_in(
+    context: &BoundContext,
+    synced: &SyncedFiles,
+    services: &[String],
+    followed: &[Followed],
+) -> Vec<PathBuf> {
+    let (root, source) = (Path::new(&context.root), Path::new(&context.source));
+    if (followed.iter()).any(|moved| moved.stores[0] != moved.stores[1]) {
+        return Vec::new();
+    }
+    let had = |store: &Path| synced.hashes.contains_key(store);
+    let mut lost = stores_lost([root, source], services, had);
+    lost.retain(|store| {
+        let file = root.join(store);
+        followed.iter().any(|moved| moved.stores[0] == file) && synced.kept(store).is_some()
+    });
+    let changed = |(path, last): (&PathBuf, &String)| {
+        is_store_path(path)
+            && !lost.contains(path)
+            && !contents::sha256(&root.join(path)).is_ok_and(|(now, _)| now == *last)
+    };
+    if !lost.is_empty() && synced.hashes.iter().any(changed) {
+        lost.clear();
+    }
+    lost
+}
+
 /// Lists a script that moved among what a pull kept only where it is now.
 pub(crate) fn list_where_moved(
     context: &BoundContext,
@@ -1307,8 +1337,23 @@ impl<'a> Paired<'a> {
         along
     }
 
+    /// Whether each of the scripts `left` in the folder `from`, of which there
+    /// are more, has a file left where it would stand in `to`.
+    fn goes_whole(
+        &self,
+        [from, to]: [&[String]; 2],
+        left: &[usize],
+        files: &HashSet<String>,
+    ) -> bool {
+        let below = left.iter().map(|script| &self.scripts[*script].at);
+        let below = below.filter_map(|at| at.strip_prefix(from));
+        let mut places = below.map(|below| place_key(&[to, below].concat()));
+        places.clone().nth(1).is_some() && places.all(|place| files.contains(&place))
+    }
+
     /// Scripts that were edited too: `texts` has what Studio holds of those
-    /// left, in order.
+    /// left, in order. An older save can have less of the text of one than of
+    /// another, so where a folder went whole counts for more.
     fn by_like_text(&mut self, texts: &[Option<String>]) {
         let (scripts, files) = self.left();
         let new = (files.iter())
@@ -1316,14 +1361,21 @@ impl<'a> Paired<'a> {
             .collect::<Vec<_>>();
         let new = new.iter().map(|text| line_counts(text));
         let new = new.collect::<Vec<_>>();
-        let mut alike = Vec::new();
-        for (script, text) in scripts.into_iter().zip(texts) {
+        let places = files.iter().map(|file| place_key(&self.files[*file].at));
+        let places = places.collect::<HashSet<_>>();
+        let (mut alike, mut whole) = (Vec::new(), HashMap::new());
+        for (script, text) in scripts.iter().zip(texts) {
             let Some(text) = text else { continue };
             let gone = line_counts(text);
             for (file, new) in files.iter().zip(&new) {
                 let shared = shared_percent(&gone, new);
                 if shared >= 50 {
-                    alike.push((shared, script, *file));
+                    let (from, to) = (&self.scripts[*script].at, &self.files[*file].at);
+                    let (same, _) = same_ends(from, to);
+                    let moved = [&from[..from.len() - same], &to[..to.len() - same]];
+                    let whole = *(whole.entry(moved))
+                        .or_insert_with(|| self.goes_whole(moved, &scripts, &places));
+                    alike.push((shared + 100 * usize::from(whole), *script, *file));
                 }
             }
         }

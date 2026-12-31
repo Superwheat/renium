@@ -4146,6 +4146,21 @@ fn script_text(snapshot: &ProjectSnapshot, name: &str) -> Option<String> {
     }
 }
 
+/// The store of a Rojo project that maps folders keeps the row of a script
+/// whose file was deleted.
+#[test]
+fn a_script_both_sides_removed_goes_where_its_row_is_left() {
+    let row = [("a", "A", "ModuleScript")];
+    let baseline = scripts_snapshot(&row, &[("A.luau", "return 1")]);
+    let (editor, studio) = (scripts_snapshot(&row, &[]), scripts_snapshot(&[], &[]));
+    for preference in [ConflictPreference::None, ConflictPreference::Editor] {
+        let (merged, conflicts) =
+            merge_snapshots(Some(&baseline), &editor, &studio, preference).unwrap();
+        assert!(conflicts.is_empty(), "{conflicts:?}");
+        assert!(merged.entries == studio.entries);
+    }
+}
+
 #[test]
 fn both_sides_editing_a_script_one_side_renamed_is_a_conflict_at_the_files_path() {
     let baseline = scripts_snapshot(

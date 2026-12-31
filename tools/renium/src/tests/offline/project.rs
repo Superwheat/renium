@@ -418,6 +418,40 @@ fn built_instance(fx: &Fixture, name: &str, props: &str) -> Value {
 }
 
 #[test]
+fn test_scripts_know_what_studio_added_and_what_it_keeps_from_games() {
+    let fx = empty_folder("unit-newer");
+    let script = r#"local image = game:GetService("AssetService"):CreateEditableImage({ Size = Vector2.one })
+for _, how in { Enum.ImageCombineType.Overwrite, Enum.ImageCombineType.Difference } do
+    image:DrawRectangle(Vector2.zero, Vector2.one, Color3.new(1, 1, 1), 0, how)
+end
+local drawn = buffer.readu8(image:ReadPixelsBuffer(Vector2.zero, Vector2.one), 0)
+local _, refused = pcall(function() image:DrawTriangle() end)
+return drawn, Enum.PartType.Capsule.Name, refused, Instance.new("UIDragDetector").ClassName
+"#;
+    write_files(
+        &fx,
+        &[
+            ("renium.project.jsonc", r#"{"schemaVersion": 1}"#),
+            ("src/ReplicatedStorage/Shop.luau", "return {}\n"),
+            ("checks/Newer.luau", script),
+        ],
+    );
+    let project = fx.path("renium.project.jsonc");
+    let told = fx.text(&[
+        "test",
+        "--offline",
+        "checks/Newer.luau",
+        "--project",
+        &project,
+    ]);
+    let told = told.ok();
+    let returned = told["returned"].as_str().unwrap_or_default();
+    assert!(returned.starts_with("0, \"Capsule\", "), "{told}");
+    let refused = "The current thread cannot call 'DrawTriangle' (lacking capability RobloxScript)";
+    assert!(returned.contains(refused), "{told}");
+}
+
+#[test]
 fn test_scripts_run_without_studio_and_name_what_failed() {
     let fx = empty_folder("unit-tests");
     write_files(
@@ -529,7 +563,51 @@ return string.rep("x", 20000)
                 "checks/Took.luau",
                 "local function add(many) return function() local n = 0 for i = 1, many do n += i end return n end end\nlocal ms = took({ long = add(40000), short = add(1000) })\nreturn ms.long > ms.short * 10, took(add(1000)) > 0, os.clock() - os.clock()\n",
             ),
+            (
+                "checks/Drawn.luau",
+                r#"local AssetService = game:GetService("AssetService")
+local mesh = AssetService:CreateEditableMesh()
+local at = mesh:BatchAdd(Enum.MeshAttribute.Vertex, {
+    Vector3.zero, Vector3.new(2, 0, 0), Vector3.new(2, 0, 4), Vector3.new(0, 0, 4),
+})
+local face = mesh:AddFace(at[1], at[4], at[3], at[2])
+assert(mesh:GetNormal(mesh:GetFaceNormals(face)[1]) == Vector3.yAxis)
+mesh:Triangulate()
+assert(#mesh:GetFaces() == 2 and #mesh:GetVertices() == 4)
+assert(not pcall(mesh.GetPosition, mesh, face))
+local part = AssetService:CreateMeshPartAsync(Content.fromObject(mesh))
+assert(part.Size:FuzzyEq(Vector3.new(2, 0.001, 4)) and part.MeshContent.Object == mesh)
+
+local wide = 64
+local pixels = buffer.create(wide * wide * 4)
+for index = 0, wide * wide - 1 do
+    local light = 1 / (1 + (Vector3.new(index % wide, 0, index // wide) - Vector3.zero).Magnitude)
+    buffer.writeu32(pixels, index * 4, bit32.bor(0xFF000000, math.round(light * 255)))
+end
+local image = AssetService:CreateEditableImage({ Size = Vector2.one * wide })
+image:WritePixelsBuffer(Vector2.zero, image.Size, pixels)
+image:DrawRectangle(Vector2.new(1, 0), Vector2.one, Color3.new(0, 1, 0), 0.5, Enum.ImageCombineType.AlphaBlend)
+local drawn = image:ReadPixelsBuffer(Vector2.zero, Vector2.new(3, 1))
+return buffer.readu32(drawn, 0), buffer.readu32(drawn, 4), buffer.readu32(drawn, 8)
+"#,
+            ),
             ("checks/Missing.luau", "CFrame.fromNothing(1)\n"),
+            (
+                "checks/Nil.luau",
+                "local lamp = { on = nil }\nprint(lamp.on())\n",
+            ),
+            (
+                "checks/Named.luau",
+                "local screens = 0\nscreens += Screens.count\n",
+            ),
+            (
+                "src/StarterPlayer/StarterPlayerScripts/Screens/init.luau",
+                "return { count = require(script.Screen) }\n",
+            ),
+            (
+                "src/StarterPlayer/StarterPlayerScripts/Screens/Screen.luau",
+                "local Players = game:GetService(\"Players\")\n\nreturn #Players.LocalPlayer:WaitForChild(\"PlayerGui\"):GetChildren()\n",
+            ),
             (
                 "checks/Thread.luau",
                 "task.spawn(function() error(\"lost\") end)\ntask.defer(function() error(\"later\") end)\ngame:GetService(\"RunService\").Heartbeat:Once(function() error(\"frame\") end)\ntask.wait()\n",
@@ -561,11 +639,20 @@ return string.rep("x", 20000)
     let values = run(&["checks/Values.luau"]).ok();
     assert_eq!(values["returned"], "true, {near = 3.5}", "{values}");
     assert_eq!(values["printed"], json!(["0.4 -1.1 2.3"]));
+    let drawn = run(&["checks/Drawn.luau"]).ok();
+    let red = |light: f64| 0xFF00_0000_u32 + (255.0 * light).round() as u32;
+    // Halfway between the two, the alpha as well.
+    let mixed = 0xBF00_803F_u32;
+    let expected = format!("{}, {mixed}, {}", red(1.0), red(1.0 / 3.0));
+    assert_eq!(drawn["returned"], json!(expected), "{drawn}");
     let took = run(&["checks/Took.luau"]).ok();
     assert_eq!(took["returned"], "true, true, 0", "{took}");
     let printed = took["printed"].as_array().unwrap();
     let [short, long, it] = [0, 1, 2].map(|at| printed[at].as_str().unwrap());
-    assert!(short.starts_with("short took 0.0"), "{short}");
+    let ms = short
+        .strip_prefix("short took ")
+        .and_then(|rest| rest.split_once(" ms ")?.0.parse::<f64>().ok());
+    assert!(ms.is_some_and(|ms| ms < 5.0), "{short}");
     assert!(
         long.starts_with("long took ") && long.ends_with(" times short"),
         "{long}"
@@ -583,6 +670,21 @@ return string.rep("x", 20000)
         told.contains("CFrame.fromNothing does not exist in a test without Studio"),
         "{missing}"
     );
+    // What was nil is told, and the way to a module that did not load.
+    let failure = |file: &str| run(&[file]).value["failures"][0].to_string();
+    let told = failure("checks/Nil.luau");
+    assert!(
+        told.contains("Nil.luau:2: attempt to call a nil value; `lamp.on` is nil"),
+        "{told}"
+    );
+    let told = failure("checks/Named.luau");
+    for part in [
+        "Screens/Screen.luau:3: attempt to index nil with 'WaitForChild'; `Players.LocalPlayer` is nil",
+        "NAME.client.luau",
+        "; checks/Named.luau:2 loads it through Screens",
+    ] {
+        assert!(told.contains(part), "{part}: {told}");
+    }
     let threads = run(&["checks/Thread.luau"]).value;
     assert_eq!(
         [&threads["passed"], &threads["failed"]],

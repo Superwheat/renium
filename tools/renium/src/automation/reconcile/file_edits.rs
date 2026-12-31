@@ -1022,8 +1022,7 @@ impl MergedEdits {
                 ("ok".into(), json!(true)),
                 ("unchanged".into(), json!(true)),
             ]);
-            studio_order::stand_in_order(&mut merged, &order)?;
-            let left = LeftAlone::of(project, &merged, changes.editor);
+            let left = LeftAlone::beside(project, &mut merged, &order, changes.editor)?;
             return Ok((summary, Some((left, merged))));
         }
         plan.order.extend(beside);
@@ -1146,8 +1145,7 @@ impl MergedEdits {
         if reopened.is_some() || !stores_tell_scripts(root, project, &merged, &sent)? {
             return Ok((summary, None));
         }
-        studio_order::stand_in_order(&mut merged, &order)?;
-        let left = LeftAlone::of(&held, &merged, changes.editor);
+        let left = LeftAlone::beside(&held, &mut merged, &order, changes.editor)?;
         Ok((summary, Some((left, merged))))
     }
 }

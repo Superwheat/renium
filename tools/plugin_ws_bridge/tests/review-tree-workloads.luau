@@ -246,6 +246,14 @@ assert(
 	table.concat(held.lines, " ")
 )
 
+-- A value that comes in a patch and in the row of its instance is one change; an attribute of its name is another.
+local gravity = { kind = "property", name = "Gravity", value = 100 }
+local whole = group("Workspace", {}, { gravity, { kind = "attribute", name = "Gravity", value = 5 } })
+local patch = group("Workspace", {}, { gravity, { kind = "property", name = "Tags", value = "+A" }, { kind = "property", name = "Tags", value = "-B" } })
+held = ui.requestEditorPushReview({ changeCount = 5, changesThreshold = 0, rows = { whole, patch }, report = true }, {}, helpers)
+assert(held.effectiveCount == 4, `{held.effectiveCount} {table.concat(held.lines, "\n")}`)
+assert(select(2, string.gsub(table.concat(held.lines), "Gravity", "")) == 2, table.concat(held.lines, "\n"))
+
 print("review tree workloads passed")
 
 -- New and edited scripts and the folders around them need no approval; what else a row holds does.

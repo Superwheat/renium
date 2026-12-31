@@ -1002,7 +1002,7 @@ mod tests {
         for (class, name, text) in [
             ("Workspace", "SignalBehavior", "Deferred"),
             ("Lighting", "Technology", "Future"),
-            ("Players", "BanningEnabled", "true"),
+            ("ServerScriptService", "LoadStringEnabled", "true"),
         ] {
             assert!(!is_property(class, name));
             assert!(root_fields(class).unwrap().contains(name));

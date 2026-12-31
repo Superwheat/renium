@@ -551,6 +551,7 @@ function BridgeWatchdog.new(options: {
 					kind = span.kind,
 					name = span.name,
 					phase = span.phase,
+					waits = span.waits,
 					elapsedMs = math.floor((clock() - span.startedAt) * 1000 + 0.5),
 				}
 			end
@@ -576,6 +577,7 @@ function BridgeWatchdog.new(options: {
 			phase = if type(detail) == "string" then detail else nil,
 			detail = detail,
 			startedAt = clock(),
+			thread = coroutine.running(),
 		}
 		activeSpans[#activeSpans + 1] = span
 		lastFrameSpan = span
@@ -598,6 +600,26 @@ function BridgeWatchdog.new(options: {
 				return
 			end
 		end
+	end
+
+	-- A request that waits for changes does nothing itself meanwhile, so a stall
+	-- is not laid on it.
+	function watchdog.setWaiting(waits: boolean)
+		local running = coroutine.running()
+		for _, span in ipairs(activeSpans) do
+			if span.thread == running then
+				span.waits = waits or nil
+			end
+		end
+	end
+
+	local function busySpan(): any
+		for i = #activeSpans, 1, -1 do
+			if not activeSpans[i].waits then
+				return activeSpans[i]
+			end
+		end
+		return nil
 	end
 
 	function watchdog.observeSlice(source: string, phase: string?, elapsedSeconds: number, details: any?)
@@ -730,18 +752,18 @@ function BridgeWatchdog.new(options: {
 			local gap = now - lastBeat
 			lastBeat = now
 			if gap >= heartbeatStallSeconds then
-				local culprit = activeSpans[#activeSpans] or lastFrameSpan
-				if culprit ~= nil then
+				local culprit = busySpan() or lastFrameSpan
+				if culprit ~= nil or #activeSpans > 0 then
 					watchdog.recordIncident({
 						kind = "heartbeat_stall",
-						source = `{culprit.kind}:{culprit.name}`,
-						phase = culprit.phase,
+						source = if culprit then `{culprit.kind}:{culprit.name}` else "none",
+						phase = if culprit then culprit.phase else nil,
 						elapsedMs = math.floor(gap * 1000 + 0.5),
 						maxSliceMs = math.floor(gap * 1000 + 0.5),
 					})
 				end
 			end
-			lastFrameSpan = activeSpans[#activeSpans]
+			lastFrameSpan = busySpan()
 		end)
 		return function()
 			if heartbeatConnection ~= nil then

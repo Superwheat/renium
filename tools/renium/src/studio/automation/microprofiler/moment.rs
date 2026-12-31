@@ -135,9 +135,14 @@ impl Each {
     pub fn read(text: &str) -> Result<Self> {
         ensure!(
             (1..=256).contains(&text.len()),
-            "--each takes `frame`, seconds or the name of a label"
+            "--each takes `frame`, `second`, seconds (0.5) or the name of a label"
         );
-        Ok(match text.parse::<f64>() {
+        let number = if text == "second" {
+            "1"
+        } else {
+            text.strip_suffix('s').unwrap_or(text)
+        };
+        Ok(match number.parse::<f64>() {
             _ if text == "frame" => Self::Frame,
             Ok(seconds) => {
                 ensure!(

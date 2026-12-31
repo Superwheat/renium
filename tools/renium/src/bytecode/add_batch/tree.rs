@@ -9,6 +9,7 @@ use super::{BatchAddItem, BatchOp, BatchSetOp};
 use crate::bytecode::assign::is_assignment;
 use crate::bytecode::target::{SEPARATORS, split_number};
 use crate::rbx::given::{given, with_line_breaks};
+use crate::roblox::classes::newer_list;
 
 /// Starts the `ref` of the instance a line makes, before the line's number.
 pub(super) const LINE: &str = "line ";
@@ -68,6 +69,12 @@ impl Written {
             _ => bail!("a class and its fields follow a quoted name"),
         };
         let database = rbx_reflection_database::get().ok();
+        let known =
+            |class: &&str| database.is_none_or(|database| database.classes.contains_key(*class));
+        let newer = class
+            .filter(|class| !known(class))
+            .and_then(|_| newer_list());
+        let database = newer.or(database);
         let known =
             |class: &&str| database.is_none_or(|database| database.classes.contains_key(*class));
         let spaced = class.filter(|class| !known(class));

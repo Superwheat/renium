@@ -38,7 +38,7 @@ use crate::editor::sync::{
 };
 use crate::project::{copies, workflows};
 use crate::snapshot::export::{
-    ExportPurpose, PublishedProjectChanges, export_snapshots_with_warm_bridge,
+    ExportPurpose, MovedOnBothSides, PublishedProjectChanges, export_snapshots_with_warm_bridge,
 };
 use crate::snapshot::import::parse_services;
 use crate::studio::automation::{
@@ -1040,15 +1040,40 @@ pub(crate) fn automation_pull_operation(
 }
 
 /// Pulls into the files. A `live` session takes what the pull wrote as synced.
+/// Where both sides moved the same scripts of a store that the files lost, only
+/// that store tells that they are the same: it is put back as the last sync
+/// left it, and the pull starts again.
 pub(crate) fn pull_into_files(
     context: &automation::BoundContext,
     parameters: &Value,
     bridge: &BridgeServer,
     live: bool,
 ) -> Result<(Value, PublishedProjectChanges)> {
+    let error = match pull_once(context, parameters, bridge, live) {
+        Err(error) => error,
+        pulled => return pulled,
+    };
+    let Some(MovedOnBothSides(stores)) = error.downcast_ref() else {
+        return Err(error);
+    };
+    let synced = crate::automation::reconcile::synced_files(context, bridge)?;
+    for store in stores {
+        let held = synced.kept(store).context("The last sync kept no store")?;
+        let store = Path::new(&context.root).join(store);
+        crate::system::files::atomic_write_file(&store, &held)?;
+    }
+    pull_once(context, parameters, bridge, live)
+}
+
+fn pull_once(
+    context: &automation::BoundContext,
+    parameters: &Value,
+    bridge: &BridgeServer,
+    live: bool,
+) -> Result<(Value, PublishedProjectChanges)> {
     use crate::automation::reconcile::{
-        follow_before_pull, gone_with_their_stores, refuse_unmapped, remember_mapped,
-        stores_before, told_aside, with_edited_beside_lost,
+        follow_before_pull, gone_with_their_stores, lost_stores_moved_in, refuse_unmapped,
+        remember_mapped, stores_before, told_aside, with_edited_beside_lost,
     };
     let listed = ListedOnce::begin();
     let reading = crate::app::profile::span("pull arguments read");
@@ -1066,7 +1091,12 @@ pub(crate) fn pull_into_files(
         let apart;
         (followed, apart) = follow_before_pull(context, bridge, &synced)?;
         let gone = gone_with_their_stores(context, &synced, &parsed_services, &followed);
-        args.guard = Some(synced.guard().writing_again(gone).beside_moves(apart));
+        let mut guard = synced.guard().beside_moves(apart);
+        if gone.is_empty() {
+            let moved_in = lost_stores_moved_in(context, &synced, &parsed_services, &followed);
+            guard = guard.with_moves_in(moved_in);
+        }
+        args.guard = Some(guard.writing_again(gone));
     }
     args.pair_state = Some(crate::automation::reconcile::LastSync::with(
         synced.path.clone(),

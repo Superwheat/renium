@@ -132,7 +132,7 @@ pub(crate) use merge::*;
 pub(crate) use moved_files::{
     Chosen, Followed, InLine, Reach, files_beside_unreadable, files_that_cannot_go,
     follow_before_pull, follow_before_push, follow_moved_files, list_where_moved, locked_in_line,
-    other_file_form, place_script_files, script_file_form, with_moved,
+    lost_stores_moved_in, other_file_form, place_script_files, script_file_form, with_moved,
 };
 pub(crate) use moves_across::name_moved_as_last;
 pub(crate) use open_place::{

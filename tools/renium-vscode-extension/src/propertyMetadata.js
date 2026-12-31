@@ -78,7 +78,6 @@ function normalizeApiDump(raw) {
         MemberType: "Property",
         Security: safeObject(member.Security),
         Scriptability: typeof member.Scriptability === "string" ? member.Scriptability : undefined,
-        SourceKind: "api-dump",
         ValueType: { Name: valueTypeName, Category: valueTypeCategory },
         DataType: rbxDomDataTypeFromApiDumpValueType(valueTypeName, valueTypeCategory),
         Category: typeof member.Category === "string" ? member.Category : undefined,

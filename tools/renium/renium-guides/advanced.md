@@ -38,7 +38,7 @@ Without a window:
 - It keeps no undo history, so `ChangeHistoryService:Undo()` takes nothing back. `rbx rev` takes back pushes as always, and `rbx ps -s SERVICE --replace-studio` puts a service in Studio back to what the files have.
 - Commands of Studio's window (its menus, layout, publishing with Studio's login) say that there is none.
 - `rbx cfg set studioHeadlessTurns true` opens the further Studios of [`rbx turn --copy`](links.md) without a window, so more of them fit. `rbx perf` measures no frames there: `rbx turn NAME 5 WHY --copy --window` waits for one with a window.
-- It installs without administrator rights, and `rbx` finds it there, beside `rbx` or in `renium-engine`; `rbx cfg set studioHeadlessProgram PATH` names another place.
+- It installs without administrator rights, and `rbx` finds it there, beside `rbx`, in `renium-engine` or on the PATH; `rbx cfg set studioHeadlessProgram PATH` names another place.
 - The user signs in once with `renium-headless --sign-in` in a terminal, best through the browser: a code can sign the account out on other computers. On Windows and Linux a sign-in of Renium Studio serves as well.
 - Its first start fetches Roblox Studio where no installed one fits, which takes a few minutes.
 

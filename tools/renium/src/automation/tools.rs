@@ -1893,6 +1893,18 @@ impl<'a> ScriptMapping<'a> {
         file.cloned()
     }
 
+    /// Whether the files alone tell of a module at an instance path.
+    pub(super) fn has_module_at(&self, path: &str) -> bool {
+        let filed = self.filed_at(path).unwrap_or_default();
+        filed.iter().filter(|filed| filed.same).any(|filed| {
+            let name = Path::new(&filed.file)
+                .file_name()
+                .and_then(|name| name.to_str());
+            name.and_then(|name| infer_source_script(name, self.naming()))
+                .is_some_and(|(class, ..)| class == "ModuleScript")
+        })
+    }
+
     /// The script files whose names could be those of an instance path.
     fn filed_at(&self, requested: &str) -> anyhow::Result<Vec<Filed>> {
         let requested = requested.strip_prefix("game.").unwrap_or(requested);
@@ -3765,6 +3777,15 @@ mod tests {
         assert_eq!(twin, "src/ReplicatedStorage/Twin.luau");
         assert_eq!(mapping.first_file("ReplicatedStorage.Lib.Main"), None);
         assert_eq!(mapping.first_file("CorePackages.Shop"), None);
+        for (named, is_module) in [
+            ("ReplicatedStorage.Shop", true),
+            ("ReplicatedStorage.Lib.Util", true),
+            ("ReplicatedStorage.One", true),
+            ("ServerScriptService.Main", false),
+            ("ReplicatedStorage.Lib.Bank", false),
+        ] {
+            assert_eq!(mapping.has_module_at(named), is_module, "{named}");
+        }
         assert!(mapping.built.get().is_none(), "The names were enough");
         let path = mapping.instance_path(&root.join("lib/Util.luau"));
         let path = path.map_err(|error| error.0.m).unwrap();

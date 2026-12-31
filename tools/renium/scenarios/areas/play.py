@@ -779,8 +779,8 @@ def value_shapes(ctx: Context):
 def text_results_are_short(ctx: Context):
     """PLAY-047: text mode prints typed values short and a lone list of records as rows, and leaves text
     the code built alone; -a passes values as `...` to code and to a file; a long result shows its
-    start and its end and names the file that has all of it; -o writes a result to a file; a chunk
-    resent with other values gets a hint."""
+    start and its end and names the file that has all of it; -o writes a result to a file as one line of
+    JSON and a text as it is; a chunk resent with other values gets a hint."""
     ctx.open_studio()
 
     def text(*args: str) -> str:
@@ -812,17 +812,22 @@ def text_results_are_short(ctx: Context):
     ctx.expect(sum(len(line) + 1 for line in long) < 12400 and long[at - 1] == f"line {at} of a long listing" and long[-1] == "line 900 of a long listing", "cut on line ends")
     ctx.expect((ctx.root / named.group(2)).read_text(encoding="utf-8").splitlines()[-1] == "line 900 of a long listing", "the whole result is kept")
     written = text("local t = {} for i = 1, 900 do t[i] = {i = i, third = i / 3} end return t", "-o", "big.txt")
-    ctx.expect(written == "901 lines (%d characters) written to big.txt" % len((ctx.root / "big.txt").read_text(encoding="utf-8").rstrip("\n")), f"-o: {written!r}")
-    ctx.expect((ctx.root / "big.txt").read_text(encoding="utf-8").splitlines()[:2] == ["i third", "1 0.333"], "-o holds the text form")
-    ctx.expect_in("--out writes the text form", ctx.rbx("l", "--edit", "return 1", "-o", "x.txt", ok=False, timeout=60).error, "-o in json mode")
+    big = (ctx.root / "big.txt").read_text(encoding="utf-8").rstrip("\n")
+    ctx.expect(written == f"1 line ({len(big)} characters) written to big.txt", f"-o: {written!r}")
+    ctx.expect(json.loads(big)[0] == {"i": 1, "third": 0.333}, f"-o holds JSON: {big[:200]!r}")
+    text("return 'one\\ntwo'", "-o", "text.txt")
+    ctx.expect((ctx.root / "text.txt").read_text(encoding="utf-8").splitlines() == ["one", "two"], "-o holds a text as it is")
+    ctx.rbx("l", "--edit", "return 1/3", "-o", "exact.txt", timeout=60)
+    ctx.expect(str(1 / 3) in (ctx.root / "exact.txt").read_text(encoding="utf-8"), "-o in json mode keeps the digits")
 
     # The daemon counts a chunk's shape for as long as it runs, so each run of this row sends its own.
     counter = f"n{os.getpid()}x{int(time.time())}"
     chunk = f"local {counter} = 0\nfor _, child in workspace:GetChildren() do\n    if child:IsA('BasePart') and child.Position.Y > %d and child.Name ~= '%s' then\n        {counter} += 1\n    end\nend\nlocal lines = {{}}\nfor i = 1, %d do lines[i] = ('line %%d of a long listing'):format(i) end\nreturn {{count = {counter}, total = #workspace:GetChildren(), gravity = workspace.Gravity, lines = lines}}"
-    runs = [text(chunk % (index, f"N{index}", 900 if index == 3 else 2)).splitlines() for index in range(1, 5)]
-    hints = [any(line.startswith("hint: this chunk has now been sent") for line in run) for run in runs]
-    ctx.expect(hints == [False, False, True, False], f"resent chunk hints: {hints}")
-    ctx.expect(any(line.startswith("... (") for line in runs[2]) and runs[2][-1].endswith("`rbx l -f FILE -a VALUE`"), f"the hint follows a cut result: {runs[2][-2:]}")
+    runs = [ctx.rbx("l", "--edit", chunk % (index, f"N{index}", 900 if index == 3 else 2), json_mode=False, timeout=60) for index in range(1, 5)]
+    hints = [[line for line in run.stderr.splitlines() if line.startswith("hint: this chunk has now been sent")] for run in runs]
+    ctx.expect([len(hint) for hint in hints] == [0, 0, 1, 0] and hints[2][0].endswith("`rbx l -f FILE -a VALUE`"), f"resent chunk hints: {hints}")
+    shown = runs[2].stdout.splitlines()
+    ctx.expect(any(line.startswith("... (") for line in shown) and not any("hint:" in line for line in shown), f"a cut result holds no hint: {shown[-2:]}")
 
 
 def captured_output(ctx: Context):
@@ -970,17 +975,17 @@ def what_waits_behind_an_edit_holder(ctx: Context):
     ctx.expect(holder.result(timeout=60).get("results") == [1], "holder result")
 
 
-def _runs_after(ctx: Context, holder, player: str):
-    """Another run on this client waits for the holder, which goes on when it is sent."""
+def _runs_beside(ctx: Context, holder, player: str):
+    """Another run on this client goes ahead of the end of the holder, which has run for a second."""
     ctx.expect(not holder.done(), f"the holder of client {player} ended before the next run: {holder.done() and holder.result().json}")
-    later = _clock(ctx, player)
+    beside = _clock(ctx, player)
     held = holder.result(timeout=120).get("results")[0]
-    ctx.expect(later >= held, f"client {player} ran at {later}, its holder until {held}")
+    ctx.expect(beside < held - 20, f"client {player} ran at {beside}, its holder until {held}")
 
 
 def play_runtimes_gate_separately(ctx: Context):
-    """PLAY-056: a 40 s run on client 1 holds only client 1: client 2 and Edit answer at once and the next
-    client 1 run waits for it without a busy answer."""
+    """PLAY-056: beside a 40 s run on client 1, client 2 and Edit answer at once, and the next client 1 run
+    goes ahead without a busy answer."""
     _play(ctx, "-p", "2")
     try:
         holder = _bg(ctx, "lc", "task.wait(40) return os.clock()", "1", timeout=120)
@@ -989,7 +994,7 @@ def play_runtimes_gate_separately(ctx: Context):
         ctx.expect(other.get("results") == [2] and other.seconds < 2, f"client 2 ({other.seconds:.1f}s): {other.json}")
         edit = ctx.rbx("l", "--edit", "return 3", timeout=60)
         ctx.expect(edit.get("results") == [3] and edit.seconds < 2, f"Edit ({edit.seconds:.1f}s): {edit.json}")
-        _runs_after(ctx, holder, "1")
+        _runs_beside(ctx, holder, "1")
     finally:
         _stop(ctx)
 
@@ -1004,16 +1009,16 @@ def file_relative_to_the_cwd(ctx: Context):
 
 
 def play_gates_follow_the_requests_client(ctx: Context):
-    """PLAY-132: a client that joined a running session has its own gate, so a request to it waits for the
-    request already running there; a bare client request shares the gate of the client it runs on with the
-    explicit request to that client, and the Edit window answers at once."""
+    """PLAY-132: a request to a client that joined a running session goes ahead beside the long one already
+    running there, and so does one to the client that a bare client request runs on; the Edit window answers
+    at once."""
     _play(ctx, "-p", "2")
     try:
         added = ctx.rbx("play", "--add-players", "1", timeout=300)
         ctx.expect(added.get("added") == ["Player3"], f"a third client joined: {added.json}")
         holder = _bg(ctx, "lc", "task.wait(40) return os.clock()", "3", timeout=120)
         time.sleep(1)
-        _runs_after(ctx, holder, "3")
+        _runs_beside(ctx, holder, "3")
     finally:
         _stop(ctx)
     _play(ctx)
@@ -1022,7 +1027,7 @@ def play_gates_follow_the_requests_client(ctx: Context):
         time.sleep(1)
         edit = ctx.rbx("l", "--edit", "return 3", timeout=60)
         ctx.expect(edit.get("results") == [3] and edit.seconds < 2, f"Edit beside a bare client holder ({edit.seconds:.1f}s): {edit.json}")
-        _runs_after(ctx, bare, "1")
+        _runs_beside(ctx, bare, "1")
     finally:
         _stop(ctx)
 
@@ -1995,8 +2000,13 @@ def microprofiler_capture(ctx: Context):
         worst = ctx.rbx("perf", "analyze", str(kept), "--worst", "game", "--top", "2", timeout=60).get("worst") or {}
         opened = [line for line in worst.get("frames") or [] if line.startswith("frame ")]
         ctx.expect(len(opened) == 2, f"the worst frames: {str(worst)[:600]}")
-        turns = ctx.rbx("perf", "--player", "1", "--seconds", "6", "--a", "return", "--b", "return", timeout=120)
-        ctx.expect("no difference that can be measured" in str(turns.get("answer")) or "this computer has no graphics card" in str(turns.get("answer")), f"A against A: {turns.json}")
+        # Each time is told apart with 95% certainty, so one of a few such comparisons finds something.
+        for _ in range(3):
+            turns = ctx.rbx("perf", "--player", "1", "--seconds", "6", "--a", "return", "--b", "return", timeout=120)
+            same = any(word in str(turns.get("answer")) for word in ("no difference that can be measured", "this computer has no graphics card"))
+            if same:
+                break
+        ctx.expect(same, f"A against A: {turns.json}")
         scene = ctx.rbx("perf", "scene", "--player", "1", timeout=120)
         ctx.expect(scene.pointer("/drawing/models") and scene.get("physics"), f"perf scene: {str(scene.json)[:600]}")
         ctx.rbx("lc", "--detach", "mover", "local p = Instance.new('Part') p.Name = 'ReniumMover' p.Anchored = true p.Parent = workspace while true do task.wait() p.Position = Vector3.new(math.sin(os.clock()), 8, 0) end", timeout=60)

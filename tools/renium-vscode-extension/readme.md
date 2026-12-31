@@ -59,5 +59,5 @@ Press F5 in VS Code for an Extension Development Host, and edit `src/`, not the
 generated `out/`. [Build from source](../renium/README.md#build-from-source) in the
 CLI guide bundles the CLI, extension and plugin under `dist/`. Public releases omit
 `-LocalBuild` and need a clean checkout, the license and a registered publisher.
-Builds use checked-in Studio metadata and icons; `npm run refresh-studio-assets`
-refreshes them from Studio's headless API export, so review the diff it produces.
+Builds use checked-in Studio metadata and icons; `tools/renew-classes.sh FOLDER`
+renews the metadata from the Studio in that folder, so review the diff it produces.

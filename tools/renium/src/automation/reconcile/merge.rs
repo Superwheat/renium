@@ -887,8 +887,9 @@ pub(crate) fn changed_script_source_ids(
                 .get(instance.settings_id.as_str())
                 .and_then(|index| baseline_paths[*index].as_ref())
                 .and_then(|path| script_entry(baseline_entries, path));
-            let observed_entry = script_entry(observed_entries, &observed_path);
-            (!entries_equivalent(&observed_path, baseline_entry, observed_entry))
+            // A script whose file is gone is removed, not edited.
+            let observed_entry = script_entry(observed_entries, &observed_path)?;
+            (!entries_equivalent(&observed_path, baseline_entry, Some(observed_entry)))
                 .then(|| instance.settings_id.clone())
         })
         .collect())

@@ -246,10 +246,19 @@ void Film::Draw(ID3D11DeviceContext* context, ID3D11Texture2D* back, std::int64_
     one.stage.store(Pending::kDrawn, std::memory_order_release);
 }
 
+// Pictures that Windows mixes with what is under them, as those of Studio's own
+// title bar, name no window.
+bool IsOf(const DXGI_SWAP_CHAIN_DESC& drawn, HWND window, bool whole) {
+    if (drawn.OutputWindow || !whole) return drawn.OutputWindow == window;
+    RECT room{};
+    return GetClientRect(window, &room) && room.right == static_cast<LONG>(drawn.BufferDesc.Width) &&
+        room.bottom == static_cast<LONG>(drawn.BufferDesc.Height);
+}
+
 void Film::Present(IDXGISwapChain* chain) {
     DXGI_SWAP_CHAIN_DESC desc{};
     const HWND window = reinterpret_cast<HWND>(shared.header->window.load(std::memory_order_relaxed));
-    if (FAILED(chain->GetDesc(&desc)) || desc.OutputWindow != window) return;
+    if (FAILED(chain->GetDesc(&desc)) || !IsOf(desc, window, whole)) return;
     Com<ID3D11Texture2D> back;
     Com<ID3D11Device> on;
     Com<ID3D11DeviceContext> context;

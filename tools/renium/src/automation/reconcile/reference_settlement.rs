@@ -1011,7 +1011,8 @@ pub(super) fn settle_references_between_stores(
 /// that of the last sync or of Studio, where one of these leads to something,
 /// and to the target where the files know its id. Where none does, the target
 /// moved in the files too and is found by the id it has on that side. A target
-/// in a store that is no part of the merge stands where that is `beside` it.
+/// in a store that is no part of the merge stands where that is `beside` it,
+/// and one that came into the store of the reference has no path.
 pub(super) fn refer_to_where_it_stands(
     sides: &SnapshotSides<'_>,
     merged: &mut PathMap<SnapshotEntry>,
@@ -1054,6 +1055,12 @@ pub(super) fn refer_to_where_it_stands(
                 Ok::<_, anyhow::Error>(there.is_some_and(|there| id.is_none_or(|id| id == there)))
             };
             if leads(&named.held)? {
+                continue;
+            }
+            if let (Some(id), Some(SnapshotEntry::File(store))) = (id, merged.get(&path))
+                && SettingsBytecode::held_rows(store)?.1.contains_key(id)
+            {
+                leading.push((PATH.map(|key| (key, None)), named));
                 continue;
             }
             let mut place = None;

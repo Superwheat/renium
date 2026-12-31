@@ -17,6 +17,9 @@ pub(super) mod studio_action;
 #[path = "macos_history.rs"]
 mod history;
 
+#[path = "macos_drawn.rs"]
+mod drawn;
+pub(in super::super) use drawn::platform_studio_drawn;
 #[path = "macos_property_batch.rs"]
 mod batch;
 pub(crate) use batch::NativePropertyBatch;

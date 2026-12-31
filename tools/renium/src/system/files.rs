@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock, PoisonError, RwLock};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result, bail};
@@ -94,6 +94,19 @@ pub(crate) fn unless_gone<T>(read: io::Result<T>) -> io::Result<Option<T>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         read => read.map(Some),
     }
+}
+
+/// When a program of an installation came here. The Nix store gives every file
+/// the same date, the first second of 1970, so there it is when it was put there.
+pub(crate) fn came_at(file: &fs::Metadata) -> io::Result<SystemTime> {
+    let written = file.modified()?;
+    #[cfg(unix)]
+    if written < SystemTime::UNIX_EPOCH + Duration::from_secs(24 * 60 * 60) {
+        use std::os::unix::fs::MetadataExt;
+        let (seconds, rest) = (file.ctime().max(0) as u64, file.ctime_nsec() as u32);
+        return Ok(SystemTime::UNIX_EPOCH + Duration::new(seconds, rest));
+    }
+    Ok(written)
 }
 
 /// Whether nothing is at `path`, also at a second look (`still_gone`).
