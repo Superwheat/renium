@@ -543,13 +543,13 @@
           "type": "boolean",
           "default": false,
           "scope": "resource",
-          "description": "Open places in Studio without a window. Shared with rbx cfg set studioHeadless true. Needs Headless Studio."
+          "description": "Open places in Studio without a window. Shared with rbx cfg set studioHeadless true. Needs Rodium."
         },
         "renium.studioHeadlessTurns": {
           "type": "boolean",
           "default": false,
           "scope": "application",
-          "description": "Open the further Studios of rbx turn --copy without a window. Shared with rbx cfg set studioHeadlessTurns true --scope user. Needs Headless Studio."
+          "description": "Open the further Studios of rbx turn --copy without a window. Shared with rbx cfg set studioHeadlessTurns true --scope user. Needs Rodium."
         },
         "renium.studioProgram": {
           "type": "string",
@@ -561,7 +561,7 @@
           "type": "string",
           "default": "",
           "scope": "application",
-          "description": "Path of the renium-headless program where it is not beside Renium. Shared with rbx cfg set studioHeadlessProgram PATH --scope user."
+          "description": "Path of the rodium program where it is not beside Renium. Shared with rbx cfg set studioHeadlessProgram PATH --scope user."
         },
         "renium.cliPath": {
           "type": "string",
