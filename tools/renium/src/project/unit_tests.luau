@@ -32,26 +32,28 @@ local function library(name, members)
 		end,
 	})
 end
+local function shown(number, digits)
+	if number ~= number then
+		return "NAN"
+	elseif math.abs(number) == math.huge then
+		return if number > 0 then "INF" else "-INF"
+	end
+	return string.format(digits or "%.9g", number)
+end
 local function valueType(name, fields, parts)
 	parts = parts or {}
 	local meta = parts.operators or {}
 	meta.__type = name
 	function meta.__index(self, key)
-		-- Roblox keeps the old names of some members, such as `cf.lookVector`.
-		local proper = if parts.hasOldNames and rawType(key) == "string"
-			then if key == "p" then "Position" else (string.gsub(key, "^%l", string.upper))
-			else key
-		local method = parts.methods and parts.methods[proper]
+		local method = parts.methods and parts.methods[key]
 		if method then
 			return method
-		elseif parts.getters and parts.getters[proper] then
-			return parts.getters[proper](self)
-		elseif proper ~= key and rawget(self, proper) ~= nil then
-			return rawget(self, proper)
+		elseif parts.getters and parts.getters[key] then
+			return parts.getters[key](self)
 		end
 		error(
 			if rawType(key) == "string"
-				then `{key} is not a valid member of {name}`
+				then `{key} is not a valid member of {if name == "EnumItem" then `"{self}"` else name}`
 				else `invalid argument #2 (string expected, got {typeof(key)})`,
 			2
 		)
@@ -69,14 +71,6 @@ local function valueType(name, fields, parts)
 			end
 		end
 		return true
-	end
-	local function shown(number)
-		if number ~= number then
-			return "NAN"
-		elseif math.abs(number) == math.huge then
-			return if number > 0 then "INF" else "-INF"
-		end
-		return string.format(parts.digits or "%.9g", number)
 	end
 	function meta.__tostring(self)
 		if parts.show then
@@ -99,7 +93,45 @@ local function valueType(name, fields, parts)
 		end
 		return table.freeze(setmetatable(made, meta))
 	end
-	return make, meta
+	return make
+end
+-- A kind that Renium's side holds, and here what is rarely asked of it.
+local function heldType(name, fields, parts)
+	local methods = parts.methods or {}
+	local isField = {}
+	for _, field in fields do
+		isField[field] = true
+	end
+	local function absent(key)
+		return if name == "UDim" then `'{key}' is not a valid member of UDim` else `{key} is not a valid member of {name}`
+	end
+	local function rare(self, key)
+		if rawType(key) ~= "string" then
+			error(`invalid argument #2 (string expected, got {typeof(key)})`, 3)
+		end
+		-- Roblox keeps the old names of some members, such as `cf.lookVector`.
+		local proper = if parts.hasOldNames then (string.gsub(key, "^%l", string.upper)) else key
+		if methods[proper] then
+			return methods[proper]
+		elseif proper ~= key and isField[proper] then
+			return self[proper]
+		end
+		error(absent(key), 3)
+	end
+	host.kind(name, {
+		__type = name,
+		__newindex = function(_, key)
+			error(if isField[key] then `{key} member of {name} is read-only and cannot be assigned to` else absent(key), 2)
+		end,
+		__tostring = parts.show or function(self)
+			local texts = {}
+			for index, field in fields do
+				texts[index] = shown(self[field], parts.digits)
+			end
+			return table.concat(texts, ", ")
+		end,
+	}, rare, methods)
+	return host.make[name]
 end
 
 local enums = {}
@@ -176,30 +208,18 @@ local vectorMembers = {
 		return vector.magnitude(one - other) <= (off or 1e-5)
 	end,
 }
-host.vectors({
-	__index = function(value, name)
-		if rawType(name) ~= "string" then
-			error(`invalid argument #2 (string expected, got {typeof(name)})`, 2)
-		end
-		local proper = string.gsub(name, "^%l", string.upper)
-		-- By a name in a variable, an axis is asked for here too.
-		if proper == "X" then
-			return value.x
-		elseif proper == "Y" then
-			return value.y
-		elseif proper == "Z" then
-			return value.z
-		elseif proper == "Magnitude" then
-			return vector.magnitude(value)
-		elseif proper == "Unit" then
-			return vector.normalize(value)
-		end
-		return vectorMembers[proper] or error(`{name} is not a valid member of Vector3`, 2)
-	end,
+vectorMembers.IsClose = vectorMembers.FuzzyEq
+host.kind("Vector3", {
+	__type = "Vector3",
 	__newindex = function(_, name)
 		error(`{name} cannot be assigned to`, 2)
 	end,
-})
+}, function(_, name)
+	if rawType(name) ~= "string" then
+		error(`invalid argument #2 (string expected, got {typeof(name)})`, 3)
+	end
+	return vectorMembers[(string.gsub(name, "^%l", string.upper))] or error(`{name} is not a valid member of Vector3`, 3)
+end, vectorMembers)
 local sidesByName = {
 	Right = vector.create(1, 0, 0),
 	Top = vector.create(0, 1, 0),
@@ -222,7 +242,7 @@ Vector3 = library("Vector3", {
 	min = vector.min,
 	max = vector.max,
 	new = function(x, y, z)
-		return vector.create(x or 0, y or 0, z or 0)
+		return vector.create(tonumber(x) or 0, tonumber(y) or 0, tonumber(z) or 0)
 	end,
 	zero = vector.zero,
 	one = vector.one,
@@ -231,35 +251,24 @@ Vector3 = library("Vector3", {
 	zAxis = vector.create(0, 0, 1),
 })
 
-local makeVector2
-local function each2(one, other, operate)
-	local a = if rawType(one) == "number" then { X = one, Y = one } else one
-	local b = if rawType(other) == "number" then { X = other, Y = other } else other
-	return makeVector2(operate(a.X, b.X), operate(a.Y, b.Y))
-end
 local function onEach2(operate)
 	return function(one, other)
-		return each2(one, other or one, operate)
+		return Vector2.new(operate(one.X, other and other.X), operate(one.Y, other and other.Y))
 	end
 end
-makeVector2 = valueType("Vector2", { "X", "Y" }, {
-	defaults = { X = 0, Y = 0 },
+local function most2(operate)
+	return function(...)
+		local x, y = (...).X, (...).Y
+		for index = 2, select("#", ...) do
+			local other = select(index, ...)
+			x, y = operate(x, other.X), operate(y, other.Y)
+		end
+		return Vector2.new(x, y)
+	end
+end
+local makeVector2 = heldType("Vector2", { "X", "Y" }, {
 	hasOldNames = true,
-	getters = {
-		Magnitude = function(self)
-			return math.sqrt(self.X ^ 2 + self.Y ^ 2)
-		end,
-		Unit = function(self)
-			return self / self.Magnitude
-		end,
-	},
 	methods = {
-		Dot = function(self, other)
-			return self.X * other.X + self.Y * other.Y
-		end,
-		Cross = function(self, other)
-			return self.X * other.Y - self.Y * other.X
-		end,
 		Angle = function(self, other, isSigned)
 			local angle = math.atan2(self:Cross(other), self:Dot(other))
 			return if isSigned then angle else math.abs(angle)
@@ -272,47 +281,14 @@ makeVector2 = valueType("Vector2", { "X", "Y" }, {
 		Ceil = onEach2(math.ceil),
 		Floor = onEach2(math.floor),
 		Sign = onEach2(math.sign),
-		Max = onEach2(math.max),
-		Min = onEach2(math.min),
-		Lerp = function(self, other, share)
-			return self + (other - self) * share
-		end,
-	},
-	operators = {
-		__add = function(one, other)
-			return each2(one, other, function(a, b)
-				return a + b
-			end)
-		end,
-		__sub = function(one, other)
-			return each2(one, other, function(a, b)
-				return a - b
-			end)
-		end,
-		__mul = function(one, other)
-			return each2(one, other, function(a, b)
-				return a * b
-			end)
-		end,
-		__div = function(one, other)
-			return each2(one, other, function(a, b)
-				return a / b
-			end)
-		end,
-		__idiv = function(one, other)
-			return each2(one, other, function(a, b)
-				return a // b
-			end)
-		end,
-		__unm = function(one)
-			return makeVector2(-one.X, -one.Y)
-		end,
+		Max = most2(math.max),
+		Min = most2(math.min),
 	},
 })
 Vector2 = library("Vector2", {
 	new = makeVector2,
-	min = onEach2(math.min),
-	max = onEach2(math.max),
+	min = most2(math.min),
+	max = most2(math.max),
 	zero = makeVector2(0, 0),
 	one = makeVector2(1, 1),
 	xAxis = makeVector2(1, 0),
@@ -322,19 +298,10 @@ Vector2 = library("Vector2", {
 local function byte(share)
 	return math.clamp(math.round(share * 255), 0, 255)
 end
-local makeColor
-makeColor = valueType("Color3", { "R", "G", "B" }, {
+local makeColor = heldType("Color3", { "R", "G", "B" }, {
 	digits = "%.6g",
-	defaults = { R = 0, G = 0, B = 0 },
 	hasOldNames = true,
 	methods = {
-		Lerp = function(self, other, share)
-			return makeColor(
-				self.R + (other.R - self.R) * share,
-				self.G + (other.G - self.G) * share,
-				self.B + (other.B - self.B) * share
-			)
-		end,
 		ToHex = function(self)
 			return string.format("%02x%02x%02x", byte(self.R), byte(self.G), byte(self.B))
 		end,
@@ -359,9 +326,7 @@ Color3 = library("Color3", {
 	toHSV = function(color)
 		return color:ToHSV()
 	end,
-	fromRGB = function(r, g, b)
-		return makeColor((r or 0) / 255, (g or 0) / 255, (b or 0) / 255)
-	end,
+	fromRGB = host.make.fromRGB,
 	fromHex = function(text)
 		local digits = string.match(text, "^#?(%x+)$") or ""
 		if #digits == 3 then
@@ -382,66 +347,26 @@ Color3 = library("Color3", {
 	end,
 })
 
-local makeUDim
-makeUDim = valueType("UDim", { "Scale", "Offset" }, {
-	defaults = { Scale = 0, Offset = 0 },
-	operators = {
-		__add = function(one, other)
-			return makeUDim(one.Scale + other.Scale, one.Offset + other.Offset)
-		end,
-		__sub = function(one, other)
-			return makeUDim(one.Scale - other.Scale, one.Offset - other.Offset)
-		end,
-	},
-})
+local makeUDim = heldType("UDim", { "Scale", "Offset" }, {})
 UDim = library("UDim", { new = makeUDim })
 local makeUDim2
-makeUDim2 = valueType("UDim2", { "X", "Y" }, {
+makeUDim2 = heldType("UDim2", { "X", "Y" }, {
 	show = function(self)
 		return `\{{self.X}}, \{{self.Y}}`
 	end,
-	getters = {
-		Width = function(self)
-			return self.X
-		end,
-		Height = function(self)
-			return self.Y
-		end,
-	},
 	methods = {
 		Lerp = function(self, other, share)
 			local function between(one, two)
 				return makeUDim(
 					one.Scale + (two.Scale - one.Scale) * share,
-					one.Offset + (two.Offset - one.Offset) * share
+					math.round(one.Offset + (two.Offset - one.Offset) * share)
 				)
 			end
 			return makeUDim2(between(self.X, other.X), between(self.Y, other.Y))
 		end,
 	},
-	operators = {
-		__add = function(one, other)
-			return makeUDim2(one.X + other.X, one.Y + other.Y)
-		end,
-		__sub = function(one, other)
-			return makeUDim2(one.X - other.X, one.Y - other.Y)
-		end,
-	},
 })
-UDim2 = library("UDim2", {
-	new = function(a, b, c, d)
-		if typeof(a) == "UDim" then
-			return makeUDim2(a, b)
-		end
-		return makeUDim2(makeUDim(a, b), makeUDim(c, d))
-	end,
-	fromScale = function(x, y)
-		return makeUDim2(makeUDim(x, 0), makeUDim(y, 0))
-	end,
-	fromOffset = function(x, y)
-		return makeUDim2(makeUDim(0, x), makeUDim(0, y))
-	end,
-})
+UDim2 = library("UDim2", { new = makeUDim2, fromScale = host.make.fromScale, fromOffset = host.make.fromOffset })
 
 local makeRect = valueType("Rect", { "Min", "Max" }, {
 	getters = {
@@ -462,78 +387,19 @@ Rect = library("Rect", {
 	end,
 })
 
-local makeFrame
-local turns = { "R00", "R01", "R02", "R10", "R11", "R12", "R20", "R21", "R22" }
-local function turned(frame, value)
-	return vector.create(
-		frame.R00 * value.x + frame.R01 * value.y + frame.R02 * value.z,
-		frame.R10 * value.x + frame.R11 * value.y + frame.R12 * value.z,
-		frame.R20 * value.x + frame.R21 * value.y + frame.R22 * value.z
-	)
-end
-local function place(frame)
-	return vector.create(frame.X, frame.Y, frame.Z)
-end
-local function framed(at, right, up, back)
-	return makeFrame(at.x, at.y, at.z, right.x, up.x, back.x, right.y, up.y, back.y, right.z, up.z, back.z)
-end
-local function sides(frame)
-	return vector.create(frame.R00, frame.R10, frame.R20),
-		vector.create(frame.R01, frame.R11, frame.R21),
-		vector.create(frame.R02, frame.R12, frame.R22)
-end
+local makeFrame = host.make.CFrame
 local frameMethods = {}
-function frameMethods.Inverse(frame)
-	local right, up, back = sides(frame)
-	local at = -place(frame)
-	return makeFrame(
-		vector.dot(right, at),
-		vector.dot(up, at),
-		vector.dot(back, at),
-		right.x,
-		right.y,
-		right.z,
-		up.x,
-		up.y,
-		up.z,
-		back.x,
-		back.y,
-		back.z
-	)
+function frameMethods.Components(frame)
+	return frame:GetComponents()
 end
-function frameMethods.ToWorldSpace(frame, other)
-	return frame * other
-end
-function frameMethods.ToObjectSpace(frame, other)
-	return frame:Inverse() * other
-end
-function frameMethods.PointToWorldSpace(frame, point)
-	return frame * point
-end
-function frameMethods.PointToObjectSpace(frame, point)
-	return frame:Inverse() * point
-end
-function frameMethods.VectorToWorldSpace(frame, value)
-	return turned(frame, value)
-end
-function frameMethods.VectorToObjectSpace(frame, value)
-	return turned(frame:Inverse(), value)
-end
-function frameMethods.GetComponents(frame)
-	local parts = { frame.X, frame.Y, frame.Z }
-	for _, name in turns do
-		table.insert(parts, frame[name])
-	end
-	return table.unpack(parts)
-end
-frameMethods.Components = frameMethods.GetComponents
 -- A rotation is the product of one about each axis, in the order of the
 -- letters of `Enum.RotationOrder`.
 local function anglesOf(frame, order)
 	local names = string.split(if order then order.Name else "XYZ", "")
 	local a, b, c = string.byte(names[1]) - 88, string.byte(names[2]) - 88, string.byte(names[3]) - 88
+	local parts = { frame:GetComponents() }
 	local function at(row, column)
-		return frame[`R{row}{column}`]
+		return parts[4 + row * 3 + column]
 	end
 	local way = if (b - a) % 3 == 1 then 1 else -1
 	local angles = {}
@@ -558,16 +424,16 @@ end
 frameMethods.ToOrientation = frameMethods.ToEulerAnglesYXZ
 -- The rotation as x, y, z and w of a quaternion, from its largest part.
 local function quaternionOf(frame)
-	local x, y, z = frame.R00, frame.R11, frame.R22
+	local _, _, _, r00, r01, r02, r10, r11, r12, r20, r21, r22 = frame:GetComponents()
 	local parts
-	if x + y + z > 0 then
-		parts = { frame.R21 - frame.R12, frame.R02 - frame.R20, frame.R10 - frame.R01, 1 + x + y + z }
-	elseif x >= y and x >= z then
-		parts = { 1 + x - y - z, frame.R01 + frame.R10, frame.R02 + frame.R20, frame.R21 - frame.R12 }
-	elseif y >= z then
-		parts = { frame.R01 + frame.R10, 1 + y - x - z, frame.R12 + frame.R21, frame.R02 - frame.R20 }
+	if r00 + r11 + r22 > 0 then
+		parts = { r21 - r12, r02 - r20, r10 - r01, 1 + r00 + r11 + r22 }
+	elseif r00 >= r11 and r00 >= r22 then
+		parts = { 1 + r00 - r11 - r22, r01 + r10, r02 + r20, r21 - r12 }
+	elseif r11 >= r22 then
+		parts = { r01 + r10, 1 + r11 - r00 - r22, r12 + r21, r02 - r20 }
 	else
-		parts = { frame.R02 + frame.R20, frame.R12 + frame.R21, 1 + z - x - y, frame.R10 - frame.R01 }
+		parts = { r02 + r20, r12 + r21, 1 + r22 - r00 - r11, r10 - r01 }
 	end
 	local size = math.sqrt(parts[1] ^ 2 + parts[2] ^ 2 + parts[3] ^ 2 + parts[4] ^ 2)
 	size = if parts[4] < 0 then -size else size
@@ -585,177 +451,58 @@ function frameMethods.AngleBetween(frame, other)
 	return (select(2, (frame:Inverse() * other):ToAxisAngle()))
 end
 function frameMethods.Lerp(frame, goal, share)
-	local at = place(frame) + (place(goal) - place(frame)) * share
+	local at = frame.Position:Lerp(goal.Position, share)
 	local axis, angle = (frame:Inverse() * goal):ToAxisAngle()
-	return framed(at, sides(frame * CFrame.fromAxisAngle(axis, angle * share)))
+	return frame.Rotation * CFrame.fromAxisAngle(axis, angle * share) + at
 end
 function frameMethods.Orthonormalize(frame)
-	local right, up = sides(frame)
-	right = vector.normalize(right)
-	local back = vector.normalize(vector.cross(right, up))
-	return framed(place(frame), right, vector.cross(back, right), back)
+	local right = vector.normalize(frame.XVector)
+	local back = vector.normalize(vector.cross(right, frame.YVector))
+	return CFrame.fromMatrix(frame.Position, right, vector.cross(back, right), back)
 end
 function frameMethods.FuzzyEq(frame, other, off)
 	off = off or 1e-5
-	for _, name in { "X", "Y", "Z", table.unpack(turns) } do
-		if math.abs(frame[name] - other[name]) > off then
+	local parts = { other:GetComponents() }
+	for index, part in { frame:GetComponents() } do
+		if math.abs(part - parts[index]) > off then
 			return false
 		end
 	end
 	return true
 end
-local _, frameMeta = valueType("CFrame", { "X", "Y", "Z", table.unpack(turns) }, {
+heldType("CFrame", { "X", "Y", "Z", "Position", "Rotation", "LookVector", "RightVector", "UpVector" }, {
 	methods = frameMethods,
 	hasOldNames = true,
-	getters = {
-		XVector = function(frame)
-			return (sides(frame))
-		end,
-		YVector = function(frame)
-			return (select(2, sides(frame)))
-		end,
-		ZVector = function(frame)
-			return (select(3, sides(frame)))
-		end,
-		Position = place,
-		Rotation = function(frame)
-			return frame - place(frame)
-		end,
-		RightVector = function(frame)
-			return (sides(frame))
-		end,
-		UpVector = function(frame)
-			return (select(2, sides(frame)))
-		end,
-		LookVector = function(frame)
-			return -select(3, sides(frame))
-		end,
-	},
-	operators = {
-		__mul = function(one, other)
-			if rawType(other) == "vector" then
-				return place(one) + turned(one, other)
-			end
-			local right, up, back = sides(other)
-			return framed(
-				place(one) + turned(one, place(other)),
-				turned(one, right),
-				turned(one, up),
-				turned(one, back)
-			)
-		end,
-		__add = function(frame, by)
-			return framed(place(frame) + by, sides(frame))
-		end,
-		__sub = function(frame, by)
-			return framed(place(frame) - by, sides(frame))
-		end,
-	},
+	show = function(frame)
+		return (string.gsub(string.format(string.rep("%.9g, ", 11) .. "%.9g", frame:GetComponents()), "%-?%a+", { nan = "NAN", ["-nan"] = "NAN", inf = "INF", ["-inf"] = "-INF" }))
+	end,
 })
--- By hand, as nothing else is made as often.
-function makeFrame(x, y, z, a, b, c, d, e, f, g, h, i)
-	if a == nil then
-		a, b, c, d, e, f, g, h, i = 1, 0, 0, 0, 1, 0, 0, 0, 1
-	end
-	local at = vector.create(x or 0, y or 0, z or 0)
-	local top, middle, bottom = vector.create(a, b, c), vector.create(d, e, f), vector.create(g, h, i)
-	return table.freeze(setmetatable({
-		X = at.x,
-		Y = at.y,
-		Z = at.z,
-		R00 = top.x,
-		R01 = top.y,
-		R02 = top.z,
-		R10 = middle.x,
-		R11 = middle.y,
-		R12 = middle.z,
-		R20 = bottom.x,
-		R21 = bottom.y,
-		R22 = bottom.z,
-	}, frameMeta))
-end
--- The rotation of a quaternion of any length.
-local function turnedBy(x, y, z, w)
-	local size = x * x + y * y + z * z + w * w
-	if size == 0 then
-		return makeFrame()
-	end
-	local s = 2 / size
-	return makeFrame(
-		0,
-		0,
-		0,
-		1 - s * (y * y + z * z),
-		s * (x * y - z * w),
-		s * (x * z + y * w),
-		s * (x * y + z * w),
-		1 - s * (x * x + z * z),
-		s * (y * z - x * w),
-		s * (x * z - y * w),
-		s * (y * z + x * w),
-		1 - s * (x * x + y * y)
-	)
-end
-local function about(axis, angle)
-	local unit = vector.normalize(axis) * math.sin(angle / 2)
-	return turnedBy(unit.x, unit.y, unit.z, math.cos(angle / 2))
-end
+local inOrder = {}
 local function fromAngles(x, y, z, order)
-	local each = {
-		X = about(Vector3.xAxis, x or 0),
-		Y = about(Vector3.yAxis, y or 0),
-		Z = about(Vector3.zAxis, z or 0),
-	}
-	local names = string.split(if order then order.Name else "XYZ", "")
-	return each[names[1]] * each[names[2]] * each[names[3]]
-end
-local function fromAnglesYXZ(x, y, z)
-	return fromAngles(x, y, z, Enum.RotationOrder.YXZ)
+	local name = if order then order.Name else "XYZ"
+	inOrder[name] = inOrder[name] or host.angles(name)
+	return inOrder[name](x, y, z)
 end
 CFrame = library("CFrame", {
 	identity = makeFrame(),
-	new = function(x, y, z, ...)
-		if rawType(x) == "vector" then
-			return if y then CFrame.lookAt(x, y) else makeFrame(x.x, x.y, x.z)
-		elseif select("#", ...) == 4 then
-			return turnedBy(...) + vector.create(x, y, z)
-		end
-		return makeFrame(x, y, z, ...)
-	end,
-	Angles = fromAngles,
+	new = makeFrame,
+	Angles = host.angles("XYZ"),
 	fromEulerAngles = fromAngles,
-	fromEulerAnglesXYZ = function(x, y, z)
-		return fromAngles(x, y, z)
-	end,
-	fromEulerAnglesYXZ = fromAnglesYXZ,
-	fromOrientation = fromAnglesYXZ,
-	fromAxisAngle = about,
+	fromEulerAnglesXYZ = host.angles("XYZ"),
+	fromEulerAnglesYXZ = host.angles("YXZ"),
+	fromOrientation = host.angles("YXZ"),
+	fromAxisAngle = host.make.fromAxisAngle,
 	fromRotationBetweenVectors = function(from, to)
 		local axis = vector.cross(from, to)
 		if vector.magnitude(axis) < 1e-6 * vector.magnitude(from) * vector.magnitude(to) then
 			local other = if math.abs(from.x) < 0.9 * vector.magnitude(from) then Vector3.xAxis else Vector3.yAxis
-			return if vector.dot(from, to) >= 0 then makeFrame() else about(vector.cross(from, other), math.pi)
+			return if vector.dot(from, to) >= 0 then makeFrame() else CFrame.fromAxisAngle(vector.cross(from, other), math.pi)
 		end
-		return about(axis, vector.angle(from, to))
+		return CFrame.fromAxisAngle(axis, vector.angle(from, to))
 	end,
-	lookAlong = function(at, direction, up)
-		return CFrame.lookAt(at, at + direction, up)
-	end,
-	lookAt = function(at, target, up)
-		local back = vector.normalize(at - target)
-		-- Along the direction that is up, Studio takes X for it, then Y.
-		for _, above in { up or Vector3.yAxis, Vector3.xAxis, Vector3.yAxis } do
-			local right = vector.cross(above, back)
-			if vector.magnitude(right) >= 1e-6 then
-				right = vector.normalize(right)
-				return framed(at, right, vector.cross(back, right), back)
-			end
-		end
-		return framed(at, back, back, back)
-	end,
-	fromMatrix = function(at, right, up, back)
-		return framed(at, right, up, back or vector.normalize(vector.cross(right, up)))
-	end,
+	lookAlong = host.make.lookAlong,
+	lookAt = host.make.lookAt,
+	fromMatrix = host.make.fromMatrix,
 })
 
 -- Each number with a blank behind it, as Studio shows ranges and sequences.
@@ -994,11 +741,11 @@ for _, name in
 do
 	LATER[name] = true
 end
-local globals = getfenv()
+local globals = host.globals
 local function makeLater()
 	setmetatable(globals, nil)
 	setmetatable(makers, nil)
-	for name, value in host.values()(kit) do
+	for name, value in host.part("values")(kit) do
 		globals[name] = value
 	end
 end
@@ -1629,6 +1376,7 @@ local names = {
 		return model:FindFirstChildOfClass("Humanoid")
 	end),
 }
+local isLoading = false
 -- What the scripts a test run was asked for know beside the globals, as live
 -- Luau does.
 local function named(required, isOutside)
@@ -1638,6 +1386,9 @@ local function named(required, isOutside)
 			return value
 		elseif names[name] then
 			return names[name]
+		elseif isLoading then
+			-- Who that is shows once the script asks for it.
+			return nil
 		end
 		local number = if name == "me" then 1 else tonumber(string.match(name, "^p([1-9]%d?)$"))
 		if number then
@@ -1656,7 +1407,7 @@ end
 local function run(name, source, own, route)
 	local env = { script = own }
 	local function required(found, line)
-		local result = load(found, route or { from = `{name}:{line}`, through = {} })
+		local result = load(found, route or { from = if line > 0 then `{name}:{line}` else name, through = {} })
 		if result.problem then
 			error(result.problem, 0)
 		end
@@ -1677,7 +1428,9 @@ local function run(name, source, own, route)
 		end
 		return required(found, debug.info(2, "l"))
 	end
+	isLoading = true
 	local works, chunk = pcall(host.compile, name, source, env)
+	isLoading = false
 	if not works then
 		return false, (string.match(tostring(chunk), "^[^\n]*"))
 	end

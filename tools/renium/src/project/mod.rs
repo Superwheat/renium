@@ -17,6 +17,8 @@ pub(crate) mod storage;
 pub(crate) mod stores_apart;
 pub(crate) mod structural;
 mod unit_data;
+mod unit_engine;
+mod unit_kinds;
 mod unit_shapes;
 pub(crate) mod unit_tests;
 mod unit_world;
