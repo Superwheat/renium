@@ -11,7 +11,7 @@ use crate::editor::document::{
 };
 use crate::editor::paths::{
     has_own_text, infer_editor_source_path_spec_in_service, named_source_path_spec,
-    packed_link_enforcement, packed_link_scripts, place_key, script_place,
+    packed_link_enforcement, packed_link_scripts, place_key, script_of_folder, script_place,
     selected_editor_source_paths,
 };
 use crate::project::package_links::LinkEnforcement;
@@ -2257,7 +2257,8 @@ impl Stores<'_> {
     }
 
     /// Gives `document` back the scripts that the last sync left at `files`
-    /// and no store holds now: Git can bring a store back from before them.
+    /// and no store holds now: Git can bring a store back from before them. A
+    /// script or folder it left above one is the folder of that.
     fn restore(
         &mut self,
         document: &mut SettingsBytecode,
@@ -2265,16 +2266,35 @@ impl Stores<'_> {
         files: &[&NewFile],
     ) -> Result<()> {
         let last = self.last(service)?;
-        let mut lost = Vec::new();
+        let (mut lost, mut above) = (Vec::new(), BTreeMap::new());
         for file in files {
             let row = last.at(&file.at).filter(|row| last.is_script(*row));
             lost.extend(row.map(|row| (row, last.id(row).to_string())));
+            for end in 2..file.at.len() {
+                let place = &file.at[..end];
+                let row = last.at(place).filter(|row| {
+                    last.is_script(*row) || last.document.instances[*row].class_name == "Folder"
+                });
+                above.extend(row.map(|row| (row, (last.id(row).to_string(), place))));
+            }
         }
         let ids = lost.iter().map(|(_, id)| id.clone()).collect();
         let now = self.now_at(service, ids)?;
         lost.retain(|(_, id)| !now.contains_key(id));
+        if !above.is_empty() {
+            let held = self.store(service)?;
+            above.retain(|_, (_, place)| held.at(place).is_none());
+        }
+        for other in self.folders.list() {
+            if above.is_empty() {
+                break;
+            }
+            let held = self.store(&other)?;
+            above.retain(|_, (id, _)| !held.rows.contains_key(id));
+        }
         let store = self.folders.store(service);
-        let kept = (!lost.is_empty()).then(|| store.strip_prefix(self.root));
+        let any = !lost.is_empty() || !above.is_empty();
+        let kept = any.then(|| store.strip_prefix(self.root));
         let Some(kept) = kept.transpose()?.and_then(|path| self.synced.kept(path)) else {
             return Ok(());
         };
@@ -2282,8 +2302,16 @@ impl Stores<'_> {
         let mut rows = (document.instances.iter().enumerate())
             .map(|(row, instance)| (instance.settings_id.clone(), row))
             .collect();
+        let rows_of_lost = lost.iter().map(|(row, _)| *row).collect::<HashSet<_>>();
         for (row, _) in lost {
             super::kept_scripts::give_instance(document, &last, row, &mut rows);
+        }
+        for (row, (_, place)) in above {
+            let given = super::kept_scripts::give_instance(document, &last, row, &mut rows);
+            if !rows_of_lost.contains(&row) && script_of_folder(&self.folders.path(place)).is_none()
+            {
+                change_class(&mut document.instances[given], "Folder");
+            }
         }
         Ok(())
     }

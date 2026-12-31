@@ -70,6 +70,7 @@
 - **Attribute or child added in Studio to a script whose file is deleted:** in a Rojo project that maps folders such as `src/shared`, `rbx lon` asks which side stays, as in other projects. It deleted the script with the new attribute without a word, or left a Folder in its place, and `rbx ps` did the same with the attribute.
 - **Script in a folder whose place a script takes on another Git branch:** after a switch between two such branches `rbx ps` and `rbx lon` made a second folder of that name in Studio and put the script there. It goes into the script that has the place now.
 - **Reference in files that were not sent yet, to an instance renamed in Studio:** `rbx pl` left the old name in them, so a place built from the files had the reference empty. It writes the new name now.
+- **New script in the folder of a removed one:** when the files removed a script or folder in which Studio had made something new, and got a new script in a folder of that name, deciding for Studio's side left two instances of that name, or the push stopped with an error. It stays one now, with what both sides made in it.
 
 ## 0.8.1 - 2026-12-31
 

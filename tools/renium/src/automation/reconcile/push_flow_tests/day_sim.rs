@@ -5487,6 +5487,57 @@ fn what_studio_deleted_comes_back_when_the_files_get_it_back() -> Result<()> {
     Ok(())
 }
 
+/// The files got a new script in the folder of a script or folder they removed,
+/// which a decision for what Studio made below it brings back.
+#[test]
+fn a_new_script_goes_below_the_removed_one_that_a_decision_brings_back() -> Result<()> {
+    let below = [
+        ("tool", "Tool", "Folder", "root"),
+        ("grip", "Grip", "ModuleScript", "tool"),
+    ];
+    for (rows, files, pulls) in [
+        (
+            &[("tool", "Tool", "ModuleScript", "root")][..],
+            "Tool.luau",
+            false,
+        ),
+        (
+            &[("tool", "Tool", "ModuleScript", "root")],
+            "Tool.luau",
+            true,
+        ),
+        (&below, "Tool/Grip.luau", false),
+        (&below, "Tool/Grip.luau", true),
+    ] {
+        let what = format!("{files}, {pulls}");
+        let fixture = day_fixture()?;
+        let mut day = day_of(&fixture, rows)?;
+        let own = Node {
+            name: "Own".into(),
+            parent: Some("tool".into()),
+            ..day.studio.borrow().nodes[rows[rows.len() - 1].0].clone()
+        };
+        day.studio.borrow_mut().nodes.insert("own".into(), own);
+        let folder = day.root.join("src/ReplicatedStorage");
+        fs::remove_file(folder.join(files))?;
+        if folder.join("Tool").is_dir() {
+            fs::remove_dir(folder.join("Tool"))?;
+        }
+        if pulls {
+            day.run("pl")?;
+        }
+        fs::create_dir_all(folder.join("Tool"))?;
+        fs::write(folder.join("Tool/Gear.luau"), "return 'gear'\n")?;
+        day.start_deciding(ConflictSide::Studio)?;
+        let wanted = ["Tool", "Tool/Gear", "Tool/Own"].map(|at| format!("ReplicatedStorage/{at}"));
+        for side in day.stand()? {
+            assert_eq!(Vec::from_iter(side), wanted, "{what}");
+        }
+        assert_eq!(day.studio.borrow().nodes.len(), 5, "{what}");
+    }
+    Ok(())
+}
+
 /// The folder a script stands in is a script's on the other branch, whose store
 /// has no row of the first one yet.
 #[test]
@@ -8206,7 +8257,7 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
             1006000935, 1006003489, 1006005375, 1006006869, 6000094, 6000321, 6000384, 6000408,
             6000581, 6000912, 7100113, 7200064, 7200509, 7200587, 7300117, 7300303, 7500062,
             7900198, 8000053, 8000261, 8000347, 8100589, 8200529, 1006014453, 8311181, 8311968,
-            8312343,
+            8312343, 1800040172,
         ],
         |seed, log| run_day(seed, [true, false, false, false], log).map_err(|error| told(&error)),
     );
