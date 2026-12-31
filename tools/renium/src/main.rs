@@ -1543,6 +1543,15 @@ fn is_mcp_child() -> bool {
     std::env::var_os("RENIUM_VIA_MCP").is_some()
 }
 
+/// Set for the script of a turn, whose commands are its own, also where the
+/// turn is an agent's step.
+pub(crate) const IN_A_SCRIPT: &str = "RENIUM_IN_A_SCRIPT";
+
+/// Whether an agent sent this command itself, as a step of a call over MCP.
+fn is_a_step() -> bool {
+    is_mcp_child() && std::env::var_os(IN_A_SCRIPT).is_none()
+}
+
 fn format_mcp_auto_notice(
     registration: &app::mcp::register::Registration,
     executable: &Path,

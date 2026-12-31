@@ -5590,7 +5590,9 @@ fn request_runtime_gate<'a>(
 }
 
 /// A play request queues behind the request that holds its server or client:
-/// a `wait` there is followed by the next request, not answered as busy.
+/// a `wait` there is followed by the next request, not answered as busy. One
+/// from a shell runs beside a long chunk, which may wait for what it does; the
+/// steps of an agent stay in their order.
 fn play_runtime_gate<'a>(
     bridge: &'a BridgeServer,
     runtime_id: &str,
@@ -5598,7 +5600,12 @@ fn play_runtime_gate<'a>(
     lease: Option<&BridgeRequestLease>,
 ) -> std::result::Result<RuntimeGateGuard<'a>, automation::Failure> {
     bridge
-        .acquire_runtime_gate_within(runtime_id, operation_name(operation), lease, None)
+        .acquire_play_gate(
+            runtime_id,
+            crate::daemon::request_caller().is_some_and(|caller| !caller.is_step),
+            operation_name(operation),
+            lease,
+        )
         .map_err(|error| automation::Failure::new("cancelled", error.to_string(), false, "retry"))?
         .ok_or_else(|| busy_failure(operation, bridge, runtime_id))
 }

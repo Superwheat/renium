@@ -6914,7 +6914,7 @@ pub(crate) fn pass_time(bridge: &BridgeServer, seconds: f64) -> f64 {
     let Some(play) = bridge.play_runtime_for_selector(BridgeTarget::Main, None) else {
         return 0.0;
     };
-    let lane = format!("{play}/wait");
+    let lane = crate::studio::bridge::waits_gate(&play);
     let clock = TestClock::start();
     loop {
         let left = seconds - clock.seconds();
@@ -7028,7 +7028,7 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
     };
     let mut first = true;
     let mut watch = pushed::Watch::default();
-    let lane = play.map(|runtime| format!("{runtime}/wait"));
+    let lane = play.map(|runtime| crate::studio::bridge::waits_gate(&runtime));
     let mut near_module = None;
     let parts = (!on_screen).then(|| wait_parts::ConditionParts::read(&body));
     let parts = parts.flatten();

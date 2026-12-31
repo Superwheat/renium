@@ -479,7 +479,7 @@ pub(crate) fn studio_status(args: StudioStatusArgs, project: Option<&Path>) -> R
     });
     let mut result = match receiver.recv_timeout(deadline) {
         Ok(result) => result,
-        Err(RecvTimeoutError::Timeout) => Err(client::daemon_busy_error(deadline)),
+        Err(RecvTimeoutError::Timeout) => Err(client::daemon_busy_error(deadline, "studio-status")),
         Err(RecvTimeoutError::Disconnected) => Err(anyhow!("rbx status stopped without a result")),
     }?;
     if app::output::compact_text_output() {

@@ -411,9 +411,11 @@ do
 		assert(dispatch("getEditorTransactionState", {[parameter] = true}))
 	end
 	assert(dispatch("startStopPlay", {start = true}) and not dispatch("startStopPlay", {}))
+	assert(dispatch("executeLuau", {}), "a chunk in Edit does not run into a push")
 	assert(dispatch("cameraCapture", {action = "prepare"}) and not dispatch("cameraCapture", {action = "restore"}), "a Luau run holds up no end of a recording")
 	config.bridgeRole = "play-server"
-	assert(dispatch("executeLuau", {}) and not dispatch("startStopPlay", {stop = true}), "a Luau run holds up no stop")
+	assert(not dispatch("startStopPlay", {stop = true}), "a Luau run holds up no stop")
+	assert(not dispatch("executeLuau", {}), "a chunk in Play holds up no other one")
 end
 
 -- Undo history suppression pauses around writes, unpauses around yields, and

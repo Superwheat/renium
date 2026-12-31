@@ -5514,6 +5514,7 @@ function BridgePluginRuntime.start(context)
 		-- Profiling is synchronous and independent of place mutations. Keep its
 		-- ownership/replay fences, but allow captures during a yielding commit.
 		performance = true,
+		executeLuau = true,
 		cameraCapture = true,
 		cancelEditorBinaryImport = true,
 		cancelEditorReconcile = true,
@@ -5620,6 +5621,8 @@ function BridgePluginRuntime.start(context)
 			end
 			return not not Config.bridgeExclusiveMethods[method]
 				and not (method == "startStopPlay" and (next(params) == nil or Config.bridgeRole ~= "edit"))
+				-- One may wait for what another does. Only in Edit do they share a place with a push.
+				and not (method == "executeLuau" and Config.bridgeRole ~= "edit")
 				and not (method == "cameraCapture" and params.action == "restore")
 		end,
 		isSessionOwnedMethod = function(method)
