@@ -1208,7 +1208,7 @@ pub(crate) fn projected_settings_writes(
         canonicalize_projection_references(document)?;
     }
     let naming = crate::app::profile::span("sources of the project named");
-    let owners = reverse_owners(loaded)?;
+    let owners = owners_in(loaded, stage)?;
     let fields = projection_field_owners(loaded, stage, &owners)?;
     drop(naming);
     let taking = crate::app::profile::span("services taken apart");
@@ -1520,7 +1520,7 @@ fn plan_composed_services(
     }
     let changed = StagedServices::of(stage.root(), documents);
     let mut studio = Studio::of(&changed);
-    let mut owners = reverse_owners(loaded)?;
+    let mut owners = owners_in(loaded, &made.stage)?;
     for made in made.stage.transforms().filter(|made| made.is_project()) {
         let nested = load_nested_project(&made.source)?;
         owners.push(owner_of_project(made.target.clone(), nested));
@@ -1947,6 +1947,24 @@ pub(super) fn reverse_owners(loaded: &LoadedProject) -> Result<Vec<ReverseOwner>
         (folder_projects.into_iter()).map(|(target, nested)| owner_of_project(target, nested)),
     );
     owners.sort_by_key(|owner| owner.target.len());
+    Ok(owners)
+}
+
+/// `reverse_owners`, with those that `stage` has beside others of their name
+/// at their own instances.
+pub(super) fn owners_in(
+    loaded: &LoadedProject,
+    stage: &ProjectionStage,
+) -> Result<Vec<ReverseOwner>> {
+    let mut owners = reverse_owners(loaded)?;
+    for (project, target) in stage.projects() {
+        let names = names_of(target);
+        let mut owners = owners.iter_mut();
+        if let Some(owner) = owners.find(|owner| owner.source == *project && owner.target == names)
+        {
+            owner.target.clone_from(target);
+        }
+    }
     Ok(owners)
 }
 
