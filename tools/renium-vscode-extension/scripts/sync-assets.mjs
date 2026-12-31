@@ -5,8 +5,6 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
-import { generateRobloxPropertiesMetadata } from "./generate-properties-metadata.mjs";
-
 const extensionRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const repoRoot = path.resolve(extensionRoot, "..", "..");
 const extensionPackage = JSON.parse(fs.readFileSync(path.join(extensionRoot, "package.json"), "utf8"));
@@ -21,9 +19,6 @@ const logoFiles = [
 const insertableObjectsIconTheme = process.env.RENIUM_INSERTABLE_OBJECTS_ICON_THEME ?? "Dark";
 const insertableObjectsIconSize = process.env.RENIUM_INSERTABLE_OBJECTS_ICON_SIZE ?? "Standard";
 const preferredIconScale = process.env.RENIUM_INSERTABLE_OBJECTS_ICON_SCALE ?? "@2x";
-const refreshStudioApi =
-  process.argv.includes("--refresh-studio-api") ||
-  process.env.RENIUM_REFRESH_STUDIO_API === "1";
 
 function syncStudioPluginBundle() {
   const configured = process.env.RENIUM_PLUGIN_BUNDLE?.trim();
@@ -211,9 +206,6 @@ for (const fileName of logoFiles) {
 
 syncAgentInstructions();
 if (!process.argv.includes("--docs-only")) {
-  if (refreshStudioApi || !fs.existsSync(path.join(extensionResources, "roblox-properties.generated.json"))) {
-    generateRobloxPropertiesMetadata({ extensionRoot, repoRoot, refreshStudioApi });
-  }
   syncStudioPluginBundle();
   syncProjectSchema();
   syncReflectionDatabase();

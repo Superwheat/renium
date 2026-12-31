@@ -1,7 +1,7 @@
 use super::*;
 use crate::automation::property_access::{Decision, Operation};
 use crate::automation::property_access::{Intent, Mode, Scope, WRITE_WARNING};
-use crate::rbx::encode::json_f64;
+use crate::rbx::encode::{enum_item_name_by_value, json_f64};
 use crate::system::LockRecover;
 use clap::{Args, Subcommand};
 
@@ -231,20 +231,17 @@ fn value_text(value: &Value) -> Result<String> {
 pub(crate) fn saved_field_text(value: &Value, class_name: &str, property: &str) -> Result<String> {
     match value {
         Value::Number(number) => {
-            let integer_field = rbx_reflection_database::get()
-                .ok()
-                .and_then(|database| {
-                    crate::rbx::encode::rbx_property_descriptor(database, class_name, property)
-                })
-                .is_some_and(|descriptor| {
-                    matches!(
-                        descriptor.data_type,
-                        rbx_reflection::DataType::Value(
-                            rbx_dom_weak::types::VariantType::Int32
-                                | rbx_dom_weak::types::VariantType::Int64
-                        )
-                    )
-                });
+            let database = rbx_reflection_database::get()?;
+            let descriptor =
+                crate::rbx::encode::rbx_property_descriptor(database, class_name, property);
+            let kind = descriptor.map(|descriptor| &descriptor.data_type);
+            let integer_field = matches!(
+                kind,
+                Some(rbx_reflection::DataType::Value(
+                    rbx_dom_weak::types::VariantType::Int32
+                        | rbx_dom_weak::types::VariantType::Int64
+                ))
+            );
             match number.as_f64() {
                 Some(float) if integer_field && float.fract() == 0.0 => {
                     Ok(format!("{}", float as i64))
@@ -256,11 +253,21 @@ pub(crate) fn saved_field_text(value: &Value, class_name: &str, property: &str) 
         Value::Object(object)
             if object.get("_type").and_then(Value::as_str) == Some("EnumItem") =>
         {
-            object
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .context("Enum value has no name")
+            let name = object.get("name").and_then(Value::as_str);
+            let name = name.context("Enum value has no name")?;
+            // A Renium that did not know the property yet stored the number as the name.
+            let item = name.parse().ok().and_then(|item| {
+                let database = rbx_reflection_database::get().ok()?;
+                let descriptor =
+                    crate::rbx::encode::rbx_property_descriptor(database, class_name, property)?;
+                match &descriptor.data_type {
+                    rbx_reflection::DataType::Enum(of) => {
+                        enum_item_name_by_value(database, of, item)
+                    }
+                    _ => None,
+                }
+            });
+            Ok(item.unwrap_or_else(|| name.to_owned()))
         }
         Value::Object(object) if object.get("_type") == Some(&"Float".into()) => {
             let number = json_f64(value).context("Float value has no number")?;
@@ -840,6 +847,16 @@ mod tests {
         assert!(target_parts("Workspace.Name", &[1]).is_err());
         assert!(target_parts("Workspace.Name", &[1, 0]).is_err());
         assert!(value_text(&json!({"script":"not executable"})).is_err());
+    }
+
+    #[test]
+    fn an_enum_stored_by_its_number_is_written_as_its_item() {
+        let class = "StarterPlayer";
+        let property = "UseImprovedCharacterEvents";
+        for (stored, text) in [("1", "Disabled"), ("Enabled", "Enabled"), ("77", "77")] {
+            let value = json!({"_type": "EnumItem", "name": stored});
+            assert_eq!(saved_field_text(&value, class, property).unwrap(), text);
+        }
     }
 
     #[test]

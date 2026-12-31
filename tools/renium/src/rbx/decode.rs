@@ -245,7 +245,7 @@ fn native_property_descriptor_supported(descriptor: &RbxPropertyDescriptor<'_>) 
 }
 
 // A service root's saved fields without any plugin API (Lighting.Technology,
-// Workspace.StreamingMinRadius, ...) are known only through a native capture,
+// Workspace.PhysicsSteppingMethod, ...) are known only through a native capture,
 // so the capture keeps them; rollout flags stay engine-managed.
 fn native_unscriptable_root_descriptor_supported(descriptor: &RbxPropertyDescriptor<'_>) -> bool {
     let RbxPropertyKind::Canonical { serialization } = &descriptor.kind else {

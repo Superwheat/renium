@@ -248,6 +248,7 @@ fn main() -> ExitCode {
     }
     #[cfg(target_os = "linux")]
     system::desktop::join();
+    roblox::classes::read_newer();
     let started = Instant::now();
     let code = main_result();
     let discarding = app::profile::span("free discarded data");

@@ -508,7 +508,6 @@ jobs:
           # API schema; a release carries the committed files, whatever
           # Studio this runner has, so the icon source points at nothing.
           $env:RENIUM_INSERTABLE_OBJECTS_ICON_PATH = Join-Path $env:RUNNER_TEMP "no-studio-icons"
-          $env:RENIUM_SKIP_PLUGIN_SCHEMA_WRITE = "1"
           $output = Join-Path $env:RUNNER_TEMP "renium-extensions"
           New-Item -ItemType Directory -Path $output | Out-Null
           $extDir = "tools/renium-vscode-extension"

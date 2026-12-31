@@ -46,6 +46,7 @@ use crate::rbx::model::{
     BytecodeExportClassMetadata, BytecodeExportMetadata, BytecodeExportPropertyMetadata,
     BytecodeModelExportRefs, BytecodeModelImportRefs,
 };
+use crate::roblox::classes::newer_list;
 use crate::roblox::schema::{
     AXIS_NAMES, FACE_NAMES, MESH_INITIAL_SIZE_PROPERTY, MESH_SIZE_TRANSPORT_PROPERTY,
 };
@@ -216,8 +217,16 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
                     } else {
                         None
                     };
-                    let property =
-                        rbx_property_descriptor(self.database, &instance.class_name, name);
+                    let mut database = self.database;
+                    let mut property =
+                        rbx_property_descriptor(database, &instance.class_name, name);
+                    if property.is_none()
+                        && value.is_number()
+                        && let Some(newer) = newer_list()
+                    {
+                        database = newer;
+                        property = rbx_property_descriptor(database, &instance.class_name, name);
+                    }
                     // Attribute maps (StyleRule.Properties) serialize under the
                     // canonical name; their binary alias is not a JSON target.
                     let descriptor = if matches!(
@@ -227,7 +236,7 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
                         property
                     } else {
                         rbx_model_property_descriptor(
-                            self.database,
+                            database,
                             &instance.class_name,
                             serialized_name.unwrap_or(name),
                         )
@@ -236,12 +245,8 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
                         property,
                         descriptor,
                         serialized_name: rbx_dom_weak::Ustr::from(serialized_name.unwrap_or(name)),
-                        logical: rbx_logical_property_name(
-                            self.database,
-                            &instance.class_name,
-                            name,
-                        )
-                        .filter(|logical| logical != name),
+                        logical: rbx_logical_property_name(database, &instance.class_name, name)
+                            .filter(|logical| logical != name),
                         native_setter_property: class_metadata.triangle_mesh_part
                             && name == "CollisionFidelity",
                         skipped: model_property_value_is_skipped(&instance.class_name, name),
@@ -2895,7 +2900,9 @@ pub(crate) fn typed_store_property_value(
     }
     let database =
         rbx_reflection_database::get().context("Roblox reflection database is unavailable")?;
-    let Some(descriptor) = rbx_property_descriptor(database, class_name, property_name) else {
+    let known = |database| rbx_property_descriptor(database, class_name, property_name);
+    let descriptor = known(database).or_else(|| known(newer_list()?));
+    let Some(descriptor) = descriptor else {
         if json_to_rbx_property_variant(&value, None, database, &Default::default()).is_none() {
             return Err(refused_value(
                 property_name,

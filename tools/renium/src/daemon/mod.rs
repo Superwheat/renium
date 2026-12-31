@@ -346,6 +346,9 @@ fn check_for_available_update(state: Arc<automation::State>, running: Arc<Atomic
             }
             Err(error) => eprintln!("[renium] update check failed: {error:#}"),
         }
+        if let Err(error) = crate::roblox::classes::renew(std::time::Duration::from_secs(120)) {
+            eprintln!("[renium] Studio's newest classes could not be read: {error:#}");
+        }
     });
 }
 

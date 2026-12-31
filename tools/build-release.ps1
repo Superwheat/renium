@@ -395,7 +395,6 @@ New-Item -ItemType Directory -Path $releaseDirectory | Out-Null
 $previousPluginBundle = $env:RENIUM_PLUGIN_BUNDLE
 $previousCliBuild = $env:RENIUM_CLI_BUILD
 $previousIconPath = $env:RENIUM_INSERTABLE_OBJECTS_ICON_PATH
-$previousSkipPluginSchema = $env:RENIUM_SKIP_PLUGIN_SCHEMA_WRITE
 $previousTargetPlatform = $env:RENIUM_CLI_TARGET_PLATFORM
 $previousTargetArchitecture = $env:RENIUM_CLI_TARGET_ARCH
 $extensionStage = Join-Path (Split-Path -Parent $extensionDirectory) (".renium-extension-stage-" + [guid]::NewGuid().ToString("N"))
@@ -496,7 +495,6 @@ if (-not ([IO.File]::ReadAllText($releasePluginXml).Contains("<roblox"))) {
 $env:RENIUM_PLUGIN_BUNDLE = $releasePluginBinary
 $env:RENIUM_CLI_BUILD = $cliBinary
 $env:RENIUM_INSERTABLE_OBJECTS_ICON_PATH = Join-Path $releaseDirectory "no-studio-icons"
-$env:RENIUM_SKIP_PLUGIN_SCHEMA_WRITE = "1"
 $env:RENIUM_CLI_TARGET_PLATFORM = $releaseTarget.Platform
 $env:RENIUM_CLI_TARGET_ARCH = $releaseTarget.Architecture
 
@@ -648,7 +646,6 @@ finally {
     $env:RENIUM_PLUGIN_BUNDLE = $previousPluginBundle
     $env:RENIUM_CLI_BUILD = $previousCliBuild
     $env:RENIUM_INSERTABLE_OBJECTS_ICON_PATH = $previousIconPath
-    $env:RENIUM_SKIP_PLUGIN_SCHEMA_WRITE = $previousSkipPluginSchema
     $env:RENIUM_CLI_TARGET_PLATFORM = $previousTargetPlatform
     $env:RENIUM_CLI_TARGET_ARCH = $previousTargetArchitecture
 }

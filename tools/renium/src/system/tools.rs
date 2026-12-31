@@ -88,9 +88,11 @@ pub(crate) fn unreachable(error: &ureq::Transport) -> String {
 }
 
 pub(crate) fn download(url: &str) -> Result<Vec<u8>> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(120))
-        .build();
+    download_within(url, Duration::from_secs(120))
+}
+
+pub(crate) fn download_within(url: &str, limit: Duration) -> Result<Vec<u8>> {
+    let agent = ureq::AgentBuilder::new().timeout(limit).build();
     let response = agent
         .get(url)
         .set("User-Agent", "Renium")

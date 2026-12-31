@@ -1257,7 +1257,8 @@ fn another_class_keeps_the_children_and_the_values_it_has_too() {
     assert_eq!(over_folder("Model"), "updated");
     assert_eq!(over_folder("RemoteEvent"), "created");
     let shared = fx.read_store("ReplicatedStorage");
-    assert!(shared.instances[1].properties.is_empty());
+    let kept = shared.instances[1].properties.keys().collect::<Vec<_>>();
+    assert_eq!(kept, ["ExplorerIconContent"]);
     let shared = (shared.instances.iter()).map(|item| (&*item.class_name, item.parent_index));
     let config = ("ModuleScript", Some(1));
     assert_eq!(

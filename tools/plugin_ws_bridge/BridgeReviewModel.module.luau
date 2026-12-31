@@ -544,6 +544,7 @@ local function newReviewNode(name, className, instance, ordinal)
 		childrenByName = {},
 		numberedNames = {},
 		props = {},
+		told = {},
 		expanded = false,
 		changeTotal = 0,
 	}
@@ -832,7 +833,10 @@ local function buildReviewTree(summaryRows, groups, helpers)
 				end
 				local isNoop = haveOld and haveNew and helpers.valuesEqual(oldValue, newValue)
 					or oldValue == nil and type(newValue) == "table" and newValue.customPhysics == false
-				if not isNoop then
+				-- A value that goes in a patch comes again in the row of an instance with other changes.
+				local key = `{entry.kind}\1{name}`
+				if not isNoop and not node.told[key] then
+					node.told[key] = name ~= "Tags"
 					local oldText = haveOld and (oldValueMissing and "Not set" or formatLiveValue(oldValue)) or nil
 					local newText = if deleting
 						then "Not set"

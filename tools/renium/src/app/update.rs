@@ -817,8 +817,9 @@ pub fn run_update(args: UpdateArgs) -> Result<()> {
             )
         }
         UpdateCommand::Check(args) if args.version_only => {
-            check::latest_version()?;
-            Ok(())
+            let checked = check::latest_version();
+            crate::roblox::classes::renew(Duration::from_secs(120))?;
+            checked.map(drop)
         }
         UpdateCommand::Check(args) => {
             let manifest = check::manifest(&args.manifest)?;

@@ -229,6 +229,9 @@ fn tools() -> Result<(PathBuf, String)> {
         types.insert_str(at, OLD_SIGNAL);
     }
     types.push_str(SPAWN);
+    if let Some(newer) = rbx_reflection_database::additions() {
+        super::newer_types::add(&mut types, newer);
+    }
     Ok((program?, types))
 }
 
@@ -687,9 +690,11 @@ impl<'a> Game<'a> {
         let settings = settings.collect::<Vec<_>>().join("\n");
         let version = env!("CARGO_PKG_VERSION").as_bytes();
         let pins = include_bytes!("../../type-checker.json");
+        let newer = rbx_reflection_database::additions().map(|newer| newer.database.version);
+        let newer = format!("{newer:?}");
         Keys::new(
             &self.map,
-            &[version, &pins[..], settings.as_bytes()],
+            &[version, &pins[..], newer.as_bytes(), settings.as_bytes()],
             |file| texts.get(&path_key(Path::new(file))).copied(),
         )
     }

@@ -418,6 +418,40 @@ fn built_instance(fx: &Fixture, name: &str, props: &str) -> Value {
 }
 
 #[test]
+fn test_scripts_know_what_studio_added_and_what_it_keeps_from_games() {
+    let fx = empty_folder("unit-newer");
+    let script = r#"local image = game:GetService("AssetService"):CreateEditableImage({ Size = Vector2.one })
+for _, how in { Enum.ImageCombineType.Overwrite, Enum.ImageCombineType.Difference } do
+    image:DrawRectangle(Vector2.zero, Vector2.one, Color3.new(1, 1, 1), 0, how)
+end
+local drawn = buffer.readu8(image:ReadPixelsBuffer(Vector2.zero, Vector2.one), 0)
+local _, refused = pcall(function() image:DrawTriangle() end)
+return drawn, Enum.PartType.Capsule.Name, refused, Instance.new("UIDragDetector").ClassName
+"#;
+    write_files(
+        &fx,
+        &[
+            ("renium.project.jsonc", r#"{"schemaVersion": 1}"#),
+            ("src/ReplicatedStorage/Shop.luau", "return {}\n"),
+            ("checks/Newer.luau", script),
+        ],
+    );
+    let project = fx.path("renium.project.jsonc");
+    let told = fx.text(&[
+        "test",
+        "--offline",
+        "checks/Newer.luau",
+        "--project",
+        &project,
+    ]);
+    let told = told.ok();
+    let returned = told["returned"].as_str().unwrap_or_default();
+    assert!(returned.starts_with("0, \"Capsule\", "), "{told}");
+    let refused = "The current thread cannot call 'DrawTriangle' (lacking capability RobloxScript)";
+    assert!(returned.contains(refused), "{told}");
+}
+
+#[test]
 fn test_scripts_run_without_studio_and_name_what_failed() {
     let fx = empty_folder("unit-tests");
     write_files(

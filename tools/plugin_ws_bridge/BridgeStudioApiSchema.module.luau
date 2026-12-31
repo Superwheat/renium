@@ -1,5 +1,6 @@
 return {
 	["Actor"] = {
+		{ "ExplorerIconContent", "ContentId" },
 		{ "Pivot Offset", "CFrame" },
 		{ "Origin", "CFrame" },
 	},
@@ -14,6 +15,10 @@ return {
 	["Animation"] = {
 		{ "AnimationContent", "ContentId" },
 	},
+	["AnimationPlayer"] = {
+		{ "AnimationContent", "ContentId" },
+		{ "TimePosition", "Float64" },
+	},
 	["AnimationTrack"] = {
 		{ "Looped", "Bool" },
 		{ "TimePosition", "Float32" },
@@ -25,25 +30,14 @@ return {
 		{ "WorldSecondaryAxis", "Vector3" },
 		{ "WorldCFrame", "CFrame" },
 	},
-	["AudioEmitter"] = {
-		{ "DistanceAttenuationBounds", "NumberRange" },
-		{ "DistanceAttenuationMode", "Enum.DistanceAttenuationMode" },
-	},
-	["AudioWindSynthesizer"] = {
-		{ "Archivable", "Bool" },
-		{ "PositionInstance", "Ref" },
-		{ "PositionType", "Enum.AudioPositionType" },
-		{ "Enabled", "Bool" },
-		{ "Profile", "Enum.WindSoundProfile" },
-		{ "Volume", "Float32" },
+	["AudioPlayer"] = {
+		{ "AudioContent", "ContentId" },
 	},
 	["BackpackItem"] = {
+		{ "ExplorerIconContent", "ContentId" },
 		{ "TextureContent", "ContentId" },
 		{ "Pivot Offset", "CFrame" },
 		{ "Origin", "CFrame" },
-	},
-	["BallSocketConstraint"] = {
-		{ "MaxFrictionTorque", "Float32" },
 	},
 	["BasePart"] = {
 		{ "AssemblyLinearVelocity", "Vector3" },
@@ -79,9 +73,6 @@ return {
 		{ "WorldSecondaryAxis", "Vector3" },
 		{ "WorldCFrame", "CFrame" },
 		{ "Transform", "CFrame" },
-	},
-	["BranchService"] = {
-		{ "Archivable", "Bool" },
 	},
 	["BubbleChatMessageProperties"] = {
 		{ "BackgroundColor3", "Color3" },
@@ -122,6 +113,9 @@ return {
 	["ClickDetector"] = {
 		{ "CursorIconContent", "ContentId" },
 	},
+	["ColorCorrectionEffect"] = {
+		{ "ColorLutContent", "ContentId" },
+	},
 	["CoreScript"] = {
 		{ "Enabled", "Bool" },
 	},
@@ -132,24 +126,68 @@ return {
 		{ "Pivot Offset", "CFrame" },
 		{ "Origin", "CFrame" },
 	},
+	["CustomFaceControls"] = {
+		{ "Corrugator", "Float32" },
+		{ "LeftNoseWrinkler", "Float32" },
+		{ "LeftBrowLowerer", "Float32" },
+		{ "LeftInnerBrowRaiser", "Float32" },
+		{ "LeftOuterBrowRaiser", "Float32" },
+		{ "RightBrowLowerer", "Float32" },
+		{ "RightInnerBrowRaiser", "Float32" },
+		{ "RightNoseWrinkler", "Float32" },
+		{ "RightOuterBrowRaiser", "Float32" },
+		{ "EyesLookDown", "Float32" },
+		{ "EyesLookRight", "Float32" },
+		{ "LeftCheekRaiser", "Float32" },
+		{ "LeftEyeUpperLidRaiser", "Float32" },
+		{ "EyesLookLeft", "Float32" },
+		{ "EyesLookUp", "Float32" },
+		{ "LeftEyeClosed", "Float32" },
+		{ "RightCheekRaiser", "Float32" },
+		{ "RightEyeClosed", "Float32" },
+		{ "RightEyeUpperLidRaiser", "Float32" },
+		{ "JawRight", "Float32" },
+		{ "JawDrop", "Float32" },
+		{ "JawLeft", "Float32" },
+		{ "ChinRaiser", "Float32" },
+		{ "Funneler", "Float32" },
+		{ "ChinRaiserUpperLip", "Float32" },
+		{ "FlatPucker", "Float32" },
+		{ "LeftCheekPuff", "Float32" },
+		{ "LeftDimpler", "Float32" },
+		{ "LeftLipCornerDown", "Float32" },
+		{ "LeftLipCornerPuller", "Float32" },
+		{ "LeftLipStretcher", "Float32" },
+		{ "LeftLowerLipDepressor", "Float32" },
+		{ "LeftUpperLipRaiser", "Float32" },
+		{ "LipPresser", "Float32" },
+		{ "LipsTogether", "Float32" },
+		{ "LowerLipSuck", "Float32" },
+		{ "MouthLeft", "Float32" },
+		{ "MouthRight", "Float32" },
+		{ "Pucker", "Float32" },
+		{ "RightCheekPuff", "Float32" },
+		{ "RightDimpler", "Float32" },
+		{ "RightLipCornerDown", "Float32" },
+		{ "RightLipCornerPuller", "Float32" },
+		{ "RightLipStretcher", "Float32" },
+		{ "RightLowerLipDepressor", "Float32" },
+		{ "RightUpperLipRaiser", "Float32" },
+		{ "UpperLipSuck", "Float32" },
+		{ "TongueDown", "Float32" },
+		{ "TongueOut", "Float32" },
+		{ "TongueUp", "Float32" },
+	},
 	["Decal"] = {
 		{ "NormalMapContent", "ContentId" },
 		{ "ColorMapContent", "ContentId" },
 		{ "EmissiveMaskContent", "ContentId" },
-		{ "EmissiveStrength", "Float32" },
-		{ "EmissiveTint", "Color3" },
 		{ "MetalnessMapContent", "ContentId" },
 		{ "RoughnessMapContent", "ContentId" },
 		{ "TextureContent", "ContentId" },
 	},
-	["DeviceDisplayService"] = {
-		{ "Archivable", "Bool" },
-	},
 	["Dialog"] = {
 		{ "InUse", "Bool" },
-	},
-	["DisplayWakeLock"] = {
-		{ "Archivable", "Bool" },
 	},
 	["DragDetector"] = {
 		{ "Axis", "Vector3" },
@@ -175,9 +213,6 @@ return {
 		{ "LinearSnapIncrement", "Float32" },
 		{ "ShowHover", "Bool" },
 		{ "ShowPivotIndicator", "Bool" },
-	},
-	["EditorSourceService"] = {
-		{ "Archivable", "Bool" },
 	},
 	["FaceControls"] = {
 		{ "Corrugator", "Float32" },
@@ -236,6 +271,7 @@ return {
 		{ "TextureContent", "ContentId" },
 	},
 	["Flag"] = {
+		{ "ExplorerIconContent", "ContentId" },
 		{ "TextureContent", "ContentId" },
 		{ "Pivot Offset", "CFrame" },
 		{ "Origin", "CFrame" },
@@ -247,6 +283,9 @@ return {
 		{ "Pivot Offset", "CFrame" },
 		{ "Origin", "CFrame" },
 	},
+	["Folder"] = {
+		{ "ExplorerIconContent", "ContentId" },
+	},
 	["FormFactorPart"] = {
 		{ "AssemblyLinearVelocity", "Vector3" },
 		{ "AssemblyAngularVelocity", "Vector3" },
@@ -254,10 +293,14 @@ return {
 		{ "Pivot Offset", "CFrame" },
 		{ "Origin", "CFrame" },
 	},
+	["GeneratedFolder"] = {
+		{ "ExplorerIconContent", "ContentId" },
+	},
 	["GuiService"] = {
 		{ "TouchControlsEnabled", "Bool" },
 	},
 	["HopperBin"] = {
+		{ "ExplorerIconContent", "ContentId" },
 		{ "TextureContent", "ContentId" },
 		{ "Pivot Offset", "CFrame" },
 		{ "Origin", "CFrame" },
@@ -270,7 +313,6 @@ return {
 		{ "WalkToPart", "Ref" },
 		{ "WalkToPoint", "Vector3" },
 		{ "CameraOffset", "Vector3" },
-		{ "Health", "Float32" },
 	},
 	["HumanoidDescription"] = {
 		{ "AccessoryBlob", "String" },
@@ -306,54 +348,8 @@ return {
 	["ImageLabel"] = {
 		{ "ImageContent", "ContentId" },
 	},
-	["InputActionLabel"] = {
-		{ "SelectionImageObject", "Ref" },
-		{ "ClipsDescendants", "Bool" },
-		{ "InputAction", "Ref" },
-		{ "InputSink", "Enum.InputSink" },
-		{ "BackgroundTransparency", "Float32" },
-		{ "Active", "Bool" },
-		{ "AnchorPoint", "Vector2" },
-		{ "AutomaticSize", "Enum.AutomaticSize" },
-		{ "BackgroundColor3", "Color3" },
-		{ "BorderColor3", "Color3" },
-		{ "BorderMode", "Enum.BorderMode" },
-		{ "BorderSizePixel", "Int32" },
-		{ "Rotation", "Float32" },
-		{ "Size", "UDim2" },
-		{ "Visible", "Bool" },
-		{ "LayoutOrder", "Int32" },
-		{ "Position", "UDim2" },
-		{ "SizeConstraint", "Enum.SizeConstraint" },
-		{ "ZIndex", "Int32" },
-		{ "Interactable", "Bool" },
-		{ "Archivable", "Bool" },
-		{ "ImageColor3", "Color3" },
-		{ "ImageTransparency", "Float32" },
-		{ "AutoLocalize", "Bool" },
-		{ "RootLocalizationTable", "Ref" },
-		{ "SelectionBehaviorDown", "Enum.SelectionBehavior" },
-		{ "SelectionBehaviorLeft", "Enum.SelectionBehavior" },
-		{ "SelectionBehaviorRight", "Enum.SelectionBehavior" },
-		{ "SelectionBehaviorUp", "Enum.SelectionBehavior" },
-		{ "SelectionGroup", "Bool" },
-		{ "NextSelectionDown", "Ref" },
-		{ "NextSelectionLeft", "Ref" },
-		{ "NextSelectionRight", "Ref" },
-		{ "NextSelectionUp", "Ref" },
-		{ "Selectable", "Bool" },
-		{ "SelectionOrder", "Int32" },
-		{ "FontFace", "Font" },
-		{ "TextColor3", "Color3" },
-		{ "TextSize", "Float32" },
-		{ "TextTransparency", "Float32" },
-		{ "TextWrapped", "Bool" },
-		{ "TextYAlignment", "Enum.TextYAlignment" },
-		{ "TextXAlignment", "Enum.TextXAlignment" },
-	},
 	["InputBinding"] = {
 		{ "DisplayImage", "ContentId" },
-		{ "DisplayName", "String" },
 	},
 	["InputObject"] = {
 		{ "KeyCode", "Enum.KeyCode" },
@@ -362,13 +358,9 @@ return {
 		{ "Delta", "Vector3" },
 		{ "UserInputState", "Enum.UserInputState" },
 	},
-	["IntentService"] = {
-		{ "Archivable", "Bool" },
-	},
 	["IntersectOperation"] = {
 		{ "AssemblyLinearVelocity", "Vector3" },
 		{ "AssemblyAngularVelocity", "Vector3" },
-		{ "FluidFidelity", "Enum.FluidFidelity" },
 		{ "CollisionPrecision", "Float32" },
 		{ "CollisionFidelity", "Enum.CollisionFidelity" },
 		{ "Rotation", "Vector3" },
@@ -378,16 +370,6 @@ return {
 	["LocalScript"] = {
 		{ "Enabled", "Bool" },
 	},
-	["LuauExpressionService"] = {
-		{ "Archivable", "Bool" },
-	},
-	["MaterialImportData"] = {
-		{ "DiffuseVersionedAssetId", "Int64" },
-		{ "EmissiveVersionedAssetId", "Int64" },
-		{ "MetalnessVersionedAssetId", "Int64" },
-		{ "NormalVersionedAssetId", "Int64" },
-		{ "RoughnessVersionedAssetId", "Int64" },
-	},
 	["MaterialVariant"] = {
 		{ "EmissiveMaskContent", "ContentId" },
 		{ "NormalMapContent", "ContentId" },
@@ -395,17 +377,10 @@ return {
 		{ "MetalnessMapContent", "ContentId" },
 		{ "RoughnessMapContent", "ContentId" },
 	},
-	["MemoryStoreDistributedCounter"] = {
-		{ "Archivable", "Bool" },
-	},
-	["MeshImportData"] = {
-		{ "VersionedAssetId", "Int64" },
-	},
 	["MeshPart"] = {
 		{ "TextureContent", "ContentId" },
 		{ "AssemblyLinearVelocity", "Vector3" },
 		{ "AssemblyAngularVelocity", "Vector3" },
-		{ "FluidFidelity", "Enum.FluidFidelity" },
 		{ "CollisionPrecision", "Float32" },
 		{ "CollisionFidelity", "Enum.CollisionFidelity" },
 		{ "Rotation", "Vector3" },
@@ -413,6 +388,7 @@ return {
 		{ "Origin", "CFrame" },
 	},
 	["Model"] = {
+		{ "ExplorerIconContent", "ContentId" },
 		{ "Pivot Offset", "CFrame" },
 		{ "Origin", "CFrame" },
 	},
@@ -425,10 +401,14 @@ return {
 	["Mouse"] = {
 		{ "IconContent", "ContentId" },
 	},
+	["NavigationGenerator"] = {
+		{ "Position", "Vector3" },
+		{ "WorldCFrame", "CFrame" },
+		{ "WorldPosition", "Vector3" },
+	},
 	["NegateOperation"] = {
 		{ "AssemblyLinearVelocity", "Vector3" },
 		{ "AssemblyAngularVelocity", "Vector3" },
-		{ "FluidFidelity", "Enum.FluidFidelity" },
 		{ "CollisionPrecision", "Float32" },
 		{ "CollisionFidelity", "Enum.CollisionFidelity" },
 		{ "Rotation", "Vector3" },
@@ -447,22 +427,24 @@ return {
 	},
 	["ParticleEmitter"] = {
 		{ "TextureContent", "ContentId" },
+		{ "DetailContent", "ContentId" },
+		{ "WarpContent", "ContentId" },
+	},
+	["ParticleEmitter2D"] = {
+		{ "TextureContent", "ContentId" },
 	},
 	["PartOperation"] = {
 		{ "AssemblyLinearVelocity", "Vector3" },
 		{ "AssemblyAngularVelocity", "Vector3" },
-		{ "FluidFidelity", "Enum.FluidFidelity" },
 		{ "CollisionPrecision", "Float32" },
 		{ "CollisionFidelity", "Enum.CollisionFidelity" },
 		{ "Rotation", "Vector3" },
 		{ "Pivot Offset", "CFrame" },
 		{ "Origin", "CFrame" },
 	},
-	["Path3D"] = {
-		{ "Archivable", "Bool" },
-	},
-	["PinShortcutService"] = {
-		{ "Archivable", "Bool" },
+	["PhysicsActivitySensor"] = {
+		{ "Position", "Vector3" },
+		{ "Size", "Vector3" },
 	},
 	["Platform"] = {
 		{ "AssemblyLinearVelocity", "Vector3" },
@@ -477,10 +459,6 @@ return {
 		{ "DisplayName", "String" },
 		{ "HasVerifiedBadge", "Bool" },
 		{ "UserId", "Int64" },
-	},
-	["PlayerControlState"] = {
-		{ "Owner", "Ref" },
-		{ "Archivable", "Bool" },
 	},
 	["PlayerMouse"] = {
 		{ "IconContent", "ContentId" },
@@ -498,19 +476,14 @@ return {
 		{ "Icon", "ContentId" },
 		{ "IconContent", "ContentId" },
 	},
-	["PopLatencyService"] = {
-		{ "Archivable", "Bool" },
-	},
 	["ProceduralModel"] = {
+		{ "ExplorerIconContent", "ContentId" },
 		{ "Pivot Offset", "CFrame" },
 		{ "Origin", "CFrame" },
 	},
 	["PVInstance"] = {
 		{ "Pivot Offset", "CFrame" },
 		{ "Origin", "CFrame" },
-	},
-	["RequestOrchestratorService"] = {
-		{ "Archivable", "Bool" },
 	},
 	["RunService"] = {
 		{ "RunState", "Enum.RunState" },
@@ -520,9 +493,6 @@ return {
 	},
 	["Script"] = {
 		{ "Enabled", "Bool" },
-	},
-	["ScriptScannerService"] = {
-		{ "Archivable", "Bool" },
 	},
 	["ScrollingFrame"] = {
 		{ "MidImageContent", "ContentId" },
@@ -559,6 +529,9 @@ return {
 		{ "SkyboxUpContent", "ContentId" },
 		{ "SunTextureContent", "ContentId" },
 	},
+	["Sound"] = {
+		{ "AudioContent", "ContentId" },
+	},
 	["SpawnLocation"] = {
 		{ "AssemblyLinearVelocity", "Vector3" },
 		{ "AssemblyAngularVelocity", "Vector3" },
@@ -570,13 +543,8 @@ return {
 		{ "MeshContent", "ContentId" },
 		{ "TextureContent", "ContentId" },
 	},
-	["StateMachineDefinition"] = {
-		{ "Archivable", "Bool" },
-	},
-	["StateMachineTransitionDefinition"] = {
-		{ "Archivable", "Bool" },
-	},
 	["Status"] = {
+		{ "ExplorerIconContent", "ContentId" },
 		{ "Pivot Offset", "CFrame" },
 		{ "Origin", "CFrame" },
 	},
@@ -639,6 +607,10 @@ return {
 	},
 	["SurfaceAppearance"] = {
 		{ "EmissiveMaskContent", "ContentId" },
+		{ "ColorMapContent", "ContentId" },
+		{ "MetalnessMapContent", "ContentId" },
+		{ "NormalMapContent", "ContentId" },
+		{ "RoughnessMapContent", "ContentId" },
 	},
 	["Terrain"] = {
 		{ "MaterialColors", "BinaryString" },
@@ -673,17 +645,22 @@ return {
 		{ "Text", "String" },
 		{ "Translation", "String" },
 	},
+	["TextChatService"] = {
+		{ "ChatTranslationEnabled", "Bool" },
+	},
+	["TextDocument"] = {
+		{ "TextContent", "ContentId" },
+	},
 	["Texture"] = {
 		{ "NormalMapContent", "ContentId" },
 		{ "ColorMapContent", "ContentId" },
 		{ "EmissiveMaskContent", "ContentId" },
-		{ "EmissiveStrength", "Float32" },
-		{ "EmissiveTint", "Color3" },
 		{ "MetalnessMapContent", "ContentId" },
 		{ "RoughnessMapContent", "ContentId" },
 		{ "TextureContent", "ContentId" },
 	},
 	["Tool"] = {
+		{ "ExplorerIconContent", "ContentId" },
 		{ "TextureContent", "ContentId" },
 		{ "Pivot Offset", "CFrame" },
 		{ "Origin", "CFrame" },
@@ -694,7 +671,6 @@ return {
 	["TriangleMeshPart"] = {
 		{ "AssemblyLinearVelocity", "Vector3" },
 		{ "AssemblyAngularVelocity", "Vector3" },
-		{ "FluidFidelity", "Enum.FluidFidelity" },
 		{ "CollisionPrecision", "Float32" },
 		{ "CollisionFidelity", "Enum.CollisionFidelity" },
 		{ "Rotation", "Vector3" },
@@ -705,7 +681,6 @@ return {
 		{ "AssemblyLinearVelocity", "Vector3" },
 		{ "AssemblyAngularVelocity", "Vector3" },
 		{ "Rotation", "Vector3" },
-		{ "Style", "Enum.Style" },
 		{ "Pivot Offset", "CFrame" },
 		{ "Origin", "CFrame" },
 	},
@@ -713,15 +688,9 @@ return {
 		{ "ActivatedCursorIconContent", "ContentId" },
 		{ "CursorIconContent", "ContentId" },
 	},
-	["UIShadow"] = {
-		{ "Inset", "Bool" },
-		{ "Mode", "Enum.ApplyShadowMode" },
-		{ "ShowBehindParent", "Bool" },
-	},
 	["UnionOperation"] = {
 		{ "AssemblyLinearVelocity", "Vector3" },
 		{ "AssemblyAngularVelocity", "Vector3" },
-		{ "FluidFidelity", "Enum.FluidFidelity" },
 		{ "CollisionPrecision", "Float32" },
 		{ "CollisionFidelity", "Enum.CollisionFidelity" },
 		{ "Rotation", "Vector3" },
@@ -749,18 +718,8 @@ return {
 		{ "VideoContent", "ContentId" },
 	},
 	["ViewportCamera"] = {
-		{ "CameraSubject", "Ref" },
-		{ "CameraType", "Enum.CameraType" },
 		{ "DiagonalFieldOfView", "Float32" },
-		{ "FieldOfView", "Float32" },
-		{ "FieldOfViewMode", "Enum.FieldOfViewMode" },
 		{ "MaxAxisFieldOfView", "Float32" },
-		{ "CFrame", "CFrame" },
-		{ "Focus", "CFrame" },
-		{ "HeadLocked", "Bool" },
-		{ "HeadScale", "Float32" },
-		{ "VRTiltAndRollEnabled", "Bool" },
-		{ "Archivable", "Bool" },
 		{ "Pivot Offset", "CFrame" },
 		{ "Origin", "CFrame" },
 	},
@@ -780,20 +739,17 @@ return {
 	["WeldConstraint"] = {
 		{ "Enabled", "Bool" },
 	},
-	["WindowProtocolService"] = {
-		{ "Archivable", "Bool" },
-	},
 	["Workspace"] = {
-		{ "ExpandedTerrain", "Enum.RolloutState" },
+		{ "ExplorerIconContent", "ContentId" },
 		{ "InsertPoint", "Vector3" },
-		{ "PredictiveStreamingMode", "Enum.PredictiveStreamingMode" },
 	},
 	["WorldModel"] = {
-		{ "UseWorkspaceCollisionGroups", "Bool" },
+		{ "ExplorerIconContent", "ContentId" },
 		{ "Pivot Offset", "CFrame" },
 		{ "Origin", "CFrame" },
 	},
 	["WorldRoot"] = {
+		{ "ExplorerIconContent", "ContentId" },
 		{ "Pivot Offset", "CFrame" },
 		{ "Origin", "CFrame" },
 	},
@@ -805,6 +761,9 @@ return {
 		{ "ReferenceMeshContent", "ContentId" },
 		{ "Color", "Color3" },
 		{ "DebugMode", "Enum.WrapLayerDebugMode" },
+		{ "NonUniformScaleContent", "ContentId" },
+		{ "RotateUniformScaleContent", "ContentId" },
+		{ "UniformScaleContent", "ContentId" },
 	},
 	["WrapTarget"] = {
 		{ "CageMeshContent", "ContentId" },

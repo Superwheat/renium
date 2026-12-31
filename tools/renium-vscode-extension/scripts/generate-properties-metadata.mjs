@@ -1,6 +1,4 @@
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
@@ -237,108 +235,6 @@ function categoryLabel(category) {
 }
 
 
-function normalizePropertySource(raw) {
-  const record = safeObject(raw);
-  if (!Array.isArray(record.Classes)) {
-    const enums = safeObject(record.Enums);
-    const classes = {};
-    for (const [className, rawClass] of Object.entries(safeObject(record.Classes))) {
-      const classRecord = safeObject(rawClass);
-      const properties = {};
-      for (const [propertyName, rawProperty] of Object.entries(safeObject(classRecord.Properties))) {
-        const property = safeObject(rawProperty);
-        properties[propertyName] = {
-          ...property,
-          Name: String(property.Name ?? propertyName),
-          Tags: safeArray(property.Tags).map(String),
-        };
-      }
-      classes[className] = {
-        Name: String(classRecord.Name ?? className),
-        Superclass: typeof classRecord.Superclass === "string" ? classRecord.Superclass : undefined,
-        Tags: safeArray(classRecord.Tags).map(String),
-        Properties: properties,
-        DefaultProperties: safeObject(classRecord.DefaultProperties),
-      };
-    }
-    return { classes, enums, sourceKind: "rbx-dom" };
-  }
-
-  const { Classes: classes, Enums: enums } = normalizeApiDump(record);
-  return { classes, enums, sourceKind: "api-dump" };
-}
-
-function findLatestStudioExecutable() {
-  const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
-  const versionsRoot = path.join(localAppData, "Roblox", "Versions");
-  if (!fs.existsSync(versionsRoot)) {
-    return undefined;
-  }
-  const candidates = [];
-  for (const entry of fs.readdirSync(versionsRoot, { withFileTypes: true })) {
-    if (!entry.isDirectory()) {
-      continue;
-    }
-    const candidate = path.join(versionsRoot, entry.name, "RobloxStudioBeta.exe");
-    if (!fs.existsSync(candidate)) {
-      continue;
-    }
-    const stat = fs.statSync(candidate);
-    candidates.push({ path: candidate, mtimeMs: stat.mtimeMs });
-  }
-  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  return candidates[0];
-}
-
-function waitForFile(pathToWaitFor, minBytes, timeoutMs) {
-  const started = Date.now();
-  const sleepBuffer = new SharedArrayBuffer(4);
-  const sleepView = new Int32Array(sleepBuffer);
-  while (Date.now() - started < timeoutMs) {
-    if (fs.existsSync(pathToWaitFor) && fs.statSync(pathToWaitFor).size >= minBytes) {
-      return true;
-    }
-    Atomics.wait(sleepView, 0, 0, 100);
-  }
-  return fs.existsSync(pathToWaitFor) && fs.statSync(pathToWaitFor).size >= minBytes;
-}
-
-function ensureStudioApiDump(repoRoot, refreshStudioApi = false) {
-  const outputPath = path.join(repoRoot, "tools", "API-Dump.json");
-  if (!refreshStudioApi) {
-    return fs.existsSync(outputPath) ? outputPath : undefined;
-  }
-  const studio = findLatestStudioExecutable();
-  if (!studio) {
-    return fs.existsSync(outputPath) ? outputPath : undefined;
-  }
-
-  const outputStat = fs.existsSync(outputPath) ? fs.statSync(outputPath) : undefined;
-  if (outputStat && outputStat.size > 1024 * 1024 && outputStat.mtimeMs >= studio.mtimeMs) {
-    return outputPath;
-  }
-
-  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-  spawnSync(studio.path, ["-API", outputPath], {
-    cwd: path.dirname(outputPath),
-    stdio: "ignore",
-    windowsHide: true,
-    timeout: 120000,
-  });
-  return waitForFile(outputPath, 1024 * 1024, 30000) ? outputPath : outputStat ? outputPath : undefined;
-}
-
-function resolvePropertySource(repoRoot, refreshStudioApi = false) {
-  const studioApiDump = ensureStudioApiDump(repoRoot, refreshStudioApi);
-  return [
-    studioApiDump,
-    path.join(repoRoot, "API-Dump.json"),
-    path.join(repoRoot, "tools", "API-Dump.json"),
-    path.join(repoRoot, "Full-API-Dump.json"),
-    path.join(repoRoot, "tools", "vendor", "rbx-dom", "rbx_dom_lua", "src", "database.json"),
-  ].find((candidate) => candidate && fs.existsSync(candidate));
-}
-
 function propertyDataType(property) {
   if (property?.DataType?.Enum) {
     return `Enum.${property.DataType.Enum}`;
@@ -369,14 +265,9 @@ function propertyTags(property) {
   return new Set(safeArray(property?.Tags).map(String));
 }
 
-function hasBlockedTag(property, options = {}) {
-  const allowHidden = options.allowHidden === true;
-  const allowNotScriptable = options.allowNotScriptable === true;
+function hasBlockedTag(property, allowNotScriptable) {
   const tags = propertyTags(property);
   for (const tag of BLOCKED_TAGS) {
-    if (tag === "Hidden" && allowHidden) {
-      continue;
-    }
     if (tag === "NotScriptable" && allowNotScriptable) {
       continue;
     }
@@ -416,41 +307,8 @@ function isSerializedProperty(property) {
   return canonical.Serialization !== "DoesNotSerialize";
 }
 
-function isApiDumpProperty(property) {
-  return property?.SourceKind === "api-dump";
-}
-
 function classHasTag(classes, className, tag) {
   return safeArray(classes[className]?.Tags).includes(tag);
-}
-
-function hasOwnDefaultProperty(classes, className, propertyName) {
-  const defaults = safeObject(classes[className]?.DefaultProperties);
-  return Object.prototype.hasOwnProperty.call(defaults, propertyName);
-}
-
-function isDefaultBackedProperty(classes, className, declaringClass, propertyName) {
-  return hasOwnDefaultProperty(classes, className, propertyName) ||
-    hasOwnDefaultProperty(classes, declaringClass, propertyName);
-}
-
-function allowsHiddenDefaultBackedProperty(propertyName, property) {
-  const tags = propertyTags(property);
-  if (propertyName === "AvatarJointUpgrade_SerializedRollout") {
-    return true;
-  }
-  const dataType = propertyDataType(property);
-  if (!tags.has("Hidden")) {
-    return false;
-  }
-  if (!tags.has("NotScriptable") || tags.has("NotReplicated")) {
-    return false;
-  }
-  if (dataType !== "Enum.LoadCharacterLayeredClothing") {
-    return false;
-  }
-  return !/^GameSettings/i.test(propertyName) &&
-    !/Serialized|Rollout/i.test(propertyName);
 }
 
 function shouldEmitProperty(className, propertyName, category) {
@@ -511,7 +369,6 @@ function isWritablePropertyForClass(classes, className, declaringClass, property
   if (isAlwaysHiddenPropertyName(propertyName)) {
     return false;
   }
-  const defaultBacked = isDefaultBackedProperty(classes, className, declaringClass, propertyName);
   const materialServiceOverride = className === "MaterialService" &&
     declaringClass === "MaterialService" &&
     property.Category === "Material Overrides" &&
@@ -521,18 +378,8 @@ function isWritablePropertyForClass(classes, className, declaringClass, property
     return false;
   }
   const writeSecurity = property.Security?.Write;
-  const apiDumpStudioWritable = isApiDumpProperty(property) &&
-    (writeSecurity === undefined || ALLOWED_WRITE_SECURITY.has(writeSecurity));
-  if (hasBlockedTag(property, {
-    allowHidden: defaultBacked && allowsHiddenDefaultBackedProperty(propertyName, property),
-    allowNotScriptable: defaultBacked || apiDumpStudioWritable || materialServiceOverride,
-  })) {
-    return false;
-  }
-  if (!defaultBacked && !materialServiceOverride && writeSecurity !== undefined && !ALLOWED_WRITE_SECURITY.has(writeSecurity)) {
-    return false;
-  }
-  if (!defaultBacked && !materialServiceOverride && property.Scriptability && property.Scriptability !== "ReadWrite") {
+  const studioWritable = writeSecurity === undefined || ALLOWED_WRITE_SECURITY.has(writeSecurity);
+  if (hasBlockedTag(property, studioWritable || materialServiceOverride) || (!studioWritable && !materialServiceOverride)) {
     return false;
   }
   if (!isSerializedProperty(property) && !allowsNonSerializedPropertyForClass(className, propertyName)) {
@@ -652,36 +499,6 @@ function numericOrder(value) {
     return Number.isFinite(numericValue) ? numericValue : undefined;
   }
   return undefined;
-}
-
-function findLatestReflectionMetadata(repoRoot) {
-  const localCandidates = [
-    path.join(repoRoot, "ReflectionMetadata.xml"),
-    path.join(repoRoot, "tools", "ReflectionMetadata.xml"),
-  ].filter((candidate) => fs.existsSync(candidate));
-  if (localCandidates.length > 0) {
-    return localCandidates[0];
-  }
-
-  const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
-  const versionsRoot = path.join(localAppData, "Roblox", "Versions");
-  if (!fs.existsSync(versionsRoot)) {
-    return undefined;
-  }
-  const candidates = [];
-  for (const entry of fs.readdirSync(versionsRoot, { withFileTypes: true })) {
-    if (!entry.isDirectory()) {
-      continue;
-    }
-    const candidate = path.join(versionsRoot, entry.name, "ReflectionMetadata.xml");
-    if (!fs.existsSync(candidate)) {
-      continue;
-    }
-    const stat = fs.statSync(candidate);
-    candidates.push({ path: candidate, mtimeMs: stat.mtimeMs });
-  }
-  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  return candidates[0]?.path;
 }
 
 function loadSorterData(extensionRoot) {
@@ -874,24 +691,6 @@ function studioCategoryHint(className, propertyName, dataType, category) {
   return undefined;
 }
 
-function displaySourcePath(sourcePath, repoRoot) {
-  if (!sourcePath) {
-    return undefined;
-  }
-  const relativeToRepo = path.relative(repoRoot, sourcePath);
-  if (relativeToRepo && !relativeToRepo.startsWith("..") && !path.isAbsolute(relativeToRepo)) {
-    return relativeToRepo.replace(/\\/g, "/");
-  }
-  const localAppData = process.env.LOCALAPPDATA;
-  if (localAppData) {
-    const relativeToLocalAppData = path.relative(localAppData, sourcePath);
-    if (relativeToLocalAppData && !relativeToLocalAppData.startsWith("..") && !path.isAbsolute(relativeToLocalAppData)) {
-      return `%LOCALAPPDATA%/${relativeToLocalAppData.replace(/\\/g, "/")}`;
-    }
-  }
-  return sourcePath;
-}
-
 function luaString(value) {
   return JSON.stringify(String(value));
 }
@@ -1033,9 +832,6 @@ function rbxDomStudioSchemaNames(database) {
 
 function writeStudioApiSchemaModule(repoRoot, generatedClasses) {
   const pluginRoot = path.join(repoRoot, "tools", "plugin_ws_bridge");
-  if (!fs.existsSync(pluginRoot)) {
-    return undefined;
-  }
   const databasePath = path.join(repoRoot, "tools", "vendor", "rbx-dom", "rbx_dom_lua", "src", "database.json");
   const bundledProperties = rbxDomStudioSchemaNames(JSON.parse(fs.readFileSync(databasePath, "utf8")));
   const outputPath = path.join(pluginRoot, GENERATED_STUDIO_API_SCHEMA_FILE_NAME);
@@ -1066,23 +862,14 @@ function writeStudioApiSchemaModule(repoRoot, generatedClasses) {
   }
   lines.push("}");
   fs.writeFileSync(outputPath, `${lines.join("\n")}\n`, "utf8");
-  return outputPath;
 }
 
-export function generateRobloxPropertiesMetadata(options = {}) {
-  const extensionRoot = options.extensionRoot ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-  const repoRoot = options.repoRoot ?? path.resolve(extensionRoot, "..", "..");
-  const outputPath = options.outputPath ?? path.join(extensionRoot, "resources", GENERATED_FILE_NAME);
-  const propertySourcePath = resolvePropertySource(repoRoot, options.refreshStudioApi === true);
-  if (!propertySourcePath) {
-    throw new Error("Could not find API-Dump.json, Full-API-Dump.json, or the vendored rbx_dom database.json.");
-  }
-
-  const { classes, enums, sourceKind } = normalizePropertySource(JSON.parse(fs.readFileSync(propertySourcePath, "utf8")));
-  const reflectionPath = findLatestReflectionMetadata(repoRoot);
-  const reflection = reflectionPath
-    ? parseReflectionMetadata(fs.readFileSync(reflectionPath, "utf8"))
-    : { classes: {} };
+function generateRobloxPropertiesMetadata(apiDumpPath, reflectionMetadataPath) {
+  const extensionRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const repoRoot = path.resolve(extensionRoot, "..", "..");
+  const outputPath = path.join(extensionRoot, "resources", GENERATED_FILE_NAME);
+  const { Classes: classes, Enums: enums } = normalizeApiDump(JSON.parse(fs.readFileSync(apiDumpPath, "utf8")));
+  const reflection = parseReflectionMetadata(fs.readFileSync(reflectionMetadataPath, "utf8"));
   const sorter = loadSorterData(extensionRoot);
   const sorterLookup = buildSorterLookup(sorter.data);
 
@@ -1174,33 +961,21 @@ export function generateRobloxPropertiesMetadata(options = {}) {
 
   const payload = {
     version: 1,
-    sources: {
-      propertySource: displaySourcePath(propertySourcePath, repoRoot),
-      propertySourceKind: sourceKind,
-      reflectionMetadata: displaySourcePath(reflectionPath, repoRoot),
-      propertySorter: displaySourcePath(sorter.path, repoRoot),
-    },
     classes: generatedClasses,
   };
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   fs.writeFileSync(outputPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
-  const studioApiSchemaPath = process.env.RENIUM_SKIP_PLUGIN_SCHEMA_WRITE === "1"
-    ? undefined
-    : writeStudioApiSchemaModule(repoRoot, generatedClasses);
+  writeStudioApiSchemaModule(repoRoot, generatedClasses);
   const classList = writeRobloxClassListModule(extensionRoot, classes);
   return {
-    outputPath,
-    studioApiSchemaPath,
-    classListPath: classList.outputPath,
     classCount: Object.keys(generatedClasses).length,
     classPickerCount: classList.classCount,
   };
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const result = generateRobloxPropertiesMetadata();
-  console.log(`Generated ${path.relative(process.cwd(), result.outputPath)} (${result.classCount} metadata classes)`);
-  if (result.classListPath) {
-    console.log(`Generated ${path.relative(process.cwd(), result.classListPath)} (${result.classPickerCount} picker classes)`);
-  }
+const [apiDumpPath, reflectionMetadataPath] = process.argv.slice(2);
+if (!apiDumpPath || !reflectionMetadataPath) {
+  throw new Error("Usage: node generate-properties-metadata.mjs API_DUMP REFLECTION_METADATA");
 }
+const result = generateRobloxPropertiesMetadata(apiDumpPath, reflectionMetadataPath);
+console.log(`${result.classCount} classes with properties, ${result.classPickerCount} classes to insert`);
