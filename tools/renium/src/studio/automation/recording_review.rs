@@ -18,7 +18,7 @@ use crate::app::output::print_tables;
 use crate::cli::{RecordReviewArgs, ReviewSelection};
 use crate::studio::sound;
 use crate::system::files::{canonical_path, publish_temp, temp_path_for};
-use crate::system::picture::{Region, cut, region, shares, write_number};
+use crate::system::picture::{Region, cut, region, shares, write_label};
 use crate::system::{LockRecover, captures};
 
 const PAGE_SIZE: u32 = 12;
@@ -27,9 +27,6 @@ const MOST: usize = 48;
 const MOST_FILMS: usize = 4;
 /// The largest sheet, which is still shown as it is.
 const SHEET: (usize, usize) = (1440, 1176);
-/// How many jumps are shown, and how wide each picture of them is.
-const MOST_JUMPS: usize = 3;
-const JUMP_WIDTH: usize = 320;
 const TILE_WIDTH: usize = 480;
 const TILE_HEIGHT: usize = 270;
 const LABEL_HEIGHT: usize = 24;
@@ -514,11 +511,12 @@ impl Sheet {
             self.pixels[offset..offset + pixels.len()].copy_from_slice(pixels);
         }
         if self.labels {
-            write_number(
+            write_label(
                 &mut self.pixels,
                 (self.width, 3),
                 (left + 4, top + self.tile.1 + 4),
-                label,
+                // Not over the one beside it.
+                label.get(..cell_width / 12).unwrap_or(label),
             );
         }
     }
@@ -629,6 +627,29 @@ fn common(videos: &[Video]) -> Vec<u64> {
     (0..4).map(|index| last * index / 3).collect()
 }
 
+/// A sheet with the picture before, at and after each of these jumps, and which
+/// part of which picture of a film with `last` pictures stands where on it.
+fn jump_sheet(told: &[&Jump], size: (usize, usize), last: u32, sheet: usize) -> (Sheet, Vec<Tile>) {
+    // Many of them stand two in a row.
+    let (across, wide) = if told.len() > 3 { (6, 240) } else { (3, 320) };
+    let tile = (wide, wide * 9 / 16);
+    let frames = told.iter().flat_map(|jump| {
+        let region = around(jump.region(size), size);
+        jump.frames().map(|frame| (frame.clamp(1, last), region))
+    });
+    let tiles = frames.enumerate().map(|(place, (frame, region))| Tile {
+        film: 0,
+        frame,
+        region,
+        sheet,
+        place,
+    });
+    (
+        Sheet::of(tile, tile, across, 3 * told.len(), true),
+        tiles.collect(),
+    )
+}
+
 pub(crate) fn review(files: &[&Path], selection: &ReviewSelection, tell: Tell) -> Result<Value> {
     let files = files.iter().map(|file| {
         canonical_path(file).with_context(|| format!("Recording not found: {}. Pass the video path returned by re, or select frames directly with re --at-ms 0,500", file.display()))
@@ -643,18 +664,21 @@ pub(crate) fn review(files: &[&Path], selection: &ReviewSelection, tell: Tell) -
     let mode = match selection {
         _ if several => "compare",
         _ if picks => "selection",
+        ReviewSelection { jumps: Some(_), .. } => "jumps",
         ReviewSelection { frame: Some(_), .. } => "frame",
         ReviewSelection { page: Some(_), .. } => "page",
         _ => "overview",
     };
     ensure!(
-        !several || videos.len() <= MOST_FILMS && selection.page.is_none(),
-        "Up to {MOST_FILMS} films stand side by side, at moments you name with --at-ms, --at-game or --frames, or at four of their own; --page takes one film"
+        !several || videos.len() <= MOST_FILMS && selection.page.or(selection.jumps).is_none(),
+        "Up to {MOST_FILMS} films stand side by side, at moments you name with --at-ms, --at-game or --frames, or at four of their own; --page and --jumps take one film"
     );
     let notes = files.iter().map(|file| Notes::of(file)).collect::<Vec<_>>();
     let mut shown = Vec::new();
     for (video, notes) in videos.iter().zip(&notes) {
-        shown.push(if picks {
+        shown.push(if mode == "jumps" {
+            Vec::new()
+        } else if picks {
             selection.picked(video, notes.as_ref())?
         } else if several && selection.frame.is_none() {
             let moments = common(&videos).into_iter();
@@ -711,25 +735,27 @@ pub(crate) fn review(files: &[&Path], selection: &ReviewSelection, tell: Tell) -
             Sheet::new(source, count, true)
         });
     }
-    let jumps = notes[0].as_ref().map_or(&[][..], |notes| &notes.jumps);
-    let (told, _) = worst(jumps);
+    let jumps = notes[0].iter().flat_map(|notes| notes.jumps.clone());
+    let jumps = jumps
+        .filter(|jump| part.is_none_or(|part| jump.is_in(part)))
+        .collect::<Vec<_>>();
+    let page = selection.jumps.unwrap_or(1) as usize;
+    let (told, _) = worst(&jumps, page);
+    if mode == "jumps" && told.is_empty() {
+        let none = match (&notes[0], jumps.len()) {
+            (None, _) => "not known: only a film of `rbx rs` has them",
+            (_, 0) => "none",
+            _ => "no more than on the pages before",
+        };
+        return Ok(json!({ "recording": files[0], "mode": mode, "jumps": none }));
+    }
     let mut jumps_at = None;
-    if tell == Tell::Pictures && mode == "overview" && !told.is_empty() {
+    if tell == Tell::Pictures && ["overview", "jumps"].contains(&mode) && !told.is_empty() {
         jumps_at = Some(sheets.len());
-        let tile = (JUMP_WIDTH, JUMP_WIDTH * 9 / 16);
-        let count = 3 * told.len().min(MOST_JUMPS);
-        sheets.push(Sheet::of(tile, tile, 3, count, true));
-        for (row, jump) in told.iter().take(MOST_JUMPS).enumerate() {
-            for (column, frame) in jump.frames().into_iter().enumerate() {
-                tiles.push(Tile {
-                    film: 0,
-                    frame: frame.clamp(1, videos[0].times.len() as u32),
-                    region: around(jump.region(size), size),
-                    sheet: sheets.len() - 1,
-                    place: 3 * row + column,
-                });
-            }
-        }
+        let last = videos[0].times.len() as u32;
+        let (sheet, own) = jump_sheet(&told, size, last, sheets.len());
+        sheets.push(sheet);
+        tiles.extend(own);
     }
 
     let sheets = Mutex::new(sheets);
@@ -763,7 +789,7 @@ pub(crate) fn review(files: &[&Path], selection: &ReviewSelection, tell: Tell) -
     }
 
     let mut result = json!({ "path": paths[0], "mode": mode });
-    if let Some(index) = jumps_at {
+    if let Some(index) = jumps_at.filter(|_| mode == "overview") {
         result["jumpsPicture"] = paths.remove(index);
     }
     if paths.len() > 1 {
@@ -775,7 +801,7 @@ pub(crate) fn review(files: &[&Path], selection: &ReviewSelection, tell: Tell) -
         Tell::Lines(from) => from,
         Tell::Pictures => 0,
     };
-    if let Some(lines) = lines(video, jumps, from) {
+    if let Some(lines) = lines(video, &jumps, page, from) {
         result["jumps"] = json!(lines);
     }
     if several {
@@ -792,12 +818,15 @@ pub(crate) fn review(files: &[&Path], selection: &ReviewSelection, tell: Tell) -
         })
     });
     let (page, sheet) = (selection.page, &sheets[0]);
+    // These pages are of the pictures, not of the jumps.
+    let paged = (mode != "jumps").then(|| (frames.collect::<Vec<_>>(), pages));
     let more = json!({
         "recording": files[0], "width": sheet.width, "height": sheet.height,
         "sourceWidth": video.width, "sourceHeight": video.height,
         "totalFrames": total, "durationMs": video.duration_ms,
         "sampled": mode == "overview" && shown[0].len() < video.times.len(),
-        "frames": frames.collect::<Vec<_>>(), "page": page, "totalPages": pages,
+        "frames": paged.as_ref().map(|paged| &paged.0), "page": page,
+        "totalPages": paged.as_ref().map(|paged| paged.1),
         "nextPage": page.filter(|page| *page < pages).map(|page| page + 1),
     });
     if let (Some(result), Value::Object(more)) = (result.as_object_mut(), more) {
@@ -806,8 +835,49 @@ pub(crate) fn review(files: &[&Path], selection: &ReviewSelection, tell: Tell) -
     Ok(result)
 }
 
-/// Adds when in the game's time each film runs and the graphics level it was
-/// drawn at: a list where there are several.
+/// The least a film stands still before that is told, and how many of its usual
+/// steps from picture to picture that is at least.
+const GAP: (u64, u64) = (100, 3);
+const MOST_GAPS: usize = 5;
+
+/// When a film has no new picture for far longer than usual.
+fn gaps(times: &[u64], duration_ms: u64) -> Option<Vec<String>> {
+    let ends = times.iter().skip(1).chain([&duration_ms]);
+    let steps = (times.iter().zip(ends))
+        .map(|(from, to)| (*from, to.saturating_sub(*from)))
+        .collect::<Vec<_>>();
+    let mut usual = steps.iter().map(|(_, step)| *step).collect::<Vec<_>>();
+    usual.sort_unstable();
+    let least = GAP.0.max(GAP.1 * usual[usual.len() / 2]);
+    let mut gaps = (steps.into_iter())
+        .filter(|(_, step)| *step > least)
+        .collect::<Vec<_>>();
+    gaps.sort_by_key(|(_, step)| std::cmp::Reverse(*step));
+    let rest = gaps.split_off(gaps.len().min(MOST_GAPS));
+    gaps.sort_unstable();
+    let seconds = |ms: u64| ms as f64 / 1000.0;
+    let mut told = (gaps.into_iter())
+        .map(|(from, step)| {
+            format!(
+                "{:.2} s without a new picture from {:.2} s",
+                seconds(step),
+                seconds(from)
+            )
+        })
+        .collect::<Vec<_>>();
+    if !rest.is_empty() {
+        let all = rest.iter().map(|(_, step)| *step).sum();
+        told.push(format!(
+            "and {} shorter, {:.2} s in all",
+            rest.len(),
+            seconds(all)
+        ));
+    }
+    Some(told).filter(|told| !told.is_empty())
+}
+
+/// Adds when in the game's time each film runs, the graphics level it was drawn
+/// at and where it stands still: a list where there are several.
 fn say_conditions(result: &mut Value, videos: &[Video], notes: &[Option<Notes>]) {
     let films = videos.iter().zip(notes);
     let clocks = films.map(|(video, notes)| {
@@ -820,6 +890,13 @@ fn say_conditions(result: &mut Value, videos: &[Video], notes: &[Option<Notes>])
     for (key, of) in [
         ("gameTime", clocks.collect::<Vec<_>>()),
         ("level", levels.collect()),
+        (
+            "gaps",
+            videos
+                .iter()
+                .map(|video| Some(json!(gaps(&video.times, video.duration_ms)?)))
+                .collect(),
+        ),
     ] {
         match &of[..] {
             [one] if one.is_some() => result[key] = json!(one),
@@ -829,17 +906,20 @@ fn say_conditions(result: &mut Value, videos: &[Video], notes: &[Option<Notes>])
     }
 }
 
-/// A line on each jump of a film, with its seconds counted from `from_ms`.
-fn lines(video: &Video, jumps: &[Jump], from_ms: u64) -> Option<Vec<String>> {
+/// A line on each jump of this page, with its seconds counted from `from_ms`.
+fn lines(video: &Video, jumps: &[Jump], page: usize, from_ms: u64) -> Option<Vec<String>> {
     let at = |frame: u32| {
         let at = video.times.get(frame as usize - 1).copied();
         (at.unwrap_or(video.duration_ms) as f64 - from_ms as f64) / 1000.0
     };
     let size = (video.width, video.height);
-    let (told, more) = worst(jumps);
+    let (told, more) = worst(jumps, page);
     let mut lines = (told.iter().map(|jump| jump.said(size, at))).collect::<Vec<_>>();
     if more > 0 {
-        lines.push(format!("and {more} more"));
+        lines.push(format!(
+            "and {more} smaller: `rbx rf FILE --jumps {}`",
+            page + 1
+        ));
     }
     Some(lines).filter(|lines| !lines.is_empty())
 }
@@ -877,16 +957,21 @@ pub(super) fn attach_review(recording: &mut Value, selection: Option<&ReviewSele
         return;
     };
     let Some(selection) = selection else {
-        let Some((video, notes)) = Video::open(&path).ok().zip(Notes::of(&path)) else {
+        let Ok(video) = Video::open(&path) else {
             return;
         };
+        let notes = Notes::of(&path).unwrap_or_default();
         for (key, told) in [
             (
                 "gameTime",
                 notes.game_time(video.duration_ms).map(Value::from),
             ),
             ("level", notes.level.map(level_said)),
-            ("jumps", lines(&video, &notes.jumps, 0).map(Value::from)),
+            ("jumps", lines(&video, &notes.jumps, 1, 0).map(Value::from)),
+            (
+                "gaps",
+                gaps(&video.times, video.duration_ms).map(Value::from),
+            ),
         ] {
             if let Some(told) = told {
                 recording[key] = told;
@@ -896,7 +981,7 @@ pub(super) fn attach_review(recording: &mut Value, selection: Option<&ReviewSele
     };
     match review(&[&path], selection, Tell::Pictures) {
         Ok(mut review) => {
-            for key in ["gameTime", "level", "jumps", "jumpsPicture"] {
+            for key in ["gameTime", "level", "jumps", "jumpsPicture", "gaps"] {
                 if !review[key].is_null() {
                     recording[key] = review[key].take();
                 }
@@ -918,7 +1003,7 @@ pub(crate) fn command(args: RecordReviewArgs) -> Result<()> {
             return crate::automation::sounds::command(sounds);
         }
         _ => bail!(
-            "--page, --frame, --frames, --at-ms, --at-game, --crop and -o are for a video: `rbx rf A.mp4 --page 1`"
+            "--page, --frame, --frames, --at-ms, --at-game, --jumps, --crop and -o are for a video: `rbx rf A.mp4 --page 1`"
         ),
     };
     let mut result = compact_json(review(&videos, &args.review, Tell::Pictures)?);

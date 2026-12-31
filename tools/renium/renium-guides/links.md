@@ -35,7 +35,7 @@ Nothing reserves a script or an instance for one agent. Choose by what the agent
 
 With worktrees, when done, commit in each worktree and merge with Git. The result reaches the main Studio through Live Sync or `rbx ps`.
 
-A window does one thing at a time. Requests wait up to 20 seconds, then name the operation that holds it; `-w 60` waits longer.
+A window does one thing at a time. Requests wait up to 20 seconds, then name the operation that holds it; `-w 60` waits longer. In Play the commands to one player, or to the server, follow each other too. Only beside a chunk that has run for more than a second does another command from a shell go ahead, one at a time, so a script can start `rbx lc -f watch.luau &` and then act. For something that watches longer, `--detach NAME` keeps the player free for all commands.
 
 ### Taking turns, each with a copy of the project
 

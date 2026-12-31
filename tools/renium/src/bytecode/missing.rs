@@ -60,7 +60,8 @@ local ok, refused = pcall(function()
 		end
 		for item in inside do
 			if item.ClassName == 'PackageLink' then error(`{item.Parent:GetFullName()} is a package`, 0) end
-			if not item.Archivable then error(`{item:GetFullName()} is not Archivable`, 0) end
+			-- A Humanoid gets its Status from the engine, and no file holds it.
+			if not item.Archivable and item.ClassName ~= 'Status' then error(`{item:GetFullName()} is not Archivable`, 0) end
 			for class, properties in references do
 				if not item:IsA(class) then continue end
 				for _, property in properties do

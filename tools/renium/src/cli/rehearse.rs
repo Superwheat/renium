@@ -14,6 +14,7 @@ use serde_json::json;
 
 use super::queue::{self, StepKind};
 use super::{Commands, StartStopPlayArgs};
+use crate::app::answers;
 use crate::app::mcp::{checks, step_subcommand};
 use crate::app::output::{ReportedFailure, print_json_output};
 use crate::automation::chunk_names::{self, Chunk, Side};
@@ -23,7 +24,7 @@ use crate::project::config::{self, LoadedProject};
 use crate::studio::automation::trial::changed_by;
 use crate::studio::automation::{
     condition_client, read_luau_file, returning_luau_body, screen_condition, take_inline_luau,
-    validate_luau_syntax,
+    validate_luau_syntax, written_line,
 };
 use crate::system::files::discard_directory;
 use crate::system::tools::{child_command, which};
@@ -268,6 +269,9 @@ struct Ran {
     command: String,
     /// The error or the lines that are wrong.
     wrong: Vec<String>,
+    /// Whether it was answered as the last time it really ran.
+    #[serde(default)]
+    again: bool,
 }
 
 fn ran_in(folder: &Path) -> Vec<Ran> {
@@ -294,6 +298,7 @@ pub(crate) fn refuse(folder: &Path, error: anyhow::Error) -> Result<()> {
     let ran = Ran {
         command: checks::shown(&words),
         wrong: vec![format!("{error:#}")],
+        again: false,
     };
     note(folder, &ran)?;
     Err(error)
@@ -380,12 +385,16 @@ fn program_in(folder: &Path, words: &[OsString], manner: &Manner) -> Result<()> 
         .collect::<Vec<_>>();
     if let Ok(command) = fs::read_to_string(&endless) {
         wrong.push(format!(
-            "rbx {command}: asked {REPEATS} times. The script waits for an answer that a rehearsal does not give; --say 'WORDS=ANSWER' gives one to the commands with these words"
+            "rbx {command}: asked {REPEATS} times. The script waits for an answer that a rehearsal does not know; --say 'WORDS=ANSWER' gives one to the commands with these words"
         ));
     }
     wrong.dedup();
     let ok = wrong.is_empty() && ended.success();
     let mut result = json!({ "ok": ok, "commands": ran.len() });
+    let again = ran.iter().filter(|ran| ran.again).count();
+    if again > 0 {
+        result["answeredAsLastTime"] = json!(again);
+    }
     if ran.is_empty() && ended.success() {
         result["note"] = json!("it ran no rbx command");
     }
@@ -418,7 +427,8 @@ pub(crate) fn folder() -> Option<PathBuf> {
 pub(crate) fn answer(folder: &Path, arguments: Vec<OsString>) -> Result<()> {
     let words = arguments[1..].iter();
     let words = words.map(|word| word.to_string_lossy().into_owned());
-    let words = queue::meant(words.collect());
+    let asked = words.collect::<Vec<_>>();
+    let words = queue::meant(asked.clone());
     let (command, plain) = (checks::shown(&words), words.join(" "));
     let name = step_subcommand(&words).map(|(_, name)| name);
     let reads = words.iter().any(|word| ["--help", "-h"].contains(&&**word))
@@ -434,14 +444,22 @@ pub(crate) fn answer(folder: &Path, arguments: Vec<OsString>) -> Result<()> {
     });
     let answered = match (said, reads) {
         (None, true) => crate::run_cli_from_args(arguments, None).map(|()| Vec::new()),
-        _ => problems(&words, &manner),
+        _ => {
+            answers::begin(&asked);
+            problems(&words, &manner)
+        }
     };
+    let last = answers::last().filter(|_| said.is_none());
     let wrong = match &answered {
         Ok(found) => found.iter().flat_map(|(_, lines)| lines.clone()).collect(),
         Err(error) if error.is::<ReportedFailure>() => vec!["it failed".to_string()],
         Err(error) => vec![format!("{error:#}")],
     };
-    let ran = Ran { command, wrong };
+    let ran = Ran {
+        command,
+        wrong,
+        again: last.is_some(),
+    };
     note(folder, &ran)?;
     let alike = ran_in(folder)
         .iter()
@@ -468,16 +486,58 @@ pub(crate) fn answer(folder: &Path, arguments: Vec<OsString>) -> Result<()> {
         );
     }
     match said {
-        Some((_, answer)) => println!("{answer}"),
+        Some((_, answer)) => match written_to(&words) {
+            Some(file) => {
+                fs::write(file, format!("{answer}\n"))?;
+                println!("{}", written_line(answer, file));
+            }
+            None => println!("{answer}"),
+        },
         None if reads => {}
+        None if let Some(last) = last => {
+            if let Some((file, body)) = last.file.filter(|(file, _)| !file.exists()) {
+                fs::write(file, format!("{body}\n"))?;
+            }
+            print!("{}", last.text);
+        }
         None => print_json_output(&json!({ "ok": true, "rehearsed": true }), false)?,
     }
     Ok(())
 }
 
+/// The file that `l` and `lc` write what the code returned to.
+fn written_to(words: &[String]) -> Option<&Path> {
+    let (at, name) = step_subcommand(words)?;
+    let mut rest = words[at + 1..]
+        .iter()
+        .filter(|_| ["l", "lc"].contains(&name));
+    while let Some(word) = rest.next() {
+        if ["-o", "--out"].contains(&&**word) {
+            return rest.next().map(Path::new);
+        }
+        if let Some(file) = word.strip_prefix("--out=") {
+            return Some(Path::new(file));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_given_answer_goes_to_the_file_the_command_names() {
+        for (words, file) in [
+            ("lc -f list.luau -o list.json", Some("list.json")),
+            ("--place lobby l --out=a.txt 1", Some("a.txt")),
+            ("lc 1", None),
+            ("mep Workspace.Map -o map.rbxm", None),
+        ] {
+            let words = words.split(' ').map(str::to_owned).collect::<Vec<_>>();
+            assert_eq!(written_to(&words), file.map(Path::new), "{words:?}");
+        }
+    }
 
     #[cfg(unix)]
     #[test]

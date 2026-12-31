@@ -40,6 +40,17 @@ rbx sc -p 1 --visit "Workspace.House @Kind=lab @Floor=2" --levels 1,21
 - A place that is not in this game is named in `missing`, with what there is in its stead: `nothing in Workspace has @Kind=attic; Kind is office (12), hall (3)`. The other places are shown all the same.
 - `visited` tells by the number under each picture what it shows and from where. A room is seen from inside, from the spot that shows most of it.
 
+## The same view in several states: `--states`
+
+```powershell
+rbx sc -p 1 --from 0,6,20 --look-at 0,4,0 --states 'all on=setLamps(true)' 'dark=setLamps(false)' --levels 3,21 -o lamps
+rbx sc -p 1 --visit tag:Shop '@Kind=lab' --states 'day=game.Lighting.ClockTime = 14' 'night=game.Lighting.ClockTime = 0'
+```
+
+- Each state is a name and the Luau that makes it, which runs as `rbx l` runs it: `setLamps` stands for what your game has. Every picture is taken once nothing changes any more but what always moves. Let the Luau wait (`task.wait(1)`) for what fades slowly.
+- The pictures stand side by side with state, number of the place and level under them, 12 on a sheet. Where `-o` names a folder, each is there too at full size as `STATE PLACE LEVEL.png`. So a test of many places, lamps and levels needs no film and no script.
+- The last state stays: name the usual one last.
+
 ## Does it still look the same: `--same-as`
 
 ```powershell
@@ -69,11 +80,13 @@ rbx rs -p 1 --max-seconds 6
 rbx inp -p 1 hold W 700
 rbx re                        # stops, and answers with the video, up to 12 frames of it and what jumps in it
 rbx rf VIDEO.mp4 --page 1     # 12 frames in a row; --frame 15 is one at full size, --at-ms 0,100,250 these moments, up to 48
+rbx rf VIDEO.mp4 --jumps 2    # what changes at once in it, 8 on a page: page 1 has the largest
 rbx rf BEFORE.mp4 AFTER.mp4 --at-ms 0,200,400 --crop 0.25,0.25,0.5,0.5    # films side by side, this part of them
 ```
 
 - For one input `rbx inp -p 1 key E --frames-ms 0,100,200,400` does it all in one call.
-- `jumps` names each place where a picture does not fit the ones around it: something shows, vanishes or moves for a frame, or changes at once and stays. Each line has the frame, the second, the area in the picture (`X,Y,WIDTH,HEIGHT`) and what happens, and `jumpsPicture` shows it before, at and after. A cut you meant is named too. So you need no script and no reading of all pages to find a flash or a pop. What fades within some frames is not a jump. On a slow computer Roblox changes the detail of textures and shadows by itself, which is named as a change that stays: `--level 3` keeps that out.
+- `jumps` names each place where a picture does not fit the ones around it: something is gone or there all at once, looks different for a frame, or changes and stays so. It finds that among things that fly about too, such as a swarm of which a part vanishes. Each line has the frame, the second, the area in the picture (`X,Y,WIDTH,HEIGHT`) and what happens, and `jumpsPicture` shows it before, at and after. The largest 8 are told. Look at all pages (`rf VIDEO.mp4 --jumps 2`) before you say that nothing pops: that takes the place of a script and of reading the film picture by picture. `--crop` keeps it to a part.
+- What `jumps` leaves out: what fades within some frames, a single thing smaller than about a twentieth of the picture's width, and what vanishes behind the edge of something that moves. A cut you meant is named, and so is a thing that flies past close to the camera within a frame. On a slow computer Roblox changes the detail of textures and shadows by itself, which is named as a change that stays: `--level 3` keeps that out.
 - `re` takes the same `--page`, `--frame`, `--frames`, `--at-ms` and `--crop` as `rf`. Call it also after the time limit (60 s, `--max-seconds` up to 3600; more is refused at once). Of a film over 5 minutes `motion` judges the first 5 (`judged`). `re --no-review` saves the video alone.
 - `--crop` takes pixels of the film, pixels of a smaller copy (`240,135,480,270@960`) or shares of it, and shows that part larger. `jumps` gives the area to use.
 - Up to four films stand side by side, each row one moment of all of them. Without `--at-ms` it takes four moments that all of them have.
@@ -82,6 +95,8 @@ rbx rf BEFORE.mp4 AFTER.mp4 --at-ms 0,200,400 --crop 0.25,0.25,0.5,0.5    # film
 - A film of a client also says in `looksWrong` when the player walked on the spot, and against what.
 - Recordings run at 60 FPS and quality 80 (`--fps 1..60`, `--quality 0..100`). With `throttled: true` do what `note` says and record again; do not hand over a choppy clip or lower `--fps` to hide it. `picturesPerSecond` is there when pictures repeat in the clip, and says how many a second were new.
 - Pictures and recordings show the game's view, never the rest of Studio's window. `viewHidden` says for how long another tab covered it: the clip stands still meanwhile.
+- `gaps` says where the film has no new picture for longer than usual, though `achievedFps` may be fine. Take pictures of a film by their time (`--at-ms`), never by counting frames.
+- A film of a client ends with its Play. `re` still gives it, also after the next Play began. The next `rs` needs no `re` before it: it names in `note` where a film is that nobody ended.
 - Never minimize the window you record or test: it draws hardly any frames. Leave it behind the others.
 - `rs --look-at PATH` follows a thing that moves.
 
@@ -190,7 +205,7 @@ rbx sc -p 1
 rbx gfx restore -p 1
 ```
 
-For one picture or film take `--level` instead, which puts the level back by itself. Raise it when pictures are blurred or have no shadows. `rbx gfx 1` shows what a weak device draws, levels go from 1 to 21, and `rbx gfx` alone reads them. With `-p` on automatic graphics the level ends with the test. Any other stays in Studio's settings after it closes, so always restore it, with the same `-p`. A restore runs in a batch even after a failed step.
+For one picture or film take `--level` instead, which puts the level back by itself. Raise it when pictures are blurred or have no shadows. `rbx gfx 1` shows what a weak device draws, levels go from 1 to 21, and `rbx gfx` alone reads them. With `-p` the level ends with the test. Any other stays in Studio's settings after it closes, so always restore it. A restore runs in a batch even after a failed step.
 
 ## Linux
 

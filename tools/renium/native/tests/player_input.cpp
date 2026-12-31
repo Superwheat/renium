@@ -2,8 +2,10 @@
 // the game so, on a simulated phone and on a computer.
 #include "../renium_player_input.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
 #ifdef _M_X64
 #define STUDIO __declspec(noinline)
 static bool holdsForeground() { return false; }
@@ -83,6 +85,22 @@ static bool leavePlaces()
         && leaveCall("mouse", reinterpret_cast<std::uintptr_t>(studioNotesMouse));
 }
 
+static bool installsAtOnce()
+{
+    constexpr int kThreads = 8;
+    std::atomic<int> ready = 0, installed = 0;
+    std::vector<std::thread> threads;
+    for (int at = 0; at < kThreads; ++at)
+        threads.emplace_back([&] {
+            for (++ready; ready < kThreads;)
+                std::this_thread::yield();
+            installed += renium_player_input::install();
+        });
+    for (auto& thread : threads)
+        thread.join();
+    return installed == kThreads;
+}
+
 static std::string notes(int on, char has)
 {
     platform = on;
@@ -111,7 +129,7 @@ int main()
     std::error_code error;
     fs::remove_all(root, error);
     check(!renium_player_input::install() && notes(kPhone, 1) == "km keyboard mouse", "a call was changed without a file");
-    check(leavePlaces() && renium_player_input::install(), "the calls of the file were not found");
+    check(leavePlaces() && installsAtOnce(), "the calls of the file were not found by each thread");
     for (const int computer : {kWindows, kMac, kLinux})
         check(notes(computer, 1) == "km keyboard mouse", "a computer has a keyboard and a mouse");
     check(notes(kPhone, 0) == "km", "a phone loses what the computer before it had");

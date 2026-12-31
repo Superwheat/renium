@@ -35,6 +35,7 @@ use crate::studio::bridge::{
 use crate::studio::fps;
 use crate::studio::input as input_inject;
 use crate::system::captures;
+use crate::system::cores;
 use crate::system::picture_diff::{Comparison, LOOKS_AGAIN, Picture, still_view};
 
 mod console;
@@ -73,6 +74,7 @@ mod recording_picture;
 pub(crate) mod recording_review;
 pub(crate) mod render_quality;
 pub(crate) mod result_text;
+pub(crate) mod roblox_tools;
 mod samples;
 pub(crate) mod saves;
 pub(crate) mod sessions;
@@ -120,6 +122,7 @@ pub(crate) fn take_inline_luau(args: &mut ExecuteLuauArgs) -> Result<()> {
     }
     if args.code.as_deref() == Some("-") || args.file.as_deref() == Some(Path::new("-")) {
         let code = crate::app::context::read_stdin_to_string()?;
+        crate::app::answers::reads(&code);
         args.code = Some(code.trim_start_matches('\u{feff}').to_string());
         args.file = None;
     }
@@ -197,9 +200,6 @@ pub(crate) fn execute_luau_command(mut args: ExecuteLuauArgs) -> Result<()> {
     let mut parameters = luau_command_parameters(&args, timeout);
     parameters[presence::OPENS_STUDIO] = json!(true);
     let compact = crate::app::output::compact_text_output();
-    if args.out.is_some() && !compact {
-        bail!("--out writes the text form of a result and does not combine with --output-mode");
-    }
     let text = args.runner.detach.is_none() && args.runner.collect.is_none() && compact;
     let watched = args.watched.as_deref();
     let watched = watched
@@ -213,10 +213,15 @@ pub(crate) fn execute_luau_command(mut args: ExecuteLuauArgs) -> Result<()> {
             let server = watched.iter().flatten().map(watched_value::line);
             let server = server.collect::<Vec<_>>();
             let shown = shown_luau_text(&error, &server, save_luau_overflow);
+            let ends = shown.lines().count() > 1 && crate::app::output::ends_in_a_script();
             crate::app::output::write_stderr(format_args!("error: {shown}"));
             // A child a script removed, or one not replicated, is still saved.
             if let Some(holds) = crate::bytecode::saved_children_line(&error) {
                 crate::app::output::write_stderr(format_args!("{holds}"));
+            }
+            // A script often keeps the last line alone.
+            if ends && let Some(first) = error.lines().next() {
+                crate::app::output::write_stderr(format_args!("error: {first}"));
             }
             return Err(ReportedFailure.into());
         }
@@ -262,18 +267,34 @@ pub(crate) fn execute_luau_command(mut args: ExecuteLuauArgs) -> Result<()> {
         }
     }
     if text {
-        return print_luau_text(
-            &luau_body(&result),
-            &luau_trailer(&result),
-            args.out.as_deref(),
-        );
+        for note in luau_notes(&result) {
+            crate::app::output::write_stderr(format_args!("{note}"));
+        }
+        let server = result.get("server").map(watched_value::line);
+        let (printed, body) = match &args.out {
+            Some(_) => luau_file(&result),
+            None => (Vec::new(), luau_body(&result)),
+        };
+        return print_luau_text(&printed, &body, server.as_slice(), args.out.as_deref());
+    }
+    if let Some(out) = args.out.as_deref().filter(|_| !compact) {
+        let kept = match args.runner.collect {
+            Some(_) => result.clone(),
+            None => exact_values(
+                result
+                    .as_object_mut()
+                    .and_then(|told| told.remove("results")),
+            ),
+        };
+        write_luau_file(out, &kept.to_string())?;
+        result["written"] = json!(out);
     }
     if compact && args.runner.collect.is_some() {
         let short = result_text::compact_value(&result);
         // A runner's state is the caller's own data, often a long log: one
         // that passes the limit prints as lines, so the cut falls between two.
         if args.out.is_some() || short.to_string().chars().count() > LUAU_TEXT_LIMIT {
-            return print_luau_text(&collected_text(&result), &[], args.out.as_deref());
+            return print_luau_text(&[], &collected_text(&result), &[], args.out.as_deref());
         }
         return print_json_output(&short, false);
     }
@@ -303,8 +324,34 @@ fn luau_command_parameters(args: &ExecuteLuauArgs, timeout: f64) -> Value {
     })
 }
 
-/// What a plain `rbx l` or `rbx lc` run prints in text mode before its
-/// closing lines: the lines the code printed as `[level] message`, then each
+/// What `--out FILE` writes: a returned string as it is and any other value as
+/// one line of JSON, however long it is, for a program to read. The lines the
+/// code printed come beside it, unless it returned nothing.
+fn luau_file(result: &Value) -> (Vec<String>, String) {
+    let values = result["results"].as_array().map_or(&[][..], Vec::as_slice);
+    if values.is_empty() {
+        return (Vec::new(), luau_body(result));
+    }
+    let printed = result["output"].as_array().into_iter().flatten();
+    let values = values.iter().map(|value| match value {
+        Value::String(text) => text.clone(),
+        value => result_text::value_text(value, false),
+    });
+    (
+        printed.map(console::console_entry_line).collect(),
+        values.collect::<Vec<_>>().join("\n"),
+    )
+}
+
+/// The one value a run returned, or the list of several.
+fn exact_values(results: Option<Value>) -> Value {
+    match results {
+        Some(Value::Array(mut values)) if values.len() == 1 => values.remove(0),
+        results => results.unwrap_or_default(),
+    }
+}
+
+/// What a plain `rbx l` or `rbx lc` run prints in text mode: the lines the code printed as `[level] message`, then each
 /// returned value (`result_text::value_text`), or `ok` when it returned
 /// nothing. Where the run landed and how it persists stay in json mode.
 fn luau_body(result: &Value) -> String {
@@ -332,11 +379,11 @@ fn luau_body(result: &Value) -> String {
     lines.join("\n")
 }
 
-/// The closing lines of a plain run: its `note`, whatever else the result
+/// What there is to say about a plain run: its `note`, whatever else the result
 /// carries for the reader to act on (`syncReview`, `listeners`) as one more
 /// `note:` line, and the daemon's advice on spending fewer tokens as a `hint:`
-/// line. They are printed after a cut, so a long result does not lose them.
-fn luau_trailer(result: &Value) -> Vec<String> {
+/// line. They go to stderr before the result, whose last line stays the last.
+fn luau_notes(result: &Value) -> Vec<String> {
     let notes = result
         .as_object()
         .into_iter()
@@ -358,7 +405,6 @@ fn luau_trailer(result: &Value) -> Vec<String> {
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect::<Map<String, Value>>();
     let mut lines = Vec::new();
-    lines.extend(result.get("server").map(watched_value::line));
     if let Some(note) = result["note"].as_str() {
         lines.push(format!("note: {note}"));
     }
@@ -534,20 +580,43 @@ pub(crate) fn play_model(parameters: &Value, bridge: &BridgeServer) -> Result<Va
     Ok(json!({ "ok": true, "output": output, "instances": held.instance_count() - 1 }))
 }
 
+pub(crate) fn written_line(body: &str, out: &Path) -> String {
+    format!(
+        "{} lines ({} characters) written to {}",
+        body.lines().count(),
+        body.chars().count(),
+        out.display()
+    )
+}
+
+fn write_luau_file(out: &Path, body: &str) -> Result<()> {
+    crate::app::answers::writes(out, body);
+    fs::write(out, format!("{body}\n"))
+        .with_context(|| format!("Failed to write {}", out.display()))
+}
+
 /// Prints a run's text. With `--out FILE` the body goes to the file and one
-/// line says so; otherwise a body past the limit is cut and kept whole in the
-/// project's cache, so one oversized return does not fill a reader's context.
-fn print_luau_text(body: &str, trailer: &[String], out: Option<&Path>) -> Result<()> {
+/// line says so, after what the code `printed`; otherwise a body past the limit
+/// is cut and kept whole in the project's cache, so one oversized return does
+/// not fill a reader's context.
+fn print_luau_text(
+    printed: &[String],
+    body: &str,
+    trailer: &[String],
+    out: Option<&Path>,
+) -> Result<()> {
     let text = match out {
         Some(out) => {
-            fs::write(out, format!("{body}\n"))
-                .with_context(|| format!("Failed to write {}", out.display()))?;
-            let mut lines = vec![format!(
-                "{} lines ({} characters) written to {}",
-                body.lines().count(),
-                body.chars().count(),
-                out.display()
-            )];
+            write_luau_file(out, body)?;
+            let mut lines = Vec::new();
+            if !printed.is_empty() {
+                lines.push(shown_luau_text(
+                    &printed.join("\n"),
+                    &[],
+                    save_luau_overflow,
+                ));
+            }
+            lines.push(written_line(body, out));
             lines.extend(trailer.iter().cloned());
             lines.join("\n")
         }
@@ -719,8 +788,9 @@ fn send_luau(
     if timed {
         frames::say_undrawn(&mut result, bridge, target, player);
     }
-    if let Some(held) = lift.as_ref().and_then(|lift| lift.held.as_ref()) {
-        result["processors"] = json!(held.said());
+    let held = lift.as_ref().and_then(|lift| lift.held.as_ref());
+    if let Some(said) = held.and_then(cores::Held::said) {
+        result["processors"] = json!(said);
     }
     Ok((result, lift))
 }
@@ -3527,13 +3597,8 @@ fn validate_play_args(args: &StartStopPlayArgs) -> Result<()> {
     if (args.add_players.is_some() || args.leave) && (args.start || args.stop) {
         bail!("--add-players and --leave change a running test; drop --start and --stop");
     }
-    if let Some(count) = args.add_players {
-        if args.leave || args.players.is_some() {
-            bail!("Use --add-players N on its own; remove a client separately with --leave -p N");
-        }
-        if !(1..=8).contains(&count) {
-            bail!("--add-players takes 1 through 8; Studio runs at most 8 clients");
-        }
+    if args.add_players.is_some() && (args.leave || args.players.is_some()) {
+        bail!("Use --add-players N on its own; remove a client separately with --leave -p N");
     }
     if args.leave && args.players.is_none() {
         bail!("Name the client to remove: rbx play --leave -p N (rbx cs lists them)");
@@ -3659,6 +3724,38 @@ fn play_result(
     Ok(status)
 }
 
+/// How many players Studio starts at once, and the most that a test with
+/// windows takes.
+const PLAYERS_AT_ONCE: u32 = 8;
+const WINDOWLESS_PLAYERS: u32 = 50;
+
+/// How many of `players` start with the server, which then adds the others in
+/// full groups.
+fn first_players(players: u32) -> u32 {
+    players - players.saturating_sub(1) / PLAYERS_AT_ONCE * PLAYERS_AT_ONCE
+}
+
+fn ensure_room(edit: Option<u32>, playing: usize, more: u32) -> Result<()> {
+    let windowless =
+        (edit.and_then(crate::studio::headless::of)).is_some_and(|session| session.is_windowless());
+    let (most, other) = if windowless {
+        (WINDOWLESS_PLAYERS, String::new())
+    } else {
+        let other = format!(", and {WINDOWLESS_PLAYERS} without windows (`--headless`)");
+        (PLAYERS_AT_ONCE, other)
+    };
+    ensure!(
+        playing + more as usize <= most as usize,
+        "A test takes at most {most} players{other}{}",
+        if playing > 0 {
+            format!(". {playing} play: `rbx play --leave -p N` takes one out")
+        } else {
+            String::new()
+        }
+    );
+    Ok(())
+}
+
 const LEAVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn session_play_clients(bridge: &BridgeServer, server_runtime_id: &str) -> Vec<Value> {
@@ -3727,12 +3824,13 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
     #[cfg(any(windows, target_os = "linux"))]
     let _child_guard = watch.protect_children(false);
     let before = runtime_ids(&session_play_clients(bridge, &server));
+    ensure_room(watch.edit_pid, before.len(), count)?;
+    if let Some(engine) = watch.edit_pid.and_then(crate::studio::headless::of) {
+        engine.expect_players(before.len() as u32 + count)?;
+    }
     let every = sessions::net(&edit.runtime_id);
     let _lent = every.map(network::lend);
-    let ask = |count| {
-        let request = json!({ "addPlayers": count });
-        ask_test_server(bridge, &server, request, "addPlayers").map(drop)
-    };
+    let ask = |count| add_players(bridge, &server, count);
     #[cfg(target_os = "linux")]
     crate::project::workflows::sign_in_turn::start_players(
         bridge.studio_pid_for_runtime(BridgeTarget::Edit, &edit.runtime_id)?,
@@ -3810,6 +3908,11 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
         }
         wait(PLAY_POLL);
     }
+}
+
+fn add_players(bridge: &BridgeServer, server: &str, count: u32) -> Result<()> {
+    let request = json!({ "addPlayers": count });
+    ask_test_server(bridge, server, request, "addPlayers").map(drop)
 }
 
 /// Asks the server of a test to add or kick players. One too busy to answer
@@ -4035,42 +4138,43 @@ fn unusable_player(
     cover_seconds: u64,
 ) -> Option<(String, Duration)> {
     let within = PLAY_POLL.as_secs_f64() * 10.0;
-    studio_play_clients(bridge, edit_runtime_id)
-        .iter()
-        .filter(|client| client["role"] == BRIDGE_ROLE_PLAY_CLIENT)
-        .find_map(|client| {
-            let answer = bridge.call_for_runtime_with_timeout(
-                "playerState",
-                json!({ "spawns": spawns, "cover": cover_seconds > 0, "within": within }),
-                BridgeTarget::Client,
-                client["runtimeId"].as_str()?,
-                Some(PLAYERS_USABLE_TIMEOUT),
-            );
-            let name = client["playerName"].as_str().unwrap_or("The player");
-            let still_comes = || {
-                let comes = test_players(bridge, edit_runtime_id).comes;
-                comes.iter().any(|player| player == name)
-            };
-            let (waiting, limit) = match &answer {
-                Ok(state) if state["isLate"] == true && still_comes() => {
-                    let late = "has no character: Roblox still loads it".to_string();
-                    (late, FIRST_CHARACTER_TIMEOUT)
-                }
-                Ok(state) => (
-                    state["waiting"].as_str()?.to_string(),
-                    match &state {
-                        state if state["isFinal"] == true => Duration::ZERO,
-                        state if state["isCovered"] == true => Duration::from_secs(cover_seconds),
-                        _ => PLAYERS_USABLE_TIMEOUT,
-                    },
-                ),
-                Err(error) => (
-                    format!("does not answer: {error:#}"),
-                    PLAYERS_USABLE_TIMEOUT,
-                ),
-            };
-            Some((format!("{name} {waiting}"), limit))
-        })
+    let mut clients = studio_play_clients(bridge, edit_runtime_id);
+    clients.retain(|client| client["role"] == BRIDGE_ROLE_PLAY_CLIENT);
+    let answers = device::each_client(bridge, &clients, |runtime| {
+        bridge.call_for_runtime_with_timeout(
+            "playerState",
+            json!({ "spawns": spawns, "cover": cover_seconds > 0, "within": within }),
+            BridgeTarget::Client,
+            runtime,
+            Some(PLAYERS_USABLE_TIMEOUT),
+        )
+    });
+    clients.iter().zip(answers).find_map(|(client, answer)| {
+        let name = client["playerName"].as_str().unwrap_or("The player");
+        let still_comes = || {
+            let comes = test_players(bridge, edit_runtime_id).comes;
+            comes.iter().any(|player| player == name)
+        };
+        let (waiting, limit) = match &answer {
+            Ok(state) if state["isLate"] == true && still_comes() => {
+                let late = "has no character: Roblox still loads it".to_string();
+                (late, FIRST_CHARACTER_TIMEOUT)
+            }
+            Ok(state) => (
+                state["waiting"].as_str()?.to_string(),
+                match &state {
+                    state if state["isFinal"] == true => Duration::ZERO,
+                    state if state["isCovered"] == true => Duration::from_secs(cover_seconds),
+                    _ => PLAYERS_USABLE_TIMEOUT,
+                },
+            ),
+            Err(error) => (
+                format!("does not answer: {error:#}"),
+                PLAYERS_USABLE_TIMEOUT,
+            ),
+        };
+        Some((format!("{name} {waiting}"), limit))
+    })
 }
 
 /// Waits until the play server runs its scripts and, unless `--no-ready` skips
@@ -4585,7 +4689,10 @@ impl PlayLaunchPlan {
     fn request(self, launch: &TestLaunch) -> Value {
         let mut request = json!({ "start": true, "launchNonce": launch.nonce });
         match self {
-            Self::Multi(players) => request["players"] = json!(players),
+            Self::Multi(players) => {
+                request["players"] = json!(players);
+                request["first"] = json!(first_players(players));
+            }
             Self::Play | Self::Run => request["mode"] = json!(self.plugin_mode()),
         }
         if let Some(net) = launch.net {
@@ -4676,16 +4783,11 @@ fn start_play_with_retries(
         PlayLaunchPlan::Run if rates.is_some() => bail!("{NO_LINE_WITHOUT_PLAYERS}"),
         plan => plan,
     };
-    if plan
-        .players()
-        .is_some_and(|players| !(1..=8).contains(&players))
-    {
-        bail!("Multiplayer tests require between 1 and 8 players");
-    }
     let edit_runtime_id = bridge
         .runtime_pin_for_selector(BridgeTarget::Edit, None)?
         .runtime_id;
     let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &edit_runtime_id);
+    ensure_room(edit.as_ref().ok().copied(), 0, plan.players().unwrap_or(1))?;
     let plan = match plan {
         PlayLaunchPlan::Play
             if (args.trial.as_ref())
@@ -4941,15 +5043,16 @@ fn start_attempt(
         .ok();
     if let Some(trial) = &args.trial {
         let studio = studio.context("The process of this Studio is not known yet")?;
-        trial.begin(studio, !own_processes)?;
+        trial.begin(studio, plan.players())?;
     }
     let requested = Instant::now();
-    let launched = launch_play_session(bridge, launch, plan, wait);
+    let launched = launch_play_session(bridge, launch, plan, args.trial.is_some(), wait);
     let launched = hold.confirm().and(launched);
     let tried = match (studio, &args.trial) {
         (Some(studio), Some(_)) => Trial::end(studio),
         _ => Ok(()),
     };
+    let launched = launched.map_err(|error| trial::with_cause(error, &tried));
     let note = || {
         sessions::began(
             requested,
@@ -5490,6 +5593,7 @@ fn launch_play_session(
     bridge: &BridgeServer,
     launch: &TestLaunch,
     plan: PlayLaunchPlan,
+    is_expected: bool,
     wait: PollWait<'_>,
 ) -> Result<LaunchOutcome> {
     let own_windows = plan.players().is_some();
@@ -5505,6 +5609,12 @@ fn launch_play_session(
     let _panels = watch.hold_panels();
     if own_windows {
         watch.hold_last_test();
+    }
+    if let Some(players) = plan.players()
+        && !is_expected
+        && let Some(engine) = watch.edit_pid.and_then(crate::studio::headless::of)
+    {
+        engine.expect_players(players)?;
     }
     let start_result = bridge.call_for_runtime_with_timeout(
         "startStopPlay",
@@ -5523,6 +5633,9 @@ fn launch_play_session(
     let mut unseen = started;
     let slow_line = launch.net.is_some_and(|net| net.rates().is_some());
     let mut arrived = 0;
+    let mut later = plan
+        .players()
+        .map_or(0, |players| players - first_players(players));
     loop {
         let clients = test_launch_clients(bridge, launch);
         let server = clients
@@ -5536,6 +5649,13 @@ fn launch_play_session(
         if server_ready && client_count >= plan.clients_needed() {
             let result = started_result(bridge, launch, plan, clients);
             return Ok(LaunchOutcome::Started(result));
+        }
+        if later > 0
+            && client_count + later as usize >= plan.clients_needed()
+            && let Some(server) = server.and_then(|server| server["runtimeId"].as_str())
+        {
+            add_players(bridge, server, later)?;
+            later = 0;
         }
         // The new windows are looked for always, but not during a question to Studio,
         // which can take a second on a busy computer. So most of the time none runs.
@@ -6865,7 +6985,7 @@ pub(crate) fn pass_time(bridge: &BridgeServer, seconds: f64) -> f64 {
     let Some(play) = bridge.play_runtime_for_selector(BridgeTarget::Main, None) else {
         return 0.0;
     };
-    let lane = format!("{play}/wait");
+    let lane = crate::studio::bridge::waits_gate(&play);
     let clock = TestClock::start();
     loop {
         let left = seconds - clock.seconds();
@@ -6979,7 +7099,7 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
     };
     let mut first = true;
     let mut watch = pushed::Watch::default();
-    let lane = play.map(|runtime| format!("{runtime}/wait"));
+    let lane = play.map(|runtime| crate::studio::bridge::waits_gate(&runtime));
     let mut near_module = None;
     let parts = (!on_screen).then(|| wait_parts::ConditionParts::read(&body));
     let parts = parts.flatten();
@@ -7768,7 +7888,8 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             "{refused:#}. A test client in a window of its own needs that; in `rbx play -s`, which has one player in Studio's window, `rbx sc` works without it"
         ),
     };
-    let settles = !args.no_settle && args.preview.is_none() && args.view.visit.is_none();
+    let settles =
+        !args.no_settle && !args.view.no_ui && args.preview.is_none() && args.view.visit.is_none();
     let screen = (shows_client && settles)
         .then(|| read_screen(bridge, player, json!({ "settle": true })).ok())
         .flatten();
@@ -7836,8 +7957,8 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     let taken_from = view.as_ref().filter(|_| args.around.is_none());
     let taken_from = taken_from.map(|view| view.exact.as_str());
     let moved = args.view.look_at.is_some() || args.view.from.is_some();
-    let picture = (taken_from.filter(|_| args.output.is_some() && moved))
-        .map(|_| still_view(look))
+    let picture = (args.still || taken_from.is_some() && args.output.is_some() && moved)
+        .then(|| still_view(look))
         .transpose()
         .and_then(|still| {
             let source = (&source, still);
@@ -7946,6 +8067,8 @@ const VISIT_TIMEOUT: Duration = Duration::from_secs(60);
 #[derive(Clone, Copy)]
 pub(super) struct Watched {
     pub(super) seconds: f64,
+    /// Whether its motion is followed, which takes time of every frame.
+    pub(super) motion: bool,
     pub(super) sounds: bool,
     pub(super) size: Option<(u32, u32)>,
 }
@@ -8044,7 +8167,7 @@ impl View {
                 "fov": args.fov,
                 "hideUi": args.no_ui,
                 "play": Some(&args.play).filter(|play| !play.is_empty()),
-                "watch": watched.map(|_| true),
+                "watch": watched.map(|watched| watched.motion),
                 "sounds": watched.map(|watched| watched.sounds),
                 "size": watched.and_then(|watched| watched.size),
                 "light": args.lit,
@@ -8526,6 +8649,8 @@ pub(crate) fn shot_command(mut args: ShotArgs) -> Result<()> {
     }
     let output = args.path.take().or(args.output.take());
     let output = output.map(absolute_from_cwd);
+    let states = std::mem::take(&mut args.states);
+    args.still = !states.is_empty();
     let ask = |args: &ShotArgs, output: Option<&Path>| {
         let asked = json!({
             "sameAs": args.same_as.clone().map(absolute_from_cwd),
@@ -8537,14 +8662,18 @@ pub(crate) fn shot_command(mut args: ShotArgs) -> Result<()> {
             "around": args.around,
             "preview":args.preview,"previewSet":args.preview_set,"languages":args.languages,"crop":args.crop,"size":args.size,"annotate":args.annotate,"waitAssets":args.wait_assets,"like":args.like.clone().map(absolute_from_cwd),
             "noSettle": args.no_settle,
+            "still": args.still,
         });
         input_command_result(op::SHOT, asked, &args.bridge, true)
     };
     let levels = std::mem::take(&mut args.levels);
     let places = std::mem::take(&mut args.visit);
-    if levels.is_empty() && places.is_empty() {
+    if levels.is_empty() && places.is_empty() && states.is_empty() {
         return print_json_result(&ask(&args, output.as_deref())?, false);
     }
+    let states = (states.iter())
+        .map(|state| visits::State::new(state))
+        .collect::<Result<Vec<_>>>()?;
     let output = match output {
         Some(output) => output,
         None => captures::new_file("shot", "png")?,
@@ -8561,18 +8690,40 @@ pub(crate) fn shot_command(mut args: ShotArgs) -> Result<()> {
             ask(&args, None)
         }
     };
-    let mut result = if places.is_empty() {
-        visits::at_levels(&levels, &output, shoot(None))?
-    } else {
-        let mut visits = visits::Visits::default();
+    let mut visits = visits::Visits::default();
+    let mut result = Value::Null;
+    let in_states = (states.iter().map(Some)).chain(states.is_empty().then_some(None));
+    for state in in_states {
+        if let Some(state) = state {
+            let client = args.client || args.player.is_some();
+            let mut run = json!({ "code": state.luau, "client": client, "player": args.player });
+            if args.studio {
+                run["edit"] = json!(true);
+            }
+            daemon_result(op::LUAU, None, run, false, Some(&args.bridge))
+                .with_context(|| format!("--states {} failed", state.name))?;
+        }
+        let state = state.map(|state| &*state.name);
+        if places.is_empty() {
+            let shot = visits.show(state, &levels, shoot(None))?;
+            if result.is_null() {
+                result = shot;
+            }
+        }
         for (index, place) in places.iter().enumerate() {
             let before = places[..index].iter().filter(|other| *other == place);
             let number = before.count() as u32 + 1;
-            visits.add(place, &levels, shoot(Some((place, number))));
+            visits.add(
+                (state, place, index + 1),
+                &levels,
+                shoot(Some((place, number))),
+            );
         }
-        visits.told(&levels, &output)?
-    };
-    result["path"] = json!(output.display().to_string());
+    }
+    if !places.is_empty() {
+        result = visits.told()?;
+    }
+    visits.write(levels.len(), &output, &mut result)?;
     if !levels.is_empty() {
         result["levels"] = json!(levels);
     }
@@ -9626,6 +9777,9 @@ mod play_state_tests {
             assert!(validate_play_args(&args).is_ok(), "{typed:?}");
             assert_eq!(asked_plan(&args), plan, "{typed:?}");
         }
+        assert!(ensure_room(None, 0, 8).is_ok() && ensure_room(None, 7, 1).is_ok());
+        assert!(ensure_room(None, 0, 9).is_err() && ensure_room(None, 7, 2).is_err());
+        assert_eq!([1, 8, 9, 16, 50].map(first_players), [1, 8, 1, 8, 2]);
         let leave = ["play", "--leave", "-p", "Player3"];
         let leave = StartStopPlayArgs::try_parse_from(leave).unwrap();
         assert_eq!(leave.players, Some(3));
@@ -10726,9 +10880,30 @@ mod compact_result_tests {
     }
 
     #[test]
+    fn a_file_holds_what_was_returned_in_one_form() {
+        let long = "a line that is long enough to be printed on its own, as text ".repeat(3);
+        let returned = json!({ "times": { "1": 0.25 }, "said": [long, long] });
+        let result =
+            json!({ "output": [{ "type": "print", "message": "hi" }], "results": [returned] });
+        assert!(luau_body(&result).contains("said:\n"));
+        let (printed, text) = luau_file(&result);
+        assert_eq!(printed, ["[print] hi"]);
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), returned);
+        let written = |results: Value| luau_file(&json!({ "results": results })).1;
+        assert_eq!(written(json!(["{\"a\": 1}\nnil"])), "{\"a\": 1}\nnil");
+        assert_eq!(
+            written(json!([[{ "a": 1 }, { "a": 2 }], null])),
+            "[{\"a\":1},{\"a\":2}]\nnil"
+        );
+        assert_eq!(written(json!([])), "ok");
+        assert_eq!(exact_values(Some(json!([[1]]))), json!([1]));
+        assert_eq!(exact_values(Some(json!([1, 2]))), json!([1, 2]));
+    }
+
+    #[test]
     fn a_held_studio_warning_comes_without_its_measurements() {
         assert_eq!(
-            luau_trailer(&json!({
+            luau_notes(&json!({
                 "ok": true, "context": "server", "warning": "Chunk held Studio for 2.10s",
                 "watchdog": {"longestSliceSeconds": 2.1, "autoYields": 0},
             })),
@@ -10818,7 +10993,7 @@ mod compact_result_tests {
             ),
         ] {
             let watched = json!({"before": before, "after": after});
-            assert_eq!(luau_trailer(&json!({"server": watched})), [line]);
+            assert_eq!(watched_value::line(&watched), line);
         }
     }
 

@@ -217,15 +217,15 @@ pub(crate) fn cut_to(
     (area_average(&cut, (across, down), size, 4), 1. / fits)
 }
 
-/// Writes a number into 8-bit pixels, 12 pixels a character and 14 high, with
-/// `#`, `:`, `.` and `-` beside the digits; no system fonts are needed.
-pub(crate) fn write_number(
+/// Writes digits, letters (all as capitals) and `#`, `:`, `.`, `-` and `_` into
+/// 8-bit pixels, 12 of them a character and 14 high; no system fonts are needed.
+pub(crate) fn write_label(
     pixels: &mut [u8],
     (width, channels): (usize, usize),
     (x, y): (usize, usize),
     text: &str,
 ) {
-    const GLYPHS: [(u8, [u8; 5]); 14] = [
+    const GLYPHS: [(u8, [u8; 5]); 41] = [
         (b'0', [62, 81, 73, 69, 62]),
         (b'1', [0, 66, 127, 64, 0]),
         (b'2', [66, 97, 81, 73, 70]),
@@ -240,9 +240,39 @@ pub(crate) fn write_number(
         (b':', [0, 54, 54, 0, 0]),
         (b'.', [0, 96, 96, 0, 0]),
         (b'-', [8, 8, 8, 8, 8]),
+        (b'_', [64, 64, 64, 64, 64]),
+        (b'A', [126, 17, 17, 17, 126]),
+        (b'B', [127, 73, 73, 73, 54]),
+        (b'C', [62, 65, 65, 65, 34]),
+        (b'D', [127, 65, 65, 34, 28]),
+        (b'E', [127, 73, 73, 73, 65]),
+        (b'F', [127, 9, 9, 9, 1]),
+        (b'G', [62, 65, 73, 73, 122]),
+        (b'H', [127, 8, 8, 8, 127]),
+        (b'I', [0, 65, 127, 65, 0]),
+        (b'J', [32, 64, 65, 63, 1]),
+        (b'K', [127, 8, 20, 34, 65]),
+        (b'L', [127, 64, 64, 64, 64]),
+        (b'M', [127, 2, 12, 2, 127]),
+        (b'N', [127, 4, 8, 16, 127]),
+        (b'O', [62, 65, 65, 65, 62]),
+        (b'P', [127, 9, 9, 9, 6]),
+        (b'Q', [62, 65, 81, 33, 94]),
+        (b'R', [127, 9, 25, 41, 70]),
+        (b'S', [70, 73, 73, 73, 49]),
+        (b'T', [1, 1, 127, 1, 1]),
+        (b'U', [63, 64, 64, 64, 63]),
+        (b'V', [31, 32, 64, 32, 31]),
+        (b'W', [63, 64, 56, 64, 63]),
+        (b'X', [99, 20, 8, 20, 99]),
+        (b'Y', [7, 8, 112, 8, 7]),
+        (b'Z', [97, 81, 73, 69, 67]),
     ];
     for (index, byte) in text.bytes().enumerate() {
-        let Some((_, glyph)) = GLYPHS.iter().find(|(known, _)| *known == byte) else {
+        let Some((_, glyph)) = GLYPHS
+            .iter()
+            .find(|(known, _)| *known == byte.to_ascii_uppercase())
+        else {
             continue;
         };
         for (column, row) in (0..10).flat_map(|column| (0..14).map(move |row| (column, row))) {
@@ -255,6 +285,21 @@ pub(crate) fn write_number(
             }
         }
     }
+}
+
+#[test]
+fn a_label_shows_each_letter_and_number() {
+    let drawn = (b'0'..=b'9')
+        .chain(b'a'..=b'z')
+        .chain(*b"-_:.#")
+        .map(|byte| {
+            let mut pixels = vec![0; 12 * 14 * 3];
+            write_label(&mut pixels, (12, 3), (0, 0), &char::from(byte).to_string());
+            assert!(pixels.contains(&235), "{}", char::from(byte));
+            pixels
+        });
+    let drawn = drawn.collect::<std::collections::HashSet<_>>();
+    assert_eq!(drawn.len(), 41);
 }
 
 #[test]

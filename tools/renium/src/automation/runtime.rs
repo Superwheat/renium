@@ -1521,7 +1521,11 @@ fn save_studio(
         .transpose()?;
     // The plugin also learns here of the changes that only leave an undo step.
     let place = studio_state_within(bridge, &studio.runtime_id, bridge_wait_seconds)?;
-    if place["teamCreate"] == true {
+    let note = parameters["note"].as_str();
+    if studio.local && note.is_some() {
+        bail!("This place is a file, and only a place on Roblox has a version history for a note");
+    }
+    if place["teamCreate"] == true && note.is_none() {
         return Ok(json!({
             "ok": true,
             "persistence": "teamCreate",
@@ -1529,9 +1533,18 @@ fn save_studio(
         }));
     }
     if !studio.local {
-        bail!(
-            "This place is on Roblox and has no file; `rbx publish` saves it there, for the players too"
-        );
+        let arguments = note.map_or(json!({}), |note| json!({ "notes": note }));
+        let mut saved = crate::studio::automation::roblox_tools::call(
+            bridge,
+            &studio.runtime_id,
+            "save_place",
+            &arguments,
+        )
+        .context("`rbx publish` saves this place on Roblox too, for the players as well")?;
+        let mut saved = saved["result"].take();
+        let done = matches!(saved["status"].as_str(), Some("Saved" | "NotNeeded"));
+        saved["ok"] = json!(done);
+        return Ok(saved);
     }
     save_local_studio(&studio, bridge)?;
     Ok(json!({ "ok": true, "file": studio.target.file, "persistence": "saved" }))
@@ -3031,7 +3044,8 @@ fn push_operation(
     let undone = args.sent_edit.as_ref().map(|edit| edit.merged_from(root));
     args.merged_from = undone.transpose()?.flatten().map(Arc::new);
     let _listed = ListedOnce::begin();
-    crate::automation::reconcile::follow_before_push(context, bridge, &mut args, false)?;
+    let nowhere =
+        crate::automation::reconcile::follow_before_push(context, bridge, &mut args, false)?;
     if args.verify {
         let summary = push_editor_changes_with_warm_bridge(args, bridge)?;
         return Ok(Value::Object(compact_push_summary(
@@ -3111,6 +3125,20 @@ fn push_operation(
     }
     crate::automation::reconcile::note_sent_again(context, bridge, &mut summary)?;
     let mut result = compact_push_summary(&summary, parameters, read_back);
+    if !nowhere.is_empty() {
+        let named = crate::automation::reconcile::named_paths(&nowhere);
+        crate::automation::reconcile::add_note(
+            &mut result,
+            format!("Not sent, as neither the files nor the last sync have it: {named}."),
+        );
+        result.insert(
+            "notFound".into(),
+            nowhere
+                .iter()
+                .map(|path| path.to_string_lossy().replace('\\', "/"))
+                .collect(),
+        );
+    }
     if of_interface
         && result.get("ok") == Some(&Value::Bool(true))
         && let Some(edit) = context.runtime_id.as_deref()
@@ -3952,6 +3980,15 @@ fn automation_dispatch_managed(
         context.runtime_id.as_deref(),
         parameters,
     );
+    if operation == op::PULL
+        && ["changedPaths", "removedPaths", "keptFiles", "error"]
+            .iter()
+            .all(|key| result[*key].is_null())
+        && let Some(told) = state.live_sync().wrote_lately(context.id)
+        && let Some(result) = result.as_object_mut()
+    {
+        crate::automation::reconcile::add_note(result, told);
+    }
     if operation == op::PLAY_START && result["outdated"] == false {
         let sync = live_sync_summary(&state.live_sync().status(context.id));
         result["outdated"] = json!(sync.is_some_and(|sync| sync["pending"] != 0));
@@ -4143,6 +4180,11 @@ fn tell_persistence(
     }
 }
 
+fn automation_texts(list: &Value) -> Vec<String> {
+    let texts = list.as_array().into_iter().flatten();
+    texts.filter_map(Value::as_str).map(str::to_owned).collect()
+}
+
 fn report_persistence(
     result: &mut Value,
     bridge: &BridgeServer,
@@ -4158,8 +4200,10 @@ fn report_persistence(
     let changed = if parameters["destructive"] == true {
         vec!["the project".to_string()]
     } else {
-        let files = parameters["changedPaths"].as_array().into_iter().flatten();
-        sessions::scripts(files.filter_map(Value::as_str))
+        let nowhere = automation_texts(&result["notFound"]);
+        let mut files = automation_texts(&parameters["changedPaths"]);
+        files.retain(|file| !nowhere.iter().any(|gone| Path::new(file).ends_with(gone)));
+        sessions::scripts(files)
     };
     sessions::outdate(&runtime, changed);
     if team_create != Some(false) || !crate::daemon::request_takes_notices() {
@@ -5577,7 +5621,9 @@ fn request_runtime_gate<'a>(
 }
 
 /// A play request queues behind the request that holds its server or client:
-/// a `wait` there is followed by the next request, not answered as busy.
+/// a `wait` there is followed by the next request, not answered as busy. One
+/// from a shell runs beside a long chunk, which may wait for what it does; the
+/// steps of an agent stay in their order.
 fn play_runtime_gate<'a>(
     bridge: &'a BridgeServer,
     runtime_id: &str,
@@ -5585,7 +5631,12 @@ fn play_runtime_gate<'a>(
     lease: Option<&BridgeRequestLease>,
 ) -> std::result::Result<RuntimeGateGuard<'a>, automation::Failure> {
     bridge
-        .acquire_runtime_gate_within(runtime_id, operation_name(operation), lease, None)
+        .acquire_play_gate(
+            runtime_id,
+            crate::daemon::request_caller().is_some_and(|caller| !caller.is_step),
+            operation_name(operation),
+            lease,
+        )
         .map_err(|error| automation::Failure::new("cancelled", error.to_string(), false, "retry"))?
         .ok_or_else(|| busy_failure(operation, bridge, runtime_id))
 }
@@ -6057,6 +6108,15 @@ fn automation_execute_request_inner(
                         .as_deref()
                         .map(|runtime| (bridge.as_ref(), runtime)),
                 );
+            }
+            if operation.id == op::STUDIO_TOOL {
+                let _selection = bound_context::select_for_thread(&context);
+                return bridge
+                    .wait_for_target(bridge_wait_seconds, BridgeTarget::Edit)
+                    .and_then(|()| {
+                        crate::studio::automation::roblox_tools::request(&request.p, bridge)
+                    })
+                    .map_err(automation_failure);
             }
             if operation.id == op::IMAGE_UPLOAD {
                 let _selection = bound_context::select_for_thread(&context);

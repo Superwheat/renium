@@ -549,6 +549,8 @@ def two_places_need_a_pin(ctx: Context):
         third = ctx.root.parent / f"{ctx.root.name}-third"
         shutil.copytree(ctx.root, third, ignore=IGNORE)
         try:
+            if HEADLESS:
+                _run(ctx, "cfg", "set", "studioHeadless", "true", env=unpinned_env, cwd=third, timeout=60)
             opened = subprocess.run([RBX, "--output-mode", "json", "l", "return 1"], cwd=third, env=unpinned_env, capture_output=True, text=True, timeout=240)
             ctx.expect('"results":[1]' in opened.stdout and "third" in opened.stderr, f"a third project opens its own place: {opened.stdout[-200:]} {opened.stderr[-300:]}")
             bare = _run(ctx, "--place", "Scenario", "cs", env=unpinned_env, cwd=third, timeout=60)

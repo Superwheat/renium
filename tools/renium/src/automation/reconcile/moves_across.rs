@@ -5,6 +5,7 @@
 //! them holds a mark, which the merge keeps, moves or removes with it, and
 //! where that stands afterwards they go.
 
+use super::common_state::PlacesTaken;
 use super::merge::{
     paths_as_held, script_paths_of, scripts_document, settle_placed_scripts,
     source_paths_by_settings_index,
@@ -15,6 +16,7 @@ use crate::bytecode::add_batch::{apply_store_batch, parse_batch_ops};
 use crate::bytecode::edit::collect_settings_subtree_preorder;
 use crate::bytecode::target::MappedStores;
 use crate::project::storage::store_service_name;
+use crate::settings::bytecode::blocks::same_structure_frame;
 use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::export::is_store_path;
 use crate::system::files::create_unique_directory;
@@ -120,7 +122,15 @@ impl Bench {
             |service: &str| -> Result<_> { Ok((self.file(service), service.to_string())) };
         let ops = parse_batch_ops(&ops.to_string())?;
         let mapped = MappedStores::default();
-        apply_store_batch(ops, &resolve, ScriptFiles::Moved(&[]), &mapped, false, true).map(drop)
+        apply_store_batch(
+            ops,
+            &resolve,
+            ScriptFiles::Moved(&[], &HashMap::new()),
+            &mapped,
+            false,
+            true,
+        )
+        .map(drop)
     }
 
     fn across(&self, (from, id): (&str, &str), (to, parent): (&str, &str)) -> Result<String> {
@@ -232,6 +242,77 @@ fn came_across<'a>(
         took.push((service, came));
     }
     took
+}
+
+/// Gives the stores of `studio` the ids that the `last` sync had for what the
+/// files moved to another service since: a pull names an instance of Studio
+/// after the one of the files that stands there now, which may be a copy.
+/// Answers which stores changed.
+pub(crate) fn name_moved_as_last(
+    studio: &mut ProjectSnapshot,
+    files: &ProjectSnapshot,
+    last: &SyncedFiles,
+) -> Result<HashSet<PathBuf>> {
+    let edited = store_paths(files).filter_map(|(service, path)| {
+        let Some(SnapshotEntry::File(now)) = files.entries.get(path) else {
+            return None;
+        };
+        let digest = last.hashes.get(path)?;
+        (digest != now.sha256()).then_some((service, path, now))
+    });
+    let edited = edited.collect::<Vec<_>>();
+    if edited.len() < 2 {
+        return Ok(HashSet::new());
+    }
+    let (mut was, mut now) = (Documents::new(), Documents::new());
+    for (service, path, store) in &edited {
+        if let Some(held) = last.kept(path) {
+            was.insert(service.clone(), SettingsBytecode::held_structure(&held)?);
+            now.insert(service.clone(), SettingsBytecode::held_structure(store)?);
+        }
+    }
+    let mut left = HashMap::<_, HashMap<_, _>>::new();
+    for (to, came) in came_across(&was, &now, &HashSet::new()) {
+        for (row, from) in came {
+            let id = now[to].instances[row].settings_id.clone();
+            let stood = row_of(&was[from], &id).map(|row| {
+                let class = was[from].instances[row].class_name.clone();
+                (names_to(&was[from], row), class)
+            });
+            left.entry(from)
+                .or_default()
+                .extend(stood.map(|stood| (stood, id)));
+        }
+    }
+    let mut named = HashSet::new();
+    for (service, path, _) in &edited {
+        let (Some(mut left), Some(SnapshotEntry::File(store))) =
+            (left.remove(service), studio.entries.get(*path))
+        else {
+            continue;
+        };
+        let there = SettingsBytecode::held_structure(store)?;
+        let held = ids(&there).collect::<HashSet<_>>();
+        left.retain(|_, id| !held.contains(id.as_str()));
+        let known = ids(&was[service]).collect::<HashSet<_>>();
+        let ids = (there.instances.iter().enumerate()).map(|(row, instance)| {
+            let id = &instance.settings_id;
+            let is_new = !left.is_empty() && !known.contains(id.as_str());
+            let stood = is_new.then(|| (names_to(&there, row), instance.class_name.clone()));
+            stood
+                .and_then(|stood| left.remove(&stood))
+                .unwrap_or_else(|| id.clone())
+        });
+        let ids = ids.collect::<Vec<_>>();
+        if !there.instances.iter().map(|row| &row.settings_id).eq(&ids) {
+            let store = super::unlike_rows::with_ids(store, &ids)?;
+            studio
+                .entries
+                .insert((*path).clone(), SnapshotEntry::file(store));
+            named.insert((*path).clone());
+        }
+    }
+    Ok(named)
 }
 
 /// One folder that took instances from another service since the last sync:
@@ -491,6 +572,47 @@ impl MovedAcross {
         Ok(())
     }
 
+    /// Has what the instances leave name targets by their places in the merge.
+    /// `studio` can have added a reference there to what the files renamed in
+    /// the store that these go to, and no store names its own by a path.
+    fn refer_from_there(
+        &self,
+        studio: &ProjectSnapshot,
+        merged: &mut ProjectSnapshot,
+        changes: &MergeChanges,
+    ) -> Result<()> {
+        let left = self.away.iter().map(|away| &away.from);
+        let left = left.collect::<HashSet<_>>();
+        let (left, others) = store_paths(merged)
+            .map(|(service, path)| (service, path.clone()))
+            .partition::<Vec<_>, _>(|(service, _)| left.contains(service));
+        let mut apart = Vec::new();
+        for (_, path) in others {
+            let sides = [studio, merged].map(|side| side.entries.get(&path));
+            if let [
+                Some(SnapshotEntry::File(was)),
+                Some(SnapshotEntry::File(is)),
+            ] = sides
+                && !same_structure_frame(was, is)
+            {
+                let was = match changes.aligned_studio.get(&path) {
+                    Some(aligned) => aligned.bare(),
+                    None => SettingsBytecode::decode_structure(was)?,
+                };
+                apart.push((path, [was, SettingsBytecode::decode_structure(is)?]));
+            }
+        }
+        let places = PlacesTaken::between(apart)?;
+        for (_, path) in left.into_iter().filter(|_| !places.is_empty()) {
+            if let Some(SnapshotEntry::File(store)) = merged.entries.get_mut(&path)
+                && let Some(named) = places.named_in_store(store)?
+            {
+                *store = named.into();
+            }
+        }
+        Ok(())
+    }
+
     /// Moves what still stands in those folders of the merged project to
     /// where the marks are, and names it by that in the conflicts. Where the
     /// folder that took them is gone, they are back where they were.
@@ -501,6 +623,7 @@ impl MovedAcross {
         conflicts: &mut [Conflict],
         changes: &mut MergeChanges,
     ) -> Result<()> {
+        self.refer_from_there(sides.studio, merged, changes)?;
         let bench = Bench::new(merged)?;
         let (mut placed, mut vacated) = (Vec::new(), self.scripts);
         for away in self.away.iter().rev() {

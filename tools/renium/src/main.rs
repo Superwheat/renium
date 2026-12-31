@@ -616,7 +616,19 @@ fn run_cli() -> Result<()> {
     }
     match cli::rehearse::folder() {
         Some(folder) => cli::rehearse::answer(&folder, system::arguments()),
-        None => run_cli_from_args(system::arguments(), None),
+        None => {
+            let arguments = system::arguments();
+            if app::output::answers_a_script() {
+                let words = arguments.iter().skip(1);
+                let words = words.map(|word| word.to_string_lossy().into_owned());
+                app::answers::begin(&words.collect::<Vec<_>>());
+            }
+            let ran = run_cli_from_args(arguments, None);
+            if ran.is_ok() {
+                app::answers::keep();
+            }
+            ran
+        }
     }
 }
 
@@ -1290,6 +1302,8 @@ fn run_cli_from_args(
     take_back_unfinished(project.as_deref(), only_reads)?;
     let dispatched = app::profile::span("command");
     let running = context::run_as(running);
+    let _gives_way = cli::queue::works_offline(&cli.command)
+        .then(|| system::cores::give_way(std::process::id()));
     let result = cli::dispatch::dispatch(cli.command, project.as_deref())
         .map_err(|error| with_damaged_stores(error, project.as_deref()));
     daemon::tell_last();
@@ -1541,6 +1555,15 @@ fn refresh_agent_instructions(project: Option<&Path>, only_reads: bool) {
 
 fn is_mcp_child() -> bool {
     std::env::var_os("RENIUM_VIA_MCP").is_some()
+}
+
+/// Set for the script of a turn, whose commands are its own, also where the
+/// turn is an agent's step.
+pub(crate) const IN_A_SCRIPT: &str = "RENIUM_IN_A_SCRIPT";
+
+/// Whether an agent sent this command itself, as a step of a call over MCP.
+fn is_a_step() -> bool {
+    is_mcp_child() && std::env::var_os(IN_A_SCRIPT).is_none()
 }
 
 fn format_mcp_auto_notice(

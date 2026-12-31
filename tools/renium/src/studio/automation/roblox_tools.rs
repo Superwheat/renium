@@ -1,0 +1,653 @@
+//! Studio's own MCP program, by which Roblox lets an agent do what needs the
+//! rights the user gave it there: Open Cloud calls without a key, a save with a
+//! note and Roblox's generators. Renium asks for none of these rights itself.
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+
+use base64_fast::Engine as _;
+use base64_fast::engine::general_purpose::STANDARD;
+
+use super::*;
+use crate::system::LockRecover;
+
+const START_LIMIT: Duration = Duration::from_secs(20);
+/// A Studio is there for its MCP program up to 4 s after that one started.
+const JOIN_LIMIT: Duration = Duration::from_secs(10);
+const UNLIKELY_JOIN_LIMIT: Duration = Duration::from_secs(1);
+const ASK_LIMIT: Duration = Duration::from_secs(30);
+/// Studio itself ends a run of a tool after at most 15 minutes.
+const TOOL_LIMIT: Duration = Duration::from_secs(930);
+const GENERATION_LIMIT: Duration = Duration::from_secs(45 * 60);
+const IDLE: Duration = Duration::from_secs(120);
+const JOBS_KEPT: usize = 32;
+/// What tells this Studio from others by a run in it; it is there only while
+/// the MCP program looks for the Studio.
+const MARK: &str = "ReniumStudio";
+
+/// One run of Studio's MCP program, which serves one Studio here.
+struct Server {
+    input: Mutex<Option<ChildStdin>>,
+    waiting: Mutex<BTreeMap<u64, mpsc::Sender<Value>>>,
+    asked: AtomicU64,
+    used: Mutex<Instant>,
+    tools: Mutex<Vec<Value>>,
+    /// The runtime of the open place and the id the program knows it by.
+    studio: Mutex<Option<(String, String)>>,
+}
+
+fn program(pid: u32) -> Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    let program = {
+        let _ = pid;
+        crate::project::workflows::studio_content()?.with_file_name("StudioMCP.exe")
+    };
+    #[cfg(windows)]
+    let program = input_inject::process_executable_path(pid)?.with_file_name("StudioMCP.exe");
+    #[cfg(target_os = "macos")]
+    let program = {
+        let beside = input_inject::process_executable_path(pid)?.with_file_name("StudioMCP");
+        match beside.is_file() {
+            true => beside,
+            false => "/Applications/RobloxStudio.app/Contents/MacOS/StudioMCP".into(),
+        }
+    };
+    ensure!(
+        program.is_file(),
+        "This Studio comes without its MCP program, {}; a newer Studio has it",
+        program.display()
+    );
+    Ok(program)
+}
+
+fn command(pid: u32) -> Result<Command> {
+    let program = program(pid)?;
+    #[cfg(target_os = "linux")]
+    let command = {
+        let mut command = crate::studio::native::serializer::wine_command(pid)?;
+        command.arg(program);
+        command
+    };
+    #[cfg(target_os = "macos")]
+    let command = Command::new(program);
+    #[cfg(windows)]
+    let command = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut command = Command::new(program);
+        command.creation_flags(CREATE_NO_WINDOW);
+        command
+    };
+    Ok(command)
+}
+
+/// Where Studio keeps what each account set for its Assistant.
+fn assistant_settings() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let data = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Roblox");
+    #[cfg(target_os = "macos")]
+    let data = PathBuf::from(std::env::var_os("HOME")?).join("Library/Roblox");
+    #[cfg(target_os = "linux")]
+    let data = crate::project::workflows::vinegar::roblox_directory()?;
+    Some(data.join("AssistantSettings"))
+}
+
+/// Whether Studio's settings say that no account lets the MCP program in, which
+/// is so until the user turns it on.
+fn shut_out(settings: &Path) -> bool {
+    let Ok(accounts) = fs::read_dir(settings) else {
+        return false;
+    };
+    !accounts.flatten().any(|account| {
+        let text = fs::read(account.path()).unwrap_or_default();
+        let settings = serde_json::from_slice::<Value>(&text).unwrap_or_default();
+        settings["mcp-server"]["enabled"] == true
+    })
+}
+
+impl Server {
+    fn of(pid: u32) -> Result<Arc<Self>> {
+        static SERVERS: Mutex<BTreeMap<u32, Arc<Server>>> = Mutex::new(BTreeMap::new());
+        let mut servers = SERVERS.lock_recover();
+        servers.retain(|_, server| server.input.lock_recover().is_some());
+        if let Some(server) = servers.get(&pid) {
+            *server.used.lock_recover() = Instant::now();
+            return Ok(Arc::clone(server));
+        }
+        let server = Self::start(command(pid)?).context("Studio's MCP program did not start")?;
+        servers.insert(pid, Arc::clone(&server));
+        Ok(server)
+    }
+
+    fn start(mut command: Command) -> Result<Arc<Self>> {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let output = child.stdout.take().context("It has no output")?;
+        let server = Arc::new(Self {
+            input: Mutex::new(child.stdin.take()),
+            waiting: Mutex::default(),
+            asked: AtomicU64::new(1),
+            used: Mutex::new(Instant::now()),
+            tools: Mutex::default(),
+            studio: Mutex::default(),
+        });
+        let hears = Arc::clone(&server);
+        thread::spawn(move || {
+            for line in BufReader::new(output).lines().map_while(Result::ok) {
+                hears.hear(&line);
+            }
+            hears.end();
+            hears.waiting.lock_recover().clear();
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+        let rests = Arc::clone(&server);
+        thread::spawn(move || {
+            while rests.input.lock_recover().is_some() {
+                thread::sleep(IDLE);
+                let idle = rests.used.lock_recover().elapsed() >= IDLE;
+                if idle && rests.waiting.lock_recover().is_empty() {
+                    rests.end();
+                }
+            }
+        });
+        let hello = json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "renium", "version": crate::app::build::VERSION },
+        });
+        let begun = server.ask("initialize", hello, START_LIMIT).and_then(|_| {
+            server.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+        });
+        if let Err(error) = begun {
+            server.end();
+            return Err(error);
+        }
+        Ok(server)
+    }
+
+    /// The program ends once nothing more can come.
+    fn end(&self) {
+        self.input.lock_recover().take();
+    }
+
+    fn send(&self, message: &Value) -> Result<()> {
+        let mut input = self.input.lock_recover();
+        let input = input.as_mut().context("Studio's MCP program has ended")?;
+        writeln!(input, "{message}").context("Studio's MCP program has ended")
+    }
+
+    /// Takes one line of the program. A question of its own, such as a form
+    /// that would widen the rights of an agent, is the user's and stays
+    /// unanswered.
+    fn hear(&self, line: &str) {
+        let Ok(message) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        let id = &message["id"];
+        if let Some(method) = message["method"].as_str() {
+            if method == "notifications/tools/list_changed" {
+                self.tools.lock_recover().clear();
+            }
+            let mut answer = json!({ "jsonrpc": "2.0", "id": id });
+            match method {
+                "ping" => answer["result"] = json!({}),
+                _ => answer["error"] = json!({ "code": -32601, "message": "Not supported" }),
+            }
+            if !id.is_null() {
+                let _ = self.send(&answer);
+            }
+            return;
+        }
+        let asked = id.as_u64();
+        if let Some(waiting) = asked.and_then(|id| self.waiting.lock_recover().remove(&id)) {
+            let _ = waiting.send(message);
+        }
+    }
+
+    fn ask(&self, method: &str, params: Value, limit: Duration) -> Result<Value> {
+        let id = self.asked.fetch_add(1, Ordering::Relaxed);
+        let (sender, receiver) = mpsc::channel();
+        self.waiting.lock_recover().insert(id, sender);
+        let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        let answer = self.send(&request).and_then(|()| {
+            receiver.recv_timeout(limit).map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => anyhow!(
+                    "Studio's MCP program did not answer within {} s",
+                    limit.as_secs()
+                ),
+                mpsc::RecvTimeoutError::Disconnected => anyhow!("Studio's MCP program has ended"),
+            })
+        });
+        self.waiting.lock_recover().remove(&id);
+        *self.used.lock_recover() = Instant::now();
+        let mut answer = answer?;
+        if let Some(message) = answer["error"]["message"].as_str() {
+            bail!("Studio's MCP program refused this: {message}");
+        }
+        Ok(answer["result"].take())
+    }
+
+    fn tool(&self, name: &str, arguments: &Value, limit: Duration) -> Result<Value> {
+        let call = json!({ "name": name, "arguments": arguments });
+        self.ask("tools/call", call, limit)
+    }
+
+    /// The tools of the Studio that joined: until one did the program names few.
+    fn tools(&self) -> Result<Vec<Value>> {
+        let mut listed = self.ask("tools/list", json!({}), ASK_LIMIT)?;
+        let tools = listed["tools"].as_array_mut().map(std::mem::take);
+        let mut tools = tools.unwrap_or_default();
+        // It has the client show a form that lets an agent do more.
+        tools.retain(|tool| tool["name"] != "request_permission_change");
+        self.tools.lock_recover().clone_from(&tools);
+        Ok(tools)
+    }
+
+    /// What a tool takes, by its schema.
+    fn takes(&self, tool: &str) -> Result<Value> {
+        let of = |tools: &[Value]| {
+            let known = tools.iter().find(|known| known["name"] == tool);
+            known.map(|known| known["inputSchema"]["properties"].clone())
+        };
+        let known = of(&self.tools.lock_recover());
+        match known {
+            Some(known) => Ok(known),
+            None => of(&self.tools()?).with_context(|| {
+                format!("Studio's MCP program has no tool {tool}; `rbx tool` lists what it has")
+            }),
+        }
+    }
+
+    /// The id by which the program knows the Studio of this runtime.
+    fn studio(&self, bridge: &BridgeServer, runtime: &str) -> Result<String> {
+        let mut known = self.studio.lock_recover();
+        if let Some((of, id)) = &*known
+            && of == runtime
+        {
+            return Ok(id.clone());
+        }
+        mark(bridge, runtime, &format!("{runtime:?}"))?;
+        let found = self.marked_studio(runtime);
+        let _ = mark(bridge, runtime, "nil");
+        let id = found?;
+        *known = Some((runtime.to_string(), id.clone()));
+        Ok(id)
+    }
+
+    fn marked_studio(&self, runtime: &str) -> Result<String> {
+        let started = Instant::now();
+        let limit = match assistant_settings().is_some_and(|settings| shut_out(&settings)) {
+            true => UNLIKELY_JOIN_LIMIT,
+            false => JOIN_LIMIT,
+        };
+        let code = format!("return game:GetService('CoreGui'):GetAttribute('{MARK}')");
+        let mut others = HashSet::new();
+        loop {
+            let listed = content(&self.tool("list_roblox_studios", &json!({}), ASK_LIMIT)?);
+            for id in (listed.result["studios"].as_array().into_iter().flatten())
+                .filter_map(|studio| studio["id"].as_str())
+            {
+                if others.contains(id) {
+                    continue;
+                }
+                let look = json!({ "studio_id": id, "datamodel_type": "Edit", "code": code });
+                let seen = content(&self.tool("execute_luau", &look, ASK_LIMIT)?);
+                if seen.text.trim() == runtime {
+                    return Ok(id.to_string());
+                }
+                if !seen.failed {
+                    others.insert(id.to_string());
+                }
+            }
+            ensure!(
+                started.elapsed() < limit,
+                "Studio does not let its MCP program in. The user turns that on in this Studio: MCP at the bottom right, Enable Studio as MCP server"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// Sets the mark of this Studio to a Luau value.
+fn mark(bridge: &BridgeServer, runtime: &str, value: &str) -> Result<()> {
+    let code = format!("game:GetService('CoreGui'):SetAttribute('{MARK}', {value})");
+    let mut request = luau_request(&code, "ReniumTools", BridgeTarget::Edit, 5.0)?;
+    request["ownRead"] = json!(true);
+    let result = bridge.call_for_runtime_with_timeout(
+        "executeLuau",
+        request,
+        BridgeTarget::Edit,
+        runtime,
+        Some(Duration::from_secs(8)),
+    )?;
+    ensure_luau_api_ok(&result)
+}
+
+/// What a tool answered: its data, the text beside that and its pictures.
+#[derive(Default)]
+struct Content {
+    failed: bool,
+    text: String,
+    result: Value,
+    pictures: Vec<(String, Vec<u8>)>,
+}
+
+fn content(answer: &Value) -> Content {
+    let mut read = Content {
+        failed: answer["isError"] == true,
+        ..Content::default()
+    };
+    let mut texts = Vec::new();
+    for item in answer["content"].as_array().into_iter().flatten() {
+        if let Some(text) = item["text"].as_str() {
+            match serde_json::from_str::<Value>(text) {
+                Ok(data) if data.is_object() || data.is_array() => read.result = data,
+                _ => texts.push(text),
+            }
+        } else if let Some(data) = item["data"].as_str()
+            && let Ok(bytes) = STANDARD.decode(data)
+        {
+            let kind = item["mimeType"].as_str().unwrap_or("image/png");
+            let extension = kind.rsplit('/').next().unwrap_or("png");
+            read.pictures
+                .push((extension.replace("jpeg", "jpg"), bytes));
+        }
+    }
+    read.text = texts.join("\n");
+    if answer["structuredContent"].is_object() {
+        read.result = answer["structuredContent"].clone();
+    }
+    read
+}
+
+/// What a tool answered, as a command of Renium gives it.
+fn told(answer: &Value) -> Result<Value> {
+    let read = content(answer);
+    if read.failed {
+        match read.result["message"].as_str() {
+            Some(message) => bail!("{message}"),
+            None if read.text.is_empty() => bail!("{}", read.result),
+            None => bail!("{}", read.text),
+        }
+    }
+    let mut told = json!({});
+    if !read.text.is_empty() {
+        told["text"] = json!(read.text);
+    }
+    if !read.result.is_null() {
+        told["result"] = read.result;
+    }
+    for (extension, bytes) in read.pictures {
+        let file = captures::new_file("tool", &extension)?;
+        fs::write(&file, bytes)?;
+        let files = told["files"].take();
+        let mut files = files.as_array().cloned().unwrap_or_default();
+        files.push(json!(file));
+        told["files"] = json!(files);
+    }
+    Ok(told)
+}
+
+/// Studio in Wine names a file of Linux by a path of its own.
+#[cfg(target_os = "linux")]
+fn as_studio_reads(value: &mut Value) {
+    match value {
+        Value::String(text) if text.starts_with('/') && Path::new(text).is_file() => {
+            let path = crate::project::workflows::vinegar::wine_path(text.as_ref());
+            *text = path.to_string_lossy().into_owned();
+        }
+        Value::Array(values) => values.iter_mut().for_each(as_studio_reads),
+        Value::Object(values) => values.values_mut().for_each(as_studio_reads),
+        _ => {}
+    }
+}
+
+/// Runs a tool in the Studio of `runtime` and gives what it answered.
+pub(crate) fn call(
+    bridge: &BridgeServer,
+    runtime: &str,
+    tool: &str,
+    arguments: &Value,
+) -> Result<Value> {
+    let server = Server::of(bridge.studio_pid_for_runtime(BridgeTarget::Edit, runtime)?)?;
+    let studio = server.studio(bridge, runtime)?;
+    let schema = server.takes(tool)?;
+    let takes = |name: &str| !schema[name].is_null();
+    let mut arguments = arguments.clone();
+    for (name, value) in arguments.as_object_mut().into_iter().flatten() {
+        ensure!(
+            takes(name),
+            "{tool} takes no {name}; `rbx tool {tool} --about` lists what it takes"
+        );
+        // A command line gives every value as text.
+        if let Some(text) = value.as_str()
+            && schema[name]["type"]
+                .as_str()
+                .is_some_and(|kind| kind != "string")
+        {
+            *value = serde_json::from_str(text)
+                .with_context(|| format!("{name} of {tool} is {}", schema[name]["type"]))?;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    as_studio_reads(&mut arguments);
+    if takes("studio_id") {
+        arguments["studio_id"] = json!(studio);
+    }
+    if takes("datamodel_type") && arguments["datamodel_type"].is_null() {
+        arguments["datamodel_type"] = json!("Edit");
+    }
+    if !takes("async") {
+        return told(&server.tool(tool, &arguments, TOOL_LIMIT)?);
+    }
+    arguments["async"] = json!(true);
+    let begun = server.tool(tool, &arguments, TOOL_LIMIT)?;
+    let Some(job) = content(&begun).result["jobId"].as_str().map(str::to_string) else {
+        return told(&begun);
+    };
+    let started = Instant::now();
+    while started.elapsed() < GENERATION_LIMIT {
+        let wait = json!({ "studio_id": arguments["studio_id"], "jobId": job, "timeout": 45 });
+        let state = server.tool("wait_job_finished", &wait, ASK_LIMIT * 3)?;
+        let state = content(&state);
+        ensure!(!state.failed, "{}", state.text);
+        match state.result["status"].as_str() {
+            Some("Completed" | "Failed") => return told(&state.result["jobResult"]),
+            Some("Cancelled") => bail!("{tool} was cancelled in Studio"),
+            _ => {}
+        }
+    }
+    bail!(
+        "{tool} is still not done after {} minutes; Roblox may end it later in the place",
+        GENERATION_LIMIT.as_secs() / 60
+    )
+}
+
+/// A tool that runs beside its command.
+struct Job {
+    id: String,
+    answer: Mutex<Option<std::result::Result<Value, String>>>,
+    done: Condvar,
+}
+
+static JOBS: Mutex<VecDeque<Arc<Job>>> = Mutex::new(VecDeque::new());
+
+impl Job {
+    fn start(run: impl FnOnce() -> Result<Value> + Send + 'static) -> Result<Arc<Self>> {
+        static STARTED: AtomicU64 = AtomicU64::new(1);
+        let mut jobs = JOBS.lock_recover();
+        if jobs.len() >= JOBS_KEPT {
+            let ended = jobs
+                .iter()
+                .position(|job| job.answer.lock_recover().is_some());
+            let ended = ended.context("Too many tools of Studio still run")?;
+            jobs.remove(ended);
+        }
+        let job = Arc::new(Self {
+            id: format!("t{}", STARTED.fetch_add(1, Ordering::Relaxed)),
+            answer: Mutex::default(),
+            done: Condvar::new(),
+        });
+        jobs.push_back(Arc::clone(&job));
+        drop(jobs);
+        let runs = Arc::clone(&job);
+        thread::spawn(move || {
+            let answer = run().map_err(|error| format!("{error:#}"));
+            *runs.answer.lock_recover() = Some(answer);
+            runs.done.notify_all();
+        });
+        Ok(job)
+    }
+
+    /// The answer, or that it still runs after `wait`.
+    fn told(&self, wait: Duration) -> Result<Value> {
+        let answer = self.answer.lock_recover();
+        let (answer, _) = (self.done)
+            .wait_timeout_while(answer, wait, |answer| answer.is_none())
+            .map_err(|_| anyhow!("The tool ended without an answer"))?;
+        match &*answer {
+            None => Ok(json!({ "status": "running", "jobId": self.id })),
+            Some(Ok(answer)) => Ok(answer.clone()),
+            Some(Err(error)) => bail!("{error}"),
+        }
+    }
+}
+
+/// Whether `rbx js` asks for a job of this daemon.
+pub(crate) fn is_job(id: &str) -> bool {
+    id.strip_prefix('t')
+        .is_some_and(|number| number.parse::<u64>().is_ok())
+}
+
+/// Puts what a generator `made` where the command wants it, names it and says
+/// what it is. Before anything is made it only looks whether that place can be
+/// reached.
+fn place(bridge: &BridgeServer, runtime: &str, made: &Value, wanted: &Value) -> Result<Value> {
+    let mut wanted = wanted.clone();
+    if made.is_null() {
+        wanted["name"] = Value::Null;
+    } else {
+        wanted["tag"] = made["tag"].clone();
+        if let Some(path) = made["clipPath"].as_str().or(wanted["made"].as_str()) {
+            wanted["path"] = json!(path);
+        }
+    }
+    let mut placed = bridge.call_for_runtime_with_timeout(
+        "placeMade",
+        wanted,
+        BridgeTarget::Edit,
+        runtime,
+        Some(Duration::from_secs(20)),
+    )?;
+    ensure_plugin_api_ok(&placed)?;
+    if let Some(id) = made["publishedAssetId"].as_str() {
+        placed["assetId"] = json!(id.trim_start_matches("rbxassetid://"));
+    }
+    Ok(placed)
+}
+
+/// Serves `rbx tool` and what is built on it: `tool` with its `arguments`, an
+/// `image` file one of them names, and `place` for what it makes; the answer of
+/// a `job`; or the `tools` there are.
+pub(crate) fn request(parameters: &Value, bridge: &Arc<BridgeServer>) -> Result<Value> {
+    let wait = parameters["waitSeconds"].as_f64().unwrap_or(0.0);
+    let wait = Duration::from_secs_f64(wait.clamp(0.0, 120.0));
+    if let Some(id) = parameters["job"].as_str() {
+        let job = JOBS.lock_recover().iter().find(|job| job.id == id).cloned();
+        let job = job.with_context(|| {
+            format!("There is no job {id} now; what a finished one made is in the place")
+        })?;
+        return job.told(wait);
+    }
+    let runtime = bridge
+        .runtime_pin_for_selector(BridgeTarget::Edit, None)?
+        .runtime_id;
+    if parameters["games"] == true {
+        return crate::cloud::games_under_login(bridge);
+    }
+    let Some(tool) = parameters["tool"].as_str().map(str::to_string) else {
+        let server = Server::of(bridge.studio_pid_for_runtime(BridgeTarget::Edit, &runtime)?)?;
+        server.studio(bridge, &runtime)?;
+        return Ok(json!({ "tools": server.tools()? }));
+    };
+    let (parameters, bridge) = (parameters.clone(), Arc::clone(bridge));
+    let job = Job::start(move || {
+        let wanted = &parameters["place"];
+        if wanted.is_object() {
+            place(&bridge, &runtime, &Value::Null, wanted)?;
+        }
+        let mut arguments = parameters["arguments"].clone();
+        if let Some(file) = parameters["image"]["file"].as_str() {
+            let stored = json!({ "filePath": file });
+            let stored = call(&bridge, &runtime, "store_image", &stored)?;
+            let name = parameters["image"]["as"].as_str().unwrap_or_default();
+            arguments[name] = stored["text"].clone();
+        }
+        let made = call(&bridge, &runtime, &tool, &arguments)?;
+        if !wanted.is_object() {
+            return Ok(made);
+        }
+        // What was made is not null, also where the tool says nothing of it.
+        let made = json!({
+            "tag": made["result"]["tag"],
+            "clipPath": made["result"]["clipPath"],
+            "publishedAssetId": made["result"]["publishedAssetId"],
+        });
+        place(&bridge, &runtime, &made, wanted)
+            .with_context(|| format!("It is made, but not in its place: {made}"))
+    })?;
+    let answer = job.told(wait);
+    if !matches!(&answer, Ok(answer) if answer["status"] == "running") {
+        JOBS.lock_recover().retain(|known| known.id != job.id);
+    }
+    answer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tools_answer_is_its_data_beside_its_text() {
+        let answer = json!({ "isError": false, "content": [
+            { "type": "text", "text": "Saved: Saved to Roblox." },
+            { "type": "text", "text": "{\"status\":\"Saved\",\"version\":3}" },
+        ] });
+        let told = told(&answer).unwrap();
+        assert_eq!(told["text"], "Saved: Saved to Roblox.");
+        assert_eq!(told["result"]["version"], 3);
+        let refused = json!({ "isError": true, "content": [{ "type": "text", "text": "No" }] });
+        assert_eq!(super::told(&refused).unwrap_err().to_string(), "No");
+    }
+
+    #[test]
+    fn only_settings_without_the_switch_shut_the_program_out() {
+        let folder = crate::tests::support::temp_dir("assistant-settings");
+        assert!(!shut_out(&folder.join("none")));
+        fs::write(folder.join("1.json"), r#"{"other":true}"#).unwrap();
+        assert!(shut_out(&folder));
+        let on = r#"{"mcp-server":{"enabled":true}}"#;
+        fs::write(folder.join("2.json"), on).unwrap();
+        assert!(!shut_out(&folder));
+    }
+
+    #[test]
+    fn a_job_is_read_until_it_ends() {
+        let (end, ended) = mpsc::channel::<()>();
+        let job = Job::start(move || {
+            ended.recv()?;
+            Ok(json!({ "text": "made" }))
+        })
+        .unwrap();
+        assert!(is_job(&job.id));
+        assert_eq!(job.told(Duration::ZERO).unwrap()["status"], "running");
+        end.send(()).unwrap();
+        assert_eq!(job.told(ASK_LIMIT).unwrap()["text"], "made");
+    }
+}

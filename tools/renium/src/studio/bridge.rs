@@ -19,6 +19,7 @@ use crate::app::output::without_plugin_line;
 use crate::app::timing::elapsed_ms;
 use crate::app::update;
 use crate::automation::presence::WaitNote;
+use crate::daemon::transport::connect_here;
 #[cfg(not(target_os = "linux"))]
 use crate::daemon::transport::local_tcp_ports_owned_by_pid;
 use crate::daemon::transport::normalize_loopback_host;
@@ -892,7 +893,9 @@ struct NativeConnectionPreparation {
 static LOOKUPS: (Mutex<BTreeSet<u32>>, Condvar) = (Mutex::new(BTreeSet::new()), Condvar::new());
 
 fn find_calls(pid: u32) {
-    LOOKUPS.0.lock_recover().insert(pid);
+    if !LOOKUPS.0.lock_recover().insert(pid) {
+        return;
+    }
     thread::spawn(move || {
         let _done = OnDrop::new(|| {
             LOOKUPS.0.lock_recover().remove(&pid);
@@ -1131,6 +1134,14 @@ impl Drop for RuntimeClaim<'_> {
 pub(crate) struct EditGateGuard<'a> {
     _project: RuntimeGateGuard<'a>,
     _runtime: Option<RuntimeGateGuard<'a>>,
+}
+
+/// A chunk that has run for so long in Play has others run beside it.
+const RUNS_LONG: Duration = Duration::from_secs(1);
+
+/// The gate of the waits of a Play runtime, which take turns.
+pub(crate) fn waits_gate(runtime_id: &str) -> String {
+    format!("{runtime_id}/wait")
 }
 
 /// The gate of the project at `root`. Requests that work on its files follow
@@ -1848,6 +1859,30 @@ impl BridgeServer {
         lease: Option<&BridgeRequestLease>,
         limit: Option<Duration>,
     ) -> Result<Option<RuntimeGateGuard<'_>>> {
+        self.acquire_gate(runtime_id, None, (operation, lease), limit)
+    }
+
+    /// The gate of a Play runtime. Where a chunk has run there for a while, a
+    /// request that is let `beside` it takes the turn of the waits instead, and
+    /// with it the runtime's second connection.
+    pub(crate) fn acquire_play_gate(
+        &self,
+        runtime_id: &str,
+        beside: bool,
+        operation: &'static str,
+        lease: Option<&BridgeRequestLease>,
+    ) -> Result<Option<RuntimeGateGuard<'_>>> {
+        let lane = beside.then(|| waits_gate(runtime_id));
+        self.acquire_gate(runtime_id, lane.as_deref(), (operation, lease), None)
+    }
+
+    fn acquire_gate(
+        &self,
+        runtime_id: &str,
+        lane: Option<&str>,
+        (operation, lease): (&'static str, Option<&BridgeRequestLease>),
+        limit: Option<Duration>,
+    ) -> Result<Option<RuntimeGateGuard<'_>>> {
         let deadline = limit.map(|limit| Instant::now() + limit);
         let mut note = WaitNote::new();
         loop {
@@ -1855,6 +1890,13 @@ impl BridgeServer {
                 lease.ensure_active()?;
             }
             if let Some(guard) = self.try_acquire_runtime_gate(runtime_id, operation) {
+                return Ok(Some(guard));
+            }
+            if let Some(lane) = lane
+                && (self.runtime_gate_holder(runtime_id))
+                    .is_some_and(|(holder, age)| holder == "luau" && age >= RUNS_LONG)
+                && let Some(guard) = self.try_acquire_runtime_gate(lane, operation)
+            {
                 return Ok(Some(guard));
             }
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -2566,6 +2608,9 @@ impl BridgeServer {
                                         }
                                     }
                                     drop(socket);
+                                    if let Some(pid) = connection.studio_pid {
+                                        crate::daemon::shortage::connects(pid);
+                                    }
                                     if role == BRIDGE_ROLE_EDIT
                                         && let Some(pid) = connection.studio_pid
                                     {
@@ -5344,7 +5389,7 @@ impl Drop for BridgeServer {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Relaxed);
         for address in &self.listening {
-            let _ = TcpStream::connect_timeout(address, Duration::from_millis(250));
+            let _ = connect_here(address, Duration::from_millis(250));
         }
         {
             let cached = std::mem::take(&mut *self.verified_full_pushes.lock_recover());

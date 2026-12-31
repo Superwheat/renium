@@ -263,7 +263,9 @@ pub(crate) fn usual_kind(command: &str) -> StepKind {
         | "net" | "so" | "sp" | "turn" => Session,
         "play" | "test" | "do" => Start,
         "ps" | "se" | "me" | "prop" | "del" | "rv" | "rp" | "lon" | "st" | "collab" | "publish"
-        | "serve" | "upload" | "save" | "pd" | "pp" | "pu" | "oc" | "iu" | "access" => Push,
+        | "serve" | "upload" | "save" | "pd" | "pp" | "pu" | "oc" | "iu" | "access" | "tool" => {
+            Push
+        }
         _ => Edit,
     }
 }
@@ -276,6 +278,16 @@ pub(crate) fn names_classes(command: &str) -> bool {
         "pl",
     ];
     NAMES.contains(&command)
+}
+
+/// Whether a command works out something for itself, which can take a while.
+pub(crate) fn works_offline(command: &Commands) -> bool {
+    match command {
+        Commands::CheckLuau(_) | Commands::ComparePlace(_) | Commands::RecordReview(_) => true,
+        Commands::Test(test) => test.offline.is_some(),
+        Commands::PerformanceMonitor(perf) => perf.reads_captures(),
+        _ => false,
+    }
 }
 
 /// Whether a command changes nothing: neither files nor Studio nor Roblox.
@@ -334,6 +346,7 @@ pub(crate) fn step_kind(args: &[String]) -> StepKind {
         Commands::NetworkSimulation(args) => matches!(args.action.as_str(), "show" | "presets"),
         Commands::OpenCloud(cloud) => cloud.reads_only(),
         Commands::StudioReopen(args) => args.check,
+        Commands::Tool(args) => args.name.is_none() || args.about,
         Commands::Turn(turn) => turn.name.is_none() && !turn.end,
         Commands::Daemon(args) => {
             use crate::project::workflows::DaemonCommand;

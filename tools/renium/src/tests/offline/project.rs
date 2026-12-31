@@ -525,6 +525,10 @@ assert(label.FontFace.Weight == Enum.FontWeight.Bold)
 return string.rep("x", 20000)
 "#,
             ),
+            (
+                "checks/Took.luau",
+                "local function add(many) return function() local n = 0 for i = 1, many do n += i end return n end end\nlocal ms = took({ long = add(40000), short = add(1000) })\nreturn ms.long > ms.short * 10, took(add(1000)) > 0, os.clock() - os.clock()\n",
+            ),
             ("checks/Missing.luau", "CFrame.fromNothing(1)\n"),
             (
                 "checks/Thread.luau",
@@ -557,6 +561,19 @@ return string.rep("x", 20000)
     let values = run(&["checks/Values.luau"]).ok();
     assert_eq!(values["returned"], "true, {near = 3.5}", "{values}");
     assert_eq!(values["printed"], json!(["0.4 -1.1 2.3"]));
+    let took = run(&["checks/Took.luau"]).ok();
+    assert_eq!(took["returned"], "true, true, 0", "{took}");
+    let printed = took["printed"].as_array().unwrap();
+    let [short, long, it] = [0, 1, 2].map(|at| printed[at].as_str().unwrap());
+    let ms = short
+        .strip_prefix("short took ")
+        .and_then(|rest| rest.split_once(" ms ")?.0.parse::<f64>().ok());
+    assert!(ms.is_some_and(|ms| ms < 5.0), "{short}");
+    assert!(
+        long.starts_with("long took ") && long.ends_with(" times short"),
+        "{long}"
+    );
+    assert!(it.starts_with("it took "), "{it}");
     let world = run(&["checks/World.client.luau"]).ok();
     let text = world["returned"].as_str().unwrap_or_default();
     let saved = text.split('"').nth(1).unwrap_or_default();

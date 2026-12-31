@@ -119,6 +119,9 @@ struct Status {
     /// stores of a project from before Renium: Live Sync is settled there.
     #[serde(skip_serializing_if = "Option::is_none")]
     left_for_stores: Option<u64>,
+    /// The files the last pull that changed any wrote, and when.
+    #[serde(skip)]
+    wrote: Option<(Instant, Vec<PathBuf>)>,
     /// What Studio changed that no file of the project can say.
     #[serde(skip)]
     unheld: Vec<config::Unheld>,
@@ -2024,6 +2027,23 @@ impl Manager {
     pub(crate) fn delivers_file_edits(&self, context_id: u64) -> bool {
         self.control(context_id)
             .is_some_and(|control| control.delivers_file_edits())
+    }
+
+    /// Which files the session wrote a moment ago, for a pull after it that
+    /// finds nothing new.
+    pub(crate) fn wrote_lately(&self, context_id: u64) -> Option<String> {
+        const LATELY: Duration = Duration::from_secs(600);
+        let control = self.control(context_id)?;
+        let status = control.status.lock_recover();
+        let (at, files) = status.wrote.as_ref()?;
+        let ago = at.elapsed();
+        (ago < LATELY).then(|| {
+            format!(
+                "The files have Studio's changes already: Live Sync wrote {} {} s ago.",
+                super::reconcile::named_paths(files),
+                ago.as_secs()
+            )
+        })
     }
 
     pub(crate) fn note_pull(&self, context_id: u64) {
@@ -4691,6 +4711,13 @@ impl LiveLoop {
         let mut status = self.control.status.lock_recover();
         status.left_for_stores = for_stores.then_some(pulled.seq);
         status.pulls = status.pulls.saturating_add(1);
+        let wrote = (pulled.published.changed_roots.iter())
+            .filter(|path| !super::reconcile::derived_project_path(path))
+            .cloned()
+            .collect::<Vec<_>>();
+        if !wrote.is_empty() {
+            status.wrote = Some((Instant::now(), wrote));
+        }
         status.note = None;
         status.read_only_links_restored = pulled.published.read_only_links_restored.clone();
         status.differs |= !pulled.published.unheld.is_empty();

@@ -1,11 +1,15 @@
 //! Holds a program that is measured on processors that share a cache. Where a
 //! computer has several such groups, a program runs faster or slower on each,
-//! and the system moves it between them as it likes.
+//! and the system moves it between them as it likes. What Renium works out
+//! meanwhile keeps to the other processors.
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Mutex, OnceLock};
+use std::thread;
+use std::time::Duration;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -17,6 +21,9 @@ use crate::app::update;
 /// does at once.
 const ENOUGH: usize = 12;
 
+/// How often work that gives way looks for a measurement.
+const LOOK: Duration = Duration::from_millis(250);
+
 /// Processors that share a cache of so many bytes.
 #[derive(Clone, Debug, PartialEq)]
 struct Group {
@@ -24,8 +31,10 @@ struct Group {
     processors: Vec<usize>,
 }
 
-/// Where a program is held and was before. It is in a file as well, by which the
-/// next background process lets go of what one held that did not end well.
+/// Where a program is held and was before, with no `group` where it is measured
+/// but not held. It is in a file as well, by which work of other processes gives
+/// way, and the next background process lets go of what one held that did not end
+/// well.
 #[derive(Deserialize, Serialize)]
 struct Hold {
     identity: String,
@@ -42,7 +51,7 @@ static GROUPS: OnceLock<Vec<Group>> = OnceLock::new();
 /// Keeps a program where it is held until the last of these goes.
 pub(crate) struct Held {
     pid: u32,
-    pub(crate) processors: Vec<usize>,
+    processors: Vec<usize>,
 }
 
 fn notes() -> Result<PathBuf> {
@@ -53,8 +62,8 @@ fn notes() -> Result<PathBuf> {
     Ok(state.join("held-processors"))
 }
 
-/// None where the computer has one group, or somebody has chosen the processors
-/// of this program already.
+/// Holds a program that is measured, unless the computer has one group or
+/// somebody has chosen the processors of this program already.
 pub(crate) fn hold(pid: u32) -> Option<Held> {
     let mut holds = HOLDS.lock_recover();
     if let Some(hold) = holds.get_mut(&pid) {
@@ -63,28 +72,80 @@ pub(crate) fn hold(pid: u32) -> Option<Held> {
         return Some(Held { pid, processors });
     }
     let groups = GROUPS.get_or_init(platform::groups).clone();
-    if groups.len() < 2 {
-        return None;
-    }
-    let before = platform::allowed(pid)?;
-    let group = choose(groups, &before, holds.values().map(|hold| &hold.group[..]))?;
-    let hold = Hold {
+    let before = platform::allowed(pid).unwrap_or_default();
+    let group = choose(groups, &before, holds.values().map(|hold| &hold.group[..]));
+    let mut hold = Hold {
         identity: update::process_start_identity(pid)?,
         by: std::process::id(),
         users: 1,
         before,
-        group: group.clone(),
+        group: group.unwrap_or_default(),
     };
     hold.note(pid).ok()?;
-    if !platform::keep_on(pid, &hold.before, &group) {
-        forget(pid);
-        return None;
+    if !hold.group.is_empty() && !platform::keep_on(pid, &hold.before, &hold.group) {
+        hold.group.clear();
+        hold.note(pid).ok()?;
     }
+    let processors = hold.group.clone();
     holds.insert(pid, hold);
-    Some(Held {
-        pid,
-        processors: group,
-    })
+    Some(Held { pid, processors })
+}
+
+/// The processors of everything that is measured now.
+fn measured() -> Option<Vec<usize>> {
+    let notes = fs::read_dir(notes().ok()?).ok()?.flatten();
+    let holds = notes.filter_map(|note| {
+        let hold = serde_json::from_slice::<Hold>(&fs::read(note.path()).ok()?).ok()?;
+        crate::daemon::is_process_alive(hold.by).then_some(hold.group)
+    });
+    holds.reduce(|all, group| [all, group].concat())
+}
+
+/// Keeps the work of a process off what is measured on this computer, which it
+/// would slow down, until what this returns is dropped.
+pub(crate) fn give_way(pid: u32) -> mpsc::Sender<()> {
+    static ALL: OnceLock<Vec<usize>> = OnceLock::new();
+    let all = ALL.get_or_init(|| platform::allowed(std::process::id()).unwrap_or_default());
+    let (works, ended) = mpsc::channel();
+    thread::spawn(move || {
+        let mut given = None;
+        loop {
+            let goes_on = ended.recv_timeout(LOOK) == Err(RecvTimeoutError::Timeout);
+            let to = goes_on.then(measured).flatten();
+            if to != given {
+                platform::give_way(pid, all, to.as_deref());
+                given = to;
+            }
+            if !goes_on {
+                return;
+            }
+        }
+    });
+    works
+}
+
+/// The share of the processors for work beside a measurement. On more, also on
+/// others than those of the measured program, it slows that down.
+#[cfg(not(target_os = "macos"))]
+const BESIDE: usize = 8;
+
+/// The last whole cores of `all`, off those that are `measured` on where others
+/// are left.
+#[cfg(not(target_os = "macos"))]
+fn beside(all: &[usize], measured: &[usize], core: impl Fn(usize) -> usize) -> Vec<usize> {
+    let free = |one: &usize| !measured.contains(one);
+    let mut free = Vec::from_iter(all.iter().copied().filter(free));
+    if free.is_empty() {
+        free = all.to_vec();
+    }
+    let mut cores = Vec::from_iter(free.iter().map(|one| core(*one)));
+    cores.sort_unstable();
+    cores.dedup();
+    let threads = free.len().div_ceil(cores.len().max(1)).max(1);
+    let wanted = all.len().div_ceil(BESIDE * threads);
+    let last = cores.split_off(cores.len().saturating_sub(wanted));
+    free.retain(|one| last.contains(&core(*one)));
+    free
 }
 
 /// The processors a program had before it was held.
@@ -94,6 +155,7 @@ pub(crate) fn before(pid: u32) -> Option<Vec<usize>> {
         .lock_recover()
         .get(&pid)
         .map(|hold| hold.before.clone())
+        .filter(|before| !before.is_empty())
 }
 
 /// Lets go of what a background process held that is gone.
@@ -142,13 +204,17 @@ impl Hold {
 }
 
 impl Held {
-    pub(crate) fn said(&self) -> String {
+    pub(crate) fn processors(&self) -> Option<Vec<usize>> {
+        Some(self.processors.clone()).filter(|held| !held.is_empty())
+    }
+
+    pub(crate) fn said(&self) -> Option<String> {
         let groups = GROUPS.get().into_iter().flatten();
-        format!(
-            "Studio was held on {} of {} meanwhile, which share a cache: compare only with numbers from the same ones",
-            ranges(&self.processors),
-            groups.map(|group| group.processors.len()).sum::<usize>()
-        )
+        let all = groups.map(|group| group.processors.len()).sum::<usize>();
+        let held = ranges(&self.processors()?);
+        Some(format!(
+            "Studio was held on {held} of {all} meanwhile, which share a cache: compare only with numbers from the same ones"
+        ))
     }
 }
 
@@ -279,6 +345,20 @@ mod platform {
 
     pub(super) fn allowed(pid: u32) -> Option<Vec<usize>> {
         of(pid as i32).as_ref().map(numbers)
+    }
+
+    /// The two processors of a core are often far apart in their numbers.
+    fn core(processor: usize) -> usize {
+        let core = format!("/sys/devices/system/cpu/cpu{processor}/topology/thread_siblings_list");
+        let both = fs::read_to_string(core).unwrap_or_default();
+        listed(&both).first().copied().unwrap_or(processor)
+    }
+
+    pub(super) fn give_way(pid: u32, all: &[usize], measured: Option<&[usize]>) {
+        let to = measured.map_or(all.to_vec(), |on| super::beside(all, on, core));
+        if let Some(now) = allowed(pid) {
+            keep_on(pid, &now, &to);
+        }
     }
 
     fn threads(pid: u32) -> Vec<i32> {
@@ -416,6 +496,12 @@ mod platform {
         set(pid, to.iter().fold(0, |mask, one| mask | 1 << one))
     }
 
+    /// The two processors of a core follow each other.
+    pub(super) fn give_way(pid: u32, all: &[usize], measured: Option<&[usize]>) {
+        let to = measured.map_or(all.to_vec(), |on| super::beside(all, on, |one| one / 2));
+        keep_on(pid, all, &to);
+    }
+
     pub(super) fn worked(_: u32) -> Option<super::Worked> {
         None
     }
@@ -461,6 +547,17 @@ mod platform {
 
     pub(super) fn keep_on(_: u32, _: &[usize], _: &[usize]) -> bool {
         false
+    }
+
+    /// Work in the background runs on the slow processors.
+    pub(super) fn give_way(pid: u32, _: &[usize], measured: Option<&[usize]>) {
+        let to = if measured.is_some() {
+            libc::PRIO_DARWIN_BG
+        } else {
+            0
+        };
+        // SAFETY: the call takes numbers alone.
+        unsafe { libc::setpriority(libc::PRIO_DARWIN_PROCESS, pid, to) };
     }
 
     /// The kernel counts in a unit of its own, which a share does without.
@@ -519,6 +616,20 @@ mod tests {
 
     #[cfg(not(target_os = "macos"))]
     #[test]
+    fn work_keeps_off_the_processors_that_are_measured_on() {
+        let all = Vec::from_iter(0..32);
+        let half = |one| one / 2;
+        assert_eq!(beside(&all, &all[..16], half), [28, 29, 30, 31]);
+        assert_eq!(beside(&all, &all[16..], half), [12, 13, 14, 15]);
+        assert_eq!(beside(&all, &[], half), [28, 29, 30, 31]);
+        assert_eq!(beside(&all, &all, |one| one % 16), [14, 15, 30, 31]);
+        assert_eq!(beside(&all[..4], &[], half), [2, 3]);
+        assert_eq!(beside(&[5], &[], half), [5]);
+        assert!(beside(&[], &[], half).is_empty());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
     fn a_program_that_is_held_gets_its_processors_back() {
         struct Waits(std::process::Child);
         impl Drop for Waits {
@@ -537,11 +648,28 @@ mod tests {
         let pid = child.0.id();
         let now = || platform::allowed(pid).unwrap();
         let all = now();
-        if let Some(held) = hold(pid) {
-            println!("{}", held.said());
-            assert!((ENOUGH..all.len()).contains(&held.processors.len()));
-            assert_eq!(now(), held.processors);
+        let held = hold(pid).unwrap();
+        println!("{:?}", held.said());
+        if let Some(on) = held.processors() {
+            assert!((ENOUGH..all.len()).contains(&on.len()));
+            assert_eq!(now(), on);
         }
+        let other = Waits(waits.spawn().unwrap());
+        let given = || platform::allowed(other.0.id()).unwrap();
+        let becomes = |is: &dyn Fn(usize) -> bool| {
+            let until = std::time::Instant::now() + LOOK * 40;
+            while !is(given().len()) {
+                assert!(std::time::Instant::now() < until, "{:?}", given());
+                thread::sleep(LOOK / 5);
+            }
+        };
+        let works = give_way(other.0.id());
+        if all.len() > 2 {
+            becomes(&|now| now < all.len());
+        }
+        drop(held);
+        becomes(&|now| now == all.len());
+        drop(works);
         assert_eq!(now(), all);
         // A computer with one processor has nothing to choose from.
         let Some((_, group)) = all.split_first().filter(|(_, group)| !group.is_empty()) else {

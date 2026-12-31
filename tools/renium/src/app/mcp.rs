@@ -729,7 +729,10 @@ impl Server {
     ) -> Result<(CallArguments, Map<String, Value>), (i64, String)> {
         let name = params.get("name").and_then(Value::as_str).unwrap_or("");
         if name != "rbx" {
-            return Err((INVALID_PARAMS, format!("Unknown tool: {name}")));
+            let own = crate::cli::jobs::of_roblox(name);
+            let own = own.map(|line| format!("; `run` of the tool rbx does it with `{line}`"));
+            let own = own.unwrap_or_default();
+            return Err((INVALID_PARAMS, format!("Unknown tool: {name}{own}")));
         }
         let invalid =
             |error: serde_json::Error| (INVALID_PARAMS, format!("Invalid arguments: {error}"));

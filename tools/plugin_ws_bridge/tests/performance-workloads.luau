@@ -304,12 +304,14 @@ for _, breaks in { false, true } do
 		values.IsA = function(_, asked) return asked == class or asked == parents[class] end
 		values.GetFullName = function() return if values.Parent then `{values.Parent:GetFullName()}.{name}` else name end
 		values.GetChildren = function() return values.children end
+		values.IsDescendantOf = function() return true end
 		values.FindFirstChildOfClass = function(_, asked)
 			for _, child in values.children do
 				if child.ClassName == asked then return child end
 			end
 			return nil
 		end
+		values.FindFirstChildWhichIsA = function() return nil end
 		values.QueryDescendants = function(_, classes)
 			local found = {}
 			for _, child in values.children do
@@ -323,9 +325,25 @@ for _, breaks in { false, true } do
 		for _, child in values.children do child.Parent = values end
 		return values
 	end
-	local near = setmetatable({}, { __sub = function() return { Magnitude = 100 } end })
+	-- Three numbers are all the arithmetic that boxes need.
+	local Vector3 = {}
+	local function vector(x, y, z)
+		return setmetatable({ X = x, Y = y, Z = z, Magnitude = math.sqrt(x * x + y * y + z * z) }, Vector3)
+	end
+	local function each(with)
+		return function(a, b)
+			if type(b) ~= "table" then b = { X = b, Y = b, Z = b } end
+			return vector(with(a.X, b.X), with(a.Y, b.Y), with(a.Z, b.Z))
+		end
+	end
+	Vector3.__add, Vector3.__sub = each(function(a, b) return a + b end), each(function(a, b) return a - b end)
+	Vector3.__mul, Vector3.__div = each(function(a, b) return a * b end), each(function(a, b) return a / b end)
+	Vector3.__index = { Min = each(math.min), Max = each(math.max), Abs = function(self) return self:Max(self * -1) end }
+	Vector3.new, Vector3.zero = vector, vector(0, 0, 0)
+	local near = vector(50, 0, 50)
+	local at = { Position = near, XVector = vector(1, 0, 0), YVector = vector(0, 1, 0), ZVector = vector(0, 0, 1) }
 	local function part(name, transparency, material)
-		return thing("Part", name, {}, { Transparency = transparency, LocalTransparencyModifier = 0, Position = near, Shape = { Name = "Block" }, Material = { Name = material } })
+		return thing("Part", name, {}, { Transparency = transparency, LocalTransparencyModifier = 0, Position = near, CFrame = at, Size = vector(4, 4, 4), Shape = { Name = "Block" }, Material = { Name = material } })
 	end
 	local rocks = {}
 	for index = 1, 20 do rocks[index] = part(`Rock{index}`, 0, "Slate") end
@@ -333,7 +351,7 @@ for _, breaks in { false, true } do
 	local cleared = false
 	local dust = thing("ParticleEmitter", "Dust", {}, { Enabled = true, Size = 1, Lifetime = { Max = 0.02 }, Clear = function() cleared = true end })
 	local blur = thing("BlurEffect", "Blur", {}, { Enabled = true })
-	local lamp = thing("PointLight", "Lamp", {}, { Enabled = true, Shadows = true })
+	local lamp = thing("PointLight", "Lamp", {}, { Enabled = true, Shadows = true, Brightness = 1, Range = 16 })
 	-- A fan can turn, which keeps the lamp awake for 30 frames, but not when a
 	-- Humanoid is in its Model.
 	local fan = thing("Model", "Fan", { part("Blade", 0, "Metal") })
@@ -345,10 +363,11 @@ for _, breaks in { false, true } do
 			return { Disconnect = function() told[name] = nil end }
 		end }
 	end
-	local camera = { CameraType = "Custom", CFrame = { Position = setmetatable({}, { __sub = function() return { Magnitude = 0 } end }) } }
+	local camera = { CameraType = "Custom", FieldOfView = 70, ViewportSize = { X = 1600, Y = 900 },
+		CFrame = { Position = vector(0, 0, 0), PointToObjectSpace = function(_, point) return point - vector(50, 0, 100) end } }
 	local place = {
 		Workspace = thing("Workspace", "Workspace", { thing("Folder", "Rocks", rocks), part("Pane", 0.5, "Glass"), dust, fan }, { CurrentCamera = camera, DescendantAdded = signal("added") }),
-		Lighting = thing("Lighting", "Lighting", { blur }, { GlobalShadows = true }),
+		Lighting = thing("Lighting", "Lighting", { blur }, { GlobalShadows = true, GetSunDirection = function() return vector(0, 1, 0) end }),
 		Players = { LocalPlayer = { PlayerGui = thing("PlayerGui", "PlayerGui") } },
 	}
 	local bulb = place.Workspace.children[2]
@@ -408,8 +427,8 @@ for _, breaks in { false, true } do
 		environment = {
 			game = {
 				GetService = function(_, name) return place[name] end, GetChildren = function() return { place.Workspace } end, GetFullName = function() return "Game" end,
-				ItemChanged = signal("changed"), DescendantAdded = signal("new"),
-			}, workspace = place.Workspace, shared = shared,
+				ItemChanged = signal("changed"), DescendantAdded = signal("new"), DescendantRemoving = signal("gone"),
+			}, workspace = place.Workspace, shared = shared, Vector3 = Vector3,
 			typeof = function() return "Instance" end,
 			os = { clock = function() return now end, date = function() end }, Enum = { CameraType = { Scriptable = "Scriptable" }, HumanoidDisplayDistanceType = {} },
 			task = { defer = function(handler) table.insert(deferred, handler) end, delay = function(_, handler) later = handler end }, Instance = { new = function(class)
@@ -454,11 +473,22 @@ for _, breaks in { false, true } do
 	fan.children[1].Anchored = true
 	local changes = ask("changes", 0.05)
 	assert(#changes.things == 1 and changes.things[1].name == "Workspace.Fan" and string.match(changes.things[1].beside, "^CFrame %d+ a second; makes these lamps draw their shadows again: Workspace.Pane.Lamp$"))
-	assert(#changes.others == 1 and string.find(changes.others[1], "Lighting: ClockTime ", 1, true) and not told.changed and not told.new)
+	assert(#changes.others == 1 and string.find(changes.others[1], "Lighting: ClockTime ", 1, true) and not told.changed and not told.new and not told.gone)
 	local alone = ask("alone", { { changes.things[1].number }, {} })
 	assert(close(alone.less[1], { 0.1, 3, 1, 10, 6 }), "a fan that turns costs its own time and the shadows of the lamp")
 	assert(close(alone.less[2], { 0, 0, 0, 0, 0 }) and close(alone.whole, { 2.6, 2, 21, 310, 0 }))
 	assert(shown() == 22 and not told.added and stills == 0)
+	local moment = fs.readFile("tools/renium/src/studio/automation/monitor/moment.luau")
+	luau.load(`local TIMED, DARK = true, false local function SINCE() end {code} {moment}`, options)()
+	local seen = ask("moment", 0.1, 0.05)
+	assert(#seen.steps == 2 and seen.steps[1].from == 0 and seen.steps[2].sides == 12, "a lamp and the sun have twelve sides")
+	local causes, sides = {}, 0
+	for _, set in seen.steps[2].sets do
+		assert(#set[1] == 1)
+		causes[seen.names[set[1][1] + 1][1]], sides = true, sides + set[2]
+	end
+	assert(sides == 12 and causes["Workspace.Fan"] and next(causes, next(causes)) == nil, "the fan is in the block of the lamp, and its shadow in the view")
+	assert(string.match(seen.names[1][2], "^CFrame %d+ a second$") and not told.changed and camera.CameraType == "Custom")
 	assert(not missing and string.find(why, "Workspace.Tree is not on this client: Workspace has no Tree", 1, true), why)
 	turns, awake = false, math.huge
 	luau.load("local TIMED, DARK = false, true " .. code, options)()

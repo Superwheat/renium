@@ -230,6 +230,9 @@ local function quality(frames)
 		write = function(value)
 			lentMark = value
 		end,
+		inTest = function()
+			return frames ~= nil or playRunning
+		end,
 	})
 end
 
@@ -625,13 +628,13 @@ do
 	own({ device = "iPhone 7", pixelDensity = 326 })
 end
 
--- Studio's own look at the level, twice a second.
+-- Studio's own look at the level, twice a second or more rarely.
 do
 	local steps = { 1, 1, 2, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10 }
-	local looking, noted = true, 0
+	local looking, noted, pause = true, 0, 0.5
 	taskLibrary.spawn(function()
 		while looking do
-			taskLibrary.wait(0.5)
+			taskLibrary.wait(pause)
 			local level = renderSettings.QualityLevel.Value
 			local step = steps[level] or 0
 			if step == savedLevel then
@@ -643,21 +646,29 @@ do
 	end)
 	local graphics = quality()
 	for _, level in { 9, 8, 20, 21, 3, 4 } do
-		graphics.handle({ action = "set", values = { play = level } })
+		same(graphics.handle({ action = "set", values = { play = level } }).settings.play, level, "the level at once")
 		advance(1.1)
 		same(renderSettings.QualityLevel.Value, level, "a level that comes from the one beside it")
 	end
+	pause = 6
+	advance(1.1)
+	graphics.handle({ action = "set", values = { play = 5 } })
+	advance(4)
+	same(graphics.handle({}).settings.play, 5, "the level that Studio has not looked at for long")
+	advance(14)
+	same(renderSettings.QualityLevel.Value, 5, "that level after Studio's look")
+	pause = 0.5
+	advance(6)
+	graphics.handle({ action = "set", values = { play = 4 } })
+	graphics.arrive()
+	same(renderSettings.QualityLevel.Value, 4, "the level of a test that starts right after `rbx gfx`")
+	advance(1.1)
 	graphics = quality()
 	graphics.handle({ action = "set", values = { play = 5 } })
 	advance(1.1)
 	graphics.handle({ action = "restore" })
 	advance(1.1)
 	same(renderSettings.QualityLevel.Value, 4, "the level that `rbx gfx restore` brings back")
-	local film = graphics.handle({ action = "set", values = { play = 5 } })
-	graphics.handle({ action = "restore", guard = film })
-	same(savedLevel, 2, "the step that Studio has saved right after a film")
-	advance(1.1)
-	same(renderSettings.QualityLevel.Value, 4, "the level after a film at the one beside it")
 	looking = false
 	advance(0.6)
 	savedLevel, renderSettings.QualityLevel = 0, levels[0]
@@ -713,10 +724,64 @@ do
 	renderSettings.QualityLevel = levels[3]
 	before, begin = frames()
 	player = quality({ before = before, after = after })
+	lentMark = nil
 	player.handle({ action = "set", values = { play = 7 } })
-	same(renderSettings.QualityLevel.Value, 7, "a level over one that Studio keeps itself")
+	same(renderSettings.QualityLevel.Value, 3, "a level that Studio keeps itself, between two frames")
+	same(levelAt(begin), 7, "a level of a test over that one")
+	assert(player.isManual() and not player.isLeft(), "Studio's own level is one set by hand")
+	over()
+	undo = {}
+	same(player.whileDrawn(undo, 21).before.play, 3, "the level that Studio has after a film cut short")
+	same(levelAt(begin), 21, "the level of a film over both")
+	undo[1]()
+	same(levelAt(over), 3, "the level between two frames after that film")
+	same(levelAt(begin), 7, "the level of the test after that film")
+	over()
+	renderSettings.QualityLevel = levels[12]
+	same(levelAt(begin), 7, "the level of the test after somebody set Studio's")
+	same(levelAt(over), 12, "the level that somebody set")
+	begin()
 	player.handle({ action = "restore" })
-	same(renderSettings.QualityLevel.Value, 3, "the level that Studio kept itself")
+	same(renderSettings.QualityLevel.Value, 12, "somebody's level after `rbx gfx restore`")
+	renderSettings.QualityLevel = levels[3]
+	same(levelAt(begin), 3, "a level that somebody sets after that")
+	player.handle({ action = "set", values = { play = 4 } })
+	begin()
+	renderSettings.QualityLevel = levels[4]
+	same(levelAt(over), 3, "the level between two frames where Studio saw the one beside it")
+	renderSettings.QualityLevel = levels[4]
+	begin()
+	same(levelAt(over), 3, "the level between two frames where Studio kept the one beside it")
+	savedLevel = 2
+	playRunning = true
+	local studio = quality()
+	same(studio.handle({}).settings.play, 3, "Studio's own level, asked in Edit while a test has another")
+	studio.handle({ action = "set", values = { play = 4 } })
+	advance(0.4)
+	begin()
+	same(levelAt(over), 4, "Studio's own level, set in Edit while a test has another beside it")
+	studio.handle({ action = "set", values = { play = 3 } })
+	begin()
+	studio.comeBack()
+	same(levelAt(over), 3, "Studio's own level while the test still runs")
+	playRunning = false
+	studio.comeBack()
+	same(studio.handle({}).settings.play, 3, "the level that Studio has after the test")
+	advance(0.4)
+	begin()
+	over()
+	player.restore(true)
+	advance(0.4)
+	same(renderSettings.QualityLevel.Value, 15, "the step before that level, written over by the client that ends")
+	savedLevel = 7
+	advance(0.4)
+	same(renderSettings.QualityLevel.Value, 3, "that level once Studio has saved another step")
+	savedLevel = 2
+	studio.handle({ action = "set", values = { play = 4 } })
+	studio.restore(true)
+	same(renderSettings.QualityLevel.Value, 3, "the level of a Studio that closes before it saw another step")
+	savedLevel = 0
+	player = quality({ before = before, after = after })
 	player.expect()
 	same(levelAt(begin), 3, "the level of a frame where somebody set it")
 	renderSettings.QualityLevel = levels[0]

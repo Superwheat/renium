@@ -449,6 +449,7 @@ pub(crate) fn write_stdout(message: fmt::Arguments<'_>) {
     }) {
         return;
     }
+    super::answers::says(&fmt::format(message));
     let _ = write_output_line(io::stdout().lock(), message, stdout_is_terminal());
 }
 
@@ -467,6 +468,16 @@ pub(crate) fn write_stdout_text(message: fmt::Arguments<'_>) {
     let text = terminal_text(fmt::format(message), stdout_is_terminal());
     let _ = stdout.write_all(text.as_bytes());
     let _ = stdout.flush();
+}
+
+/// Whether a program may read the answer: no agent's step and no person.
+pub(crate) fn answers_a_script() -> bool {
+    !crate::is_a_step() && !stdout_is_terminal()
+}
+
+/// The same for what is said beside the answer.
+pub(crate) fn ends_in_a_script() -> bool {
+    !crate::is_a_step() && !stderr_is_terminal()
 }
 
 pub(crate) fn write_stderr(message: fmt::Arguments<'_>) {
@@ -908,11 +919,13 @@ pub(crate) fn print_json_output(value: &Value, pretty: bool) -> Result<()> {
     } else {
         value
     };
-    if global_pretty_output(pretty) && !STREAM.load(Ordering::Relaxed) {
-        println!("{}", serde_json::to_string_pretty(value)?);
+    let text = if global_pretty_output(pretty) && !STREAM.load(Ordering::Relaxed) {
+        serde_json::to_string_pretty(value)?
     } else {
-        println!("{}", serde_json::to_string(value)?);
-    }
+        serde_json::to_string(value)?
+    };
+    super::answers::says(&text);
+    println!("{text}");
     Ok(())
 }
 
@@ -922,10 +935,9 @@ pub(crate) fn print_tables(value: &Value) -> Result<()> {
     if !prints_words() {
         return print_json_result(value, false);
     }
-    println!(
-        "{}",
-        value_text(&relativize_project_paths(value.clone()), true)
-    );
+    let text = value_text(&relativize_project_paths(value.clone()), true);
+    super::answers::says(&text);
+    println!("{text}");
     failed_result(value)
 }
 

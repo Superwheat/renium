@@ -220,9 +220,9 @@ function BridgePluginRuntime.start(context)
 	local CONNECT_SESSION_TIMEOUT_SECONDS = 2.0
 	local DEBUG_BRIDGE_CONNECTION = false
 	local PARALLEL_SOURCE_BATCH_MIN_ITEMS = 24
-	local BRIDGE_VERSION = "0.8.0"
+	local BRIDGE_VERSION = "0.8.1"
 	local BRIDGE_PROTOCOL_VERSION = "compact-v5"
-	local BRIDGE_BUILD_UNIX = 1798561109
+	local BRIDGE_BUILD_UNIX = 1798681616
 	local MAX_ACTIVE_DEMAND_SERIALIZERS = 4
 	local PERFORMANCE_ANSWER_SECONDS = 30
 	local MAX_SOURCE_BATCH_PATHS = 1024
@@ -515,9 +515,10 @@ function BridgePluginRuntime.start(context)
 		return settings():GetService("NetworkSettings")
 	end)
 	local lentLevel = SETTINGS_PREFIX .. "lentLevel"
-	if RunService:IsEdit() and plugin:GetSetting(lentLevel) then
+	if RunService:IsEdit() and plugin:GetSetting(lentLevel) == true then
 		plugin:SetSetting(lentLevel, nil)
 	end
+	local RuntimeApi
 	local renderQuality = requireChildModule("BridgeRenderQuality").create(function()
 		return settings():GetService("RenderSettings")
 	end, function()
@@ -531,6 +532,9 @@ function BridgePluginRuntime.start(context)
 		write = function(value)
 			plugin:SetSetting(lentLevel, value)
 		end,
+		inTest = function()
+			return RuntimeApi.isPlayModeRunning()
+		end,
 	})
 	local BridgePerformance = requireChildModule("BridgePerformance")
 	local BridgePace = requireChildModule("BridgePace")
@@ -542,7 +546,7 @@ function BridgePluginRuntime.start(context)
 	if RunService:IsEdit() then
 		Config.studioChanges.watchChanges()
 	end
-	local RuntimeApi = requireChildModule("BridgeRuntimeApi").create(plugin, {
+	RuntimeApi = requireChildModule("BridgeRuntimeApi").create(plugin, {
 		changedAt = Config.studioChanges.changedAt,
 		undoStep = Config.studioChanges.undoStep,
 		networkSimulation = networkSimulation,
@@ -688,7 +692,7 @@ function BridgePluginRuntime.start(context)
 			local shown = if RunService:IsEdit() then "edit" else "play"
 			local own = renderQuality.handle({}).settings[shown]
 			level = level or (if own > 0 then own else renderQuality.maximum)
-			if shown == "play" and own == 0 then
+			if shown == "play" then
 				local device = if size then RuntimeApi.enlarge(undo, size) else nil
 				local lent = renderQuality.whileDrawn(undo, level)
 				if device then
@@ -704,8 +708,8 @@ function BridgePluginRuntime.start(context)
 			end
 			table.insert(undo, putBack)
 			local device = if size then RuntimeApi.enlarge(undo, size) else nil
-			set = renderQuality.handle({ action = "set", values = { [shown] = level } })
-			set.before[shown] = own
+			set = renderQuality.handle({ action = "set", values = { edit = level } })
+			set.before.edit = own
 			if device then
 				table.insert(undo, putBack)
 				device.quality = set
@@ -5334,6 +5338,7 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.insertAsset = Config.creatorApi.insertAsset
 	Config.bridgeMethodHandlers.generateModel = Config.creatorApi.generateModel
 	Config.bridgeMethodHandlers.creatorJob = Config.creatorApi.creatorJob
+	Config.bridgeMethodHandlers.placeMade = Config.creatorApi.placeMade
 	Config.bridgeMethodHandlers.multiEdit = Config.creatorApi.multiEdit
 	Config.bridgeMethodHandlers.uploadImages = Config.creatorApi.uploadImages
 	Config.bridgeMethodHandlers.publishPlace = function(p, sessionGeneration)
@@ -5500,6 +5505,7 @@ function BridgePluginRuntime.start(context)
 		captureGui = true,
 		insertAsset = true,
 		generateModel = true,
+		placeMade = true,
 		multiEdit = true,
 		uploadImages = true,
 		publishPlace = true,
@@ -5508,6 +5514,7 @@ function BridgePluginRuntime.start(context)
 		-- Profiling is synchronous and independent of place mutations. Keep its
 		-- ownership/replay fences, but allow captures during a yielding commit.
 		performance = true,
+		executeLuau = true,
 		cameraCapture = true,
 		cancelEditorBinaryImport = true,
 		cancelEditorReconcile = true,
@@ -5567,6 +5574,7 @@ function BridgePluginRuntime.start(context)
 		insertAsset = true,
 		generateModel = true,
 		creatorJob = true,
+		placeMade = true,
 		multiEdit = true,
 		uploadImages = true,
 		publishPlace = true,
@@ -5613,6 +5621,8 @@ function BridgePluginRuntime.start(context)
 			end
 			return not not Config.bridgeExclusiveMethods[method]
 				and not (method == "startStopPlay" and (next(params) == nil or Config.bridgeRole ~= "edit"))
+				-- One may wait for what another does. Only in Edit do they share a place with a push.
+				and not (method == "executeLuau" and Config.bridgeRole ~= "edit")
 				and not (method == "cameraCapture" and params.action == "restore")
 		end,
 		isSessionOwnedMethod = function(method)

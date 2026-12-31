@@ -95,7 +95,7 @@ rbx play --leave -p 2            # the server kicks client 2, PlayerRemoving fir
 rbx play -s -p 1 --mode play     # a server of its own with one client
 ```
 
-Every client costs memory and GPU, so start the fewest that answer the question (8 at most) and stop them when it is answered. A player keeps the number for the whole session, and one who joins later gets a new one. The others see that one has left a moment after the reply: `wait -p 1 CONDITION` before you read their screen. When a window crashes, the server keeps its player until the connection times out; `--leave -p N` removes them at once. When a test with windows of its own ends in one Studio, Studio shows those of all other open places as ended too; their windows and every `rbx` command go on, and `rbx play -x` there ends them. Ordinary Play has one player and takes neither `--add-players` nor `--leave`: `rbx play -r -p 2` restarts it with two.
+Every client costs memory and GPU, so start the fewest that answer the question (8 at most, [without windows](advanced.md) 50) and stop them when it is answered. A player keeps the number for the whole session, and one who joins later gets a new one. The others see that one has left a moment after the reply: `wait -p 1 CONDITION` before you read their screen. When a window crashes, the server keeps its player until the connection times out; `--leave -p N` removes them at once. When a test with windows of its own ends in one Studio, Studio shows those of all other open places as ended too; their windows and every `rbx` command go on, and `rbx play -x` there ends them. Ordinary Play has one player and takes neither `--add-players` nor `--leave`: `rbx play -r -p 2` restarts it with two.
 
 ## Tests that save
 
@@ -180,7 +180,7 @@ Most game code is tried this way in a second, also while Studio is busy: `return
 - `fake(instance, { Member = value })` stands in for what only a running game or Roblox has: `fake(MarketplaceService, { UserOwnsGamePassAsync = function() return true end })`. Without it such a member fails and says so. Physics, pathfinding, animations and the layout of UI are tested in Play.
 - `model("map.rbxm")` gives the instances of a model file, to put into `workspace`. `rbx mep Workspace.Map -o map.rbxm --server` writes one out of the test that runs, with what scripts built there.
 - Scripts of the game do not run by themselves: require the module you test.
-- Waits take no time, and the clock moves only with them, `os.clock` too. How long code takes is measured in Play ([live Luau](runtime.md)).
+- Waits take no time, and the clock moves only with them, `os.clock` too. `took(function() Path.find(a, b) end)` measures code by the real one: it runs it often enough, prints the milliseconds with their noise and returns them. `took({ old = function() ... end, new = function() ... end })` lets several take turns for a second and says how many times as long the slower ones take. That decides between two ways to write something; what it takes of a frame is measured in Play ([live Luau](runtime.md)), where `--!native` runs faster than here.
 - A long answer is cut in the middle and names the file that has all of it.
 
 ## What a joining player waits for

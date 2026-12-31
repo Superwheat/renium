@@ -221,6 +221,7 @@ pub(crate) fn studio_of(
                         | op::PACKAGE_UPDATE
                         | op::ASSET_INSERT
                         | op::GENERATE_MODEL
+                        | op::STUDIO_TOOL
                         | op::UPDATE_STUDIOS
                         | op::PLACE_PUBLISH
                         | op::GROUND_MOVES
@@ -476,6 +477,7 @@ pub(crate) fn run(name: &str, folder: Option<&Path>, command: &[OsString]) -> Re
     let status = runs
         .args(arguments)
         .env("RENIUM_TURN", name)
+        .env(crate::IN_A_SCRIPT, "1")
         .status()
         .with_context(|| format!("Could not run {}", path.display()))?;
     if !status.success() {

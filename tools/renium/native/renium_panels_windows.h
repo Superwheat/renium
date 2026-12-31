@@ -185,29 +185,15 @@ static bool hasInput()
 // Somebody types or points into this window.
 static bool isInHands() { return ::holdsForeground() && hasInput(); }
 
-struct Look
+// Somebody clicks or types into this window, which was in front already: one
+// that only came there, or that the pointer passes, is not used.
+static bool isUsed(bool& wasFront)
 {
-    POINT pointer{};
-    int times = 0;
-};
-
-// Somebody uses this window: it has the focus or the pointer moves over it, and
-// not only in passing.
-static bool isUsed(Look& last)
-{
-    constexpr int kStays = 3;
-    POINT pointer{};
-    GetCursorPos(&pointer);
-    const POINT before = std::exchange(last.pointer, pointer);
-    bool uses = hasInput();
-    if (uses && !::holdsForeground())
-    {
-        DWORD process = 0;
-        GetWindowThreadProcessId(WindowFromPoint(pointer), &process);
-        uses = process == GetCurrentProcessId() && (pointer.x != before.x || pointer.y != before.y);
-    }
-    last.times = uses ? last.times + 1 : 0;
-    return last.times >= kStays;
+    bool pressed = false;
+    for (int key = 1; key < 0xff; ++key)
+        pressed |= GetAsyncKeyState(key) != 0;
+    const bool front = ::holdsForeground();
+    return std::exchange(wasFront, front) && front && pressed;
 }
 
 static bool isOnThisStack(const void* place)
@@ -247,10 +233,10 @@ static void watch()
     std::thread([] {
         const HANDLE missing = CreateEventA(nullptr, TRUE, FALSE, "Local\\renium-panels-missing");
         const HANDLE coming = CreateEventA(nullptr, TRUE, FALSE, comingName().c_str());
-        Look last;
+        bool wasFront = false;
         do
             Sleep(250);
-        while (!complete(isUsed(last) || isWanted() || (lacksTools() && hasTools())));
+        while (!complete(isUsed(wasFront) || isWanted() || (lacksTools() && hasTools())));
         CloseHandle(missing);
         CloseHandle(coming);
         watching = false;

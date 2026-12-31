@@ -582,6 +582,11 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		end
 		if inPlay and isError(entry) then
 			news.add("error", entry)
+		elseif runtimeContext.bridgeRole == "play-client" and string.find(text, "ContentId: .+HttpError: %a+") then
+			local why = string.match(text, "HttpError: (%a+)")
+			if why == "DnsResolve" or why == "ConnectFail" or why == "NetFail" then
+				news.add("unreached", { key = "", message = why })
+			end
 		end
 	end
 
@@ -6517,11 +6522,12 @@ updateMouse()
 	end
 
 	-- What a client changed in this process comes back later than its own plugin.
-	local function endNetworkSession()
+	local function putBackLater()
 		runtimeContext.networkSimulation.restore(true)
 		task.delay(DEVICE_RESTORE_DELAY_SECONDS, function()
 			if not playSession.active then
 				runtimeContext.networkSimulation.restore()
+				runtimeContext.renderQuality.comeBack()
 			end
 		end)
 	end
@@ -6543,12 +6549,13 @@ updateMouse()
 		end
 		releasePlayOwnership()
 		endDeviceSession()
-		endNetworkSession()
+		putBackLater()
 	end
 
 	local function playStatus(action)
 		local engineRunning = api.isPlayModeRunning()
 		local running = (engineRunning or playSession.active) and not closing
+		runtimeContext.renderQuality.comeBack()
 		return {
 			ok = true,
 			action = action,
@@ -6578,12 +6585,12 @@ updateMouse()
 		}
 	end
 
-	local function executeStudioTest(token, mode, testArgs, numPlayers)
+	local function executeStudioTest(token, mode, testArgs, firstPlayers)
 		local function execute()
 			if mode == "run" then
 				return StudioTestService:ExecuteRunModeAsync(testArgs)
 			elseif mode == "multi" then
-				return (StudioTestService :: any):ExecuteMultiplayerTestAsync(numPlayers, testArgs)
+				return (StudioTestService :: any):ExecuteMultiplayerTestAsync(firstPlayers, testArgs)
 			end
 			return StudioTestService:ExecutePlayModeAsync(testArgs)
 		end
@@ -6659,18 +6666,22 @@ updateMouse()
 			return { ok = false, error = "addPlayers must be a whole number of clients" }
 		end
 		local names = testPlayerNames()
-		if #names + count > 8 then
-			return {
-				ok = false,
-				error = if #names >= 8
-					then "The test already has 8 clients, Studio's limit; remove one first with rbx play --leave -p N"
-					else `The test has {#names} clients and Studio allows 8; add at most {8 - #names}`,
-				players = names,
-			}
+		-- Studio takes 8 a call, and calls right after each other must name the same
+		-- number.
+		local group = math.min(count, 8)
+		while count % group ~= 0 do
+			group -= 1
 		end
 		local finished, callOk, callError = false, nil, nil
 		task.spawn(function()
-			callOk, callError = pcall((StudioTestService :: any).AddPlayers, StudioTestService, count)
+			while not RunService:IsRunning() do
+				task.wait()
+			end
+			callOk, callError = pcall(function()
+				for _ = 1, count // group do
+					(StudioTestService :: any):AddPlayers(group)
+				end
+			end)
 			finished = true
 		end)
 		-- A slow AddPlayers keeps running after this reply; only a prompt failure is
@@ -6774,9 +6785,10 @@ updateMouse()
 			end
 			if not api.isPlayModeRunning() and not playSession.starting and not playSession.executionPending then
 				local numPlayers = tonumber(params.players)
-				if numPlayers and (numPlayers % 1 ~= 0 or numPlayers < 1 or numPlayers > 8) then
-					return { ok = false, error = "Multiplayer tests require an integer from 1 through 8" }
+				if numPlayers and (numPlayers % 1 ~= 0 or numPlayers < 1) then
+					return { ok = false, error = "A test needs a whole number of players" }
 				end
+				runtimeContext.renderQuality.arrive()
 				runtimeContext.networkSimulation.restore()
 				if params.network then
 					runtimeContext.networkSimulation.handle({ action = "set", values = params.network, test = true })
@@ -6822,7 +6834,7 @@ updateMouse()
 					},
 					value = params.args,
 				}
-				task.spawn(executeStudioTest, token, mode, testArgs, numPlayers)
+				task.spawn(executeStudioTest, token, mode, testArgs, params.first)
 				task.spawn(monitorStudioTest, token)
 			end
 		elseif shouldStop then

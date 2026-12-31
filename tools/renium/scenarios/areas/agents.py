@@ -175,8 +175,8 @@ def kept_checks_stay_true(ctx: Context):
     ctx.open_studio()
     ctx.write(UTIL, "return { base = 10, price = function(n) return n * 5 end }\n")
     ctx.rbx("ps", "--yes", timeout=120)
-    steps = "l --edit 'return require(game.ReplicatedStorage.Shared.Util).base + os.clock() * 7 % 1 / 100'\n"
-    ctx.rbx("do", "--keep", "near: always about ten", stdin=steps, timeout=300)
+    steps = "l --edit 'return require(game.ReplicatedStorage.Shared.Util).base * 1000 + os.clock() * 7 % 1 * 10'\n"
+    ctx.rbx("do", "--keep", "near: always about ten thousand", stdin=steps, timeout=300)
     first = ctx.rbx("do", "near", ok=None, json_mode=False, timeout=300)
     kept = ctx.read("RENIUM/checks/near.txt")
     ctx.expect(first.code == 0 and ".." in kept and "<varies>" not in kept, f"a range in the check: {kept}\n{first.stdout}{first.stderr}")
@@ -185,7 +185,7 @@ def kept_checks_stay_true(ctx: Context):
     ctx.rbx("ps", "--yes", timeout=120)
     changed = ctx.rbx("do", "near", ok=None, json_mode=False, timeout=300)
     told = changed.stdout + changed.stderr
-    ctx.expect(changed.code != 0 and "14.0" in told, f"out of the range: {told[:600]}")
+    ctx.expect(changed.code != 0 and "1400" in told, f"out of the range: {told[:600]}")
 
     ctx.rbx("do", "--keep", "price: three cost fifteen", stdin="l --edit 'local Util = require(game.ReplicatedStorage.Shared.Util) return Util.price(3)'\n", timeout=300)
     ctx.expect(not ctx.rbx("ck", timeout=120).get("brokenChecks"), "nothing broken yet")

@@ -45,8 +45,7 @@ fn players_argument(value: &str) -> Result<u32, String> {
     crate::studio::bridge::BridgeServer::client_number(value)
         .and_then(|number| u32::try_from(number).ok())
         .ok_or_else(|| {
-            "give a number of players from 1 to 8, or with --leave the player: 2 or Player2"
-                .to_string()
+            "give a number of players, or with --leave the player: 2 or Player2".to_string()
         })
 }
 
@@ -359,7 +358,7 @@ fn names() -> clap::Command {
     command.term_width(0).before_help(
         "New here? Run `rbx init` once in a folder for your game, open the place in Studio, and `rbx lon` keeps the two in sync. `rbx docs` lists the guides; an agent reads the RENIUM.md that init writes for it.",
     ).after_help(
-        "Global options (any command):\n  --place <NAME|FILE|ID|GAME:PLACE>  Pin to one Studio place (env: RENIUM_PLACE)\n  --turn <NAME>                 Run as part of your turn in a shared Studio (env: RENIUM_TURN)\n  --project <PATH>              Use this renium.project.jsonc\n  --output-mode text|json|pretty  --fields KEY,KEY  --log-level off|error|warn|info|debug|trace  -v\n  --color auto|always|never  --yes  --backtrace  --daemon <NAME>\n  --headless                    Open places in Studio without a window (needs headless Renium Studio)\n\nExamples:\n  rbx f Workspace -n Door\n  rbx pl\n  rbx ps src/StarterGui/Menu.client.luau\n  rbx l \"return game.PlaceId\"\n  rbx sc --studio",
+        "Global options (any command):\n  --place <NAME|FILE|ID|GAME:PLACE>  Pin to one Studio place (env: RENIUM_PLACE)\n  --turn <NAME>                 Run as part of your turn in a shared Studio (env: RENIUM_TURN)\n  --project <PATH>              Use this renium.project.jsonc\n  --output-mode text|json|pretty  --fields KEY,KEY  --log-level off|error|warn|info|debug|trace  -v\n  --color auto|always|never  --yes  --backtrace  --daemon <NAME>\n  --headless                    Open places in Studio without a window (needs Headless Studio)\n\nExamples:\n  rbx f Workspace -n Door\n  rbx pl\n  rbx ps src/StarterGui/Menu.client.luau\n  rbx l \"return game.PlaceId\"\n  rbx sc --studio",
     )
 }
 
@@ -454,7 +453,7 @@ pub(super) struct Line<C: Subcommand> {
         require_equals = true,
         action = ArgAction::Set,
         default_missing_value = "true",
-        help = "Open places in Studio without a window (setting: studioHeadless; needs headless Renium Studio)"
+        help = "Open places in Studio without a window (setting: studioHeadless; needs Headless Studio)"
     )]
     pub(super) headless: Option<bool>,
     #[command(subcommand)]
@@ -1048,10 +1047,20 @@ pub(super) enum Commands {
         about = "Insert a Creator Store asset"
     )]
     AssetInsert(AssetInsertArgs),
-    #[command(name = "gm", alias = "generate-model", about = "Generate a model")]
+    #[command(
+        name = "gm",
+        alias = "generate-model",
+        about = "Generate a model, animation, avatar or texture with AI"
+    )]
     GenerateModel(GenerateModelArgs),
     #[command(name = "js", alias = "job-status", about = "Read a creator job")]
     JobStatus(JobStatusArgs),
+    #[command(
+        name = "tool",
+        alias = "studio-tool",
+        about = "Run a tool of Studio's own MCP server, or list them"
+    )]
+    Tool(ToolArgs),
     #[command(
         name = "iu",
         alias = "image-upload",
@@ -2295,28 +2304,70 @@ pub(super) struct AssetInsertArgs {
     pub(super) bridge: BridgeConnectionArgs,
 }
 
+/// What `rbx gm` makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum MadeKind {
+    Mesh,
+    #[value(help = "A ProceduralModel of simple parts")]
+    Parts,
+    #[value(help = "An R15 animation, published for its asset ID")]
+    Animation,
+    #[value(help = "A rigged R15 character")]
+    Avatar,
+    #[value(help = "A new look for the MeshPart or Model at --on")]
+    Texture,
+}
+
+impl MadeKind {
+    pub(crate) fn name(self) -> String {
+        let value = clap::ValueEnum::to_possible_value(&self);
+        value.map_or_else(String::new, |value| value.get_name().to_string())
+    }
+}
+
 #[derive(Parser)]
-pub(super) struct GenerateModelArgs {
-    #[arg(help = "Description of the model to generate")]
+pub(crate) struct ToolArgs {
+    #[arg(help = "Tool to run; without one they are listed", value_name = "TOOL")]
+    pub(crate) name: Option<String>,
+    #[arg(
+        help = "Arguments of the tool, or one JSON object with all of them",
+        value_name = "NAME=VALUE"
+    )]
+    pub(crate) arguments: Vec<String>,
+    #[arg(help = "Show what the tool does and takes instead", long)]
+    pub(crate) about: bool,
+    #[arg(
+        help = "Wait up to this long for the answer, 100 by default and at most 120; then `rbx js` has it",
+        long,
+        value_name = "SECONDS"
+    )]
+    pub(crate) wait_job: Option<f64>,
+    #[command(flatten)]
+    pub(crate) bridge: BridgeConnectionArgs,
+}
+
+#[derive(Parser)]
+pub(crate) struct GenerateModelArgs {
+    #[arg(help = "Description of what to generate")]
     pub(super) prompt: Option<String>,
+    #[arg(help = "What to make", long, value_enum, default_value = "mesh")]
+    pub(super) kind: MadeKind,
+    #[arg(
+        help = "Reference picture, a PNG or JPEG file",
+        long,
+        value_name = "FILE"
+    )]
+    pub(super) image: Option<PathBuf>,
     #[arg(
         help = "Reference image asset ID",
         long,
         value_parser = crate::cloud::assets::named::given_id
     )]
     pub(super) image_asset_id: Option<NonZeroU64>,
-    #[arg(
-        help = "Parent path in Studio; missing folders are made",
-        long,
-        default_value = "Workspace"
-    )]
-    pub(super) parent: String,
-    #[arg(
-        help = "Name of the generated model",
-        long,
-        default_value = "GeneratedModel"
-    )]
-    pub(super) name: String,
+    #[arg(help = "Parent path in Studio; missing folders are made", long)]
+    pub(super) parent: Option<String>,
+    #[arg(help = "Name of what is generated", long)]
+    pub(super) name: Option<String>,
     #[arg(
         help = "Size in studs",
         long,
@@ -2337,6 +2388,21 @@ pub(super) struct GenerateModelArgs {
     pub(super) segmentation: Option<String>,
     #[arg(help = "Leave parts unanchored", long)]
     pub(super) unanchored: bool,
+    #[arg(help = "Length of the animation, 1 to 30", long)]
+    pub(super) seconds: Option<f64>,
+    #[arg(
+        help = "Asset ID of an R6 animation to remake for R15",
+        long,
+        value_name = "ID",
+        value_parser = crate::cloud::assets::named::given_id
+    )]
+    pub(super) from: Option<NonZeroU64>,
+    #[arg(
+        help = "Path of the MeshPart or Model a texture is for",
+        long,
+        value_name = "PATH"
+    )]
+    pub(super) on: Option<String>,
     #[arg(help = "Return the job result when ready (up to 120 seconds)", long, num_args=0..=1, default_missing_value="120", value_name="SECONDS")]
     pub(super) wait_job: Option<f64>,
     #[command(flatten)]
@@ -2661,7 +2727,7 @@ pub(super) struct StartStopPlayArgs {
         help = "Add N clients to the running multi-client test",
         long,
         value_name = "N",
-        value_parser = clap::value_parser!(u32).range(1..=8),
+        value_parser = clap::value_parser!(u32).range(1..),
         conflicts_with_all = ["start", "stop", "restart", "players", "mode", "until", "leave"]
     )]
     pub(super) add_players: Option<u32>,
@@ -3939,6 +4005,17 @@ pub(super) struct ShotArgs {
         conflicts_with_all = ["look_at", "from", "around", "play", "preview", "like", "same_as", "size", "crop", "annotate", "frames_ms"]
     )]
     pub(super) visit: Vec<String>,
+    #[arg(
+        help = "Show the same in each of these states: Luau that makes it, run as `rbx l` does, with a name for its pictures: 'dark=workspace.Lamp.Enabled = false'. Each picture is taken once the view is still. Goes with --visit and --levels; the last state stays",
+        long,
+        value_name = "NAME=LUAU",
+        num_args = 1..,
+        conflicts_with_all = ["around", "play", "like", "same_as", "frames_ms"]
+    )]
+    pub(super) states: Vec<String>,
+    /// The picture is taken once nothing changes but what always moves.
+    #[arg(skip)]
+    pub(super) still: bool,
     #[command(flatten)]
     pub(super) view: CameraArgs,
 }
@@ -4121,6 +4198,9 @@ pub(super) struct ReviewSelection {
     pub(super) at_ms: Vec<u64>,
     #[arg(long,value_delimiter=',',value_name="SECONDS",conflicts_with_all=["page","frame"],help="Contact sheet at these times of the game, as workspace:GetServerTimeNow() told them")]
     pub(super) at_game: Vec<f64>,
+    /// What does not fit its neighbors: the largest on page 1.
+    #[arg(long,value_name="PAGE",conflicts_with_all=["page","frame","frames","at_ms","at_game"],num_args=0..=1,default_missing_value="1",value_parser = clap::value_parser!(u32).range(1..),help="What changes at once or shows for a moment, 8 on a page, the largest first: each before, at and after")]
+    pub(super) jumps: Option<u32>,
     #[arg(
         long,
         value_name = "X,Y,WIDTH,HEIGHT",
@@ -4732,6 +4812,9 @@ pub(super) struct PushEditorChangesArgs {
     /// it names.
     #[arg(skip)]
     pub(crate) only_named: bool,
+    /// Whether the push looks at some services alone and can look at all.
+    #[arg(skip)]
+    pub(crate) sees_part: bool,
     /// The script files, from the project's root, that were gone when the push
     /// had the stores follow them. One that is back is newer than the push.
     #[arg(skip)]
@@ -4836,6 +4919,7 @@ impl PushEditorChangesArgs {
             saved_fields: None,
             inline_release_tracking: None,
             only_named: false,
+            sees_part: false,
             gone: Vec::new(),
             merged_from: None,
             last_sync: None,

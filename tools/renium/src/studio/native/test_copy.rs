@@ -81,6 +81,10 @@ fn wait_in(name: String, pid: u32, swaps: &[Swap]) -> Result<PathBuf> {
     Ok(folder)
 }
 
+/// How it is told that no test asked for its copy.
+pub(crate) const NOT_ASKED: &str =
+    "the server of the test opened its place without waiting for them";
+
 /// Ends what `try_scripts` began, and tells whether the test has the scripts.
 pub(crate) fn scripts_tried(pid: u32) -> Result<()> {
     let waiting = WAITING.lock_recover().remove(&pid);
@@ -101,7 +105,7 @@ fn put_into_copy(folder: &Path, swaps: &[Swap]) -> Result<()> {
         }
         ensure!(
             folder.exists(),
-            "the server of the test opened its place without waiting for them. Its Studio runs without the current helper of Renium; `rbx ro` opens it again with that"
+            "{NOT_ASKED}. Its Studio runs without the current helper of Renium; `rbx ro` opens it again with that"
         );
         thread::sleep(Duration::from_millis(3));
     }

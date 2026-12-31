@@ -27,6 +27,7 @@ use crate::settings::bytecode::{
 };
 use crate::settings::instance::rows_by_id;
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
+use crate::snapshot::export::is_store_of;
 
 fn is_store_path(path: &Path) -> bool {
     path.file_name()
@@ -1008,19 +1009,46 @@ pub(super) fn settle_references_between_stores(
 /// or have been away while a target moved, and then names it where nothing
 /// stands any more. It takes the path of what it led to in the `files`, or else
 /// that of the last sync or of Studio, where one of these leads to something,
-/// and to the target where the files know its id.
+/// and to the target where the files know its id. Where none does, the target
+/// moved in the files too and is found by the id it has on that side. A target
+/// in a store that is no part of the merge stands where that is `beside` it.
 pub(super) fn refer_to_where_it_stands(
-    files: &PathMap<SnapshotEntry>,
+    sides: &SnapshotSides<'_>,
     merged: &mut PathMap<SnapshotEntry>,
     otherwise: Vec<(PathBuf, Vec<NamedOtherwise>)>,
     changes: &mut MergeChanges,
 ) -> Result<()> {
     const PATH: [&str; 2] = ["pathSegments", "pathOrdinals"];
+    let files = &sides.editor.entries;
     let (mut trees, mut files_trees) = (HashMap::new(), HashMap::new());
+    let mut others = [Some(sides.studio), sides.baseline].map(|side| (side, HashMap::new()));
+    let by_path = |place: EditorInstancePath| {
+        let [segments, ordinals] = PATH;
+        [
+            (segments, Some(json!(place.path_segments))),
+            (ordinals, Some(json!(place.path_ordinals))),
+        ]
+    };
     for (path, names) in otherwise {
         let mut leading = Vec::new();
         for named in names {
             let id = named.held.as_object().and_then(reference_id);
+            for reference in [&named.held]
+                .into_iter()
+                .chain(named.others.iter().flatten())
+            {
+                let service = reference.as_object().and_then(reference_service);
+                let Some((service, beside)) = service.zip(sides.beside) else {
+                    continue;
+                };
+                if !trees.contains_key(service) && store_of(service, merged).is_none() {
+                    let stores = beside(service)?;
+                    for (trees, store) in [&mut files_trees, &mut trees].into_iter().zip(stores) {
+                        let tree = store.map(|store| store_tree(&store)).transpose()?;
+                        trees.insert(service.to_owned(), tree);
+                    }
+                }
+            }
             let mut leads = |reference: &Value| {
                 let there = standing_at(reference, merged, &mut trees)?;
                 Ok::<_, anyhow::Error>(there.is_some_and(|there| id.is_none_or(|id| id == there)))
@@ -1029,7 +1057,7 @@ pub(super) fn refer_to_where_it_stands(
                 continue;
             }
             let mut place = None;
-            for other in &named.others {
+            for other in named.others.iter().flatten() {
                 if leads(other)? {
                     place = Some(PATH.map(|key| (key, other.get(key).cloned())));
                     break;
@@ -1038,12 +1066,19 @@ pub(super) fn refer_to_where_it_stands(
             let target = standing_at(&named.held, files, &mut files_trees)?;
             let target = target.filter(|target| id.is_none_or(|id| id == *target));
             let there = target.and_then(|target| place_of(target, &named.held, &trees));
-            if let Some(there) = there {
-                let [segments, ordinals] = PATH;
-                place = Some([
-                    (segments, Some(json!(there.path_segments))),
-                    (ordinals, Some(json!(there.path_ordinals))),
-                ]);
+            place = there.map(by_path).or(place);
+            let found = named.others.iter().rev().zip(&mut others).rev();
+            for (other, (side, side_trees)) in found {
+                let Some(other) = other.as_ref().filter(|_| place.is_none()) else {
+                    continue;
+                };
+                let mut target = other.as_object().and_then(reference_id);
+                if let Some(side) = side.filter(|_| target.is_none()) {
+                    target = standing_at(other, &side.entries, side_trees)?;
+                }
+                let target = target.filter(|target| id.is_none_or(|id| id == *target));
+                let there = target.and_then(|target| place_of(target, other, &trees));
+                place = there.map(by_path);
             }
             leading.extend(place.map(|place| (place, named)));
         }
@@ -1052,11 +1087,16 @@ pub(super) fn refer_to_where_it_stands(
         }
         let mut document = settings_document(merged.get(&path))?;
         let rows = document.rows_of_ids();
+        let stands_here = |held: &Map<String, Value>| {
+            !held.contains_key("pathSegments")
+                && reference_id(held).is_some_and(|id| rows.contains_key(id))
+        };
         let mut renamed = false;
         for (place, named) in leading {
             let held = (rows.get(&named.settings_id))
                 .and_then(|row| document.instances[*row].properties.get_mut(&named.property))
                 .filter(|held| PATH.iter().all(|key| held.get(key) == named.held.get(key)))
+                .filter(|held| !held.as_object().is_some_and(&stands_here))
                 .and_then(Value::as_object_mut);
             let Some(held) = held else {
                 continue;
@@ -1095,6 +1135,19 @@ fn place_of(
 /// A store with the children of each of its instances.
 type StoreTree = (Arc<SettingsBytecode>, Vec<Vec<usize>>);
 
+fn store_tree(store: &FileBytes) -> Result<StoreTree> {
+    let store = SettingsBytecode::held_structure(store)?;
+    let children = settings_children_by_parent(&store);
+    Ok((store, children))
+}
+
+fn store_of<'a>(service: &str, merged: &'a PathMap<SnapshotEntry>) -> Option<&'a FileBytes> {
+    merged.iter().find_map(|(path, entry)| match entry {
+        SnapshotEntry::File(store) if is_store_of(path, service) => Some(store),
+        _ => None,
+    })
+}
+
 /// The id of the instance that `merged` has at the path of `reference`, with
 /// the `trees` of the services read so far.
 pub(super) fn standing_at<'a>(
@@ -1110,18 +1163,7 @@ pub(super) fn standing_at<'a>(
         return Ok(None);
     };
     if !trees.contains_key(service) {
-        let is_its = |path: &Path| {
-            is_store_path(path)
-                && crate::project::storage::store_service_name(path).as_ref() == Some(service)
-        };
-        let tree = match merged.iter().find(|(path, _)| is_its(path)) {
-            Some((_, SnapshotEntry::File(store))) => {
-                let store = SettingsBytecode::held_structure(store)?;
-                let children = settings_children_by_parent(&store);
-                Some((store, children))
-            }
-            _ => None,
-        };
+        let tree = store_of(service, merged).map(store_tree).transpose()?;
         trees.insert(service.clone(), tree);
     }
     let Some((store, children)) = &trees[service] else {

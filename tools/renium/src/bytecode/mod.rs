@@ -437,8 +437,9 @@ pub(crate) enum ScriptFiles<'a> {
     /// The edit takes in what other tools did to them, then moves them along.
     TakenIn,
     /// They stand where the edit puts their instances, those listed here before
-    /// it at the latest.
-    Moved(&'a [PathBuf]),
+    /// it at the latest. An instance it removes may be in the store given for
+    /// its id already, where the references to it lead then.
+    Moved(&'a [PathBuf], &'a HashMap<String, PathBuf>),
 }
 
 /// A file `ScriptFiles::Moved` does not list that stands where the edit would
@@ -469,7 +470,7 @@ pub(crate) fn read_store_for_structure(
     let read = read_for_structural_edit(path)?;
     match files {
         ScriptFiles::TakenIn => read_store_for_edit(path, read),
-        ScriptFiles::Moved(_) => with_script_contexts(read),
+        ScriptFiles::Moved(..) => with_script_contexts(read),
     }
 }
 
@@ -5436,7 +5437,7 @@ pub(crate) fn preserve_source_path_extension(from: &Path, to: &mut PathBuf) {
 /// edit, by settings id.
 pub(crate) struct SourcePathsBefore {
     pub(super) files: HashMap<String, PathBuf>,
-    folders: HashMap<String, PathBuf>,
+    pub(super) folders: HashMap<String, PathBuf>,
     described: described::DescribedMoves,
 }
 
@@ -5491,6 +5492,29 @@ impl SourcePathsBefore {
         writes: &mut BTreeMap<PathBuf, Vec<u8>>,
         removals: &mut Vec<PathBuf>,
     ) -> Result<()> {
+        self.collect_moves_along(moved, |path| !has_script_extension(path), writes, removals)
+    }
+
+    /// `collect_other_file_moves` of the script files that no instance has.
+    pub(super) fn collect_new_script_moves<'a>(
+        &self,
+        moved: impl IntoIterator<Item = (&'a str, &'a Path)>,
+        writes: &mut BTreeMap<PathBuf, Vec<u8>>,
+        removals: &mut Vec<PathBuf>,
+    ) -> Result<()> {
+        let scripts = self.files.values().map(|path| path_key(path));
+        let scripts = scripts.collect::<HashSet<_>>();
+        let is_new = |path: &Path| has_script_extension(path) && !scripts.contains(&path_key(path));
+        self.collect_moves_along(moved, is_new, writes, removals)
+    }
+
+    fn collect_moves_along<'a>(
+        &self,
+        moved: impl IntoIterator<Item = (&'a str, &'a Path)>,
+        goes: impl Fn(&Path) -> bool,
+        writes: &mut BTreeMap<PathBuf, Vec<u8>>,
+        removals: &mut Vec<PathBuf>,
+    ) -> Result<()> {
         let mut moved = (moved.into_iter())
             .filter_map(|(id, to)| Some((self.folders.get(id)?.as_path(), to)))
             .filter(|(from, to)| exact_path_key(from) != exact_path_key(to))
@@ -5514,14 +5538,16 @@ impl SourcePathsBefore {
                 let Ok(entry) = entry else { continue };
                 let place = to.join(entry.path().strip_prefix(from)?);
                 if !entry.file_type().is_dir()
-                    && !has_script_extension(entry.path())
+                    && goes(entry.path())
                     && !left.contains(&path_key(entry.path()))
-                    && (path_key(entry.path()) == path_key(&place) || !place.exists())
                 {
                     pairs.push((entry.into_path(), place));
                 }
             }
         }
+        let leaving = pairs.iter().map(|(from, _)| path_key(from));
+        let leaving = leaving.collect::<HashSet<_>>();
+        pairs.retain(|(_, place)| leaving.contains(&path_key(place)) || !place.exists());
         let pairs = pairs
             .iter()
             .map(|(from, to)| (from.as_path(), to.as_path()));

@@ -36,6 +36,8 @@ enum Kind {
     Ended,
     /// What a player hears as wrong.
     Sound,
+    /// Assets that did not load because Roblox could not be reached.
+    Unreached,
 }
 
 struct Item {
@@ -211,6 +213,7 @@ fn note_in(
                 Some("player") => Kind::Player,
                 Some("ended") => Kind::Ended,
                 Some("sound") => Kind::Sound,
+                Some("unreached") => Kind::Unreached,
                 _ => Kind::Error,
             },
             message,
@@ -385,7 +388,11 @@ fn untold(
                         None => sounds.push((vec![place.to_string()], fault.to_string())),
                     }
                 }
-                Kind::Player | Kind::Ended | Kind::Sound => {}
+                Kind::Unreached if live => lines.push(format!(
+                    "[assets] This computer could not reach Roblox ({}): {} meshes, pictures or sounds are missing on the {side} so far, so pictures and frame times of this Play are not those of the game. `rbx play -r` once the internet is back",
+                    item.message, item.count
+                )),
+                Kind::Player | Kind::Ended | Kind::Sound | Kind::Unreached => {}
                 Kind::Error if NOT_OF_THE_GAME.iter().any(|it| item.message.contains(it)) => {}
                 Kind::Error => {
                     let raw = item.first_line();
@@ -783,6 +790,21 @@ mod tests {
         assert_eq!(closing.len(), 2);
         drop_told(window, "", &mut closing);
         assert_eq!(closing, [entry("Main:9: new")]);
+    }
+
+    #[test]
+    fn assets_that_did_not_load_without_the_internet_are_counted() {
+        let _turn = TURN.lock_recover();
+        let missing = |count: u64| {
+            let news =
+                json!([{ "id": 1, "kind": "unreached", "message": "DnsResolve", "count": count }]);
+            told_by("news-offline", "news-offline", "play-client", news);
+            hears("news-offline", "offline")
+        };
+        let told = missing(3);
+        assert!(told[0].contains("(DnsResolve): 3 meshes"), "{told:?}");
+        assert!(missing(12).is_empty());
+        assert!(missing(30)[0].contains(": 30 meshes"));
     }
 
     #[test]

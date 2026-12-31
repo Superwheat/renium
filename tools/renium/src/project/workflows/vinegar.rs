@@ -577,11 +577,15 @@ pub(crate) fn wine_path(argument: &OsStr) -> OsString {
 }
 
 /// The place file a Studio has open: the one it holds a lock file beside,
-/// else the one it was started with.
+/// else the one it was started with. Without a window it can hold one beside a
+/// copy, with changes that were not saved.
 pub(crate) fn place_file(pid: u32) -> Option<PathBuf> {
     /// The handle by which each Studio held that lock file last: a look at all
     /// it has open takes 2 ms.
     static LOCKS: Mutex<BTreeMap<u32, PathBuf>> = Mutex::new(BTreeMap::new());
+    if let Some(session) = crate::studio::headless::of(pid) {
+        return session.place()?.file;
+    }
     let locked = |handle: &Path| crate::studio::target::place_of_lock(&fs::read_link(handle).ok()?);
     let mut locks = LOCKS.lock_recover();
     let known = locks.get(&pid).and_then(|handle| locked(handle));
@@ -597,9 +601,7 @@ pub(crate) fn place_file(pid: u32) -> Option<PathBuf> {
     drop(locks);
     found.or_else(|| {
         let line = arguments_in(Path::new(&format!("/proc/{pid}")))?;
-        super::launched_place(&studio_command_line(&line)?)
-            .and_then(|place| place.file)
-            .or_else(|| crate::studio::headless::of(pid)?.place()?.file)
+        super::launched_place(&studio_command_line(&line)?)?.file
     })
 }
 

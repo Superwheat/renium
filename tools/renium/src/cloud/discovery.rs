@@ -7,8 +7,13 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
+use crate::automation::op;
+use crate::daemon::{daemon_control_request, daemon_project_root};
+use crate::studio::automation::studio_login::StudioLogin;
+use crate::studio::bridge::BridgeServer;
+
 use super::transport::{
-    CloudIdentity, download_to_file, execute_one, fetch_public_json, introspect_key,
+    API_ROOT, CloudIdentity, download_to_file, execute_one, fetch_public_json, introspect_key,
 };
 
 const GAMES_HOST: &str = "https://games.roblox.com";
@@ -250,23 +255,21 @@ fn cached_experiences(user_id: i64) -> Option<Vec<Experience>> {
     }
     let items: Vec<Value> = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
     Some(
-        items
-            .iter()
-            .filter_map(|item| {
-                Some(Experience {
-                    universe_id: item.get("universeId")?.as_i64()?,
-                    name: item.get("name")?.as_str()?.to_string(),
-                    root_place_id: item.get("rootPlaceId").and_then(Value::as_i64),
-                    creator: item
-                        .get("creator")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    source: "cache",
-                })
-            })
+        (items.iter())
+            .filter_map(|item| experience(item, "cache"))
             .collect(),
     )
+}
+
+/// An experience as `to_value` writes it.
+fn experience(item: &Value, source: &'static str) -> Option<Experience> {
+    Some(Experience {
+        universe_id: item.get("universeId")?.as_i64()?,
+        name: item.get("name")?.as_str()?.to_string(),
+        root_place_id: item.get("rootPlaceId").and_then(Value::as_i64),
+        creator: item["creator"].as_str().unwrap_or_default().to_string(),
+        source,
+    })
 }
 
 fn remember_experiences(user_id: i64, experiences: &[Experience]) {
@@ -390,9 +393,67 @@ pub(crate) fn matches<'a>(experiences: &'a [Experience], query: &str) -> Vec<&'a
         .collect()
 }
 
-pub(crate) fn games_command(key_env: &str, query: Option<&str>) -> Result<Value> {
+/// The experiences the account of the open Studio works on: its own and those
+/// of the groups whose games it can manage.
+pub(crate) fn games_under_login(bridge: &BridgeServer) -> Result<Value> {
+    let login = StudioLogin::connect(bridge)?;
+    let read = |url: &str| -> Result<Value> { Ok(serde_json::from_str(&login.get(url)?)?) };
+    let rows = |page: &Value| page["data"].as_array().cloned().unwrap_or_default();
+    let mut games = Vec::new();
+    let mut cursor = String::new();
+    for _ in 0..PAGE_LIMIT {
+        let page = read(&format!(
+            "{DEVELOP_HOST}/v1/user/universes?limit=50&sortOrder=Desc&cursor={cursor}"
+        ))?;
+        games.extend(rows(&page).into_iter().map(|game| (game, "user")));
+        match page["nextPageCursor"].as_str() {
+            Some(next) if !next.is_empty() => cursor = next.to_string(),
+            _ => break,
+        }
+    }
+    let groups = read(&format!("{DEVELOP_HOST}/v1/user/groups/canmanage"))?;
+    for group in rows(&groups).iter().take(GROUP_LIMIT) {
+        let page = read(&format!(
+            "{API_ROOT}/universes/v1/search?CreatorType=Group&CreatorTargetId={}&IsArchived=false&PageSize=50&SortParam=LastUpdated&SortOrder=Desc",
+            group["id"]
+        ))?;
+        games.extend(rows(&page).into_iter().map(|game| (game, "group")));
+    }
+    let games = games
+        .into_iter()
+        .filter(|(game, _)| game["isArchived"] != true)
+        .map(|(game, source)| {
+            json!({
+                "universeId": game["id"],
+                "name": game["name"],
+                "rootPlaceId": game["rootPlaceId"],
+                "creator": game["creatorName"],
+                "source": source,
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({ "games": games }))
+}
+
+pub(crate) fn games_command(
+    key_env: &str,
+    query: Option<&str>,
+    project: Option<&Path>,
+) -> Result<Value> {
     let query = query.map(str::trim).filter(|value| !value.is_empty());
-    let all = experiences(key_env, query)?;
+    let all = if super::transport::keyless(key_env) {
+        let found = daemon_control_request(
+            op::STUDIO_TOOL,
+            daemon_project_root(project),
+            json!({ "games": true }),
+            false,
+        )
+        .context("Without an API key (`rbx oc key add NAME`) the open Studio lists the games")?;
+        let found = found["games"].as_array().into_iter().flatten();
+        found.filter_map(|game| experience(game, "login")).collect()
+    } else {
+        experiences(key_env, query)?
+    };
     let Some(query) = query else {
         return Ok(json!({
             "count": all.len(),

@@ -9,11 +9,12 @@ pub(crate) mod place_file;
 pub(crate) mod products;
 mod routes;
 mod servers;
+mod studio;
 pub(crate) mod transport;
 
 pub(crate) use discovery::{
-    FetchRequest, LIVE_WAIT_DEFAULT_SECONDS, fetch_command, place_history_page, place_versions,
-    report_live, team_create_members,
+    FetchRequest, LIVE_WAIT_DEFAULT_SECONDS, fetch_command, games_under_login, place_history_page,
+    place_versions, report_live, team_create_members,
 };
 pub(crate) use routes::user_id;
 pub(crate) use transport::{

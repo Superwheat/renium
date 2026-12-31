@@ -122,6 +122,9 @@ pub(crate) fn push_staged_project(
         kept_stores,
         mut merged,
     } = request;
+    if push_args.sees_part && plan.makes_anew() {
+        return Err(LedToFromElsewhere.into());
+    }
     let source_relative =
         project_relative_source_root(&push_args.project.project_root, &push_args.project.src_root)?;
     remove_emptied_folders(Path::new(&context.root), stage, studio)?;
@@ -912,7 +915,8 @@ pub(crate) fn reconciliation_push_plan_for_paths_with_prepared_settings(
 
 /// The files of the scripts that `plan`, from its target `from` on, makes,
 /// moves or renames in the store at `path`, itself or with what they are in,
-/// and that hold another text than the script has in Studio, and the files that
+/// and that hold another text than the script has in Studio or are of one that
+/// is made anew, and the files that
 /// still stand where one of them was: where one goes or comes, Studio can hold
 /// another script with the same text, and the path alone does not tell. Then
 /// those of all these files that neither side has.
@@ -962,7 +966,10 @@ fn moved_script_texts(
     let stays = |path: &&PathBuf| !taken.contains(path) && merged.entries.contains_key(*path);
     let stay = was.values().filter(stays).cloned();
     let differ = now.iter().filter_map(|(script, now)| {
-        let held = was.get(script).and_then(|was| studio.entries.get(was));
+        let was = was
+            .get(script)
+            .filter(|_| !plan.recreates(&service, script));
+        let held = was.and_then(|was| studio.entries.get(was));
         let text = merged.entries.get(now)?;
         (!entries_equivalent(now, held, Some(text))).then(|| now.clone())
     });
@@ -1174,7 +1181,7 @@ pub(crate) fn append_aligned_settings_push_plan(
         deleted_attributes: Vec<String>,
     }
 
-    let instance_deltas = desired
+    let mut instance_deltas = desired
         .instances
         .par_iter()
         .enumerate()
@@ -1260,14 +1267,43 @@ pub(crate) fn append_aligned_settings_push_plan(
     // A solid-model operation whose geometry changed is imported anew: its
     // Studio instance is removed below and the new one carries no previous
     // location, so Studio creates it instead of editing the old one.
-    let replaced_geometry = instance_deltas
-        .iter()
-        .filter(|delta| delta.observed_index.is_none())
-        .filter_map(|delta| {
+    let replaced_of = |deltas: &[InstanceDelta]| {
+        let new = deltas.iter().filter(|delta| delta.observed_index.is_none());
+        new.filter_map(|delta| {
             let id = desired.instances[delta.desired_index].settings_id.as_str();
             observed_by_id.get(id).map(|index| (id, *index))
         })
-        .collect::<HashMap<_, _>>();
+        .collect::<HashMap<_, _>>()
+    };
+    let mut replaced_geometry = replaced_of(&instance_deltas);
+    // What stands in it goes with it, also what is the same on both sides.
+    if !replaced_geometry.is_empty() {
+        let below = |document: &SettingsBytecode, row: usize, tops: &HashSet<usize>| {
+            let above = |row: &usize| document.instances[*row].parent_index;
+            std::iter::successors(above(&row), above).any(|row| tops.contains(&row))
+        };
+        let gone = replaced_geometry.values().copied().collect::<HashSet<_>>();
+        let made = replaced_geometry.keys().map(|id| desired_by_id[id]);
+        let made = made.collect::<HashSet<_>>();
+        let inside = (desired.instances.par_iter().enumerate())
+            .filter(|(row, instance)| {
+                instance.class_name != "PackageLink"
+                    && below(desired, *row, &made)
+                    && (observed_by_id.get(instance.settings_id.as_str()))
+                        .is_some_and(|row| below(observed, *row, &gone))
+            })
+            .map(|(row, _)| row)
+            .collect::<HashSet<_>>();
+        instance_deltas.retain(|delta| !inside.contains(&delta.desired_index));
+        instance_deltas.extend(inside.into_iter().map(|desired_index| InstanceDelta {
+            desired_index,
+            observed_index: None,
+            reset_properties: Vec::new(),
+            deleted_attributes: Vec::new(),
+        }));
+        instance_deltas.sort_unstable_by_key(|delta| delta.desired_index);
+        replaced_geometry = replaced_of(&instance_deltas);
+    }
     // The aligned identity can have a different ordinal, even when its own
     // name and parent identity are unchanged. Preserve the observed paths for
     // exactly the upsert selection, including lookup-only ancestors/siblings.

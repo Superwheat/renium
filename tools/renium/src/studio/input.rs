@@ -227,7 +227,10 @@ impl StudioWindow {
 
     /// The size in Studio's pixels that is this one in those of the screen.
     pub(crate) fn in_view(&self, (width, height): (u32, u32)) -> Result<(u32, u32)> {
-        let scale = self.place()?.context(COVERED)?.scale;
+        let scale = match &self.shown {
+            Shown::Engine(_) => 1.0,
+            Shown::Window(_) => self.place()?.context(COVERED)?.scale,
+        };
         let side = |side: u32| (f64::from(side) / scale).round() as u32;
         Ok((side(width), side(height)))
     }

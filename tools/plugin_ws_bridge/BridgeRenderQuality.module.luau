@@ -8,11 +8,13 @@ local properties = {
 -- RenderSettings are Studio-wide and persist when the Edit window closes, so
 -- every override is remembered for restore and undone when the plugin unloads.
 -- `frames` has what fires before and after the player of a test draws one, and
--- `mark` keeps for Edit that a test had a level lent.
+-- `mark` keeps the own level of a test that has another lent, true for an
+-- automatic one, where both the test and Edit see it.
 function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frames, mark)
 	local baseline = {}
 	local written = {}
 	local lent = nil
+	local coming = nil
 	local api = {}
 	local levelsByValue = {}
 	local maximum = 0
@@ -33,62 +35,104 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 			result.game = game
 		end
 		if lent then
-			result.play = lent.level
+			result.play = lent.level or lent.own.Value
+		elseif coming then
+			result.play = coming
+		elseif type(mark.read()) == "number" then
+			result.play = mark.read()
 		end
 		return result
-	end
-
-	-- Draws the game at `level` though Studio's own level is automatic, 0. Studio
-	-- copies a level that it finds a moment later to the one its games save and
-	-- goes on with that, so this one is there only while a frame is drawn, and
-	-- every frame after it is drawn at 0.
-	local function lend(service, level)
-		mark.write(true)
-		if lent then
-			lent.level = level
-		else
-			local own = { level = level }
-			own.before = frames.before:Connect(function()
-				service.QualityLevel = levelsByValue[own.level]
-			end)
-			own.after = frames.after:Connect(function()
-				service.QualityLevel = levelsByValue[0]
-			end)
-			lent = own
-		end
-		if level == 0 then
-			service.QualityLevel = levelsByValue[0]
-		end
 	end
 
 	local function stepOf(level)
 		return if level < 3 then 1 elseif level < 6 then 2 else level // 2
 	end
 
+	local function markOwn(value)
+		mark.write(value == 0 or value)
+	end
+
+	-- Draws a test at `level`, or at Studio's own without one. Studio copies a
+	-- level that it finds a moment later to the one its games save and goes on
+	-- with that, so this one is there only while a frame is drawn, and Studio's
+	-- own between two. What Studio puts in its place is on the step of either;
+	-- over an automatic one, 0, its bar can bring back any.
+	local function lend(service, level)
+		if not lent then
+			local loan = { own = service.QualityLevel }
+			lent = loan
+			frames.before:Connect(function()
+				local kept = mark.read()
+				-- Without the mark Edit has taken over.
+				loan.ended = not kept and loan.own.Value ~= 0
+				if loan.ended then
+					return
+				end
+				local own = if type(kept) == "number" then kept else 0
+				local found = service.QualityLevel.Value
+				local step = stepOf(found)
+				if own ~= 0 and step ~= stepOf(own) and step ~= stepOf(loan.level or own) then
+					own = found
+					markOwn(own)
+				end
+				loan.own = levelsByValue[own]
+				service.QualityLevel = levelsByValue[loan.level] or loan.own
+			end)
+			frames.after:Connect(function()
+				if not loan.ended then
+					service.QualityLevel = loan.own
+				end
+			end)
+			markOwn(loan.own.Value)
+		elseif not mark.read() and not lent.ended then
+			markOwn(lent.own.Value)
+		end
+		lent.level = if level ~= lent.own.Value then level else nil
+		if not lent.level then
+			service.QualityLevel = lent.own
+		end
+	end
+
+	local function ownOf(service)
+		return if lent then lent.own else service.QualityLevel
+	end
+
 	local function isSaved(level)
 		return getGameSettings().SavedQualityLevel.Value == stepOf(level)
 	end
 
-	local function setSaved(service, level)
-		service.QualityLevel = levelsByValue[level]
-		local giveUpAt = os.clock() + 2
-		while not isSaved(level) and os.clock() < giveUpAt do
-			task.wait()
-		end
+	-- Studio saves the level as one of ten steps, mostly twice a second. Where a
+	-- new one is on the step it saved last, it mostly puts the level before back,
+	-- so another step comes first. Edit does not draw at this level. The client of
+	-- a test that has just ended can still write over it.
+	local function comeBy(service, level)
+		local other = if level > 10 then 5 else 15
+		coming = level
+		task.spawn(function()
+			while coming == level and not isSaved(other) do
+				service.QualityLevel = levelsByValue[other]
+				task.wait()
+			end
+			if coming == level then
+				service.QualityLevel = levelsByValue[level]
+				coming = nil
+			end
+		end)
 	end
 
-	-- Studio saves the level as one of ten steps, twice a second. Where a new one
-	-- is on the step it saved last, it mostly puts the level before back, so
-	-- another step comes first, unless the plugin is `leaving`.
+	-- A plugin that is `leaving` sees no other step saved.
 	local function write(service, name, value, leaving)
 		if name == "QualityLevel" then
-			local present = service.QualityLevel.Value
-			if lent or frames and present == 0 then
+			if frames then
 				lend(service, value)
 				return
-			elseif not leaving and value ~= 0 and value ~= present and isSaved(value) then
-				setSaved(service, if value > 10 then 5 else 15)
-				setSaved(service, value)
+			end
+			coming = nil
+			if mark.read() and mark.inTest() then
+				markOwn(value)
+			elseif not leaving and value ~= 0 and value ~= service.QualityLevel.Value and isSaved(value) then
+				comeBy(service, value)
+				return
 			end
 		end
 		service[name] = levelsByValue[value]
@@ -96,15 +140,15 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 	end
 
 	function api.restore(leaving)
-		if next(baseline) == nil then
-			return
-		end
 		local service = getSettings()
+		if leaving and coming then
+			write(service, "QualityLevel", coming, leaving)
+		end
 		for _, property in properties do
 			local key, name = property[1], property[2]
 			if baseline[key] ~= nil then
 				if read(service)[key] == written[key] then
-					write(service, name, baseline[key], leaving)
+					write(service, name, if lent and key == "play" then lent.own.Value else baseline[key], leaving)
 				end
 				baseline[key], written[key] = nil, nil
 			end
@@ -133,6 +177,7 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 			count += 1
 		end
 		assert(if action == "set" then count > 0 else count == 0, "Only set accepts values; set needs at least one value")
+		api.comeBack()
 		local service = getSettings()
 		local before = read(service)
 		if action == "restore" then
@@ -210,12 +255,14 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 	-- back. Its games save that one, and only the end of a simulated device makes
 	-- it automatic again.
 	function api.isLeft()
-		if not mark.read() then
+		if mark.read() ~= true then
 			return false
 		end
 		local levels = read(getSettings())
 		if levels.play == 0 and (levels.game or 0) == 0 then
-			mark.write(nil)
+			if not lent then
+				mark.write(nil)
+			end
 			return false
 		end
 		return true
@@ -227,8 +274,7 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 
 	function api.isManual()
 		local service = getSettings()
-		return not api.isLeft()
-			and (service.EditQualityLevel.Value ~= 0 or not lent and service.QualityLevel.Value ~= 0)
+		return not api.isLeft() and (service.EditQualityLevel.Value ~= 0 or ownOf(service).Value ~= 0)
 	end
 
 	-- Gives what puts the present levels back after Studio changed them itself.
@@ -237,7 +283,10 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 		local levels = {}
 		for _, property in properties do
 			local name = property[2]
-			levels[name] = if name == "QualityLevel" and (lent or api.isLeft()) then levelsByValue[0] else service[name]
+			levels[name] = if name ~= "QualityLevel" then service[name]
+				elseif lent then lent.own
+				elseif api.isLeft() then levelsByValue[0]
+				else levelsByValue[read(service).play]
 		end
 		return function()
 			for name, level in levels do
@@ -259,14 +308,34 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 		guard.given = #api.handle({ action = "restore", guard = guard }).restored > 0
 	end
 
-	-- The level of one picture or film where Studio's own is automatic.
+	-- The level of one picture or film of a test.
 	function api.whileDrawn(undo, level)
 		local service = getSettings()
+		local before, own = lent and lent.level, ownOf(service).Value
 		lend(service, level)
 		table.insert(undo, function()
-			lend(service, 0)
+			lend(service, before)
 		end)
-		return { changed = { "play" }, settings = { play = level }, before = { play = 0 } }
+		return { changed = { "play" }, settings = { play = level }, before = { play = own } }
+	end
+
+	-- Studio may have seen the level of a test that has ended as a frame was
+	-- drawn, and would put it in the place of its own.
+	function api.comeBack()
+		local own = mark.read()
+		if type(own) == "number" and not mark.inTest() then
+			mark.write(nil)
+			comeBy(getSettings(), own)
+		end
+	end
+
+	-- A test that starts draws at the level set right before it.
+	function api.arrive()
+		api.comeBack()
+		local giveUpAt = os.clock() + 3
+		while coming and os.clock() < giveUpAt do
+			task.wait()
+		end
 	end
 	api.maximum = maximum
 	return api
