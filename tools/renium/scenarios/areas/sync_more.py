@@ -654,7 +654,9 @@ def studio_deletion_is_synced_not_resurrected(ctx: Context):
     ctx.rbx("lon", "--wait", "60", timeout=200)
     ctx.expect(ctx.luau('return workspace.Props:FindFirstChild("Sign") == nil') is True, "Sign not resurrected")
     ctx.rbx("lof")
-    _studio_edit(ctx, "workspace.Props:FindFirstChild('Crate', true):Destroy()")
+    # The last one: a Crate that comes back after this row stands behind the other,
+    # and later rows take the first for `editor:2`.
+    _studio_edit(ctx, "local last for _, c in workspace.Props:GetChildren() do if c.Name == 'Crate' then last = c end end last:Destroy()")
     started = ctx.rbx("lon", "--wait", "60", timeout=200)
     ctx.expect(started.pointer("/daemon/resolutionRequired") is not True, f"offline deletion: {started.json}")
     ctx.expect(_count(ctx, "workspace.Props") == 1, "one Crate left in Studio")

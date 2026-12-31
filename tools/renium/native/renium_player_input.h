@@ -1,5 +1,7 @@
 #pragma once
 
+#include <mutex>
+
 #ifdef _WIN32
 #include "renium_panels_windows.h"
 #else
@@ -11,6 +13,7 @@
 // its window comes to the game, and again with each key that is pressed there.
 // Here it does so only for somebody who plays in that window: a key that
 // Renium presses reaches the game all the same.
+// Each connection of a Studio asks for this, on a thread of its own.
 namespace renium_player_input
 {
 #if defined(_M_X64) || defined(__arm64__)
@@ -45,6 +48,8 @@ static void onTell(void* service, const void* property)
 
 static bool install()
 {
+    static std::mutex turn;
+    const std::lock_guard<std::mutex> lock(turn);
     static bool installed = false;
     if (installed)
         return true;
