@@ -1079,11 +1079,14 @@ struct Paired<'a> {
     /// Read only where a script is gone, as nothing else is compared.
     texts: Vec<Vec<u8>>,
     file_of: Vec<Option<usize>>,
+    /// Whether the store of each script is gone.
+    is_away: Vec<bool>,
     taken: Vec<bool>,
 }
 
 impl<'a> Paired<'a> {
-    fn new(scripts: &'a [Script], files: &'a [NewFile]) -> Result<Self> {
+    fn new(scripts: &'a [Script], files: &'a [NewFile], away: &HashSet<String>) -> Result<Self> {
+        let is_away = |script: &Script| away.contains(&script.at[0]);
         let compared = files.par_iter().filter(|_| !scripts.is_empty());
         Ok(Self {
             scripts,
@@ -1092,6 +1095,7 @@ impl<'a> Paired<'a> {
                 .map(|file| fs::read(&file.path))
                 .collect::<io::Result<_>>()?,
             file_of: vec![None; scripts.len()],
+            is_away: scripts.iter().map(is_away).collect(),
             taken: vec![false; files.len()],
         })
     }
@@ -1144,6 +1148,7 @@ impl<'a> Paired<'a> {
         let same =
             scripts.filter_map(|(script, gone)| Some((script, by_digest.get(&gone.digest)?)));
         let same = same.collect::<Vec<_>>();
+        self.likest(self.of_no_known_text(&same).into_iter());
         self.likest(self.edited_beside_copies(&same).into_iter());
         let mut holders = HashMap::<usize, usize>::new();
         for file in same.iter().flat_map(|(_, files)| files.iter()) {
@@ -1166,6 +1171,34 @@ impl<'a> Paired<'a> {
             let scored = files.iter().map(|file| (score(*file), script, *file));
             scored.collect::<Vec<_>>()
         }));
+    }
+
+    /// The scripts whose text no sync tells, each with the one of the `same`
+    /// files that stands more like it than like each script of that text: a copy
+    /// that went along with its folder.
+    fn of_no_known_text(&self, same: &[(usize, &Vec<usize>)]) -> Vec<(usize, usize, usize)> {
+        let unknown = (self.scripts.iter().enumerate())
+            .filter(|(_, script)| script.digest.is_empty())
+            .collect::<Vec<_>>();
+        if unknown.is_empty() {
+            return Vec::new();
+        }
+        let ends = |script: &Script, file: usize| same_ends(&script.at, &self.files[file].at).0;
+        let mut nearest = HashMap::<usize, usize>::new();
+        for (script, files) in same {
+            for file in files.iter() {
+                let near = nearest.entry(*file).or_default();
+                *near = (*near).max(ends(&self.scripts[*script], *file));
+            }
+        }
+        let nearer = nearest.into_iter().flat_map(|(file, near)| {
+            let unknown = unknown.iter();
+            unknown.filter_map(move |(at, script)| {
+                let own = ends(script, file);
+                (own > near).then_some((own, *at, file))
+            })
+        });
+        nearer.collect()
     }
 
     /// Of the scripts whose old text the `same` files hold under other names
@@ -1230,7 +1263,10 @@ impl<'a> Paired<'a> {
         let mut along = Vec::new();
         for (script, gone) in self.scripts.iter().enumerate() {
             for (from, to) in &folders {
+                // One whose store is gone may have gone with that, not with
+                // what it held.
                 if let Some(below) = gone.at.strip_prefix(*from)
+                    && !(below.is_empty() && self.is_away[script])
                     && let Some(file) = by_place.get(&place_key(&[*to, below].concat()))
                 {
                     along.push((script, *file));
@@ -1615,6 +1651,11 @@ impl Stores<'_> {
         // A script file where the store has a folder, as a move of what is
         // below it made one: that becomes the script.
         let mut over_folders = Vec::new();
+        // A store that gets a new file may lack those of the last sync: Git can
+        // bring it back from before them.
+        let grown = (on_disk.iter()).filter(|path| !self.is_synced(path));
+        let grown = grown.filter_map(|path| Some(self.folders.place(path)?.swap_remove(0)));
+        let grown = grown.collect::<HashSet<_>>();
         for path in on_disk {
             let Some(at) = self.folders.place(path) else {
                 continue;
@@ -1626,7 +1667,7 @@ impl Stores<'_> {
             if self.away.contains(&at[0]) && (synced || synced_as()) {
                 continue;
             }
-            if synced && !edited.contains(&at[0]) {
+            if synced && !edited.contains(&at[0]) && !grown.contains(&at[0]) {
                 places.insert(key, path);
                 continue;
             }
@@ -1826,7 +1867,7 @@ impl Stores<'_> {
         files: &'a [NewFile],
         bridge: Option<&BridgeServer>,
     ) -> Result<Paired<'a>> {
-        let mut paired = Paired::new(scripts, files)?;
+        let mut paired = Paired::new(scripts, files, &self.away)?;
         paired.by_same_text();
         paired.by_folder();
         let (left, new) = paired.left();
@@ -1982,49 +2023,9 @@ impl Stores<'_> {
         Ok(())
     }
 
-    /// The scripts that hold one of the `new` files and that no store has, the
-    /// outer ones first: Git can bring a store back from before them.
-    fn scripts_above(&mut self, new: &[NewFile]) -> Result<Vec<NewFile>> {
-        if new.is_empty() {
-            return Ok(Vec::new());
-        }
-        let known = new.iter().map(|file| &file.path).collect::<HashSet<_>>();
-        let folders = new.iter().flat_map(|file| file.path.ancestors().skip(1));
-        let folders = folders.collect::<HashSet<_>>();
-        // Its file is `init` in the folder or has the folder's name beside it.
-        let is_named = |path: &Path| {
-            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-                return false;
-            };
-            let name = name.to_string_lossy();
-            let beside = |(at, _): (usize, &str)| folders.contains(&*parent.join(&name[..at]));
-            folders.contains(parent)
-                && (name.starts_with("init.") || name.match_indices('.').any(beside))
-        };
-        let holds = |path: &&PathBuf| {
-            is_named(path) && !known.contains(path) && {
-                let inner = script_file_form(path, true);
-                let folder = inner.as_deref().unwrap_or(path).parent();
-                folder.is_some_and(|folder| folders.contains(folder))
-            }
-        };
-        let above = self.on_disk.iter().filter(holds).cloned();
-        let mut scripts = Vec::new();
-        for path in above.collect::<Vec<_>>() {
-            if let Some(at) = self.folders.place(&path)
-                && self.store(&at[0])?.at(&at).is_none()
-            {
-                scripts.push(NewFile { path, at });
-            }
-        }
-        scripts.sort_by_key(|file| file.at.len());
-        Ok(scripts)
-    }
-
     fn add_and_remove(&mut self, new: &[NewFile], gone: &[Script]) -> Result<()> {
         let mut services = BTreeMap::<String, (Vec<&NewFile>, Vec<String>)>::new();
-        let above = self.scripts_above(new)?;
-        for file in above.iter().chain(new) {
+        for file in new {
             services.entry(file.at[0].clone()).or_default().0.push(file);
         }
         for (service, gone) in self.rows_of(gone)? {
@@ -2032,7 +2033,8 @@ impl Stores<'_> {
             services.entry(service).or_default().1.extend(ids);
         }
         self.remove_with_references(&services)?;
-        for (service, (files, gone)) in services {
+        for (service, (mut files, gone)) in services {
+            files.sort_by_key(|file| file.at.len());
             let store = self.folders.store(&service);
             if !store.is_file() {
                 continue;
@@ -2051,8 +2053,19 @@ impl Stores<'_> {
             }
             self.restore(&mut document, &service, &files)?;
             let mut index = EditorDocumentIndex::new(&document);
-            self.last(&service)?;
-            let (last, folder) = (&self.last[&service].rows, &self.folders.named[&service]);
+            // Another store may have what went there from this place.
+            for other in self.folders.list().iter().filter(|_| !files.is_empty()) {
+                if self.away.contains(other) || *other == service {
+                    self.last(other)?;
+                } else {
+                    self.store(other)?;
+                }
+            }
+            let is_known = |id: &str| {
+                let mut stores = self.last.values().chain(self.read.values());
+                stores.any(|store| store.rows.contains_key(id))
+            };
+            let folder = &self.folders.named[&service];
             let specs = (files.iter())
                 .filter_map(|file| {
                     infer_editor_source_path_spec_in_service(folder, &service, &file.path)
@@ -2065,12 +2078,7 @@ impl Stores<'_> {
                     let rows = specs[at..].iter().filter_map(held).collect::<Vec<_>>();
                     values.materialize(&mut document, &rows)?;
                 }
-                ensure_editor_source_target_with_index(
-                    &mut document,
-                    spec,
-                    &|id| last.contains_key(id),
-                    &mut index,
-                )?;
+                ensure_editor_source_target_with_index(&mut document, spec, &is_known, &mut index)?;
             }
             let bytes = values.encode_restructured(&document)?;
             apply_file_mutations(&BTreeMap::from([(store, bytes)]), &[])?;
@@ -2299,10 +2307,11 @@ impl Stores<'_> {
         let spelled = |file: &Path| path_key(file).to_lowercase();
         let known = self.followed.iter().map(|script| spelled(&script.file));
         let known = known.collect::<HashSet<_>>();
+        let mut came = Vec::new();
         for file in serde_json::from_value::<Vec<PathBuf>>(done.result["changedPaths"].clone())? {
             let is_script = is_source_path(&file);
             if is_script {
-                self.on_disk.push(file.clone());
+                came.push(file.clone());
             }
             let is_sent = is_script || config::is_described_json(&file);
             let folder =
@@ -2317,6 +2326,18 @@ impl Stores<'_> {
                 });
             }
         }
+        // A new file that went along with its folder is looked at again.
+        let went = (self.on_disk.iter())
+            .filter(|path| !came.is_empty() && !self.is_synced(path) && !path.exists());
+        for file in went.cloned().collect::<Vec<_>>() {
+            let Some(at) = self.folders.place(&file) else {
+                continue;
+            };
+            if self.store(&at[0])?.at(&at).is_none() {
+                return Err(FileIsBack(file).into());
+            }
+        }
+        self.on_disk.extend(came);
         Ok(())
     }
 

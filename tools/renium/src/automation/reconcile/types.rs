@@ -3108,7 +3108,11 @@ pub(crate) struct SnapshotSides<'a> {
     pub(crate) aligned: Option<&'a ProjectSnapshot>,
     /// The stores the files lost, which `editor` has as `with_lost_stores`.
     pub(crate) lost: &'a [PathBuf],
+    /// The store of a service that is no part of the merge, as it stands after.
+    pub(crate) beside: Option<&'a StoreBeside<'a>>,
 }
+
+pub(crate) type StoreBeside<'a> = dyn Fn(&str) -> Result<Option<FileBytes>> + Sync + 'a;
 
 impl PairRecord {
     pub(crate) fn note_setup(&mut self, setup: &PairSetup) {

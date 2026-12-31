@@ -2964,6 +2964,41 @@ impl StoreState {
             .collect()
     }
 
+    /// Those of the `folders` after the batch that only a number (`Name_2`)
+    /// gives another place: the batch neither moved nor renamed them or what
+    /// they are in.
+    fn numbered_anew<'a>(
+        &'a self,
+        before: &SourcePathsBefore,
+        folders: HashMap<usize, &'a Path>,
+    ) -> Vec<(&'a str, &'a Path)> {
+        let instances = &self.document.instances;
+        let mut went = (folders.into_iter())
+            .map(|(row, to)| (row, instances[row].settings_id.as_str(), to))
+            .filter(|(_, id, to)| before.folders.get(*id).is_some_and(|from| from != to))
+            .collect::<Vec<_>>();
+        if went.is_empty() {
+            return Vec::new();
+        }
+        let was = &self.before.instances;
+        let rows = was.iter().map(|instance| instance.settings_id.as_str());
+        let rows = rows.zip(was).collect::<HashMap<_, _>>();
+        let above = |of: &[SettingsBytecodeInstance], instance: &SettingsBytecodeInstance| {
+            Some(of[instance.parent_index?].settings_id.clone())
+        };
+        let stayed = |row: &usize| {
+            let instance = &instances[*row];
+            (rows.get(instance.settings_id.as_str())).is_some_and(|old| {
+                old.name == instance.name && above(was, old) == above(instances, instance)
+            })
+        };
+        went.retain(|(row, ..)| {
+            std::iter::successors(Some(*row), |row| instances[*row].parent_index)
+                .all(|row| stayed(&row))
+        });
+        went.into_iter().map(|(_, id, to)| (id, to)).collect()
+    }
+
     /// Takes out of a batch's mutations each move to a place where a file stands
     /// that does not go itself, in either form of a script's file: that is the
     /// instance's already, and the one it left another script's, which keeps
@@ -2983,6 +3018,7 @@ impl StoreState {
         });
         let mut moves = moves.collect::<HashMap<_, _>>();
         let left = moves.values().map(|(was, _)| spelled(was));
+        let left = left.chain(removals.iter().map(|path| spelled(path)));
         let left = left.collect::<HashSet<_>>();
         let stands = |path: &Path| !left.contains(&spelled(path)) && path.is_file();
         let mut stay = (moves.iter())
@@ -3050,6 +3086,11 @@ impl StoreState {
             }
             if let Some(back) = there.pop() {
                 return Err(FileIsBack(back).into());
+            }
+            let folders = source_folders_by_index(&self.document, &after);
+            let numbered = self.numbered_anew(&sources, folders);
+            if !numbered.is_empty() {
+                sources.collect_new_script_moves(numbered, &mut writes, &mut removals)?;
             }
             self.leave_files_in_place(&sources, &after, &mut writes, &mut removals);
         }

@@ -10811,12 +10811,12 @@ pub(crate) fn align_equivalent_values(
 }
 
 /// A property of the files that names an instance by another path than the last
-/// sync or Studio, which have the `others`.
+/// sync or Studio, which have the `others`: each side's where it differs.
 pub(crate) struct NamedOtherwise {
     pub(crate) settings_id: String,
     pub(crate) property: String,
     pub(crate) held: Value,
-    pub(crate) others: Vec<Value>,
+    pub(crate) others: Vec<Option<Value>>,
 }
 
 fn reference_path(value: &Value) -> Option<[Option<&Value>; 2]> {
@@ -10839,15 +10839,14 @@ pub(crate) fn named_otherwise(
             let Some(path @ [Some(_), _]) = reference_path(held) else {
                 continue;
             };
-            let there = others
-                .iter()
-                .zip(&rows)
-                .filter_map(|(other, rows)| other.instances[rows[row]?].properties.get(property));
-            let there = there.filter(
-                |other| matches!(reference_path(other), Some(there @ [Some(_), _]) if there != path),
-            );
-            let others = there.cloned().collect::<Vec<_>>();
-            if !others.is_empty() {
+            let there = others.iter().zip(&rows).map(|(other, rows)| {
+                let other = other.instances[rows[row]?].properties.get(property);
+                other.filter(
+                    |other| matches!(reference_path(other), Some(there @ [Some(_), _]) if there != path),
+                )
+            });
+            let others = there.map(Option::<&Value>::cloned).collect::<Vec<_>>();
+            if others.iter().any(Option::is_some) {
                 named.push(NamedOtherwise {
                     settings_id: instance.settings_id.clone(),
                     property: property.clone(),

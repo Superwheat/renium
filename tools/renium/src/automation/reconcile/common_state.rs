@@ -3536,14 +3536,16 @@ pub(super) fn with_what_may_have_moved(
 
 /// Merges what the `project` files and Studio changed since the last sync
 /// under `scope`. `apart` has the stores of either whose same-named siblings
-/// Studio may have in another order. What is `lost` says nothing. `None` where
-/// neither side can be kept without the other.
+/// Studio may have in another order. What is `lost` says nothing. The stores out
+/// of the scope stand `beside` it. `None` where neither side can be kept without
+/// the other.
 pub(crate) fn pulled_edits(
     last_sync: &SyncedFiles,
     scope: &ScopeSet,
     (mut project, studio): (ProjectSnapshot, &ProjectSnapshot),
     apart: [&ProjectSnapshot; 2],
     lost: &dyn Fn(&Path) -> bool,
+    beside: &StoreBeside<'_>,
 ) -> Result<Option<PulledEdits>> {
     let unlike =
         |project: &ProjectSnapshot| (project.unlike(studio).cloned()).collect::<HashSet<_>>();
@@ -3597,6 +3599,7 @@ pub(crate) fn pulled_edits(
         paired: None,
         aligned: None,
         lost: &[],
+        beside: Some(beside),
     };
     let (mut files, open, changes) = merge_snapshot_sides(
         &sides,
@@ -3822,6 +3825,13 @@ fn without_own_changes(stores: [&Vec<u8>; 3], removed: &HashSet<String>) -> Resu
     own.retain(|id| had.get(id).is_none());
     own.extend(fell);
     own.extend(removed.iter().cloned());
+    // One to be decided would fall with what held it, which may be gone from
+    // both sides.
+    let is = files.rows()?;
+    for id in removed {
+        let above = std::iter::successors(had.parent(id), |above| had.parent(above));
+        own.extend(above.filter(|above| is.get(above).is_none()).cloned());
+    }
     with_change(&base, [&own_beside, &files], (None, &own))
 }
 

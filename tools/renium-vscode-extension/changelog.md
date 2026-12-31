@@ -92,6 +92,17 @@
 - `rbx bs StarterPlayer .` sets the service itself again, and `--null` takes a `Position`, an `Orientation` or a `ClockTime` back to its default. Both were refused.
 - After `rbx bep`, the first `rbx lon` no longer brings back a script whose file you deleted, in a service that has no store file.
 - In a service without a store file, `rbx ps` no longer removes a script from Studio when you put a first script below it.
+- When Git brought back a store from before a script, a new script file beside it no longer makes the next `rbx lon` or `rbx ps` take that script out of Studio.
+- A script you moved to another service no longer comes back at its old place too, when Studio had deleted the folder it was in, `rbx pl -s` ran, and Studio opened an older save of the place.
+- An instance you removed in the files is asked about when Studio had moved and changed it and then deleted the folder it came from. After an `rbx pl`, the next `rbx lon` brought it back without asking.
+- A script that `rbx pl` took into the files beside a conflict, and that you then deleted, no longer comes back when Studio opens the save of the place that has it.
+- When a folder was copied and moved out of a script, and Git took that script's store away, `rbx pl` brings the script back. Its text was gone from the files, and the next `rbx ps` removed it in Studio.
+- A copy you made of a script keeps its file when you then delete the original, rename the folder they are in, and Studio opens an older save of the place. The next `rbx ps` or `rbx lon` took the copy for the original, and its name or its file could go.
+- When you moved a script to another service and put a copy in its old place, and Studio opened an older save, a reference added in Studio after an `rbx pl` leads to the script you moved, not to the copy.
+- When Git brings back a store file whose references name a target by an old place, and the files have moved that target since, `rbx lon` and `rbx pl` lead them to where it is now. They kept the old place, and after Studio was closed and opened again the next sync could empty them.
+- When two folders have the same name, you rename or delete the first and rename or add a script in the second, `rbx lon` and `rbx ps` no longer make a third folder with a copy of that script.
+- A script you moved away and then put back at its first place, while the store file it had come to was gone, no longer takes its attributes away in Studio. A new script file there no longer gets the id of the script you had moved.
+- A reference you add in Studio leads to its target when the files have moved what holds it to the service of that target and renamed the target. The files kept the old name, which led to nothing.
 - When Git took a store away while something its references name was renamed, `rbx pl` now gives those references the new path. Before, they kept the old one, and a later pull changed the store without anybody's edit.
 - The check after a push now also finds a value that Studio did not take in one of several instances with the same name and the same content.
 - A conflict you decided for the files stays decided when Studio opens an older save of the place. What the decision had removed came back or was asked again, and what it had kept could go from the files.
