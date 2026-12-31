@@ -456,7 +456,7 @@ pub(crate) fn name_children<'a>(
     let mut has_dots = false;
     for (name, class) in children {
         let stem = unique_child_stem(name, class, &mut used, &mut next);
-        has_dots |= stem.contains('.');
+        has_dots |= stem.contains('.') && is_lua_source_class(class);
         stems.push((name, stem));
     }
     let mut apart = HashMap::new();
@@ -487,7 +487,9 @@ pub(crate) fn child_files(
 ) -> Vec<(usize, String, usize, Option<PathBuf>)> {
     let (stems, share_names) = child_stems(document, child_indices);
     let mut named = HashMap::new();
-    let has_dots = || stems.iter().any(|(_, stem, _)| stem.contains('.'));
+    // The folder of a package has the dots of its version.
+    let is_script = |row: usize| is_lua_source_class(&document.instances[row].class_name);
+    let has_dots = || (stems.iter()).any(|(row, stem, _)| stem.contains('.') && is_script(*row));
     if naming.apart && (share_names || has_dots()) {
         let names = (stems.iter())
             .map(|(row, stem, _)| (document.instances[*row].name.as_str(), stem.as_str()))
