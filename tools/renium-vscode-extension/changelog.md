@@ -33,6 +33,7 @@
 - A test window no longer loads Studio's own panels when the mouse only moves over it or it comes to the front, which could make the game stand still for half a second in the middle of a measurement.
 - `rbx sc --no-ui` no longer waits for the images of an interface that it does not show.
 - A film of a client ends with its Play, and `rbx rs` starts a new one without `rbx re` before it (was refused with "Recording conflict").
+- `rbx ai` waits longer for Roblox on a bad connection, up to 13 seconds instead of 6, and says plainly when no answer came.
 - **Push of single files that rebuilds an instance:** when `rbx ps FILE`, or the push after Studio opens an older save, rebuilds a union with another shape or an instance with another class, references to it from other services now lead to the new one instead of nowhere.
 - **Script moved out of a service whose store file is gone:** it stays the same instance with its attributes, and references to it lead to its new place. `rbx ps` and `rbx lon` made a second one and removed the first when the store file came back.
 - **Instance deleted in Studio but edited in the files, with a renamed reference target:** `rbx pl` keeps the instance with a reference to the target's new name instead of the old one, which a place built from the files could not find.
