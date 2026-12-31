@@ -515,9 +515,10 @@ function BridgePluginRuntime.start(context)
 		return settings():GetService("NetworkSettings")
 	end)
 	local lentLevel = SETTINGS_PREFIX .. "lentLevel"
-	if RunService:IsEdit() and plugin:GetSetting(lentLevel) then
+	if RunService:IsEdit() and plugin:GetSetting(lentLevel) == true then
 		plugin:SetSetting(lentLevel, nil)
 	end
+	local RuntimeApi
 	local renderQuality = requireChildModule("BridgeRenderQuality").create(function()
 		return settings():GetService("RenderSettings")
 	end, function()
@@ -531,6 +532,9 @@ function BridgePluginRuntime.start(context)
 		write = function(value)
 			plugin:SetSetting(lentLevel, value)
 		end,
+		inTest = function()
+			return RuntimeApi.isPlayModeRunning()
+		end,
 	})
 	local BridgePerformance = requireChildModule("BridgePerformance")
 	local BridgePace = requireChildModule("BridgePace")
@@ -542,7 +546,7 @@ function BridgePluginRuntime.start(context)
 	if RunService:IsEdit() then
 		Config.studioChanges.watchChanges()
 	end
-	local RuntimeApi = requireChildModule("BridgeRuntimeApi").create(plugin, {
+	RuntimeApi = requireChildModule("BridgeRuntimeApi").create(plugin, {
 		changedAt = Config.studioChanges.changedAt,
 		undoStep = Config.studioChanges.undoStep,
 		networkSimulation = networkSimulation,

@@ -8,7 +8,8 @@ local properties = {
 -- RenderSettings are Studio-wide and persist when the Edit window closes, so
 -- every override is remembered for restore and undone when the plugin unloads.
 -- `frames` has what fires before and after the player of a test draws one, and
--- `mark` keeps for Edit that a test had a level lent.
+-- `mark` keeps the own level of a test that has another lent, true for an
+-- automatic one, where both the test and Edit see it.
 function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frames, mark)
 	local baseline = {}
 	local written = {}
@@ -37,6 +38,8 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 			result.play = lent.level or lent.own.Value
 		elseif coming then
 			result.play = coming
+		elseif type(mark.read()) == "number" then
+			result.play = mark.read()
 		end
 		return result
 	end
@@ -45,8 +48,8 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 		return if level < 3 then 1 elseif level < 6 then 2 else level // 2
 	end
 
-	local function markOwn()
-		mark.write(lent.own.Value == 0 or lent.own.Value)
+	local function markOwn(value)
+		mark.write(value == 0 or value)
 	end
 
 	-- Draws a test at `level`, or at Studio's own without one. Studio copies a
@@ -59,21 +62,31 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 			local loan = { own = service.QualityLevel }
 			lent = loan
 			frames.before:Connect(function()
-				local found, own = service.QualityLevel, loan.own.Value
-				local step = stepOf(found.Value)
-				local differs = own ~= 0 and step ~= stepOf(own) and step ~= stepOf(loan.level or own)
+				local kept = mark.read()
 				-- Without the mark Edit has taken over.
-				if differs and mark.read() then
-					loan.own = found
-					markOwn()
+				loan.ended = not kept and loan.own.Value ~= 0
+				if loan.ended then
+					return
 				end
+				local own = if type(kept) == "number" then kept else 0
+				local found = service.QualityLevel.Value
+				local step = stepOf(found)
+				if own ~= 0 and step ~= stepOf(own) and step ~= stepOf(loan.level or own) then
+					own = found
+					markOwn(own)
+				end
+				loan.own = levelsByValue[own]
 				service.QualityLevel = levelsByValue[loan.level] or loan.own
 			end)
 			frames.after:Connect(function()
-				service.QualityLevel = loan.own
+				if not loan.ended then
+					service.QualityLevel = loan.own
+				end
 			end)
+			markOwn(loan.own.Value)
+		elseif not mark.read() and not lent.ended then
+			markOwn(lent.own.Value)
 		end
-		markOwn()
 		lent.level = if level ~= lent.own.Value then level else nil
 		if not lent.level then
 			service.QualityLevel = lent.own
@@ -115,7 +128,9 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 				return
 			end
 			coming = nil
-			if not leaving and value ~= 0 and value ~= service.QualityLevel.Value and isSaved(value) then
+			if mark.read() and mark.inTest() then
+				markOwn(value)
+			elseif not leaving and value ~= 0 and value ~= service.QualityLevel.Value and isSaved(value) then
 				comeBy(service, value)
 				return
 			end
@@ -162,6 +177,7 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 			count += 1
 		end
 		assert(if action == "set" then count > 0 else count == 0, "Only set accepts values; set needs at least one value")
+		api.comeBack()
 		local service = getSettings()
 		local before = read(service)
 		if action == "restore" then
@@ -244,7 +260,9 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 		end
 		local levels = read(getSettings())
 		if levels.play == 0 and (levels.game or 0) == 0 then
-			mark.write(nil)
+			if not lent then
+				mark.write(nil)
+			end
 			return false
 		end
 		return true
@@ -268,7 +286,7 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 			levels[name] = if name ~= "QualityLevel" then service[name]
 				elseif lent then lent.own
 				elseif api.isLeft() then levelsByValue[0]
-				else levelsByValue[coming] or service[name]
+				else levelsByValue[read(service).play]
 		end
 		return function()
 			for name, level in levels do
@@ -305,7 +323,7 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 	-- drawn, and would put it in the place of its own.
 	function api.comeBack()
 		local own = mark.read()
-		if type(own) == "number" then
+		if type(own) == "number" and not mark.inTest() then
 			mark.write(nil)
 			comeBy(getSettings(), own)
 		end

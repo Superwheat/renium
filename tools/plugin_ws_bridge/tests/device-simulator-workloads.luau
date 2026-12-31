@@ -230,6 +230,9 @@ local function quality(frames)
 		write = function(value)
 			lentMark = value
 		end,
+		inTest = function()
+			return frames ~= nil or playRunning
+		end,
 	})
 end
 
@@ -750,8 +753,18 @@ do
 	begin()
 	same(levelAt(over), 3, "the level between two frames where Studio kept the one beside it")
 	savedLevel = 2
-	begin()
+	playRunning = true
 	local studio = quality()
+	same(studio.handle({}).settings.play, 3, "Studio's own level, asked in Edit while a test has another")
+	studio.handle({ action = "set", values = { play = 4 } })
+	advance(0.4)
+	begin()
+	same(levelAt(over), 4, "Studio's own level, set in Edit while a test has another beside it")
+	studio.handle({ action = "set", values = { play = 3 } })
+	begin()
+	studio.comeBack()
+	same(levelAt(over), 3, "Studio's own level while the test still runs")
+	playRunning = false
 	studio.comeBack()
 	same(studio.handle({}).settings.play, 3, "the level that Studio has after the test")
 	advance(0.4)
