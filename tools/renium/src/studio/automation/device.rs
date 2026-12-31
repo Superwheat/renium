@@ -161,7 +161,8 @@ fn play_clients(bridge: &BridgeServer, edit: &str, player: Option<&str>) -> Resu
     Ok(clients)
 }
 
-fn each_client(
+/// The answer of each of these clients, all asked at once.
+pub(super) fn each_client(
     bridge: &BridgeServer,
     clients: &[Value],
     ask: impl Fn(&str) -> Result<Value> + Sync,

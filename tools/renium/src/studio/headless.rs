@@ -380,8 +380,19 @@ enum Ready {
     },
 }
 
+/// The folder Headless Studio installs itself into.
+fn installed() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let folder = Path::new(&std::env::var_os("LOCALAPPDATA")?).join("Programs/Headless Studio");
+    #[cfg(target_os = "linux")]
+    let folder = super::renium::data()?.with_file_name("headless-studio");
+    #[cfg(target_os = "macos")]
+    let folder = Path::new(&std::env::var_os("HOME")?).join(".headless-studio");
+    Some(folder)
+}
+
 /// The program: the one the setting `studioHeadlessProgram` names, else the one
-/// beside this Renium, else that of Renium Studio.
+/// beside this Renium, else the installed one, else that of Renium Studio.
 pub(crate) fn program() -> Result<PathBuf> {
     if let Some(program) = crate::project::config::user_headless_program()? {
         ensure!(
@@ -394,12 +405,14 @@ pub(crate) fn program() -> Result<PathBuf> {
     let own = crate::system::files::resolved_current_executable()?;
     let folder = own.parent().context("Renium's own folder is unknown")?;
     ["", "renium-engine", "renium-engine/bin"]
+        .map(|within| folder.join(within))
         .into_iter()
-        .map(|within| folder.join(within).join(PROGRAM))
+        .chain(installed())
+        .map(|folder| folder.join(PROGRAM))
         .find(|program| program.is_file())
         .or_else(|| super::renium::installed(PROGRAM))
         .context(
-            "Studio without a window comes with Renium Studio, which is not installed here. Where its program lies elsewhere, name it with `rbx cfg set studioHeadlessProgram PATH`",
+            "Headless Studio is not installed here. https://github.com/Superwheat/headless-studio has it; where its program lies elsewhere, name it with `rbx cfg set studioHeadlessProgram PATH`",
         )
 }
 
@@ -1345,16 +1358,22 @@ impl Session {
         thread::spawn(move || self.call("prepare", mode, STATUS_LIMIT));
     }
 
+    /// Says that a test with a server of its own comes at once, so that all its
+    /// players load beside that. It refuses more than fit in the memory.
+    pub(crate) fn expect_players(&self, players: u32) -> Result<()> {
+        let test = json!({ "mode": "server", "clients": players });
+        self.call("prepare", test, STATUS_LIMIT).map(drop)
+    }
+
     /// Has the next test leave the copy of the place that it is to open in
     /// `folder`, and open it as it comes back: an ordinary Play in this engine,
-    /// or else a test with a server of its own.
-    pub(crate) fn expect_copy(&self, folder: &Path, plays_here: bool) -> Result<()> {
-        let mut copy = json!({ "testCopy": engine_path(folder) });
-        let mut takes = "testCopy";
-        if plays_here {
-            copy["mode"] = json!("solo");
-            takes = "soloTestCopy";
-        }
+    /// or else a test with a server of its own and `players`.
+    pub(crate) fn expect_copy(&self, folder: &Path, players: Option<u32>) -> Result<()> {
+        let (mut copy, takes) = match players {
+            Some(players) => (json!({ "mode": "server", "clients": players }), "testCopy"),
+            None => (json!({ "mode": "solo" }), "soloTestCopy"),
+        };
+        copy["testCopy"] = json!(engine_path(folder));
         let told = self.call("prepare", copy, STATUS_LIMIT)?;
         ensure!(
             told[takes] == true,
@@ -1545,7 +1564,12 @@ mod tests {
             }
             "adapter" => json!({ "result": { "name": "a card", "graphics_card": true } }),
             // As one whose ordinary Play does not take a copy.
-            "prepare" => json!({ "result": { "testCopy": true } }),
+            "prepare" if request["params"]["mode"] == "solo" => json!({ "result": {} }),
+            "prepare" => {
+                assert_eq!(request["params"]["mode"], "server");
+                assert_eq!(request["params"]["clients"], 9);
+                json!({ "result": { "testCopy": true } })
+            }
             "publish" => {
                 let asked = json!({ "live": false, "timeout": 60, "universeId": 5, "placeId": 6 });
                 assert_eq!(request["params"], asked);
@@ -1800,8 +1824,9 @@ mod tests {
         assert_eq!(windows(), (vec![pid], vec![]));
         assert!(!session.is_signed_out());
         assert_eq!(session.why_test_ended().as_deref(), Some("it took 9 GB"));
-        session.expect_copy(Path::new("/copy"), false).unwrap();
-        assert!(session.expect_copy(Path::new("/copy"), true).is_err());
+        session.expect_players(9).unwrap();
+        session.expect_copy(Path::new("/copy"), Some(9)).unwrap();
+        assert!(session.expect_copy(Path::new("/copy"), None).is_err());
         let signed_out = session.0.with_file_name("../signed-out");
         fs::write(&signed_out, "").unwrap();
         assert!(session.is_signed_out());

@@ -16,11 +16,11 @@ rbx ro                             # the place this project belongs to; --check 
 
 ## Renium Studio, with and without a window
 
-Renium Studio is Studio's own engine with another window, or without one, on Windows and Linux; on a Mac it has none. It does not come with Renium. Commands work on it as on Roblox Studio.
+Renium Studio is Studio's own engine with another window, on Windows and Linux. [Headless Studio](https://github.com/Superwheat/headless-studio) is that engine without a window, on a Mac too. Neither comes with Renium. Commands work on both as on Roblox Studio.
 
 ```powershell
 rbx cfg set studioProgram renium              # open places in Renium Studio; `roblox` for Roblox Studio
-rbx so Place.rbxl --headless                  # without a window; also on ro, play -s and test
+rbx so Place.rbxl --headless                  # in Headless Studio; also on ro, play -s and test
 rbx cfg set studioHeadless true               # always for this project; --scope user for every place
 rbx so Place.rbxl --headless=false            # with a window again
 ```
@@ -38,8 +38,9 @@ Without a window:
 - It keeps no undo history, so `ChangeHistoryService:Undo()` takes nothing back. `rbx rev` takes back pushes as always, and `rbx ps -s SERVICE --replace-studio` puts a service in Studio back to what the files have.
 - Commands of Studio's window (its menus, layout, publishing with Studio's login) say that there is none.
 - `rbx cfg set studioHeadlessTurns true` opens the further Studios of [`rbx turn --copy`](links.md) without a window, so more of them fit. `rbx perf` measures no frames there: `rbx turn NAME 5 WHY --copy --window` waits for one with a window.
-- `rbx` looks for `renium-headless` beside itself and in `renium-engine`; `rbx cfg set studioHeadlessProgram PATH` names another place.
-- On Linux its first start fetches Roblox Studio, which takes a few minutes. The user signs in once by starting `renium-studio` on that computer; that needs a display, and headless Studio then uses the same sign-in.
+- It installs without administrator rights, and `rbx` finds it there, beside `rbx` or in `renium-engine`; `rbx cfg set studioHeadlessProgram PATH` names another place.
+- The user signs in once with `renium-headless --sign-in` in a terminal, best through the browser: a code can sign the account out on other computers. On Windows and Linux a sign-in of Renium Studio serves as well.
+- Its first start fetches Roblox Studio where no installed one fits, which takes a few minutes.
 
 ## An agent in a container or on another computer
 

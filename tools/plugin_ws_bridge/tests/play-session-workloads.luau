@@ -44,6 +44,9 @@ local function studio(role)
 	local testService = {
 		ExecutePlayModeAsync = execute,
 		ExecuteMultiplayerTestAsync = execute,
+		AddPlayers = function(_, count)
+			table.insert(self.calls, `AddPlayers {count}`)
+		end,
 		EndTest = function()
 			table.insert(self.calls, "EndTest")
 			assert(self.endTestWorks, "EndTest: can only be called from the server DataModel")
@@ -268,5 +271,12 @@ do
 	edit.frame(6)
 	local stuck = edit.play({})
 	assert(not stuck.running and not stuck.executing and string.find(stuck.lastError, PREVIOUS, 1, true))
+end
+
+for count, calls in { [3] = "3", [10] = "5 5", [11] = string.rep("1 ", 10) .. "1", [48] = "8 8 8 8 8 8" } do
+	local server = studio("play-server")
+	assert(server.play({ addPlayers = count }).ok)
+	local asked = string.gsub(table.concat(server.calls, " "), "AddPlayers ", "")
+	assert(asked == calls, `{count} players join as {asked}`)
 end
 print("Play starts when Studio has ended the last test and leaves close callbacks alone")
