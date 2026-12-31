@@ -121,12 +121,16 @@ fn merge_sides_with_stores(
     decisions: ConflictDecisions,
     known_differences: Option<&HashSet<PathBuf>>,
 ) -> Result<(ProjectSnapshot, Vec<Conflict>, MergeChanges)> {
+    let found = match with_lost_stores(sides)? {
+        None => without_deleted_scripts(sides)?,
+        found => found,
+    };
     let Some(WithLostStores {
         baseline,
         files,
         lost,
         given,
-    }) = with_lost_stores(sides)?
+    }) = found
     else {
         return merge_sides_across(sides, decisions, known_differences);
     };
@@ -463,6 +467,73 @@ fn with_lost_stores<'a>(sides: &SnapshotSides<'a>) -> Result<Option<WithLostStor
         lost: if before_renium { Vec::new() } else { lost },
         given,
     }))
+}
+
+/// The files with the stores that still have scripts whose files are gone since
+/// the last sync, as those of a project that maps folders do, without these. One
+/// that holds something else stays, which `LostFiles` has the same way. A pull,
+/// which has a store `beside`, leaves them to the next push.
+fn without_deleted_scripts<'a>(sides: &SnapshotSides<'a>) -> Result<Option<WithLostStores<'a>>> {
+    let Some(baseline) = sides.baseline.filter(|_| sides.beside.is_none()) else {
+        return Ok(None);
+    };
+    let files = &sides.editor.entries;
+    let gone = (baseline.entries.iter())
+        .filter(|(path, text)| {
+            is_source_path(path) && !files.contains_key(*path) && !is_lost_text(text)
+        })
+        .map(|(path, _)| path)
+        .filter(|path| !other_file_form(path).is_some_and(|other| files.contains_key(&other)))
+        .collect::<HashSet<_>>();
+    if gone.is_empty() {
+        return Ok(None);
+    }
+    let mut found = None;
+    for (path, store) in files.iter().filter(|(path, _)| is_store_path(path)) {
+        let there = sides.studio.entries.get(path);
+        if there.is_none_or(|there| there == store) || !baseline.entries.contains_key(path) {
+            continue;
+        }
+        let folder = script_folder_in_project(path)?;
+        if !gone.iter().any(|file| file.starts_with(&folder)) {
+            continue;
+        }
+        let scripts = scripts_document(Some(store))?;
+        let instances = &scripts.instances;
+        let mut goes = (source_paths_by_settings_index(&scripts, path)?
+            .iter()
+            .zip(instances))
+        .map(|(file, script)| {
+            file.as_ref().is_some_and(|file| gone.contains(file))
+                && !crate::editor::paths::has_own_text(script)
+        })
+        .collect::<Vec<_>>();
+        for row in 0..instances.len() {
+            let mut above = instances[row].parent_index.filter(|_| !goes[row]);
+            while let Some(row) = above {
+                goes[row] = false;
+                above = instances[row].parent_index;
+            }
+        }
+        let goes = (0..goes.len()).filter(|row| goes[*row]).collect::<Vec<_>>();
+        if goes.is_empty() {
+            continue;
+        }
+        let service = service_of(path).context("The store of a script names no service")?;
+        let (folder, _) = folder_of_scripts(path)?;
+        let mut document = settings_document(Some(store))?;
+        crate::editor::paths::remove_scripts_without_files(&mut document, &service, &folder, goes)?;
+        let found = found.get_or_insert_with(|| WithLostStores {
+            baseline: std::borrow::Cow::Borrowed(baseline),
+            files: sides.editor.clone(),
+            lost: Vec::new(),
+            given: HashSet::new(),
+        });
+        let store = SnapshotEntry::file(encode_settings_bytecode(&document)?);
+        found.files.entries.insert(path.clone(), store);
+        found.given.insert(path.clone());
+    }
+    Ok(found)
 }
 
 /// The most instances of stores that are merged at a time: a merge holds each
