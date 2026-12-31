@@ -8207,3 +8207,34 @@ fn what_is_below_a_script_moves_with_it_when_its_old_folder_is_renamed() -> Resu
     }
     Ok(())
 }
+
+/// Studio saved an edit of a script that the files had moved, and Git took it
+/// back after the sync.
+#[test]
+fn an_edit_taken_back_stays_gone_where_its_script_moved_before_the_save() -> Result<()> {
+    for command in ["lon", "ps"] {
+        let fixture = day_fixture()?;
+        let below = [
+            ("box", "Box", "Folder", "root"),
+            ("code", "Code", "ModuleScript", "root"),
+        ];
+        let mut day = day_of(&fixture, &below)?;
+        day.move_row("code", ["ReplicatedStorage", "ReplicatedStorage"], "box")?;
+        let edited = "return 'studio'\n";
+        let text = |day: &Day| day.studio.borrow().nodes["code"].source.clone();
+        (day.studio.borrow_mut().nodes.get_mut("code"))
+            .context("no script")?
+            .source = Some(edited.into());
+        day.save()?;
+        day.run_next("lon")?;
+        let file = day.root.join("src/ReplicatedStorage/Box/Code.luau");
+        assert_eq!(fs::read_to_string(&file)?, edited);
+        fs::write(&file, "return 'code'\n")?;
+        day.run_next("lon")?;
+        day.reopen()?;
+        day.run_next(command)?;
+        assert_eq!(fs::read_to_string(&file)?, "return 'code'\n", "{command}");
+        assert_eq!(text(&day).as_deref(), Some("return 'code'\n"), "{command}");
+    }
+    Ok(())
+}
