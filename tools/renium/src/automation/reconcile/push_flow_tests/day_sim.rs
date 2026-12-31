@@ -5831,6 +5831,53 @@ fn an_edit_pulled_beside_what_left_is_no_edit_of_studio_when_its_save_opens() ->
     Ok(())
 }
 
+#[test]
+fn a_reference_stays_where_another_decision_brings_its_target_back() -> Result<()> {
+    for kept in ["First", "Second"] {
+        let fixture = day_fixture()?;
+        let below = [
+            ("kit", "Kit", "Folder", "root"),
+            ("mark", "Mark", "Folder", "kit"),
+            ("first", "First", "ObjectValue", "root2"),
+            ("second", "Second", "ObjectValue", "root2"),
+        ];
+        let mut day = day_of(&fixture, &below)?;
+        day.run("lon")?;
+        let targets = [("first", "mark"), ("second", "mark")];
+        for (id, target) in targets {
+            (day.studio.borrow_mut().nodes.get_mut(id).unwrap()).value = Some(target.into());
+        }
+        day.edit_row(json!({"op": "remove", "service": "ReplicatedStorage", "path": "kit"}))?;
+        day.bridge.verified_full_pushes.lock_recover().clear();
+        let _lease = day.bridge.activate_request_lease(Arc::new(
+            crate::studio::bridge::BridgeRequestLease::new("push-fixture".into()),
+        ))?;
+        day.arm();
+        let setup = day.start(writing_pair())?;
+        let mut configuration = writing_pair();
+        for conflict in setup.conflicts.iter() {
+            let side = match conflict.detail.contains(&format!("/{kept}: ")) {
+                true => ConflictSide::Studio,
+                false => ConflictSide::Editor,
+            };
+            configuration.decisions.insert(conflict.id.clone(), side);
+        }
+        assert_eq!(configuration.decisions.len(), 2, "{:?}", setup.conflicts);
+        day.arm();
+        assert_eq!(day.start(configuration)?.error, None);
+        for (id, target) in targets {
+            let studio = day.studio.borrow();
+            assert_eq!(
+                studio.nodes[id].value.as_deref(),
+                Some(target),
+                "{kept}, {id}"
+            );
+        }
+        assert_eq!(day.unsettled()?, None, "{kept}");
+    }
+    Ok(())
+}
+
 /// A script moved in the files since, whose store Studio never saved with the
 /// edit before that.
 #[test]
@@ -8432,12 +8479,12 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 33] = [
+    const FAILED: [u64; 34] = [
         1910000050, 1910000131, 1690000017, 1680000304, 1680000104, 1670000153, 1640000007,
         1630000314, 1610000621, 1610000213, 1542000210, 1570000274, 1580000279, 1610000307,
         1610000338, 1610000437, 1610000521, 8700000556, 8700001562, 8700002282, 8700003568,
         8700003634, 8700004094, 8700004153, 8900000087, 8900000282, 8900000303, 8900000786,
-        8900000914, 1800050096, 1800030355, 1800080137, 1800060212,
+        8900000914, 1800050096, 1800030355, 1800080137, 1800060212, 1800100201,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))
