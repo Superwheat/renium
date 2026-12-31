@@ -5822,6 +5822,47 @@ fn an_edit_pulled_beside_what_left_is_no_edit_of_studio_when_its_save_opens() ->
     Ok(())
 }
 
+/// The files moved the target and made another instance where Studio has it.
+#[test]
+fn a_reference_stays_with_its_target_when_another_takes_the_place_of_that() -> Result<()> {
+    for command in ["ps", "lon"] {
+        for pulls in [false, true] {
+            let what = format!("{command}, {pulls}");
+            let fixture = day_fixture()?;
+            let below = [
+                ("kit", "Kit", "Folder", "root"),
+                ("part", "Part", "StringValue", "kit"),
+                ("grip", "Grip", "ModuleScript", "part"),
+                ("link", "Link", "ObjectValue", "root2"),
+            ];
+            let mut day = day_of(&fixture, &below)?;
+            (day.studio.borrow_mut().nodes.get_mut("link").unwrap()).value = Some("part".into());
+            day.run("lon")?;
+            let folder = day.root.join("src/ReplicatedStorage");
+            fs::rename(folder.join("Kit/Part"), folder.join("Moved"))?;
+            if pulls {
+                day.run("pl")?;
+            }
+            (day.studio.borrow_mut().nodes.get_mut("kit").unwrap()).name = "Box".into();
+            day.run("pl")?;
+            fs::create_dir_all(folder.join("Box/Part"))?;
+            fs::write(folder.join("Box/Part/New.luau"), "return 'new'\n")?;
+            day.run(command)?;
+            let studio = day.studio.borrow();
+            assert_eq!(studio.nodes["part"].name, "Moved", "{what}");
+            assert_eq!(
+                studio.nodes["link"].value.as_deref(),
+                Some("part"),
+                "{what}"
+            );
+            drop(studio);
+            let path = path_of_reference(&day, "Link")?;
+            assert_eq!(path, ["ReplicatedStorage", "Moved"], "{what}");
+        }
+    }
+    Ok(())
+}
+
 /// The files moved the script that holds the reference to another service.
 #[test]
 fn a_moved_script_refers_to_its_target_by_the_name_a_pull_takes() -> Result<()> {
@@ -8278,11 +8319,11 @@ fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
 /// place, so nothing but where they stand tells them apart.
 #[test]
 fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
-    const FAILED: [u64; 23] = [
+    const FAILED: [u64; 24] = [
         1910000418, 1900000536, 1680000480, 1670000253, 1660000451, 1660000052, 1660000181,
         1660000207, 1660000426, 1650000294, 1630000179, 1620000059, 1620000062, 1610000203,
         8600000457, 8600002152, 1540000567, 1540000163, 1550000351, 1560000067, 1560000534,
-        1560000671, 1550001706,
+        1560000671, 1550001706, 1800070056,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, true, false], log).map_err(|error| told(&error))

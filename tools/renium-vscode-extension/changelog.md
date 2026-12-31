@@ -71,6 +71,7 @@
 - **Script in a folder whose place a script takes on another Git branch:** after a switch between two such branches `rbx ps` and `rbx lon` made a second folder of that name in Studio and put the script there. It goes into the script that has the place now.
 - **Reference in files that were not sent yet, to an instance renamed in Studio:** `rbx pl` left the old name in them, so a place built from the files had the reference empty. It writes the new name now.
 - **New script in the folder of a removed one:** when the files removed a script or folder in which Studio had made something new, and got a new script in a folder of that name, deciding for Studio's side left two instances of that name, or the push stopped with an error. It stays one now, with what both sides made in it.
+- **Reference to an instance the files moved, whose old place another one takes:** when Studio had renamed a folder above it, `rbx ps` and `rbx lon` pointed the reference in Studio at the new instance there. It stays with the one that moved.
 
 ## 0.8.1 - 2026-12-31
 
