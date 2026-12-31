@@ -1105,7 +1105,12 @@ impl<'a> Day<'a> {
                 };
                 let outdated = (self.outdated.iter())
                     .any(|(holder, held)| *holder == row.settings_id && held == value);
-                if outdated && value.get("debugId") == there.get("debugId") {
+                // An earlier session gave the same instance another number.
+                let [held, stands] = [&*value, there].map(|side| {
+                    let id = side.get("debugId").and_then(Value::as_str);
+                    id.and_then(|id| id.split('#').next())
+                });
+                if outdated && held == stands {
                     value.clone_from(there);
                     found = true;
                 }
@@ -8412,13 +8417,14 @@ fn a_script_put_under_what_the_other_side_removed_goes_back_where_it_was() -> Re
 
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    const FAILED: [u64; 59] = [
+    const FAILED: [u64; 60] = [
         1930000392, 7400065, 1680000131, 1670000006, 1650000302, 95, 154, 186, 247, 318, 524, 587,
         894, 1136, 1429, 1983, 2068, 2841, 30249, 32023, 5000292, 6000119, 6000228, 6000538,
         6001484, 6001503, 996000210, 997100899, 1000000704, 1001000270, 1001000539, 1002000305,
         1002000701, 1003002896, 1006005260, 6000108, 6000324, 6000364, 6000443, 6000589, 7200486,
         7400162, 7400167, 7400332, 7800196, 7900406, 7900548, 8100485, 1006014513, 1203000072,
         8310189, 8310333, 8310887, 8311958, 7310117, 7600209, 8311217, 8313425, 1540000549,
+        1800110002,
     ];
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, [false; 4], log).map_err(|error| told(&error))
