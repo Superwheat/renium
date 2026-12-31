@@ -2232,11 +2232,12 @@ impl Stores<'_> {
     }
 
     /// The stores that have a script gone from another one too: that one came
-    /// back after the script had left it.
+    /// back after the script had left it. One gone from both stands in neither.
     fn standing(&mut self, gone: &[Script]) -> Result<HashMap<String, PathBuf>> {
         let of = gone.iter().filter(|script| !script.id.is_empty());
         let of = of.map(|script| (&script.id, self.gone_to(&script.at).swap_remove(0)));
         let mut left = of.collect::<Vec<_>>();
+        let goes = left.iter().cloned().collect::<HashSet<_>>();
         let mut standing = HashMap::new();
         for other in self.folders.list() {
             if left.is_empty() || self.away.contains(&other) {
@@ -2246,6 +2247,7 @@ impl Stores<'_> {
             let store = self.store(&other)?;
             left.retain(|(id, service)| {
                 let stands = *service != other
+                    && !goes.contains(&(*id, other.clone()))
                     && (store.rows.get(*id)).is_some_and(|row| store.is_script(*row));
                 if stands {
                     standing.insert((*id).clone(), file.clone());

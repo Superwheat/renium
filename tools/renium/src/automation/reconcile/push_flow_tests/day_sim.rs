@@ -5822,6 +5822,36 @@ fn an_edit_pulled_beside_what_left_is_no_edit_of_studio_when_its_save_opens() ->
     Ok(())
 }
 
+/// Git brought the store back that a script had left, and its file went.
+#[test]
+fn a_script_that_two_stores_have_goes_from_both_with_its_file() -> Result<()> {
+    for command in ["ps", "lon"] {
+        for pulls in [false, true] {
+            let what = format!("{command}, {pulls}");
+            let fixture = day_fixture()?;
+            let mut day = day_of(&fixture, &[("tool", "Tool", "ModuleScript", "root")])?;
+            day.run("lon")?;
+            let store = day.root.join(&day.scopes["ReplicatedStorage"][0]);
+            let before = fs::read(&store)?;
+            let there = day.root.join("src/ServerStorage");
+            fs::create_dir_all(&there)?;
+            fs::rename(
+                day.root.join("src/ReplicatedStorage/Tool.luau"),
+                there.join("Tool.luau"),
+            )?;
+            day.run("pl")?;
+            fs::write(&store, before)?;
+            if pulls {
+                day.run("pl ReplicatedStorage")?;
+            }
+            fs::remove_file(there.join("Tool.luau"))?;
+            day.run(command)?;
+            assert_eq!(day.stand()?, [const { BTreeSet::new() }; 2], "{what}");
+        }
+    }
+    Ok(())
+}
+
 /// The files moved the target and made another instance where Studio has it.
 #[test]
 fn a_reference_stays_with_its_target_when_another_takes_the_place_of_that() -> Result<()> {
@@ -8333,12 +8363,12 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 31] = [
+    const FAILED: [u64; 32] = [
         1910000050, 1910000131, 1690000017, 1680000304, 1680000104, 1670000153, 1640000007,
         1630000314, 1610000621, 1610000213, 1542000210, 1570000274, 1580000279, 1610000307,
         1610000338, 1610000437, 1610000521, 8700000556, 8700001562, 8700002282, 8700003568,
         8700003634, 8700004094, 8700004153, 8900000087, 8900000282, 8900000303, 8900000786,
-        8900000914, 1800050096, 1800030355,
+        8900000914, 1800050096, 1800030355, 1800080137,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))
