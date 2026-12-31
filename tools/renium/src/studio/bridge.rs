@@ -893,7 +893,9 @@ struct NativeConnectionPreparation {
 static LOOKUPS: (Mutex<BTreeSet<u32>>, Condvar) = (Mutex::new(BTreeSet::new()), Condvar::new());
 
 fn find_calls(pid: u32) {
-    LOOKUPS.0.lock_recover().insert(pid);
+    if !LOOKUPS.0.lock_recover().insert(pid) {
+        return;
+    }
     thread::spawn(move || {
         let _done = OnDrop::new(|| {
             LOOKUPS.0.lock_recover().remove(&pid);
