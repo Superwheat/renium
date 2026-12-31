@@ -392,7 +392,8 @@ fn installed() -> Option<PathBuf> {
 }
 
 /// The program: the one the setting `studioHeadlessProgram` names, else the one
-/// beside this Renium, else the installed one, else that of Renium Studio.
+/// beside this Renium, else the installed one, else that of Renium Studio, else
+/// the one on the PATH, where a package manager puts it.
 pub(crate) fn program() -> Result<PathBuf> {
     if let Some(program) = crate::project::config::user_headless_program()? {
         ensure!(
@@ -411,6 +412,7 @@ pub(crate) fn program() -> Result<PathBuf> {
         .map(|folder| folder.join(PROGRAM))
         .find(|program| program.is_file())
         .or_else(|| super::renium::installed(PROGRAM))
+        .or_else(|| crate::system::tools::which(PROGRAM).ok())
         .context(
             "Headless Studio is not installed here. https://github.com/Superwheat/headless-studio has it; where its program lies elsewhere, name it with `rbx cfg set studioHeadlessProgram PATH`",
         )

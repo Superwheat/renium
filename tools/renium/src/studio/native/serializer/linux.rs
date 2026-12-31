@@ -43,6 +43,7 @@ use crate::studio::native::field_batch::{NativeField, NativeFieldValue, NativePr
 use crate::studio::native::snapshot::{NativeSnapshot, temporary_output_path};
 use crate::studio::sound::{self, AudioPacket, TapState};
 use crate::system::LockRecover;
+use crate::system::files::{came_at, unless_gone};
 
 /// The Windows Renium, beside this one in the package.
 const PROGRAM: &str = "renium.exe";
@@ -333,11 +334,19 @@ fn place_program(folder: &Path) -> Result<()> {
         &crate::system::files::resolved_current_executable()?,
         crate::app::update::installer_core_root().as_deref(),
     )?;
+    place(&own, folder)
+}
+
+fn place(own: &Path, folder: &Path) -> Result<()> {
     let packaged =
-        fs::metadata(&own).with_context(|| format!("{} cannot be read", own.display()))?;
+        fs::metadata(own).with_context(|| format!("{} cannot be read", own.display()))?;
     let placed = folder.join(PROGRAM);
-    let stamp = |file: &fs::Metadata| Some((file.len(), file.modified().ok()?));
-    let is_placed = || fs::metadata(&placed).is_ok_and(|file| stamp(&file) == stamp(&packaged));
+    let made = came_at(&packaged)?;
+    let is_placed = || {
+        fs::metadata(&placed).is_ok_and(|file| {
+            file.len() == packaged.len() && file.modified().is_ok_and(|time| time == made)
+        })
+    };
     if is_placed() {
         return Ok(());
     }
@@ -350,11 +359,11 @@ fn place_program(folder: &Path) -> Result<()> {
             return Ok(());
         }
         let part = folder.join(format!("{PROGRAM}.part"));
-        fs::copy(&own, &part)?;
-        fs::File::options()
-            .append(true)
-            .open(&part)?
-            .set_modified(packaged.modified()?)?;
+        // A package may be read-only, and a copy made with its permissions is too.
+        unless_gone(fs::remove_file(&part))?;
+        let mut copy = fs::File::create_new(&part)?;
+        std::io::copy(&mut fs::File::open(own)?, &mut copy)?;
+        copy.set_modified(made)?;
         fs::rename(&part, &placed)
     };
     copy().with_context(|| format!("{} cannot be written", placed.display()))
@@ -1223,6 +1232,9 @@ controls! {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::UNIX_EPOCH;
+
     use super::*;
 
     #[test]
@@ -1247,5 +1259,38 @@ mod tests {
         fs::write(alone.join(PROGRAM), "").unwrap();
         let found = packaged_program(&own, Some(&installed)).unwrap();
         assert_eq!(found, alone.join(PROGRAM));
+    }
+
+    #[test]
+    fn a_read_only_program_of_the_nix_store_is_put_into_the_prefix() {
+        let root = crate::tests::support::temp_dir("nix-store");
+        let prefix = root.join("prefix");
+        fs::create_dir_all(&prefix).unwrap();
+        let packaged = |version: &str| {
+            let own = root.join(version);
+            fs::write(&own, version).unwrap();
+            let file = fs::File::options().append(true).open(&own).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(1))
+                .unwrap();
+            fs::set_permissions(&own, fs::Permissions::from_mode(0o444)).unwrap();
+            own
+        };
+        let placed = prefix.join(PROGRAM);
+        // What 0.8.1 left behind there.
+        let left = prefix.join(format!("{PROGRAM}.part"));
+        fs::copy(packaged("0.8.1"), &left).unwrap();
+
+        place(&packaged("0.8.2"), &prefix).unwrap();
+        assert_eq!(fs::read(&placed).unwrap(), b"0.8.2");
+        assert!(!left.exists());
+        let first = fs::metadata(&placed).unwrap();
+        assert_ne!(first.mode() & 0o200, 0, "it can be written");
+        place(&root.join("0.8.2"), &prefix).unwrap();
+        let again = fs::metadata(&placed).unwrap();
+        assert_eq!(again.ino(), first.ino(), "it stays while it is the same");
+
+        thread::sleep(Duration::from_millis(20));
+        place(&packaged("0.8.3"), &prefix).unwrap();
+        assert_eq!(fs::read(&placed).unwrap(), b"0.8.3");
     }
 }

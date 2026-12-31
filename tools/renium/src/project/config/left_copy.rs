@@ -18,8 +18,8 @@ use super::{
     StageRecord, StageRoot, lent, script_namings_below, take_script_namings,
 };
 use crate::system::files::{
-    KEPT_STAGE_PREFIX, LEFT_STAGE_PREFIX, canonical_path, resolved_current_executable, sha256_hex,
-    unique_name,
+    KEPT_STAGE_PREFIX, LEFT_STAGE_PREFIX, came_at, canonical_path, resolved_current_executable,
+    sha256_hex, unique_name,
 };
 use crate::system::{computer_started, runs_since};
 
@@ -61,7 +61,7 @@ impl LeftOf {
     fn now(project: &Path, project_hash: &str) -> Result<Self> {
         let program = fs::metadata(resolved_current_executable()?)?;
         Ok(Self {
-            program: (program.len(), program.modified()?),
+            program: (program.len(), came_at(&program)?),
             project: project.to_path_buf(),
             project_hash: project_hash.to_string(),
         })
