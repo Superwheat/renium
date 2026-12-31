@@ -1318,8 +1318,23 @@ impl<'a> Paired<'a> {
         along
     }
 
+    /// Whether each of the scripts `left` in the folder `from`, of which there
+    /// are more, has a file left where it would stand in `to`.
+    fn goes_whole(
+        &self,
+        [from, to]: [&[String]; 2],
+        left: &[usize],
+        files: &HashSet<String>,
+    ) -> bool {
+        let below = left.iter().map(|script| &self.scripts[*script].at);
+        let below = below.filter_map(|at| at.strip_prefix(from));
+        let mut places = below.map(|below| place_key(&[to, below].concat()));
+        places.clone().nth(1).is_some() && places.all(|place| files.contains(&place))
+    }
+
     /// Scripts that were edited too: `texts` has what Studio holds of those
-    /// left, in order.
+    /// left, in order. An older save can have less of the text of one than of
+    /// another, so where a folder went whole counts for more.
     fn by_like_text(&mut self, texts: &[Option<String>]) {
         let (scripts, files) = self.left();
         let new = (files.iter())
@@ -1327,14 +1342,21 @@ impl<'a> Paired<'a> {
             .collect::<Vec<_>>();
         let new = new.iter().map(|text| line_counts(text));
         let new = new.collect::<Vec<_>>();
-        let mut alike = Vec::new();
-        for (script, text) in scripts.into_iter().zip(texts) {
+        let places = files.iter().map(|file| place_key(&self.files[*file].at));
+        let places = places.collect::<HashSet<_>>();
+        let (mut alike, mut whole) = (Vec::new(), HashMap::new());
+        for (script, text) in scripts.iter().zip(texts) {
             let Some(text) = text else { continue };
             let gone = line_counts(text);
             for (file, new) in files.iter().zip(&new) {
                 let shared = shared_percent(&gone, new);
                 if shared >= 50 {
-                    alike.push((shared, script, *file));
+                    let (from, to) = (&self.scripts[*script].at, &self.files[*file].at);
+                    let (same, _) = same_ends(from, to);
+                    let moved = [&from[..from.len() - same], &to[..to.len() - same]];
+                    let whole = *(whole.entry(moved))
+                        .or_insert_with(|| self.goes_whole(moved, &scripts, &places));
+                    alike.push((shared + 100 * usize::from(whole), *script, *file));
                 }
             }
         }

@@ -4851,6 +4851,49 @@ fn edits_after_the_record_went_are_sent_in_every_service() -> Result<()> {
 }
 
 #[test]
+fn edited_copies_keep_their_files_when_their_folder_moves_and_an_older_save_opens() -> Result<()> {
+    let fixture = day_fixture()?;
+    let below = [
+        ("one", "One", "ModuleScript", "root"),
+        ("in", "In", "Folder", "one"),
+        ("tool", "Tool", "ModuleScript", "in"),
+        ("far", "Far", "Folder", "root"),
+    ];
+    let mut day = day_of(&fixture, &below)?;
+    let text = "-- a\n-- b\n-- c\n-- d\n";
+    let own = "-- p\n-- q\n-- r\n-- s\n";
+    for (id, text) in [("one", own), ("tool", text)] {
+        let mut studio = day.studio.borrow_mut();
+        let node = studio.nodes.get_mut(id).context("no script")?;
+        node.source = Some(text.into());
+    }
+    day.run("pl")?;
+    day.save()?;
+    let source = day.root.join("src/ReplicatedStorage");
+    let [late, copy] = [format!("-- e\n-- f\n{text}"), format!("{text}-- g\n")];
+    fs::rename(
+        source.join("One/In/Tool.luau"),
+        source.join("One/In/Late.luau"),
+    )?;
+    day.run_next("ps")?;
+    fs::create_dir(source.join("One/In/In"))?;
+    fs::write(source.join("One/In/In/Tool.luau"), text)?;
+    fs::write(source.join("One/In/Late.luau"), &late)?;
+    fs::write(source.join("One/init.luau"), format!("{own}-- t\n"))?;
+    day.run_next("ps")?;
+    fs::write(source.join("One/In/In/Tool.luau"), &copy)?;
+    day.run_next("ps")?;
+    fs::create_dir_all(source.join("Far"))?;
+    fs::rename(source.join("One"), source.join("Far/Moved"))?;
+    day.reopen()?;
+    day.run_next("ps")?;
+    let folder = source.join("Far/Moved/In");
+    assert_eq!(fs::read_to_string(folder.join("Late.luau"))?, late);
+    assert_eq!(fs::read_to_string(folder.join("In/Tool.luau"))?, copy);
+    Ok(())
+}
+
+#[test]
 fn a_script_and_its_namesake_in_studio_keep_their_texts_when_their_folder_is_renamed() -> Result<()>
 {
     // Studio has the copy ahead of the script or behind it, as their ids sort.
@@ -8102,11 +8145,11 @@ fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
 /// place, so nothing but where they stand tells them apart.
 #[test]
 fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
-    const FAILED: [u64; 22] = [
-        1900000536, 1680000480, 1670000253, 1660000451, 1660000052, 1660000181, 1660000207,
-        1660000426, 1650000294, 1630000179, 1620000059, 1620000062, 1610000203, 8600000457,
-        8600002152, 1540000567, 1540000163, 1550000351, 1560000067, 1560000534, 1560000671,
-        1550001706,
+    const FAILED: [u64; 23] = [
+        1910000418, 1900000536, 1680000480, 1670000253, 1660000451, 1660000052, 1660000181,
+        1660000207, 1660000426, 1650000294, 1630000179, 1620000059, 1620000062, 1610000203,
+        8600000457, 8600002152, 1540000567, 1540000163, 1550000351, 1560000067, 1560000534,
+        1560000671, 1550001706,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, true, false], log).map_err(|error| told(&error))
