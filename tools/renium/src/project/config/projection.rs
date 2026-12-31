@@ -42,7 +42,7 @@ use crate::system::files::{
     service_settings_path, sha256_hex, sweep_abandoned, unless_gone,
     validate_filesystem_instance_name,
 };
-use crate::system::listing::{Listing, held_once, is_folder, link_refusal, list_again};
+use crate::system::listing::{Listing, held_once, is_folder, is_private, link_refusal, list_again};
 use crate::system::text::few;
 
 use super::adapter_format::{
@@ -202,28 +202,31 @@ fn services_told_by_the_copy(
     (source_root, listing): (&Path, &Listing),
     others: &BTreeSet<String>,
 ) -> Result<Vec<String>> {
-    let mut told = Vec::new();
     if !loaded.shares_with_rojo() {
-        return Ok(told);
+        return Ok(Vec::new());
     }
-    if let Some(noted) = noted_as_told(&loaded.root) {
-        told.extend(
-            noted
-                .into_iter()
-                .filter(|service| !others.contains(service)),
-        );
-    } else {
+    let look = || {
+        let mut told = Vec::new();
         for folder in crate::project::storage::service_directories(source_root)? {
-            let service = folder.file_name().and_then(OsStr::to_str);
-            if let Some(service) = service.filter(|service| !others.contains(*service))
+            if let Some(service) = folder.file_name().and_then(OsStr::to_str)
                 && is_told_by_the_copy(loaded, (&folder, listing))?
             {
                 told.push(service.to_string());
             }
         }
-    }
+        Ok(told)
+    };
+    let mut told = match noted_as_told(&loaded.root) {
+        Some(noted) => noted,
+        None if is_private(source_root) => look()?,
+        None => held_once(AskedTold(loaded.path.clone()), |_| true, look)?,
+    };
+    told.retain(|service| !others.contains(service));
     Ok(told)
 }
+
+#[derive(PartialEq)]
+struct AskedTold(PathBuf);
 
 /// Has the copy at `root` of a project, or of some of its files, be read as the
 /// project itself is.
@@ -257,25 +260,30 @@ fn is_told_by_the_copy(
     if TOLD.lock_recover().contains(folder) {
         return Ok(true);
     }
+    let _span = crate::app::profile::span("files of one name looked for");
     let naming = super::project_script_naming(&loaded.project);
     let (mut names, mut filled) = (ahash::AHashSet::new(), ahash::AHashSet::new());
     let mut is_told = false;
+    // The text of a path is compared faster than its parts.
+    fn above(path: &Path) -> Option<&OsStr> {
+        path.parent().map(Path::as_os_str)
+    }
     for file in listing.all_under(folder)? {
-        filled.insert(file.parent());
+        filled.insert(above(file));
         let name = file.file_name().and_then(OsStr::to_str);
         let script = name.and_then(|name| infer_source_script(name, &naming));
         if let Some((_, name, _)) = script {
             let name = name.map(|name| name.to_lowercase());
-            is_told |= !names.insert((file.parent(), name));
+            is_told |= !names.insert((above(file), name));
         }
     }
     let below = listing.folders_under(folder).iter();
     let below = below.filter(|below| *below != folder).collect::<Vec<_>>();
-    filled.extend(below.iter().map(|below| below.parent()));
+    filled.extend(below.iter().map(|below| above(below)));
     is_told |= below.iter().any(|below| {
         let name = below.file_name().and_then(OsStr::to_str);
-        !filled.contains(&Some(below.as_path()))
-            || names.contains(&(below.parent(), name.map(str::to_lowercase)))
+        !filled.contains(&Some(below.as_os_str()))
+            || names.contains(&(above(below), name.map(str::to_lowercase)))
     });
     if is_told {
         TOLD.lock_recover().insert(folder.to_path_buf());
