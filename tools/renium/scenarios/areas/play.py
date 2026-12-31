@@ -122,6 +122,8 @@ if old then old:Destroy() end
 local shop = Instance.new("ScreenGui")
 shop.Name = "Shop"
 shop.ResetOnSpawn = false
+-- Above Roblox's old chat window, which stays open from one Studio to the next.
+shop.DisplayOrder = 10
 local function button(name, x, y)
 	local b = Instance.new("TextButton")
 	b.Name = name
