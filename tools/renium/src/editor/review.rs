@@ -2287,12 +2287,9 @@ mod unsupported_property_tests {
         let database = rbx_reflection_database::get().unwrap();
         for (class_name, name) in [
             ("Lighting", "Technology"),
-            ("Workspace", "StreamingMinRadius"),
             ("Workspace", "PhysicsSteppingMethod"),
             ("SoundService", "VolumetricAudio"),
-            ("Players", "BanningEnabled"),
             ("ServerScriptService", "LoadStringEnabled"),
-            ("Terrain", "GrassLength"),
             ("Path2D", "Transparency"),
         ] {
             assert!(
@@ -2301,8 +2298,11 @@ mod unsupported_property_tests {
             );
         }
         for (class_name, name) in [
+            ("Workspace", "StreamingMinRadius"),
             ("Workspace", "StreamingTargetRadius"),
             ("Workspace", "CollisionGroupData"),
+            ("Players", "BanningEnabled"),
+            ("Terrain", "GrassLength"),
             ("AudioEmitter", "DistanceAttenuation"),
             ("AudioListener", "AngleAttenuation"),
             ("MaterialService", "AsphaltName"),

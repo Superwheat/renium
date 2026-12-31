@@ -667,17 +667,8 @@
         }
       },
       "DefaultProperties": {
-        "AdShape": {
-          "Enum": 1
-        },
         "Archivable": {
           "Bool": true
-        },
-        "EnableVideoAds": {
-          "Bool": true
-        },
-        "FallbackImage": {
-          "ContentId": ""
         },
         "HistoryId": {
           "UniqueId": "00000000000000000000000000000000"
@@ -1621,9 +1612,6 @@
         }
       },
       "DefaultProperties": {
-        "ApiKey": {
-          "String": ""
-        },
         "Archivable": {
           "Bool": true
         },
@@ -1912,9 +1900,6 @@
         },
         "HistoryId": {
           "UniqueId": "00000000000000000000000000000000"
-        },
-        "SlotName": {
-          "String": ""
         },
         "UniqueId": {
           "UniqueId": "00000000000000000000000000000000"
@@ -4380,15 +4365,6 @@
         "HistoryId": {
           "UniqueId": "00000000000000000000000000000000"
         },
-        "Interface": {
-          "String": ""
-        },
-        "Port": {
-          "Int32": 0
-        },
-        "StartServer": {
-          "Bool": false
-        },
         "UniqueId": {
           "UniqueId": "00000000000000000000000000000000"
         }
@@ -4508,17 +4484,8 @@
         "Archivable": {
           "Bool": true
         },
-        "ContentId": {
-          "String": ""
-        },
         "HistoryId": {
           "UniqueId": "00000000000000000000000000000000"
-        },
-        "OutputPath": {
-          "String": ""
-        },
-        "PatchId": {
-          "String": ""
         },
         "UniqueId": {
           "UniqueId": "00000000000000000000000000000000"
@@ -8003,41 +7970,11 @@
         }
       },
       "DefaultProperties": {
-        "Album": {
-          "String": ""
-        },
         "Archivable": {
           "Bool": true
         },
-        "Artist": {
-          "String": ""
-        },
-        "AudioSubType": {
-          "Enum": 1
-        },
         "HistoryId": {
           "UniqueId": "00000000000000000000000000000000"
-        },
-        "MaxDuration": {
-          "Int32": 2147483647
-        },
-        "MaxPageSize": {
-          "Int32": 0
-        },
-        "MinDuration": {
-          "Int32": 0
-        },
-        "SearchKeyword": {
-          "String": ""
-        },
-        "SortType": {
-          "Enum": 1
-        },
-        "Tag": {
-          "String": ""
-        },
-        "Title": {
-          "String": ""
         },
         "UniqueId": {
           "UniqueId": "00000000000000000000000000000000"
@@ -9645,9 +9582,7 @@
           "DataType": {
             "Enum": "AvatarSettingsCustomAccessoryMode"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -9660,9 +9595,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -9675,9 +9608,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -9690,9 +9621,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -9705,9 +9634,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -9720,9 +9647,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -9735,9 +9660,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -9750,9 +9673,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -9765,9 +9686,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -9780,9 +9699,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -9795,9 +9712,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -9810,9 +9725,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -9825,9 +9738,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -9840,9 +9751,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -9855,9 +9764,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -9870,9 +9777,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -9885,9 +9790,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -10345,9 +10248,7 @@
           "DataType": {
             "Enum": "AvatarSettingsAnimationClipsMode"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -10419,9 +10320,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -10434,9 +10333,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -10449,9 +10346,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -10464,9 +10359,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -10479,9 +10372,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -10494,9 +10385,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -10509,9 +10398,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -10524,9 +10411,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -10539,9 +10424,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -10554,9 +10437,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -10569,9 +10450,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -10584,9 +10463,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -10599,9 +10476,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -10614,9 +10489,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -10629,9 +10502,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -10644,9 +10515,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -10659,9 +10528,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -10674,9 +10541,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -10689,9 +10554,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -10704,9 +10567,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -11247,9 +11108,7 @@
           "DataType": {
             "Enum": "AvatarSettingsAppearanceMode"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -11288,9 +11147,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -11303,9 +11160,7 @@
           "DataType": {
             "Enum": "AvatarSettingsCustomBodyType"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -11318,9 +11173,7 @@
           "DataType": {
             "Value": "NumberRange"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -11398,9 +11251,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -11413,9 +11264,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -11428,9 +11277,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -11443,9 +11290,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -11458,9 +11303,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -11473,9 +11316,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -11488,9 +11329,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -11503,9 +11342,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -11518,9 +11355,7 @@
           "DataType": {
             "Value": "NumberRange"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -11533,9 +11368,7 @@
           "DataType": {
             "Value": "NumberRange"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -11548,9 +11381,7 @@
           "DataType": {
             "Value": "NumberRange"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -11563,9 +11394,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -11578,9 +11407,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -11593,9 +11420,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -11608,9 +11433,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -11623,9 +11446,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -11638,9 +11459,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -11653,9 +11472,7 @@
           "DataType": {
             "Value": "NumberRange"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -11668,9 +11485,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -11683,9 +11498,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -11698,9 +11511,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -11713,9 +11524,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -11728,9 +11537,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -11743,9 +11550,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -11758,9 +11563,7 @@
           "DataType": {
             "Value": "NumberRange"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -11819,9 +11622,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -12401,9 +12202,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -12416,9 +12215,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -12431,9 +12228,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -12446,9 +12241,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -12461,9 +12254,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -12476,9 +12267,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -12491,9 +12280,7 @@
           "DataType": {
             "Enum": "AvatarSettingsCustomClothingMode"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -12506,9 +12293,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -12521,9 +12306,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -12536,9 +12319,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -12551,9 +12332,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -12566,9 +12345,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -12581,9 +12358,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -12596,9 +12371,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -12611,9 +12384,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -12626,9 +12397,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -12641,9 +12410,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -12656,9 +12423,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -12671,9 +12436,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -12686,9 +12449,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -12701,9 +12462,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -12716,9 +12475,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -12731,9 +12488,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -12746,9 +12501,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -12761,9 +12514,7 @@
           "DataType": {
             "Value": "Int64"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -13269,12 +13020,10 @@
           "DataType": {
             "Enum": "AvatarSettingsHitAndTouchDetectionMode"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
-              "Serialization": "DoesNotSerialize"
+              "Serialization": "Serializes"
             }
           }
         },
@@ -13297,9 +13046,7 @@
           "DataType": {
             "Enum": "AvatarSettingsLegacyCollisionMode"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -13532,9 +13279,7 @@
           "DataType": {
             "Enum": "GameAvatarType"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -20048,9 +19793,6 @@
         "HistoryId": {
           "UniqueId": "00000000000000000000000000000000"
         },
-        "Open": {
-          "Bool": false
-        },
         "UniqueId": {
           "UniqueId": "00000000000000000000000000000000"
         }
@@ -22007,9 +21749,6 @@
         },
         "HistoryId": {
           "UniqueId": "00000000000000000000000000000000"
-        },
-        "RobloxRealityFilterEnabled": {
-          "Bool": false
         },
         "UniqueId": {
           "UniqueId": "00000000000000000000000000000000"
@@ -26021,9 +25760,6 @@
         },
         "UniqueId": {
           "UniqueId": "00000000000000000000000000000000"
-        },
-        "UseCache": {
-          "Bool": true
         }
       }
     },
@@ -26386,9 +26122,6 @@
         }
       },
       "DefaultProperties": {
-        "AllScopes": {
-          "Bool": false
-        },
         "Archivable": {
           "Bool": true
         },
@@ -27311,9 +27044,6 @@
         "Archivable": {
           "Bool": true
         },
-        "Expression": {
-          "String": ""
-        },
         "HistoryId": {
           "UniqueId": "00000000000000000000000000000000"
         },
@@ -27897,15 +27627,6 @@
         },
         "HistoryId": {
           "UniqueId": "00000000000000000000000000000000"
-        },
-        "JoiningPlaceId": {
-          "Int64": 0
-        },
-        "JoiningUniverseId": {
-          "Int64": 0
-        },
-        "PregameLoadingScreenOnly": {
-          "Bool": false
         },
         "UniqueId": {
           "UniqueId": "00000000000000000000000000000000"
@@ -31186,18 +30907,6 @@
         "HistoryId": {
           "UniqueId": "00000000000000000000000000000000"
         },
-        "InviteMessageId": {
-          "String": ""
-        },
-        "InviteUser": {
-          "Int64": 0
-        },
-        "LaunchData": {
-          "String": ""
-        },
-        "PromptMessage": {
-          "String": ""
-        },
         "UniqueId": {
           "UniqueId": "00000000000000000000000000000000"
         }
@@ -32720,9 +32429,6 @@
         },
         "HistoryId": {
           "UniqueId": "00000000000000000000000000000000"
-        },
-        "ServiceState": {
-          "Int32": 0
         },
         "UniqueId": {
           "UniqueId": "00000000000000000000000000000000"
@@ -35664,9 +35370,6 @@
         "Archivable": {
           "Bool": true
         },
-        "GamepadCursorEnabled": {
-          "Bool": false
-        },
         "HistoryId": {
           "UniqueId": "00000000000000000000000000000000"
         },
@@ -35899,20 +35602,8 @@
         "HistoryId": {
           "UniqueId": "00000000000000000000000000000000"
         },
-        "RichText": {
-          "Bool": false
-        },
-        "Size": {
-          "Float32": 20.0
-        },
-        "Text": {
-          "String": ""
-        },
         "UniqueId": {
           "UniqueId": "00000000000000000000000000000000"
-        },
-        "Width": {
-          "Float32": 0.0
         }
       }
     },
@@ -45446,32 +45137,14 @@
         }
       },
       "DefaultProperties": {
-        "AddPathsToBundle": {
-          "Bool": false
-        },
         "Archivable": {
           "Bool": true
-        },
-        "BuildDebouncePeriod": {
-          "Float64": 0.1
-        },
-        "HighCompression": {
-          "Bool": false
         },
         "HistoryId": {
           "UniqueId": "00000000000000000000000000000000"
         },
-        "SerializePatch": {
-          "Bool": true
-        },
         "UniqueId": {
           "UniqueId": "00000000000000000000000000000000"
-        },
-        "UseFileLevelCompressionInsteadOfChunk": {
-          "Bool": false
-        },
-        "ZstdCompression": {
-          "Bool": false
         }
       }
     },
@@ -47537,17 +47210,8 @@
         "Archivable": {
           "Bool": true
         },
-        "AutoSync": {
-          "Bool": true
-        },
-        "Enabled": {
-          "Bool": false
-        },
         "HistoryId": {
           "UniqueId": "00000000000000000000000000000000"
-        },
-        "Path": {
-          "String": ""
         },
         "UniqueId": {
           "UniqueId": "00000000000000000000000000000000"
@@ -48800,9 +48464,7 @@
           "DataType": {
             "Enum": "Technology"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -54081,9 +53743,6 @@
         "Archivable": {
           "Bool": true
         },
-        "ContextLabel": {
-          "String": ""
-        },
         "HistoryId": {
           "UniqueId": "00000000000000000000000000000000"
         },
@@ -56699,12 +56358,6 @@
         "HistoryId": {
           "UniqueId": "00000000000000000000000000000000"
         },
-        "NoiseType": {
-          "Enum": 0
-        },
-        "Seed": {
-          "Int32": 1234
-        },
         "UniqueId": {
           "UniqueId": "00000000000000000000000000000000"
         }
@@ -57577,26 +57230,11 @@
         "Archivable": {
           "Bool": true
         },
-        "AutoUpdate": {
-          "Bool": false
-        },
-        "DefaultName": {
-          "String": ""
-        },
         "HistoryId": {
           "UniqueId": "00000000000000000000000000000000"
         },
-        "ModifiedState": {
-          "Int32": 0
-        },
-        "PackageIdSerialize": {
-          "ContentId": ""
-        },
         "UniqueId": {
           "UniqueId": "00000000000000000000000000000000"
-        },
-        "VersionIdSerialize": {
-          "Int64": 0
         }
       }
     },
@@ -61396,17 +61034,8 @@
         "Archivable": {
           "Bool": true
         },
-        "FlattenTree": {
-          "Bool": false
-        },
         "HistoryId": {
           "UniqueId": "00000000000000000000000000000000"
-        },
-        "PatchId": {
-          "String": ""
-        },
-        "TargetPath": {
-          "String": ""
         },
         "UniqueId": {
           "UniqueId": "00000000000000000000000000000000"
@@ -64777,9 +64406,6 @@
         "HistoryId": {
           "UniqueId": "00000000000000000000000000000000"
         },
-        "ScreenOrientation": {
-          "Enum": 2
-        },
         "UniqueId": {
           "UniqueId": "00000000000000000000000000000000"
         }
@@ -64833,9 +64459,6 @@
         },
         "HistoryId": {
           "UniqueId": "00000000000000000000000000000000"
-        },
-        "Open": {
-          "Bool": true
         },
         "UniqueId": {
           "UniqueId": "00000000000000000000000000000000"
@@ -66341,12 +65964,6 @@
         },
         "HistoryId": {
           "UniqueId": "00000000000000000000000000000000"
-        },
-        "IsLuobuServer": {
-          "Enum": 0
-        },
-        "LuobuWhitelisted": {
-          "Enum": 0
         },
         "UniqueId": {
           "UniqueId": "00000000000000000000000000000000"
@@ -71979,9 +71596,6 @@
         "HistoryId": {
           "UniqueId": "00000000000000000000000000000000"
         },
-        "IsCaptureModeForReport": {
-          "Bool": false
-        },
         "UniqueId": {
           "UniqueId": "00000000000000000000000000000000"
         }
@@ -72699,14 +72313,8 @@
         "Archivable": {
           "Bool": true
         },
-        "CoreScriptIdentifier": {
-          "String": ""
-        },
         "HistoryId": {
           "UniqueId": "00000000000000000000000000000000"
-        },
-        "ScriptGuid": {
-          "String": ""
         },
         "UniqueId": {
           "UniqueId": "00000000000000000000000000000000"
@@ -74395,9 +74003,6 @@
         },
         "HistoryId": {
           "UniqueId": "00000000000000000000000000000000"
-        },
-        "Open": {
-          "Bool": false
         },
         "UniqueId": {
           "UniqueId": "00000000000000000000000000000000"
@@ -80020,9 +79625,6 @@
         "HistoryId": {
           "UniqueId": "00000000000000000000000000000000"
         },
-        "NodeId": {
-          "String": ""
-        },
         "UniqueId": {
           "UniqueId": "00000000000000000000000000000000"
         }
@@ -83643,32 +83245,8 @@
         "Archivable": {
           "Bool": true
         },
-        "AutoHideParent": {
-          "Bool": false
-        },
         "HistoryId": {
           "UniqueId": "00000000000000000000000000000000"
-        },
-        "IsArrowVisible": {
-          "Bool": false
-        },
-        "Offset": {
-          "Vector2": [
-            0.0,
-            0.0
-          ]
-        },
-        "SourceAnchorPoint": {
-          "Vector2": [
-            0.0,
-            0.0
-          ]
-        },
-        "TargetAnchorPoint": {
-          "Vector2": [
-            0.0,
-            0.0
-          ]
         },
         "UniqueId": {
           "UniqueId": "00000000000000000000000000000000"
@@ -84037,9 +83615,6 @@
         },
         "HistoryId": {
           "UniqueId": "00000000000000000000000000000000"
-        },
-        "PublishLocked": {
-          "Bool": false
         },
         "UniqueId": {
           "UniqueId": "00000000000000000000000000000000"
@@ -84475,9 +84050,6 @@
       },
       "DefaultProperties": {
         "Archivable": {
-          "Bool": true
-        },
-        "EditModeActive": {
           "Bool": true
         },
         "HistoryId": {
@@ -86214,23 +85786,8 @@
         "Archivable": {
           "Bool": true
         },
-        "CompileTarget": {
-          "Enum": 1
-        },
-        "CoverageInfo": {
-          "Bool": false
-        },
-        "DebugInfo": {
-          "Bool": false
-        },
         "HistoryId": {
           "UniqueId": "00000000000000000000000000000000"
-        },
-        "PackAsSource": {
-          "Bool": false
-        },
-        "RawBytecode": {
-          "Bool": false
         },
         "UniqueId": {
           "UniqueId": "00000000000000000000000000000000"
@@ -86669,9 +86226,7 @@
           "DataType": {
             "Value": "String"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -86710,9 +86265,7 @@
           "DataType": {
             "Value": "Bool"
           },
-          "Tags": [
-            "Deprecated"
-          ],
+          "Tags": [],
           "Kind": {
             "Canonical": {
               "Serialization": "Serializes"
@@ -92556,9 +92109,6 @@
       },
       "DefaultProperties": {
         "Archivable": {
-          "Bool": true
-        },
-        "CanSend": {
           "Bool": true
         },
         "HistoryId": {
@@ -101319,17 +100869,8 @@
         }
       },
       "DefaultProperties": {
-        "Active": {
-          "Bool": false
-        },
         "Archivable": {
           "Bool": true
-        },
-        "CameraId": {
-          "String": ""
-        },
-        "CaptureQuality": {
-          "Enum": 0
         },
         "HistoryId": {
           "UniqueId": "00000000000000000000000000000000"

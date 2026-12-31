@@ -7,7 +7,8 @@ use std::{
 use anyhow::{anyhow, bail, Context};
 use clap::Parser;
 use rbx_reflection::{
-    DataType, PropertyDescriptor, PropertyKind, PropertySerialization, ReflectionDatabase,
+    DataType, PropertyDescriptor, PropertyKind, PropertySerialization, PropertyTag,
+    ReflectionDatabase,
 };
 use rbx_reflection_database::dump;
 use rmp_serde::Serializer;
@@ -125,7 +126,9 @@ impl GenerateSubcommand {
 }
 
 /// Keeps saved what Studio stopped to save or dropped since the database
-/// before: projects and places of older versions still hold it.
+/// before: projects and places of older versions still hold it. What Studio
+/// only hides now (`Lighting.Technology` in 0.751) stays shown, as hidden
+/// properties are left out of a sync.
 fn keep_saved_properties<'db>(
     database: &mut ReflectionDatabase<'db>,
     before: &ReflectionDatabase<'db>,
@@ -143,9 +146,21 @@ fn keep_saved_properties<'db>(
             continue;
         };
         for (name, property) in &before.properties {
-            let held = class.properties.get_mut(name);
-            if !is_saved(property) || held.as_ref().is_some_and(|held| is_saved(held)) {
+            if !is_saved(property) {
                 continue;
+            }
+            let mut held = class.properties.get_mut(name);
+            if let Some(held) = &mut held {
+                let hides = [
+                    PropertyTag::Deprecated,
+                    PropertyTag::Hidden,
+                    PropertyTag::NotBrowsable,
+                ];
+                held.tags
+                    .retain(|tag| !hides.contains(tag) || property.tags.contains(tag));
+                if is_saved(held) {
+                    continue;
+                }
             }
             log::info!("Kept {}.{name}, which Studio no longer saves", class.name);
             match held {
