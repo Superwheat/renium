@@ -138,6 +138,7 @@ fn run(command: Commands, project: Option<&Path>) -> Result<()> {
         Commands::AssetInsert(args) => asset_insert_command(args, project),
         Commands::GenerateModel(args) => generate_model_command(args, project),
         Commands::JobStatus(args) => job_status_command(args, project),
+        Commands::Tool(args) => crate::automation::studio_tool::tool_command(args, project),
         Commands::ImageUpload(args) => commands::image_upload(args, project),
         Commands::ScriptSearch(args) => script_search_command(args, project),
         Commands::ScriptGrep(args) => script_grep_command(args, project),

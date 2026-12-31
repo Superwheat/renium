@@ -1521,7 +1521,11 @@ fn save_studio(
         .transpose()?;
     // The plugin also learns here of the changes that only leave an undo step.
     let place = studio_state_within(bridge, &studio.runtime_id, bridge_wait_seconds)?;
-    if place["teamCreate"] == true {
+    let note = parameters["note"].as_str();
+    if studio.local && note.is_some() {
+        bail!("This place is a file, and only a place on Roblox has a version history for a note");
+    }
+    if place["teamCreate"] == true && note.is_none() {
         return Ok(json!({
             "ok": true,
             "persistence": "teamCreate",
@@ -1529,9 +1533,18 @@ fn save_studio(
         }));
     }
     if !studio.local {
-        bail!(
-            "This place is on Roblox and has no file; `rbx publish` saves it there, for the players too"
-        );
+        let arguments = note.map_or(json!({}), |note| json!({ "notes": note }));
+        let mut saved = crate::studio::automation::roblox_tools::call(
+            bridge,
+            &studio.runtime_id,
+            "save_place",
+            &arguments,
+        )
+        .context("`rbx publish` saves this place on Roblox too, for the players as well")?;
+        let mut saved = saved["result"].take();
+        let done = matches!(saved["status"].as_str(), Some("Saved" | "NotNeeded"));
+        saved["ok"] = json!(done);
+        return Ok(saved);
     }
     save_local_studio(&studio, bridge)?;
     Ok(json!({ "ok": true, "file": studio.target.file, "persistence": "saved" }))
@@ -6057,6 +6070,15 @@ fn automation_execute_request_inner(
                         .as_deref()
                         .map(|runtime| (bridge.as_ref(), runtime)),
                 );
+            }
+            if operation.id == op::STUDIO_TOOL {
+                let _selection = bound_context::select_for_thread(&context);
+                return bridge
+                    .wait_for_target(bridge_wait_seconds, BridgeTarget::Edit)
+                    .and_then(|()| {
+                        crate::studio::automation::roblox_tools::request(&request.p, bridge)
+                    })
+                    .map_err(automation_failure);
             }
             if operation.id == op::IMAGE_UPLOAD {
                 let _selection = bound_context::select_for_thread(&context);

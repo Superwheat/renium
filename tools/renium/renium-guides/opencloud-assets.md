@@ -17,15 +17,32 @@ rbx ai ASSET_ID OTHER_ID --parent ServerStorage.Props --name Crate --name Barrel
 - What `ai` inserts is in the project files too (`filesPulled`), so `bs`, `in` and `rm` work on it at once. Remove what you inserted only to look at.
 - In a property, a decal's ID becomes the ID of its image. The ID of a shirt or pants becomes its image only while the place is open in Studio.
 
-## Generate a model with AI
+## Generate with AI
 
 ```powershell
 rbx gm "small wooden crate" --parent Workspace --name Crate --size 4,4,4 --wait-job
 rbx gm "treasure chest" --part Box --part Lid --max-triangles 4000 --name Chest --wait-job   # Box and Lid become parts of their own
+rbx gm "wooden ladder, with its height and rungs as attributes" --kind parts --name Ladder --wait-job
+rbx gm "a person waves with the right hand" --kind animation --seconds 2 --name Wave --parent ServerStorage.Anims --wait-job
+rbx gm "a knight in silver armor" --kind avatar --name Knight
+rbx gm "rusty metal" --kind texture --on Workspace.Crate
 rbx js JOB_ID --wait-seconds 120
 ```
 
-`--wait-job` waits up to 120 seconds. For several at once leave it out and read each job with `js`. Never start the same generation again to see how far it is, not even after `waitError`.
+- `--kind parts` makes a ProceduralModel, whose attributes change its shape at any time. `animation` publishes it under the account of the open Studio and returns its ID for `AnimationId`; `--from ID` remakes an R6 animation for R15.
+- `--image FILE` shows what a model, avatar or texture is to look like.
+- `--wait-job` waits up to 120 seconds; an avatar takes about ten minutes. For several at once leave it out and read each job with `js`. Never start the same generation again to see how far it is, not even after `waitError`.
+
+## Other tools of Roblox
+
+`rbx tool` lists the tools of Studio's own MCP server and names the commands of rbx that do the same; use those. The rest, such as `generate_scene`, `segment_mesh`, `auto_setup_avatar` and the skills of Roblox, run through it:
+
+```powershell
+rbx tool segment_mesh --about                                  # what it does and takes
+rbx tool segment_mesh instance_path=Workspace.Chest 'parts=["lid","box"]'
+```
+
+If Studio does not let its MCP server in, the user turns that on there: MCP at the bottom right, Enable Studio as MCP server. Tell them that Studio then also turns on Data access, which gives Roblox the prompts, and that it has a switch of its own below.
 
 ## Upload images, sounds and models
 

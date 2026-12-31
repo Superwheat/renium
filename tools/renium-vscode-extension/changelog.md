@@ -10,6 +10,11 @@
 - **`rbx ck --types --with FOLDER` says what a changed copy of some scripts does to the project.** The folder needs only the changed scripts, laid out like the project; `Shop=try/Shop.luau` names one. You see the type errors the change adds, also in the scripts that use what changed, and those that went. What the project has anyway is only counted. Git is not needed, and the project stays as it is.
 - **`rbx ck -- COMMAND` checks a command before you have Studio.** Of `rbx l`, `lc`, `wait`, `play` and `test` it checks the options and the Luau: names that are nil where it runs, a module name that several modules have, requires that lead nowhere, functions no script has, and with `--types` how it uses the modules. `rbx ck -- bash turn.sh` runs a whole script with every `rbx` in it only checked, and lists the ones with a mistake.
 
+- **`rbx oc` works without an API key.** The open Studio sends the request with what you allow an agent there for that game. `rbx oc key` shows what is allowed, a refused request says where you allow more, and Renium never asks Roblox for more by itself. Data stores still need a key. `rbx oc games` lists the games of the account of the open Studio when there is no key.
+- **`rbx gm` makes more than meshes.** `--kind parts` makes a model of simple parts whose attributes change its shape, `animation`, `avatar` and `texture` make these, and `--image FILE` shows what it should look like.
+- **`rbx tool` runs every other tool of Studio's own MCP server**, such as those that make a scene, split a mesh or rig an avatar, and lists them. An agent that asks for one of Roblox's tools by its name is told the command that does the same.
+- `rbx save --note "New shop"` gives a save a title in the version history, and `rbx save` now saves a place opened from Roblox without publishing it.
+
 ### Improved
 
 - A place in line for `rbx turn` stays for 2 hours, no longer 5 minutes, when an agent's app ends the command that waits. The same command again waits at that place, and one with other minutes or another reason changes them.

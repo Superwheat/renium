@@ -214,6 +214,7 @@ const JOBS: &[(&str, &str)] = &[
     ("as", "toolbox marketplace"),
     ("ai", "insert free model"),
     ("gm", "generate ai model text"),
+    ("tool", "roblox mcp server tools"),
     ("collab", "share friend teammate together work"),
     ("upd", "upgrade"),
     ("upd auto", "automatic updates"),
@@ -309,6 +310,62 @@ pub(crate) const ONLINE: &[(&str, &str, &str)] = &[
         "permission scope",
     ),
 ];
+
+/// The tools of Studio's own MCP server and the command that does the same.
+const ROBLOX_TOOLS: &[(&str, &str)] = &[
+    ("list_roblox_studios", "cs"),
+    ("get_studio_state", "status"),
+    ("search_game_tree", "f"),
+    ("inspect_instance", "in"),
+    ("script_search", "sg"),
+    ("script_grep", "sg"),
+    ("script_read", "sr"),
+    ("multi_edit", "se"),
+    ("execute_luau", "l"),
+    ("get_console_output", "co"),
+    ("start_stop_play", "play"),
+    ("screen_capture", "sc"),
+    ("capture_plugin_gui", "sp"),
+    ("video_capture", "rs"),
+    ("character_navigation", "go"),
+    ("user_mouse_input", "inp"),
+    ("user_keyboard_input", "inp"),
+    ("search_asset", "as"),
+    ("insert_asset", "ai"),
+    ("upload_image", "iu"),
+    ("generate_mesh", "gm"),
+    ("generate_procedural_model", "gm --kind"),
+    ("generate_animation", "gm --kind"),
+    ("generate_avatar", "gm --kind"),
+    ("generate_texture", "gm --kind"),
+    ("wait_job_finished", "js"),
+    ("open_place", "so"),
+    ("close_place", "sx"),
+    ("save_place", "save"),
+    ("list_place", "oc games"),
+    ("open_cloud_invoke", "oc request"),
+    ("get_permissions", "oc key"),
+    ("get_best_practices", "docs"),
+    ("list_plugin_guis", "sp"),
+    ("open_plugin", "sp"),
+    ("list_plugin_actions", "sp"),
+    ("generate_scene", "tool"),
+    ("segment_mesh", "tool"),
+    ("auto_setup_avatar", "tool"),
+    ("generate_animation_from_video", "tool"),
+    ("list_roblox_skills", "tool"),
+    ("get_roblox_skill", "tool"),
+    ("http_get", "tool"),
+    ("store_image", "tool"),
+];
+
+/// The command that does what a tool of Roblox does; `tool` runs one that no
+/// other command stands for.
+pub(crate) fn of_roblox(tool: &str) -> Option<&'static str> {
+    let tool = tool.replace('-', "_");
+    let mut tools = ROBLOX_TOOLS.iter();
+    tools.find(|(name, _)| *name == tool).map(|(_, line)| *line)
+}
 
 /// The guides on how to do a kind of work well, and the words it goes by.
 const KINDS: &[(&str, &str)] = &[
@@ -430,6 +487,9 @@ fn holds(text: &str, word: &str) -> bool {
 /// pages on as well, does not, unless a short command's own name stands beside
 /// it. A name of an API is no job.
 pub(crate) fn asked(root: &Command, text: &str) -> (Vec<String>, bool) {
+    if let Some(line) = of_roblox(text) {
+        return (vec![line.to_string()], true);
+    }
     if names_an_api(text) {
         return (Vec::new(), false);
     }

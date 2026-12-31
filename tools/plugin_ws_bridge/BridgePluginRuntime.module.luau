@@ -5334,6 +5334,7 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.insertAsset = Config.creatorApi.insertAsset
 	Config.bridgeMethodHandlers.generateModel = Config.creatorApi.generateModel
 	Config.bridgeMethodHandlers.creatorJob = Config.creatorApi.creatorJob
+	Config.bridgeMethodHandlers.placeMade = Config.creatorApi.placeMade
 	Config.bridgeMethodHandlers.multiEdit = Config.creatorApi.multiEdit
 	Config.bridgeMethodHandlers.uploadImages = Config.creatorApi.uploadImages
 	Config.bridgeMethodHandlers.publishPlace = function(p, sessionGeneration)
@@ -5500,6 +5501,7 @@ function BridgePluginRuntime.start(context)
 		captureGui = true,
 		insertAsset = true,
 		generateModel = true,
+		placeMade = true,
 		multiEdit = true,
 		uploadImages = true,
 		publishPlace = true,
@@ -5567,6 +5569,7 @@ function BridgePluginRuntime.start(context)
 		insertAsset = true,
 		generateModel = true,
 		creatorJob = true,
+		placeMade = true,
 		multiEdit = true,
 		uploadImages = true,
 		publishPlace = true,

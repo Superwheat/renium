@@ -218,6 +218,12 @@ pub(crate) struct StudioSaveArgs {
         value_name = "PID"
     )]
     pid: Option<u32>,
+    #[arg(
+        help = "Title of this save in the version history of a place on Roblox",
+        long,
+        value_name = "TEXT"
+    )]
+    note: Option<String>,
     #[command(flatten)]
     bridge: BridgeConnectionArgs,
 }
@@ -777,7 +783,7 @@ pub(crate) fn studio_save(args: StudioSaveArgs, project: Option<&Path>) -> Resul
     run_daemon(
         op::STUDIO_SAVE,
         project,
-        args.pid.map_or(json!({}), |pid| json!({ "pid": pid })),
+        json!({ "pid": args.pid, "note": args.note }),
         true,
         Some(&args.bridge),
     )

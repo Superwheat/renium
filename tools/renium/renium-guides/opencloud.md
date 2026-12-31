@@ -1,11 +1,12 @@
 # Open Cloud
 
-`rbx oc` calls Roblox's web APIs with an API key and needs no Studio. This guide holds keys, calls, downloading a game and data stores; bans, messages, servers and logs are in [opencloud-resources](opencloud-resources.md), products, uploads and analytics in [opencloud-assets](opencloud-assets.md). Run writes only when the user asked for them: there is no dry run.
+`rbx oc` calls Roblox's web APIs, with an API key or through the open Studio. This guide holds keys, calls, downloading a game and data stores; bans, messages, servers and logs are in [opencloud-resources](opencloud-resources.md), products, uploads and analytics in [opencloud-assets](opencloud-assets.md). Run writes only when the user asked for them: there is no dry run.
 
 ## API key
 
 - The user runs `rbx oc key add NAME` in a terminal, which reads the key from a hidden prompt; through MCP it goes below the command, as `oc key add NAME <<'EOF'`. Never put a key into arguments, project files or the chat.
 - `rbx oc key` shows what the key may do. `--key NAME` takes another stored one, `rbx oc key list` names them, `rbx oc key use NAME` changes the default. `ROBLOX_API_KEY`, `--key-env ENV` and `--oauth-env ENV` take it from the environment.
+- Without a key the open Studio sends the request, with what the user allows an agent there for this game; `rbx oc key` then shows that. Most reads are allowed from the start, most writes are not. What is missing only the user can allow, in Studio under MCP at the bottom right, MCP Permissions: tell them which one the command needs. Data stores, `fetch` and requests with headers of their own take a key.
 - `badge list`, `badge get` and `place list` need no key, nor does any other public address: `rbx oc request get https://games.roblox.com/v1/games?universeIds=ID`. Only `apis.roblox.com` gets the key, and nothing with `--anonymous`.
 
 ## Calls
@@ -27,7 +28,7 @@ rbx oc --universe 123 --place-id 456 place update --field displayName=Lobby
 ## Find and download a game
 
 ```powershell
-rbx oc games "Brainrot Town"                         # or none: everything the key reaches
+rbx oc games "Brainrot Town"                         # or none: everything the key reaches, without a key what the account of the open Studio works on
 rbx oc fetch "Brainrot Town" -r ./BrainrotTown       # download and import as a project
 rbx oc fetch 1234567890 -o other.rbxl                # by place or universe id
 rbx oc place history                                 # versions of this project's place, with author and time

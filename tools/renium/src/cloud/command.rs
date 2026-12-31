@@ -10,6 +10,7 @@ use super::routes::{Access, RouteArgs};
 use super::{CloudIdentity, execute_one, execute_with_identity};
 use crate::app;
 use crate::automation::{Failure, op};
+use crate::daemon::daemon_project_root;
 use crate::project::config;
 use crate::project::experience::{
     no_place_chosen, resolve_experience_game_id, resolve_experience_place,
@@ -62,10 +63,12 @@ pub(crate) struct OpenCloudArgs {
 #[derive(Subcommand)]
 enum OpenCloudCommand {
     #[command(
-        about = "Show the active API key's scopes, or store keys with add, list, remove and use"
+        about = "Show the active API key's scopes, or without a key what the user allows in Studio, or store keys with add, list, remove and use"
     )]
     Key(KeyArgs),
-    #[command(about = "List the experiences the key can reach, or find one by name")]
+    #[command(
+        about = "List the experiences the key can reach, or without a key those of the open Studio's account, or find one by name"
+    )]
     Games(GamesArgs),
     #[command(about = "Download a place the key can reach, optionally into a new project")]
     Fetch(FetchArgs),
@@ -543,6 +546,7 @@ impl OpenCloudArgs {
 
 pub(crate) fn run(args: OpenCloudArgs, project: Option<&Path>) -> Result<()> {
     super::keys::select(args.key.clone());
+    super::studio::offer(daemon_project_root(project));
     let (selected_universe, selected_place) =
         selector_ids(app::context::place_selector().as_deref());
     let universe = args.universe.or(selected_universe);
@@ -577,6 +581,9 @@ pub(crate) fn run(args: OpenCloudArgs, project: Option<&Path>) -> Result<()> {
         ) else {
             return error;
         };
+        if matches!(credential, super::transport::CloudAuth::Studio) {
+            return error;
+        }
         let bound = config::try_load_project(project, None)
             .ok()
             .flatten()
@@ -642,7 +649,11 @@ pub(crate) fn run(args: OpenCloudArgs, project: Option<&Path>) -> Result<()> {
                 if anonymous || oauth_env.is_some() {
                     bail!("cloud key requires an API key");
                 }
-                super::introspect_key(&key_env).map_err(cloud_error)?
+                match super::transport::keyless(&key_env) {
+                    true => super::studio::permissions()
+                        .context("There is no API key (`rbx oc key add NAME` stores one)")?,
+                    false => super::introspect_key(&key_env).map_err(cloud_error)?,
+                }
             }
             Some(KeyAction::Add { name }) => {
                 let secret = super::keys::read_secret_from_stdin()?;
@@ -664,7 +675,7 @@ pub(crate) fn run(args: OpenCloudArgs, project: Option<&Path>) -> Result<()> {
             if anonymous || oauth_env.is_some() {
                 bail!("cloud games requires an API key");
             }
-            super::discovery::games_command(&key_env, games.query.as_deref())?
+            super::discovery::games_command(&key_env, games.query.as_deref(), project)?
         }
         Break(OpenCloudCommand::Fetch(fetch)) => {
             if anonymous {

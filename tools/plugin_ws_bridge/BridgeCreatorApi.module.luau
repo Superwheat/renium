@@ -264,6 +264,44 @@ function BridgeCreatorApi.create(runtimeContext)
 		return result
 	end
 
+	-- What a generator of Studio made, found by its tag or path. Without either
+	-- it only tells whether the parent can be reached.
+	function api.placeMade(params)
+		local ok, result = pcall(function()
+			if params.parentPath then
+				reach(params.parentPath)
+			end
+			local made
+			if params.tag then
+				made = game:GetService("CollectionService"):GetTagged(params.tag)[1]
+			end
+			if made == nil and params.path then
+				made = resolvePath(params.path)
+			end
+			if made == nil then
+				return {}
+			end
+			withoutUndo(function()
+				if params.name then
+					made.Name = params.name
+				end
+				if params.parentPath then
+					local from = made.Parent
+					made.Parent = parentAt(params.parentPath)
+					if from.Name == "RBX_ASSISTANT_ANIMGEN" and #from:GetChildren() == 0 then
+						from:Destroy()
+					end
+				end
+			end)
+			return instanceResult(made)
+		end)
+		if not ok then
+			return { ok = false, error = tostring(result) }
+		end
+		result.ok = true
+		return result
+	end
+
 	function api.multiEdit(params)
 		assertRequestLeaseActive()
 		local path = tostring(params.filePath or params.path or "")

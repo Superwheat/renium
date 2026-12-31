@@ -221,6 +221,7 @@ pub(crate) fn studio_of(
                         | op::PACKAGE_UPDATE
                         | op::ASSET_INSERT
                         | op::GENERATE_MODEL
+                        | op::STUDIO_TOOL
                         | op::UPDATE_STUDIOS
                         | op::PLACE_PUBLISH
                         | op::GROUND_MOVES
