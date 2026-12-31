@@ -28,6 +28,7 @@
 
 - The message about a daemon that does not answer named the waiting command itself as what keeps it busy.
 - `rbx perf changing` names the lamps by the rule the engine follows. Before, it named all within 130 studs.
+- A folder that was renamed both on disk and in Studio while its `instances` file was missing came out twice after `rbx pl`. It stays one now, and the next push or Live Sync asks which name to keep.
 - A test window no longer loads Studio's own panels when the mouse only moves over it or it comes to the front, which could make the game stand still for half a second in the middle of a measurement.
 - `rbx sc --no-ui` no longer waits for the images of an interface that it does not show.
 - A film of a client ends with its Play, and `rbx rs` starts a new one without `rbx re` before it (was refused with "Recording conflict").

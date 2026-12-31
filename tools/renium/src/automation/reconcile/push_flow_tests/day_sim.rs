@@ -5384,6 +5384,52 @@ fn what_studio_deleted_comes_back_when_the_files_get_it_back() -> Result<()> {
 }
 
 #[test]
+fn a_folder_both_sides_renamed_stays_one_where_its_store_is_gone() -> Result<()> {
+    let folder = "src/ReplicatedStorage";
+    for (above, first) in [
+        ("Top", "pl"),
+        ("Above", "pl"),
+        ("Top", "lon"),
+        ("Above", "ps"),
+    ] {
+        for side in [ConflictSide::Studio, ConflictSide::Editor] {
+            let what = format!("{above}, {first}, {side:?}");
+            let fixture = day_fixture()?;
+            let mut day = day_of(
+                &fixture,
+                &[
+                    ("top", "Top", "Folder", "root"),
+                    ("fold", "Fold", "Folder", "top"),
+                    ("mid", "Mid", "StringValue", "fold"),
+                    ("code", "Code", "ModuleScript", "mid"),
+                ],
+            )?;
+            let source = day.root.join(folder);
+            fs::rename(source.join("Top/Fold"), source.join("Top/Mine"))?;
+            (day.studio.borrow_mut().nodes.get_mut("fold").unwrap()).name = "Theirs".into();
+            fs::remove_file(day.root.join(&day.scopes["ReplicatedStorage"][0]))?;
+            if first != "pl" {
+                assert!(day.run(first).is_err(), "{what}");
+            }
+            day.run("pl").with_context(|| what.clone())?;
+            if above != "Top" {
+                fs::rename(source.join("Top"), source.join(above))?;
+            }
+            assert!(day.run("lon").is_err(), "{what}");
+            day.start_deciding(side).with_context(|| what.clone())?;
+            day.run("pl")?;
+            let name = ["Theirs", "Mine"][usize::from(side == ConflictSide::Editor)];
+            for side in day.stand()? {
+                let held = side.iter().filter(|path| path.ends_with("/Code"));
+                let there = format!("ReplicatedStorage/{above}/{name}/Mid/Code");
+                assert_eq!(held.collect::<Vec<_>>(), [&there], "{what}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_store_that_was_away_while_its_target_moved_names_the_new_place() -> Result<()> {
     let after = [
         &["pl"][..],

@@ -782,6 +782,36 @@ pub(super) fn left_by_a_move(root: &Path, path: &Path, followed: &[Followed]) ->
     at.is_some_and(|at| followed.iter().any(|moved| place_key(&moved.from) == at))
 }
 
+/// The stores of `services` that the files lost and moved scripts of, where the
+/// files say what became of all their scripts and the last sync kept them: none
+/// where a script changed its service or the files changed another store too.
+pub(crate) fn lost_stores_moved_in(
+    context: &BoundContext,
+    synced: &SyncedFiles,
+    services: &[String],
+    followed: &[Followed],
+) -> Vec<PathBuf> {
+    let (root, source) = (Path::new(&context.root), Path::new(&context.source));
+    if (followed.iter()).any(|moved| moved.stores[0] != moved.stores[1]) {
+        return Vec::new();
+    }
+    let had = |store: &Path| synced.hashes.contains_key(store);
+    let mut lost = stores_lost([root, source], services, had);
+    lost.retain(|store| {
+        let file = root.join(store);
+        followed.iter().any(|moved| moved.stores[0] == file) && synced.kept(store).is_some()
+    });
+    let changed = |(path, last): (&PathBuf, &String)| {
+        is_store_path(path)
+            && !lost.contains(path)
+            && !contents::sha256(&root.join(path)).is_ok_and(|(now, _)| now == *last)
+    };
+    if !lost.is_empty() && synced.hashes.iter().any(changed) {
+        lost.clear();
+    }
+    lost
+}
+
 /// Lists a script that moved among what a pull kept only where it is now.
 pub(crate) fn list_where_moved(
     context: &BoundContext,

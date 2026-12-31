@@ -1921,6 +1921,7 @@ impl ExportProjectStage {
         current: &PathMap<PublishEntryState>,
         staged: &mut PathMap<PublishEntryState>,
     ) -> Result<Unsynced> {
+        guard.refuse_moved_on_both_sides(project_root, [current, staged])?;
         let (mut kept, mut conflicts) = guard.changes(current, staged);
         let mut found = Unsynced::default();
         let mut merged = ScopeSet::new([]);
@@ -3216,8 +3217,23 @@ pub(crate) struct PullGuard {
     gone_with_stores: Arc<HashSet<PathBuf>>,
     /// Whether the files have instances elsewhere than at the last sync.
     beside_moves: bool,
+    /// The stores the files lost and moved scripts of.
+    moved_in: Vec<PathBuf>,
     unkept: Option<PathBuf>,
 }
+
+/// Studio moved scripts too that the files moved in these stores, which are
+/// gone. Nothing was written.
+#[derive(Debug)]
+pub(crate) struct MovedOnBothSides(pub(crate) Vec<PathBuf>);
+
+impl std::fmt::Display for MovedOnBothSides {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "Both sides moved scripts of {:?}", self.0)
+    }
+}
+
+impl std::error::Error for MovedOnBothSides {}
 
 /// The digest of what both sides hold at some paths, `None` for nothing.
 pub(crate) type SettledFiles = PathMap<Option<String>>;
@@ -3290,6 +3306,7 @@ impl PullGuard {
             leaves_missing_stores: false,
             gone_with_stores: Arc::default(),
             beside_moves: false,
+            moved_in: Vec::new(),
             unkept: None,
         }
     }
@@ -3318,6 +3335,36 @@ impl PullGuard {
             beside_moves,
             ..self
         }
+    }
+
+    pub(crate) fn with_moves_in(self, moved_in: Vec<PathBuf>) -> Self {
+        Self { moved_in, ..self }
+    }
+
+    fn refuse_moved_on_both_sides(
+        &self,
+        project_root: &Path,
+        [local, incoming]: [&PathMap<PublishEntryState>; 2],
+    ) -> Result<()> {
+        let Some(files) = self
+            .last_sync
+            .as_ref()
+            .filter(|_| !self.moved_in.is_empty())
+        else {
+            return Ok(());
+        };
+        let left = |path: &PathBuf| {
+            crate::automation::reconcile::is_source_path(path)
+                && !local.contains_key(path)
+                && !incoming.contains_key(path)
+        };
+        let folders = script_folders(project_root, self.moved_in.iter());
+        let mut scripts =
+            (folders.iter()).flat_map(|(_, folder)| files.hashes.at_and_below(folder));
+        if scripts.any(|(path, _)| left(path)) {
+            return Err(MovedOnBothSides(self.moved_in.clone()).into());
+        }
+        Ok(())
     }
 
     /// Whether the project lost the file at `path` with no edit meant by it: a
@@ -3565,6 +3612,7 @@ impl SyncedFiles {
             leaves_missing_stores: false,
             gone_with_stores: Arc::default(),
             beside_moves: false,
+            moved_in: Vec::new(),
             unkept: Some(self.unkept_path()),
         }
     }
