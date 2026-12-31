@@ -4368,6 +4368,14 @@ fn multiplayer_start_deadline(started: Instant, last_progress: Instant) -> Insta
         .min(started + Duration::from_secs(240))
 }
 
+/// The next look at a start that ran out of its time while more programs wanted
+/// the processors than there are: Studio still loads then, at a fraction of its
+/// speed.
+fn more_time(started: Instant, now: Instant, overloaded: impl FnOnce() -> bool) -> Option<Instant> {
+    let last = started + Duration::from_secs(240);
+    (now < last && overloaded()).then(|| last.min(now + Duration::from_secs(20)))
+}
+
 fn leftover_test_processes(edit_pid: u32) -> Vec<u32> {
     match crate::studio::headless::of(edit_pid) {
         Some(session) => session.tests(),
@@ -5637,6 +5645,7 @@ fn launch_play_session(
     let mut unseen = started;
     let slow_line = launch.net.is_some_and(|net| net.rates().is_some());
     let mut arrived = 0;
+    let mut given = started;
     let mut later = plan
         .players()
         .map_or(0, |players| players - first_players(players));
@@ -5728,8 +5737,11 @@ fn launch_play_session(
         if slow_line {
             deadline = deadline.max(last_progress + Duration::from_secs(60));
         }
-        if Instant::now() >= deadline {
-            return Err(start_timeout_error(plan, last_seen, &last_status));
+        let now = Instant::now();
+        if now >= deadline.max(given) {
+            let overloaded = || crate::studio::bridge::overload().is_some();
+            given = more_time(started, now, overloaded)
+                .ok_or_else(|| start_timeout_error(plan, last_seen, &last_status))?;
         }
     }
 }
@@ -9542,6 +9554,21 @@ mod play_state_tests {
         for (server, gives_up) in [(0, 60), (5, 40), (39, 117)] {
             let after = |seconds| start + Duration::from_secs(seconds);
             assert_eq!(plan.start_deadline(start, after(server)), after(gives_up));
+        }
+    }
+
+    #[test]
+    fn a_start_on_an_overloaded_computer_gets_more_time() {
+        let started = Instant::now();
+        let after = |seconds| started + Duration::from_secs(seconds);
+        for (now, overloaded, looks_again) in [
+            (60, true, Some(80)),
+            (60, false, None),
+            (230, true, Some(240)),
+            (240, true, None),
+        ] {
+            let next = more_time(started, after(now), || overloaded);
+            assert_eq!(next, looks_again.map(after));
         }
     }
 
