@@ -39,6 +39,7 @@
 
 - **Folder of a module deleted from the files:** `rbx ps` takes it out of Studio as a whole. It left an empty Folder there.
 - **Rojo project that maps a whole service:** `rbx ps` takes out of Studio what a deleted `.model.json` or `.meta.json` file gave it. It said that Studio had changed it, and left it there.
+- **Deleted script in a Rojo project:** after `rbx ps`, its attributes and other values leave the `instances` files too. A new data file of the same name later took them over, and Studio refused the push with "Could not identify the previous instance".
 - **Empty folder in a Rojo project:** `rbx ps` makes it in Studio when it is new and takes it out when you delete it. It answered "unchanged" for both.
 - **File saved together with a new folder beside it:** Live Sync sends it too. It could miss a `.txt`, `.csv` or other data file of the same moment until the next edit.
 - **New script after a data file was deleted:** Live Sync sends it in a project that maps whole services too. It sent no new scripts there until it started again.

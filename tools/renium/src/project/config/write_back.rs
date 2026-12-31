@@ -761,7 +761,7 @@ fn before_edits(
     };
     let described = DescribedFiles::of_project(Some(loaded.clone()));
     let mut before = Files::new();
-    let mut unmade = BTreeSet::new();
+    let mut described_by_gone = BTreeSet::new();
     for (path, digest) in last_sync.hashes.iter() {
         if !described.holds(path) {
             continue;
@@ -770,9 +770,8 @@ fn before_edits(
         if is_metadata_sidecar(path) && !own.contains_key(&*file) {
             for staged in project_source_to_staged_relatives(loaded, &file)? {
                 let mut target = metadata_sidecar_target(loaded, &staged)?;
-                let made = places.get(&*target[0]);
-                if made.is_some_and(|made| made.at(&target).is_none()) {
-                    unmade.insert((path.parent(), target.pop()));
+                if places.contains_key(&*target[0]) {
+                    described_by_gone.insert((path.parent(), target.pop()));
                 }
             }
         }
@@ -784,13 +783,18 @@ fn before_edits(
             before.insert(file, Some(bytes.into()));
         }
     }
-    if !unmade.is_empty() {
+    if !described_by_gone.is_empty() {
         let naming = project_script_naming(&loaded.project);
         for path in last_sync.hashes.keys().filter(|path| is_source_path(path)) {
             let name = path.file_name().and_then(OsStr::to_str);
             let script = name.and_then(|name| infer_source_script(name, &naming));
-            if script.is_some_and(|(_, name, _)| unmade.contains(&(path.parent(), name))) {
-                before.insert(loaded.root.join(path), Some(Vec::new()));
+            let file = loaded.root.join(path);
+            let stands = |ending| file.with_extension(ending).exists();
+            if script.is_some_and(|(_, name, _)| described_by_gone.contains(&(path.parent(), name)))
+                && !stands("luau")
+                && !stands("lua")
+            {
+                before.insert(file, Some(Vec::new()));
             }
         }
     }

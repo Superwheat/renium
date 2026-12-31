@@ -62,7 +62,7 @@ impl MutationInput<'_> {
             changes,
             &self.args.project.project_root,
             root.context("no project")?,
-            self.expected_project,
+            (self.expected_project, &self.plan.changed_paths),
             (self.kept_stores, self.merged.as_deref_mut()),
         )?;
         for write in &changes.settings_writes {
@@ -5279,14 +5279,15 @@ impl RojoPair {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&sent);
         MUTATION.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move |_, input| {
+            *slot.borrow_mut() = Some(Box::new(move |_, mut input| {
                 // A plan that names nothing is all there is to send.
                 let is_named = !input.args.target_settings_ids.is_empty()
                     || !input.args.changed_paths.is_empty();
                 let collected = crate::editor::sync::collect_project_editor_changes;
                 let changes = is_named.then(|| collected(input.args)).transpose()?;
-                let changes = changes.iter().flat_map(|(it, _)| &it.instance_changes);
-                for change in input.plan.instance_deletes.iter().chain(changes) {
+                let mut changes = changes.map(|(it, _)| it).unwrap_or_default();
+                let collected = &changes.instance_changes;
+                for change in input.plan.instance_deletes.iter().chain(collected) {
                     let rows = change.instances.iter().map(|row| {
                         let name = row.path_segments.last().map_or("", String::as_str);
                         format!("{} {name}", change.mode)
@@ -5300,9 +5301,10 @@ impl RojoPair {
                         }));
                 }
                 *studio.lock().unwrap() = after;
+                let (generated, read) = input.written(&mut changes)?;
                 Ok(StagedPushResult {
-                    read: HashSet::new(),
-                    generated: ProjectSnapshot::default(),
+                    read,
+                    generated,
                     summary: summary(true),
                 })
             }));
@@ -5374,59 +5376,68 @@ fn a_push_sends_that_a_script_went_with_its_meta_file() -> Result<()> {
     Ok(())
 }
 
-/// Files of one name go beside a script with a meta file.
+/// Files of one name go, with or beside a script that has a meta file, and leave
+/// no rows in the stores.
 #[test]
 fn a_push_sends_that_files_of_one_name_went() -> Result<()> {
-    for shape in RojoPair::SHAPES {
-        let pair = RojoPair::new(shape)?;
-        fs::write(pair.file("A.luau"), "return 1")?;
-        fs::write(pair.file("A.meta.json"), "{}")?;
-        let script = ("A", "ModuleScript", None);
-        let [module, local] = ["ModuleScript", "LocalScript"].map(|class| ("T", class, None));
-        let marked = ("T.x", "LocalScript", Some(1));
-        let value = ("T", "StringValue", None);
-        let model = r#"{"className":"StringValue","properties":{"Value":"x"}}"#;
-        let mut held = vec![script];
-        let (sent, answer) = pair.push([&held, &held], false)?;
-        assert_eq!(sent, [""; 0], "{shape:?} {answer:?}");
-        let mut push = |files: &[(&str, &str)], now: &[Held]| {
-            for (file, text) in files {
-                match text.is_empty() {
-                    true => fs::remove_file(pair.file(file))?,
-                    false => fs::write(pair.file(file), text)?,
-                }
-            }
-            let pushed = pair.push([&held, now], false)?;
-            held = now.to_vec();
-            Ok::<_, anyhow::Error>(pushed)
-        };
-        let text = "return 1";
-        let (sent, answer) = push(
-            &[("T.luau", text), ("T.client.luau", text)],
-            &[script, module, local],
-        )?;
-        assert!(!sent.is_empty(), "{shape:?} {answer:?}");
-        let meta = r#"{"attributes":{"N":1}}"#;
-        let (sent, answer) = push(
-            &[
-                ("T.x.client.luau", text),
-                ("T.model.json", model),
-                ("T.x.meta.json", meta),
+    let (text, meta) = ("return 1", r#"{"attributes":{"N":1}}"#);
+    let model = r#"{"className":"StringValue","properties":{"Value":"x"}}"#;
+    let script = ("A", "ModuleScript", None);
+    let [module, local, value] =
+        ["ModuleScript", "LocalScript", "StringValue"].map(|class| ("T", class, None));
+    let marked = ("T.x", "LocalScript", Some(1));
+    let of_marked = [("T.x.client.luau", text), ("T.x.meta.json", meta)];
+    let beside = |files: &[(&'static str, &'static str)]| [files, &of_marked].concat();
+    let both = [("T.luau", text), ("T.client.luau", text)];
+    let cases = [
+        (
+            beside(&[both[0], both[1], ("T.model.json", model)]),
+            vec![module, local, marked, value],
+        ),
+        (
+            beside(&[both[0], ("T.txt", "x")]),
+            vec![module, value, marked],
+        ),
+        (
+            [&both[..], &[("T.meta.json", meta)]].concat(),
+            vec![
+                ("T", "ModuleScript", Some(1)),
+                ("T", "LocalScript", Some(1)),
             ],
-            &[script, module, local, marked, value],
-        )?;
-        assert!(!sent.is_empty(), "{shape:?} {answer:?}");
-        let gone = [
-            "T.luau",
-            "T.client.luau",
-            "T.model.json",
-            "T.x.client.luau",
-            "T.x.meta.json",
-        ];
-        let (mut sent, answer) = push(&gone.map(|file| (file, "")), &[script])?;
-        sent.sort();
-        let wanted = ["T", "T", "T", "T.x"].map(|name| format!("deleteInstances {name}"));
-        assert_eq!(sent, wanted, "{shape:?} {answer:?}");
+        ),
+    ];
+    for shape in RojoPair::SHAPES {
+        for (files, made) in &cases {
+            let pair = RojoPair::new(shape)?;
+            fs::write(pair.file("A.luau"), text)?;
+            fs::write(pair.file("A.meta.json"), "{}")?;
+            let (sent, answer) = pair.push([&[script]; 2], false)?;
+            assert_eq!(sent, [""; 0], "{shape:?} {answer:?}");
+            for (file, text) in files {
+                fs::write(pair.file(file), text)?;
+            }
+            let all = [&[script], &made[..]].concat();
+            let (sent, answer) = pair.push([&[script], &all], false)?;
+            assert_eq!(sent.len(), made.len(), "{shape:?} {files:?} {answer:?}");
+            for (file, _) in files {
+                fs::remove_file(pair.file(file))?;
+            }
+            let (mut sent, answer) = pair.push([&all, &[script]], false)?;
+            sent.sort();
+            let wanted = made.iter().map(|row| format!("deleteInstances {}", row.0));
+            let mut wanted = wanted.collect::<Vec<_>>();
+            wanted.sort();
+            assert_eq!(sent, wanted, "{shape:?} {files:?} {answer:?}");
+            let store = Path::new(&pair.fixture.context.root).join(match pair.source {
+                "src/shared" => "instances/ReplicatedStorage/Shared.renium",
+                _ => "instances/ReplicatedStorage.renium",
+            });
+            if store.exists() {
+                let mut held = SettingsBytecode::read_file(&store)?.instances;
+                held.retain(|row| row.name.starts_with('T'));
+                assert_eq!(held.len(), 0, "{shape:?} {files:?}");
+            }
+        }
     }
     Ok(())
 }
