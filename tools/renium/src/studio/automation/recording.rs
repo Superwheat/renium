@@ -2364,15 +2364,21 @@ mod tests {
     #[test]
     fn a_pipelined_recording_ends_with_its_capture_thread_when_it_is_stopped() {
         let run = Pipelined::new("recording-pipelined-stop");
-        let sent = std::sync::atomic::AtomicUsize::new(0);
         let finished = run
             .record(|frames, done| {
+                let mut sent = 0;
                 while !done.load(Ordering::Relaxed) {
-                    if sent.fetch_add(1, Ordering::Relaxed) == 4 {
-                        thread::sleep(Duration::from_millis(100));
+                    let frame = picture(64, 32, |x, _| [x as u8, 0, 0, 255]);
+                    // One more than the queue holds goes out only once the recording has
+                    // begun, however busy the computer is.
+                    let begun = queue_depth(&frame) + 1;
+                    if sent >= begun {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    if sent == begun + 4 {
                         run.stop.set(Instant::now()).unwrap();
                     }
-                    let frame = picture(64, 32, |x, _| [x as u8, 0, 0, 255]);
+                    sent += 1;
                     if frames.send(Ok((frame, Instant::now()))).is_err() {
                         break;
                     }
