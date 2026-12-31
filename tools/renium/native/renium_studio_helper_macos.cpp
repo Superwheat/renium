@@ -2661,6 +2661,14 @@ static void* RunServer(void*)
 #ifndef RENIUM_NATIVE_HELPER_TEST
 __attribute__((constructor)) static void StartReniumHelper()
 {
+    // Studio's allocator gives free memory back to the system only after a
+    // while, and takes the whole of a page again for the first block in it. So
+    // Studio held 700 MB more than it needed when it had just opened, and over
+    // 1 GB after some tests. One of the two alone changes little. It reads them
+    // after this function has run; as flags of Studio they come too late. On
+    // Windows Roblox sets both. Values the user set stay.
+    setenv("MIMALLOC_PURGE_DELAY", "0", 0);
+    setenv("MIMALLOC_PAGE_COMMIT_ON_DEMAND", "1", 0);
     // A test never begins with the real saves instead of its own.
     if (!ReniumTakeOverSaves())
         _exit(1);

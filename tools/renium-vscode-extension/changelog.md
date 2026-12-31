@@ -34,6 +34,9 @@
 - **Script moved out of a service whose store file is gone:** it stays the same instance with its attributes, and references to it lead to its new place. `rbx ps` and `rbx lon` made a second one and removed the first when the store file came back.
 - **Instance deleted in Studio but edited in the files, with a renamed reference target:** `rbx pl` keeps the instance with a reference to the target's new name instead of the old one, which a place built from the files could not find.
 - **Pulled edit taken back by Git, then an older save:** an edit made in Studio, saved and pulled no longer comes back over the files after Git reverts it and Studio reopens that save. It did when another instance of the service had been deleted or moved in Studio before the pull.
+### Improvements
+
+- **Studio on a Mac takes up to 1 GB less memory.** With a large game it held 2.5 GB instead of 3.2 just after it opened, and 3.2 instead of 4.3 after 16 tests in a row. Tests start as fast and run as smoothly as before. It holds for each Studio that starts after the update.
 
 ## 0.8.1 - 2026-12-31
 
