@@ -1384,6 +1384,12 @@ pub(super) fn learn_studio(
             _ => None,
         });
     let forms = forms.collect::<Digests>();
+    // An edit of a script that moved in the files is told where it is there.
+    let left_edited = |path: &Path| {
+        !has_file(path)
+            && matches!(studio.entries.get(path), Some(SnapshotEntry::File(bytes))
+                if digest(bytes).as_ref() != last.hashes.get(path))
+    };
     let paths = (files.entries.iter())
         .filter(|(_, entry)| matches!(entry, SnapshotEntry::File(_)))
         .map(|(path, _)| path)
@@ -1393,7 +1399,10 @@ pub(super) fn learn_studio(
             (!known.contains(path) || new && is_store_path(path))
                 && match compared {
                     Some((_, by)) => {
-                        new || !by.studio.contains(*path) || by.editor.contains(*path) || by.decided
+                        new || !by.studio.contains(*path)
+                            || by.editor.contains(*path)
+                            || by.decided
+                            || left_edited(path)
                     }
                     None => new,
                 }

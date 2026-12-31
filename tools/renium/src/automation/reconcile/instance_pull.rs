@@ -1138,6 +1138,29 @@ impl StudioMoved {
         Ok(self)
     }
 
+    /// Has the services be captured whole whose stores among the files `unsent`
+    /// refer to what moved: Studio does not know these references yet.
+    pub(crate) fn referred_in_unsent(
+        &mut self,
+        root: &Path,
+        unsent: &BTreeSet<PathBuf>,
+    ) -> Result<()> {
+        let stores = unsent.iter().filter(|path| {
+            is_store_path(path)
+                && service_of_store(path).is_some_and(|service| !self.services.contains(&service))
+        });
+        let stores = stores.cloned().collect::<Vec<_>>();
+        if stores.is_empty() || self.paths_moved.is_empty() {
+            return Ok(());
+        }
+        let changes = structural_changes_from_touched(&self.paths_moved, &self.touched);
+        let files = capture_snapshot(root, &stores)?;
+        for service in referring_services_for_changes(&files, &changes)? {
+            self.as_a_whole(&service, false);
+        }
+        Ok(())
+    }
+
     /// The services a capture of whole services takes.
     pub(crate) fn captured(&self) -> BTreeSet<String> {
         self.services.union(&self.referring).cloned().collect()

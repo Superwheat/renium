@@ -1012,7 +1012,8 @@ pub(super) fn settle_references_between_stores(
 /// and to the target where the files know its id. Where none does, the target
 /// moved in the files too and is found by the id it has on that side. A target
 /// in a store that is no part of the merge stands where that is `beside` it,
-/// and one that came into the store of the reference has no path.
+/// and one that came into the store of the reference has no path. What the
+/// merge took from Studio leads to what stands there in Studio.
 pub(super) fn refer_to_where_it_stands(
     sides: &SnapshotSides<'_>,
     merged: &mut PathMap<SnapshotEntry>,
@@ -1023,6 +1024,7 @@ pub(super) fn refer_to_where_it_stands(
     let files = &sides.editor.entries;
     let (mut trees, mut files_trees) = (HashMap::new(), HashMap::new());
     let mut others = [Some(sides.studio), sides.baseline].map(|side| (side, HashMap::new()));
+    let (studio, mut studio_trees) = (sides.aligned.unwrap_or(sides.studio), HashMap::new());
     let by_path = |place: EditorInstancePath| {
         let [segments, ordinals] = PATH;
         [
@@ -1050,6 +1052,13 @@ pub(super) fn refer_to_where_it_stands(
                     }
                 }
             }
+            if let Some(Some(taken)) = named.others.last()
+                && let Some(target) = standing_at(taken, &studio.entries, &mut studio_trees)?
+                && standing_at(taken, merged, &mut trees)? != Some(target)
+                && let Some(place) = place_of(target, taken, &trees)
+            {
+                leading.push((by_path(place), taken.clone(), named.at()));
+            }
             let mut leads = |reference: &Value| {
                 let there = standing_at(reference, merged, &mut trees)?;
                 Ok::<_, anyhow::Error>(there.is_some_and(|there| id.is_none_or(|id| id == there)))
@@ -1060,7 +1069,8 @@ pub(super) fn refer_to_where_it_stands(
             if let (Some(id), Some(SnapshotEntry::File(store))) = (id, merged.get(&path))
                 && SettingsBytecode::held_rows(store)?.1.contains_key(id)
             {
-                leading.push((PATH.map(|key| (key, None)), named));
+                let at = named.at();
+                leading.push((PATH.map(|key| (key, None)), named.held, at));
                 continue;
             }
             let mut place = None;
@@ -1087,7 +1097,8 @@ pub(super) fn refer_to_where_it_stands(
                 let there = target.and_then(|target| place_of(target, other, &trees));
                 place = there.map(by_path);
             }
-            leading.extend(place.map(|place| (place, named)));
+            let at = named.at();
+            leading.extend(place.map(|place| (place, named.held, at)));
         }
         if leading.is_empty() {
             continue;
@@ -1099,10 +1110,10 @@ pub(super) fn refer_to_where_it_stands(
                 && reference_id(held).is_some_and(|id| rows.contains_key(id))
         };
         let mut renamed = false;
-        for (place, named) in leading {
-            let held = (rows.get(&named.settings_id))
-                .and_then(|row| document.instances[*row].properties.get_mut(&named.property))
-                .filter(|held| PATH.iter().all(|key| held.get(key) == named.held.get(key)))
+        for (place, was, (id, property)) in leading {
+            let held = (rows.get(&id))
+                .and_then(|row| document.instances[*row].properties.get_mut(&property))
+                .filter(|held| PATH.iter().all(|key| held.get(key) == was.get(key)))
                 .filter(|held| !held.as_object().is_some_and(&stands_here))
                 .and_then(Value::as_object_mut);
             let Some(held) = held else {

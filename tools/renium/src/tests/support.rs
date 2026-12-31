@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
@@ -181,7 +182,7 @@ impl SimRng {
 /// hold. `RENIUM_SIM_SEEDS=N` runs N seeds instead of `default_seeds`,
 /// `RENIUM_SIM_FIRST=S` starts at seed S, and `RENIUM_SIM_SEED=S` replays one
 /// seed and prints its steps; `RENIUM_SIM_SEED=S,T` runs those without them.
-/// Gives the number of seeds it ran.
+/// Gives the number of seeds it ran. One that does not end stops the tests.
 pub(crate) fn run_seeds(
     default_seeds: u64,
     run: impl Fn(u64, &mut Vec<String>) -> Result<(), String> + Sync,
@@ -238,10 +239,18 @@ pub(crate) fn run_seeds_and(
         },
         |threads| threads as usize,
     );
+    let running = std::sync::Mutex::new(HashMap::new());
+    let (works, ended) = std::sync::mpsc::channel::<()>();
     std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
+        scope.spawn(|| stop_at_endless(&running, ended));
+        for worker in 0..workers {
+            let works = works.clone();
+            let (next, seeds, failures, running, run) = (&next, &seeds, &failures, &running, &run);
+            scope.spawn(move || {
+                let _works = works;
                 while let Some(&seed) = seeds.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let began = std::time::Instant::now();
+                    running.lock().unwrap().insert(worker, (seed, began));
                     let mut log = Vec::new();
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         run(seed, &mut log)
@@ -264,8 +273,10 @@ pub(crate) fn run_seeds_and(
                             .push((seed, format!("{steps}seed {seed}: {failure}")));
                     }
                 }
+                running.lock().unwrap().remove(&worker);
             });
         }
+        drop(works);
     });
     let mut failures = failures.into_inner().unwrap();
     failures.sort();
@@ -281,6 +292,25 @@ pub(crate) fn run_seeds_and(
             .join("\n")
     );
     count as u64
+}
+
+/// Ends the process once one of the seeds `running` takes longer than any does.
+fn stop_at_endless(
+    running: &std::sync::Mutex<HashMap<usize, (u64, std::time::Instant)>>,
+    ended: std::sync::mpsc::Receiver<()>,
+) {
+    use std::sync::mpsc::RecvTimeoutError::Timeout;
+    const LONGEST: std::time::Duration = std::time::Duration::from_secs(300);
+    while ended.recv_timeout(std::time::Duration::from_secs(1)) == Err(Timeout) {
+        let running = running.lock().unwrap();
+        if let Some((seed, _)) = running
+            .values()
+            .find(|(_, began)| began.elapsed() > LONGEST)
+        {
+            let _ = writeln!(std::io::stderr(), "seed {seed}: it does not end");
+            std::process::exit(101);
+        }
+    }
 }
 
 /// Raw saved names, including both a service-name collision and a same-Name
