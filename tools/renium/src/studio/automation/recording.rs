@@ -102,6 +102,8 @@ struct ActiveRecording {
     /// is watched.
     worker: Option<JoinHandle<Result<FinishedRecording>>>,
     view: Option<View>,
+    /// The client whose Play it shows, which it ends with.
+    plays: Option<String>,
     /// The client whose screen it shows, by runtime and selector.
     client: Option<(String, Option<String>)>,
     /// What its view told when Play ended before the recording did.
@@ -109,6 +111,10 @@ struct ActiveRecording {
 }
 
 impl ActiveRecording {
+    fn runs(&self) -> bool {
+        (self.worker.as_ref()).is_some_and(|worker| !worker.is_finished())
+    }
+
     /// Ends the watching and tells what was seen since `action_ms`.
     fn judge(&mut self, bridge: &BridgeServer, action_ms: u64) -> Option<Result<Value>> {
         let view = self.view.take()?;
@@ -121,19 +127,23 @@ impl ActiveRecording {
     }
 }
 
-/// Ends the watching in the runtimes that are about to go with their Play.
+/// Ends the films of the runtimes that are about to go with their Play, and
+/// what is watched there. `re` still tells of them.
 pub(super) fn judge_ending(bridge: &BridgeServer, ending: &[Value]) {
     let project = crate::app::context::project_override().unwrap_or_default();
     let turn = turn(project.parent().unwrap_or(&project));
     let _turn = turn.lock_recover();
-    let ends = |view: &View| {
-        ending
-            .iter()
-            .any(|client| client["runtimeId"] == view.runtime)
-    };
+    let ends = |runtime: &String| ending.iter().any(|client| client["runtimeId"] == *runtime);
+    for active in ACTIVE.lock_recover().iter() {
+        if active.plays.as_ref().is_some_and(ends) {
+            let _ = active.stop.set(Instant::now());
+        }
+    }
     let ended = ACTIVE
         .lock_recover()
-        .extract_if(.., |active| active.view.as_ref().is_some_and(ends))
+        .extract_if(.., |active| {
+            active.view.as_ref().is_some_and(|view| ends(&view.runtime))
+        })
         .collect::<Vec<_>>();
     for mut active in ended {
         active.said = active.judge(bridge, 0);
@@ -143,20 +153,19 @@ pub(super) fn judge_ending(bridge: &BridgeServer, ending: &[Value]) {
 
 /// Whether one is still being written.
 pub(crate) fn runs() -> bool {
-    let active = ACTIVE.lock_recover();
-    let mut workers = active.iter().filter_map(|active| active.worker.as_ref());
-    workers.any(|worker| !worker.is_finished())
+    ACTIVE.lock_recover().iter().any(ActiveRecording::runs)
 }
 
-/// The recording of this Studio that is over but was never ended, which a new
-/// one replaces. One that still runs is in its way.
-fn left_over(pid: u32) -> Result<Option<ActiveRecording>> {
+/// The recording of this Studio that is over, or whose Play is, but was never
+/// ended, which a new one replaces. One that still films is in its way.
+fn left_over(pid: u32, bridge: &BridgeServer) -> Result<Option<ActiveRecording>> {
     let mut slot = ACTIVE.lock_recover();
     let Some(at) = slot.iter().position(|active| active.pid == Some(pid)) else {
         return Ok(None);
     };
     let active = &slot[at];
-    if active.worker.as_ref().is_some_and(|run| !run.is_finished()) {
+    let gone = |runtime: &String| !bridge.is_connected(runtime);
+    if active.runs() && !active.plays.as_ref().is_some_and(gone) {
         let ago = now_ms().saturating_sub(active.started_unix_ms) / 1000;
         bail!(
             "Recording conflict: {id} is still active: started {ago} s ago in {root}, for {most} s of film. `rbx re {id}` ends it",
@@ -1888,6 +1897,7 @@ pub(crate) fn start(
             stop: Arc::default(),
             worker: None,
             view: View::take(bridge, view_target, player, &request.view, watched(None))?,
+            plays: None,
             client: None,
             said: None,
         };
@@ -1899,13 +1909,19 @@ pub(crate) fn start(
             "note": format!("{refused}, so there is no video; `rbx re` tells what is wrong with the motion and the sounds"),
         }));
     }
-    let left = left_over(pid)?;
+    let left = left_over(pid, bridge)?;
     let left = left.map(|mut left| {
+        let _ = left.stop.set(Instant::now());
         let _ = left.judge(bridge, 0);
+        let film = left.worker.take().map(JoinHandle::join);
+        let place = match film {
+            Some(Ok(Ok(_))) => format!("is in {}", left.output.display()),
+            Some(Ok(Err(error))) => format!("has no film: {error:#}"),
+            _ => "has no film".to_string(),
+        };
         format!(
-            "The recording {} from before, which nobody ended, is in {}",
-            left.id,
-            left.output.display()
+            "The recording {} from before, which nobody ended, {place}",
+            left.id
         )
     });
     // Meanwhile the view gets ready.
@@ -2030,6 +2046,9 @@ pub(crate) fn start(
         .as_ref()
         .filter(|_| request.play)
         .map(|view| view.play(bridge));
+    let runtime = (view_target == BridgeTarget::Client)
+        .then(|| bridge.play_runtime_for_selector(view_target, player))
+        .flatten();
     ACTIVE.lock_recover().push(ActiveRecording {
         id: id.clone(),
         root: root.to_path_buf(),
@@ -2044,9 +2063,8 @@ pub(crate) fn start(
         stop,
         worker: Some(worker),
         view,
-        client: (view_target == BridgeTarget::Client && !request.view.no_ui)
-            .then(|| bridge.play_runtime_for_selector(view_target, player))
-            .flatten()
+        plays: runtime.clone().filter(|_| !use_studio),
+        client: (runtime.filter(|_| !request.view.no_ui))
             .map(|runtime| (runtime, player.map(str::to_string))),
         said: None,
     });
@@ -2114,7 +2132,9 @@ pub(crate) fn end(parameters: &Value, bridge: &BridgeServer, root: &Path) -> Res
         };
         let own = |recording: &ActiveRecording| recording.root == root;
         let index = match request.recording_id.as_deref() {
-            _ if slot.is_empty() => bail!("Recording conflict: no recording is active"),
+            _ if slot.is_empty() => bail!(
+                "no recording is active. `rbx rs` starts one, also where the last one was never ended"
+            ),
             Some(requested) => (slot.iter().position(|recording| recording.id == requested))
                 .with_context(|| {
                     format!(
@@ -2424,6 +2444,64 @@ mod tests {
     }
 
     #[test]
+    fn a_film_ends_with_its_play_and_is_in_no_ones_way() {
+        const PID: u32 = 4_000_000_001;
+        let bridge = crate::studio::bridge::routing_tests::fixture();
+        let film = |plays: Option<&str>| {
+            let stop = Arc::<Stop>::default();
+            let until = Arc::clone(&stop);
+            let worker = thread::spawn(move || {
+                while until.get().is_none() {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                bail!("no picture")
+            });
+            ACTIVE.lock_recover().push(ActiveRecording {
+                id: format!("film of {plays:?}"),
+                root: PathBuf::from("a project of its own"),
+                output: PathBuf::from("out.mp4"),
+                target: "play-client",
+                window: String::new(),
+                pid: Some(PID),
+                fps: 60.0,
+                started_unix_ms: 0,
+                max_seconds: 10.0,
+                event: None,
+                stop: Arc::clone(&stop),
+                worker: Some(worker),
+                view: None,
+                plays: plays.map(str::to_string),
+                client: None,
+                said: None,
+            });
+            stop
+        };
+        let stop = film(None);
+        let refused = left_over(PID, &bridge).err().unwrap().to_string();
+        assert!(refused.contains("is still active"), "{refused}");
+        judge_ending(&bridge, &[json!({ "runtimeId": "another" })]);
+        assert!(stop.get().is_none());
+        stop.set(Instant::now()).unwrap();
+        ACTIVE
+            .lock_recover()
+            .retain(|active| active.pid != Some(PID));
+
+        let stop = film(Some("gone"));
+        assert_eq!(
+            left_over(PID, &bridge).unwrap().unwrap().id,
+            "film of Some(\"gone\")"
+        );
+        stop.set(Instant::now()).unwrap();
+
+        let stop = film(Some("ends"));
+        judge_ending(&bridge, &[json!({ "runtimeId": "ends" })]);
+        assert!(stop.get().is_some());
+        ACTIVE
+            .lock_recover()
+            .retain(|active| active.pid != Some(PID));
+    }
+
+    #[test]
     fn few_pictures_without_a_window_are_not_blamed_on_a_quick_encoder() {
         let active = ActiveRecording {
             id: "rec-1".into(),
@@ -2439,6 +2517,7 @@ mod tests {
             stop: Arc::default(),
             worker: None,
             view: None,
+            plays: None,
             client: None,
             said: None,
         };
@@ -2650,6 +2729,7 @@ mod tests {
                 stop,
                 worker: Some(worker),
                 view: None,
+                plays: None,
                 client: None,
                 said: None,
             });

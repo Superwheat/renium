@@ -4006,6 +4006,17 @@ pub(super) struct ShotArgs {
         conflicts_with_all = ["look_at", "from", "around", "play", "preview", "like", "same_as", "size", "crop", "annotate", "frames_ms"]
     )]
     pub(super) visit: Vec<String>,
+    #[arg(
+        help = "Show the same in each of these states: Luau that makes it, run as `rbx l` does, with a name for its pictures: 'dark=workspace.Lamp.Enabled = false'. Each picture is taken once the view is still. Goes with --visit and --levels; the last state stays",
+        long,
+        value_name = "NAME=LUAU",
+        num_args = 1..,
+        conflicts_with_all = ["around", "play", "like", "same_as", "frames_ms"]
+    )]
+    pub(super) states: Vec<String>,
+    /// The picture is taken once nothing changes but what always moves.
+    #[arg(skip)]
+    pub(super) still: bool,
     #[command(flatten)]
     pub(super) view: CameraArgs,
 }
@@ -4188,6 +4199,9 @@ pub(super) struct ReviewSelection {
     pub(super) at_ms: Vec<u64>,
     #[arg(long,value_delimiter=',',value_name="SECONDS",conflicts_with_all=["page","frame"],help="Contact sheet at these times of the game, as workspace:GetServerTimeNow() told them")]
     pub(super) at_game: Vec<f64>,
+    /// What does not fit its neighbors: the largest on page 1.
+    #[arg(long,value_name="PAGE",conflicts_with_all=["page","frame","frames","at_ms","at_game"],num_args=0..=1,default_missing_value="1",value_parser = clap::value_parser!(u32).range(1..),help="What changes at once or shows for a moment, 8 on a page, the largest first: each before, at and after")]
+    pub(super) jumps: Option<u32>,
     #[arg(
         long,
         value_name = "X,Y,WIDTH,HEIGHT",

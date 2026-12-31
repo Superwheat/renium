@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- `jumps` of a film also finds what vanishes or shows up among things that move, such as a part of a swarm, and changes of color alone, also where a slow machine films only a few pictures a second. It names the largest 8 first (was 4 in all), and `rbx rf FILM --jumps 2` shows the next ones.
+- `rbx re` and `rbx rf` say in `gaps` where a film has no new picture for longer than usual.
+- A film of a client ends with its Play, and `rbx rs` starts a new one without `rbx re` before it (was refused with "Recording conflict").
+- `rbx sc --states 'dark=LUAU' 'bright=LUAU'` takes the same view in several states, with `--visit` and `--levels` too, each once it is still. With a folder for `-o` each picture gets a file of its own.
+- `rbx sc --no-ui` no longer waits for the images of an interface that it does not show.
+
 ## 0.8.1 - 2026-12-31
 
 The two biggest additions are parallel project copies for agents sharing a game (`rbx turn --copy`) and support for Headless Studio. This release also lets `rbx test --offline` run most game code, adds pre-flight command checks and keyless `rbx oc`, speeds up `rbx collab join` and `rbx ck --types`, and fixes Studio dialog, graphics, and sync edge cases.
