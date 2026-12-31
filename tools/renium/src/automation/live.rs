@@ -16,8 +16,8 @@ use super::reconcile::{
     AppliedEditorChanges, BaselineSide, Conflict, Coordinator, LiveChanges, PairConfiguration,
     PairIdentity, PairMode, PairSetup, deferred_fields_error, edited_aside,
     files_beside_unreadable, files_that_cannot_go, held_pull_proof, is_source_path,
-    lost_with_a_store, push_project_delta, retry_where_studio_changed, sent_again, settle_aside,
-    studio_change_guard_from_state, unkept_note,
+    lost_with_a_store, make_ready_to_send, push_project_delta, retry_where_studio_changed,
+    sent_again, services_to_make_ready, settle_aside, studio_change_guard_from_state, unkept_note,
 };
 use super::runtime::{
     acknowledge_pulled_changes, automation_failure_ref, automation_pull_args, automation_push_args,
@@ -31,7 +31,7 @@ use crate::editor::sync::{StudioChangeGuard, StudioChangedBeforePush};
 use crate::project::config;
 use crate::project::package_links::{propagate_shared_links_from, shared_link_sources_touched};
 use crate::snapshot::export::{
-    PublishEntryState, PublishedProjectChanges, PullGuard, is_store_path,
+    PublishEntryState, PublishedProjectChanges, PullGuard, SendsOn, is_store_path,
 };
 use crate::studio::automation::sessions;
 use crate::studio::bridge::{BridgeRequestLease, BridgeServer, BridgeTarget};
@@ -1598,6 +1598,7 @@ impl Manager {
                     worker_control.finish();
                     return;
                 }
+                crate::system::go_first();
                 let _selection = bound_context::select_for_thread(&context);
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     run(Worker {
@@ -3289,7 +3290,7 @@ fn receive_project_event(
     timeout: Duration,
 ) -> Result<ProjectEventOutcome> {
     let mut outcome = ProjectEventOutcome::default();
-    match project.watcher.receiver().recv_timeout(timeout) {
+    match project.watcher.next_within(timeout) {
         Ok(Ok(event)) if event.paths.is_empty() => outcome.mark = event.tracker(),
         Ok(Ok(_)) if control.file_pause_count.load(Ordering::Acquire) > 0 => {
             outcome.rescan = true;
@@ -3626,6 +3627,9 @@ struct LiveLoop {
     git_works: Option<(Instant, String)>,
     /// The last mark that came with the news of files.
     mark: usize,
+    _sends_on: SendsOn,
+    /// The services to make ready for their first push, once these are known.
+    unready: Option<Vec<String>>,
     /// The stores last said to be missing.
     missing: BTreeSet<PathBuf>,
     // Files a pull kept back while Studio also changed them: their next
@@ -3686,6 +3690,8 @@ impl LiveLoop {
             concurrent_edit_retries: 0,
             git_works: None,
             mark: 0,
+            _sends_on: SendsOn::begin(),
+            unready: None,
             missing: BTreeSet::new(),
             studio_conflicts: BTreeSet::new(),
             shared_links_due: None,
@@ -4509,7 +4515,23 @@ impl LiveLoop {
             self.push_ready = false;
             return Ok(false);
         }
-        profile::logged("live push", || self.push_files(&paths, ahead))
+        let alone = self.is_small(&paths);
+        let push = || self.push_files(&paths, ahead);
+        profile::logged("live push", || match alone {
+            true => rayon_core::alone(push),
+            false => push(),
+        })
+    }
+
+    /// Whether so little is in the project and in the push of `paths` that
+    /// other threads would not have it done sooner.
+    fn is_small(&self, paths: &[PathBuf]) -> bool {
+        let stores = self.baseline.iter();
+        let stores = stores.filter(|(path, _)| path.extension().is_some_and(|it| it == "renium"));
+        paths.len() <= 8
+            && self.baseline.len() <= 2048
+            && stores.map(|(_, stamp)| stamp.length).sum::<u64>()
+                <= crate::system::contents::FEW_BYTES as u64
     }
 
     fn push_files(&mut self, paths: &[PathBuf], ahead: Option<AskedAhead>) -> Result<bool> {
@@ -4558,6 +4580,32 @@ impl LiveLoop {
             Ok(generated_paths) => self.record_push_success(&push, generated_paths),
             Err(error) => self.record_push_failure(&push, error),
         }
+    }
+
+    /// Makes the copies of a service that its first push would wait for, one
+    /// service at a time while nothing else is to do.
+    fn make_ready(&mut self) {
+        let is_quiet = !self.push_ready && !self.studio.pull_ready && self.pending.is_empty();
+        if !is_quiet
+            || self.last_event.elapsed() < SETTLE_QUIET_PERIOD
+            || self.unready.as_ref().is_some_and(Vec::is_empty)
+            || !self.control.writes_enabled.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let done = match &mut self.unready {
+            Some(services) => (services.pop()).map_or(Ok(()), |service| {
+                make_ready_to_send(&self.context, &service)
+            }),
+            None => services_to_make_ready(&self.context, self.baseline.keys())
+                .map(|services| self.unready = Some(services)),
+        };
+        if let Err(error) = done {
+            // The push itself tells what is wrong.
+            log_global(4, format_args!("[renium] no push made ready: {error:#}"));
+            self.unready = Some(Vec::new());
+        }
+        crate::daemon::memory::after_background_work();
     }
 
     fn pull_due(&self) -> bool {
@@ -4877,6 +4925,7 @@ impl LiveLoop {
                 continue;
             }
             self.maybe_pull()?;
+            self.make_ready();
         }
         Ok(())
     }

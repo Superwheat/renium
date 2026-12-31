@@ -3,6 +3,7 @@ use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use notify::event::{AccessKind, AccessMode, ModifyKind};
@@ -298,6 +299,28 @@ impl FileWatcher {
             self.roots.insert(root.clone(), *recursive);
         }
         Ok(())
+    }
+
+    /// The next event. Windows ends a wait for one at a tick of its clock, of
+    /// which there is one in 16 ms, and a sleep when it is due.
+    pub(crate) fn next_within(
+        &self,
+        limit: Duration,
+    ) -> std::result::Result<notify::Result<Event>, mpsc::RecvTimeoutError> {
+        const TICK: Duration = Duration::from_millis(16);
+        if !cfg!(windows) || limit >= TICK {
+            return self.receiver.recv_timeout(limit);
+        }
+        let began = Instant::now();
+        loop {
+            match self.receiver.try_recv() {
+                Err(mpsc::TryRecvError::Empty) if began.elapsed() < limit => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(mpsc::TryRecvError::Empty) => return Err(mpsc::RecvTimeoutError::Timeout),
+                event => return event.map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+            }
+        }
     }
 
     pub(crate) fn receiver(&self) -> &mpsc::Receiver<notify::Result<Event>> {

@@ -98,7 +98,7 @@ use crate::settings::tree::{editor_service_root_index, settings_children_by_pare
 use crate::snapshot::export::{ExportProjectStage, is_store_path};
 use crate::system::files::{
     PreparedFile, Recent, absolutize_under, canonical_path, case_folded_path_key, exact_path_key,
-    is_gone, local_state_of, path_key, read_file_if_present, service_settings_path,
+    is_gone, local_state_of, make_folder, path_key, read_file_if_present, service_settings_path,
     set_path_readonly, validate_filesystem_instance_name, write_bytes_if_changed,
 };
 use crate::system::listing::{ListedOnce, Listing, is_folder, list_again, read_again};
@@ -6296,7 +6296,8 @@ fn write_file_mutations(
 
 /// Held from reading a store to writing it back, so that edits from several
 /// processes follow each other. The system owns the lock and releases it when
-/// its process ends.
+/// its process ends. A file for it in the local state of a project stays:
+/// making and removing one for each store takes longer than the edit.
 pub(super) struct SettingsFileLock {
     path: PathBuf,
     _file: same_file::Handle,
@@ -6304,7 +6305,10 @@ pub(super) struct SettingsFileLock {
 
 impl Drop for SettingsFileLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let mut state = self.path.iter().skip_while(|part| *part != ".renium");
+        if state.nth(1).is_none_or(|part| part != "locks") {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -6570,8 +6574,7 @@ pub(super) fn locked_store_key(settings_file: &Path) -> String {
 
 pub(super) fn acquire_settings_file_lock(settings_file: &Path) -> Result<SettingsFileLock> {
     if let Some(parent) = settings_file.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create {}", parent.display()))?;
+        make_folder(parent).with_context(|| format!("Failed to create {}", parent.display()))?;
     }
     let path = settings_lock_path(settings_file);
     let locked = || -> io::Result<same_file::Handle> {

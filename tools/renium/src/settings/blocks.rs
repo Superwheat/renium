@@ -932,13 +932,17 @@ fn write_store<'a, 's>(
     structure: impl FnOnce() -> Result<Section<'s>> + Send,
     block: impl Fn(&mut FrameCodec, usize, &Range<usize>) -> Result<(Section<'s>, Pooled<'a>)> + Sync,
 ) -> Result<Vec<u8>> {
-    let (structure, written) = rayon::join(structure, || {
+    let blocks = || {
         (ranges.par_iter().enumerate())
             .map_init(FrameCodec::new, |codec, (at, range)| {
                 block(codec, at, range)
             })
             .collect::<Result<Vec<_>>>()
-    });
+    };
+    let (structure, written) = match ranges.len() {
+        0 | 1 => (structure(), blocks()),
+        _ => rayon::join(structure, blocks),
+    };
     let (structure, written) = (structure?, written?);
     let _pool_span = crate::app::profile::span("encode_state pool+assemble");
     let mut named = BTreeMap::<[u8; 16], (usize, Option<SettingsString<'a>>)>::new();
@@ -1097,15 +1101,16 @@ struct CountedTexts<'a> {
 }
 
 impl<'a> CountedTexts<'a> {
-    const MAPS: usize = 64;
-
     fn of<T: Sync>(items: &'a [T], texts: impl Fn(&'a T, &mut dyn FnMut(&'a str)) + Sync) -> Self {
+        // Few items are counted at once by this thread: to wake another one
+        // takes longer.
+        let maps = if items.len() > BLOCK_ROWS { 64 } else { 1 };
         let hasher = ahash::RandomState::new();
-        let map_of = |text: &str| hasher.hash_one(text) as usize % Self::MAPS;
+        let map_of = |text: &str| hasher.hash_one(text) as usize % maps;
         let spread = |texts: &mut dyn Iterator<Item = (&'a str, u64)>| {
-            let mut maps = vec![Vec::new(); Self::MAPS];
-            texts.for_each(|(text, number)| maps[map_of(text)].push((text, number)));
-            maps
+            let mut spread = vec![Vec::new(); maps];
+            texts.for_each(|(text, number)| spread[map_of(text)].push((text, number)));
+            spread
         };
         let taken = (items.par_chunks(BLOCK_ROWS))
             .map(|items| {
@@ -1124,7 +1129,7 @@ impl<'a> CountedTexts<'a> {
             start[..len].copy_from_slice(&text[..len]);
             u128::from_be_bytes(start)
         };
-        let mut counted = (0..Self::MAPS)
+        let mut counted = (0..maps)
             .into_par_iter()
             .flat_map_iter(|map| {
                 let texts = taken.iter().map(|taken| taken[map].len()).sum();
@@ -1137,14 +1142,16 @@ impl<'a> CountedTexts<'a> {
             })
             .collect::<Vec<_>>();
         counted.par_sort_unstable();
-        let sorted = (counted.par_iter().map(|(.., text)| *text)).collect::<Vec<_>>();
+        let sorted = (counted.par_iter().with_min_len(BLOCK_ROWS))
+            .map(|(.., text)| *text)
+            .collect::<Vec<_>>();
         let placed = (sorted.par_chunks(BLOCK_ROWS).enumerate())
             .map(|(chunk, texts)| {
                 let first = (chunk * BLOCK_ROWS) as u64;
                 spread(&mut texts.iter().copied().zip(first..))
             })
             .collect::<Vec<_>>();
-        let places = (0..Self::MAPS)
+        let places = (0..maps)
             .into_par_iter()
             .map(|map| {
                 let texts = placed.iter().map(|placed| placed[map].len()).sum();
@@ -1161,7 +1168,7 @@ impl<'a> CountedTexts<'a> {
     }
 
     fn place(&self, text: &str) -> Result<u64> {
-        let map = &self.places[self.hasher.hash_one(text) as usize % Self::MAPS];
+        let map = &self.places[self.hasher.hash_one(text) as usize % self.places.len()];
         let place = map.get(text).copied();
         place.with_context(|| format!("Missing binary string id for {text:?}"))
     }

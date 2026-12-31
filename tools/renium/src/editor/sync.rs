@@ -87,6 +87,7 @@ use crate::studio::native::import::{
 };
 use crate::studio::native::serializer::PackageAction;
 use crate::system::LockRecover;
+use crate::system::contents::read_own;
 use crate::system::files::{
     absolutize_under, canonical_path, fnv1a_hex, is_service_settings_file_name, path_key,
     publish_temp, sanitize_name, service_settings_path, strip_extended_prefix, temp_path_for,
@@ -3471,7 +3472,7 @@ fn skipped_editor_summary(changes: &EditorChangeSet) -> Map<String, Value> {
 }
 
 pub(crate) fn settings_file_hash(path: &Path) -> Result<Option<[u8; 32]>> {
-    match fs::read(path) {
+    match read_own(path) {
         Ok(bytes) => Ok(Some(Sha256::digest(bytes).into())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("Failed to read {}", path.display())),
@@ -3565,7 +3566,7 @@ fn id_of_no_instance(
     }
     apply_configured_project_layout(&mut project.project_root, &mut project.src_root)?;
     for store in crate::project::structural::store_paths(&project.src_root)?.values() {
-        let document = SettingsBytecode::decode_structure(&fs::read(store)?)?;
+        let document = SettingsBytecode::decode_structure(&read_own(store)?)?;
         ids.retain(|id| {
             let id = id.rsplit('/').next();
             !(document.instances.iter()).any(|held| Some(held.settings_id.as_str()) == id)
@@ -4417,10 +4418,20 @@ pub(crate) fn project_pushes_stores_as_held(args: &PushEditorChangesArgs) -> Res
     project_files_say_all(args)
 }
 
-pub(crate) fn collect_project_editor_changes(
+fn collect_project_editor_changes_anew(
     args: &PushEditorChangesArgs,
 ) -> Result<(EditorChangeSet, Option<config::ProjectionStage>)> {
     collect_project_editor_changes_with_documents(args, PreparedEditorDocuments::default())
+}
+
+/// What a push of `args` sends, with every store it writes.
+#[cfg(test)]
+pub(crate) fn collect_project_editor_changes(
+    args: &PushEditorChangesArgs,
+) -> Result<(EditorChangeSet, Option<config::ProjectionStage>)> {
+    let (mut changes, projection) = collect_project_editor_changes_anew(args)?;
+    write_pushed_services(&mut changes, projection.as_ref(), &args.lost_stores)?;
+    Ok((changes, projection))
 }
 
 /// A store with fewer bytes is read whole for a push of chosen instances:
@@ -4471,7 +4482,7 @@ fn documents_of_targets(args: &PushEditorChangesArgs) -> Result<PreparedEditorDo
         else {
             return Ok(whole());
         };
-        let Ok(bytes) = fs::read(service_settings_path(&src_root.join(&service))) else {
+        let Ok(bytes) = read_own(&service_settings_path(&src_root.join(&service))) else {
             return Ok(whole());
         };
         if bytes.len() < TARGETED_STORE_MIN_BYTES {
@@ -4528,7 +4539,7 @@ fn documents_of_scripts(args: &PushEditorChangesArgs) -> Result<PreparedEditorDo
         else {
             continue;
         };
-        let Ok(bytes) = fs::read(service_settings_path(&src_root.join(&service))) else {
+        let Ok(bytes) = read_own(&service_settings_path(&src_root.join(&service))) else {
             continue;
         };
         if bytes.len() < TARGETED_STORE_MIN_BYTES {
@@ -4554,7 +4565,7 @@ fn collect_verified_editor_changes(
     {
         return Ok(collected);
     }
-    collect_project_editor_changes(args)
+    collect_project_editor_changes_anew(args)
 }
 
 /// One store read for the instances `chosen` (see `documents_of_targets`), and
@@ -4677,7 +4688,7 @@ fn collect_pushed_editor_changes(
 ) -> Result<(EditorChangeSet, Option<config::ProjectionStage>)> {
     let prepared = documents_of_targets(args)?;
     if prepared.documents.is_empty() {
-        return collect_project_editor_changes(args);
+        return collect_project_editor_changes_anew(args);
     }
     let collected = collect_project_editor_changes_with_documents(args, prepared);
     match collected {
@@ -4685,7 +4696,7 @@ fn collect_pushed_editor_changes(
             Ok((changes, projection))
         }
         // Whatever the stores read whole say, an error included.
-        _ => collect_project_editor_changes(args),
+        _ => collect_project_editor_changes_anew(args),
     }
 }
 
@@ -4766,12 +4777,12 @@ fn collect_project_editor_changes_with_documents(
         // A planned push names what differs, and a store with the instances
         // it sends of it.
         let planned = args.link_project_root.is_some();
+        let mut places = config::StagedPlaces::of(&loaded)?;
         for changed_path in changed_paths.iter().filter(|_| !planned) {
             if changed_path.extension().is_some_and(|ext| ext == "renium") {
                 let absolute = absolutize_under(&loaded.root, changed_path);
                 whole_services.extend(
-                    config::project_source_to_staged_relatives(&loaded, &absolute)?
-                        .iter()
+                    (places.of_source(&absolute)?.iter())
                         .filter_map(|relative| staged_service(relative)),
                 );
             }
@@ -4789,8 +4800,12 @@ fn collect_project_editor_changes_with_documents(
                     .and_then(|name| name.to_str())
                     .and_then(|name| infer_source_script(name, &naming))
                     .is_some();
-            let mut mapped =
-                config::project_source_to_staged_paths(&loaded, &absolute, projection.root())?;
+            let mut mapped = config::project_source_to_staged_paths(
+                &loaded,
+                &mut places,
+                &absolute,
+                projection.root(),
+            )?;
             let produced = if source_file || folders.cover(&absolute) {
                 Some(NamedFileInstances::default())
             } else {
@@ -4860,6 +4875,7 @@ fn collect_project_editor_changes_with_documents(
             (path_key(&staged), source)
         })
         .collect();
+    let phase_started = Instant::now();
     // The staged stores are written as the push leaves them, for the import
     // that reads them; the project gets what each of its stores holds of that.
     let mut rewritten = BTreeMap::new();
@@ -4885,15 +4901,47 @@ fn collect_project_editor_changes_with_documents(
     let pushed = (projected_args.changed_paths.iter())
         .filter_map(|path| staged_service(path.strip_prefix(projection.root()).unwrap_or(path)))
         .collect();
-    for store in config::projected_settings_writes(&loaded, &projection, composed, &pushed)? {
-        changes.settings_writes.push(EditorSettingsWrite::whole(
-            store.path,
-            store.staged_hash,
-            Arc::new(store.document),
-        ));
-    }
+    changes.pushed_services = config::PushedServices::of(&loaded, &projection, composed, &pushed)?;
     config::rewrite_staged_stores(&projection, rewritten)?;
+    log_editor_collection_timing("staged stores", phase_started);
     Ok((changes, Some(projection)))
+}
+
+/// Adds the stores of the project that hold what a push changed in services
+/// that the project composes. They take a while, so Studio has the changes
+/// before.
+fn write_pushed_services(
+    changes: &mut EditorChangeSet,
+    projection: Option<&config::ProjectionStage>,
+    lost_stores: &[PathBuf],
+) -> Result<()> {
+    let Some(pushed) = changes.pushed_services.take() else {
+        return Ok(());
+    };
+    let phase_started = Instant::now();
+    let projection = projection.context("The pushed services have no staged copy")?;
+    let stores = config::projected_settings_writes(pushed, projection)?.into_iter();
+    let stores = stores.filter(|store| !lost_stores.contains(&store.path));
+    (changes.settings_writes).extend(stores.map(|store| {
+        EditorSettingsWrite::whole(store.path, store.staged_hash, Arc::new(store.document))
+    }));
+    log_editor_collection_timing("stores of the project", phase_started);
+    Ok(())
+}
+
+/// `write_pushed_services` before the push where it makes nothing: the stores
+/// may well stay as they are, and Studio can then change and commit at once.
+fn write_services_that_gain_nothing(
+    changes: &mut EditorChangeSet,
+    projection: Option<&config::ProjectionStage>,
+    lost_stores: &[PathBuf],
+) -> Result<()> {
+    let makes_some =
+        !changes.instance_changes.is_empty() || changes.live_sources.values().any(Option::is_none);
+    match makes_some {
+        true => Ok(()),
+        false => write_pushed_services(changes, projection, lost_stores),
+    }
 }
 
 /// Of the stores read for a push, with their new instances, those that the
@@ -4910,7 +4958,7 @@ fn documents_of_copies(
     let is_copy = |service: &String| {
         let store = config::mirrored_store(loaded, projection, service)?;
         let staged = service_settings_path(&projection.root().join(service));
-        Some(fs::read(store).ok()? == fs::read(staged).ok()?)
+        Some(read_own(&store).ok()? == read_own(&staged).ok()?)
     };
     let mut documents = prepared.documents;
     documents.retain(|service, _| {
@@ -6993,6 +7041,7 @@ fn push_with_reader_platform(
             unstaged_replacements.join(", ")
         );
     }
+    write_services_that_gain_nothing(&mut changes, projection, &args.lost_stores)?;
     // What a staged push replaces is in the entry of its sync.
     let is_staged = args.link_project_root.is_some();
     let mut history_transaction = if binary_import.is_some() || is_staged {
@@ -7088,6 +7137,7 @@ fn push_with_reader_platform(
         let phase_started = Instant::now();
         {
             let transaction_id = transaction.as_ref().map(|value| value.id.as_str());
+            write_pushed_services(&mut changes, projection, &args.lost_stores)?;
             super::native_geometry::capture_generated(
                 bridge,
                 &mut changes,
@@ -7315,6 +7365,7 @@ fn ensure_editor_summary_succeeded(summary: &Map<String, Value>) -> Result<()> {
 /// commit as far as `changes` tell, so that Studio can do both at once.
 fn ends_with_a_change(changes: &EditorChangeSet, import: Option<&EditorBinaryImport>) -> bool {
     changes.settings_writes.is_empty()
+        && changes.pushed_services.is_none()
         && changes.geometry_readbacks.is_empty()
         && (changes.bulk_property_patches.iter()).all(|patch| patch.package_targets.is_empty())
         // The scripts of an import are read before the commit.
@@ -9874,7 +9925,7 @@ pub(crate) fn read_whole_for_edit(
 
 pub(super) fn store_bytes(stores_root: &Path, service: &str) -> Result<Vec<u8>> {
     let path = service_settings_path(&stores_root.join(service));
-    std::fs::read(&path).with_context(|| format!("Failed to read {}", path.display()))
+    read_own(&path).with_context(|| format!("Failed to read {}", path.display()))
 }
 
 /// Reads the documents of the services that are `replaced` without an import,
