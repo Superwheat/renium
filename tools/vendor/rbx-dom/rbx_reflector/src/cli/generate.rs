@@ -1,37 +1,40 @@
 use std::{
-    collections::{HashMap, HashSet},
-    fs::{self, File},
+    fs::File,
     io::{BufWriter, Write},
     path::PathBuf,
 };
 
-use anyhow::{bail, Context};
+use anyhow::{anyhow, bail, Context};
 use clap::Parser;
 use rbx_reflection::{
-    ClassDescriptor, DataType, EnumDescriptor, PropertyDescriptor, PropertyKind,
-    PropertySerialization, PropertyTag, ReflectionDatabase, Scriptability,
+    DataType, PropertyDescriptor, PropertyKind, PropertySerialization, ReflectionDatabase,
 };
-use rbx_types::VariantType;
+use rbx_reflection_database::dump;
 use rmp_serde::Serializer;
 use serde::Serialize;
-use tempfile::tempdir;
 
-use crate::{
-    api_dump::{Dump, DumpClassMember, Security, Tag, ValueCategory},
-    defaults::apply_defaults,
-    patches::PatchSources,
-};
+use crate::{defaults::apply_defaults, patches::PatchSources};
 
-use super::{defaults_place::DefaultsPlaceSubcommand, dump::DumpSubcommand};
+use super::{parse, read};
 
-/// Generate a reflection database from the system's Roblox Studio installation
-/// and write it to disk.
+/// Generate a reflection database from the API dump of a Studio version and a
+/// place that this Studio saved, and write it to disk.
 #[derive(Debug, Parser)]
 pub struct GenerateSubcommand {
+    /// The version of that Studio, such as 0.751.0.7511608.
+    #[clap(long)]
+    pub studio: String,
+    /// Its Full-API-Dump.json.
+    #[clap(long)]
+    pub api_dump: PathBuf,
+    /// The place of `defaults-place` as that Studio saved it (.rbxlx).
+    #[clap(long)]
+    pub defaults_place: PathBuf,
     #[clap(long)]
     pub patches: Option<PathBuf>,
     /// Where to output the reflection database. The output format is inferred
     /// from the file path and supports JSON (.json) and MessagePack (.msgpack).
+    /// A text file (.txt) gets the methods, events and callbacks.
     pub output: Vec<PathBuf>,
     /// Whether to pretty-print the JSON output. This has no effect on MessagePack.
     #[clap(long)]
@@ -43,27 +46,14 @@ pub struct GenerateSubcommand {
 
 impl GenerateSubcommand {
     pub fn run(&self) -> anyhow::Result<()> {
-        let temp_dir = tempdir()?;
-        let api_dump_path = temp_dir.path().join("api-dump.json");
-        let defaults_place_path = temp_dir.path().join("defaults-place.rbxlx");
-
-        DumpSubcommand {
-            output: api_dump_path.clone(),
+        let contents = read(&self.api_dump)?;
+        let dump = parse(&contents)?;
+        let before = rbx_reflection_database::bundled();
+        let mut database = dump::to_database(&dump);
+        // The place has them for all classes, also for what they inherit.
+        for class in database.classes.values_mut() {
+            class.default_properties.clear();
         }
-        .run()?;
-
-        let contents = fs::read_to_string(&api_dump_path).context("Could not read API dump")?;
-        let dump = serde_json::from_str(&contents).context("Invalid API dump")?;
-
-        let studio_info = DefaultsPlaceSubcommand {
-            api_dump: api_dump_path,
-            output: defaults_place_path.clone(),
-        }
-        .run()?;
-
-        let mut database = ReflectionDatabase::new();
-
-        apply_dump(&mut database, &dump)?;
 
         let patch_sources;
         let patches;
@@ -72,13 +62,18 @@ impl GenerateSubcommand {
             patches = patch_sources.parse()?;
 
             patches.apply_pre_default(&mut database)?;
-            apply_defaults(&mut database, &defaults_place_path)?;
+            apply_defaults(&mut database, &self.defaults_place)?;
             patches.apply_post_default(&mut database)?;
         } else {
-            apply_defaults(&mut database, &defaults_place_path)?;
+            apply_defaults(&mut database, &self.defaults_place)?;
         }
+        keep_saved_properties(&mut database, &before);
 
-        database.version = studio_info.version;
+        let version = self.studio.split('.').map(str::parse);
+        let version = version.collect::<Result<Vec<u32>, _>>()?;
+        database.version = version
+            .try_into()
+            .map_err(|_| anyhow!("{} is no version of Studio", self.studio))?;
 
         for path in &self.output {
             let extension = path.extension().unwrap_or_default().to_str();
@@ -114,9 +109,10 @@ impl GenerateSubcommand {
 
                     file.write_all(&buf)?;
                 }
+                Some("txt") => file.write_all(dump::members(&dump).as_bytes())?,
                 _ => bail!(
                     "Unknown output for path {} -- \
-                    Supported formats are JSON (.json) and MessagePack (.msgpack)",
+                    Supported formats are JSON (.json), MessagePack (.msgpack) and text (.txt)",
                     path.display()
                 ),
             }
@@ -128,213 +124,49 @@ impl GenerateSubcommand {
     }
 }
 
-fn apply_dump<'db>(database: &mut ReflectionDatabase<'db>, dump: &'db Dump) -> anyhow::Result<()> {
-    let mut ignored_properties = Vec::new();
-
-    for dump_class in &dump.classes {
-        let superclass = if dump_class.superclass == "<<<ROOT>>>" {
-            None
-        } else {
-            Some(dump_class.superclass.as_str())
+/// Keeps saved what Studio stopped to save or dropped since the database
+/// before: projects and places of older versions still hold it.
+fn keep_saved_properties<'db>(
+    database: &mut ReflectionDatabase<'db>,
+    before: &ReflectionDatabase<'db>,
+) {
+    let is_saved = |property: &PropertyDescriptor| {
+        !matches!(
+            property.kind,
+            PropertyKind::Canonical {
+                serialization: PropertySerialization::DoesNotSerialize
+            }
+        )
+    };
+    for (name, class) in &mut database.classes {
+        let Some(before) = before.classes.get(name) else {
+            continue;
         };
-
-        let mut tags = HashSet::new();
-        for dump_tag in &dump_class.tags {
-            if let Tag::Regular(tag) = dump_tag {
-                tags.insert(tag.parse().unwrap());
+        for (name, property) in &before.properties {
+            let held = class.properties.get_mut(name);
+            if !is_saved(property) || held.as_ref().is_some_and(|held| is_saved(held)) {
+                continue;
+            }
+            log::info!("Kept {}.{name}, which Studio no longer saves", class.name);
+            match held {
+                Some(held) => held.kind = property.kind.clone(),
+                None => drop(class.properties.insert(name, property.clone())),
             }
         }
-
-        let mut properties = HashMap::new();
-
-        for member in &dump_class.members {
-            if let DumpClassMember::Property(dump_property) = member {
-                let mut tags = HashSet::new();
-                for dump_tag in &dump_property.tags {
-                    if let Tag::Regular(tag) = dump_tag {
-                        tags.insert(tag.parse().unwrap());
-                    }
+        for (name, value) in &before.default_properties {
+            class
+                .default_properties
+                .entry(name)
+                .or_insert_with(|| value.clone());
+        }
+    }
+    for class in database.classes.values() {
+        for property in class.properties.values() {
+            if let DataType::Enum(name) = property.data_type {
+                if let Some(known) = before.enums.get(name) {
+                    database.enums.entry(name).or_insert_with(|| known.clone());
                 }
-
-                let read_scriptability = match dump_property.security.read {
-                    Security::None | Security::PluginSecurity => Scriptability::Read,
-                    _ => Scriptability::None,
-                };
-
-                let write_scriptability = if tags.contains(&PropertyTag::ReadOnly) {
-                    Scriptability::None
-                } else {
-                    match dump_property.security.write {
-                        Security::None | Security::PluginSecurity => Scriptability::Write,
-                        _ => Scriptability::None,
-                    }
-                };
-
-                let scriptability = if tags.contains(&PropertyTag::NotScriptable) {
-                    Scriptability::None
-                } else {
-                    match (read_scriptability, write_scriptability) {
-                        (Scriptability::Read, Scriptability::Write) => Scriptability::ReadWrite,
-                        (Scriptability::Read, Scriptability::None) => Scriptability::Read,
-                        (Scriptability::None, Scriptability::Write) => Scriptability::Write,
-                        _ => Scriptability::None,
-                    }
-                };
-
-                let can_serialize =
-                    !tags.contains(&PropertyTag::ReadOnly) && dump_property.serialization.can_save;
-
-                let serialization = if can_serialize {
-                    PropertySerialization::Serializes
-                } else {
-                    PropertySerialization::DoesNotSerialize
-                };
-
-                // We assume that all properties are canonical by default,
-                // since most properties are. Properties are updated by
-                // patches later on in the database generation process.
-                let kind = PropertyKind::Canonical { serialization };
-
-                let type_name = &dump_property.value_type.name;
-                let value_type = match dump_property.value_type.category {
-                    ValueCategory::Enum => DataType::Enum(type_name.as_str()),
-                    ValueCategory::Primitive | ValueCategory::DataType => {
-                        // variant_type_from_str returns None when passed a
-                        // type name that does not have a corresponding
-                        // VariantType. Exactly what we'd like to do about
-                        // unimplemented data types like this depends on if the
-                        // property serializes or not.
-                        match (variant_type_from_str(type_name), &kind) {
-                            // The happy path: the data type has a corresponding
-                            // VariantType. We don't need to care about whether
-                            // the data type is ever serialized, because it
-                            // already has an implementation.
-                            (Some(variant_type), _) => DataType::Value(variant_type),
-
-                            // The data type does not have a corresponding
-                            // VariantType, and it serializes. This is a case
-                            // where we should fail. It means that we may need
-                            // to implement the data type.
-                            //
-                            // There is a special exception for QDir and QFont,
-                            // because these types serialize under a few
-                            // different properties, but the properties are not
-                            // normally present in place or model files. They
-                            // are usually only present in Roblox Studio
-                            // settings files. They are not used otherwise and
-                            // can safely be ignored.
-                            (
-                                None,
-                                PropertyKind::Canonical {
-                                    serialization: PropertySerialization::Serializes,
-                                },
-                            ) if type_name != "QDir" && type_name != "QFont" => {
-                                log::warn!(
-                                "Property {}.{} serializes, but its data type ({}) is unimplemented",
-                                dump_class.name, dump_property.name, type_name
-                            );
-                                continue;
-                            }
-
-                            // The data type does not have a corresponding a
-                            // VariantType, and it does not serialize (with QDir
-                            // and QFont as exceptions, noted above). We can
-                            // safely ignore this case because rbx-dom doesn't
-                            // need to know about data types that are never
-                            // serialized.
-                            (None, _) => {
-                                ignored_properties.push((
-                                    &dump_class.name,
-                                    &dump_property.name,
-                                    type_name,
-                                ));
-                                continue;
-                            }
-                        }
-                    }
-                    ValueCategory::Class => DataType::Value(VariantType::Ref),
-                };
-
-                let mut property = PropertyDescriptor::new(dump_property.name.as_str(), value_type);
-                property.scriptability = scriptability;
-                property.tags = tags;
-                property.kind = kind;
-
-                properties.insert(dump_property.name.as_str(), property);
             }
         }
-
-        let mut class = ClassDescriptor::new(dump_class.name.as_str());
-        class.superclass = superclass;
-        class.tags = tags;
-        class.properties = properties;
-
-        database.classes.insert(dump_class.name.as_str(), class);
     }
-
-    log::debug!("Skipped the following properties because their data types are not implemented, and do not need to serialize:");
-
-    for (class_name, property_name, type_name) in ignored_properties {
-        log::debug!("{class_name}.{property_name}: {type_name}");
-    }
-
-    for dump_enum in &dump.enums {
-        let mut descriptor = EnumDescriptor::new(dump_enum.name.as_str());
-
-        for dump_item in &dump_enum.items {
-            descriptor
-                .items
-                .insert(dump_item.name.as_str(), dump_item.value);
-        }
-
-        database.enums.insert(dump_enum.name.as_str(), descriptor);
-    }
-
-    Ok(())
-}
-
-fn variant_type_from_str(type_name: &str) -> Option<VariantType> {
-    Some(match type_name {
-        "Axes" => VariantType::Axes,
-        "BinaryString" => VariantType::BinaryString,
-        "BrickColor" => VariantType::BrickColor,
-        "CFrame" => VariantType::CFrame,
-        "Color3" => VariantType::Color3,
-        "Color3uint8" => VariantType::Color3uint8,
-        "ColorSequence" => VariantType::ColorSequence,
-        "Content" => VariantType::Content,
-        "ContentId" => VariantType::ContentId,
-        "Faces" => VariantType::Faces,
-        "Font" => VariantType::Font,
-        "Instance" => VariantType::Ref,
-        "NetAssetRef" => VariantType::NetAssetRef,
-        "NumberRange" => VariantType::NumberRange,
-        "NumberSequence" => VariantType::NumberSequence,
-        "OptionalCoordinateFrame" => VariantType::OptionalCFrame,
-        "PhysicalProperties" => VariantType::PhysicalProperties,
-        "Ray" => VariantType::Ray,
-        "Rect" => VariantType::Rect,
-        "Region3" => VariantType::Region3,
-        "Region3int16" => VariantType::Region3int16,
-        "SecurityCapabilities" => VariantType::SecurityCapabilities,
-        "SharedString" => VariantType::SharedString,
-        "UDim" => VariantType::UDim,
-        "UDim2" => VariantType::UDim2,
-        "UniqueId" => VariantType::UniqueId,
-        "Vector2" => VariantType::Vector2,
-        "Vector2int16" => VariantType::Vector2int16,
-        "Vector3" => VariantType::Vector3,
-        "Vector3int16" => VariantType::Vector3int16,
-        "bool" => VariantType::Bool,
-        "double" => VariantType::Float64,
-        "float" => VariantType::Float32,
-        "int" => VariantType::Int32,
-        "int64" => VariantType::Int64,
-        "string" => VariantType::String,
-
-        // ProtectedString is handled as the same as string
-        "ProtectedString" => VariantType::String,
-
-        _ => return None,
-    })
 }

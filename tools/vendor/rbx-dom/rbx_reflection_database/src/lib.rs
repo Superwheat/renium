@@ -1,160 +1,202 @@
 //! Contains an API to get a Roblox reflection database using the types
-//! from [`rbx_reflection`]. This crate embeds a database for this purpose,
-//! but also provides an API for dependents to get a reflection database
-//! from a consistent location.
+//! from [`rbx_reflection`]. This crate embeds a database for this purpose.
 //!
-//! The general way this crate should be used is via [`get`]. This method will
-//! search for a locally stored reflection database and return it if it's
-//! found. If it isn't, it will instead return the bundled one.
-//!
-//! Additionally, this crate exposes [`get_local`] and [`get_bundled`] for
-//! only loading the locally stored database or only the bundled one
-//! respectively.
-//!
-//! ## Local Details
-//!
-//! This crate will load a reflection database from the file system if one
-//! exists in the default location. This location varies upon the OS and is
-//! specified here:
-//!
-//! | OS      | Location                                                            |
-//! |:--------|:--------------------------------------------------------------------|
-//! | Windows | `%localappdata%/.rbxreflection/database.msgpack`                    |
-//! | MacOS   | `$HOME/Library/Application Support/.rbxreflection/database.msgpack` |
-//! | Linux   | `$HOME/.rbxreflection/database.msgpack`                             |
-//!
-//! Additionally, a location override may be specified via the `RBX_DATABASE`
-//! environment variable. The `RBX_DATABASE` variable points to the override
-//! `database.msgpack` file, _not_ to an override `.rbxreflection` directory.
-//!
-//! Both the default `database.msgpack` files and any files pointed to by
-//! `RBX_DATABASE` must be valid MessagePack serializations of a
-//! [`ReflectionDatabase`] if they're present.
-mod error;
+//! What a newer Studio has is read from a file beside it, [`Additions`] as
+//! MessagePack, whose path the program names with [`add_from`]. Nothing of it
+//! replaces what the embedded database says.
+pub mod dump;
 
-use rbx_reflection::ReflectionDatabase;
+use rbx_reflection::{EnumDescriptor, PropertyKind, PropertySerialization, ReflectionDatabase};
+use serde::{Deserialize, Serialize};
 
-use std::{env, fs, path::PathBuf, sync::LazyLock};
-
-pub use error::Error;
-
-/// An alias to avoid overly verbose types.
-type ResultOption<T> = Result<Option<T>, Error>;
+use std::{
+    collections::HashMap,
+    fmt, fs,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicPtr, Ordering},
+        LazyLock, OnceLock,
+    },
+};
 
 static ENCODED_DATABASE: &[u8] = include_bytes!("../database.msgpack");
 
-/// The name of an environment variable that may be used to specify
-/// the location of a reflection database to use. The expected format of
-/// a file at this point is MessagePack.
-pub const OVERRIDE_PATH_VAR: &str = "RBX_DATABASE";
+static ADDED_FROM: OnceLock<PathBuf> = OnceLock::new();
 
-/// The name of the directory used for the local location for a reflection
-/// database. The directory will be placed inside the current user's
-/// local data folder on MacOS and Windows and inside
-/// the home directory on Linux.
-pub const LOCAL_DIR_NAME: &str = ".rbxreflection";
+/// The one in use. It stays when another takes its place, for those who still
+/// read it.
+static CURRENT: LazyLock<AtomicPtr<Current>> = LazyLock::new(|| AtomicPtr::new(read_current()));
 
-static BUNDLED_DATABASE: LazyLock<ReflectionDatabase<'static>> = LazyLock::new(|| {
+struct Current {
+    database: ReflectionDatabase<'static>,
+    additions: Option<Additions<'static>>,
+}
+
+/// What a newer Studio has and the embedded database lacks.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Additions<'a> {
+    /// Its new classes, and what is new in the others.
+    #[serde(borrow)]
+    pub database: ReflectionDatabase<'a>,
+    /// Its new methods, events and callbacks, as [`dump::members`] writes them.
+    pub members: &'a str,
+}
+
+impl Additions<'_> {
+    pub fn to_bytes(&self) -> Result<Vec<u8>, rmp_serde::encode::Error> {
+        rmp_serde::to_vec(self)
+    }
+}
+
+/// Decodes the locally bundled [`ReflectionDatabase`]. This database may or may
+/// not be up to date, but it will always exist.
+pub fn bundled() -> ReflectionDatabase<'static> {
     log::debug!("Loading bundled reflection database");
     rmp_serde::decode::from_slice(ENCODED_DATABASE)
         .unwrap_or_else(|e| panic!("could not decode reflection database because: {}", e))
-});
+}
 
-static LOCAL_DATABASE: LazyLock<ResultOption<ReflectionDatabase<'static>>> = LazyLock::new(|| {
-    let Some(path) = get_local_location() else {
-        return Ok(None);
-    };
-    if path.exists() {
-        // We need a OnceLock to hold the file contents so that the
-        // zero-copy decoded database can hold 'static references into it.
-        static DATABASE: std::sync::OnceLock<Box<[u8]>> = std::sync::OnceLock::new();
-        let database_file = fs::read(path)?.into_boxed_slice();
-        // The database is guaranteed to be set, though not guaranteed to be set by this thread.
-        let database_bytes = DATABASE.get_or_init(|| database_file);
-        let database: ReflectionDatabase<'static> = rmp_serde::from_slice(database_bytes)?;
-        Ok(Some(database))
-    } else {
-        Ok(None)
+fn read_current() -> *mut Current {
+    let mut database = bundled();
+    let bytes = ADDED_FROM.get().and_then(|path| fs::read(path).ok());
+    let additions = bytes.and_then(|bytes| rmp_serde::from_slice::<Additions>(bytes.leak()).ok());
+    let additions = additions.filter(|new| new.database.version > database.version);
+    if let Some(new) = &additions {
+        add(&mut database, new.database.clone());
     }
-});
+    Box::into_raw(Box::new(Current {
+        database,
+        additions,
+    }))
+}
 
-/// Returns a populated [`ReflectionDatabase`]. This will attempt to load one locally and
-/// if one can't be found, it will return one that is bundled with this crate.
-///
-/// ## Errors
-///
-/// Errors if a locally stored [`ReflectionDatabase`] could not be read
-/// or is invalid MessagePack.
+fn current() -> &'static Current {
+    // SAFETY: the pointer comes from a box that is never freed.
+    unsafe { &*CURRENT.load(Ordering::Acquire) }
+}
+
+/// Names the file with the [`Additions`]. It has to come before the first
+/// [`get`].
+pub fn add_from(path: PathBuf) {
+    let _ = ADDED_FROM.set(path);
+}
+
+/// Reads the file with the [`Additions`] again. Who took a database before
+/// keeps that one.
+pub fn reload() {
+    CURRENT.store(read_current(), Ordering::Release);
+}
+
+/// What [`get`] may fail with. The embedded database always reads.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Error;
+
+impl std::error::Error for Error {}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("could not read the reflection database")
+    }
+}
+
+/// The embedded [`ReflectionDatabase`] and what a newer Studio added to it.
 pub fn get() -> Result<&'static ReflectionDatabase<'static>, Error> {
-    #[cfg(feature = "debug_always_use_bundled")]
-    {
-        Ok(&BUNDLED_DATABASE)
-    }
-    #[cfg(not(feature = "debug_always_use_bundled"))]
-    {
-        Ok(get_local()?.unwrap_or(&BUNDLED_DATABASE))
-    }
+    Ok(&current().database)
 }
 
-/// Returns a reflection database from the file system, if one can be found.
-/// This is loaded from a location set by the `RBX_DATABASE` environment
-/// variable if it's set. Otherwise, the default location is checked.
-///
-/// The default location varies depending upon OS:
-///
-/// | OS      | Location                                                            |
-/// |:--------|:--------------------------------------------------------------------|
-/// | Windows | `%localappdata%/.rbxreflection/database.msgpack`                    |
-/// | MacOS   | `$HOME/Library/Application Support/.rbxreflection/database.msgpack` |
-/// | Linux   | `$HOME/.rbxreflection/database.msgpack`                             |
-///
-/// The file at the above location (or the one pointed to by `RBX_DATABASE`)
-/// must be valid MessagePack.
-///
-/// ## Errors
-///
-/// Errors if the file specified by `RBX_DATABASE` or in the default location
-/// exists but is invalid MessagePack.
-pub fn get_local() -> ResultOption<&'static ReflectionDatabase<'static>> {
-    let local_database: &ResultOption<ReflectionDatabase<'static>> = &LOCAL_DATABASE;
-    match local_database {
-        Ok(opt) => Ok(opt.as_ref()),
-        // This clone could be avoided because these references are static,
-        // but it'd involve some indirection and these errors are rare anyway.
-        Err(e) => Err(e.clone()),
+/// What a newer Studio added.
+pub fn additions() -> Option<&'static Additions<'static>> {
+    current().additions.as_ref()
+}
+
+/// The version of Studio that the file with the [`Additions`] is of.
+pub fn kept_version() -> Option<[u32; 4]> {
+    let bytes = fs::read(ADDED_FROM.get()?).ok()?;
+    let kept = rmp_serde::from_slice::<Additions>(&bytes).ok()?;
+    Some(kept.database.version)
+}
+
+/// Adds the classes, properties, default values and enum items that `database`
+/// lacks. An item with the number of a known one is only another name for it.
+pub fn add<'a>(database: &mut ReflectionDatabase<'a>, new: ReflectionDatabase<'a>) {
+    database.version = new.version;
+    for (name, class) in new.classes {
+        let Some(known) = database.classes.get_mut(name) else {
+            database.classes.insert(name, class);
+            continue;
+        };
+        for (name, property) in class.properties {
+            let Some(known) = known.properties.get_mut(name) else {
+                known.properties.insert(name, property);
+                continue;
+            };
+            if is_saved_now(&known.kind, &property.kind) {
+                known.kind = property.kind;
+            }
+        }
+        for (name, value) in class.default_properties {
+            known.default_properties.entry(name).or_insert(value);
+        }
     }
-}
-
-/// Returns the locally bundled [`ReflectionDatabase`]. This database may or may
-/// not be up to date, but it will always exist.
-pub fn get_bundled() -> &'static ReflectionDatabase<'static> {
-    &BUNDLED_DATABASE
-}
-
-/// Fetches the location a [`ReflectionDatabase`] is expected to be loaded from.
-/// This may return [`None`] if the local data directory cannot be found.
-pub fn get_local_location() -> Option<PathBuf> {
-    if let Ok(location) = env::var(OVERRIDE_PATH_VAR) {
-        log::debug!("Using environment variable {OVERRIDE_PATH_VAR} to fetch reflection database");
-        Some(PathBuf::from(location))
-    } else {
-        get_local_location_no_var()
+    for (name, new) in new.enums {
+        let known = (database.enums.entry(name)).or_insert_with(|| EnumDescriptor::new(name));
+        add_items(&mut known.items, new.items);
     }
 }
 
-/// Returns the default local location for the reflection database, without
-/// considering the env variable.
-fn get_local_location_no_var() -> Option<PathBuf> {
-    // Due to concerns about the local data directory existing
-    // on Linux, we use the home directory instead.
-    #[cfg(target_os = "linux")]
-    let mut home = dirs::home_dir()?;
-    #[cfg(not(target_os = "linux"))]
-    let mut home = dirs::data_local_dir()?;
+fn add_items<'a>(known: &mut HashMap<&'a str, u32>, new: HashMap<&'a str, u32>) {
+    let numbers = known.values().copied().collect::<Vec<_>>();
+    for (name, number) in new {
+        if !numbers.contains(&number) {
+            known.entry(name).or_insert(number);
+        }
+    }
+}
 
-    home.push(LOCAL_DIR_NAME);
-    home.push("database.msgpack");
-    Some(home)
+/// Whether a property that was not saved got another that saves it.
+fn is_saved_now(known: &PropertyKind, new: &PropertyKind) -> bool {
+    use PropertySerialization::{DoesNotSerialize, SerializesAs};
+    matches!(
+        (known, new),
+        (
+            PropertyKind::Canonical {
+                serialization: DoesNotSerialize
+            },
+            PropertyKind::Canonical {
+                serialization: SerializesAs(_)
+            },
+        )
+    )
+}
+
+/// What `newer` has and `known` lacks, for [`add`].
+pub fn additions_to<'a>(
+    known: &ReflectionDatabase,
+    mut newer: ReflectionDatabase<'a>,
+) -> ReflectionDatabase<'a> {
+    newer.classes.retain(|name, class| {
+        let Some(known) = known.classes.get(name) else {
+            return true;
+        };
+        class.properties.retain(|name, property| {
+            (known.properties.get(name)).is_none_or(|held| is_saved_now(&held.kind, &property.kind))
+        });
+        let properties = &class.properties;
+        class
+            .default_properties
+            .retain(|name, _| properties.contains_key(name));
+        !properties.is_empty()
+    });
+    newer.enums.retain(|name, new| {
+        let Some(known) = known.enums.get(name) else {
+            return true;
+        };
+        new.items
+            .retain(|_, number| !known.items.values().any(|held| held == number));
+        !new.items.is_empty()
+    });
+    newer
 }
 
 #[cfg(test)]
@@ -164,60 +206,13 @@ mod test {
     use super::*;
 
     #[test]
-    fn bundled() {
-        let _database = get_bundled();
-    }
-
-    #[test]
-    fn env_var() {
-        let mut test_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        test_path.push("empty.msgpack");
-
-        unsafe { env::set_var(OVERRIDE_PATH_VAR, &test_path) };
-        let empty_db = get_local().unwrap().unwrap();
-        assert!(empty_db.version == [0, 0, 0, 0]);
-    }
-
-    #[test]
-    fn local_location() {
-        #[allow(unused_mut, reason = "this path needs to be mutated on macos")]
-        let mut home_from_env;
-
-        #[cfg(target_os = "windows")]
-        #[allow(
-            clippy::unnecessary_operation,
-            reason = "attributes on statements are currently unstable so this cannot be reduced"
-        )]
-        {
-            home_from_env = PathBuf::from(env!("LOCALAPPDATA"));
-        }
-        #[cfg(target_os = "macos")]
-        #[allow(
-            clippy::unnecessary_operation,
-            reason = "attributes on statements are currently unstable so this cannot be reduced"
-        )]
-        {
-            home_from_env = PathBuf::from(env!("HOME"));
-            home_from_env.push("Library");
-            home_from_env.push("Application Support");
-        }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        #[allow(
-            clippy::unnecessary_operation,
-            reason = "attributes on statements are currently unstable so this cannot be reduced"
-        )]
-        {
-            home_from_env = PathBuf::from(env!("HOME"))
-        };
-        let mut local_expected = home_from_env.join(LOCAL_DIR_NAME);
-        local_expected.push("database.msgpack");
-
-        assert_eq!(get_local_location_no_var().unwrap(), local_expected);
+    fn decodes() {
+        let _database = bundled();
     }
 
     #[test]
     fn superclasses_iter_test() {
-        let database = get_bundled();
+        let database = bundled();
         let part_class_descriptor = database.classes.get("Part");
         let mut iter = database.superclasses_iter(part_class_descriptor.unwrap());
         fn class_descriptor_eq(lhs: Option<&ClassDescriptor>, rhs: Option<&ClassDescriptor>) {
@@ -243,7 +238,7 @@ mod test {
 
     #[test]
     fn has_superclass_test() {
-        let database = get_bundled();
+        let database = bundled();
         let part_class_descriptor = database.classes.get("Part").unwrap();
         let instance_class_descriptor = database.classes.get("Instance").unwrap();
         assert!(database.has_superclass(part_class_descriptor, instance_class_descriptor));
