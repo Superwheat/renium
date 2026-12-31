@@ -5332,6 +5332,57 @@ fn a_value_studio_saved_stays_when_a_move_is_sent_again() -> Result<()> {
 }
 
 #[test]
+fn an_edit_pulled_beside_what_left_is_no_edit_of_studio_when_its_save_opens() -> Result<()> {
+    for (moved, command) in [(false, "pl ReplicatedStorage"), (true, "pl"), (true, "lon")] {
+        let fixture = day_fixture()?;
+        let below = [
+            ("b1", "Kept", "StringValue", "root"),
+            ("b2", "Left", "StringValue", "root"),
+        ];
+        let mut day = day_of(&fixture, &below)?;
+        let edit = |day: &Day<'_>, value: &str| {
+            for id in ["b1", "b2"] {
+                let mut studio = day.studio.borrow_mut();
+                studio.nodes.get_mut(id).unwrap().value = Some(value.into());
+            }
+        };
+        edit(&day, "old");
+        day.run("lon")?;
+        let before = day.files()?;
+        edit(&day, "new");
+        day.save()?;
+        if moved {
+            let mut studio = day.studio.borrow_mut();
+            studio.nodes.get_mut("b2").unwrap().parent = Some("root2".into());
+        } else {
+            day.studio.borrow_mut().nodes.remove("b2");
+        }
+        day.run(command)?;
+        let after = day.files()?;
+        let paths = after.entries.keys().chain(before.entries.keys());
+        apply_snapshot_paths(&day.root, &paths.cloned().collect(), &before)?;
+        day.run("lon")?;
+        day.reopen()?;
+        day.run("lon")?;
+        let studio = day.studio.borrow();
+        assert_eq!(
+            studio.nodes["b1"].value.as_deref(),
+            Some("old"),
+            "{command}"
+        );
+        if moved {
+            assert_eq!(
+                studio.nodes["b2"].value.as_deref(),
+                Some("old"),
+                "{command}"
+            );
+        }
+        assert_eq!(day.unsettled()?, None);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_script_whose_file_went_with_a_lost_store_keeps_its_text_in_studio() -> Result<()> {
     for moved in ["holder", "tool"] {
         for commands in [&["ps instances/ServerStorage.renium"][..], &["pl", "ps"]] {
@@ -6175,7 +6226,7 @@ fn a_contested_edit_in_another_service_stays_when_its_place_opens_again() -> Res
 }
 
 #[test]
-fn a_script_the_files_never_had_stays_when_its_place_opens_again() -> Result<()> {
+fn what_the_files_never_had_stays_when_its_place_opens_again() -> Result<()> {
     let fixture = day_fixture()?;
     let mut day = day_of(
         &fixture,
@@ -6193,7 +6244,14 @@ fn a_script_the_files_never_had_stays_when_its_place_opens_again() -> Result<()>
         value: None,
         attributes: BTreeMap::new(),
     };
-    day.studio.borrow_mut().nodes.insert("level".into(), level);
+    let mark = Node {
+        name: "Mark".into(),
+        class: "StringValue".into(),
+        source: None,
+        value: Some("v1".into()),
+        ..level.clone()
+    };
+    (day.studio.borrow_mut().nodes).extend([("level".into(), level), ("mark".into(), mark)]);
     day.save()?;
     day.move_row("tool", ["ReplicatedStorage", "ServerStorage"], "root2")?;
     day.run("ps")?;
@@ -6209,7 +6267,9 @@ fn a_script_the_files_never_had_stays_when_its_place_opens_again() -> Result<()>
     day.push(args, None, true)?;
     let studio = day.studio.borrow();
     assert_eq!(studio.nodes["tool"].parent.as_deref(), Some("root2"));
-    assert!(studio.nodes.contains_key("level"), "{:?}", lost.paths);
+    for own in ["level", "mark"] {
+        assert!(studio.nodes.contains_key(own), "{own}: {:?}", lost.paths);
+    }
     Ok(())
 }
 
@@ -7708,11 +7768,11 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 25] = [
-        1680000104, 1670000153, 1640000007, 1630000314, 1610000621, 1610000213, 1542000210,
-        1570000274, 1580000279, 1610000307, 1610000338, 1610000437, 1610000521, 8700000556,
-        8700001562, 8700002282, 8700003568, 8700003634, 8700004094, 8700004153, 8900000087,
-        8900000282, 8900000303, 8900000786, 8900000914,
+    const FAILED: [u64; 26] = [
+        1690000017, 1680000104, 1670000153, 1640000007, 1630000314, 1610000621, 1610000213,
+        1542000210, 1570000274, 1580000279, 1610000307, 1610000338, 1610000437, 1610000521,
+        8700000556, 8700001562, 8700002282, 8700003568, 8700003634, 8700004094, 8700004153,
+        8900000087, 8900000282, 8900000303, 8900000786, 8900000914,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))
