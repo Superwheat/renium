@@ -641,6 +641,11 @@ fn take_push(
             bail!("{FOLDER_ONLY} is not a property of {}", row.class_name);
         }
         let is_whole = whole(service, store);
+        // The plugin finds one that moved by the id Studio has for it.
+        let id_there = |id: &String| {
+            let there = (input.plan.previous_identities).get(&(service.clone(), id.clone()));
+            there.unwrap_or(id).clone()
+        };
         // What stood in one that is made anew went with the one before.
         let mut lost = HashSet::new();
         let mut place = |row: usize| {
@@ -661,7 +666,9 @@ fn take_push(
             let mut node = sent_node(&document, row, service, told);
             node.parent = (instance.parent_index)
                 .map(|parent| &document.instances[parent].settings_id)
-                .map(|parent| held_in(studio, service, parent).unwrap_or_else(|| parent.clone()));
+                .map(|parent| {
+                    held_in(studio, service, &id_there(parent)).unwrap_or_else(|| parent.clone())
+                });
             if node.source.is_some() {
                 let path = names_down_to(&document, row);
                 let held = held_in(&before, service, id);
@@ -673,9 +680,13 @@ fn take_push(
                     .or_else(|| before.nodes.get(id)?.source.clone())
                     .or(node.source);
             }
-            let known = held_in(studio, service, id).or_else(|| {
-                held_in(&before, service, id).filter(|id| !studio.nodes.contains_key(id))
+            let there = id_there(id);
+            let known = held_in(studio, service, &there).or_else(|| {
+                held_in(&before, service, &there).filter(|id| !studio.nodes.contains_key(id))
             });
+            if let Some(known) = known.as_ref().filter(|_| there != *id) {
+                found_by_place.insert(id.clone(), known.clone());
+            }
             // The plugin knows an instance by its place too, unless the push
             // says that Studio has none there.
             let is_found = known.is_none() && is_whole && !input.plan.recreates(service, id);
