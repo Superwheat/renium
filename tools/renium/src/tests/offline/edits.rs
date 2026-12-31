@@ -1722,7 +1722,9 @@ fn studio_gives_an_instance_whole_or_says_why_not() {
         json!(["Vault.Item", false, false])
     );
     assert_eq!(ask(&[item], true).unwrap(), json!(["Vault.Item.Part"]));
-    run("part.ClassName = 'ObjectValue' part.Value = item");
+    run("part.ClassName = 'Status' part.Archivable = false");
+    assert_eq!(ask(&[item], false).unwrap(), json!(["Vault.Item"]));
+    run("part.ClassName = 'ObjectValue' part.Archivable = true part.Value = item");
     assert_eq!(ask(&[item], false).unwrap(), json!(["Vault.Item"]));
     let whole = "Vault.Item.Part.Value leads outside it";
     assert!(ask(&[item], true).unwrap_err().contains(whole));
