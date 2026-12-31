@@ -743,6 +743,7 @@ fn service_source_files(service: &str, service_dir: &Path) -> Result<SourceFiles
             scripts.push((file.clone(), spec));
         }
     }
+    twins::luau_first(&mut scripts, |(file, _)| file);
     let listed = ListedFiles::of(&listing, service_dir);
     Ok(SourceFiles { scripts, listed })
 }
