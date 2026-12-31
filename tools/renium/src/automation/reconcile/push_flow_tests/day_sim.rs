@@ -4922,7 +4922,7 @@ fn a_folder_that_loses_its_number_takes_its_new_scripts_along() -> Result<()> {
 }
 
 #[test]
-fn a_script_back_at_its_first_place_takes_no_value_from_the_one_left_in_studio() -> Result<()> {
+fn a_script_back_at_its_first_place_keeps_what_studio_gave_it() -> Result<()> {
     for command in ["ps", "lon"] {
         let fixture = day_fixture()?;
         let nodes = [
@@ -4952,10 +4952,10 @@ fn a_script_back_at_its_first_place_takes_no_value_from_the_one_left_in_studio()
         fs::remove_file(day.root.join(&day.scopes["ServerStorage"][0]))?;
         fs::rename(&second, &first)?;
         day.run(command)?;
-        assert_eq!(codes(&day).len(), 2, "{command}");
+        assert_eq!(codes(&day), std::slice::from_ref(&id), "{command}");
         let studio = day.studio.borrow();
         let held = &studio.nodes[&id];
-        assert_eq!(held.parent.as_deref(), Some("root2"), "{command}");
+        assert_eq!(held.parent.as_deref(), Some("kit"), "{command}");
         assert_eq!(held.attributes, marked, "{command}");
     }
     Ok(())
@@ -5150,6 +5150,120 @@ fn what_stands_in_a_union_stays_when_its_shape_changes() -> Result<()> {
 }
 
 #[test]
+fn a_script_that_leaves_a_store_that_is_gone_stays_the_same() -> Result<()> {
+    for command in ["ps", "lon"] {
+        for from_file in [false, true] {
+            let fixture = day_fixture()?;
+            let nodes = [
+                ("kit", "Kit", "Folder", "root"),
+                ("base", "Base", "ModuleScript", "kit"),
+                ("stay", "Stay", "ModuleScript", "root2"),
+                ("link", "Link", "ObjectValue", "root2"),
+                ("code", "Code", "ModuleScript", "root2"),
+            ];
+            let mut day = day_of(&fixture, &nodes[..if from_file { 4 } else { 5 }])?;
+            day.run("pl")?;
+            let folder = day.root.join("src");
+            let [new, old] = ["ReplicatedStorage/Kit", "ServerStorage"]
+                .map(|at| folder.join(at).join("Code.luau"));
+            if from_file {
+                fs::write(&new, "return 'code'\n")?;
+                day.run("lon")?;
+                fs::rename(&new, &old)?;
+                day.run("lon")?;
+            }
+            let code = |day: &Day<'_>| {
+                let studio = day.studio.borrow();
+                let codes = studio.nodes.iter().filter(|(_, node)| node.name == "Code");
+                codes
+                    .map(|(id, node)| (id.clone(), node.clone()))
+                    .collect::<Vec<_>>()
+            };
+            let id = code(&day)[0].0.clone();
+            (day.studio.borrow_mut().nodes.get_mut("link").unwrap()).value = Some(id.clone());
+            let marked = [("K1".to_string(), "a66".to_string())];
+            (day.studio.borrow_mut().nodes.get_mut(&id).unwrap()).attributes =
+                marked.clone().into();
+            day.run("pl")?;
+            let store = day.root.join(&day.scopes["ServerStorage"][0]);
+            let held = fs::read(&store)?;
+            fs::remove_file(&store)?;
+            fs::rename(&old, &new)?;
+            for back in [false, true] {
+                if back {
+                    fs::write(&store, &held)?;
+                }
+                day.run(if back { "lon" } else { command })?;
+                let what = format!("{command}, {from_file}, {back}");
+                let [(now, node)] = &code(&day)[..] else {
+                    panic!("{what}: {:?}", code(&day));
+                };
+                assert_eq!((now, node.parent.as_deref()), (&id, Some("kit")), "{what}");
+                assert_eq!(node.attributes, marked.clone().into(), "{what}");
+                let studio = day.studio.borrow();
+                assert_eq!(studio.nodes["link"].value.as_ref(), Some(&id), "{what}");
+            }
+            let path = path_of_reference(&day, "Link")?;
+            assert_eq!(path, ["ReplicatedStorage", "Kit", "Code"], "{command}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_script_that_left_a_store_that_is_gone_can_come_back_with_it() -> Result<()> {
+    for (command, back) in [("ps", "pl"), ("ps", "lon"), ("lon", "pl"), ("lon", "lon")] {
+        for stays in [false, true] {
+            let fixture = day_fixture()?;
+            let nodes = [
+                ("kit", "Kit", "Folder", "root"),
+                ("base", "Base", "ModuleScript", "kit"),
+                ("own", "Own", "Folder", "root2"),
+                ("code", "Code", "ModuleScript", "own"),
+                ("link", "Link", "ObjectValue", "root"),
+            ];
+            let mut day = day_of(&fixture, &nodes)?;
+            {
+                let mut studio = day.studio.borrow_mut();
+                studio.nodes.get_mut("link").unwrap().value = Some("code".into());
+                let code = studio.nodes.get_mut("code").unwrap();
+                code.attributes.insert("K1".into(), "a66".into());
+            }
+            day.run("lon")?;
+            let store = day.root.join(&day.scopes["ServerStorage"][0]);
+            let held = fs::read(&store)?;
+            let [first, second] = ["ServerStorage/Own", "ReplicatedStorage/Kit/Own"]
+                .map(|folder| day.root.join("src").join(folder));
+            fs::remove_file(&store)?;
+            fs::rename(&first, &second)?;
+            day.run(command)?;
+            fs::write(&store, &held)?;
+            if stays {
+                fs::create_dir_all(&first)?;
+                fs::copy(second.join("Code.luau"), first.join("Code.luau"))?;
+            } else {
+                fs::rename(&second, &first)?;
+            }
+            for next in [back, "lon"] {
+                day.run(next)?;
+            }
+            let what = format!("{command}, {back}, {stays}");
+            let studio = day.studio.borrow();
+            let codes = studio.nodes.iter().filter(|(_, node)| node.name == "Code");
+            let codes = codes.collect::<Vec<_>>();
+            assert_eq!(codes.len(), 1 + usize::from(stays), "{what}");
+            let link = studio.nodes["link"].value.as_ref();
+            let target = codes.iter().find(|(id, _)| Some(*id) == link);
+            let (_, target) = target.with_context(|| format!("{what}: it leads nowhere"))?;
+            assert_eq!(target.attributes["K1"], "a66", "{what}");
+            drop(studio);
+            assert_eq!(day.unsettled()?, None, "{what}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_new_script_where_another_was_gets_an_id_of_its_own() -> Result<()> {
     for command in ["lon", "ps"] {
         let fixture = day_fixture()?;
@@ -5327,6 +5441,97 @@ fn a_value_studio_saved_stays_when_a_move_is_sent_again() -> Result<()> {
             [Some("v76")],
             "{command}: {answer}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn an_edit_pulled_beside_what_left_is_no_edit_of_studio_when_its_save_opens() -> Result<()> {
+    for (moved, command) in [(false, "pl ReplicatedStorage"), (true, "pl"), (true, "lon")] {
+        let fixture = day_fixture()?;
+        let below = [
+            ("b1", "Kept", "StringValue", "root"),
+            ("b2", "Left", "StringValue", "root"),
+        ];
+        let mut day = day_of(&fixture, &below)?;
+        let edit = |day: &Day<'_>, value: &str| {
+            for id in ["b1", "b2"] {
+                let mut studio = day.studio.borrow_mut();
+                studio.nodes.get_mut(id).unwrap().value = Some(value.into());
+            }
+        };
+        edit(&day, "old");
+        day.run("lon")?;
+        let before = day.files()?;
+        edit(&day, "new");
+        day.save()?;
+        if moved {
+            let mut studio = day.studio.borrow_mut();
+            studio.nodes.get_mut("b2").unwrap().parent = Some("root2".into());
+        } else {
+            day.studio.borrow_mut().nodes.remove("b2");
+        }
+        day.run(command)?;
+        let after = day.files()?;
+        let paths = after.entries.keys().chain(before.entries.keys());
+        apply_snapshot_paths(&day.root, &paths.cloned().collect(), &before)?;
+        day.run("lon")?;
+        day.reopen()?;
+        day.run("lon")?;
+        let studio = day.studio.borrow();
+        assert_eq!(
+            studio.nodes["b1"].value.as_deref(),
+            Some("old"),
+            "{command}"
+        );
+        if moved {
+            assert_eq!(
+                studio.nodes["b2"].value.as_deref(),
+                Some("old"),
+                "{command}"
+            );
+        }
+        assert_eq!(day.unsettled()?, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn what_a_pull_keeps_refers_to_its_target_by_the_new_name() -> Result<()> {
+    for away in [false, true] {
+        let fixture = day_fixture()?;
+        let below = [
+            ("kit", "Kit", "Folder", "root"),
+            ("part", "Part", "Folder", "kit"),
+            ("link", "Link", "ObjectValue", "root2"),
+        ];
+        let mut day = day_of(&fixture, &below)?;
+        (day.studio.borrow_mut().nodes.get_mut("link").unwrap()).value = Some("part".into());
+        day.run("lon")?;
+        if away {
+            fs::remove_file(day.root.join(&day.scopes["ReplicatedStorage"][0]))?;
+        }
+        let store = day.root.join(&day.scopes["ServerStorage"][0]);
+        let mut held = SettingsBytecode::read_file(&store)?;
+        let link = held.instances.iter_mut().find(|row| row.name == "Link");
+        (link.unwrap().attributes).insert("Own".into(), json!("files"));
+        held.write_file(&store)?;
+        {
+            let mut studio = day.studio.borrow_mut();
+            studio.nodes.get_mut("kit").unwrap().name = "Two".into();
+            studio.nodes.remove("link");
+        }
+        for command in ["pl", "lon"] {
+            match command {
+                "pl" => drop(day.run(command)?),
+                _ => day.start_deciding(ConflictSide::Editor)?,
+            }
+            let path = path_of_reference(&day, "Link")?;
+            let place = ["ReplicatedStorage", "Two", "Part"];
+            assert_eq!(path, place, "{away}, {command}");
+        }
+        let studio = day.studio.borrow();
+        assert_eq!(studio.nodes["link"].value.as_deref(), Some("part"));
     }
     Ok(())
 }
@@ -6175,7 +6380,7 @@ fn a_contested_edit_in_another_service_stays_when_its_place_opens_again() -> Res
 }
 
 #[test]
-fn a_script_the_files_never_had_stays_when_its_place_opens_again() -> Result<()> {
+fn what_the_files_never_had_stays_when_its_place_opens_again() -> Result<()> {
     let fixture = day_fixture()?;
     let mut day = day_of(
         &fixture,
@@ -6193,7 +6398,14 @@ fn a_script_the_files_never_had_stays_when_its_place_opens_again() -> Result<()>
         value: None,
         attributes: BTreeMap::new(),
     };
-    day.studio.borrow_mut().nodes.insert("level".into(), level);
+    let mark = Node {
+        name: "Mark".into(),
+        class: "StringValue".into(),
+        source: None,
+        value: Some("v1".into()),
+        ..level.clone()
+    };
+    (day.studio.borrow_mut().nodes).extend([("level".into(), level), ("mark".into(), mark)]);
     day.save()?;
     day.move_row("tool", ["ReplicatedStorage", "ServerStorage"], "root2")?;
     day.run("ps")?;
@@ -6209,7 +6421,9 @@ fn a_script_the_files_never_had_stays_when_its_place_opens_again() -> Result<()>
     day.push(args, None, true)?;
     let studio = day.studio.borrow();
     assert_eq!(studio.nodes["tool"].parent.as_deref(), Some("root2"));
-    assert!(studio.nodes.contains_key("level"), "{:?}", lost.paths);
+    for own in ["level", "mark"] {
+        assert!(studio.nodes.contains_key(own), "{own}: {:?}", lost.paths);
+    }
     Ok(())
 }
 
@@ -7708,11 +7922,11 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 25] = [
-        1680000104, 1670000153, 1640000007, 1630000314, 1610000621, 1610000213, 1542000210,
-        1570000274, 1580000279, 1610000307, 1610000338, 1610000437, 1610000521, 8700000556,
-        8700001562, 8700002282, 8700003568, 8700003634, 8700004094, 8700004153, 8900000087,
-        8900000282, 8900000303, 8900000786, 8900000914,
+    const FAILED: [u64; 27] = [
+        1690000017, 1680000304, 1680000104, 1670000153, 1640000007, 1630000314, 1610000621,
+        1610000213, 1542000210, 1570000274, 1580000279, 1610000307, 1610000338, 1610000437,
+        1610000521, 8700000556, 8700001562, 8700002282, 8700003568, 8700003634, 8700004094,
+        8700004153, 8900000087, 8900000282, 8900000303, 8900000786, 8900000914,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))

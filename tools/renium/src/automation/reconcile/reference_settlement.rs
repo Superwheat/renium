@@ -1042,10 +1042,11 @@ pub(super) fn refer_to_where_it_stands(
                     continue;
                 };
                 if !trees.contains_key(service) && store_of(service, merged).is_none() {
-                    let tree = beside(service)?
-                        .map(|store| store_tree(&store))
-                        .transpose()?;
-                    trees.insert(service.to_owned(), tree);
+                    let stores = beside(service)?;
+                    for (trees, store) in [&mut files_trees, &mut trees].into_iter().zip(stores) {
+                        let tree = store.map(|store| store_tree(&store)).transpose()?;
+                        trees.insert(service.to_owned(), tree);
+                    }
                 }
             }
             let mut leads = |reference: &Value| {
@@ -1086,11 +1087,16 @@ pub(super) fn refer_to_where_it_stands(
         }
         let mut document = settings_document(merged.get(&path))?;
         let rows = document.rows_of_ids();
+        let stands_here = |held: &Map<String, Value>| {
+            !held.contains_key("pathSegments")
+                && reference_id(held).is_some_and(|id| rows.contains_key(id))
+        };
         let mut renamed = false;
         for (place, named) in leading {
             let held = (rows.get(&named.settings_id))
                 .and_then(|row| document.instances[*row].properties.get_mut(&named.property))
                 .filter(|held| PATH.iter().all(|key| held.get(key) == named.held.get(key)))
+                .filter(|held| !held.as_object().is_some_and(&stands_here))
                 .and_then(Value::as_object_mut);
             let Some(held) = held else {
                 continue;

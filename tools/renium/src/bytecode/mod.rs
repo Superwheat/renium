@@ -437,8 +437,9 @@ pub(crate) enum ScriptFiles<'a> {
     /// The edit takes in what other tools did to them, then moves them along.
     TakenIn,
     /// They stand where the edit puts their instances, those listed here before
-    /// it at the latest.
-    Moved(&'a [PathBuf]),
+    /// it at the latest. An instance it removes may be in the store given for
+    /// its id already, where the references to it lead then.
+    Moved(&'a [PathBuf], &'a HashMap<String, PathBuf>),
 }
 
 /// A file `ScriptFiles::Moved` does not list that stands where the edit would
@@ -469,7 +470,7 @@ pub(crate) fn read_store_for_structure(
     let read = read_for_structural_edit(path)?;
     match files {
         ScriptFiles::TakenIn => read_store_for_edit(path, read),
-        ScriptFiles::Moved(_) => with_script_contexts(read),
+        ScriptFiles::Moved(..) => with_script_contexts(read),
     }
 }
 

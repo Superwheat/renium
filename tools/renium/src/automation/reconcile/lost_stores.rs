@@ -12,7 +12,7 @@ use crate::bytecode::store_index::StoreIndex;
 use crate::project::storage::store_target;
 use crate::settings::bytecode::{settings_reference_index, visit_reference_objects_mut};
 use crate::settings::instance::remove_instances_at_indices;
-use crate::snapshot::export::is_store_path;
+use crate::snapshot::export::{SettledFiles, is_store_path};
 use crate::system::files::sha256_hex;
 
 /// The stores of `services`, there or not.
@@ -332,6 +332,51 @@ pub(super) fn leave_what_moved(
         files.entries.insert(store.clone(), held);
     }
     Ok(went)
+}
+
+/// Has the last sync, which `files` keeps, hold what a push of the `project`
+/// moved out of the `lost` stores at its new place alone.
+pub(super) fn remember_what_moved(
+    files: &SyncedFiles,
+    project: &ProjectSnapshot,
+    lost: &[PathBuf],
+    settled: &mut SettledFiles,
+) -> Result<()> {
+    let (mut last, mut now) = (ProjectSnapshot::default(), ProjectSnapshot::default());
+    for store in lost {
+        let held = match settled.get(store) {
+            Some(Some(digest)) => files.kept_as(store, digest),
+            _ => files.kept(store),
+        };
+        let held = held.map(SnapshotEntry::file);
+        for side in [&mut last, &mut now] {
+            (side.entries).extend(held.clone().map(|held| (store.clone(), held)));
+        }
+    }
+    for (path, entry) in project
+        .entries
+        .iter()
+        .filter(|(path, _)| is_store_path(path))
+    {
+        let was = files.kept(path).map(SnapshotEntry::file);
+        if was.as_ref() != Some(entry) {
+            now.entries.insert(path.clone(), entry.clone());
+            last.entries.extend(was.map(|was| (path.clone(), was)));
+        }
+    }
+    let went = leave_what_moved(&mut now, &last, lost, &|_| true)?;
+    for store in lost {
+        if let Some(SnapshotEntry::File(held)) = now.entries.get(store)
+            && last.entries.get(store) != now.entries.get(store)
+        {
+            settled.insert(store.clone(), Some(files.keep(store, held)?));
+        }
+    }
+    let went = went
+        .into_iter()
+        .filter(|script| files.hashes.contains_key(script));
+    settled.extend(went.map(|script| (script, None)));
+    Ok(())
 }
 
 /// Takes the instances that `goes` names by their ids out of a store of `side`.
