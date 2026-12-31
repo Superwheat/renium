@@ -218,7 +218,23 @@ struct Recording {
     processors: Option<String>,
     worked: Option<cores::Worked>,
     /// The view while it is drawn in another size than its window's.
-    sized: Option<View>,
+    sized: Option<Drawn>,
+}
+
+struct Drawn {
+    view: View,
+    /// Its size in Studio's points, and in pixels of the screen.
+    points: (u32, u32),
+    pixels: (u32, u32),
+}
+
+/// Tells the pixels as well where a point has several, as on a Retina screen.
+fn say_pixels(measured: &mut Value, points: (u32, u32), pixels: (u32, u32)) {
+    let [points, pixels] = [points, pixels].map(|(width, height)| format!("{width}x{height}"));
+    let rest = (measured["viewport"].as_str()).and_then(|told| told.strip_prefix(&points));
+    if let Some(rest) = rest.filter(|_| points != pixels) {
+        measured["viewport"] = json!(format!("{points} drawn in {pixels} pixels{rest}"));
+    }
 }
 
 impl Recording {
@@ -226,7 +242,7 @@ impl Recording {
         stopped_by: Option<u32>,
         held: Option<&cores::Held>,
         pid: u32,
-        sized: Option<View>,
+        sized: Option<Drawn>,
     ) -> Self {
         let on = held.and_then(cores::Held::processors);
         Self {
@@ -240,9 +256,9 @@ impl Recording {
 
     /// Ends it, and tells what the computer had to do beside it.
     fn end(mut self, bridge: &BridgeServer, pid: u32) -> thread::JoinHandle<Beside> {
-        if let Some(view) = self.sized.take() {
+        if let Some(sized) = self.sized.take() {
             // One that ended by itself has its own size again already.
-            let _ = view.give_back(bridge, None);
+            let _ = sized.view.give_back(bridge, None);
         }
         let worked = self.worked.zip(cores::worked(pid));
         let slowed = worked.and_then(|(before, now)| cores::slowed(before, now));
@@ -557,15 +573,21 @@ fn draw_in(
     player: Option<&str>,
     size: (u32, u32),
     seconds: f64,
-) -> Result<Option<View>> {
+) -> Result<Option<Drawn>> {
     let window = super::capture_window(bridge, target == BridgeTarget::Edit, target, player)?;
+    let points = window.in_view(size)?;
     let watched = super::Watched {
         seconds: seconds + 5.0,
         motion: false,
         sounds: false,
-        size: Some(window.in_view(size)?),
+        size: Some(points),
     };
-    View::take(bridge, target, player, &Default::default(), Some(watched))
+    let view = View::take(bridge, target, player, &Default::default(), Some(watched))?;
+    Ok(view.map(|view| Drawn {
+        view,
+        points,
+        pixels: size,
+    }))
 }
 
 fn ask(bridge: &BridgeConnectionArgs, parameters: &Parameters) -> Result<Value> {
@@ -956,10 +978,13 @@ pub(crate) fn result(
         _ => ask(),
     };
     let mut beside = None;
+    let mut sizes = None;
     if parameters.action == "stop" {
         fps::put_back(&recording);
         let ended = RECORDING.lock_recover().remove(&runtime_id);
-        beside = Some(ended.unwrap_or_default().end(bridge, pid));
+        let ended = ended.unwrap_or_default();
+        sizes = (ended.sized.as_ref()).map(|sized| (sized.points, sized.pixels));
+        beside = Some(ended.end(bridge, pid));
     }
     let mut result = result?;
     match parameters.action.as_str() {
@@ -981,6 +1006,9 @@ pub(crate) fn result(
         }
         if undrawn.is_some() {
             measured["undrawn"] = json!(true);
+        }
+        if let Some((points, pixels)) = sizes {
+            say_pixels(measured, points, pixels);
         }
         add_beside(measured, bridge, target, beside);
         if let Some(slowed) = super::weak::note(pid) {
@@ -1129,6 +1157,21 @@ fn download(first: &Value, call: impl Fn(Value) -> Result<Value> + Sync) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_size_is_told_in_pixels_where_a_point_has_several() {
+        let told = |points| {
+            let mut measured = json!({"viewport": "1280x720, quality 8"});
+            say_pixels(&mut measured, points, (2560, 1440));
+            measured["viewport"].take()
+        };
+        assert_eq!(
+            told((1280, 720)),
+            "1280x720 drawn in 2560x1440 pixels, quality 8"
+        );
+        // Somebody else has the view in a size of theirs.
+        assert_eq!(told((2560, 1440)), "1280x720, quality 8");
+    }
 
     #[test]
     fn only_explicit_edit_diagnostics_bypass_the_mutation_gate() {
