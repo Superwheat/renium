@@ -54,6 +54,7 @@
 - When `.renium` is deleted while Studio is open, for example by `git clean -fdx`, the next `rbx ps` still knows the last sync and sends every edit. It could refuse an edit with "no sync of these yet".
 - **Reference to something Studio does not have yet:** `rbx ps -s` and pushes of single files leave the old target in Studio while that is there. They emptied the reference before, for example when Studio had renamed the target and Git brought back the older name.
 - **Reference added in Studio while the files exchange folders between two services:** `rbx lon` writes the target's new path to the file. It wrote the one from before the move.
+- **Pull of a folder renamed in Studio while the files have unsent moves:** `rbx pl` also updates the references to that folder in the services it does not pull. They kept the old path.
 - **Reference to something that moved into the same service:** the file no longer keeps the old path after a start, which the next pull then changed.
 - **Folder with copied and edited scripts moved on disk, then an older save:** when Studio opened a save from before the copies, the next `rbx ps` could take one script for its neighbor and delete the file of the other. Each script stays with its own file now.
 - **Same-named scripts under a renamed folder:** when Studio had a script of the same name beside one of the files, which `rbx ps` had left alone, and the folder of both was then renamed in the files, the next `rbx ps` gave each of the two the other's text in Studio. Each keeps its own now.
