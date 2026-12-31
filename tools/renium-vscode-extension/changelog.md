@@ -45,6 +45,7 @@
 - **Script moved out of a service whose store file is gone:** it stays the same instance with its attributes, and references to it lead to its new place. `rbx ps` and `rbx lon` made a second one and removed the first when the store file came back.
 - **Instance deleted in Studio but edited in the files, with a renamed reference target:** `rbx pl` keeps the instance with a reference to the target's new name instead of the old one, which a place built from the files could not find.
 - **Pulled edit taken back by Git, then an older save:** an edit made in Studio, saved and pulled no longer comes back over the files after Git reverts it and Studio reopens that save. It did when another instance of the service had been deleted or moved in Studio before the pull.
+- **Same-named scripts under a renamed folder:** when Studio had a script of the same name beside one of the files, which `rbx ps` had left alone, and the folder of both was then renamed in the files, the next `rbx ps` gave each of the two the other's text in Studio. Each keeps its own now.
 - **Pull of one service taken back:** when Studio moved an instance to another service, `rbx pl -s` took only the old one and Git or `rbx rev` brought the files back, the next `rbx ps`, `rbx lon` or `rbx pl` left the instance in both services. It stays one now, where Studio has it, with what was edited there.
 
 ## 0.8.1 - 2026-12-31

@@ -2955,6 +2955,7 @@ fn push_compared_project(
             Some(SnapshotEntry::File(was)) => Some((path.clone(), was.clone())),
             _ => None,
         })
+        .chain(left.iter().flat_map(|left| left.named.clone()))
         .collect::<studio_order::HeldNames>();
     let last = synced_files(context, bridge)?;
     let is_synced = |path: &Path, entry: Option<&SnapshotEntry>| {

@@ -318,6 +318,9 @@ pub(crate) struct LeftAlone {
     /// The order Studio has same-named siblings in of the stores whose copy has
     /// yet to stand so.
     pub(super) stands: KeptOrder,
+    /// The stores of `changed` in the order by which the held script files are
+    /// named, which has the siblings that Studio alone holds too.
+    pub(super) named: studio_order::HeldNames,
     due: HashMap<PathBuf, Due>,
 }
 
@@ -351,6 +354,26 @@ impl LeftAlone {
             files,
             ..Default::default()
         }
+    }
+
+    /// `of` once a push left `merged` in Studio, which has it in `order`.
+    pub(super) fn beside(
+        files: &ProjectSnapshot,
+        merged: &mut ProjectSnapshot,
+        order: &studio_order::StudiosOrder,
+        changed: HashSet<PathBuf>,
+    ) -> Result<Self> {
+        let stores = changed.iter().filter(|path| is_store_path(path));
+        let named = stores.filter_map(|path| match merged.entries.get(path)? {
+            SnapshotEntry::File(store) => Some((path.clone(), store.clone())),
+            _ => None,
+        });
+        let named = named.collect();
+        studio_order::stand_in_order(merged, order)?;
+        Ok(Self {
+            named,
+            ..Self::of(files, merged, changed)
+        })
     }
 
     /// With what Studio changed itself where it held `moved` before, whose ids
@@ -587,6 +610,7 @@ impl LeftAlone {
         });
         self.changed.retain(|path| self.files.contains_key(path));
         self.told.retain(|path, _| self.files.contains_key(path));
+        self.named.retain(|path, _| self.files.contains_key(path));
     }
 }
 
