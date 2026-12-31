@@ -4825,6 +4825,31 @@ fn a_copy_keeps_its_file_when_its_folder_moves_and_an_older_save_opens() -> Resu
     Ok(())
 }
 
+/// `git clean` takes the record of the last sync between two commands.
+#[test]
+fn edits_after_the_record_went_are_sent_in_every_service() -> Result<()> {
+    let fixture = day_fixture()?;
+    let below = [
+        ("one", "One", "ModuleScript", "root"),
+        ("two", "Two", "ModuleScript", "root2"),
+    ];
+    let mut day = day_of(&fixture, &below)?;
+    day.run_next("ps")?;
+    fs::remove_dir_all(day.root.join(".renium"))?;
+    let key = day.identity.pair_key();
+    write_record(day.context, &key, &no_record(&day.identity))?;
+    for (id, name) in [("one", "One"), ("two", "Two")] {
+        let file = (day.scripts()?.into_iter())
+            .find(|path| path.file_stem().is_some_and(|stem| stem == name))
+            .context("no script")?;
+        fs::write(day.root.join(file), "return 'edited'\n")?;
+        day.run_next("ps")?;
+        let text = day.studio.borrow().nodes[id].source.clone();
+        assert_eq!(text.as_deref(), Some("return 'edited'\n"), "{name}");
+    }
+    Ok(())
+}
+
 #[test]
 fn a_script_and_its_namesake_in_studio_keep_their_texts_when_their_folder_is_renamed() -> Result<()>
 {
