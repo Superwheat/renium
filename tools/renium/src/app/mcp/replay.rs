@@ -1351,7 +1351,10 @@ impl Server {
             let key = checks::error_key(error);
             known && key.is_some_and(|key| !expected.contains(&key))
         };
-        let changed = || changed_since_pass(&cwd, &steps, &name);
+        let changed = || match is_trial {
+            true => String::new(),
+            false => changed_since_pass(&cwd, &steps, &name),
+        };
         if let Some(index) = settled.round.failed {
             let before = answers[..index].iter();
             let before = before.flat_map(|answer| checks::errors(&answer.text));
@@ -1403,8 +1406,8 @@ impl Server {
             replayed.text = told_differences(&name, &steps, &settled, &errors, &ran);
             if !is_trial {
                 replayed.text += &accepts(&name, &settled);
-                replayed.text += &changed();
             }
+            replayed.text += &changed();
             replayed.text += &told_pictures(answers);
         } else if root.is_some() || is_trial && known {
             let verdict = match (is_trial, known && !accept) {
