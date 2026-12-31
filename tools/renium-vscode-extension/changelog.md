@@ -11,6 +11,7 @@
 
 ### Improvements
 
+- **Studio on a Mac takes up to 1 GB less memory.** With a large game it held 2.5 GB instead of 3.2 just after it opened, and 3.2 instead of 4.3 after 16 tests in a row. Tests start as fast and run as smoothly as before. It holds for each Studio that starts after the update.
 - **The last line of `rbx l` and `rbx lc` is the result.** `note:` and `hint:` lines now come before it on stderr, so `| tail -1` and scripts get the value. An error with a stack trace repeats its message as the last line for scripts.
 - **`rbx l -o FILE` always writes one form.** A returned string goes into the file as it is, anything else as one line of JSON, and `--output-mode json` now works with it for exact numbers. Lines the code printed stay out of the file.
 - **A script can act while its own long chunk runs.** From a shell, a command to a player or the server goes ahead beside a chunk that has run for more than a second instead of waiting for its end, and a `wait` checks its condition meanwhile. Steps an agent sends through MCP keep their order.
@@ -34,10 +35,6 @@
 - **Script moved out of a service whose store file is gone:** it stays the same instance with its attributes, and references to it lead to its new place. `rbx ps` and `rbx lon` made a second one and removed the first when the store file came back.
 - **Instance deleted in Studio but edited in the files, with a renamed reference target:** `rbx pl` keeps the instance with a reference to the target's new name instead of the old one, which a place built from the files could not find.
 - **Pulled edit taken back by Git, then an older save:** an edit made in Studio, saved and pulled no longer comes back over the files after Git reverts it and Studio reopens that save. It did when another instance of the service had been deleted or moved in Studio before the pull.
-### Improvements
-
-- **Studio on a Mac takes up to 1 GB less memory.** With a large game it held 2.5 GB instead of 3.2 just after it opened, and 3.2 instead of 4.3 after 16 tests in a row. Tests start as fast and run as smoothly as before. It holds for each Studio that starts after the update.
-
 ## 0.8.1 - 2026-12-31
 
 The two biggest additions are parallel project copies for agents sharing a game (`rbx turn --copy`) and support for Headless Studio. This release also lets `rbx test --offline` run most game code, adds pre-flight command checks and keyless `rbx oc`, speeds up `rbx collab join` and `rbx ck --types`, and fixes Studio dialog, graphics, and sync edge cases.
