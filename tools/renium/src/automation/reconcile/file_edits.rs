@@ -691,9 +691,9 @@ pub(super) fn edits_over_studio(
             let had = |path: &Path| files.hashes.contains_key(path);
             with_stores_never_had(
                 source,
-                (&had, folders),
+                &had,
                 (&both, studio),
-                differences,
+                (differences, folders),
                 &named,
             )?
         }

@@ -109,9 +109,9 @@ pub(super) fn lost_stores(
 /// empty `folders` that the files lost, as far as the push `names` them.
 pub(super) fn with_stores_never_had(
     source: &Path,
-    (had, folders): (&dyn Fn(&Path) -> bool, &[PathBuf]),
+    had: &dyn Fn(&Path) -> bool,
     (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
-    differences: &HashSet<PathBuf>,
+    (differences, folders): (&HashSet<PathBuf>, &[PathBuf]),
     names: &dyn Fn(&Path) -> bool,
 ) -> Result<Option<(ProjectSnapshot, Vec<PathBuf>)>> {
     let mut given = None;

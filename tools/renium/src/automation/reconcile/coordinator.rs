@@ -3566,9 +3566,9 @@ fn compare_sides(
     let had = |path: &Path| (baseline.iter()).any(|last| last.entries.contains_key(path));
     let given = with_stores_never_had(
         source,
-        (&had, &[]),
+        &had,
         (editor, studio),
-        side_differences,
+        (side_differences, &[]),
         &|_| true,
     )?;
     let (given, stores) = given.unzip();
