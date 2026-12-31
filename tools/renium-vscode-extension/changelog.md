@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### New
+
+- **Find what makes lamps draw their shadows again during an event.** `rbx perf changing -p 1 --since LUAU` follows a moment of the running game. For each half second it tells how many sides of lamps are drawn again and which things cause it, and it lists what to stop in which order, also where several things reach the same lamps.
+- **Measure at the size of a player's screen.** `rbx perf -p 1 --seconds 5 --size 1440p` has the view drawn at that size while it is measured, and `rbx dev set` and `play --device` take `1440p`, `4k` and `1920x1200` as well.
+- **Time code without Studio.** `took(f)` and `took({ old = f, new = g })` in `rbx test --offline` measure by the real clock, let the versions take turns, and print the milliseconds with their noise.
+- `rbx sc --states 'dark=LUAU' 'bright=LUAU'` takes the same view in several states, with `--visit` and `--levels` too, each once it is still. With a folder for `-o` each picture gets a file of its own.
+
 ### Improvements
 
 - **The last line of `rbx l` and `rbx lc` is the result.** `note:` and `hint:` lines now come before it on stderr, so `| tail -1` and scripts get the value. An error with a stack trace repeats its message as the last line for scripts.
@@ -11,23 +18,19 @@
 - **`rbx ps A B C` sends what is there.** A file that is nowhere is named in `notFound` instead of stopping the push.
 - **`rbx perf analyze --scope` finds functions.** `--scope Pets.step` tells what a script's function took, and Renium's own chunks no longer show up beside the game's scopes.
 - **`rbx pl` says when Live Sync was faster.** Where it finds nothing new, `note` names the files Live Sync just wrote.
+- While a Studio is measured, type checks, offline tests, `rbx cmp`, `rbx rf` and `rbx perf analyze` keep to an eighth of the processors, so agents that share a computer no longer spoil each other's numbers. With 16 such tests beside it, a frame that takes the CPU 6.5 ms alone was measured as 7.8 ms before, and as 6.6 ms now.
+- When this computer cannot reach Roblox during a test, the next answer says how many meshes, pictures and sounds are missing. Before, only warnings in the console told it.
+- `jumps` of a film also finds what vanishes or shows up among things that move, such as a part of a swarm, and changes of color alone, also where a slow machine films only a few pictures a second. It names the largest 8 first (was 4 in all), and `rbx rf FILM --jumps 2` shows the next ones.
+- `rbx re` and `rbx rf` say in `gaps` where a film has no new picture for longer than usual.
 
 ### Fixes
 
 - The message about a daemon that does not answer named the waiting command itself as what keeps it busy.
-- **Find what makes lamps draw their shadows again during an event.** `rbx perf changing -p 1 --since LUAU` follows a moment of the running game. For each half second it tells how many sides of lamps are drawn again and which things cause it, and it lists what to stop in which order, also where several things reach the same lamps.
-- **Measure at the size of a player's screen.** `rbx perf -p 1 --seconds 5 --size 1440p` has the view drawn at that size while it is measured, and `rbx dev set` and `play --device` take `1440p`, `4k` and `1920x1200` as well.
-- **Time code without Studio.** `took(f)` and `took({ old = f, new = g })` in `rbx test --offline` measure by the real clock, let the versions take turns, and print the milliseconds with their noise.
 - `rbx perf changing` names the lamps by the rule the engine follows. Before, it named all within 130 studs.
-- `rbx perf analyze --scope` also finds the functions of scripts, and leaves out what Renium itself runs in a test.
-- While a Studio is measured, type checks, offline tests, `rbx cmp`, `rbx rf` and `rbx perf analyze` keep to an eighth of the processors, so agents that share a computer no longer spoil each other's numbers. With 16 such tests beside it, a frame that takes the CPU 6.5 ms alone was measured as 7.8 ms before, and as 6.6 ms now.
-- When this computer cannot reach Roblox during a test, the next answer says how many meshes, pictures and sounds are missing. Before, only warnings in the console told it.
 - A test window no longer loads Studio's own panels when the mouse only moves over it or it comes to the front, which could make the game stand still for half a second in the middle of a measurement.
-- `jumps` of a film also finds what vanishes or shows up among things that move, such as a part of a swarm, and changes of color alone, also where a slow machine films only a few pictures a second. It names the largest 8 first (was 4 in all), and `rbx rf FILM --jumps 2` shows the next ones.
-- `rbx re` and `rbx rf` say in `gaps` where a film has no new picture for longer than usual.
-- A film of a client ends with its Play, and `rbx rs` starts a new one without `rbx re` before it (was refused with "Recording conflict").
-- `rbx sc --states 'dark=LUAU' 'bright=LUAU'` takes the same view in several states, with `--visit` and `--levels` too, each once it is still. With a folder for `-o` each picture gets a file of its own.
 - `rbx sc --no-ui` no longer waits for the images of an interface that it does not show.
+- A film of a client ends with its Play, and `rbx rs` starts a new one without `rbx re` before it (was refused with "Recording conflict").
+- **Push of single files that rebuilds an instance:** when `rbx ps FILE`, or the push after Studio opens an older save, rebuilds a union with another shape or an instance with another class, references to it from other services now lead to the new one instead of nowhere.
 
 ## 0.8.1 - 2026-12-31
 
@@ -140,7 +143,6 @@ The two biggest additions are parallel project copies for agents sharing a game 
 
 **References**
 
-- **Push of single files that rebuilds an instance:** when `rbx ps FILE`, or the push after Studio opens an older save, rebuilds a union with another shape or an instance with another class, references to it from other services now lead to the new one instead of nowhere.
 - **Script holding a target moved to where Studio copied it:** Studio references no longer clear.
 - **Script moved across services with a copy in its old place, then older save:** a Studio reference added after `rbx pl` points to the moved script, not the copy.
 - **Git brings back a store with old target paths (or drops a store while a target was renamed):** `rbx lon` and `rbx pl` update the references to the target's new path instead of keeping old ones or emptying them after reopen.
