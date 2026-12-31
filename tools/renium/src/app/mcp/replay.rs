@@ -1405,22 +1405,12 @@ impl Server {
                 replayed.text += &accepts(&name, &settled);
                 replayed.text += &changed();
             }
-            let mut pictures = Vec::new();
-            for answer in answers {
-                if let Some(value) = step_output(&answer.text) {
-                    collect_image_paths_from_json(&value, &mut pictures);
-                }
-            }
-            if !pictures.is_empty() {
-                replayed.text += &format!("\npictures: {}", pictures.join(", "));
-            }
+            replayed.text += &told_pictures(answers);
         } else if root.is_some() || is_trial && known {
-            let verdict = if is_trial {
-                "same as before with these scripts"
-            } else if known && !accept {
-                "same as before"
-            } else {
-                "kept as it is now"
+            let verdict = match (is_trial, known && !accept) {
+                (true, _) => "same as before with these scripts",
+                (_, true) => "same as before",
+                _ => "kept as it is now",
             };
             if !replayed.text.is_empty() {
                 replayed.text.push('\n');
@@ -1623,6 +1613,21 @@ fn told_differences(
         told += &format!("\nand {} more", differences.len() - 8);
     }
     told
+}
+
+/// The pictures the answers of a run name.
+fn told_pictures(answers: &[Answer]) -> String {
+    let mut pictures = Vec::new();
+    for value in answers
+        .iter()
+        .filter_map(|answer| step_output(&answer.text))
+    {
+        collect_image_paths_from_json(&value, &mut pictures);
+    }
+    match pictures.is_empty() {
+        true => String::new(),
+        false => format!("\npictures: {}", pictures.join(", ")),
+    }
 }
 
 /// How what a check answered becomes the right result.
