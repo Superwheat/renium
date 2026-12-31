@@ -1058,8 +1058,7 @@ pub(super) fn refer_to_where_it_stands(
                 continue;
             }
             if let (Some(id), Some(SnapshotEntry::File(store))) = (id, merged.get(&path))
-                && (SettingsBytecode::held_structure(store)?.instances.iter())
-                    .any(|row| row.settings_id == id)
+                && SettingsBytecode::held_rows(store)?.1.contains_key(id)
             {
                 leading.push((PATH.map(|key| (key, None)), named));
                 continue;
