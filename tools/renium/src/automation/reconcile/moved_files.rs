@@ -804,19 +804,20 @@ pub(crate) fn list_where_moved(
 /// them moved, and sends the moved instances too, and the scripts that are
 /// gone from a chosen folder, but no other edit of the stores those are in. A
 /// merged edit leaves the other scripts as they are. `left` tells that a script
-/// moved away from a chosen file that is there.
+/// moved away from a chosen file that is there. Chosen paths that are nowhere
+/// leave the push and are returned; it is refused where no other is left.
 pub(crate) fn follow_before_push(
     context: &BoundContext,
     bridge: &BridgeServer,
     args: &mut PushEditorChangesArgs,
     left: bool,
-) -> Result<()> {
+) -> Result<Vec<PathBuf>> {
     if args.verify
         || args.merged_from.is_some()
         || !args.target_settings_ids.is_empty()
         || !args.target_properties.is_empty()
     {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let synced = synced_files(context, bridge)?;
     let root = Path::new(&context.root);
@@ -825,26 +826,35 @@ pub(crate) fn follow_before_push(
         !path.exists()
             || (path.strip_prefix(root)).is_ok_and(|path| !synced.hashes.contains_key(path))
     };
-    let chosen = crate::editor::sync::expand_editor_changed_paths(args)?;
+    let mut chosen = crate::editor::sync::expand_editor_changed_paths(args)?;
     if chosen.is_empty() {
         args.gone = place_script_files(context, bridge, &synced, args.replace_studio)?;
-        return Ok(());
+        return Ok(Vec::new());
     }
     // A service of which the files have only what is mapped into it has none.
     let of_services = (args.services.iter())
         .map(|service| storage::service_store(&root.join(&context.source).join(service)))
         .collect::<Vec<_>>();
-    let unknown = |path: &&PathBuf| {
+    let unknown = |path: &mut PathBuf| {
         let path = absolutize_under(root, path);
-        !path.exists()
+        !synced.hashes.is_empty()
+            && !path.exists()
             && !of_services.contains(&path)
             && (path.strip_prefix(root)).is_ok_and(|path| held_at_last_sync(&synced, path, None))
     };
-    if let Some(path) = (chosen.iter().filter(|_| !synced.hashes.is_empty())).find(unknown) {
-        bail!(
-            "`{}` is not there, nor was it at the last sync; nothing was sent. `rbx ps` without paths sends every edit",
-            conflict_path(path.strip_prefix(root).unwrap_or(path))
-        );
+    let nowhere = chosen.extract_if(.., unknown).collect::<Vec<_>>();
+    let nowhere = (nowhere.iter())
+        .map(|path| path.strip_prefix(root).unwrap_or(path).to_path_buf())
+        .collect::<Vec<_>>();
+    if !nowhere.is_empty() {
+        if chosen.is_empty() {
+            bail!(
+                "Not there, nor at the last sync: {}; nothing was sent. `rbx ps` without paths sends every edit",
+                named_paths(&nowhere)
+            );
+        }
+        args.changed_paths.clone_from(&chosen);
+        args.changed_paths_files.clear();
     }
     let some = Chosen::new(root, &chosen);
     let sends_store = (chosen.iter()).any(|path| is_store_path(path));
@@ -852,7 +862,7 @@ pub(crate) fn follow_before_push(
         true if args.replace_studio => Reach::Replacing,
         true => Reach::Whole,
         false if left || chosen.iter().any(moved) => Reach::Some(&some),
-        false => return Ok(()),
+        false => return Ok(nowhere),
     };
     let folders = (root, Path::new(&context.source));
     let gone = &mut args.gone;
@@ -874,7 +884,7 @@ pub(crate) fn follow_before_push(
     gone.extend(left);
     args.only_named |= !sends_store && !too.is_empty();
     args.changed_paths.extend(too);
-    Ok(())
+    Ok(nowhere)
 }
 
 /// Where the file of a script at `path` belongs instead: `Name/init.luau`

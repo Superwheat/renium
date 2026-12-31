@@ -2393,7 +2393,7 @@ impl<'a> Day<'a> {
     ) -> Result<Answer> {
         let replaces = args.replace_studio;
         let followed = follow_before_push(self.context, self.bridge, &mut args, false);
-        let answer = followed.and_then(|()| {
+        let answer = followed.and_then(|_| {
             let services = selected_push_delta_services(self.context, &args)?;
             match services {
                 Some(services) => {

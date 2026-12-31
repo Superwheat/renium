@@ -4803,7 +4803,18 @@ fn live_sync_sends_a_script_whose_file_changed_its_form_with_a_lost_store() -> R
         refused.unwrap_err().to_string()
     };
     let never = refused(&["src/ReplicatedStorage/Never.luau"]);
-    assert!(never.contains("nor was it at the last sync"), "{never}");
+    assert!(never.contains("nor at the last sync"), "{never}");
+    // One that is nowhere does not keep the others from Studio.
+    let mut args = fixture.push_args();
+    let named = [
+        "src/ReplicatedStorage/Never.luau",
+        "src/ReplicatedStorage/Main.luau",
+    ];
+    (args.changed_paths, args.replace_studio) = (named.map(PathBuf::from).into(), false);
+    let nowhere = super::moved_files::follow_before_push(context, bridge, &mut args, false)?;
+    assert_eq!(nowhere, [Path::new(named[0])]);
+    assert!(args.changed_paths.contains(&PathBuf::from(named[1])));
+    assert!(!args.changed_paths.contains(&nowhere[0]));
     // A service with nothing but mapped folders is named without a store.
     let mut args = fixture.push_args();
     (args.services, args.replace_studio) = (vec!["SoundService".into()], false);

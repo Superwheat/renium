@@ -368,6 +368,28 @@ fn matches(mask: &str, name: &str) -> bool {
     })
 }
 
+/// The functions of a script `profile` that `mask` names, by themselves or
+/// after their script (`Wave.step`), or all of a script it names. The times are
+/// samples of the whole recording.
+fn functions_named(profile: Option<&Vec<Value>>, mask: &str, top: usize) -> Vec<String> {
+    let mut found = Vec::new();
+    for script in profile.into_iter().flatten() {
+        let path = script["script"].as_str().unwrap_or_default();
+        for told in script["functions"].as_array().into_iter().flatten() {
+            let Some((place, ms)) = told.as_str().and_then(|told| told.rsplit_once(' ')) else {
+                continue;
+            };
+            let name = place.split(':').next().unwrap_or_default();
+            if matches(mask, &format!("{path}.{name}")) {
+                let ms = ms.parse::<f64>().unwrap_or(0.0);
+                found.push((ms, format!("{ms} {path} {place} (sampled)")));
+            }
+        }
+    }
+    found.sort_by(|a, b| b.0.total_cmp(&a.0));
+    found.into_iter().take(top).map(|(_, line)| line).collect()
+}
+
 /// The numbers a scope's label names, as in `Emitters: 32`.
 fn numbers(label: &str) -> Vec<(String, f64)> {
     let mut pairs = Vec::new();
@@ -1760,6 +1782,11 @@ impl Study {
                 }
             }
         }
+        // What the commands of an agent ran is not what the game is asked for.
+        let ours = |name: &str| name.starts_with("__Renium");
+        if !found.keys().all(|name| ours(name)) {
+            found.retain(|name, _| !ours(name));
+        }
         if found.is_empty() {
             return Err(Self::unknown("scope", mask, self.names.iter().cloned()));
         }
@@ -2105,7 +2132,15 @@ impl Study {
             return Ok(answer);
         }
         if let Some(mask) = question.scope {
-            answer["scopes"] = self.scopes(&tree, mask, question.top)?;
+            let functions = functions_named(profile, mask, question.top);
+            match self.scopes(&tree, mask, question.top) {
+                Ok(scopes) => answer["scopes"] = scopes,
+                Err(error) if functions.is_empty() => return Err(error),
+                Err(_) => {}
+            }
+            if !functions.is_empty() {
+                answer["functions"] = json!(functions);
+            }
             return Ok(answer);
         }
         let roots = &tree[0];
@@ -2958,6 +2993,16 @@ mod tests {
                 "3.5 scripts this side's script profile does not name (the other side's, Roblox's, plugins', or with all their work in modules): Pets 3.5"
             ])
         );
+
+        let profile = profile.as_array().cloned();
+        let step = studied(Some("pets.step"), profile.clone()).unwrap();
+        assert!(step["scopes"].is_null());
+        assert_eq!(
+            step["functions"],
+            json!(["0.9 Workspace.Pets step:4 (sampled)"])
+        );
+        assert!(studied(Some("Pets"), profile.clone()).unwrap()["scopes"].is_array());
+        assert!(studied(Some("nothing"), profile).is_err());
 
         let pets = &studied(Some("pet*"), None).unwrap()["scopes"][0];
         assert_eq!(pets["callers"], json!(["3.5 main > Render/Prepare > Pets"]));
