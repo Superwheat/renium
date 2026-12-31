@@ -1259,7 +1259,7 @@ pub(super) fn remember_beside_edits(
 /// Both sides hold `project` at `paths` now, but for what is `unsent` and for
 /// the stores that they hold as they were `settled`, with the `scripts` of these.
 /// No push takes a store out of Studio, so of one that the project lost, and of
-/// what is gone with it, the last sync stays.
+/// what is gone with it, the last sync stays but for what moved to others.
 pub(super) fn remember_sent(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -1281,7 +1281,7 @@ pub(super) fn remember_sent(
     if !lost.is_empty() {
         let gone = super::lost_stores::gone_with_stores(&lost, files.hashes.keys(), &has_file);
         unsent.extend(gone.cloned());
-        unsent.extend(lost);
+        unsent.extend(lost.iter().cloned());
     }
     let unsent = &unsent[..];
     let unnamed = ScopeSet::new(unsent);
@@ -1317,6 +1317,9 @@ pub(super) fn remember_sent(
             }
         }
         super::common_state::refer_to_moved((&files, root), moved, left, &mut both)?;
+    }
+    if !lost.is_empty() {
+        super::lost_stores::remember_what_moved(&files, project, &lost, &mut both)?;
     }
     both.extend(settled_scripts);
     files.advance(paths, unsent, digests, both).map(drop)

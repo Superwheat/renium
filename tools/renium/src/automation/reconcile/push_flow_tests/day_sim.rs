@@ -4922,7 +4922,7 @@ fn a_folder_that_loses_its_number_takes_its_new_scripts_along() -> Result<()> {
 }
 
 #[test]
-fn a_script_back_at_its_first_place_takes_no_value_from_the_one_left_in_studio() -> Result<()> {
+fn a_script_back_at_its_first_place_keeps_what_studio_gave_it() -> Result<()> {
     for command in ["ps", "lon"] {
         let fixture = day_fixture()?;
         let nodes = [
@@ -4952,10 +4952,10 @@ fn a_script_back_at_its_first_place_takes_no_value_from_the_one_left_in_studio()
         fs::remove_file(day.root.join(&day.scopes["ServerStorage"][0]))?;
         fs::rename(&second, &first)?;
         day.run(command)?;
-        assert_eq!(codes(&day).len(), 2, "{command}");
+        assert_eq!(codes(&day), std::slice::from_ref(&id), "{command}");
         let studio = day.studio.borrow();
         let held = &studio.nodes[&id];
-        assert_eq!(held.parent.as_deref(), Some("root2"), "{command}");
+        assert_eq!(held.parent.as_deref(), Some("kit"), "{command}");
         assert_eq!(held.attributes, marked, "{command}");
     }
     Ok(())
@@ -5145,6 +5145,120 @@ fn what_stands_in_a_union_stays_when_its_shape_changes() -> Result<()> {
         assert_eq!(day.unsettled()?, None, "{what}");
         let code = day.root.join("src/ReplicatedStorage/Box/Lens/Code.luau");
         assert_eq!(fs::read_to_string(code)?, "return 'code'\n", "{what}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_script_that_leaves_a_store_that_is_gone_stays_the_same() -> Result<()> {
+    for command in ["ps", "lon"] {
+        for from_file in [false, true] {
+            let fixture = day_fixture()?;
+            let nodes = [
+                ("kit", "Kit", "Folder", "root"),
+                ("base", "Base", "ModuleScript", "kit"),
+                ("stay", "Stay", "ModuleScript", "root2"),
+                ("link", "Link", "ObjectValue", "root2"),
+                ("code", "Code", "ModuleScript", "root2"),
+            ];
+            let mut day = day_of(&fixture, &nodes[..if from_file { 4 } else { 5 }])?;
+            day.run("pl")?;
+            let folder = day.root.join("src");
+            let [new, old] = ["ReplicatedStorage/Kit", "ServerStorage"]
+                .map(|at| folder.join(at).join("Code.luau"));
+            if from_file {
+                fs::write(&new, "return 'code'\n")?;
+                day.run("lon")?;
+                fs::rename(&new, &old)?;
+                day.run("lon")?;
+            }
+            let code = |day: &Day<'_>| {
+                let studio = day.studio.borrow();
+                let codes = studio.nodes.iter().filter(|(_, node)| node.name == "Code");
+                codes
+                    .map(|(id, node)| (id.clone(), node.clone()))
+                    .collect::<Vec<_>>()
+            };
+            let id = code(&day)[0].0.clone();
+            (day.studio.borrow_mut().nodes.get_mut("link").unwrap()).value = Some(id.clone());
+            let marked = [("K1".to_string(), "a66".to_string())];
+            (day.studio.borrow_mut().nodes.get_mut(&id).unwrap()).attributes =
+                marked.clone().into();
+            day.run("pl")?;
+            let store = day.root.join(&day.scopes["ServerStorage"][0]);
+            let held = fs::read(&store)?;
+            fs::remove_file(&store)?;
+            fs::rename(&old, &new)?;
+            for back in [false, true] {
+                if back {
+                    fs::write(&store, &held)?;
+                }
+                day.run(if back { "lon" } else { command })?;
+                let what = format!("{command}, {from_file}, {back}");
+                let [(now, node)] = &code(&day)[..] else {
+                    panic!("{what}: {:?}", code(&day));
+                };
+                assert_eq!((now, node.parent.as_deref()), (&id, Some("kit")), "{what}");
+                assert_eq!(node.attributes, marked.clone().into(), "{what}");
+                let studio = day.studio.borrow();
+                assert_eq!(studio.nodes["link"].value.as_ref(), Some(&id), "{what}");
+            }
+            let path = path_of_reference(&day, "Link")?;
+            assert_eq!(path, ["ReplicatedStorage", "Kit", "Code"], "{command}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_script_that_left_a_store_that_is_gone_can_come_back_with_it() -> Result<()> {
+    for (command, back) in [("ps", "pl"), ("ps", "lon"), ("lon", "pl"), ("lon", "lon")] {
+        for stays in [false, true] {
+            let fixture = day_fixture()?;
+            let nodes = [
+                ("kit", "Kit", "Folder", "root"),
+                ("base", "Base", "ModuleScript", "kit"),
+                ("own", "Own", "Folder", "root2"),
+                ("code", "Code", "ModuleScript", "own"),
+                ("link", "Link", "ObjectValue", "root"),
+            ];
+            let mut day = day_of(&fixture, &nodes)?;
+            {
+                let mut studio = day.studio.borrow_mut();
+                studio.nodes.get_mut("link").unwrap().value = Some("code".into());
+                let code = studio.nodes.get_mut("code").unwrap();
+                code.attributes.insert("K1".into(), "a66".into());
+            }
+            day.run("lon")?;
+            let store = day.root.join(&day.scopes["ServerStorage"][0]);
+            let held = fs::read(&store)?;
+            let [first, second] = ["ServerStorage/Own", "ReplicatedStorage/Kit/Own"]
+                .map(|folder| day.root.join("src").join(folder));
+            fs::remove_file(&store)?;
+            fs::rename(&first, &second)?;
+            day.run(command)?;
+            fs::write(&store, &held)?;
+            if stays {
+                fs::create_dir_all(&first)?;
+                fs::copy(second.join("Code.luau"), first.join("Code.luau"))?;
+            } else {
+                fs::rename(&second, &first)?;
+            }
+            for next in [back, "lon"] {
+                day.run(next)?;
+            }
+            let what = format!("{command}, {back}, {stays}");
+            let studio = day.studio.borrow();
+            let codes = studio.nodes.iter().filter(|(_, node)| node.name == "Code");
+            let codes = codes.collect::<Vec<_>>();
+            assert_eq!(codes.len(), 1 + usize::from(stays), "{what}");
+            let link = studio.nodes["link"].value.as_ref();
+            let target = codes.iter().find(|(id, _)| Some(*id) == link);
+            let (_, target) = target.with_context(|| format!("{what}: it leads nowhere"))?;
+            assert_eq!(target.attributes["K1"], "a66", "{what}");
+            drop(studio);
+            assert_eq!(day.unsettled()?, None, "{what}");
+        }
     }
     Ok(())
 }

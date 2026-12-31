@@ -1614,10 +1614,28 @@ impl BatchState<'_> {
         receipt.path = Some(state.place(at.1));
         let removed = json!(subtree.len());
         receipt.fields.insert("removed".to_string(), removed);
+        let standing = match self.script_files {
+            ScriptFiles::Moved(_, standing) if !standing.is_empty() => {
+                let ids = subtree.iter().map(|row| (*row, state.id(*row)));
+                let stands = |(row, id)| Some((row, standing.get(&id)?.clone(), id));
+                ids.filter_map(stands).collect::<Vec<_>>()
+            }
+            _ => Vec::new(),
+        };
+        if !standing.is_empty() {
+            state.name_leaving(&subtree)?;
+        }
         state.index.remove(&subtree);
         state.restructured = true;
         state.touched = true;
         self.record(None, receipt);
+        for (row, store, id) in standing {
+            let store = self.load(store, "", false)?;
+            let there = &mut self.stores[store];
+            if let Some(now) = there.index.id(&there.document, &id) {
+                self.stores[at.0].crossed.insert(row, (store, now));
+            }
+        }
         Ok(())
     }
 
@@ -2140,7 +2158,12 @@ impl BatchState<'_> {
         let placed = placed.unwrap_or_default();
         let mut documents = BTreeMap::new();
         let mut rows = MovedRows::default();
-        for (service, row) in left.values().flat_map(|left| left.crossed.values()) {
+        let stood = |id: &String| match self.script_files {
+            ScriptFiles::Moved(_, standing) => standing.contains_key(id),
+            ScriptFiles::TakenIn => false,
+        };
+        let crossed = left.values().flat_map(|left| &left.crossed);
+        for (_, (service, row)) in crossed.filter(|(id, _)| !stood(id)) {
             rows.arrived
                 .entry(service.clone())
                 .or_default()
@@ -3076,7 +3099,7 @@ impl StoreState {
             .filter(|(row, _)| self.index.is_removed(*row))
             .filter_map(|(_, path)| path.as_ref().filter(|path| path.is_file()));
         let removed = removed.cloned().collect::<Vec<_>>();
-        if let ScriptFiles::Moved(listed) = files {
+        if let ScriptFiles::Moved(listed, _) = files {
             let mut there = self.left(&sources, &after);
             there.extend_from_slice(&removed);
             if !there.is_empty() {

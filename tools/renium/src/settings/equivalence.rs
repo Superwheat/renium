@@ -10840,9 +10840,14 @@ pub(crate) fn named_otherwise(
     for (row, instance) in files.instances.iter().enumerate() {
         let gone = rows.iter().any(|rows| rows[row].is_none());
         for (property, held) in &instance.properties {
-            let Some(path @ [Some(_), _]) = reference_path(held) else {
+            let Some(path) = reference_path(held) else {
                 continue;
             };
+            // A store of before its target left names that by its id alone.
+            if path[0].is_none() && held.get("settingsId").is_none() {
+                continue;
+            }
+            let gone = gone && path[0].is_some();
             let there = others.iter().zip(&rows).map(|(other, rows)| {
                 let other = other.instances[rows[row]?].properties.get(property);
                 other.filter(
