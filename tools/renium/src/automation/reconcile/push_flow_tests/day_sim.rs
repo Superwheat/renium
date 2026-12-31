@@ -359,17 +359,22 @@ fn sort_by_name(node: &mut Value) {
 }
 
 /// Whether `left` has every service as `made` does or as Studio, which has its
-/// instances at the places `there`.
-fn is_of_either(left: &Value, made: &Value, there: &BTreeSet<String>) -> bool {
+/// instances at the places `there`, but for those whose store is in `wrote`.
+fn is_of_either(left: &Value, made: &Value, there: &BTreeSet<String>, wrote: &Value) -> bool {
     let services = |map: &Value| map["children"].as_array().cloned().unwrap_or_default();
     let (left, made) = (services(left), services(made));
+    let wrote = |name| {
+        let store = json!(format!("instances/{name}.renium"));
+        wrote.as_array().is_some_and(|wrote| wrote.contains(&store))
+    };
     left.len() == made.len()
         && (left.iter().zip(&made)).all(|(left, made)| {
             let name = left["name"].as_str().unwrap_or_default();
             let within = format!("{name}/");
             let there = there.iter().filter(|place| place.starts_with(&within));
             left == made
-                || left["name"] == made["name"] && places_below(left, name).iter().eq(there)
+                || left["name"] == made["name"]
+                    && (wrote(name) || places_below(left, name).iter().eq(there))
         })
 }
 
@@ -2360,9 +2365,12 @@ impl<'a> Day<'a> {
                             }
                             map
                         });
-                        // A service as Studio has it tells of no edit beside it.
+                        // A service as Studio has it tells of no edit beside it, and
+                        // one that the pull merged is made anew by the daemon.
                         let there = unsent.then(|| self.places_there());
-                        let either = there.is_some_and(|there| is_of_either(&left, &made, &there));
+                        let either = there.is_some_and(|there| {
+                            is_of_either(&left, &made, &there, &answer["changedPaths"])
+                        });
                         anyhow::ensure!(
                             left == made || either,
                             "pl left another sourcemap: {left}\nand not {made}"
@@ -8424,12 +8432,12 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 32] = [
+    const FAILED: [u64; 33] = [
         1910000050, 1910000131, 1690000017, 1680000304, 1680000104, 1670000153, 1640000007,
         1630000314, 1610000621, 1610000213, 1542000210, 1570000274, 1580000279, 1610000307,
         1610000338, 1610000437, 1610000521, 8700000556, 8700001562, 8700002282, 8700003568,
         8700003634, 8700004094, 8700004153, 8900000087, 8900000282, 8900000303, 8900000786,
-        8900000914, 1800050096, 1800030355, 1800080137,
+        8900000914, 1800050096, 1800030355, 1800080137, 1800060212,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))
