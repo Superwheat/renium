@@ -260,12 +260,9 @@ fn append_described_changes(
         return Ok(());
     }
     let changed = plan.changed_paths.iter().cloned().collect();
-    plan.add(described_changes(
-        context,
-        (stage, source),
-        studio,
-        (&described, &changed),
-    )?);
+    let mut changes = described_changes(context, (stage, source), studio, (&described, &changed))?;
+    leave_out_told(&plan.instance_deletes, &mut changes.instance_deletes);
+    plan.add(changes);
     plan.changed_paths.retain(|path| {
         !described.contains(path) || root.join(path).is_file() && !config::only_gives_values(path)
     });
@@ -274,6 +271,38 @@ fn append_described_changes(
     plan.target_settings_ids.sort();
     plan.target_settings_ids.dedup();
     Ok(())
+}
+
+/// Takes out of `more` the removals that `told` has: once an instance is gone,
+/// its place is that of another one of its name.
+pub(super) fn leave_out_told(told: &[EditorInstanceChange], more: &mut Vec<EditorInstanceChange>) {
+    if more.is_empty() {
+        return;
+    }
+    let row = |service: &str, gone: &crate::editor::types::EditorInstanceDescriptor| {
+        let path = gone.path_segments.clone();
+        (service.to_string(), path, gone.class_name.clone())
+    };
+    let mut rows = HashMap::<_, Vec<&str>>::new();
+    for change in told {
+        for gone in &change.instances {
+            let ids = rows.entry(row(&change.service, gone)).or_default();
+            ids.push(&gone.settings_id);
+        }
+    }
+    for change in more.iter_mut() {
+        for by_id in [true, false] {
+            change.instances.retain(|gone| {
+                let Some(ids) = rows.get_mut(&row(&change.service, gone)) else {
+                    return true;
+                };
+                let is_it = |id: &&str| !by_id || **id == *gone.settings_id;
+                let told = ids.iter().position(is_it);
+                told.map(|at| ids.swap_remove(at)).is_none()
+            });
+        }
+    }
+    more.retain(|change| !change.instances.is_empty());
 }
 
 /// Those of `paths` that are folders without a file that makes an instance,
@@ -381,7 +410,8 @@ fn new_since(
         if held.entries.contains_key(path) {
             continue;
         }
-        let above = path.ancestors().skip(1);
+        let is_file = !loaded.root.join(path).is_dir();
+        let above = path.ancestors().skip(usize::from(is_file));
         let above = above.take_while(|folder| {
             *(folders.entry(folder.to_path_buf())).or_insert_with(|| is_new(folder))
         });
@@ -400,7 +430,7 @@ fn new_since(
 }
 
 /// The services as the last push sent them, where the stage has nothing else
-/// than that and `held` but the `described` files and scripts.
+/// than that and `held` but the `described` files, scripts and what holds those.
 fn last_sent(
     stage: &ExportProjectStage,
     folders: (&Path, &Path),
@@ -408,11 +438,14 @@ fn last_sent(
     (described, changed): (&HashSet<PathBuf>, &HashSet<PathBuf>),
     services: &[String],
 ) -> Result<Option<HashMap<String, SettingsBytecode>>> {
-    if !stage.lacked_by(held)?.is_empty() {
+    let root = &stage.project_root;
+    let is_new_folder = |path: &PathBuf| {
+        !is_source_path(path) && !held.entries.contains_key(path) && root.join(path).is_dir()
+    };
+    if !stage.lacked_by(held)?.is_empty() || changed.iter().any(is_new_folder) {
         return Ok(None);
     }
-    let scripts = (changed.iter())
-        .filter(|path| is_source_path(path) && stage.project_root.join(path).is_file());
+    let scripts = (changed.iter()).filter(|path| is_source_path(path) && root.join(path).is_file());
     let before = (described.iter().chain(scripts)).map(|path| match held.entries.get(path) {
         Some(SnapshotEntry::File(bytes)) => Some((path.as_path(), Some(bytes.as_slice()))),
         Some(_) => None,
@@ -502,6 +535,7 @@ pub(super) fn described_changes(
         let store = crate::project::storage::service_store(&source.join(&service));
         let store = store.strip_prefix(root)?.to_path_buf();
         let mut changes = ReconcilePushPlan::default();
+        #[rustfmt::skip]
         append_settings_push_plan(&store, &given, &held, &mut changes)?;
         append_dropped_service_values(&service, &given, &held, &mut changes)?;
         if !changes.target_settings_ids.is_empty() {
@@ -2289,7 +2323,31 @@ mod review_threshold_tests {
     fn new_files_make_their_instances_alone() -> Result<()> {
         let meta = r#"{"properties":{"RunContext":"Client"},"attributes":{"A":1}}"#;
         type Row<'a> = (&'a [(&'a str, &'a str)], &'a [&'a str], &'a [&'a str]);
-        let rows: [Row; 4] = [
+        let attribute = r#"{"attributes":{"A":1}}"#;
+        let rows: [Row; 7] = [
+            (
+                &[
+                    ("Odd.luau", "return 1"),
+                    ("Odd/In.luau", "return 1"),
+                    ("Odd.txt", "a"),
+                ],
+                &["Odd:ModuleScript", "Odd:Folder", "Odd:StringValue", "In"],
+                &["Kit", "Sub"],
+            ),
+            (
+                &[
+                    ("Odd.luau", "return 1"),
+                    ("Odd.client.luau", "--1"),
+                    ("Odd.meta.json", attribute),
+                ],
+                &["Odd:ModuleScript", "Odd:LocalScript"],
+                &["Kit", "Sub"],
+            ),
+            (
+                &[("Kit.json", "[1]"), ("Kit.server.luau", "--1")],
+                &["Kit:ModuleScript:0", "Kit:Script"],
+                &["Kit:ModuleScript:1", "Sub"],
+            ),
             (
                 &[("Fresh.server.luau", "--1"), ("Fresh.meta.json", meta)],
                 &["Fresh"],
@@ -2335,7 +2393,9 @@ mod review_threshold_tests {
                     for (path, _) in files {
                         fs::remove_file(root.join("src/shared").join(path))?;
                     }
-                    let _ = fs::remove_dir_all(root.join("src/shared/New"));
+                    for folder in ["New", "Odd"] {
+                        let _ = fs::remove_dir_all(root.join("src/shared").join(folder));
+                    }
                     let sent = ExportProjectStage::create(&root, source, &services)?;
                     config::services_to_send((&sent.project_root, &root), &services, &[])?;
                 }
@@ -2354,8 +2414,20 @@ mod review_threshold_tests {
                 let plan = described_changes(&context, (&stage, source), &held, files)?;
                 let rows = config::services_to_send(folders, &services, &[])?;
                 let rows = &rows["ReplicatedStorage"].instances;
+                // An instance by its name, class and how many it holds.
                 let is_made = |name: &str| {
-                    let row = rows.iter().find(|row| row.name == name);
+                    let held = |at| rows.iter().filter(move |row| row.parent_index == Some(at));
+                    let row = rows.iter().enumerate().find(|(at, row)| {
+                        let (own, class, held) = (&row.name, &row.class_name, held(*at).count());
+                        [
+                            own.clone(),
+                            format!("{own}:{class}"),
+                            format!("{own}:{class}:{held}"),
+                        ]
+                        .iter()
+                        .any(|told| told == name)
+                    });
+                    let row = row.map(|(_, row)| row);
                     row.map(|row| {
                         let service = "ReplicatedStorage".to_string();
                         (plan.target_settings_ids)
@@ -2612,6 +2684,68 @@ mod review_threshold_tests {
         assert!(names.any(|name| name == "Empty"));
         assert!(names.all(|name| name == "Deep"));
         assert!(!stage.project_root.join("src/shared/Empty").exists());
+        Ok(())
+    }
+
+    /// What a data file made goes with it, whatever else has its name.
+    #[test]
+    fn data_files_go_from_beside_others_of_their_name() -> Result<()> {
+        let files = [
+            ("X.luau", "return 1"),
+            ("X/In.luau", "return 1"),
+            ("X.txt", "a"),
+        ];
+        for gone in [&files[2..], &files[1..], &files[..2], &files[..]] {
+            let root = crate::tests::support::temp_dir("gone-data-files");
+            let _cleanup = crate::system::files::OnDrop::new(|| {
+                let _ = fs::remove_dir_all(&root);
+            });
+            fs::create_dir_all(config::remembered_files(&root))?;
+            let folder = root.join("src/shared");
+            fs::create_dir_all(folder.join("X"))?;
+            fs::write(folder.join("A.luau"), "return 1")?;
+            for (path, text) in files {
+                fs::write(folder.join(path), text)?;
+            }
+            fs::write(
+                root.join("default.project.json"),
+                r#"{"name":"x","tree":{"$className":"DataModel","ReplicatedStorage":{"Shared":{"$path":"src/shared"}}}}"#,
+            )?;
+            let held = capture_snapshot(&root, &[PathBuf::from("src/shared")])?;
+            let (source, services) = (Path::new("src"), ["ReplicatedStorage".to_string()]);
+            // The store that Studio's state left has the scripts, too.
+            let made = config::composed_services(&root, &services, &[])?;
+            let mut store = made["ReplicatedStorage"].clone();
+            store
+                .instances
+                .retain(|row| row.class_name != "StringValue");
+            let stores = root.join("instances");
+            fs::create_dir_all(&stores)?;
+            store.write_file(&stores.join("ReplicatedStorage.renium"))?;
+            let sent = ExportProjectStage::create(&root, source, &services)?;
+            config::services_to_send((&sent.project_root, &root), &services, &[])?;
+            for (path, _) in gone {
+                fs::remove_file(folder.join(path))?;
+            }
+            let _ = fs::remove_dir(folder.join("X"));
+            let stage = ExportProjectStage::create(&root, source, &services)?;
+            let paths = gone
+                .iter()
+                .map(|(path, _)| Path::new("src/shared").join(path));
+            let mut plan = ReconcilePushPlan {
+                changed_paths: paths.collect(),
+                ..Default::default()
+            };
+            append_described_changes(&context(&root), (&stage, source), &held, &mut plan)?;
+            let deleted = plan.instance_deletes.iter().flat_map(|it| &it.instances);
+            let mut classes = deleted.map(|row| row.class_name.as_str());
+            let is_gone = gone.contains(&files[2]);
+            assert_eq!(
+                classes.any(|class| class == "StringValue"),
+                is_gone,
+                "{gone:?}"
+            );
+        }
         Ok(())
     }
 

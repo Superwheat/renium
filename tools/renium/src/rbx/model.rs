@@ -45,6 +45,7 @@ use crate::editor::paths::{
     infer_source_script, source_paths_with_moved,
 };
 use crate::editor::sync::is_lua_source_class;
+use crate::editor::twins;
 use crate::project::config;
 use crate::project::layout::apply_configured_project_layout;
 use crate::project::package_links::local_project_package_paths;
@@ -1365,6 +1366,11 @@ fn directory_instance(
         if let Some((class_name, None, run_context)) = infer_source_script(&name, naming) {
             init_sources.push((child.path.clone(), class_name, run_context));
         }
+    }
+    if naming.apart && init_sources.len() > 1 {
+        let order = |(path, ..): &(PathBuf, _, _)| twins::init_order(naming, path);
+        init_sources.sort_by_key(order);
+        init_sources.truncate(1);
     }
     let [(source_path, class_name, run_context)] = init_sources.as_slice() else {
         if init_sources.is_empty() {

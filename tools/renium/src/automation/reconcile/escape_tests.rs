@@ -69,3 +69,17 @@ fn instances_leaving_a_deleted_subtree_move_before_the_delete() {
     assert!(!changes[2].instances[0].anchor_only);
     assert!(changes[2].instances[1].anchor_only);
 }
+
+#[test]
+fn a_removal_told_twice_goes_once() {
+    let gone = |id: &str| descriptor(id, &["Workspace", "T"], &[]);
+    let told = [change("deleteInstances", vec![gone("a"), gone("b")])];
+    let mut more = vec![
+        change("deleteInstances", vec![gone("other"), gone("b")]),
+        change("deleteInstances", vec![gone("c")]),
+    ];
+    super::push_plan::leave_out_told(&told, &mut more);
+    let left = more.iter().flat_map(|change| &change.instances);
+    let left = left.map(|gone| &*gone.settings_id).collect::<Vec<_>>();
+    assert_eq!(left, ["c"], "of two told, one is `b` and one another's id");
+}

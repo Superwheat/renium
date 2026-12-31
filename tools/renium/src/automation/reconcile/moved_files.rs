@@ -10,10 +10,11 @@ use crate::editor::document::{
     EditorDocumentIndex, change_class, ensure_editor_source_target_with_index,
 };
 use crate::editor::paths::{
-    has_own_text, infer_editor_source_path_spec_in_service, named_source_path_spec,
-    packed_link_enforcement, packed_link_scripts, place_key, script_place,
-    selected_editor_source_paths,
+    class_in_place, has_own_text, infer_editor_source_path_spec_in_service, kind_in_place,
+    name_in_place, named_source_path_spec, packed_link_enforcement, packed_link_scripts, part_key,
+    place_key, script_place, selected_editor_source_paths,
 };
+use crate::editor::twins::{self, Namesakes, Sibling};
 use crate::project::package_links::LinkEnforcement;
 use crate::project::storage;
 use crate::settings::bytecode::property_edit::read_for_structural_edit;
@@ -25,7 +26,7 @@ use crate::settings::tree::{
 use crate::snapshot::export::is_store_path;
 use crate::system::files::{
     absolutize_for_daemon, case_folded_path_key, normalized_child_stem_key, path_key,
-    unique_child_stem,
+    sanitize_name, unique_child_stem,
 };
 
 /// Where an instance stands: the name `Folders` has for the folder of its
@@ -127,8 +128,9 @@ impl<'a> Folders<'a> {
         } = self.inside(path)?;
         let (folder, name) = (path.ancestors().nth(levels + 1)?, &self.names[&key]);
         let spec = named_source_path_spec(&naming, folder, name, path)?;
+        let last = spec.place_name();
         let names = std::iter::once(name.clone()).chain(spec.parent_components);
-        Some(names.chain([spec.instance_stem]).collect())
+        Some(names.chain([last]).collect())
     }
 
     /// The folders gone from the disk where the last sync had files, each after
@@ -171,7 +173,8 @@ impl<'a> Folders<'a> {
     }
 
     fn path(&self, place: &[String]) -> PathBuf {
-        self.named[&place[0]].join(place[1..].iter().collect::<PathBuf>())
+        let names = place[1..].iter().map(|name| name_in_place(name));
+        self.named[&place[0]].join(names.collect::<PathBuf>())
     }
 
     fn store(&self, name: &str) -> PathBuf {
@@ -252,9 +255,12 @@ struct NewFile {
 }
 
 struct Store {
+    /// Whether each file of one name is an instance.
+    apart: bool,
     document: Arc<SettingsBytecode>,
     children: Vec<Vec<usize>>,
     stems: HashMap<usize, HashMap<String, usize>>,
+    named: HashMap<usize, Namesakes>,
     rows: Arc<AHashMap<String, usize>>,
 }
 
@@ -907,21 +913,35 @@ pub(crate) fn other_file_form(path: &Path) -> Option<PathBuf> {
     (script_file_form(path, true)).or_else(|| script_file_form(path, false))
 }
 
+/// Whether each file of one name is an instance in the folder of `file`.
+fn is_apart(file: &Path) -> bool {
+    let folder = file.parent().unwrap_or(file);
+    config::cached_script_naming(folder).apart
+}
+
 /// Puts each of the new `files` that an editor saved where the file of its
 /// script stood before into the one the script has now. Whether any did. Two
-/// new ones of one script are refused where they differ.
+/// new ones of one script are refused where they differ. Where each file is an
+/// instance, only one that holds much of the other's text is of its script.
 pub(super) fn join_forms<'a>(
     root: &Path,
     synced: &SyncedFiles,
     files: impl Iterator<Item = &'a PathBuf>,
 ) -> Result<bool> {
+    let is_like = |path: &Path, form: &Path| -> Result<bool> {
+        let texts = [fs::read(path)?, fs::read(form)?];
+        let [text, held] = [0, 1].map(|at| String::from_utf8_lossy(&texts[at]));
+        Ok(shared_percent(&line_counts(&text), &line_counts(&held)) >= 50)
+    };
     let mut joined = false;
     for path in files {
         let Some(form) = other_file_form(path).filter(|form| form.is_file()) else {
             continue;
         };
         let place = form.strip_prefix(root)?;
-        if !path.is_file() {
+        if !path.is_file()
+            || is_apart(path) && !(synced.hashes.contains_key(place) && is_like(path, &form)?)
+        {
             continue;
         }
         if !synced.hashes.contains_key(place) {
@@ -979,7 +999,7 @@ pub(crate) fn files_that_cannot_go(root: &Path, paths: &[PathBuf]) -> BTreeSet<P
     let twins = twins.into_iter().flatten().collect::<Vec<_>>();
     let cannot = files.into_iter().filter(|file| {
         twins.iter().any(|twin| file.starts_with(twin))
-            || other_file_form(file).is_some_and(|form| form.is_file())
+            || !is_apart(file) && other_file_form(file).is_some_and(|form| form.is_file())
             || fs::read(file).is_ok_and(|held| std::str::from_utf8(&held).is_err())
     });
     cannot.cloned().collect()
@@ -1048,7 +1068,7 @@ fn numbered_beside(root: &Path, gone: &[(&PathBuf, &String)]) -> bool {
         let Some((stem, folder)) = place.as_deref().and_then(<[String]>::split_last) else {
             continue;
         };
-        let stem = normalized_child_stem_key(stem);
+        let stem = normalized_child_stem_key(name_in_place(stem));
         let numbered = stem.rsplit_once('_');
         let base = numbered.filter(|(_, end)| !end.is_empty() && number(end) == end.len());
         let names = folders.entry(root.join(folder.iter().collect::<PathBuf>()));
@@ -1073,9 +1093,7 @@ fn numbered_beside(root: &Path, gone: &[(&PathBuf, &String)]) -> bool {
 }
 
 fn same_ends(left: &[String], right: &[String]) -> (usize, usize) {
-    let alike = |(left, right): &(&String, &String)| {
-        normalized_child_stem_key(left) == normalized_child_stem_key(right)
-    };
+    let alike = |(left, right): &(&String, &String)| part_key(left) == part_key(right);
     (
         (left.iter().rev().zip(right.iter().rev()))
             .take_while(alike)
@@ -1216,7 +1234,7 @@ impl<'a> Paired<'a> {
     /// Of the scripts whose old text the `same` files hold under other names
     /// alone, as copies do, the files of their own name that hold much of it.
     fn edited_beside_copies(&self, same: &[(usize, &Vec<usize>)]) -> Vec<(usize, usize, usize)> {
-        let name = |at: &Place| place_key(&at[at.len() - 1..]);
+        let name = |at: &Place| normalized_child_stem_key(name_in_place(&at[at.len() - 1]));
         let named = |script: usize| name(&self.scripts[script].at);
         let mut whole = HashSet::<usize>::new();
         let mut copied = Vec::new();
@@ -1313,7 +1331,7 @@ impl<'a> Paired<'a> {
 
     fn by_name(&mut self) {
         let mut named = HashMap::<String, (Vec<usize>, Vec<usize>)>::new();
-        let name = |at: &Place| place_key(&at[at.len() - 1..]);
+        let name = |at: &Place| normalized_child_stem_key(name_in_place(&at[at.len() - 1]));
         let (scripts, files) = self.left();
         for script in scripts {
             let at = &self.scripts[script].at;
@@ -1386,10 +1404,12 @@ fn shared_percent(left: &HashMap<&str, usize>, right: &HashMap<&str, usize>) -> 
 }
 
 impl Store {
-    fn new((document, rows): HeldRows) -> Self {
+    fn new((document, rows): HeldRows, folder: &Path) -> Self {
         Self {
+            apart: config::cached_script_naming(folder).apart,
             children: settings_children_by_parent(&document),
             stems: HashMap::new(),
+            named: HashMap::new(),
             document,
             rows,
         }
@@ -1398,6 +1418,14 @@ impl Store {
     fn at(&mut self, place: &[String]) -> Option<usize> {
         let mut row = editor_service_root_index(&self.document, place.first()?)?;
         for stem in &place[1..] {
+            if self.apart {
+                if !self.named.contains_key(&row) {
+                    let named = twins::namesakes_of(&self.document, &self.children[row]);
+                    self.named.insert(row, named);
+                }
+                row = self.child_apart(&self.named[&row], stem)?;
+                continue;
+            }
             let stems = self.stems.entry(row).or_insert_with(|| {
                 (editor_child_stems(&self.document, &self.children[row]).into_iter())
                     .map(|(row, stem, _)| (normalized_child_stem_key(&stem), row))
@@ -1406,6 +1434,38 @@ impl Store {
             row = *stems.get(&normalized_child_stem_key(stem))?;
         }
         Some(row)
+    }
+
+    /// The one of the instances in a folder that `part` of a place names, where
+    /// each file of one name is an instance.
+    fn child_apart(&self, namesakes: &Namesakes, part: &str) -> Option<usize> {
+        let name = normalized_child_stem_key(name_in_place(part));
+        let others = namesakes.iter().filter(|(other, _)| **other != name);
+        let numbered = others.flat_map(|(_, rows)| rows);
+        let numbered = numbered.filter(|(_, stem)| normalized_child_stem_key(stem) == name);
+        let named = namesakes.get(&name).into_iter().flatten();
+        let rows = named.chain(numbered).map(|(row, _)| *row);
+        let rows = rows.collect::<Vec<_>>();
+        let holds = |row: &usize| !self.is_script(*row) || !self.children[*row].is_empty();
+        let Some((class, context)) = kind_in_place(part) else {
+            // A script file of its name stands before a folder that holds nothing.
+            let class = class_in_place(part);
+            let is_own = |row: &&usize| {
+                class.is_none_or(|class| self.document.instances[**row].class_name == class)
+            };
+            let mut found = rows.iter().find(|row| holds(row) && is_own(row));
+            found = found.or_else(|| rows.iter().rfind(is_own));
+            return found
+                .or_else(|| rows.iter().rfind(|row| holds(row)))
+                .copied();
+        };
+        let alike = |row: &&usize| {
+            let own = Sibling::of(&self.document, **row, &self.children, None, false);
+            let other = own.context.is_some_and(|own| own != context);
+            (own.class == class).then_some((other, own.has_children))
+        };
+        let found = rows.iter().filter(|row| alike(row).is_some());
+        found.min_by_key(alike).copied()
     }
 
     fn id(&self, row: usize) -> &str {
@@ -1418,7 +1478,12 @@ impl Store {
         (2..=place.len()).try_fold(self.at(&place[..1])?, |above, end| {
             let row = self.at(&place[..end])?;
             let stems = editor_child_stems(&self.document, &self.children[above]);
-            let exact = |(child, stem, _)| child == row && stem == place[end - 1];
+            let name = name_in_place(&place[end - 1]);
+            let exact = |(child, stem, _)| {
+                child == row
+                    && (stem == name
+                        || self.apart && sanitize_name(&self.document.instances[row].name) == name)
+            };
             stems.into_iter().any(exact).then_some(row)
         })
     }
@@ -1478,7 +1543,8 @@ impl Stores<'_> {
             } else {
                 HeldRows::default()
             };
-            self.read.insert(service.to_string(), Store::new(held));
+            let store = Store::new(held, &self.folders.named[service]);
+            self.read.insert(service.to_string(), store);
         }
         Ok(self.read.get_mut(service).expect("the store is read above"))
     }
@@ -1496,7 +1562,8 @@ impl Stores<'_> {
                     (Arc::clone(&store.document), Arc::clone(&store.rows))
                 }
             };
-            self.last.insert(service.to_string(), Store::new(held));
+            let store = Store::new(held, &self.folders.named[service]);
+            self.last.insert(service.to_string(), store);
         }
         Ok(self.last.get_mut(service).expect("the store is read above"))
     }
@@ -1913,9 +1980,9 @@ impl Stores<'_> {
         }
         let store = self.store(&now[0])?;
         for end in 2..=to.len() {
-            let name = &to[end - 1];
-            if let Some(row) = store.at(&now[..end]).filter(|_| *name != from[end - 1])
-                && store.document.instances[row].name == from[end - 1]
+            let (name, was) = (name_in_place(&to[end - 1]), name_in_place(&from[end - 1]));
+            if let Some(row) = store.at(&now[..end]).filter(|_| name != was)
+                && store.document.instances[row].name == was
             {
                 let id = store.id(row).to_string();
                 let rename = json!({ "op": "rename", "service": now[0], "path": id, "name": name });
@@ -1973,8 +2040,9 @@ impl Stores<'_> {
     }
 
     fn names_from_root(&self, place: &Place) -> Place {
-        let path = self.folders.path(place);
-        names_of(path.strip_prefix(self.root).unwrap_or(&path))
+        let folder = &self.folders.named[&place[0]];
+        let above = names_of(folder.strip_prefix(self.root).unwrap_or(folder));
+        [&above, &place[1..]].concat()
     }
 
     fn note(&mut self, from: Place, to: Place, file: PathBuf) {
@@ -2298,14 +2366,21 @@ impl Stores<'_> {
             let by_hand =
                 described || mapped && was_there(self.root) || self.lost_others(folder, &place)?;
             let file = self.folders.store(name);
+            let own = gone
+                .iter()
+                .find(|script| place_key(&script.from) == place_key(&place));
             let store = self.store(&place[0])?;
-            let Some(top) = store.at_exactly(&place) else {
+            let leaves = leaves.entry(place[0].clone()).or_default();
+            let own = own.and_then(|script| store.rows.get(&script.id).copied());
+            let own = own.filter(|row| store.apart && leaves.contains(row));
+            let Some(top) = own.or_else(|| store.at_exactly(&place)) else {
                 continue;
             };
-            let leaves = leaves.entry(place[0].clone()).or_default();
-            let is_folder = store.document.instances[top].class_name == "Folder";
+            // A script goes with its folder.
+            let is_own = mapped && leaves.contains(&top);
+            let is_folder = store.document.instances[top].class_name == "Folder" || is_own;
             if !(described || is_folder)
-                || !(by_hand || store.holds_any(top, leaves))
+                || !(by_hand || is_own || store.holds_any(top, leaves))
                 || !store.holds_only(top, leaves, mapped)
             {
                 continue;
@@ -2582,7 +2657,9 @@ impl Stores<'_> {
     fn stayed(&self, files: &[PathBuf]) -> Vec<Move> {
         let mut left = Vec::new();
         for (step, [from, to]) in self.went.iter().enumerate() {
-            if !self.folders.path(from).is_dir() {
+            // A folder of its name is another instance than such a script.
+            let is_file = kind_in_place(&from[from.len() - 1]).is_some();
+            if is_file || !self.folders.path(from).is_dir() {
                 continue;
             }
             left.push((self.folders.path(from), from.len(), from));
@@ -2652,7 +2729,7 @@ impl Stores<'_> {
     fn renumber(&mut self, steps: &[Step]) -> Result<()> {
         let mut back = None;
         for Step { id, from, to } in steps {
-            let (above, name) = (&to[..to.len() - 1], &to[to.len() - 1]);
+            let (above, name) = (&to[..to.len() - 1], name_in_place(&to[to.len() - 1]));
             let stays = place_key(above) == place_key(&from[..from.len() - 1]);
             if stays || place_key(&to[to.len() - 1..]) != place_key(&from[from.len() - 1..]) {
                 continue;
@@ -2687,7 +2764,7 @@ impl Stores<'_> {
             let (path, now) = match file {
                 Some(file) => {
                     let kind = file.file_name().and_then(|file| file.to_str());
-                    let kind = kind.and_then(|file| file.strip_prefix(name.as_str()));
+                    let kind = kind.and_then(|file| file.strip_prefix(name));
                     let kind = kind.context("A script file has the name of its script")?;
                     (file.clone(), format!("{stem}{kind}"))
                 }
@@ -2710,17 +2787,17 @@ impl Stores<'_> {
         let mut ops = Vec::new();
         let mut made = HashMap::new();
         for Step { id, from, to } in steps {
-            let (service, name) = (&to[0], &to[to.len() - 1]);
+            let (service, name) = (&to[0], name_in_place(&to[to.len() - 1]));
             let folder = &to[..to.len() - 1];
             let stays = place_key(folder) == place_key(&from[..from.len() - 1]);
             let first = |what: &str, tried: &mut HashSet<_>| {
                 tried.insert([what.to_string(), id.clone(), place_key(&to)])
             };
             let mut now = from[from.len() - 1].clone();
-            if normalized_child_stem_key(name) != place_key(&from[from.len() - 1..])
+            if normalized_child_stem_key(name) != normalized_child_stem_key(name_in_place(&now))
                 && first("rename", tried)
             {
-                now.clone_from(name);
+                now = to[to.len() - 1].clone();
                 ops.push(json!({ "op": "rename", "service": from[0], "path": id, "name": name }));
             }
             if stays || !first("move", tried) {
@@ -2802,7 +2879,7 @@ impl Stores<'_> {
             "op": "add",
             "service": place[0],
             "parent": parent,
-            "name": name,
+            "name": name_in_place(name),
             "class": "Folder",
             "ref": reference,
         }));
@@ -2816,7 +2893,7 @@ impl Stores<'_> {
 mod tests {
     use super::*;
     use crate::system::files::sha256_hex;
-    use crate::tests::support::{project_dir, settings_instance};
+    use crate::tests::support::{project_dir, settings_instance, temp_dir};
 
     #[test]
     fn a_rename_in_upper_and_lower_case_alone_renames_the_instances() -> Result<()> {
@@ -2978,6 +3055,102 @@ mod tests {
         );
         assert_eq!(server[1], "Deep Deep2");
         fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// Where Rojo reads the project too, a folder beside a script of its name
+    /// is another instance: it stays where the script goes, and the other way.
+    #[test]
+    fn a_file_beside_others_of_its_name_goes_alone() -> Result<()> {
+        type Rows<'a> = &'a [(&'a str, &'a str, &'a str, usize)];
+        type Case<'a> = (Rows<'a>, &'a [(&'a str, &'a str)], &'a str, &'a [&'a str]);
+        let cases: [Case; 4] = [
+            (
+                &[
+                    ("run", "T", "Script", 0),
+                    ("box", "T", "Folder", 0),
+                    ("in", "In", "ModuleScript", 2),
+                ],
+                &[
+                    ("T.server.luau", "U.server.luau"),
+                    ("T/In.luau", "T/In.luau"),
+                ],
+                "U.server.luau",
+                &["run U", "box T", "in In"],
+            ),
+            (
+                &[
+                    ("file", "T.x", "ModuleScript", 0),
+                    ("run", "T.x", "LocalScript", 0),
+                    ("own", "T.x", "ModuleScript", 0),
+                ],
+                &[
+                    ("T.x.luau", "T.x.luau"),
+                    ("T.x.client.luau", "T.x.client.luau"),
+                    ("T.x/init.luau", ""),
+                ],
+                "T.x",
+                &["file T.x", "run T.x"],
+            ),
+            (
+                &[("own", "T", "ModuleScript", 0), ("run", "T", "Script", 0)],
+                &[("T/init.luau", ""), ("T.server.luau", "T.server.luau")],
+                "T",
+                &["run T"],
+            ),
+            (
+                &[("own", "V", "ModuleScript", 0)],
+                &[("V/init.lua", "")],
+                "V",
+                &[],
+            ),
+        ];
+        for (rows, files, sent, left) in cases {
+            let root = temp_dir("moves-beside-a-namesake");
+            let write = |path: &Path, text: &str| {
+                crate::system::files::atomic_write_file(&root.join(path), text.as_bytes())
+            };
+            write(
+                Path::new("default.project.json"),
+                r#"{ "name": "Game", "tree": { "$className": "DataModel",
+  "ReplicatedStorage": { "Shared": { "$path": "src/shared" } } } }"#,
+            )?;
+            let shared = root.join("src/shared");
+            fs::create_dir_all(&shared)?;
+            fs::create_dir_all(config::remembered_files(&root))?;
+            config::try_load_project(None, Some(&root))?;
+            let store = service_settings_path(&shared);
+            let mut document = new_store_document(&store, "")?;
+            let rows = rows.iter();
+            let rows = rows.map(|(id, name, class, above)| {
+                settings_instance(*id, *name, *class, Some(*above))
+            });
+            document.instances.extend(rows);
+            write_store(&store, &document)?;
+            let place = |file: &str| Path::new("src/shared").join(file);
+            let mut hashes = PathMap::new();
+            for (stood, now) in files {
+                hashes.insert(place(stood), sha256_hex(stood.as_bytes()));
+                if !now.is_empty() {
+                    write(&place(now), stood)?;
+                }
+            }
+            let synced = SyncedFiles {
+                hashes: Arc::new(hashes),
+                ..Default::default()
+            };
+            let chosen = Chosen::new(&root, &[place(sent)]);
+            let folders = (&*root, &*root.join("src"));
+            follow_moves(folders, &synced, None, Reach::Some(&chosen))?;
+            let document = SettingsBytecode::read_file(&store)?;
+            let held = document.instances[1..].iter();
+            let held = held.map(|row| format!("{} {}", row.settings_id, row.name));
+            assert_eq!(held.collect::<Vec<_>>(), left);
+            for (stood, now) in files.iter().filter(|(_, now)| !now.is_empty()) {
+                assert_eq!(fs::read_to_string(root.join(place(now)))?, *stood);
+            }
+            fs::remove_dir_all(root)?;
+        }
         Ok(())
     }
 

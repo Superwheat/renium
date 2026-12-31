@@ -1,6 +1,6 @@
-use std::cell::{RefCell, RefMut};
+use std::cell::{Ref, RefCell, RefMut};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ahash::{AHashMap, AHashSet};
@@ -8,9 +8,13 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value};
 
 use crate::editor::diff::{EditorSiblingGroupCounts, editor_instance_descriptor_from_path};
-use crate::editor::paths::{editor_run_context_value, run_context_name};
+use crate::editor::paths::{editor_run_context_value, run_context_name, source_paths_among};
 use crate::editor::sync::is_lua_source_class;
-use crate::editor::types::{EditorSourceEnsureResult, EditorSourcePathSpec, EditorSourceTarget};
+use crate::editor::twins::{self, Asked, Namesakes, Sibling};
+use crate::editor::types::{
+    EditorSourceEnsureResult, EditorSourcePathSpec, EditorSourceTarget, VirtualStageFiles,
+};
+use crate::project::config::cached_script_naming;
 use crate::roblox::services::container_class;
 use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
 use crate::settings::instance::{self as instance_api, AddInstanceSpec};
@@ -18,7 +22,7 @@ use crate::settings::tree::{
     editor_child_stems, editor_service_root_index, settings_children_by_parent,
 };
 use crate::system::files::{
-    fnv1a_hex, normalized_child_stem_key, service_settings_path, unique_child_stem,
+    fnv1a_hex, normalized_child_stem_key, sanitize_name, service_settings_path, unique_child_stem,
     validate_filesystem_instance_name,
 };
 
@@ -105,6 +109,16 @@ pub(crate) struct EditorDocumentIndex {
     pub(crate) contexts: HashMap<usize, Option<String>>,
     names: RefCell<HashMap<usize, ChildNames>>,
     ids: Option<HashSet<String>>,
+    /// The children of a parent by their names, where each file of one name is
+    /// an instance.
+    by_name: RefCell<HashMap<usize, Namesakes>>,
+    /// Which files were looked for, and whether they are there.
+    stood: RefCell<HashMap<PathBuf, bool>>,
+    /// The files of a stage that is not on disk.
+    pub(crate) files: Option<Arc<VirtualStageFiles>>,
+    /// The scripts that a push takes out: each finds its instance as if the
+    /// others were still there.
+    pub(crate) gone: Arc<HashSet<PathBuf>>,
 }
 
 /// The children of one parent by the stem of their files and by their names.
@@ -117,7 +131,7 @@ struct ChildNames {
 }
 
 impl ChildNames {
-    fn add(&mut self, document: &SettingsBytecode, child: usize) {
+    fn add(&mut self, document: &SettingsBytecode, child: usize) -> String {
         let SettingsBytecodeInstance {
             name, class_name, ..
         } = &document.instances[child];
@@ -125,6 +139,7 @@ impl ChildNames {
         let stem = unique_child_stem(name, class_name, used, next);
         self.by_stem.insert(normalized_child_stem_key(&stem), child);
         self.by_name.entry(name.clone()).or_default().push(child);
+        stem
     }
 }
 
@@ -166,7 +181,10 @@ impl EditorDocumentIndex {
         {
             self.children[parent].push(index);
             if let Some(names) = self.names.get_mut().get_mut(&parent) {
-                names.add(document, index);
+                let stem = names.add(document, index);
+                if let Some(namesakes) = self.by_name.get_mut().get_mut(&parent) {
+                    twins::add_namesake(namesakes, document, index, &stem);
+                }
             }
         }
         if let Some(ids) = &mut self.ids {
@@ -183,6 +201,7 @@ impl EditorDocumentIndex {
             .filter(|_| instance.name.contains('.'))
         {
             self.names.borrow_mut().remove(&parent);
+            self.by_name.borrow_mut().remove(&parent);
         }
     }
 
@@ -194,6 +213,173 @@ impl EditorDocumentIndex {
     ) -> Option<usize> {
         let names = self.names(document, parent);
         names.by_stem.get(&normalized_child_stem_key(stem)).copied()
+    }
+
+    /// The child of `parent` that `spec` names at `level` of its path, below
+    /// the service.
+    pub(crate) fn child_of(
+        &self,
+        document: &SettingsBytecode,
+        parent: usize,
+        spec: &EditorSourcePathSpec,
+        level: usize,
+    ) -> Option<usize> {
+        let above = spec.parent_components.get(level);
+        let stem = above.unwrap_or(&spec.instance_stem);
+        let numbered = self.child_by_stem(document, parent, stem);
+        let Some((service_dir, file)) = &spec.apart else {
+            return numbered;
+        };
+        let asked = match above {
+            Some(_) => Asked::Folder,
+            None => Asked::Script(&spec.class_name, spec.run_context.as_deref(), spec.is_init),
+        };
+        let folder = folder_at(service_dir, spec, level);
+        let is_gone = self.gone.contains(file);
+        twins::row_of(
+            &cached_script_naming(&folder),
+            (&folder, stem, file),
+            asked,
+            (&*self.children_by_name(document, parent), numbered),
+            &|row, asked| self.sibling(document, row, asked),
+            &|path| self.stands(path) || is_gone && self.gone.contains(path),
+        )
+    }
+
+    /// The file that the instance at `row`, whose file `spec` names, goes on
+    /// with where that is gone.
+    pub(crate) fn heir_of(
+        &self,
+        document: &SettingsBytecode,
+        row: usize,
+        spec: &EditorSourcePathSpec,
+    ) -> Option<PathBuf> {
+        let (service_dir, file) = spec.apart.as_ref()?;
+        let parent = document.instances[row].parent_index?;
+        let folder = folder_at(service_dir, spec, spec.parent_components.len());
+        twins::heir_of(
+            &cached_script_naming(&folder),
+            (&folder, &spec.instance_stem, file),
+            row,
+            &self.children_by_name(document, parent),
+            &|row, asked| self.sibling(document, row, asked),
+            &|path| self.stands(path),
+        )
+    }
+
+    fn sibling<'a>(&self, document: &'a SettingsBytecode, row: usize, asked: bool) -> Sibling<'a> {
+        let context = self.contexts.get(&row).and_then(Option::as_deref);
+        Sibling::of(document, row, &self.children, context, asked)
+    }
+
+    fn stands(&self, path: &Path) -> bool {
+        if let Some(stood) = self.stood.borrow().get(path) {
+            return *stood;
+        }
+        let held = self.files.as_ref();
+        let stands = held.is_some_and(|files| files.file_bytes(path).is_some())
+            || crate::project::config::lent::stands(path);
+        (self.stood.borrow_mut()).insert(path.to_path_buf(), stands);
+        stands
+    }
+
+    fn children_by_name(&self, document: &SettingsBytecode, parent: usize) -> Ref<'_, Namesakes> {
+        if !self.by_name.borrow().contains_key(&parent) {
+            let children = self.children.get(parent).map_or(&[][..], Vec::as_slice);
+            let found = twins::namesakes_of(document, children);
+            self.by_name.borrow_mut().insert(parent, found);
+        }
+        Ref::map(self.by_name.borrow(), |namesakes| &namesakes[&parent])
+    }
+
+    /// The children of `parent` that a folder called `stem` may stand for, which
+    /// are several where files of one name are `apart`.
+    pub(crate) fn folders_named(
+        &self,
+        document: &SettingsBytecode,
+        parent: usize,
+        stem: &str,
+        apart: bool,
+    ) -> Vec<usize> {
+        let numbered = self.child_by_stem(document, parent, stem);
+        if !apart {
+            return numbered.into_iter().collect();
+        }
+        let namesakes = self.children_by_name(document, parent);
+        let named = namesakes.get(&normalized_child_stem_key(stem));
+        let mut rows = named
+            .into_iter()
+            .flatten()
+            .map(|(row, _)| *row)
+            .collect::<Vec<_>>();
+        rows.extend(numbered.filter(|row| !rows.contains(row)));
+        rows.retain(|row| !self.sibling(document, *row, false).stands_alone());
+        rows
+    }
+
+    /// The Script instances that may be the one `spec` names.
+    pub(crate) fn scripts_named(
+        &self,
+        document: &SettingsBytecode,
+        spec: &EditorSourcePathSpec,
+    ) -> Vec<usize> {
+        if spec.apart.is_none() {
+            return self.source_target(document, spec).into_iter().collect();
+        }
+        let Some(parent) = self.source_parent(document, spec) else {
+            return Vec::new();
+        };
+        let numbered = self.child_by_stem(document, parent, &spec.instance_stem);
+        let namesakes = self.children_by_name(document, parent);
+        let named = namesakes.get(&normalized_child_stem_key(&spec.instance_stem));
+        let named = named.into_iter().flatten().map(|(row, _)| *row);
+        let rows = named.chain(numbered);
+        rows.filter(|row| document.instances[*row].class_name == "Script")
+            .collect()
+    }
+
+    /// Whether the instance at `row` has others of its name beside it.
+    pub(crate) fn shares_name(&self, document: &SettingsBytecode, row: usize) -> bool {
+        let parent = document.instances[row].parent_index;
+        parent.is_some_and(|parent| self.namesakes(document, parent, row).len() > 1)
+    }
+
+    /// The files of the other scripts with the name and class of the one that
+    /// `spec` names, where one of them is new, among the `adopted`: nothing but
+    /// their texts tells them apart, so they go to Studio together.
+    pub(crate) fn files_alike(
+        &self,
+        document: &SettingsBytecode,
+        spec: &EditorSourcePathSpec,
+        (service, src_root): (&str, &Path),
+        adopted: &HashSet<String>,
+    ) -> Vec<PathBuf> {
+        if spec.apart.is_none() {
+            return Vec::new();
+        }
+        let Some(row) = self.source_target(document, spec) else {
+            return Vec::new();
+        };
+        let own = &document.instances[row];
+        let Some(parent) = own.parent_index else {
+            return Vec::new();
+        };
+        let mut rows = Vec::new();
+        let key = normalized_child_stem_key(&sanitize_name(&own.name));
+        if let Some(named) = self.children_by_name(document, parent).get(&key) {
+            let is_alike = |row: &usize| document.instances[*row].class_name == own.class_name;
+            rows.extend(named.iter().map(|(row, _)| *row).filter(is_alike));
+        }
+        if rows.len() < 2
+            || !(rows.iter()).any(|row| adopted.contains(&document.instances[*row].settings_id))
+        {
+            return Vec::new();
+        }
+        rows.retain(|alike| *alike != row);
+        let folder = src_root.join(service);
+        let is_file = |path: &Path| self.stands(path);
+        let files = source_paths_among(document, service, &folder, &rows, &is_file);
+        files.into_iter().flatten().collect()
     }
 
     /// The children of `parent` named as the one at `child`, itself included.
@@ -305,8 +491,8 @@ impl EditorDocumentIndex {
         spec: &EditorSourcePathSpec,
     ) -> Option<usize> {
         let root = editor_service_root_index(document, &spec.service)?;
-        (spec.parent_components.iter()).try_fold(root, |parent, component| {
-            self.child_by_stem(document, parent, component)
+        (0..spec.parent_components.len()).try_fold(root, |parent, level| {
+            self.child_of(document, parent, spec, level)
         })
     }
 
@@ -326,8 +512,15 @@ impl EditorDocumentIndex {
         spec: &EditorSourcePathSpec,
     ) -> Option<usize> {
         let parent = self.source_parent(document, spec)?;
-        self.child_by_stem(document, parent, &spec.instance_stem)
+        self.child_of(document, parent, spec, spec.parent_components.len())
     }
+}
+
+/// The folder of what `spec` names at `level` of its path, below the service.
+fn folder_at(service_dir: &Path, spec: &EditorSourcePathSpec, level: usize) -> PathBuf {
+    let mut folder = service_dir.to_path_buf();
+    folder.extend(&spec.parent_components[..level]);
+    folder
 }
 
 /// Gives `document` those of the `scripts`, by id and path, that it lacks and
@@ -390,8 +583,8 @@ pub(crate) fn ensure_editor_source_target_with_index(
     let mut current_index = root_index;
     let mut path_segments = vec![document.instances[root_index].name.clone()];
     let mut path_ordinals = vec![1];
-    for component in &spec.parent_components {
-        if let Some(child_index) = index.child_by_stem(document, current_index, component) {
+    for (level, component) in spec.parent_components.iter().enumerate() {
+        if let Some(child_index) = index.child_of(document, current_index, spec, level) {
             let child_ordinal = index.name_ordinal(document, current_index, child_index);
             current_index = child_index;
             path_segments.push(document.instances[current_index].name.clone());
@@ -428,7 +621,7 @@ pub(crate) fn ensure_editor_source_target_with_index(
     }
 
     let target_index = if let Some(child_index) =
-        index.child_by_stem(document, current_index, &spec.instance_stem)
+        index.child_of(document, current_index, spec, spec.parent_components.len())
     {
         let held = &document.instances[child_index].class_name;
         if *held != spec.class_name {
@@ -624,6 +817,7 @@ mod tests {
             held.properties.extend([of_folders]);
             let mut document = settings_document(vec![root.clone(), held]);
             let spec = EditorSourcePathSpec {
+                apart: None,
                 service: "Workspace".into(),
                 class_name: "ModuleScript".into(),
                 run_context: None,

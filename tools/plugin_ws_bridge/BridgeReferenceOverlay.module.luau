@@ -312,13 +312,16 @@ function BridgeReferenceOverlay.create(dependencies: { [string]: any })
 		return pathCacheKey(rootSegments, rootOrdinals)
 	end
 
+	-- What the push staged at the path. Where it only adds to a service, also
+	-- what stands there now, with true: the path may be meant for an instance
+	-- that comes with this push beside others of its name.
 	function ReferenceOverlay.resolvePreparedPath(
 		prepared: { any },
 		pathSegments: { string },
 		pathOrdinals: { number }?,
 		aliases: { [Instance]: Instance },
 		childIndex: any?
-	): Instance?
+	): (Instance?, boolean?)
 		local selectedGroup = nil
 		local targetLength = 0
 		for _, group in ipairs(prepared) do
@@ -334,7 +337,10 @@ function BridgeReferenceOverlay.create(dependencies: { [string]: any })
 		-- service group must not shadow them or supply stale fallback children.
 		local current = selectedGroup.incomingRootsByPath[incomingRootKey(targetLength, pathSegments, pathOrdinals)]
 		if current == nil then
-			return if selectedGroup.additive then resolvePathSegments(pathSegments, nil, pathOrdinals, childIndex) else nil
+			if not selectedGroup.additive then
+				return nil
+			end
+			return resolvePathSegments(pathSegments, nil, pathOrdinals, childIndex), true
 		end
 		for index = targetLength + 2, #pathSegments do
 			current = resolveOrdinalChild(current, pathSegments[index], pathOrdinal(pathOrdinals, index), childIndex)

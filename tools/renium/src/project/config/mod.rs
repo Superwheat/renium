@@ -827,6 +827,9 @@ pub struct ProjectScriptNaming {
     /// project maps these files, and a library in them may map that folder.
     #[serde(default)]
     pub keeps_folders: bool,
+    /// Each file of one name is an instance, as Rojo has it.
+    #[serde(default)]
+    pub apart: bool,
 }
 
 impl ProjectScriptNaming {
@@ -840,6 +843,7 @@ impl ProjectScriptNaming {
             client_run_context_suffix: naming.client_run_context_suffix,
             server_run_context: naming.server_run_context,
             keeps_folders: false,
+            apart: false,
         }
     }
 }
@@ -1310,10 +1314,12 @@ struct StageRecord {
     /// the folder of what is below its instance.
     #[serde(skip)]
     alone: Vec<(PathBuf, PathBuf)>,
-    /// Whether there are such, so that `apart` makes another store.
-    has_twins: bool,
     /// The scripts whose rows have other names than they, below its folder.
     scripts: lent::ScriptsOfRows,
+    /// Those that data files gave beside others of their name, in the copy:
+    /// their names go by what else is there.
+    #[serde(default)]
+    numbered: Vec<PathBuf>,
 }
 
 impl StageRecord {
@@ -1387,6 +1393,10 @@ impl ProjectionTransform {
     /// back into the files it maps.
     fn is_project(&self) -> bool {
         self.format == Some(AdapterFormat::NestedProject)
+    }
+
+    fn names(&self) -> Option<Vec<String>> {
+        names_alone(&self.target)
     }
 }
 
@@ -1493,6 +1503,17 @@ impl ProjectionStage {
             .collect()
     }
 
+    /// The instances that the metadata file at `source` describes, where they
+    /// share their names with others.
+    pub(crate) fn described_among_others(&self, source: &Path) -> Vec<Vec<String>> {
+        let source = absolute_path(source);
+        self.sidecars()
+            .filter(|owner| absolute_path(&owner.file) == source)
+            .map(|owner| owner.target.clone())
+            .filter(|target| target.iter().any(|name| name_and_row(name).1.is_some()))
+            .collect()
+    }
+
     /// The targets the files of sync rules make.
     fn made_targets(&self) -> Vec<ProjectTarget> {
         (self.transforms())
@@ -1502,7 +1523,7 @@ impl ProjectionStage {
 
     pub fn transformed_source_for_target(&self, target: &[String]) -> Option<&Path> {
         self.transforms()
-            .find(|transform| transform.target == target)
+            .find(|transform| transform.names().as_deref() == Some(target))
             .map(|transform| transform.source.as_path())
     }
 
@@ -1515,21 +1536,17 @@ impl ProjectionStage {
             .collect()
     }
 
-    pub fn transformed_scripts(&self) -> impl Iterator<Item = (&[String], &Path, &str)> {
+    pub fn transformed_scripts(&self) -> impl Iterator<Item = (Vec<String>, &Path, &str)> {
         self.transforms().filter_map(|transform| {
-            transform.script_class_name.as_deref().map(|class_name| {
-                (
-                    transform.target.as_slice(),
-                    transform.source.as_path(),
-                    class_name,
-                )
-            })
+            let class_name = transform.script_class_name.as_deref()?;
+            Some((transform.names()?, transform.source.as_path(), class_name))
         })
     }
 
     pub fn target_is_transformed(&self, target: &[String]) -> bool {
         self.transforms()
-            .any(|transform| target.starts_with(&transform.target))
+            .filter_map(ProjectionTransform::names)
+            .any(|made| target.starts_with(&made))
     }
 
     pub fn canonical_identity(&self, service: &str, staged_id: &str) -> Option<(&Path, &str)> {
@@ -1546,11 +1563,43 @@ impl ProjectionStage {
             let rest = target.strip_prefix(&made.join("."));
             rest.is_some_and(|rest| rest.is_empty() || holds && rest.starts_with('.'))
         };
-        let made = (self.transforms()).find(|made| is(&made.target, true));
-        let described = || self.sidecars().find(|owner| is(&owner.target, false));
+        let is_named = |target: &[String], holds: bool| {
+            names_alone(target).is_some_and(|made| is(&made, holds))
+        };
+        let made = (self.transforms()).find(|made| is_named(&made.target, true));
+        let described = || self.sidecars().find(|owner| is_named(&owner.target, false));
         made.map(|made| made.source.as_path())
             .or_else(|| Some(described()?.file.as_path()))
     }
+}
+
+/// Between the name and the id of an instance in a target, where others in its
+/// folder have the same name.
+const ROW_IN_NAME: char = '\u{1}';
+
+fn with_row(name: &str, settings_id: &str) -> String {
+    format!("{name}{ROW_IN_NAME}{settings_id}")
+}
+
+/// The name that a part of a target says, and the id where it has one.
+pub(crate) fn name_and_row(part: &str) -> (&str, Option<&str>) {
+    match part.split_once(ROW_IN_NAME) {
+        Some((name, id)) => (name, Some(id)),
+        None => (part, None),
+    }
+}
+
+fn names_of(target: &[String]) -> Vec<String> {
+    let names = target.iter().map(|part| name_and_row(part).0.to_string());
+    names.collect()
+}
+
+/// The names of `target`, unless its last one is that of several instances.
+fn names_alone(target: &[String]) -> Option<Vec<String>> {
+    let is_alone = target
+        .last()
+        .is_none_or(|part| name_and_row(part).1.is_none());
+    is_alone.then(|| names_of(target))
 }
 
 /// Runs a part of the staging and returns what it noted.
@@ -4093,10 +4142,17 @@ fn schema_of(
 /// Remembers the script names of the project for `root`, which is its source or
 /// a staged copy, and for what it maps.
 pub fn cache_script_naming(root: &Path, loaded: &LoadedProject) {
+    cache_nested_script_naming(root, loaded, loaded.shares_with_rojo());
+}
+
+/// `cache_script_naming` for a project in another one, which says whether files
+/// of one name are `apart`.
+fn cache_nested_script_naming(root: &Path, loaded: &LoadedProject, apart: bool) {
     let sources = named_sources(loaded).collect::<Vec<_>>();
     let root = absolute_path(root);
     let of_root = ProjectScriptNaming {
         keeps_folders: sources.iter().any(|source| root.starts_with(source)),
+        apart,
         ..project_script_naming(&loaded.project)
     };
     let mapped = Arc::new(ProjectScriptNaming {
@@ -6224,6 +6280,83 @@ mod tests {
         assert_eq!(values(&store)?, both("Studio"));
         assert_eq!(fs::read_to_string(root.join("one.txt"))?, "file");
         assert_eq!(fs::read_to_string(root.join("two.txt"))?, "Studio");
+        Ok(())
+    }
+
+    /// Studio still has what files deleted since gave: it says those very
+    /// files, and nothing of them is only Studio's.
+    #[test]
+    fn what_deleted_files_gave_is_as_it_was_in_studio() -> Result<()> {
+        use crate::snapshot::export::SyncedFiles;
+        use crate::system::{files::sha256_hex, path_map::PathMap};
+        use crate::tests::support::temp_dir;
+        let trees = [
+            r#"{ "$path": "src/shared" }"#,
+            r#"{ "Shared": { "$path": "src/shared" } }"#,
+        ];
+        let files = ["A.luau", "T.lua", "T.luau", "T.txt", "U.csv"];
+        let gone = [&files[1..], &files[3..], &files[4..], &files[1..3]];
+        for (tree, gone) in trees.iter().flat_map(|tree| gone.map(|gone| (tree, gone))) {
+            let root = temp_dir("gone-since");
+            let shared = root.join("src/shared");
+            fs::create_dir_all(&shared)?;
+            fs::write(
+                root.join("default.project.json"),
+                format!(
+                    r#"{{ "name": "x", "tree": {{ "$className": "DataModel", "ReplicatedStorage": {tree} }} }}"#
+                ),
+            )?;
+            let texts = files.map(|file| {
+                let is_table = file == "U.csv";
+                let text = if is_table {
+                    "Key,Source,en\nA,a,a\n"
+                } else {
+                    "return 1"
+                };
+                (Path::new("src/shared").join(file), text)
+            });
+            let mut hashes = PathMap::new();
+            for (path, text) in &texts {
+                fs::write(root.join(path), text)?;
+                hashes.insert(path.clone(), sha256_hex(text.as_bytes()));
+            }
+            let part = Path::new("default.project.json").join("ReplicatedStorage");
+            hashes.insert(part, sha256_hex(b"{}"));
+            let loaded = load_project(None, Some(&root))?;
+            let studio = stage_project(&loaded)?;
+            for file in gone {
+                fs::remove_file(shared.join(file))?;
+            }
+            let stage = stage_project(&loaded)?.dated();
+            let [from, to] = [&studio, &stage].map(|stage| stage.root().join("ReplicatedStorage"));
+            fs::remove_dir_all(&to)?;
+            projection::copy_directory_tree(&from, &to)?;
+            let last = SyncedFiles {
+                path: root.join(".renium/last"),
+                hashes: Arc::new(hashes),
+                ..Default::default()
+            };
+            for (path, text) in texts {
+                last.keep(&path, text)?;
+            }
+            syncback_project_projection(&loaded, &stage, Some(&last), &mut Default::default())?;
+            let left = fs::read_dir(&shared)?.map(|entry| Ok(entry?.file_name()));
+            let mut left = left.collect::<Result<Vec<_>>>()?;
+            left.sort();
+            assert_eq!(left, files, "{tree} {gone:?}");
+            for store in walkdir::WalkDir::new(root.join("instances")) {
+                let store = store?.into_path();
+                if path_extension_is(&store, &["renium"]) {
+                    let rows = SettingsBytecode::read_file(&store)?.instances;
+                    let mut classes = rows.iter().map(|row| row.class_name.as_str());
+                    assert!(
+                        !classes.any(|class| ["StringValue", "LocalizationTable"].contains(&class)),
+                        "{tree} {gone:?}"
+                    );
+                }
+            }
+            fs::remove_dir_all(root)?;
+        }
         Ok(())
     }
 

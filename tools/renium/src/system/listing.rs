@@ -285,7 +285,11 @@ pub(crate) fn standing_at<'a>(
             listed.push((folder, listing));
         }
     }
-    single.retain(|(at, _)| !listed.iter().any(|(_, listing)| listing.holds(at)));
+    let is_listed = |at: &Path| {
+        let mut listed = listed.iter();
+        listed.any(|(folder, listing)| at.starts_with(folder) && listing.holds(at))
+    };
+    single.retain(|(at, _)| !is_listed(at));
     let single = single.iter().map(|(at, kind)| (at, *kind));
     let mut standing = Vec::with_capacity(listing.files.len() + listing.folders.len());
     let below = listed.iter().map(|(folder, listing)| {
@@ -679,6 +683,24 @@ mod tests {
         assert!(Listing::of(&root).has(&root.join("last.luau")));
         assert!(Listing::of(&root.join("gone")).files.is_empty());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_file_beside_a_listed_folder_stands_too() -> Result<()> {
+        let root = crate::tests::support::temp_dir("beside-a-folder");
+        fs::create_dir_all(root.join("src/New"))?;
+        for file in ["src/New/In.luau", "src/New.txt"] {
+            fs::write(root.join(file), "")?;
+        }
+        let _held = ListedOnce::begin();
+        Listing::of(&root.join("src"));
+        let paths = ["src/New", "src/New.txt"].map(PathBuf::from);
+        let standing = standing_at(&root, &paths)?.into_iter();
+        let standing = standing.map(|(at, _)| at).collect::<Vec<_>>();
+        let expected = ["src/New.txt", "src/New/In.luau", "src/New"];
+        assert_eq!(standing, expected.map(PathBuf::from));
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]

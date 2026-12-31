@@ -361,6 +361,9 @@ pub(crate) struct EditorSourcePathSpec {
     pub(crate) instance_stem: String,
     pub(crate) parent_components: Vec<String>,
     pub(crate) path_segments: Vec<String>,
+    /// The folder of the service and the file, where each file of one name is
+    /// an instance.
+    pub(crate) apart: Option<(PathBuf, PathBuf)>,
 }
 
 #[derive(Default)]

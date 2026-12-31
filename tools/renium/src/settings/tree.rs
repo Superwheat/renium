@@ -93,6 +93,14 @@ pub(crate) fn editor_child_stems(
     document: &SettingsBytecode,
     child_indices: &[usize],
 ) -> Vec<(usize, String, usize)> {
+    child_stems(document, child_indices).0
+}
+
+/// `editor_child_stems`, and whether one of them has a number.
+pub(crate) fn child_stems(
+    document: &SettingsBytecode,
+    child_indices: &[usize],
+) -> (Vec<(usize, String, usize)>, bool) {
     count_whole_store_pass();
     let mut name_counters = AHashMap::<&str, usize>::with_capacity(child_indices.len());
     let mut used_stem_keys = AHashSet::with_capacity(child_indices.len());
@@ -110,5 +118,5 @@ pub(crate) fn editor_child_stems(
         );
         named_children.push((*child_index, child_stem, *count));
     }
-    named_children
+    (named_children, !next_suffix_by_base.is_empty())
 }

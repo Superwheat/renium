@@ -5053,8 +5053,11 @@ fn named_file_instances(
     }
     let mut instances = projection.transformed_targets_for_source(source);
     let whole = !instances.is_empty();
-    for relative in &relatives {
-        instances.extend(config::metadata_sidecar_instance(loaded, relative)?);
+    instances.extend(projection.described_among_others(source));
+    if instances.is_empty() {
+        for relative in &relatives {
+            instances.extend(config::metadata_sidecar_instance(loaded, relative)?);
+        }
     }
     let mut staged = Vec::new();
     for instance in instances {
@@ -5070,9 +5073,13 @@ fn named_file_instances(
         staged.push(
             below
                 .iter()
-                .fold(projection.root().join(service), |path, name| {
-                    path.join(sanitize_name(name))
-                }),
+                .fold(
+                    projection.root().join(service),
+                    |path, name| match config::name_and_row(name).1 {
+                        Some(_) => path.join(name),
+                        None => path.join(sanitize_name(name)),
+                    },
+                ),
         );
     }
     Ok(Some(NamedFileInstances { staged, whole }))
@@ -8412,6 +8419,7 @@ fn fetch_live_source_batch(
             let change = &changes.source_changes[*index];
             json!({
                 "index": index,
+                "settingsId": &change.settings_id,
                 "pathSegments": &change.path_segments,
                 "pathOrdinals": &change.path_ordinals,
             })
@@ -10544,7 +10552,11 @@ fn inspect_enforced_changed_paths(
             .filter_map(|(path, ..)| place(path))
             .collect::<HashSet<_>>();
         inspected_paths.retain(|(path, kind, _)| {
-            kind.is_some() || !place(path).is_some_and(|place| held.contains(&place))
+            let is_apart = || {
+                let folder = path.parent().unwrap_or(src_root);
+                crate::project::config::cached_script_naming(folder).apart
+            };
+            kind.is_some() || !place(path).is_some_and(|place| held.contains(&place)) || is_apart()
         });
     }
     log_editor_collection_timing("path inspection", phase_started);
@@ -10697,6 +10709,8 @@ fn ensure_service_scope_and_index(
     documents: &ServiceDocumentMap,
     source_scopes: &mut PushScopes,
     source_children: &mut HashMap<String, EditorDocumentIndex>,
+    files: Option<&Arc<crate::editor::types::VirtualStageFiles>>,
+    gone: &Arc<HashSet<PathBuf>>,
 ) {
     if explicit_targets.has_target_ids() {
         source_scopes.entry(service.to_string()).or_insert_with(|| {
@@ -10710,12 +10724,12 @@ fn ensure_service_scope_and_index(
     source_children
         .entry(service.to_string())
         .or_insert_with(|| {
-            documents
-                .get(service)
-                .and_then(Option::as_ref)
-                .map_or_else(EditorDocumentIndex::default, |document| {
-                    EditorDocumentIndex::new(document)
-                })
+            let document = documents.get(service).and_then(Option::as_ref);
+            let index = document.map(|document| EditorDocumentIndex::new(document));
+            let mut index = index.unwrap_or_default();
+            index.files = files.cloned();
+            index.gone = Arc::clone(gone);
+            index
         });
 }
 
@@ -10798,6 +10812,8 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
     link_enforcement: &LinkEnforcement,
     prepared_documents: &mut PreparedEditorDocuments,
 ) -> Result<EditorChangeSet> {
+    // A source root of `.` leaves that in the paths made of it.
+    let src_root = &*src_root.components().collect::<PathBuf>();
     let mut property_filter = EditorPropertyFilter::from_args(args)?;
     let explicit_targets = property_filter.clone();
     let mut source_scopes = PushScopes::new();
@@ -10843,6 +10859,13 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
         .filter(|(_, kind, _)| kind.is_none())
         .map(|(path, ..)| path_key(path))
         .collect::<HashSet<_>>();
+    let is_apart = crate::project::config::cached_script_naming(src_root).apart;
+    let gone = (inspected_paths.iter()).filter(|(_, kind, _)| is_apart && kind.is_none());
+    let gone = Arc::new(gone.map(|(path, ..)| path.clone()).collect::<HashSet<_>>());
+    let standing = (inspected_paths.iter())
+        .filter(|(_, kind, _)| !deleted.is_empty() && *kind == Some(ChangedPathKind::File))
+        .map(|(path, ..)| path_key(path))
+        .collect::<HashSet<_>>();
     let phase_started = Instant::now();
     let mut next = 0;
     while next < inspected_paths.len() {
@@ -10877,6 +10900,8 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
             &documents,
             &mut source_scopes,
             &mut source_children,
+            prepared_documents.virtual_files.as_ref(),
+            &gone,
         );
 
         if collect_directory_target_change(
@@ -10912,6 +10937,20 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
 
         let exists_as_file = kind == Some(ChangedPathKind::File);
         let inferred_spec = infer_editor_source_path_spec(src_root, &service, &absolute_path);
+        if let Some(spec) = &inferred_spec
+            && let Some(index) = source_children.get(&service)
+            && let Some(document) = documents.get(&service).and_then(Option::as_ref)
+        {
+            if !exists_as_file && bulk::goes_on(document, index, spec, &standing) {
+                continue;
+            }
+            if exists_as_file && !prepared_documents.adopted.is_empty() {
+                let place = (&*service, src_root);
+                let alike = index.files_alike(document, spec, place, &prepared_documents.adopted);
+                let alike = alike.into_iter();
+                inspected_paths.extend(alike.map(|file| (file, Some(ChangedPathKind::File), None)));
+            }
+        }
         let protected_path = mapped_target
             .as_ref()
             .map(|target| {
@@ -11024,6 +11063,7 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
                     referrers: &mut store_referrers,
                     indexes: &mut source_children,
                     stood_for: &stood_for,
+                    standing: &standing,
                     seen_paths: &mut seen_paths,
                     changed_services: &mut changed_services,
                     retired_ids: &mut retired_ids,
@@ -11233,6 +11273,38 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
     }
     for (service, id) in changed_services.made.drain(..) {
         property_filter.add_service_ids(&service, [id]);
+    }
+    // Studio tells a new script from others of its name as it makes it, not by
+    // the place that its text goes to.
+    let mut new_scripts = HashMap::<_, HashSet<_>>::new();
+    for change in changes
+        .source_changes
+        .iter()
+        .filter(|change| !change.deleted)
+    {
+        let id = change.settings_id.as_ref();
+        if let Some(id) = id.filter(|id| prepared_documents.adopted.contains(*id)) {
+            let of_service = new_scripts.entry(&change.service).or_default();
+            of_service.insert(id.as_str());
+        }
+    }
+    for (service, ids) in new_scripts {
+        let Some((document, index)) =
+            (documents.get(service).and_then(Option::as_ref)).zip(source_children.get(service))
+        else {
+            continue;
+        };
+        let rows = (document.instances.iter().enumerate())
+            .filter(|(_, instance)| ids.contains(instance.settings_id.as_str()));
+        let is_whole = changed_services.target_upsert.contains(service);
+        let beside = rows.filter(|(row, _)| is_whole || index.shares_name(document, *row));
+        let beside = beside.map(|(_, instance)| instance.settings_id.clone());
+        let beside = beside.collect::<Vec<_>>();
+        if !beside.is_empty() {
+            property_filter.add_service_ids(service, beside);
+            changed_services.settings.insert(service.clone());
+            changed_services.target_upsert.insert(service.clone());
+        }
     }
     for service in changed_services.beyond_scripts() {
         read.whole(&mut documents, service)?;

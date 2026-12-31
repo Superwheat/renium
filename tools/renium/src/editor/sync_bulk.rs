@@ -244,16 +244,18 @@ impl DocumentsRead {
         };
         let script = |path: &Path| {
             let spec = infer_editor_source_path_spec(src_root, service, path)?;
-            spec.run_context.as_ref()?;
-            let row = index.source_target(document, &spec)?;
-            (!index.contexts.contains_key(&row)).then_some(row)
+            let lacks = spec.run_context.is_some() || spec.apart.is_some();
+            let rows = lacks.then(|| index.scripts_named(document, &spec))?;
+            let unread = |row: &usize| !index.contexts.contains_key(row);
+            Some(rows.into_iter().filter(unread).collect::<Vec<_>>())
         };
-        let Some(first) = paths.next().and_then(script) else {
+        let first = paths.next().and_then(script).unwrap_or_default();
+        if first.is_empty() {
             return Ok(());
-        };
+        }
         let others = paths
             .filter(|path| service_from_changed_path(src_root, path).as_deref() == Some(service));
-        let rows = std::iter::once(first).chain(others.filter_map(script));
+        let rows = first.into_iter().chain(others.filter_map(script).flatten());
         let rows = rows
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -634,6 +636,22 @@ pub(super) fn script_of(
     Some((index, target))
 }
 
+/// Whether the instance whose file `spec` names, which is gone, goes on with
+/// one of the changed files `standing`, as after a rename of the file.
+pub(super) fn goes_on(
+    document: &SettingsBytecode,
+    index: &EditorDocumentIndex,
+    spec: &EditorSourcePathSpec,
+    standing: &HashSet<String>,
+) -> bool {
+    if spec.apart.is_none() || standing.is_empty() {
+        return false;
+    }
+    let row = index.source_target(document, spec);
+    let heir = row.and_then(|row| index.heir_of(document, row, spec));
+    heir.is_some_and(|heir| standing.contains(&path_key(&heir)))
+}
+
 /// Before the script at `index` is removed: notes the scripts of the files
 /// that `following` still has, where others share its name.
 pub(super) fn note_stood_for(
@@ -774,6 +792,7 @@ pub(super) struct DeletedScriptRun<'a> {
     pub(super) referrers: &'a mut HashMap<String, StoreReferrers>,
     pub(super) indexes: &'a mut HashMap<String, EditorDocumentIndex>,
     pub(super) stood_for: &'a StoodFor,
+    pub(super) standing: &'a HashSet<String>,
     pub(super) seen_paths: &'a mut HashSet<String>,
     pub(super) changed_services: &'a mut EditorChangedServices,
     pub(super) retired_ids: &'a mut HashMap<String, HashSet<String>>,
@@ -843,6 +862,14 @@ impl DeletedScriptRun<'_> {
         let spec = infer_editor_source_path_spec(self.src_root, self.service, path)
             .filter(|spec| !spec.is_init)?;
         let document = self.documents.get(self.service)?.as_ref()?;
+        if goes_on(
+            document,
+            self.indexes.get(self.service)?,
+            &spec,
+            self.standing,
+        ) {
+            return None;
+        }
         let found = script_of(
             document,
             (self.service, self.src_root),

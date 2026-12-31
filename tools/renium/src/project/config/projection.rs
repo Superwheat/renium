@@ -20,9 +20,10 @@ use walkdir::WalkDir;
 
 use crate::bytecode::fold_derived_property;
 use crate::editor::paths::{
-    build_editor_source_paths_by_index, infer_source_script, run_context_name,
+    build_editor_source_paths_by_index, infer_source_script, run_context_name, source_context,
 };
 use crate::editor::sync::is_lua_source_class;
+use crate::editor::twins::{self, Sibling};
 use crate::project::sourcemap::path_to_sourcemap_relative;
 use crate::rbx::encode::{normalize_project_typed_value, saved_property};
 use crate::rbx::model::is_service_class;
@@ -64,15 +65,16 @@ use super::{
     ProjectScriptNaming, ProjectTarget, ProjectionEntry, ProjectionFieldOwner,
     ProjectionInputStamp, ProjectionInputs, ProjectionStage, ProjectionTransform,
     ScriptExtensionPolicy, StageRecord, StageRoot, SyncRule, absolute_path, active_target_ordinals,
-    cache_script_naming, compile_glob, default_project_in, filter_allows_scope,
-    filter_path_segments, folder_project, keep_stage_document, left_copy, lent,
-    load_nested_project, mapped_sources, maps_folder_projects, nested_project_name, note_stage,
-    path_key, path_segments, path_slash, project_script_naming, project_source_to_staged_relative,
-    project_source_to_staged_relatives, project_tree_nodes, projection_path_key,
-    read_metadata_sidecar, record_projection_identity, recording_stage,
-    remove_cached_script_naming, resolve_project_write_path, rojo_default_sync_rules,
-    script_namings_below, source_owner_relative_path, staged_apart, take_script_namings,
-    take_stage_document, validate_instance_target, with_project_target, with_target_parts,
+    cache_nested_script_naming, cache_script_naming, compile_glob, default_project_in,
+    filter_allows_scope, filter_path_segments, folder_project, keep_stage_document, left_copy,
+    lent, load_nested_project, mapped_sources, maps_folder_projects, name_and_row, names_alone,
+    names_of, nested_project_name, note_stage, path_key, path_segments, path_slash,
+    project_script_naming, project_source_to_staged_relative, project_source_to_staged_relatives,
+    project_tree_nodes, projection_path_key, read_metadata_sidecar, record_projection_identity,
+    recording_stage, remove_cached_script_naming, resolve_project_write_path,
+    rojo_default_sync_rules, script_namings_below, source_owner_relative_path, staged_apart,
+    take_script_namings, take_stage_document, validate_instance_target, with_project_target,
+    with_row, with_target_parts,
 };
 use crate::system::LockRecover;
 
@@ -923,7 +925,7 @@ fn stage_service(
     let ((), mut record) = recording_stage(|| {
         note_stage(|record| {
             (record.standing, record.lends) = (standing, lends);
-            record.apart = keeps_twins_apart(loaded, lends);
+            record.apart = loaded.shares_with_rojo();
         });
         let target = std::slice::from_ref(&service.to_string()).to_vec();
         let of_service = |target: &ProjectTarget| -> Result<bool> {
@@ -933,7 +935,7 @@ fn stage_service(
         let folder = root.folder.join(service);
         let store = crate::project::storage::service_store(&folder);
         if store.is_file() && crate::project::storage::source_directory(&store) == folder {
-            merge_settings_document_at_target(stage, &target, &store)?;
+            merge_settings_document_at_target(stage, &target, &store, None)?;
         }
         root.stage(loaded, stage, service)?;
         for mount in &loaded.project.mounts {
@@ -960,8 +962,7 @@ fn stage_service(
             let made = refresh_stage_service_settings(&folder)?;
             note_stage(|record| -> Option<()> {
                 let document = record.documents.get(&service_settings_path(&folder))?;
-                record.has_twins = made.has_twins;
-                record.scripts = scripts_of_other_names(document, service, &folder, made.scripts);
+                record.scripts = scripts_of_other_names(document, service, &folder, made);
                 Some(())
             });
         }
@@ -978,12 +979,6 @@ fn stage_service(
     Ok(record)
 }
 
-/// Whether each of two files of one name is an instance, as Rojo has it. A
-/// push finds the script of a row by its name, and so cannot tell them apart.
-fn keeps_twins_apart(loaded: &LoadedProject, lends: bool) -> bool {
-    lends && loaded.shares_with_rojo()
-}
-
 /// Those of `scripts` that the names of their rows in `document` do not lead
 /// to, by the ids of these, each with its place in the folder.
 fn scripts_of_other_names(
@@ -997,8 +992,17 @@ fn scripts_of_other_names(
     let is_file = |path: &Path| there.contains(&path.to_path_buf());
     let by_name =
         crate::editor::paths::source_paths_among(document, service, folder, &rows, &is_file);
-    let others = (rows.iter().zip(&files).zip(by_name))
-        .filter(|((_, file), named)| named.as_ref() != Some(*file));
+    let has_another_context = |row: usize, file: &Path| {
+        let naming = super::cached_script_naming(file.parent().unwrap_or(folder));
+        let name = file.file_name().and_then(OsStr::to_str);
+        let told = name.and_then(|name| infer_source_script(name, &naming)?.2);
+        let held =
+            (document.instances[row].properties.get("RunContext")).and_then(run_context_name);
+        (told.zip(held)).is_some_and(|(told, held)| !told.eq_ignore_ascii_case(held))
+    };
+    let others = (rows.iter().zip(&files).zip(by_name)).filter(|((row, file), named)| {
+        named.as_ref() != Some(*file) || has_another_context(**row, file)
+    });
     let others = others.filter_map(|((row, file), _)| {
         let below = file.strip_prefix(folder).ok()?.to_path_buf();
         Some((document.instances[*row].settings_id.clone(), below))
@@ -1256,8 +1260,6 @@ impl CachedProjection {
         if (!lends || self.root != loaded.root) && lent::write_out(&self.copy.0).ok()? {
             self.left_files = None;
         }
-        let apart = keeps_twins_apart(loaded, lends);
-        (self.services).retain(|_, record| !record.has_twins || record.apart == apart);
         self.lends = lends;
         Some(self)
     }
@@ -1303,8 +1305,8 @@ impl CachedProjection {
             .retain(|service| kept.services.contains_key(service));
         let mut stale = BTreeSet::new();
         for service in touched.grown {
-            let apart = keeps_twins_apart(loaded, kept.lends);
-            if lacks_rows(&kept.copy.0.join(&service), &service, apart)? {
+            let folder = kept.copy.0.join(&service);
+            if lacks_rows(&folder, &service, loaded.shares_with_rojo())? {
                 stale.insert(service);
             }
         }
@@ -1392,7 +1394,7 @@ impl CachedProjection {
                     })
                     .filter(|_| goes_by_its_name);
                 let follows = match (is, staged) {
-                    (Stands::File, Stands::File) => text,
+                    (Stands::File, Stands::File) => text && !self.is_of_data(service, &relative),
                     (Stands::File, Stands::Nowhere) => text && depth > 1 && known.is_some(),
                     (Stands::Folder, Stands::Nowhere) => known.is_some(),
                     // Its row goes with it where no store holds that.
@@ -1419,6 +1421,35 @@ impl CachedProjection {
             }
         }
         Ok(Some(touched))
+    }
+
+    /// Whether the script `relative` of the copy is what a data file gave: one
+    /// that the project has there now is another instance.
+    fn is_of_data(&self, service: &str, relative: &Path) -> bool {
+        let Some(record) = self.services.get(service).filter(|record| record.apart) else {
+            return false;
+        };
+        let depth = relative.components().count();
+        let mut alone = (record.transforms.iter())
+            .filter(|made| made.target.len() == depth)
+            .peekable();
+        if alone.peek().is_none() {
+            return false;
+        }
+        let naming = super::cached_script_naming(&self.copy.0.join(relative));
+        let file = relative.file_name().and_then(OsStr::to_str);
+        let name = file.and_then(|file| infer_source_script(file, &naming)?.1);
+        name.is_some_and(|name| {
+            let place = relative.with_file_name(name);
+            alone.any(|made| {
+                made.target.last().map(OsStr::new) == place.file_name()
+                    && made
+                        .target
+                        .iter()
+                        .map(|name| sanitize_name(name))
+                        .eq(path_segments(&place))
+            })
+        })
     }
 
     /// Takes the `stale` services out of the copy with those that refer into
@@ -1473,12 +1504,16 @@ impl CachedProjection {
             }
         }
         for service in stale {
-            let held = self.services.remove(&service).is_some();
+            let held = self.services.remove(&service);
             let earlier = self.standing.remove(&service).is_some();
             let staged = self.copy.0.join(&service);
             if staged.exists() {
                 remove_cached_script_naming(&staged);
-                if let Some(changed) = changed.filter(|_| held || earlier) {
+                if let Some(changed) = changed.filter(|_| held.is_some() || earlier) {
+                    for script in held.iter().flat_map(|record| &record.numbered) {
+                        lent::take_back(script);
+                        unless_gone(fs::remove_file(script))?;
+                    }
                     let standing = scripts_left(&self.copy.0, &staged, changed)?;
                     self.standing.insert(service, standing);
                 } else {
@@ -1673,8 +1708,8 @@ fn lacks_rows(folder: &Path, service: &str, apart: bool) -> Result<bool> {
     }
     let mut store = SettingsBytecode::read_structure_file(&store)?;
     let held = store.instances.len();
-    let (_, has_twins) = merge_source_only_document(&mut store, &made, apart);
-    Ok(has_twins || store.instances.len() > held)
+    merge_source_only_document(&mut store, &made, (apart, false));
+    Ok(store.instances.len() > held)
 }
 
 /// The files and folders a staged copy reads. A source that is one file
@@ -2236,15 +2271,22 @@ fn stage_module_data(
     format: AdapterFormat,
 ) -> Result<()> {
     let bytes = render_adapter(source, format)?;
-    let output = adapter_target_script_path(loaded, stage, target);
-    if let Some(parent) = output.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&output, &bytes)?;
-    lent::take_back(&output);
-    note_script_alone(&target_fs_path(stage, target), &output);
     let source = String::from_utf8(bytes).context("Generated adapter source is not UTF-8")?;
-    let properties = Map::from_iter([("Source".to_string(), Value::String(source))]);
+    let write = |output: &Path, source: &str| -> Result<()> {
+        if let Some(parent) = output.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(output, source)?;
+        lent::take_back(output);
+        Ok(())
+    };
+    let is_alone = names_alone(target).is_some();
+    if is_alone {
+        let output = adapter_target_script_path(loaded, stage, target);
+        write(&output, &source)?;
+        note_script_alone(&target_fs_path(stage, target), &output);
+    }
+    let properties = Map::from_iter([("Source".to_string(), Value::String(source.clone()))]);
     update_stage_instance(
         stage,
         target,
@@ -2253,14 +2295,39 @@ fn stage_module_data(
         &properties,
         &Map::new(),
         None,
-    )
+    )?;
+    if !is_alone {
+        let document = take_service_document(stage, &target[0])?;
+        let output = script_path_in_stage(stage, &target[0], &document, target)?;
+        keep_stage_document(service_settings_path(&stage.join(&target[0])), document)?;
+        write(&output, &source)?;
+        note_stage(|record| record.numbered.push(output));
+    }
+    Ok(())
+}
+
+/// Where the script at `target` has its file beside those of its name.
+fn script_path_in_stage(
+    stage: &Path,
+    service: &str,
+    document: &SettingsBytecode,
+    target: &[String],
+) -> Result<PathBuf> {
+    let row = find_document_target(document, target)?;
+    let folder = stage.join(service);
+    let is_file = |path: &Path| lent::stands(path);
+    let paths =
+        crate::editor::paths::source_paths_among(document, service, &folder, &[row], &is_file);
+    let path = paths.into_iter().next().flatten();
+    path.with_context(|| format!("{} has no file", names_of(target).join(".")))
 }
 
 /// What the staged directory of the node at `target` makes it: the script of
 /// an init file or a Folder. The service's document can
 /// predate the files staged since it was written, so the directory is asked,
 /// and the node is what a document read from the staged files would hold.
-/// A directory holds only the first sibling of its name.
+/// A directory holds only the first sibling of its name, and one of several is
+/// not asked for its own.
 fn staged_directory_instance(
     stage: &Path,
     target: &[String],
@@ -2271,6 +2338,7 @@ fn staged_directory_instance(
         .iter()
         .take(target.len())
         .any(|ordinal| *ordinal != 1)
+        || (target.last()).is_some_and(|name| name_and_row(name).1.is_some())
         || !directory.is_dir()
     {
         return Ok(("Folder".to_string(), Map::new()));
@@ -2396,12 +2464,14 @@ fn update_stage_instance(
                 .enumerate()
                 .take(position + 1)
                 .map(|(index, segment)| {
-                    format!("{}[{}]", segment, ordinals.get(index).copied().unwrap_or(1))
+                    let name = name_and_row(segment).0;
+                    format!("{}[{}]", name, ordinals.get(index).copied().unwrap_or(1))
                 })
                 .collect::<Vec<_>>()
                 .join(".");
+            let (name, row) = name_and_row(name);
             let settings_id = if final_node {
-                explicit_id.map_or_else(
+                explicit_id.or(row).map_or_else(
                     || projection_settings_id("instance", &identity),
                     str::to_string,
                 )
@@ -2411,7 +2481,7 @@ fn update_stage_instance(
             let index = document.instances.len();
             let mut created = SettingsBytecodeInstance::new(
                 settings_id,
-                name.clone(),
+                name.to_string(),
                 expected_class.to_string(),
                 Some(parent_index),
             );
@@ -2543,9 +2613,9 @@ fn import_model_at_target(stage: &Path, target: &[String], model: &Path) -> Resu
     } else {
         roots.first().copied()
     };
-    let name = &target[target.len() - 1];
+    let name = name_and_row(&target[target.len() - 1]).0;
     if let Some(root) = root.and_then(|root| dom.get_by_ref_mut(root)) {
-        root.name.clone_from(name);
+        root.name = name.to_string();
     }
     let first = document.instances.len();
     let place = (Some(settings_path.as_path()), service.as_str());
@@ -2556,7 +2626,7 @@ fn import_model_at_target(stage: &Path, target: &[String], model: &Path) -> Resu
         Some(parent_index),
         ahash::AHashSet::new(),
     )?;
-    document.instances[first].name.clone_from(name);
+    document.instances[first].name = name.to_string();
     if is_service {
         // The service is there already, and takes what the model's root has.
         let root = &mut document.instances[first];
@@ -2594,7 +2664,7 @@ fn import_model_at_target(stage: &Path, target: &[String], model: &Path) -> Resu
         }
         crate::settings::instance::remove_instances_at_indices(&mut document, &[first], true)?;
     } else if several {
-        let own = projection_settings_id("model-container", &target.join("."));
+        let own = projection_settings_id("model-container", &names_of(target).join("."));
         let mut settings_id = own.clone();
         let mut suffix = 2usize;
         while (document.instances.iter()).any(|instance| instance.settings_id == settings_id) {
@@ -2717,7 +2787,12 @@ fn read_project_store(source: &Path) -> Result<SettingsBytecode> {
     Ok(document)
 }
 
-fn merge_settings_document_at_target(stage: &Path, target: &[String], source: &Path) -> Result<()> {
+fn merge_settings_document_at_target(
+    stage: &Path,
+    target: &[String],
+    source: &Path,
+    held: Option<SettingsBytecode>,
+) -> Result<()> {
     let staged = service_settings_path(&stage.join(&target[0]));
     if target.len() == 1
         && !staged.is_file()
@@ -2728,7 +2803,7 @@ fn merge_settings_document_at_target(stage: &Path, target: &[String], source: &P
         fs::create_dir_all(stage.join(&target[0]))?;
         return Ok(fs::write(staged, bytes)?);
     }
-    let mounted = read_project_store(source)?;
+    let mounted = held.map_or_else(|| read_project_store(source), Ok)?;
     let roots = mounted
         .instances
         .iter()
@@ -3086,8 +3161,10 @@ fn stage_nested_project_at_target(
             .as_deref()
             .unwrap_or("Folder");
         let flattened = root_class == "DataModel";
-        cache_script_naming(&target_fs_path(stage, target), nested);
-        cache_script_naming(&nested.root.join(&nested.project.source_root), nested);
+        let apart = super::cached_script_naming(stage).apart;
+        cache_nested_script_naming(&target_fs_path(stage, target), nested, apart);
+        let own_source = nested.root.join(&nested.project.source_root);
+        cache_nested_script_naming(&own_source, nested, apart);
         let left_class = match nested.project.root.class_name {
             None => class_left_standing(stage, target)?,
             Some(_) => None,
@@ -3226,8 +3303,12 @@ fn select_named_child(
 ) -> (Option<usize>, usize) {
     let mut found = None;
     let mut count = 0;
+    let (name, id) = name_and_row(name);
     for (index, instance) in document.instances.iter().enumerate() {
-        if instance.parent_index == parent && instance.name == name {
+        if instance.parent_index == parent
+            && instance.name == name
+            && id.is_none_or(|id| instance.settings_id == id)
+        {
             count += 1;
             if count == selected {
                 found = Some(index);
@@ -3377,12 +3458,16 @@ pub(super) fn adapter_target_script_path(
         ScriptExtensionPolicy::Lua => "lua",
         ScriptExtensionPolicy::Preserve | ScriptExtensionPolicy::Luau => "luau",
     };
-    let leaf = target.last().map_or("Adapter", String::as_str);
+    let leaf = (target.last()).map_or("Adapter", |leaf| name_and_row(leaf).0);
     let parent = target_fs_path(stage, &target[..target.len().saturating_sub(1)]);
-    parent.join(format!(
-        "{}{}.{}",
-        leaf, loaded.project.export_naming.module_suffix, extension
-    ))
+    let ending = format!("{}.{extension}", loaded.project.export_naming.module_suffix);
+    match loaded.shares_with_rojo() {
+        true => {
+            let naming = project_script_naming(&loaded.project);
+            parent.join(twins::script_place(&naming, leaf, &ending, false))
+        }
+        false => parent.join(format!("{leaf}{ending}")),
+    }
 }
 
 pub(super) fn target_segments(target: &ProjectTarget) -> Result<Vec<String>> {
@@ -3391,9 +3476,9 @@ pub(super) fn target_segments(target: &ProjectTarget) -> Result<Vec<String>> {
 }
 
 fn target_fs_path(root: &Path, target: &[String]) -> PathBuf {
-    target
-        .iter()
-        .fold(root.to_path_buf(), |path, segment| path.join(segment))
+    target.iter().fold(root.to_path_buf(), |path, segment| {
+        path.join(name_and_row(segment).0)
+    })
 }
 
 pub(super) fn normalize_sync_middleware(value: &str) -> String {
@@ -3646,7 +3731,7 @@ fn stage_source_directory(
 ) -> Result<()> {
     if let Some(nested) = folder_project(loaded, source)? {
         stage_nested_project_at_target(&nested, stage, target)?;
-        return merge_source_store(stage, source, target);
+        return merge_source_store(stage, source, target, None);
     }
     let destination = target_fs_path(stage, target);
     if !owns_source {
@@ -3654,7 +3739,7 @@ fn stage_source_directory(
     }
     fs::create_dir_all(&destination)?;
     if !source.is_dir() {
-        return merge_source_store(stage, source, target);
+        return merge_source_store(stage, source, target, None);
     }
     let source = absolute_path(source);
     let listing = Listing::anew(&source);
@@ -3670,12 +3755,18 @@ fn stage_source_directory(
     stage_standing(loaded, stage, &claims, target, standing)
 }
 
-fn merge_source_store(stage: &Path, source: &Path, target: &[String]) -> Result<()> {
+/// `held` is what that store is known to hold.
+fn merge_source_store(
+    stage: &Path,
+    source: &Path,
+    target: &[String],
+    held: Option<SettingsBytecode>,
+) -> Result<()> {
     let store = service_settings_path(source);
-    if target.is_empty() || !store.is_file() {
+    if target.is_empty() || held.is_none() && !store.is_file() {
         return Ok(());
     }
-    merge_settings_document_at_target(stage, target, &store)
+    merge_settings_document_at_target(stage, target, &store, held)
 }
 
 /// The source root of a project, whose folders are its services.
@@ -3778,7 +3869,9 @@ fn stage_standing(
         let mut names = own.iter().filter_map(|file| file.rsplit('/').next());
         names.any(|own| name.eq_ignore_ascii_case(own))
     };
+    let is_apart = note_stage(|record| record.apart) == Some(true);
     let (mut copied, mut transformed, mut sidecars) = (Vec::new(), Vec::new(), Vec::new());
+    let mut left = Vec::new();
     for file in standing.files {
         let is_project = file.file_name().is_some_and(is_named_so)
             && own.iter().any(|own| claims.key(file, false) == **own);
@@ -3797,6 +3890,7 @@ fn stage_standing(
             transformed.push((file, relative, staged, rule));
         } else {
             if note_stage(|record| record.standing.contains(&staged)) == Some(true) {
+                left.push(staged);
                 continue;
             }
             if let Some(folder) = staged.parent().filter(|folder| !made.contains(*folder)) {
@@ -3805,6 +3899,25 @@ fn stage_standing(
             copied.push((file, staged));
         }
     }
+    if is_apart {
+        let staged = copied.iter().map(|(_, staged)| staged).chain(&left);
+        let others = init_files_beside(staged);
+        copied.retain(|(_, staged)| !others.contains(staged));
+        for staged in left.iter().filter(|staged| others.contains(*staged)) {
+            lent::take_back(staged);
+            if staged.is_file() {
+                fs::remove_file(staged)?;
+            }
+        }
+    }
+    let (counts, data) = match is_apart && !(transformed.is_empty() && sidecars.is_empty()) {
+        true => {
+            let scripts = copied.iter().map(|(_, staged)| staged).chain(&left);
+            let described = sidecars.iter().map(|(_, staged)| staged);
+            count_names(&destination, (&transformed, described), &made, scripts)?
+        }
+        false => Default::default(),
+    };
     drop(sorting);
     let copying = crate::app::profile::span("source files copied");
     create_folders(made)?;
@@ -3817,32 +3930,329 @@ fn stage_standing(
     copied.try_for_each(|(file, staged)| copy_source_file(file, staged))?;
     drop(copying);
     let _describing = crate::app::profile::span("described files staged");
+    let mut places = None;
+    let mut store = None;
+    if counts.values().any(|count| *count > 1)
+        || stands_for_others(stage, (source, target), &data, &mut store)?
+    {
+        let place = counts.keys().next().context("A place is counted")?;
+        let service = &stage_target(stage, place)?[0];
+        merge_source_store(stage, source, target, store.take())?;
+        let below = (!target.is_empty()).then_some(target);
+        places = Some(SharedPlaces::of(stage, service, below, counts)?);
+    }
     for (file, relative, staged, rule) in transformed {
-        let staged = stage_sync_rule(loaded, stage, file, relative, &staged, rule);
+        let staged = stage_sync_rule(loaded, stage, (file, relative, &staged), rule, &mut places);
         staged_unless_gone(file, staged)?;
     }
     for (staged, nested) in folder_projects {
         stage_nested_project_at_target(&nested, stage, &stage_target(stage, &staged)?)?;
     }
-    if target.is_empty() {
-        let mut described = BTreeSet::new();
-        for (_, staged) in &sidecars {
-            described.extend(stage_target(stage, staged)?.into_iter().next());
-        }
-        for service in described.iter().map(|service| stage.join(service)) {
-            if service.is_dir() {
-                refresh_stage_service_settings(&service)?;
+    if places.is_none() {
+        if target.is_empty() {
+            let mut described = BTreeSet::new();
+            for (_, staged) in &sidecars {
+                described.extend(stage_target(stage, staged)?.into_iter().next());
             }
+            for service in described.iter().map(|service| stage.join(service)) {
+                if service.is_dir() {
+                    refresh_stage_service_settings(&service)?;
+                }
+            }
+        } else if !sidecars.is_empty() {
+            refresh_stage_rows_below(stage, target)?;
         }
-    } else if !sidecars.is_empty() {
-        refresh_stage_rows_below(stage, target)?;
+        merge_source_store(stage, source, target, store)?;
     }
-    merge_source_store(stage, source, target)?;
     for (file, staged) in sidecars {
-        let applied = apply_metadata_sidecar(loaded, stage, file, &staged);
+        let applied = apply_metadata_sidecar(loaded, stage, file, &staged, places.as_ref());
         staged_unless_gone(file, applied)?;
     }
     Ok(())
+}
+
+/// The `init` files of folders that have another which is their script.
+fn init_files_beside<'a>(files: impl Iterator<Item = &'a PathBuf>) -> HashSet<PathBuf> {
+    let mut own = HashMap::new();
+    let mut others = HashSet::new();
+    let is_init = |file: &&PathBuf| {
+        let name = file.file_name().and_then(OsStr::to_str);
+        name.is_some_and(|name| name.starts_with("init.")) && is_script_file(file)
+    };
+    for file in files.filter(is_init) {
+        let Some(folder) = file.parent() else {
+            continue;
+        };
+        match own.entry(folder) {
+            Entry::Vacant(first) => drop(first.insert(file)),
+            Entry::Occupied(mut first) => {
+                let naming = super::cached_script_naming(folder);
+                let order = |file| twins::init_order(&naming, file);
+                let other = match order(file) < order(first.get()) {
+                    true => first.insert(file),
+                    false => file,
+                };
+                others.insert(other.clone());
+            }
+        }
+    }
+    others
+}
+
+/// How many files and folders of the stage make an instance at the places that
+/// the data files, and the metadata files with those `described`, say it of,
+/// and at those above them, and which of these are the ones of data files.
+fn count_names<'a>(
+    destination: &Path,
+    (transformed, described): (
+        &[(&PathBuf, &Path, PathBuf, &SyncRule)],
+        impl Iterator<Item = &'a PathBuf>,
+    ),
+    folders: &HashSet<PathBuf>,
+    scripts: impl Iterator<Item = &'a PathBuf>,
+) -> Result<(HashMap<PathBuf, usize>, HashSet<PathBuf>)> {
+    let (mut counts, mut beside, mut data) = (HashMap::new(), HashSet::new(), HashSet::new());
+    for (file, relative, staged, rule) in transformed {
+        if !makes_an_instance(rule) {
+            continue;
+        }
+        let folder = staged.parent().unwrap_or(destination);
+        let name = sync_rule_instance_name(rule, relative, file)?;
+        if name != "init" {
+            let place = folder.join(name);
+            data.insert(place.clone());
+            *counts.entry(place).or_default() += 1;
+        }
+        note_above(&mut counts, destination, folder);
+    }
+    for staged in described {
+        let folder = staged.parent().unwrap_or(destination);
+        let naming = super::cached_script_naming(folder);
+        let stem = (staged.file_name().and_then(OsStr::to_str)).and_then(metadata_sidecar_stem);
+        if let Some(stem) = stem.filter(|stem| *stem != "init") {
+            let place = folder.join(name_of_metadata(stem, &naming));
+            counts.entry(place.clone()).or_default();
+            beside.insert(place);
+        }
+        note_above(&mut counts, destination, folder);
+    }
+    if counts.is_empty() {
+        return Ok((counts, data));
+    }
+    for folder in folders {
+        // A metadata file beside a folder is not the folder's.
+        if let Some(count) = counts.get_mut(folder) {
+            *count += 1 + usize::from(beside.contains(folder));
+        }
+    }
+    let within = (counts.keys())
+        .filter_map(|place| Some(place.parent()?.to_path_buf()))
+        .collect::<HashSet<_>>();
+    for script in scripts {
+        let Some(folder) = script.parent().filter(|folder| within.contains(*folder)) else {
+            continue;
+        };
+        let naming = super::cached_script_naming(folder);
+        let name = (script.file_name().and_then(OsStr::to_str))
+            .and_then(|name| infer_source_script(name, &naming))
+            .and_then(|(_, name, _)| name);
+        if let Some(count) = name.and_then(|name| counts.get_mut(&folder.join(name))) {
+            *count += 1;
+        }
+    }
+    Ok((counts, data))
+}
+
+fn note_above(counts: &mut HashMap<PathBuf, usize>, destination: &Path, folder: &Path) {
+    let above = folder.ancestors();
+    for folder in above.take_while(|folder| *folder != destination) {
+        counts.entry(folder.to_path_buf()).or_default();
+    }
+}
+
+/// Whether one of the `data` files stands where the project has a script or a
+/// folder that lost its files. `store` takes that of `source`, once it is read.
+fn stands_for_others(
+    stage: &Path,
+    (source, target): (&Path, &[String]),
+    data: &HashSet<PathBuf>,
+    store: &mut Option<SettingsBytecode>,
+) -> Result<bool> {
+    let mut services = BTreeSet::new();
+    let mut names = HashMap::<_, Vec<_>>::new();
+    for place in data {
+        let mut way = stage_target(stage, place)?;
+        let (Some(name), above) = (way.pop(), way.pop()) else {
+            continue;
+        };
+        services.insert(way.into_iter().next().or(above.clone()));
+        names.entry(name).or_default().push(above);
+    }
+    let holds = |document: &SettingsBytecode| {
+        (document.instances.iter()).any(|row| {
+            let Some(above) = names.get(&row.name).filter(|_| is_of_files(row)) else {
+                return false;
+            };
+            let parent = row.parent_index.map(|parent| &document.instances[parent]);
+            // The root of the store of a mapped folder may have another name.
+            parent.is_some_and(|parent| {
+                parent.parent_index.is_none() || above.contains(&Some(parent.name.clone()))
+            })
+        })
+    };
+    for service in services.into_iter().flatten() {
+        let settings = service_settings_path(&stage.join(service));
+        if let Some(document) = take_stage_document(&settings)? {
+            let found = holds(&document);
+            keep_stage_document(settings, document)?;
+            if found {
+                return Ok(true);
+            }
+        }
+    }
+    let own = service_settings_path(source);
+    if !names.is_empty() && !target.is_empty() && own.is_file() {
+        *store = Some(read_project_store(&own)?);
+    }
+    Ok(store.as_ref().is_some_and(holds))
+}
+
+/// Whether the instance may be one that a script file or a folder made.
+pub(super) fn is_of_files(row: &SettingsBytecodeInstance) -> bool {
+    row.class_name == "Folder" || is_lua_source_class(&row.class_name)
+}
+
+/// Where the files and folders of a staged folder have their instances, some of
+/// which share a name.
+struct SharedPlaces {
+    counts: HashMap<PathBuf, usize>,
+    /// The target of each folder.
+    folders: HashMap<PathBuf, Vec<String>>,
+    /// Those of the files beside them, by their folder and name.
+    alone: HashMap<PathBuf, Vec<Vec<String>>>,
+}
+
+impl SharedPlaces {
+    /// Gives the files that stand in the stage their rows first, as `below` says.
+    fn of(
+        stage: &Path,
+        service: &str,
+        below: Option<&[String]>,
+        counts: HashMap<PathBuf, usize>,
+    ) -> Result<Self> {
+        let folder = stage.join(service);
+        fs::create_dir_all(&folder)?;
+        let (rows, (made, files)) = stage_rows(&folder, service, below)?;
+        let document = take_service_document(stage, service)?;
+        let mut held = HashMap::<_, usize>::new();
+        for row in &document.instances {
+            *held
+                .entry((row.parent_index, row.name.as_str()))
+                .or_default() += 1;
+        }
+        let mut places = Vec::<(PathBuf, Vec<String>)>::with_capacity(rows.len());
+        let (mut folders, mut alone) = (HashMap::new(), HashMap::<_, Vec<_>>::new());
+        for (at, file) in files.into_iter().enumerate() {
+            let (named, row) = (&made.instances[at], &document.instances[rows[at]]);
+            let (mut place, mut target) = match named.parent_index {
+                Some(above) => places[above].clone(),
+                None => (stage.to_path_buf(), Vec::new()),
+            };
+            place.push(&named.name);
+            let is_shared = held[&(row.parent_index, row.name.as_str())] > 1
+                || counts.get(&place).is_some_and(|count| *count > 1);
+            target.push(match is_shared {
+                true => with_row(&row.name, &row.settings_id),
+                false => row.name.clone(),
+            });
+            let is_own = |file: &PathBuf| file.parent() == place.parent();
+            match file.filter(is_own) {
+                Some(_) => alone.entry(place.clone()).or_default().push(target.clone()),
+                None => drop(folders.insert(place.clone(), target.clone())),
+            }
+            places.push((place, target));
+        }
+        keep_stage_document(service_settings_path(&folder), document)?;
+        Ok(Self {
+            counts,
+            folders,
+            alone,
+        })
+    }
+
+    fn folder(&self, stage: &Path, folder: &Path) -> Result<Vec<String>> {
+        match self.folders.get(folder) {
+            Some(target) => Ok(target.clone()),
+            None => stage_target(stage, folder),
+        }
+    }
+
+    /// Stages the data file at `source` with `work` as an instance of its own.
+    fn stage_data(
+        &mut self,
+        stage: &Path,
+        (folder, name, source): (&Path, String, &Path),
+        is_model: bool,
+        work: impl FnOnce(&[String]) -> Result<()>,
+    ) -> Result<()> {
+        let mut target = self.folder(stage, folder)?;
+        let place = folder.join(&name);
+        let service = (target.first()).map_or_else(|| name.clone(), Clone::clone);
+        let namesakes = |target: &[String]| -> Result<Vec<(String, bool)>> {
+            let document = take_service_document(stage, &service)?;
+            let above = find_document_target_optional(&document, target)?;
+            let rows = document.instances.iter();
+            let rows = rows.filter(|row| row.parent_index == above && row.name == name);
+            let rows = rows
+                .map(|row| (row.settings_id.clone(), is_of_files(row)))
+                .collect();
+            keep_stage_document(service_settings_path(&stage.join(&service)), document)?;
+            Ok(rows)
+        };
+        let before = match target.is_empty() {
+            true => Vec::new(),
+            false => namesakes(&target)?,
+        };
+        let is_shared = self.counts.get(&place).is_some_and(|count| *count > 1)
+            || before.iter().any(|(_, is_of_files)| *is_of_files);
+        if !is_shared {
+            target.push(name);
+            work(&target)?;
+            self.note(place, target, is_model);
+            return Ok(());
+        }
+        let names = names_of(&target).into_iter().chain([name.clone()]);
+        let identity = names.map(|name| format!("{name}[1]")).collect::<Vec<_>>();
+        let mut id = projection_settings_id("instance", &identity.join("."));
+        if before.iter().any(|(held, _)| *held == id) {
+            let file = source.file_name().unwrap_or_default().to_string_lossy();
+            id = projection_settings_id("instance", &format!("{}/{file}", identity.join(".")));
+        }
+        let above = target.clone();
+        target.push(with_row(&name, &id));
+        work(&target)?;
+        // A model brings the id of its own.
+        let own = (namesakes(&above)?.into_iter()).find(|row| !before.contains(row));
+        if let Some((own, _)) = own.filter(|(own, _)| *own != id) {
+            let now = with_row(&name, &own);
+            note_stage(|record| {
+                let made = record
+                    .transforms
+                    .iter_mut()
+                    .filter(|made| made.target == target);
+                made.for_each(|made| made.target[above.len()].clone_from(&now));
+            });
+            target[above.len()] = now;
+        }
+        self.note(place, target, is_model);
+        Ok(())
+    }
+
+    /// Rojo reads no metadata file for a model.
+    fn note(&mut self, place: PathBuf, target: Vec<String>, is_model: bool) {
+        let targets = self.alone.entry(place).or_default();
+        targets.extend(Some(target).filter(|_| !is_model));
+    }
 }
 
 /// Whether the project ignores what stands in a folder: a pattern can say it
@@ -4327,17 +4737,31 @@ pub(super) fn source_owners(loaded: &LoadedProject) -> SourceOwners {
 fn stage_sync_rule(
     loaded: &LoadedProject,
     stage: &Path,
-    source: &Path,
-    relative: &Path,
-    target_file: &Path,
+    (source, relative, target_file): (&Path, &Path, &Path),
     rule: &SyncRule,
+    places: &mut Option<SharedPlaces>,
 ) -> Result<()> {
     if !makes_an_instance(rule) {
         return Ok(());
     }
-    let mut target = stage_target(stage, target_file.parent().unwrap_or(stage))?;
+    let folder = target_file.parent().unwrap_or(stage);
+    let mut target = match places {
+        Some(places) => places.folder(stage, folder)?,
+        None => stage_target(stage, folder)?,
+    };
     let name = sync_rule_instance_name(rule, relative, source)?;
     if name != "init" {
+        if let Some(places) = places {
+            let format = AdapterFormat::parse(&normalize_sync_middleware(&rule.middleware));
+            let is_model = matches!(
+                format,
+                Some(AdapterFormat::ModelJson | AdapterFormat::Rbxm | AdapterFormat::Rbxmx)
+            );
+            let file = (folder, name, source);
+            return places.stage_data(stage, file, is_model, |target| {
+                stage_ruled_file(loaded, stage, target, source, rule, false)
+            });
+        }
         target.push(name);
     }
     if target.is_empty() {
@@ -4427,6 +4851,7 @@ fn apply_metadata_sidecar(
     stage: &Path,
     source: &Path,
     staged_path: &Path,
+    places: Option<&SharedPlaces>,
 ) -> Result<()> {
     let mut metadata = read_metadata_sidecar(source)?;
     // Rojo lets such a file tell the class of a folder alone.
@@ -4444,6 +4869,22 @@ fn apply_metadata_sidecar(
     let target = metadata_sidecar_target(loaded, staged_relative)?;
     if target.is_empty() {
         bail!("{} doesn't identify a Studio instance", source.display());
+    }
+    if let Some(places) = places {
+        let folder = staged_path.parent().unwrap_or(stage);
+        if names_its_folder(source) {
+            return stage_metadata_of(stage, source, &places.folder(stage, folder)?, &metadata);
+        }
+        let place = folder.join(&target[target.len() - 1]);
+        let targets = places.alone.get(&place);
+        if targets.is_none() {
+            note_stage(|record| record.orphans.push(source.to_path_buf()));
+        }
+        for target in targets.into_iter().flatten() {
+            stage_metadata_of(stage, source, target, &metadata)?;
+            metadata.id = None;
+        }
+        return Ok(());
     }
     // It describes the first of the instances with that name.
     let mut ordinals = active_target_ordinals(&target);
@@ -4566,7 +5007,8 @@ pub(super) fn metadata_sidecar_target(
         })
         .collect::<Vec<_>>();
     if stem != "init" {
-        let naming = project_script_naming(&loaded.project);
+        let mut naming = project_script_naming(&loaded.project);
+        naming.apart = loaded.shares_with_rojo();
         target.push(name_of_metadata(stem, &naming));
     }
     if target.is_empty() {
@@ -4581,6 +5023,9 @@ pub(super) fn metadata_sidecar_target(
 /// The name of the instance that a metadata file with this stem describes, in
 /// the folder the file is in.
 fn name_of_metadata(stem: &str, naming: &super::ProjectScriptNaming) -> String {
+    if naming.apart {
+        return stem.to_string();
+    }
     let script = infer_source_script(&format!("{stem}.luau"), naming);
     script
         .and_then(|(_, name, _)| name)
@@ -5044,11 +5489,7 @@ fn override_stage_identity(
 }
 
 /// The rows of the scripts in the folder of a staged service.
-#[derive(Default)]
-pub(super) struct RowsOfFiles {
-    scripts: Vec<(usize, PathBuf)>,
-    has_twins: bool,
-}
+pub(super) type RowsOfFiles = Vec<(usize, PathBuf)>;
 
 /// Gives a staged service rows for the script files no store holds.
 pub(super) fn refresh_stage_service_settings(service_dir: &Path) -> Result<RowsOfFiles> {
@@ -5069,6 +5510,18 @@ fn refresh_stage_rows(
     service: &str,
     below: Option<&[String]>,
 ) -> Result<RowsOfFiles> {
+    let (rows, (_, files)) = stage_rows(service_dir, service, below)?;
+    let scripts = rows.into_iter().zip(files);
+    let scripts = scripts.filter_map(|(row, file)| Some((row, file?)));
+    Ok(scripts.collect())
+}
+
+/// The row of each file and folder in a staged service, `below` a target.
+fn stage_rows(
+    service_dir: &Path,
+    service: &str,
+    below: Option<&[String]>,
+) -> Result<(Vec<usize>, crate::rbx::model::SourceRows)> {
     let _span = crate::app::profile::span("staged script rows");
     join_scripts_with_their_folders()?;
     let made = crate::rbx::model::source_rows(service_dir, service, below)?;
@@ -5078,31 +5531,27 @@ fn refresh_stage_rows(
         instances: Vec::new(),
     });
     let held = document.instances.len();
-    let apart = note_stage(|record| record.apart) == Some(true);
-    let (rows, has_twins) = merge_source_only_document(&mut document, &made, apart);
+    let apart = super::cached_script_naming(service_dir).apart;
+    let rows = merge_source_only_document(&mut document, &made, (apart, is_lending()));
     note_adopted(&document.instances[held..]);
     keep_stage_document(settings_path, document)?;
-    let scripts = rows.into_iter().zip(made.1);
-    let scripts = scripts.filter_map(|(row, file)| Some((row, file?)));
-    Ok(RowsOfFiles {
-        scripts: scripts.collect(),
-        has_twins,
-    })
+    Ok((rows, made))
 }
 
 /// Gives `destination` rows for the files and folders of `generated` that it
-/// lacks. Says which row each has, and whether some share a name, which
-/// `apart` decides about.
+/// lacks. Says which row each has. Those of one name are an instance each where
+/// they are `apart`, and a folder that a file makes a script is one at once
+/// where the copy `lends`: a push has it change in Studio.
 fn merge_source_only_document(
     destination: &mut SettingsBytecode,
     source_rows: &crate::rbx::model::SourceRows,
-    apart: bool,
-) -> (Vec<usize>, bool) {
+    (apart, lends): (bool, bool),
+) -> Vec<usize> {
     let (generated, _) = source_rows;
     let made = settings_children_by_parent(generated);
     if destination.instances.is_empty() {
         destination.instances.clone_from(&generated.instances);
-        return ((0..made.len()).collect(), false);
+        return (0..made.len()).collect();
     }
     let held = settings_children_by_parent(destination);
     let roots = |document: &SettingsBytecode| {
@@ -5112,19 +5561,19 @@ fn merge_source_only_document(
     };
     let (roots_held, roots_made) = (roots(destination), roots(generated));
     let mut ids = None;
-    let mut has_twins = false;
     let mut rows = vec![0; made.len()];
     let mut folders = vec![(None, &roots_held[..], &roots_made[..])];
     while let Some((parent, held_here, made_here)) = folders.pop() {
-        let (found, twins) =
-            rows_of_folder((destination, held_here), (source_rows, made_here), apart);
-        has_twins |= twins;
+        let found = match apart {
+            true => rows_apart(destination, &held, held_here, (source_rows, made_here)),
+            false => rows_by_name((destination, held_here), (generated, made_here)),
+        };
         for (&index, found) in made_here.iter().zip(found) {
             rows[index] = match found {
                 Some(FileRow::Held(row)) => {
                     let (held, made) =
                         (&mut destination.instances[row], &generated.instances[index]);
-                    if apart && held.class_name == "Folder" && is_lua_source_class(&made.class_name)
+                    if lends && held.class_name == "Folder" && is_lua_source_class(&made.class_name)
                     {
                         held.class_name.clone_from(&made.class_name);
                         let own = (made.class_name.clone(), made.properties.clone());
@@ -5157,7 +5606,7 @@ fn merge_source_only_document(
             }
         }
     }
-    (rows, has_twins)
+    rows
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -5169,70 +5618,102 @@ enum FileRow {
 }
 
 /// The rows of the files and folders `made` that stand in one folder, whose
-/// row has the children `held`; none for those that lack one. By name alone,
-/// or `apart`, where each has its own and a script only that of a script, if
-/// it is not that of its folder. Also says whether the two are not the same.
-fn rows_of_folder(
+/// row has the children `held`; none for those that lack one.
+fn rows_by_name(
     (document, held): (&SettingsBytecode, &[usize]),
-    ((generated, files), made): (&crate::rbx::model::SourceRows, &[usize]),
-    apart: bool,
-) -> (Vec<Option<FileRow>>, bool) {
-    let is_script = |row: &SettingsBytecodeInstance| is_lua_source_class(&row.class_name);
-    let key_of = |index: &usize| normalized_child_stem_key(&generated.instances[*index].name);
+    (generated, made): (&SettingsBytecode, &[usize]),
+) -> Vec<Option<FileRow>> {
     let mut by_name = HashMap::with_capacity(held.len());
-    let mut candidates = HashMap::<String, Vec<(usize, bool)>>::with_capacity(held.len());
     for (index, stem, _) in editor_child_stems(document, held) {
-        let stem = normalized_child_stem_key(&stem);
-        let name = normalized_child_stem_key(&sanitize_name(&document.instances[index].name));
-        if name != stem {
-            candidates.entry(name).or_default().push((index, false));
-        }
-        candidates
-            .entry(stem.clone())
-            .or_default()
-            .push((index, true));
-        by_name.insert(stem, FileRow::Held(index));
+        by_name.insert(normalized_child_stem_key(&stem), FileRow::Held(index));
     }
-    let by_name = made.iter().map(|index| match by_name.entry(key_of(index)) {
-        Entry::Occupied(row) => Some(*row.get()),
-        Entry::Vacant(row) => {
-            row.insert(FileRow::OfFile(*index));
-            None
+    let rows = made.iter().map(|index| {
+        let name = normalized_child_stem_key(&generated.instances[*index].name);
+        match by_name.entry(name) {
+            Entry::Occupied(row) => Some(*row.get()),
+            Entry::Vacant(row) => {
+                row.insert(FileRow::OfFile(*index));
+                None
+            }
         }
     });
-    let by_name = by_name.collect::<Vec<_>>();
-    let mut own = vec![None; made.len()];
-    let mut taken = HashSet::new();
-    let scripts_first = [true, false].into_iter().flat_map(|scripts| {
-        let files = made.iter().enumerate();
-        files.filter(move |(_, index)| is_script(&generated.instances[**index]) == scripts)
-    });
-    for (at, index) in scripts_first {
-        let file = &generated.instances[*index];
-        let script = files[*index]
-            .as_ref()
-            .and_then(|file| file.file_name()?.to_str());
-        let is_folder = script.is_none_or(|script| script.starts_with("init."));
-        let found = (candidates.get(&key_of(index)).into_iter().flatten())
-            .map(|(row, by_stem)| (&document.instances[*row], *row, *by_stem))
-            .filter(|(row, index, _)| !taken.contains(index) && (is_script(row) || is_folder))
-            .min_by_key(|(row, _, by_stem)| {
-                let is_other_kind = is_script(row) != is_script(file);
-                let is_other_class = row.class_name != file.class_name;
-                (
-                    is_other_kind,
-                    is_other_class,
-                    !by_stem,
-                    row.name != file.name,
-                )
-            });
-        if let Some((_, row, _)) = found {
-            taken.insert(row);
-            own[at] = Some(FileRow::Held(row));
+    rows.collect()
+}
+
+/// `rows_by_name` where each of the files and folders of one name has its own.
+fn rows_apart(
+    document: &SettingsBytecode,
+    children: &[Vec<usize>],
+    held: &[usize],
+    ((generated, files), made): (&crate::rbx::model::SourceRows, &[usize]),
+) -> Vec<Option<FileRow>> {
+    let mut found = vec![None; made.len()];
+    if held.is_empty() {
+        return found;
+    }
+    let namesakes = twins::namesakes_of(document, held);
+    let mut named = HashMap::<String, Vec<usize>>::with_capacity(made.len());
+    for (at, index) in made.iter().enumerate() {
+        let name = normalized_child_stem_key(&generated.instances[*index].name);
+        named.entry(name).or_default().push(at);
+    }
+    let standing = |at: usize| {
+        let file = files[made[at]].as_ref().and_then(|file| file.file_name());
+        let row = &generated.instances[made[at]];
+        let context = row.properties.get("RunContext").and_then(run_context_name);
+        twins::Standing {
+            form: match file.and_then(OsStr::to_str) {
+                None => twins::Form::Folder,
+                Some(file) if file.starts_with("init.") => twins::Form::InFolder,
+                Some(_) => twins::Form::Alone,
+            },
+            class: row.class_name.clone(),
+            context: source_context(context),
+        }
+    };
+    // Those that a number in the name of the file tells from others.
+    let mut numbered = HashSet::new();
+    for (name, rows) in &namesakes {
+        for (row, stem) in rows {
+            let stem = normalized_child_stem_key(stem);
+            if stem == *name || namesakes.contains_key(&stem) {
+                continue;
+            }
+            let class = &document.instances[*row].class_name;
+            let is_script = is_lua_source_class(class);
+            let is_own = |at: &&usize| {
+                let made = &generated.instances[made[**at]].class_name;
+                found[**at].is_none() && (made == class || !is_script && !is_lua_source_class(made))
+            };
+            if let Some(at) = named.get(&stem).and_then(|files| files.iter().find(is_own)) {
+                found[*at] = Some(FileRow::Held(*row));
+                numbered.insert(*row);
+            }
         }
     }
-    let differ = own != by_name;
-    (if apart { own } else { by_name }, differ)
+    for (name, files) in &named {
+        let rows = namesakes.get(name).into_iter().flatten();
+        let rows = rows.map(|(row, _)| *row);
+        let rows = rows.filter(|row| !numbered.contains(row));
+        let rows = rows.collect::<Vec<_>>();
+        if rows.is_empty() {
+            continue;
+        }
+        let files = files.iter().copied().filter(|at| found[*at].is_none());
+        let files = files.collect::<Vec<_>>();
+        let share_name = rows.len() > 1 || files.len() > 1;
+        let siblings = (rows.iter())
+            .map(|row| Sibling::of(document, *row, children, None, share_name))
+            .collect::<Vec<_>>();
+        let standing = files.iter().map(|at| standing(*at)).collect::<Vec<_>>();
+        for (at, row) in files
+            .into_iter()
+            .zip(twins::pair(&siblings, &standing, true))
+        {
+            found[at] = row.map(|row| FileRow::Held(rows[row]));
+        }
+    }
+    found
 }
 
 pub(super) fn file_target_destination(
