@@ -4370,6 +4370,42 @@ fn a_reference_of_an_older_store_leads_to_its_target() -> Result<()> {
     Ok(())
 }
 
+/// Git brought the store with the reference back from before Studio renamed the
+/// target, and a file that was not sent yet stands in a folder of the old name.
+#[test]
+fn a_reference_of_an_older_store_leads_to_no_other_of_the_old_name() -> Result<()> {
+    for commands in [&["lon"][..], &["ps", "pl"], &["ps", "lon"]] {
+        for pull in ["pl", "pl ReplicatedStorage"] {
+            let what = format!("{commands:?}, {pull}");
+            let fixture = day_fixture()?;
+            let below = [
+                ("kit", "Kit", "Folder", "root"),
+                ("tool", "Tool", "ModuleScript", "kit"),
+                ("link", "Link", "ObjectValue", "root2"),
+            ];
+            let mut day = day_of(&fixture, &below)?;
+            (day.studio.borrow_mut().nodes.get_mut("link").unwrap()).value = Some("kit".into());
+            day.run("lon")?;
+            let store = day.root.join(&day.scopes["ServerStorage"][0]);
+            let older = fs::read(&store)?;
+            let new = day.root.join("src/ReplicatedStorage/Kit/New.luau");
+            fs::write(&new, "return 'new'\n")?;
+            (day.studio.borrow_mut().nodes.get_mut("kit").unwrap()).name = "Box".into();
+            day.run(pull)?;
+            assert!(new.is_file(), "{what}");
+            fs::write(&store, older)?;
+            for command in commands {
+                day.run(command)?;
+            }
+            let path = path_of_reference(&day, "Link")?;
+            assert_eq!(path, ["ReplicatedStorage", "Box"], "{what}");
+            let value = day.studio.borrow().nodes["link"].value.clone();
+            assert_eq!(value.as_deref(), Some("kit"), "{what}");
+        }
+    }
+    Ok(())
+}
+
 /// A pull of one service writes the name that the target of a reference has in
 /// Studio, and a push of the files gives the target its older name again.
 #[test]
