@@ -10821,6 +10821,12 @@ pub(crate) struct NamedOtherwise {
     pub(crate) others: Vec<Option<Value>>,
 }
 
+impl NamedOtherwise {
+    pub(crate) fn at(&self) -> (String, String) {
+        (self.settings_id.clone(), self.property.clone())
+    }
+}
+
 fn reference_path(value: &Value) -> Option<[Option<&Value>; 2]> {
     let reference = value.as_object()?;
     (reference.get("_type")? == "Ref")

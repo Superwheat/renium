@@ -1963,6 +1963,8 @@ pub(crate) fn pull_baseline<'a>(
         }
         match plan_scoped_pull(context, bridge, &mut held, (None, None), state) {
             Ok(Some(mut scoped)) => {
+                let root = Path::new(&context.root);
+                scoped.moved.referred_in_unsent(root, &unsent)?;
                 scoped.edited = services_of(context, &unsent);
                 scoped.unsent = unsent;
                 return Ok(Some(PullBaseline::Scoped(Box::new(scoped))));
