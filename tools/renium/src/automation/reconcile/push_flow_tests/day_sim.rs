@@ -767,7 +767,8 @@ fn take_push(
         let target = known.or(named).or_else(there).unwrap_or(own);
         // One that the push sent names the service its target stands in.
         let sent = id.split_once('~').filter(|_| known != Some(id));
-        let stands = sent.is_some_and(|(_, service)| placed.service_of(target) == Some(service));
+        let stands = sent.is_some_and(|(_, service)| placed.service_of(target) == Some(service))
+            || value_of.starts_with('/') && there() == Some(target);
         let target =
             (found_by_place.get(target).filter(|_| !stands)).map_or(target, String::as_str);
         // The plugin leaves a reference as it is where its new target is missing.
@@ -8349,11 +8350,11 @@ fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
 /// place, so nothing but where they stand tells them apart.
 #[test]
 fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
-    const FAILED: [u64; 24] = [
+    const FAILED: [u64; 25] = [
         1910000418, 1900000536, 1680000480, 1670000253, 1660000451, 1660000052, 1660000181,
         1660000207, 1660000426, 1650000294, 1630000179, 1620000059, 1620000062, 1610000203,
         8600000457, 8600002152, 1540000567, 1540000163, 1550000351, 1560000067, 1560000534,
-        1560000671, 1550001706, 1800070056,
+        1560000671, 1550001706, 1800070056, 1800090007,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, true, false], log).map_err(|error| told(&error))
