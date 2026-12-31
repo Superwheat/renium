@@ -380,8 +380,19 @@ enum Ready {
     },
 }
 
+/// The folder Headless Studio installs itself into.
+fn installed() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let folder = Path::new(&std::env::var_os("LOCALAPPDATA")?).join("Programs/Headless Studio");
+    #[cfg(target_os = "linux")]
+    let folder = super::renium::data()?.with_file_name("headless-studio");
+    #[cfg(target_os = "macos")]
+    let folder = Path::new(&std::env::var_os("HOME")?).join(".headless-studio");
+    Some(folder)
+}
+
 /// The program: the one the setting `studioHeadlessProgram` names, else the one
-/// beside this Renium, else that of Renium Studio.
+/// beside this Renium, else the installed one, else that of Renium Studio.
 pub(crate) fn program() -> Result<PathBuf> {
     if let Some(program) = crate::project::config::user_headless_program()? {
         ensure!(
@@ -394,12 +405,14 @@ pub(crate) fn program() -> Result<PathBuf> {
     let own = crate::system::files::resolved_current_executable()?;
     let folder = own.parent().context("Renium's own folder is unknown")?;
     ["", "renium-engine", "renium-engine/bin"]
+        .map(|within| folder.join(within))
         .into_iter()
-        .map(|within| folder.join(within).join(PROGRAM))
+        .chain(installed())
+        .map(|folder| folder.join(PROGRAM))
         .find(|program| program.is_file())
         .or_else(|| super::renium::installed(PROGRAM))
         .context(
-            "Studio without a window comes with Renium Studio, which is not installed here. Where its program lies elsewhere, name it with `rbx cfg set studioHeadlessProgram PATH`",
+            "Headless Studio is not installed here. https://github.com/Superwheat/headless-studio has it; where its program lies elsewhere, name it with `rbx cfg set studioHeadlessProgram PATH`",
         )
 }
 
