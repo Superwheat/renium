@@ -183,16 +183,17 @@ fn script_files(naming: &ProjectScriptNaming, stem: &str) -> Vec<(PathBuf, Stand
     ];
     let mut seen = HashSet::new();
     let suffixes = suffixes.into_iter().filter(|suffix| seen.insert(*suffix));
-    let mut endings = Vec::new();
-    for suffix in suffixes {
-        for extension in extensions(naming) {
-            endings.push(format!("{suffix}.{extension}"));
-        }
-    }
-    // A folder lists `Shop.lua` before `Shop.luau`, but `init.luau` is its
-    // script before `init.lua` is.
-    let alone = endings.iter().rev().map(|ending| (Form::Alone, ending));
-    let in_folder = endings.iter().map(|ending| (Form::InFolder, ending));
+    let of_suffix = |suffix: &String| {
+        let endings = extensions(naming).iter();
+        let endings = endings.map(|extension| format!("{suffix}.{extension}"));
+        endings.collect::<Vec<_>>()
+    };
+    let endings = suffixes.map(of_suffix).collect::<Vec<_>>();
+    // `Shop.luau` goes before `Shop.lua`, as `luau_first` has it.
+    let alone = endings.iter().rev().flatten();
+    let alone = alone.map(|ending| (Form::Alone, ending));
+    let in_folder = endings.iter().flatten();
+    let in_folder = in_folder.map(|ending| (Form::InFolder, ending));
     let mut files = Vec::new();
     for (form, ending) in alone.chain(in_folder) {
         let name = match form {
@@ -222,6 +223,19 @@ fn script_files(naming: &ProjectScriptNaming, stem: &str) -> Vec<(PathBuf, Stand
         }
     }
     files
+}
+
+/// Puts `Shop.luau` before `Shop.lua` in `files`, which are in the order of
+/// their names. Of two scripts alike the first has the first file (`pair`), and
+/// one of which there was no other yet has `Shop.luau`.
+pub(crate) fn luau_first<T>(files: &mut [T], place: impl Fn(&T) -> &Path) {
+    for at in 1..files.len() {
+        let (one, other) = (place(&files[at - 1]), place(&files[at]));
+        let is = |file: &Path, extension| file.extension().is_some_and(|own| own == extension);
+        if is(one, "lua") && is(other, "luau") && one.with_extension("luau") == other {
+            files.swap(at - 1, at);
+        }
+    }
 }
 
 /// Which of the `init` files of a folder is its script: the first of them.
@@ -664,6 +678,14 @@ mod tests {
     /// and `*` where scripts are among these. One without a file of its name
     /// gets a free one, or a number.
     #[test]
+    fn a_luau_file_goes_before_a_lua_file_of_its_name() {
+        let mut files = ["T.client.lua", "T.client.luau", "T.lua", "T.luau", "Ts.lua"];
+        luau_first(&mut files, |file| Path::new(file));
+        let wanted = ["T.client.luau", "T.client.lua", "T.luau", "T.lua", "Ts.lua"];
+        assert_eq!(files, wanted);
+    }
+
+    #[test]
     fn instances_of_one_name_find_their_files() {
         type Case<'a> = (&'a [(&'a str, &'a str)], &'a [&'a str]);
         let cases: [Case; 8] = [
@@ -679,7 +701,7 @@ mod tests {
                 &["T.luau", "T/In.luau"],
             ),
             (
-                &[("ModuleScript", "T.lua"), ("ModuleScript", "T.luau")],
+                &[("ModuleScript", "T.luau"), ("ModuleScript", "T.lua")],
                 &["T.luau", "T.lua"],
             ),
             (

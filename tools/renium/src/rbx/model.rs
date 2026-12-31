@@ -1411,6 +1411,7 @@ fn append_source_only_children(
         }
     };
     entries.sort_by_cached_key(|entry| entry.name.to_string_lossy().to_ascii_lowercase());
+    twins::luau_first(&mut entries, |entry| &entry.path);
     for entry in entries {
         let path = entry.path.as_path();
         check_utf8_name(path)?;
