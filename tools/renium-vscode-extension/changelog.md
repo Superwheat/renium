@@ -37,6 +37,7 @@
 - `rbx play -s` and `rbx test` no longer give up on a start while the computer is overloaded and Studio still loads the test. They wait up to 4 minutes then, instead of 60 to 90 seconds.
 - **A Studio without a window title no longer blocks other projects.** While one was open, for example Roblox's own Studio without a window, every `rbx` command in every other project with a local place failed with "Could not read Studio's window name". Such a Studio now only counts where it can have the project's place open.
 - When a folder with an `init` file was deleted or moved away as a whole, an empty Folder of its name stayed in Studio. It goes with its scripts now, unless it holds something in Studio that is in no file.
+- **Folder with only an `init` file moved into another folder:** Live Sync moved the file on into a new folder of the same name again and again (`Kept/Shop/Shop/Shop/init.luau`) and Studio never got the move. The file stays where you put it now, and Studio follows.
 - When Renium was killed in the middle of a push, `rbx lon` and each push failed for two minutes with "Another editor transaction is already active". The next command now takes that push back at once.
 - The message about a daemon that does not answer named the waiting command itself as what keeps it busy.
 - When Studio stands still for over a second, the background process's log names only commands that were at work then (`open=`). It named the one that waits for changes nearly every time, also when the game itself or the start of a test held Studio up.
