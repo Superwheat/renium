@@ -348,6 +348,27 @@ do
 		emitted[#emitted].kind == "heartbeat_stall" and emitted[#emitted].source == "request:getStudioChangeState",
 		"expected heartbeat stall attributed to active request span"
 	)
+	-- A request that only waits is not what held Studio up.
+	tok = wd.pushSpan("request", "getStudioChangeState")
+	wd.setWaiting(true)
+	now += 0.1
+	beatCb()
+	now += 1.5
+	beatCb()
+	assert(emitted[#emitted].source == "none" and emitted[#emitted].activeSpans[1].waits == true)
+	local busy = wd.pushSpan("request", "startStopPlay")
+	wd.setWaiting(false)
+	wd.popSpan(busy)
+	now += 1.5
+	beatCb()
+	assert(emitted[#emitted].source == "request:getStudioChangeState")
+	wd.popSpan(tok)
+	now += 1.5
+	beatCb()
+	local count = #emitted
+	now += 1.5
+	beatCb()
+	assert(#emitted == count, "a stall with nothing of Renium open stays out of the log")
 	local report = wd.getReport()
 	assert(report.incidentCount == #emitted and #report.activeSpans == 0)
 	stopBeat()

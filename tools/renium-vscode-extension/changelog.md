@@ -35,6 +35,7 @@
 ### Fixes
 
 - The message about a daemon that does not answer named the waiting command itself as what keeps it busy.
+- When Studio stands still for over a second, the background process's log names only commands that were at work then (`open=`). It named the one that waits for changes nearly every time, also when the game itself or the start of a test held Studio up.
 - On a processor with two halves, a measurement keeps to the half with more cache again. The player window of a test that had ended could still count as being measured there, and the next one was then measured on the other half. A chunk that times frames with a long `--lifetime` also lets go of the processors as soon as the test is stopped.
 - `rbx perf changing` names the lamps by the rule the engine follows. Before, it named all within 130 studs.
 - A folder that was renamed both on disk and in Studio while its `instances` file was missing came out twice after `rbx pl`. It stays one now, and the next push or Live Sync asks which name to keep.

@@ -2124,6 +2124,12 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			or type(config.hasLiveSyncLockNews) == "function" and config.hasLiveSyncLockNews()
 	end
 
+	local function setWaiting(waits: boolean)
+		if config.watchdog ~= nil then
+			config.watchdog.setWaiting(waits)
+		end
+	end
+
 	local function waitForDirtyServices(services: { string }, waitSeconds: number?, leaseId: string?): (boolean, boolean)
 		local duration = tonumber(waitSeconds) or 0
 		if duration <= 0 then
@@ -2167,6 +2173,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 		end)
 
+		setWaiting(true)
 		while
 			state.started
 			and state.waitGeneration == waitGeneration
@@ -2177,6 +2184,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		do
 			wakeEvent.Event:Wait()
 		end
+		setWaiting(false)
 
 		done = true
 		leasedWaits[wakeEvent] = nil

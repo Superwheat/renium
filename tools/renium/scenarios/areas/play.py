@@ -823,10 +823,11 @@ def text_results_are_short(ctx: Context):
     # The daemon counts a chunk's shape for as long as it runs, so each run of this row sends its own.
     counter = f"n{os.getpid()}x{int(time.time())}"
     chunk = f"local {counter} = 0\nfor _, child in workspace:GetChildren() do\n    if child:IsA('BasePart') and child.Position.Y > %d and child.Name ~= '%s' then\n        {counter} += 1\n    end\nend\nlocal lines = {{}}\nfor i = 1, %d do lines[i] = ('line %%d of a long listing'):format(i) end\nreturn {{count = {counter}, total = #workspace:GetChildren(), gravity = workspace.Gravity, lines = lines}}"
-    runs = [text(chunk % (index, f"N{index}", 900 if index == 3 else 2)).splitlines() for index in range(1, 5)]
-    hints = [any(line.startswith("hint: this chunk has now been sent") for line in run) for run in runs]
-    ctx.expect(hints == [False, False, True, False], f"resent chunk hints: {hints}")
-    ctx.expect(any(line.startswith("... (") for line in runs[2]) and runs[2][-1].endswith("`rbx l -f FILE -a VALUE`"), f"the hint follows a cut result: {runs[2][-2:]}")
+    runs = [ctx.rbx("l", "--edit", chunk % (index, f"N{index}", 900 if index == 3 else 2), json_mode=False, timeout=60) for index in range(1, 5)]
+    hints = [[line for line in run.stderr.splitlines() if line.startswith("hint: this chunk has now been sent")] for run in runs]
+    ctx.expect([len(hint) for hint in hints] == [0, 0, 1, 0] and hints[2][0].endswith("`rbx l -f FILE -a VALUE`"), f"resent chunk hints: {hints}")
+    shown = runs[2].stdout.splitlines()
+    ctx.expect(any(line.startswith("... (") for line in shown) and not any("hint:" in line for line in shown), f"a cut result holds no hint: {shown[-2:]}")
 
 
 def captured_output(ctx: Context):
