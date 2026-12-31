@@ -24,8 +24,8 @@ rbx l -f probe.luau -a "Car 2" -a 5                    # a file and its argument
 
 Return values and tables as they are (one expression needs no `return`), without `print`, `tostring`, `string.format` or `JSONEncode`. Return the answer, such as a count or the three worst, not the data to find it in.
 
-- Numbers print with 3 decimals. `--output-mode json` gives them exactly, with types.
-- An answer that is too long is cut: past 12,000 characters the start and the end print, with the file that has all of it. `rbx l --read-output FILE --grep TEXT` (or `--offset N`) reads that file, `-o FILE` writes the whole result to a file of yours.
+- Numbers print with 3 decimals. `--output-mode json` gives them exactly, with types. The last line on stdout is always the result: `note:` and `hint:` lines come before it, on stderr.
+- An answer that is too long is cut: past 12,000 characters the start and the end print, with the file that has all of it. `rbx l --read-output FILE --grep TEXT` (or `--offset N`) reads that file, `-o FILE` writes the whole result to a file of yours, for a program to read: a returned string as it is, anything else as one line of JSON (numbers in full with `--output-mode json`). What the code printed is only in the answer.
 - When one of several returned values raises an error the others still come back, and the run counts as failed.
 
 ## Names every chunk has

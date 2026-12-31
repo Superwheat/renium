@@ -120,6 +120,7 @@ pub(crate) fn take_inline_luau(args: &mut ExecuteLuauArgs) -> Result<()> {
     }
     if args.code.as_deref() == Some("-") || args.file.as_deref() == Some(Path::new("-")) {
         let code = crate::app::context::read_stdin_to_string()?;
+        crate::app::answers::reads(&code);
         args.code = Some(code.trim_start_matches('\u{feff}').to_string());
         args.file = None;
     }
@@ -197,9 +198,6 @@ pub(crate) fn execute_luau_command(mut args: ExecuteLuauArgs) -> Result<()> {
     let mut parameters = luau_command_parameters(&args, timeout);
     parameters[presence::OPENS_STUDIO] = json!(true);
     let compact = crate::app::output::compact_text_output();
-    if args.out.is_some() && !compact {
-        bail!("--out writes the text form of a result and does not combine with --output-mode");
-    }
     let text = args.runner.detach.is_none() && args.runner.collect.is_none() && compact;
     let watched = args.watched.as_deref();
     let watched = watched
@@ -213,10 +211,15 @@ pub(crate) fn execute_luau_command(mut args: ExecuteLuauArgs) -> Result<()> {
             let server = watched.iter().flatten().map(watched_value::line);
             let server = server.collect::<Vec<_>>();
             let shown = shown_luau_text(&error, &server, save_luau_overflow);
+            let ends = shown.lines().count() > 1 && crate::app::output::ends_in_a_script();
             crate::app::output::write_stderr(format_args!("error: {shown}"));
             // A child a script removed, or one not replicated, is still saved.
             if let Some(holds) = crate::bytecode::saved_children_line(&error) {
                 crate::app::output::write_stderr(format_args!("{holds}"));
+            }
+            // A script often keeps the last line alone.
+            if ends && let Some(first) = error.lines().next() {
+                crate::app::output::write_stderr(format_args!("error: {first}"));
             }
             return Err(ReportedFailure.into());
         }
@@ -262,18 +265,34 @@ pub(crate) fn execute_luau_command(mut args: ExecuteLuauArgs) -> Result<()> {
         }
     }
     if text {
-        return print_luau_text(
-            &luau_body(&result),
-            &luau_trailer(&result),
-            args.out.as_deref(),
-        );
+        for note in luau_notes(&result) {
+            crate::app::output::write_stderr(format_args!("{note}"));
+        }
+        let server = result.get("server").map(watched_value::line);
+        let (printed, body) = match &args.out {
+            Some(_) => luau_file(&result),
+            None => (Vec::new(), luau_body(&result)),
+        };
+        return print_luau_text(&printed, &body, server.as_slice(), args.out.as_deref());
+    }
+    if let Some(out) = args.out.as_deref().filter(|_| !compact) {
+        let kept = match args.runner.collect {
+            Some(_) => result.clone(),
+            None => exact_values(
+                result
+                    .as_object_mut()
+                    .and_then(|told| told.remove("results")),
+            ),
+        };
+        write_luau_file(out, &kept.to_string())?;
+        result["written"] = json!(out);
     }
     if compact && args.runner.collect.is_some() {
         let short = result_text::compact_value(&result);
         // A runner's state is the caller's own data, often a long log: one
         // that passes the limit prints as lines, so the cut falls between two.
         if args.out.is_some() || short.to_string().chars().count() > LUAU_TEXT_LIMIT {
-            return print_luau_text(&collected_text(&result), &[], args.out.as_deref());
+            return print_luau_text(&[], &collected_text(&result), &[], args.out.as_deref());
         }
         return print_json_output(&short, false);
     }
@@ -303,8 +322,34 @@ fn luau_command_parameters(args: &ExecuteLuauArgs, timeout: f64) -> Value {
     })
 }
 
-/// What a plain `rbx l` or `rbx lc` run prints in text mode before its
-/// closing lines: the lines the code printed as `[level] message`, then each
+/// What `--out FILE` writes: a returned string as it is and any other value as
+/// one line of JSON, however long it is, for a program to read. The lines the
+/// code printed come beside it, unless it returned nothing.
+fn luau_file(result: &Value) -> (Vec<String>, String) {
+    let values = result["results"].as_array().map_or(&[][..], Vec::as_slice);
+    if values.is_empty() {
+        return (Vec::new(), luau_body(result));
+    }
+    let printed = result["output"].as_array().into_iter().flatten();
+    let values = values.iter().map(|value| match value {
+        Value::String(text) => text.clone(),
+        value => result_text::value_text(value, false),
+    });
+    (
+        printed.map(console::console_entry_line).collect(),
+        values.collect::<Vec<_>>().join("\n"),
+    )
+}
+
+/// The one value a run returned, or the list of several.
+fn exact_values(results: Option<Value>) -> Value {
+    match results {
+        Some(Value::Array(mut values)) if values.len() == 1 => values.remove(0),
+        results => results.unwrap_or_default(),
+    }
+}
+
+/// What a plain `rbx l` or `rbx lc` run prints in text mode: the lines the code printed as `[level] message`, then each
 /// returned value (`result_text::value_text`), or `ok` when it returned
 /// nothing. Where the run landed and how it persists stay in json mode.
 fn luau_body(result: &Value) -> String {
@@ -332,11 +377,11 @@ fn luau_body(result: &Value) -> String {
     lines.join("\n")
 }
 
-/// The closing lines of a plain run: its `note`, whatever else the result
+/// What there is to say about a plain run: its `note`, whatever else the result
 /// carries for the reader to act on (`syncReview`, `listeners`) as one more
 /// `note:` line, and the daemon's advice on spending fewer tokens as a `hint:`
-/// line. They are printed after a cut, so a long result does not lose them.
-fn luau_trailer(result: &Value) -> Vec<String> {
+/// line. They go to stderr before the result, whose last line stays the last.
+fn luau_notes(result: &Value) -> Vec<String> {
     let notes = result
         .as_object()
         .into_iter()
@@ -358,7 +403,6 @@ fn luau_trailer(result: &Value) -> Vec<String> {
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect::<Map<String, Value>>();
     let mut lines = Vec::new();
-    lines.extend(result.get("server").map(watched_value::line));
     if let Some(note) = result["note"].as_str() {
         lines.push(format!("note: {note}"));
     }
@@ -534,20 +578,43 @@ pub(crate) fn play_model(parameters: &Value, bridge: &BridgeServer) -> Result<Va
     Ok(json!({ "ok": true, "output": output, "instances": held.instance_count() - 1 }))
 }
 
+pub(crate) fn written_line(body: &str, out: &Path) -> String {
+    format!(
+        "{} lines ({} characters) written to {}",
+        body.lines().count(),
+        body.chars().count(),
+        out.display()
+    )
+}
+
+fn write_luau_file(out: &Path, body: &str) -> Result<()> {
+    crate::app::answers::writes(out, body);
+    fs::write(out, format!("{body}\n"))
+        .with_context(|| format!("Failed to write {}", out.display()))
+}
+
 /// Prints a run's text. With `--out FILE` the body goes to the file and one
-/// line says so; otherwise a body past the limit is cut and kept whole in the
-/// project's cache, so one oversized return does not fill a reader's context.
-fn print_luau_text(body: &str, trailer: &[String], out: Option<&Path>) -> Result<()> {
+/// line says so, after what the code `printed`; otherwise a body past the limit
+/// is cut and kept whole in the project's cache, so one oversized return does
+/// not fill a reader's context.
+fn print_luau_text(
+    printed: &[String],
+    body: &str,
+    trailer: &[String],
+    out: Option<&Path>,
+) -> Result<()> {
     let text = match out {
         Some(out) => {
-            fs::write(out, format!("{body}\n"))
-                .with_context(|| format!("Failed to write {}", out.display()))?;
-            let mut lines = vec![format!(
-                "{} lines ({} characters) written to {}",
-                body.lines().count(),
-                body.chars().count(),
-                out.display()
-            )];
+            write_luau_file(out, body)?;
+            let mut lines = Vec::new();
+            if !printed.is_empty() {
+                lines.push(shown_luau_text(
+                    &printed.join("\n"),
+                    &[],
+                    save_luau_overflow,
+                ));
+            }
+            lines.push(written_line(body, out));
             lines.extend(trailer.iter().cloned());
             lines.join("\n")
         }
@@ -6914,7 +6981,7 @@ pub(crate) fn pass_time(bridge: &BridgeServer, seconds: f64) -> f64 {
     let Some(play) = bridge.play_runtime_for_selector(BridgeTarget::Main, None) else {
         return 0.0;
     };
-    let lane = format!("{play}/wait");
+    let lane = crate::studio::bridge::waits_gate(&play);
     let clock = TestClock::start();
     loop {
         let left = seconds - clock.seconds();
@@ -7028,7 +7095,7 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
     };
     let mut first = true;
     let mut watch = pushed::Watch::default();
-    let lane = play.map(|runtime| format!("{runtime}/wait"));
+    let lane = play.map(|runtime| crate::studio::bridge::waits_gate(&runtime));
     let mut near_module = None;
     let parts = (!on_screen).then(|| wait_parts::ConditionParts::read(&body));
     let parts = parts.flatten();
@@ -10778,9 +10845,30 @@ mod compact_result_tests {
     }
 
     #[test]
+    fn a_file_holds_what_was_returned_in_one_form() {
+        let long = "a line that is long enough to be printed on its own, as text ".repeat(3);
+        let returned = json!({ "times": { "1": 0.25 }, "said": [long, long] });
+        let result =
+            json!({ "output": [{ "type": "print", "message": "hi" }], "results": [returned] });
+        assert!(luau_body(&result).contains("said:\n"));
+        let (printed, text) = luau_file(&result);
+        assert_eq!(printed, ["[print] hi"]);
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), returned);
+        let written = |results: Value| luau_file(&json!({ "results": results })).1;
+        assert_eq!(written(json!(["{\"a\": 1}\nnil"])), "{\"a\": 1}\nnil");
+        assert_eq!(
+            written(json!([[{ "a": 1 }, { "a": 2 }], null])),
+            "[{\"a\":1},{\"a\":2}]\nnil"
+        );
+        assert_eq!(written(json!([])), "ok");
+        assert_eq!(exact_values(Some(json!([[1]]))), json!([1]));
+        assert_eq!(exact_values(Some(json!([1, 2]))), json!([1, 2]));
+    }
+
+    #[test]
     fn a_held_studio_warning_comes_without_its_measurements() {
         assert_eq!(
-            luau_trailer(&json!({
+            luau_notes(&json!({
                 "ok": true, "context": "server", "warning": "Chunk held Studio for 2.10s",
                 "watchdog": {"longestSliceSeconds": 2.1, "autoYields": 0},
             })),
@@ -10870,7 +10958,7 @@ mod compact_result_tests {
             ),
         ] {
             let watched = json!({"before": before, "after": after});
-            assert_eq!(luau_trailer(&json!({"server": watched})), [line]);
+            assert_eq!(watched_value::line(&watched), line);
         }
     }
 

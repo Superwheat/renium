@@ -1136,6 +1136,14 @@ pub(crate) struct EditGateGuard<'a> {
     _runtime: Option<RuntimeGateGuard<'a>>,
 }
 
+/// A chunk that has run for so long in Play has others run beside it.
+const RUNS_LONG: Duration = Duration::from_secs(1);
+
+/// The gate of the waits of a Play runtime, which take turns.
+pub(crate) fn waits_gate(runtime_id: &str) -> String {
+    format!("{runtime_id}/wait")
+}
+
 /// The gate of the project at `root`. Requests that work on its files follow
 /// each other also where two Studios have it open, or none.
 fn project_gate(root: &str) -> String {
@@ -1851,6 +1859,30 @@ impl BridgeServer {
         lease: Option<&BridgeRequestLease>,
         limit: Option<Duration>,
     ) -> Result<Option<RuntimeGateGuard<'_>>> {
+        self.acquire_gate(runtime_id, None, (operation, lease), limit)
+    }
+
+    /// The gate of a Play runtime. Where a chunk has run there for a while, a
+    /// request that is let `beside` it takes the turn of the waits instead, and
+    /// with it the runtime's second connection.
+    pub(crate) fn acquire_play_gate(
+        &self,
+        runtime_id: &str,
+        beside: bool,
+        operation: &'static str,
+        lease: Option<&BridgeRequestLease>,
+    ) -> Result<Option<RuntimeGateGuard<'_>>> {
+        let lane = beside.then(|| waits_gate(runtime_id));
+        self.acquire_gate(runtime_id, lane.as_deref(), (operation, lease), None)
+    }
+
+    fn acquire_gate(
+        &self,
+        runtime_id: &str,
+        lane: Option<&str>,
+        (operation, lease): (&'static str, Option<&BridgeRequestLease>),
+        limit: Option<Duration>,
+    ) -> Result<Option<RuntimeGateGuard<'_>>> {
         let deadline = limit.map(|limit| Instant::now() + limit);
         let mut note = WaitNote::new();
         loop {
@@ -1858,6 +1890,13 @@ impl BridgeServer {
                 lease.ensure_active()?;
             }
             if let Some(guard) = self.try_acquire_runtime_gate(runtime_id, operation) {
+                return Ok(Some(guard));
+            }
+            if let Some(lane) = lane
+                && (self.runtime_gate_holder(runtime_id))
+                    .is_some_and(|(holder, age)| holder == "luau" && age >= RUNS_LONG)
+                && let Some(guard) = self.try_acquire_runtime_gate(lane, operation)
+            {
                 return Ok(Some(guard));
             }
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {

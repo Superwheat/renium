@@ -506,6 +506,9 @@ pub(crate) struct Caller {
     /// Whether it is an agent's, which waits while Studio is another's.
     #[serde(default)]
     pub(crate) is_agent: bool,
+    /// Whether it is a step of a call to the MCP server.
+    #[serde(default)]
+    pub(crate) is_step: bool,
 }
 
 static COMMAND_LINE: Mutex<String> = Mutex::new(String::new());
@@ -565,6 +568,7 @@ fn this_caller() -> Caller {
         copy: crate::project::copies::here()
             .map_or_else(String::new, |copy| copy.root.display().to_string()),
         is_agent: crate::project::workflows::an_agent_runs_this(),
+        is_step: crate::is_a_step(),
     }
 }
 

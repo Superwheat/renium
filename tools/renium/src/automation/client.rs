@@ -306,7 +306,10 @@ pub(crate) fn unanswered(operation: u16, waited: Duration, error: anyhow::Error)
         &error,
         &[io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock],
     ) {
-        return daemon_busy_error(waited);
+        return daemon_busy_error(
+            waited,
+            super::opcode_by_id(operation).map_or("", |it| it.name),
+        );
     }
     if was_cut_off(&error) {
         // One that started since is another one, and the one that was asked ended.
@@ -336,8 +339,8 @@ fn cut_off_message(operation: u16, runs: bool) -> String {
 }
 
 /// The error for a command the daemon did not answer within `waited`, naming
-/// what the daemon reports it is serving.
-pub(crate) fn daemon_busy_error(waited: Duration) -> anyhow::Error {
+/// what the daemon reports it is serving beside the command's own `operation`.
+pub(crate) fn daemon_busy_error(waited: Duration, operation: &str) -> anyhow::Error {
     let daemon = running_daemon();
     let active = daemon
         .as_ref()
@@ -345,17 +348,36 @@ pub(crate) fn daemon_busy_error(waited: Duration) -> anyhow::Error {
     let overload = crate::studio::bridge::overload();
     anyhow::anyhow!(daemon_busy_message(
         waited,
-        active.map(Vec::as_slice),
+        active.map(|active| others(active, operation, waited)),
         overload
     ))
 }
 
+/// The `active` requests without the one that has `waited` itself.
+fn others(
+    active: &[serde_json::Value],
+    operation: &str,
+    waited: Duration,
+) -> Vec<serde_json::Value> {
+    let mut others = active.to_vec();
+    let own = (others.iter().enumerate())
+        .filter(|(_, entry)| entry["op"] == operation)
+        .min_by_key(|(_, entry)| {
+            (entry["seconds"].as_u64().unwrap_or_default()).abs_diff(waited.as_secs())
+        })
+        .map(|(at, _)| at);
+    if let Some(own) = own {
+        others.remove(own);
+    }
+    others
+}
+
 fn daemon_busy_message(
     waited: Duration,
-    active: Option<&[serde_json::Value]>,
+    active: Option<Vec<serde_json::Value>>,
     overload: Option<String>,
 ) -> String {
-    let state = match (active.map(serving), overload) {
+    let state = match (active.as_deref().map(serving), overload) {
         (Some(serving), _) if !serving.is_empty() => format!(
             "It is busy with {serving}: run the command again when that is done, which `rbx dm status` shows"
         ),
@@ -402,14 +424,14 @@ fn an_unanswered_command_is_told_what_became_of_the_daemon() {
     let other = anyhow::Error::from(io::Error::from(io::ErrorKind::NotFound)).context("Other");
     let waited = Duration::from_secs(5);
     assert_eq!(unanswered(op::LUAU, waited, other).to_string(), "Other");
-    let busy = json!([{ "op": "luau", "seconds": 4 }, { "op": "luau", "seconds": 4 }]);
+    let busy = json!([{ "op": "luau", "seconds": 9 }, { "op": "luau", "seconds": 5 }]);
     for (active, expected) in [
         (None, "`rbx dm stop --force`"),
         (Some(json!([])), "It serves nothing else"),
-        (Some(busy), "for 5 s. It is busy with `l` (4 s): run"),
+        (Some(busy), "for 5 s. It is busy with `l` (9 s): run"),
     ] {
-        let active = active.map(|active| active.as_array().unwrap().clone());
-        let told = daemon_busy_message(waited, active.as_deref(), None);
+        let active = active.map(|active| others(active.as_array().unwrap(), "luau", waited));
+        let told = daemon_busy_message(waited, active, None);
         assert!(told.contains(expected), "{told}");
     }
     assert_eq!(

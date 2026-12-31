@@ -1219,6 +1219,26 @@ fn a_request_for_both_gates_is_not_kept_out_by_its_studios_brief_requests() {
 }
 
 #[test]
+fn a_command_from_a_shell_runs_beside_a_long_chunk_and_not_before_a_short_one() {
+    let bridge = fixture();
+    let chunk = bridge.try_acquire_runtime_gate("play-a", "luau").unwrap();
+    let began = Instant::now();
+    let beside = bridge.acquire_play_gate("play-a", true, "luau", None);
+    let beside = beside.unwrap().unwrap();
+    assert!(began.elapsed() >= Duration::from_millis(900));
+    // The waits leave the second connection to it.
+    assert!((bridge.try_acquire_runtime_gate("play-a/wait", "wait")).is_none());
+    drop(beside);
+    thread::scope(|scope| {
+        let queued = scope.spawn(|| bridge.acquire_play_gate("play-a", false, "luau", None));
+        thread::sleep(Duration::from_millis(50));
+        assert!(!queued.is_finished());
+        drop(chunk);
+        assert!(queued.join().unwrap().unwrap().is_some());
+    });
+}
+
+#[test]
 fn verify_push_dispatch_reads_sources_without_replacement_or_review() {
     use crate::automation::authorization::signed_fixture_request;
     use crate::automation::{State, op, runtime::automation_parse_response_with_lease};
