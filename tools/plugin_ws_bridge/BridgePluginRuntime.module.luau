@@ -1504,6 +1504,9 @@ function BridgePluginRuntime.start(context)
 				error("Renium session ownership was lost")
 			end
 		end,
+		programConnected = function(program)
+			return Config.programConnected(program)
+		end,
 		captureSessionOwnership = function()
 			if not sessionLock.validate(activeExclusiveSessionGeneration) then
 				error("Renium session ownership was lost")

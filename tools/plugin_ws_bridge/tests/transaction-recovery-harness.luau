@@ -92,7 +92,7 @@ return {
 end
 
 local function harness(mutate, trackJournalOwnership, enumOverride)
-	local h = { now = 0, delayed = {}, history = {}, expectations = {}, invalidations = {}, finishes = 0 }
+	local h = { now = 0, delayed = {}, history = {}, expectations = {}, invalidations = {}, finishes = 0, connected = {} }
 	h.scriptEditor = { FindScriptDocument = function() return nil end, GetEditorSource = function(_, instance) return instance.Source end }
 	local realGame = roblox.Instance.new("DataModel")
 	local historyService = {
@@ -189,6 +189,7 @@ return BridgeEditorSync
 		stats = {}, allowedServices = { Workspace = true }, maxChangesPerRequest = 5000,
 		runtimeId = "recovery-test-plugin-session",
 		assertSessionOwnership = function() end,
+		programConnected = function(program) return h.connected[program] == true end,
 		studioChangeGeneration = function() return 0 end,
 		nativeExportGeneration = function() return h.exportGeneration or 0 end,
 		attributeObservation = function() return h.attributeObservation end,

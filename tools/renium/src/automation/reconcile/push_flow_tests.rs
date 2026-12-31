@@ -4941,6 +4941,118 @@ fn live_sync_sends_that_an_empty_folder_is_gone() -> Result<()> {
     Ok(())
 }
 
+/// A folder that goes in one step leaves no Folder in Studio, also where an
+/// `init` made it a script.
+#[test]
+fn live_sync_sends_that_a_folder_with_scripts_is_gone() -> Result<()> {
+    use crate::tests::support::settings_instance;
+
+    let mut fixture = Fixture::new()?;
+    fixture.context.experience.clone_from(&fixture.context.root);
+    let context = &fixture.context;
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let root = Path::new(&context.root);
+    fs::write(
+        root.join("renium.project.jsonc"),
+        r#"{"schemaVersion":1,"tree":{"ReplicatedStorage":{"Shared":{"$path":"src/shared"}}}}"#,
+    )?;
+    let files = [
+        "Plain/x.luau",
+        "Plain/Deep/y.luau",
+        "Kit/init.luau",
+        "Kit/In.luau",
+        "Kit/Sub/z.luau",
+        "Holder/K/init.luau",
+        "Holder/K/w.luau",
+        "Lone.luau",
+        "Lone/v.luau",
+    ];
+    let files = files.map(|file| Path::new("src/shared").join(file));
+    for file in &files {
+        fs::create_dir_all(root.join(file).parent().unwrap())?;
+        fs::write(root.join(file), "return 1")?;
+    }
+    fs::write(root.join("src/shared/A.luau"), "return 1")?;
+    config::load_project(None, Some(root))?;
+    let store = service_settings_path(&root.join("src/shared"));
+    let rows = [
+        ("Shared", "Folder", None),
+        ("A", "ModuleScript", Some(0)),
+        ("Plain", "Folder", Some(0)),
+        ("x", "ModuleScript", Some(2)),
+        ("Deep", "Folder", Some(2)),
+        ("y", "ModuleScript", Some(4)),
+        ("Kit", "ModuleScript", Some(0)),
+        ("In", "ModuleScript", Some(6)),
+        ("Sub", "Folder", Some(6)),
+        ("z", "ModuleScript", Some(8)),
+        ("Holder", "Folder", Some(0)),
+        ("K", "ModuleScript", Some(10)),
+        ("w", "ModuleScript", Some(11)),
+        ("Lone", "ModuleScript", Some(0)),
+        ("v", "ModuleScript", Some(13)),
+    ];
+    let document = SettingsBytecode {
+        version: SETTINGS_BINARY_VERSION,
+        instances: (rows.into_iter())
+            .map(|(name, class, parent)| settings_instance(name, name, class, parent))
+            .collect(),
+    };
+    fs::create_dir_all(store.parent().unwrap())?;
+    document.write_file(&store)?;
+    let scopes = ["src".into(), "instances".into()];
+    let synced = capture_snapshot(root, &scopes)?;
+    remember_pushed(context, bridge, &scopes, &synced)?;
+    let coordinator = Coordinator::default();
+    let setup = coordinator.prepare(context, bridge, writing_pair())?;
+    let mut record = load_record(context, &setup.key)?.unwrap();
+    record.baseline = Some(StoredSnapshot::write(root, &setup.key, &synced)?);
+    write_record(context, &setup.key, &record)?;
+
+    // The copy of the project that is sent is kept from the push before.
+    fs::write(root.join(&files[0]), "return 2")?;
+    MUTATION.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(|_, input| {
+            crate::editor::sync::collect_project_editor_changes(input.args)?;
+            Ok(StagedPushResult {
+                read: HashSet::new(),
+                generated: ProjectSnapshot::default(),
+                summary: summary(false),
+            })
+        }));
+    });
+    coordinator.push_editor_changes(context, &setup.key, bridge, &files[..1], None)?;
+    fs::remove_file(root.join("src/shared/Lone.luau"))?;
+    for folder in ["Plain", "Kit", "Holder", "Lone"] {
+        fs::remove_dir_all(root.join("src/shared").join(folder))?;
+    }
+    MUTATION.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |_, input| {
+            let (changes, _) = crate::editor::sync::collect_project_editor_changes(input.args)?;
+            let planned = input.plan.instance_deletes.iter();
+            let deletes = (planned.chain(&changes.instance_changes))
+                .filter(|change| change.mode == "deleteInstances")
+                .flat_map(|change| &change.instances);
+            let deleted = deletes.filter_map(|it| it.path_segments.last());
+            let deleted = deleted.map(String::as_str).collect::<HashSet<_>>();
+            for gone in ["Plain", "Kit", "Holder", "Lone"] {
+                assert!(deleted.contains(gone), "{gone} of {deleted:?}");
+            }
+            Ok(StagedPushResult {
+                read: HashSet::new(),
+                generated: ProjectSnapshot::default(),
+                summary: summary(false),
+            })
+        }));
+    });
+    coordinator.push_editor_changes(context, &setup.key, bridge, &files, None)?;
+    assert!(
+        MUTATION.with(|slot| slot.borrow_mut().take()).is_none(),
+        "nothing was sent"
+    );
+    Ok(())
+}
+
 /// The parts of a project file go for it, and only what a service is given
 /// otherwise than before is sent.
 #[test]

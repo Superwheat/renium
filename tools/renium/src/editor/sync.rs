@@ -75,7 +75,7 @@ use crate::settings::instance::remove_instances_at_indices;
 use crate::settings::tree::settings_children_by_parent;
 use crate::studio::bridge::{
     BridgeApplicationError, BridgeServer, BridgeTarget, MAX_BRIDGE_CHUNK_BYTES,
-    MAX_BRIDGE_REQUEST_BYTES, fit_in_one, in_one,
+    MAX_BRIDGE_REQUEST_BYTES, fit_in_one, in_one, this_program,
 };
 use crate::studio::native::editor::{
     Ending, FieldCheck, INSTANCE_BATCH_SIZE, property_change_needs_post_native_apply,
@@ -313,7 +313,12 @@ fn begins_with_a_change(changes: &EditorChangeSet, import: Option<&EditorBinaryI
         && import.is_none_or(|import| !import.is_native_replacement() && !import.has_packages())
 }
 
-fn begin_editor_transaction(bridge: &BridgeServer, id: &str, parameters: Value) -> Result<Value> {
+fn begin_editor_transaction(
+    bridge: &BridgeServer,
+    id: &str,
+    mut parameters: Value,
+) -> Result<Value> {
+    parameters["program"] = json!(this_program());
     let result =
         if crate::settings::held::payload_len(&parameters)? + 65536 > MAX_BRIDGE_REQUEST_BYTES {
             EditorTransaction::upload(bridge, id, parameters)
@@ -322,7 +327,7 @@ fn begin_editor_transaction(bridge: &BridgeServer, id: &str, parameters: Value) 
         };
     result.map_err(|error| {
         if format!("{error:#}").contains("Another editor transaction is already active") {
-            error.context("Studio still has an active editor transaction; wait for it to finish (`rbx lst` shows Live Sync's). One whose command is gone ends by itself within two minutes")
+            error.context("Studio still has an active editor transaction; wait for it to finish (`rbx lst` shows Live Sync's). One whose command is gone ends by itself")
         } else {
             error
         }
@@ -10696,6 +10701,22 @@ fn record_ensured_source_changes(
     }
 }
 
+/// Whether something below the script at `index` is neither a script nor a
+/// Folder that a folder of scripts makes.
+fn holds_more_than_scripts(
+    document: &SettingsBytecode,
+    children: &[Vec<usize>],
+    index: usize,
+) -> bool {
+    let mut below = Vec::new();
+    crate::bytecode::edit::collect_settings_subtree_preorder(children, index, &mut below);
+    !below.iter().all(|row| {
+        let row = &document.instances[*row];
+        is_lua_source_class(&row.class_name)
+            || row.class_name == "Folder" && crate::settings::equivalence::is_as_new(row)
+    })
+}
+
 /// Whether a script below the one at `index` has a file that is not among the
 /// `deleted` ones.
 fn holds_kept_script(
@@ -10717,7 +10738,11 @@ fn holds_kept_script(
         service_dir,
         &below[1..],
     );
-    let is_deleted = |file: &Path| deleted.contains(&path_key(file));
+    // The folder of the services can be named with a `.` in it.
+    let is_deleted = |file: &Path| {
+        let file = file.components().collect::<PathBuf>();
+        deleted.contains(&path_key(&file))
+    };
     (files.into_iter().flatten()).any(|file| {
         !is_deleted(&file)
             && !crate::automation::reconcile::other_file_form(&file)
@@ -10881,6 +10906,7 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
     let mut read = bulk::DocumentsRead::default();
     let mut store_references = HashMap::new();
     let mut store_referrers = HashMap::new();
+    let mut gone_folders = HashMap::<String, Vec<String>>::new();
 
     let (full_reconcile, mut inspected_paths) = inspect_enforced_changed_paths(
         args,
@@ -11104,20 +11130,30 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
                         .expect("the service's document is loaded above"),
                 );
                 let original_class = document.instances[index].class_name.clone();
-                let stays_as_folder = inferred_spec.as_ref().is_some_and(|spec| spec.is_init)
-                    || holds_kept_script(
-                        document,
-                        &(source_children.get(&service))
-                            .expect("the service's index is built above")
-                            .children,
-                        index,
-                        &src_root.join(&service),
-                        &deleted,
-                    );
+                let children = &(source_children.get(&service))
+                    .expect("the service's index is built above")
+                    .children;
+                let is_init = inferred_spec.as_ref().is_some_and(|spec| spec.is_init);
+                let holds_kept = || {
+                    let folder = src_root.join(&service);
+                    holds_kept_script(document, children, index, &folder, &deleted)
+                };
+                // The folder of an `init` is an instance for as long as it is
+                // there or holds what no deleted file does.
+                let goes_with_folder = is_init
+                    && !absolute_path.parent().is_some_and(Path::exists)
+                    && !holds_more_than_scripts(document, children, index)
+                    && !holds_kept();
+                let stays_as_folder = is_init || holds_kept();
                 if is_lua_source_class(&original_class) {
                     let snapshot = snapshots.of(&service);
                     changed_services.dirty.insert(service.clone());
-                    let settings_before = if stays_as_folder {
+                    let settings_before = if goes_with_folder {
+                        (gone_folders.entry(service.clone()).or_default())
+                            .push(settings_id.to_string());
+                        bulk::know_referrers(&mut store_referrers, document, &service);
+                        snapshot.before_changing_subtree(document, children, Some(index))?
+                    } else if stays_as_folder {
                         let held = (source_children.get(&service))
                             .expect("the service's index is built above");
                         let children = &held.children;
@@ -11257,6 +11293,12 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
         });
     }
 
+    for (service, ids) in gone_folders {
+        let document = documents.get_mut(&service).and_then(Option::as_mut);
+        let document = Arc::make_mut(document.context("The deleted folders' store is not loaded")?);
+        bulk::remove_gone_folders(document, &service, &ids, &mut changes)?;
+        source_children.insert(service, EditorDocumentIndex::new(document));
+    }
     log_editor_collection_timing("path pass", phase_started);
     let phase_started = Instant::now();
     widen_target_ids_to_subtrees(&mut property_filter, &documents, args);
@@ -12268,10 +12310,16 @@ pub(crate) mod sync_tests {
         use crate::cli::ProjectSourceArgs;
         use crate::tests::support::{settings_document, settings_instance};
 
-        for (file, all, sent) in [
-            ("Main/init.luau", false, "replaceInstances Main Folder"),
-            ("Main.luau", false, "replaceInstances Main Folder"),
-            ("Main.luau", true, "deleteInstances Main ModuleScript"),
+        let (stays, goes) = (
+            "replaceInstances Main Folder",
+            "deleteInstances Main ModuleScript",
+        );
+        for (file, all, holds, sent) in [
+            ("Main/init.luau", false, "Folder", stays),
+            ("Main/init.luau", true, "Folder", goes),
+            ("Main/init.luau", true, "Part", stays),
+            ("Main.luau", false, "Folder", stays),
+            ("Main.luau", true, "Folder", goes),
         ] {
             let root = crate::tests::support::temp_dir("script-file-gone");
             let service_dir = root.join("src/ReplicatedStorage");
@@ -12286,6 +12334,7 @@ pub(crate) mod sync_tests {
                 settings_instance("editor:1", "Main", "ModuleScript", Some(0)),
                 settings_instance("editor:2", "Sub", "ModuleScript", Some(1)),
                 settings_instance("editor:3", "Below", "ModuleScript", Some(2)),
+                settings_instance("editor:4", "Beside", holds, Some(1)),
             ])
             .write_file(&root.join("instances/ReplicatedStorage.renium"))
             .unwrap();
@@ -12299,6 +12348,9 @@ pub(crate) mod sync_tests {
             for file in files.iter().take(if all { 3 } else { 1 }) {
                 fs::remove_file(file).unwrap();
                 args.changed_paths.push(file.clone());
+            }
+            if all {
+                fs::remove_dir_all(service_dir.join("Main")).unwrap();
             }
             let (changes, _) = collect_project_editor_changes(&args).unwrap();
             let told = (changes.instance_changes.iter())
@@ -12317,11 +12369,7 @@ pub(crate) mod sync_tests {
                     )
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(
-                told.last().map(String::as_str),
-                Some(sent),
-                "{file}: {told:?}"
-            );
+            assert!(told.iter().any(|told| told == sent), "{file}: {told:?}");
         }
     }
 
