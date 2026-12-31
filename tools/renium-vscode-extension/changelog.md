@@ -36,6 +36,7 @@
 
 ### Fixes
 
+- **A push review names each change once.** Where a push changed several values of Workspace or Terrain, some of them were listed and counted twice, so it could ask for approval too early.
 - The message about a daemon that does not answer named the waiting command itself as what keeps it busy.
 - When Studio stands still for over a second, the background process's log names only commands that were at work then (`open=`). It named the one that waits for changes nearly every time, also when the game itself or the start of a test held Studio up.
 - On a processor with two halves, a measurement keeps to the half with more cache again. The player window of a test that had ended could still count as being measured there, and the next one was then measured on the other half. A chunk that times frames with a long `--lifetime` also lets go of the processors as soon as the test is stopped.
