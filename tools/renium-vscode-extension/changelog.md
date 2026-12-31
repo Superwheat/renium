@@ -48,7 +48,7 @@
 - **`rbx perf` no longer measures Studio on a sleeping half of the processor.** On a processor with two halves Windows can let one of them sleep, also the one with more cache. `perf` and timed chunks in 0.8.0 and 0.8.1 held Studio on the half with more cache either way. Where that slept, rounds of work as in a frame took four times as long, so the FPS were too low. They now hold it on a half that is awake, and the answer says when that fell asleep meanwhile.
 - On a processor with two halves, one measurement after the other keeps to the same half again. The player window of a test that had ended could still count as being measured there, and the next one was then measured on the other half. A chunk that times frames with a long `--lifetime` also lets go of the processors as soon as the test is stopped.
 - `rbx perf changing` names the lamps by the rule the engine follows. Before, it named all within 130 studs.
-- A folder that was renamed both on disk and in Studio while its `instances` file was missing came out twice after `rbx pl`. It stays one now, and the next push or Live Sync asks which name to keep.
+- A folder that was renamed both on disk and in Studio while its `instances` file was missing came out twice after `rbx pl`. It stays one now, and the next push or Live Sync asks which name to keep, also when other `instances` files were edited or are missing.
 - A test window no longer loads Studio's own panels when the mouse only moves over it or it comes to the front, which could make the game stand still for half a second in the middle of a measurement.
 - `rbx sc --no-ui` no longer waits for the images of an interface that it does not show.
 - A film of a client ends with its Play, and `rbx rs` starts a new one without `rbx re` before it (was refused with "Recording conflict").
@@ -76,6 +76,8 @@
 - **`rbx ps` and `rbx lon` never ended:** when Git had brought back the `instances` file a script had moved out of, so two of them held it, and its file was then deleted, the command went on for ever. The script goes from both now.
 - **Edit below a script that moved to another service, then an older save:** when the files had moved the script and an edit of Studio below it was pulled and sent after the last save, `rbx ps` did not send that edit again once Studio opened the save, and the next `rbx pl` took it out of the files. It is sent again now.
 - **Two references to an instance the files removed, decided differently:** when one decision kept its reference, which brings the instance back, `rbx ps` and `rbx lon` still emptied the other. It keeps its target too now.
+- **Reference to something Studio renamed while its `instances` file was missing:** `rbx pl -s` of its service now gives the reference in another service the new path. It kept the old one, which led to the wrong instance when Studio had put another one there.
+- **Reference to a script that moved to a service whose `instances` file is missing:** after Studio opened an older save without the script, `rbx pl` no longer leaves the reference without its target. The next `rbx pl` took Studio's old one over it.
 
 ## 0.8.1 - 2026-12-31
 
