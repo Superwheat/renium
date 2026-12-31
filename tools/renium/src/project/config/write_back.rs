@@ -732,6 +732,19 @@ fn before_edits(
     let source_root = loaded.root.join(&loaded.project.source_root);
     let project_file = loaded.tree_file();
     let project_file = project_file.strip_prefix(&loaded.root)?;
+    let services_of = |path: &Path| -> Result<Vec<String>> {
+        if let Some((_, service)) = project_part(path) {
+            return Ok(vec![service.to_string()]);
+        }
+        let staged = project_source_to_staged_relatives(loaded, &loaded.root.join(path))?;
+        let names = (staged.iter()).filter_map(|staged| staged.iter().next()?.to_str());
+        Ok(names.map(|name| metadata_stem(name).to_string()).collect())
+    };
+    // One that a folder is mapped to can have no store and no part.
+    let has_file = |service: &String| {
+        let of_it = |path: &PathBuf| services_of(path).is_ok_and(|names| names.contains(service));
+        last_sync.hashes.keys().any(of_it)
+    };
     let synced = services
         .iter()
         .filter(|service| {
@@ -740,16 +753,11 @@ fn before_edits(
             [store, &project_file.join(service)]
                 .iter()
                 .any(|path| last_sync.hashes.contains_key(*path))
+                || has_file(service)
         })
         .collect::<BTreeSet<_>>();
-    let of_synced = |path: &Path| -> Result<bool> {
-        if let Some((_, service)) = project_part(path) {
-            return Ok(synced.contains(&service.to_string()));
-        }
-        let staged = project_source_to_staged_relatives(loaded, &loaded.root.join(path))?;
-        Ok((staged.iter())
-            .filter_map(|staged| staged.iter().next()?.to_str())
-            .any(|service| synced.contains(&metadata_stem(service).to_string())))
+    let of_synced = |path: &Path| {
+        Ok::<_, anyhow::Error>(services_of(path)?.iter().any(|it| synced.contains(it)))
     };
     let described = DescribedFiles::of_project(Some(loaded.clone()));
     let mut before = Files::new();

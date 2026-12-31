@@ -5170,6 +5170,8 @@ fn live_sync_takes_away_the_instances_of_deleted_files_of_one_name() -> Result<(
 struct RojoPair {
     fixture: Fixture,
     source: &'static str,
+    /// The ids that pushes gave the instances, which Studio keeps.
+    ids: Arc<Mutex<HashMap<(String, String), String>>>,
 }
 
 /// An instance in the mapped folder: its name, its class and its attribute.
@@ -5204,7 +5206,11 @@ impl RojoPair {
             .map(|service| (service, json!(0)))
             .collect();
         CAPTURES.with(|slot| slot.borrow_mut().clear());
-        Ok(Self { fixture, source })
+        Ok(Self {
+            fixture,
+            source,
+            ids: Arc::default(),
+        })
     }
 
     fn file(&self, name: &str) -> PathBuf {
@@ -5225,6 +5231,7 @@ impl RojoPair {
         let (source, [before, after]) = (self.source, studio.map(<[Held]>::to_vec));
         let studio = Arc::new(Mutex::new(before));
         let held = Arc::clone(&studio);
+        let (ids, given) = (Arc::clone(&self.ids), Arc::clone(&self.ids));
         crate::snapshot::export::STUDIO_EXPORT.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move |services, stage| {
                 for name in services {
@@ -5241,13 +5248,22 @@ impl RojoPair {
                         }
                         let above = Some(rows.len() - 1);
                         for &(name, class, attribute) in &*held.lock().unwrap() {
-                            let mut row = settings_instance(name, name, class, above);
+                            let given = given.lock().unwrap();
+                            let id = given.get(&(name.into(), class.into())).cloned();
+                            let id = id.unwrap_or_else(|| format!("{name} {class}"));
+                            let mut row = settings_instance(id, name, class, above);
                             let attribute = attribute.map(|value| ("N".into(), json!(value)));
                             row.attributes.extend(attribute);
-                            rows.push(row);
-                            if class == "ModuleScript" {
-                                fs::write(below.join(format!("{name}.luau")), "return 1")?;
+                            if class == "StringValue" {
+                                row.properties.insert("Value".into(), json!("x"));
                             }
+                            rows.push(row);
+                            let kind = match class {
+                                "ModuleScript" => "",
+                                "LocalScript" => ".client",
+                                _ => continue,
+                            };
+                            fs::write(below.join(format!("{name}{kind}.luau")), "return 1")?;
                         }
                     }
                     settings_document(rows).write_file(&service_settings_path(&captured))?;
@@ -5276,6 +5292,12 @@ impl RojoPair {
                         format!("{} {name}", change.mode)
                     });
                     seen.lock().unwrap().extend(rows);
+                    ids.lock()
+                        .unwrap()
+                        .extend(change.instances.iter().filter_map(|row| {
+                            let kind = (row.path_segments.last()?.clone(), row.class_name.clone());
+                            Some((kind, row.settings_id.clone()))
+                        }));
                 }
                 *studio.lock().unwrap() = after;
                 Ok(StagedPushResult {
@@ -5320,25 +5342,91 @@ fn a_push_sends_an_empty_folder_that_came_or_went() -> Result<()> {
     Ok(())
 }
 
-/// A script goes with the file that gives it values.
+/// A script goes with the file that gives it values, whether the last push
+/// brought both or they were there before.
 #[test]
 fn a_push_sends_that_a_script_went_with_its_meta_file() -> Result<()> {
     for shape in RojoPair::SHAPES {
+        for is_new in [false, true] {
+            let pair = RojoPair::new(shape)?;
+            fs::write(pair.file("A.luau"), "return 1")?;
+            fs::write(pair.file("A.meta.json"), "{}")?;
+            let script = ("A", "ModuleScript", None);
+            let alone = [script];
+            let both = [script, ("T", "ModuleScript", Some(1))];
+            if is_new {
+                let (sent, answer) = pair.push([&alone; 2], false)?;
+                assert_eq!(sent, [""; 0], "{shape:?} {answer:?}");
+            }
+            fs::write(pair.file("T.luau"), "return 1")?;
+            let meta = r#"{"attributes":{"N":1}}"#;
+            fs::write(pair.file("T.meta.json"), meta)?;
+            let before = if is_new { &alone[..] } else { &both };
+            let (sent, answer) = pair.push([before, &both], false)?;
+            assert_eq!(!sent.is_empty(), is_new, "{shape:?} {sent:?} {answer:?}");
+            for name in ["T.luau", "T.meta.json"] {
+                fs::remove_file(pair.file(name))?;
+            }
+            let (sent, answer) = pair.push([&both, &alone], false)?;
+            assert_eq!(sent, ["deleteInstances T"], "{shape:?} {is_new} {answer:?}");
+        }
+    }
+    Ok(())
+}
+
+/// Files of one name go beside a script with a meta file.
+#[test]
+fn a_push_sends_that_files_of_one_name_went() -> Result<()> {
+    for shape in RojoPair::SHAPES {
         let pair = RojoPair::new(shape)?;
-        for name in ["A.luau", "T.luau"] {
-            fs::write(pair.file(name), "return 1")?;
-        }
-        let meta = r#"{"attributes":{"N":1}}"#;
-        fs::write(pair.file("T.meta.json"), meta)?;
+        fs::write(pair.file("A.luau"), "return 1")?;
+        fs::write(pair.file("A.meta.json"), "{}")?;
         let script = ("A", "ModuleScript", None);
-        let both = [script, ("T", "ModuleScript", Some(1))];
-        let (sent, answer) = pair.push([&both; 2], false)?;
+        let [module, local] = ["ModuleScript", "LocalScript"].map(|class| ("T", class, None));
+        let marked = ("T.x", "LocalScript", Some(1));
+        let value = ("T", "StringValue", None);
+        let model = r#"{"className":"StringValue","properties":{"Value":"x"}}"#;
+        let mut held = vec![script];
+        let (sent, answer) = pair.push([&held, &held], false)?;
         assert_eq!(sent, [""; 0], "{shape:?} {answer:?}");
-        for name in ["T.luau", "T.meta.json"] {
-            fs::remove_file(pair.file(name))?;
-        }
-        let (sent, answer) = pair.push([&both, &[script]], false)?;
-        assert_eq!(sent, ["deleteInstances T"], "{shape:?} {answer:?}");
+        let mut push = |files: &[(&str, &str)], now: &[Held]| {
+            for (file, text) in files {
+                match text.is_empty() {
+                    true => fs::remove_file(pair.file(file))?,
+                    false => fs::write(pair.file(file), text)?,
+                }
+            }
+            let pushed = pair.push([&held, now], false)?;
+            held = now.to_vec();
+            Ok::<_, anyhow::Error>(pushed)
+        };
+        let text = "return 1";
+        let (sent, answer) = push(
+            &[("T.luau", text), ("T.client.luau", text)],
+            &[script, module, local],
+        )?;
+        assert!(!sent.is_empty(), "{shape:?} {answer:?}");
+        let meta = r#"{"attributes":{"N":1}}"#;
+        let (sent, answer) = push(
+            &[
+                ("T.x.client.luau", text),
+                ("T.model.json", model),
+                ("T.x.meta.json", meta),
+            ],
+            &[script, module, local, marked, value],
+        )?;
+        assert!(!sent.is_empty(), "{shape:?} {answer:?}");
+        let gone = [
+            "T.luau",
+            "T.client.luau",
+            "T.model.json",
+            "T.x.client.luau",
+            "T.x.meta.json",
+        ];
+        let (mut sent, answer) = push(&gone.map(|file| (file, "")), &[script])?;
+        sent.sort();
+        let wanted = ["T", "T", "T", "T.x"].map(|name| format!("deleteInstances {name}"));
+        assert_eq!(sent, wanted, "{shape:?} {answer:?}");
     }
     Ok(())
 }
