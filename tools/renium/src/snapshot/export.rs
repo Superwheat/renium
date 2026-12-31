@@ -3128,7 +3128,9 @@ impl PublishedProjectChanges {
             let kept_back = self.kept_back.as_ref();
             kept_back.is_some_and(|kept_back| kept_back.contains_key(path))
         };
-        (self.preserved.iter().chain(self.studio_overrides.keys())).all(told)
+        let referring = self.gone.iter().filter(|path| is_store_path(path));
+        let unsent = self.preserved.iter().chain(referring);
+        (unsent.chain(self.studio_overrides.keys())).all(told)
             && self.read_only_links_restored.is_empty()
             && self.unheld.is_empty()
     }

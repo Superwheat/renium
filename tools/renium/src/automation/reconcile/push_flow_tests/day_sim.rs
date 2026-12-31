@@ -8173,3 +8173,37 @@ fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))
     });
 }
+
+#[test]
+fn what_is_below_a_script_moves_with_it_when_its_old_folder_is_renamed() -> Result<()> {
+    for pull in ["pl", "pl ServerStorage"] {
+        let fixture = day_fixture()?;
+        let below = [
+            ("outer", "Outer", "Folder", "root2"),
+            ("target", "Target", "Folder", "outer"),
+            ("inner", "Inner", "ModuleScript", "outer"),
+            ("points", "Points", "ObjectValue", "inner"),
+            ("one", "One", "ModuleScript", "root"),
+        ];
+        let mut day = day_of(&fixture, &below)?;
+        let points = |day: &Day| day.studio.borrow().nodes.get("points").cloned();
+        (day.studio.borrow_mut().nodes.get_mut("points"))
+            .context("no value")?
+            .value = Some("target".into());
+        day.run("pl")?;
+        let source = day.root.join("src");
+        fs::rename(
+            source.join("ServerStorage/Outer/Inner"),
+            source.join("ReplicatedStorage/Inner"),
+        )?;
+        day.run_next("pl")?;
+        (day.studio.borrow_mut().nodes.get_mut("outer"))
+            .context("no folder")?
+            .name = "Renamed".into();
+        day.run_next(pull)?;
+        day.run_next("ps")?;
+        let value = points(&day).and_then(|points| points.value);
+        assert_eq!(value.as_deref(), Some("target"), "{pull}");
+    }
+    Ok(())
+}
