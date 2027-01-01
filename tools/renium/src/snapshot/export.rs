@@ -34,6 +34,7 @@ use crate::cli::PullArgs;
 use crate::daemon::daemon_control_request;
 use crate::editor::types::StoreWrite;
 use crate::project::config;
+use crate::project::git_filter;
 use crate::project::layout::apply_configured_project_layout;
 use crate::project::package_links::{PullLinkRestore, StudioOverrides};
 use crate::project::sourcemap::{generate_project_sourcemap, is_left_to_rojo};
@@ -1869,6 +1870,8 @@ impl ExportProjectStage {
         }
         begun.into_iter().for_each(history::Unfinished::done);
         log_phase("file swaps", phase);
+        // Without Git, or with one that fails, there is nothing to tell it.
+        let _ = git_filter::look_again(project_root, &backup_root, &settings_candidates);
         drop(swapping);
         self.active = false;
         // Backups live under the container, so discarding it removes them too.
