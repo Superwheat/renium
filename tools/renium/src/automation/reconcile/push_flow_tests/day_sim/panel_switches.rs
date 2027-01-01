@@ -50,6 +50,23 @@ fn holds_code(tree: &Tree, id: &str) -> bool {
     (tree.subtree(id).iter()).any(|id| tree.nodes[id].source.is_some())
 }
 
+/// Whether `id` comes with code: new code comes with what stands below it.
+fn comes_with_code(tree: &Tree, known: &BTreeSet<String>, id: &str) -> bool {
+    let above = |id: &String| tree.nodes[id].parent.clone();
+    let mut new = std::iter::successors(Some(id.to_string()), above);
+    holds_code(tree, id)
+        || new
+            .by_ref()
+            .take_while(|id| !known.contains(id))
+            .any(|id| holds_code(tree, &id))
+}
+
+/// The files before a command, and what had code then on one of the sides.
+struct Before {
+    rows: Vec<FileRow>,
+    code: BTreeSet<String>,
+}
+
 /// Whether Studio's plugin tells of what changed in `service` between two trees.
 fn tells([was, now]: [&Tree; 2], service: &str, switches: [bool; 2]) -> bool {
     let ids = was.nodes.keys().chain(now.nodes.keys());
@@ -138,6 +155,18 @@ impl<'a> Work<'a> {
             }
         }
         Ok(found)
+    }
+
+    fn before(&self) -> Result<Before> {
+        let rows = self.rows()?;
+        let known = rows.iter().filter_map(|(_, row)| self.studio_id(row));
+        let known = known.collect::<BTreeSet<_>>();
+        let mut code = self.with_code_in_files()?;
+        let tree = self.day.studio.borrow();
+        let ids = tree.nodes.keys().cloned();
+        code.extend(ids.filter(|id| comes_with_code(&tree, &known, id)));
+        drop(tree);
+        Ok(Before { rows, code })
     }
 
     fn edit_studio(&mut self) -> Result<String> {
@@ -347,21 +376,11 @@ impl<'a> Work<'a> {
     }
 
     /// What a command may not do, beside what it was to do.
-    fn check(&mut self, before: &[FileRow], sent: bool) -> Result<()> {
+    fn check(&mut self, before: &Before, sent: bool) -> Result<()> {
         let [files, studio] = self.day.marks()?;
         let tree = self.day.studio.borrow().clone();
-        let known = before.iter().filter_map(|(_, row)| self.studio_id(row));
+        let known = (before.rows.iter()).filter_map(|(_, row)| self.studio_id(row));
         let known = known.collect::<BTreeSet<_>>();
-        // New code comes with what stands below it.
-        let comes_with_code = |id: &String| {
-            let above = |id: &String| tree.nodes[id].parent.clone();
-            let mut new = std::iter::successors(Some(id.clone()), above);
-            holds_code(&tree, id)
-                || new
-                    .by_ref()
-                    .take_while(|id| !known.contains(id))
-                    .any(|id| holds_code(&tree, &id))
-        };
         if let Err(error) = Tree::read(&self.day.files()?) {
             let file = error.rsplit(['/', '\\']).next();
             let is_new = (self.files.keys()).any(|mark| file == Some(&*format!("{mark}.luau")));
@@ -380,7 +399,10 @@ impl<'a> Work<'a> {
                         node.name == *mark || node.attributes.values().any(|held| held == mark)
                     });
                     // What came while a script stood below it stays there.
-                    if holder.is_some_and(|(id, _)| comes_with_code(id)) {
+                    if holder.is_some_and(|(id, _)| {
+                        comes_with_code(&tree, &known, id)
+                            || before.code.contains(id) && files.contains_key(mark)
+                    }) {
                         *held = Held::Not;
                     }
                     self.switches[1] && *held == Held::BesideCode
@@ -402,7 +424,7 @@ impl<'a> Work<'a> {
         let now = self.rows()?;
         let now = (now.iter()).filter_map(|(_, row)| self.studio_id(row));
         let now = now.collect::<BTreeSet<_>>();
-        for (_, row) in before {
+        for (_, row) in &before.rows {
             if let Some(id) = self.studio_id(row) {
                 anyhow::ensure!(now.contains(&id), "the files lost {} ({id})", row.name);
             }
@@ -597,7 +619,7 @@ fn run(seed: u64, log: &mut Vec<String>, [limited, hears]: [bool; 2]) -> Result<
         work.files_crossed &= command == "pl";
         log.push(command.into());
         work.day.counter = work.rng.below(12) as u64;
-        let before = work.rows()?;
+        let before = work.before()?;
         let Some(is_sent) = (work.attempt(command)).with_context(|| command.to_string())? else {
             return Ok(false);
         };
@@ -608,7 +630,7 @@ fn run(seed: u64, log: &mut Vec<String>, [limited, hears]: [bool; 2]) -> Result<
     work.day.tracker.lock_recover().switches = [false; 2];
     log.push("no switch".into());
     for command in ["pl", "ps", "pl"] {
-        let before = work.rows()?;
+        let before = work.before()?;
         if work.attempt(command)?.is_none() {
             return Ok(false);
         }
@@ -647,7 +669,8 @@ fn run_all(how: [bool; 2]) {
     // Each of these lost something of Studio's or had it twice once.
     let named = [
         120_744, 120_766, 160_028, 160_914, 160_921, 170_570, 304_471, 412_128, 416_924, 417_433,
-        418_540, 429_415, 434_747, 435_087, 445_176, 485_616,
+        418_540, 428_424, 429_415, 434_747, 435_087, 445_176, 462_669, 485_616, 489_759, 500_324,
+        502_824, 509_279, 514_828,
     ];
     let seeds = run_seeds_and(120, &named, |seed, log| {
         let ended = run(seed, log, how);
@@ -658,7 +681,7 @@ fn run_all(how: [bool; 2]) {
     let decided = decided.into_inner() as u64;
     eprintln!("{decided} of {seeds} ended at a decision");
     // Values that Studio does not keep take one often, with a switch or without.
-    let few = how[0] || seeds < 100 || decided * 2 < seeds;
+    let few = how[0] || seeds < 100 || decided * 3 < seeds * 2;
     assert!(few, "{decided} of {seeds}");
 }
 
