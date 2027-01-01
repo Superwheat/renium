@@ -658,7 +658,6 @@ fn tell_projects_apart(
         if let Some((files, (at, other))) = alone {
             let other = &files.instances[other];
             let was = document.instances[at].settings_id.clone();
-            let text = |id: &str| own.get(id).map(|own| &own.text);
             let context = other
                 .properties
                 .get("RunContext")
@@ -669,20 +668,28 @@ fn tell_projects_apart(
             let project = files_of(source);
             let was_held = [project, &project.with_file_name(name)]
                 .map(|file| last_sync.is_some_and(|last| last.held_below(&loaded.root, file)));
-            let has = held.get(&was).map(|held| &held.text);
-            let is_others = match was_held {
-                [project, script] if project != script => script,
-                _ => has.is_some() && has == text(&other.settings_id) && has != text(id),
+            let text = held.get(&was).map(|held| &held.text);
+            let has_text = [id, &other.settings_id]
+                .map(|id| text.is_some() && text == own.get(id).map(|own| &own.text));
+            let told = [was_held, has_text]
+                .into_iter()
+                .find(|[one, other]| one != other);
+            let now = told.map(|[is_project, _]| if is_project { id } else { &other.settings_id });
+            let is_free = |now: &&str| {
+                let mut rows = document.instances.iter().enumerate();
+                rows.all(|(row, held)| row == at || held.settings_id != **now)
             };
-            let now = if is_others { &other.settings_id } else { id };
-            if let Some(mut script) = held.remove(&was) {
-                if let Some(own) = own.get(now) {
-                    (script.in_folder, script.extension) = (own.in_folder, own.extension.clone());
+            if let Some(now) = now.filter(is_free) {
+                if let Some(mut script) = held.remove(&was) {
+                    if let Some(own) = own.get(now) {
+                        (script.in_folder, script.extension) =
+                            (own.in_folder, own.extension.clone());
+                    }
+                    held.insert(now.to_string(), script);
                 }
-                held.insert(now.to_string(), script);
+                give_ids(document, service, &HashMap::from([(was, now.to_string())]));
+                continue;
             }
-            give_ids(document, service, &HashMap::from([(was, now.to_string())]));
-            continue;
         }
         let rows = &document.instances;
         let Some(at) = rows.iter().position(|row| row.settings_id == id) else {

@@ -6636,7 +6636,7 @@ mod publication_tests {
         stage.pull_guard = Some(synced.guard());
         let published = stage.publish(&fixture.root, false)?;
         assert!(published.both.contains_key(Path::new(SOURCE)));
-        assert!(!published.both.contains_key(&new.join("init.luau")));
+        assert!(!published.both.contains_key(new.join("init.luau").as_path()));
         Ok(())
     }
 
