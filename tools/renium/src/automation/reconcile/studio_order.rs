@@ -359,7 +359,10 @@ pub(super) fn studios_order(
     prepared: &HashMap<PathBuf, PreparedEditorSettingsChange>,
 ) -> Result<StudiosOrder> {
     let _span = crate::app::profile::span("order of Studio's stores");
-    refuse_alike(files, studio)?;
+    let project = crate::app::context::project_override();
+    if let Some(root) = project.as_deref().and_then(Path::parent) {
+        refuse_alike(root, files, studio)?;
+    }
     (files.unlike_stores(studio).into_par_iter())
         .filter_map(|(path, [files, studio])| {
             let order = match prepared.get(path) {
@@ -377,8 +380,9 @@ const KINDS: [&str; 5] = [".server", ".client", ".plugin", ".run-client", ""];
 /// Refuses a folder `Shop` that is one script with nothing in it beside a script
 /// `Shop.luau` of its kind, where `studio` has only that one yet. Order alone tells
 /// the two, and Studio would have the new one behind the other, not before it as
-/// Rojo builds it.
-fn refuse_alike(files: &ProjectSnapshot, studio: &ProjectSnapshot) -> Result<()> {
+/// Rojo builds it. In a project that Rojo does not read they are one script in the two
+/// forms of its file.
+fn refuse_alike(root: &Path, files: &ProjectSnapshot, studio: &ProjectSnapshot) -> Result<()> {
     let is_held = |file: &PathBuf| {
         [files, studio]
             .iter()
@@ -399,7 +403,9 @@ fn refuse_alike(files: &ProjectSnapshot, studio: &ProjectSnapshot) -> Result<()>
             continue;
         }
         let source = match is_project {
-            true => source_of_project(files, path),
+            true => {
+                source_of_project(files, path).and_then(|(source, alone)| alone.then_some(source))
+            }
             false => Some(folder.to_path_buf()),
         };
         let script = source.and_then(|source| lone_script(files, &source));
@@ -407,7 +413,9 @@ fn refuse_alike(files: &ProjectSnapshot, studio: &ProjectSnapshot) -> Result<()>
         else {
             continue;
         };
-        if let Some((_, beside)) = beside.iter().find(|(it, _)| *it == kind) {
+        if let Some((_, beside)) = beside.iter().find(|(it, _)| *it == kind)
+            && super::moved_files::is_apart(&root.join(folder))
+        {
             bail!(
                 "{} and {} are alike in Studio, two scripts {} of one kind with nothing in them, and Studio has only the first yet. Rename one or delete one; nothing was sent",
                 beside.display(),
@@ -455,7 +463,7 @@ pub(super) fn refuse_alike_sent<'a>(
     let files = capture_snapshot(root, &near)?;
     let mut studio = files.clone();
     studio.entries.retain(|path, _| held(path));
-    refuse_alike(&files, &studio)
+    refuse_alike(root, &files, &studio)
 }
 
 fn name_of(path: &Path) -> Option<&str> {
@@ -471,8 +479,8 @@ fn scripts_beside(folder: &Path) -> impl Iterator<Item = (&'static str, PathBuf)
     })
 }
 
-/// What the project at `path` maps, where it puts nothing else below it.
-fn source_of_project(files: &ProjectSnapshot, path: &Path) -> Option<PathBuf> {
+/// What the project at `path` maps, and whether it puts nothing else below it.
+pub(super) fn source_of_project(files: &ProjectSnapshot, path: &Path) -> Option<(PathBuf, bool)> {
     let Some(SnapshotEntry::File(text)) = files.entries.get(path) else {
         return None;
     };
@@ -488,7 +496,7 @@ fn source_of_project(files: &ProjectSnapshot, path: &Path) -> Option<PathBuf> {
             part => place.push(part),
         }
     }
-    (tree.keys().all(|key| key.starts_with('$'))).then_some(place)
+    Some((place, tree.keys().all(|key| key.starts_with('$'))))
 }
 
 /// The script that the file or folder at `source` is with nothing in it, and its kind.
@@ -1892,7 +1900,6 @@ fn a_script_that_studio_cannot_tell_from_the_one_beside_it_is_refused() {
     ] {
         let case = format!("{files:?} {studio:?}");
         let (files, studio) = (holds(files), holds(studio));
-        assert_eq!(refuse_alike(&files, &studio).is_err(), is_refused, "{case}");
         let root = crate::tests::support::temp_dir("alike-sent");
         for (path, entry) in &files.entries {
             if let SnapshotEntry::File(text) = entry {
@@ -1900,9 +1907,17 @@ fn a_script_that_studio_cannot_tell_from_the_one_beside_it_is_refused() {
                 fs::write(root.join(path), &text[..]).unwrap();
             }
         }
-        let sent = files.entries.keys().map(PathBuf::as_path);
-        let found = refuse_alike_sent(&root, sent, |path| studio.entries.contains_key(path));
-        assert_eq!(found.is_err(), is_refused, "{case}");
+        let found = || {
+            let sent = files.entries.keys().map(PathBuf::as_path);
+            let sent = refuse_alike_sent(&root, sent, |path| studio.entries.contains_key(path));
+            [refuse_alike(&root, &files, &studio), sent].map(|found| found.is_err())
+        };
+        // Without Rojo's file the two are one script.
+        assert_eq!(found(), [false; 2], "{case}");
+        let tree = r#"{"name":"x","tree":{"$className":"DataModel"}}"#;
+        fs::write(root.join("default.project.json"), tree).unwrap();
+        config::load_project(None, Some(&root)).unwrap();
+        assert_eq!(found(), [is_refused; 2], "{case}");
     }
 }
 

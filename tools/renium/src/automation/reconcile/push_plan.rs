@@ -288,6 +288,7 @@ fn append_described_changes(
     let folders = (lacked.into_iter())
         .filter(|path| plan.changed_paths.contains(path) && root.join(path).is_dir());
     described.extend(folders);
+    described.extend(projects_made_scripts(root, studio, &plan.changed_paths));
     // A folder that is gone and held nothing is an instance less.
     let is_folder = |entry: &SnapshotEntry| *entry == SnapshotEntry::Directory;
     let gone = (plan.changed_paths.iter()).filter(|path| {
@@ -319,6 +320,26 @@ fn append_described_changes(
     plan.target_settings_ids.sort();
     plan.target_settings_ids.dedup();
     Ok(())
+}
+
+/// The project files `studio` has whose own script is new among `paths`: Studio has
+/// a folder in the place of that.
+fn projects_made_scripts(root: &Path, studio: &ProjectSnapshot, paths: &[PathBuf]) -> Vec<PathBuf> {
+    let held = |path: &Path| studio.entries.contains_key(path);
+    (paths.iter())
+        .filter(|path| is_source_path(path) && !held(path) && root.join(path).is_file())
+        .filter_map(|script| {
+            let name = script.file_name()?.to_str()?;
+            let source = match name.starts_with("init.") {
+                true => script.parent()?,
+                false => script,
+            };
+            let mut projects = (script.ancestors().skip(1)).flat_map(config::default_projects_of);
+            let project = projects.find(|project| held(project))?;
+            let (mapped, _) = super::studio_order::source_of_project(studio, &project)?;
+            (mapped == source).then_some(project)
+        })
+        .collect()
 }
 
 /// The service of an instance, its path and its class.
@@ -481,11 +502,13 @@ pub(super) fn described_paths<'a>(
 }
 
 /// The folders and scripts of the stage that are new since `held`, which has
-/// of the `changed` files what they were, the ones in a new folder left out.
+/// of the `changed` files what they were, the ones in a new folder left out. Studio
+/// has nothing of the `lacked`, whatever else stands in them.
 fn new_since(
     stage: &ExportProjectStage,
     held: &ProjectSnapshot,
     (changed, services): (&HashSet<PathBuf>, &[String]),
+    lacked: &[PathBuf],
 ) -> BTreeSet<PathBuf> {
     let Some(loaded) = &stage.loaded else {
         return BTreeSet::new();
@@ -500,11 +523,14 @@ fn new_since(
             let below = file.strip_prefix(&loaded.root);
             !below.is_ok_and(|below| changed.contains(below))
         };
-        path.is_dir()
-            && held.entries.at_and_below(folder).next().is_none()
-            && !mapped.iter().any(|source| source.starts_with(&path))
-            && !(walkdir::WalkDir::new(&path).into_iter())
-                .any(|entry| entry.is_ok_and(|it| it.file_type().is_file() && was_there(it.path())))
+        if !path.is_dir() || mapped.iter().any(|source| source.starts_with(&path)) {
+            return false;
+        }
+        lacked.iter().any(|lacked| lacked == folder)
+            || held.entries.at_and_below(folder).next().is_none()
+                && !(walkdir::WalkDir::new(&path).into_iter()).any(|entry| {
+                    entry.is_ok_and(|it| it.file_type().is_file() && was_there(it.path()))
+                })
     };
     let mut folders = HashMap::new();
     let mut new = BTreeSet::new();
@@ -576,8 +602,8 @@ fn services_as_held(
     apply_snapshot_paths(root, described, held)?;
     let aside = create_unique_directory(&root.join(".renium"), "aside-")?;
     let changed = changed.union(described).cloned().collect();
-    let new = new_since(stage, held, (&changed, services));
     let lacked = stage.lacked_by(held)?;
+    let new = new_since(stage, held, (&changed, services), &lacked);
     for (index, folder) in new.iter().enumerate() {
         retry_denied(|| fs::rename(folder, aside.join(index.to_string())))?;
     }
