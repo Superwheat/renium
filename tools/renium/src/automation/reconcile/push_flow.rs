@@ -765,7 +765,9 @@ pub(super) fn capture_scoped_push_baseline(
         // those of a captured instance Studio's.
         let places = studio_order::places_at_sync(&synced_files(context, bridge)?)?;
         for store in &taken.stores {
-            if places.refer(&mut store.now.clone())? {
+            if let Some(mut now) = store.now.clone()
+                && places.refer(&mut now)?
+            {
                 taken.whole.insert(store.service.clone());
             }
         }
@@ -774,7 +776,7 @@ pub(super) fn capture_scoped_push_baseline(
         .filter(|service| services.contains(service))
         .collect::<Vec<_>>();
     let mut moved = (taken.stores.into_iter())
-        .map(|store| (store.path, Some(SnapshotEntry::file(store.now))))
+        .map(|store| (store.path, store.now.map(SnapshotEntry::File)))
         .collect::<HeldEntries>();
     if !whole.is_empty() {
         log_global(

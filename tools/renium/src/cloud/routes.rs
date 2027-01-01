@@ -10,7 +10,7 @@ use super::paging::{PAGE_SIZE, Pager, Plan};
 use super::parameters::{
     absolutize_files, assignment, assignments, merge_assignments, parse_value,
 };
-use super::transport::{execute_authorized, placeholder_hint};
+use super::transport::{execute_authorized, is_public, placeholder_hint};
 use super::{CloudAuth, CloudIdentity, agent, read_response};
 use crate::system::files::{absolutize_for_daemon as absolute_path, atomic_write_file};
 
@@ -84,7 +84,7 @@ pub(super) struct RouteArgs {
     pub(super) wait_timeout: f64,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 pub(super) struct RoutesArgs {
     #[arg(help = "Only the operations of this command, such as data")]
     category: Option<String>,
@@ -911,14 +911,14 @@ static ROUTES: &[Route] = &[
         "avatar",
         "avatar-3d",
         "GET",
-        "/v1/users/avatar-3d",
+        "https://thumbnails.roblox.com/v1/users/avatar-3d",
         [query("USER", "userId")]
     ),
     route!(
         "avatar",
         "outfit-3d",
         "GET",
-        "/v1/users/outfit-3d",
+        "https://thumbnails.roblox.com/v1/users/outfit-3d",
         [query("OUTFIT", "outfitId")]
     ),
     route!("badge", "list", "GET", "https://badges.roblox.com/v1/universes/{universe}/badges", page "limit", "cursor"),
@@ -1113,13 +1113,6 @@ static ROUTES: &[Route] = &[
         "shutdown",
         "POST",
         "/matchmaking-api/v1/game-instances/shutdown"
-    ),
-    route!(
-        "matchmaking",
-        "shutdown-all",
-        "POST",
-        "/matchmaking-api/v1/game-instances/shutdown-all",
-        multipart
     ),
     route!(
         "matchmaking",
@@ -1464,13 +1457,6 @@ static ROUTES: &[Route] = &[
         "PATCH",
         "/legacy-groups/v1/groups/{group_id}/settings",
         [path("GROUP", "group_id")]
-    ),
-    route!(
-        "group",
-        "status",
-        "PATCH",
-        "/legacy-groups/v1/groups/{group_id}/status",
-        [path("GROUP", "group_id"), body("MESSAGE", "message")]
     ),
     route!(
         "group",
@@ -2041,7 +2027,7 @@ static ROUTES: &[Route] = &[
         "asset",
         "thumbnail-3d",
         "GET",
-        "/v1/assets-thumbnail-3d",
+        "https://thumbnails.roblox.com/v1/assets-thumbnail-3d",
         [query("ASSET", "assetId")]
     ),
     route!(
@@ -2468,10 +2454,7 @@ impl<'a> Access<'a> {
     }
 
     pub(super) fn send(&self, request: Value) -> Result<Value> {
-        let public = request["path"]
-            .as_str()
-            .is_some_and(|path| path.starts_with("https://"));
-        if public {
+        if request["path"].as_str().is_some_and(is_public) {
             return execute_authorized(self.identity, &CloudAuth::Anonymous, request)
                 .map_err(cloud_error);
         }
@@ -3610,6 +3593,76 @@ mod tests {
         )
         .unwrap();
         assert_eq!(request["body"], true);
+    }
+
+    /// What each operation sends, as `requests.txt` has it. Where one is meant
+    /// to change, the failure shows the lines to put there.
+    #[test]
+    fn every_operation_sends_what_it_always_did() {
+        let file = crate::tests::support::temp_dir("requests").join("a.json");
+        std::fs::write(&file, "{}").unwrap();
+        let file = file.to_str().unwrap();
+        let identity = CloudIdentity {
+            game_id: Some(10),
+            place_id: Some(20),
+        };
+        let sent = ROUTES.iter().map(|route| {
+            let mut args = args(route.action, &[]);
+            for operand in route.operands {
+                let value = match operand.target {
+                    Target::File(_) | Target::RawFile => file,
+                    Target::TypedBody(_) | Target::RootBody => r#"{"typed":1}"#,
+                    Target::BodyList(_) => "one,two",
+                    _ => operand.label,
+                };
+                args.values.push(value.to_string());
+            }
+            args.field = match route.body_mode {
+                _ if route
+                    .operands
+                    .iter()
+                    .any(|operand| matches!(operand.target, Target::RootBody)) =>
+                {
+                    Vec::new()
+                }
+                BodyMode::None | BodyMode::Raw(_) => Vec::new(),
+                _ if matches!(route.method, "GET" | "DELETE") => Vec::new(),
+                _ => vec!["more.field=[1]".to_string()],
+            };
+            let usage = route.usage();
+            let request = build_request(route.category, identity, args)
+                .unwrap_or_else(|error| panic!("{} {usage}: {error:#}", route.category));
+            let mut line = format!(
+                "{} {usage} | {} {}",
+                route.category,
+                request["method"].as_str().unwrap(),
+                request["path"].as_str().unwrap()
+            );
+            for (name, value) in request.as_object().unwrap() {
+                let empty = value.is_null() || value.as_object().is_some_and(Map::is_empty);
+                if !empty && !matches!(name.as_str(), "method" | "path") {
+                    line += &format!(" {name}={value}").replace(&json!(file).to_string(), "FILE");
+                }
+            }
+            line
+        });
+        let sent = sent.collect::<Vec<_>>();
+        let known = include_str!("routes/requests.txt")
+            .lines()
+            .collect::<Vec<_>>();
+        let new = sent.iter().filter(|line| !known.contains(&line.as_str()));
+        let gone = known
+            .iter()
+            .filter(|line| !sent.iter().any(|sent| sent == *line));
+        let [new, gone] = [
+            new.cloned().collect::<Vec<_>>(),
+            gone.map(|line| line.to_string()).collect(),
+        ]
+        .map(|lines| lines.join("\n"));
+        assert!(
+            new.is_empty() && gone.is_empty(),
+            "not in requests.txt:\n{new}\nonly in requests.txt:\n{gone}"
+        );
     }
 
     #[test]

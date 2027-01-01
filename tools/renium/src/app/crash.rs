@@ -70,3 +70,36 @@ fn report_directory() -> PathBuf {
         .join("diagnostics")
         .join("crashes")
 }
+
+#[cfg(test)]
+#[test]
+fn a_crash_leaves_a_report_of_itself_in_the_project() {
+    use crate::tests::support::{runs_in_its_own_process, temp_dir};
+
+    if !runs_in_its_own_process("app::crash::a_crash_leaves_a_report_of_itself_in_the_project") {
+        return;
+    }
+    let root = temp_dir("crash-report");
+    let project = r#"{"schemaVersion":1,"sourceRoot":"src","tree":{}}"#;
+    fs::write(root.join(config::PROJECT_FILE_NAME), project).unwrap();
+    std::env::set_current_dir(&root).unwrap();
+    install_hook();
+    let ended = std::thread::spawn(|| panic!("the door fell off")).join();
+    let _ = std::panic::take_hook();
+    std::env::set_current_dir(std::env::temp_dir()).unwrap();
+    assert!(ended.is_err());
+    let reports = fs::read_dir(root.join(".renium/diagnostics/crashes")).unwrap();
+    let reports = reports
+        .map(|file| fs::read(file.unwrap().path()).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(reports.len(), 1);
+    let report = serde_json::from_slice::<serde_json::Value>(&reports[0]).unwrap();
+    assert_eq!(report["message"], "the door fell off");
+    assert_eq!(report["version"], VERSION);
+    assert!(
+        report["location"]["file"]
+            .as_str()
+            .unwrap()
+            .ends_with("crash.rs")
+    );
+}

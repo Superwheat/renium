@@ -20,7 +20,7 @@ const STRING_CONFIG_KEYS = new Set([
   "link.manifest", "link.folder", "link.cacheDir", "link.gitPath",
 ]);
 const BOOLEAN_CONFIG_KEYS = new Set([
-  "yes", "backtrace", "verifyEditorPushSources", "studioHeadless",
+  "yes", "backtrace", "verifyEditorPushSources", "studioHeadless", "studioHeadlessTurns",
   "autoSyncOnSave", "editorLiveSyncEnabled",
   "studioLiveSyncEnabled", "liveSync.overridePackages",
   "gitSync.autoFetch", "gitSync.includeUntracked", "gitSync.confirmBeforePush",
@@ -54,7 +54,9 @@ const ENUM_CONFIG_KEYS = new Map<string, readonly string[]>([
   ["gitSync.stageMode", ["tracked", "configuredPaths"]],
   ["gitSync.outputBehavior", ["onStart", "onError", "silent"]],
 ]);
-const USER_CONFIG_KEYS = ["studioAudioMode", "studioFpsMode", "studioProgram", "studioHeadlessProgram", "trustedProjects"];
+const USER_CONFIG_KEYS = ["studioAudioMode", "studioFpsMode", "studioProgram", "studioHeadlessProgram", "studioHeadlessTurns", "trustedProjects"];
+/** Settings of earlier versions that a settings file can still hold. */
+const RETIRED_CONFIG_KEYS = new Set(["playTeleportEnabled", "playTeleportNative", "runImport", "studioLiveSyncPollMs"]);
 /** Programs that are started, which files of a project do not choose. */
 const PROGRAM_CONFIG_KEYS = [["cliPath"], ["gitSync", "gitPath"], ["wallySync", "wallyPath"], ["link", "gitPath"]];
 const CONFIG_GROUP_KEYS = new Set(["gitSync", "wallySync", "liveSync", "link"]);
@@ -629,7 +631,7 @@ function validateSharedConfig(config: SharedConfig): void {
         if (typeof item !== "string" || !enumValues.includes(item)) {
           throw new Error(`Renium configuration key '${dotted}' has an unsupported value`);
         }
-      } else if (dotted === "playTeleportEnabled" || dotted === "playTeleportNative") {
+      } else if (RETIRED_CONFIG_KEYS.has(dotted)) {
         continue;
       } else {
         throw new Error(`Unknown Renium configuration key '${dotted}'`);

@@ -6,6 +6,12 @@ $tokens = $null
 $parseErrors = $null
 $tree = [System.Management.Automation.Language.Parser]::ParseFile($Installer, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count -ne 0) { throw "Installer did not parse" }
+# With its progress bar, Windows PowerShell took 100 s for a download of 1 s.
+$quiet = $tree.Find({ param($node)
+    $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+        $node.Left.Extent.Text -eq '$ProgressPreference' -and $node.Right.Extent.Text -eq '"SilentlyContinue"'
+}, $false)
+if ($null -eq $quiet) { throw "The installer draws a progress bar over its downloads" }
 foreach ($name in @('Get-ReniumReleaseManifest', 'Save-ReniumReleaseAsset')) {
     $function = $tree.Find({ param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name

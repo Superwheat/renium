@@ -11814,6 +11814,38 @@ fn log_change_set_composition(
 pub(crate) mod sync_tests {
 
     #[test]
+    fn a_large_transaction_goes_to_studio_in_parts_below_the_limit_of_a_message() {
+        let source = "x".repeat(MAX_BRIDGE_CHUNK_BYTES / 3);
+        let changes = (0..7)
+            .map(|index| json!({ "index": index, "source": source }))
+            .collect::<Vec<_>>();
+        let (header, parts) = EditorTransaction::chunk_parameters(json!({
+            "transactionId": "large",
+            "services": ["Workspace"],
+            "sourceChanges": changes,
+            "propertyChanges": [{ "index": 7 }],
+        }))
+        .unwrap();
+        assert_eq!(
+            header,
+            json!({
+                "transactionId": "large", "services": ["Workspace"],
+                "totalChunks": parts.len(), "rowCount": 8,
+            })
+        );
+        assert!(parts.len() > 2, "{}", parts.len());
+        for part in &parts {
+            let length = serde_json::to_vec(part).unwrap().len();
+            assert!(length <= MAX_BRIDGE_CHUNK_BYTES, "{length}");
+        }
+        let rows = parts.concat();
+        let order = rows.iter().map(|row| row["change"]["index"].as_u64());
+        assert!(order.eq((0..8).map(Some)));
+        assert_eq!(rows[6]["kind"], "source");
+        assert_eq!(rows[7]["kind"], "property");
+    }
+
+    #[test]
     fn supplemental_documents_use_retained_originals_without_the_store() -> Result<()> {
         use crate::rbx::import_rows::{ImportRowCandidates, identity};
         use crate::settings::bytecode::SettingsBytecodeInstance;

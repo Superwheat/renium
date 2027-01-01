@@ -250,13 +250,13 @@ fn a_part_moved_outside_the_world_names_the_state_of_its_weld() {
         let mut store = TouchedStore {
             service: service.into(),
             path: PathBuf::new(),
-            now: now.into(),
+            now: Some(now.into()),
             restructured: None,
             refers_out: false,
         };
         settles_weld_states(&before, &mut store)
             .unwrap()
-            .then(|| store.now.to_vec())
+            .then(|| store.now.unwrap().to_vec())
     };
     let storage = |before, now| settled("ReplicatedStorage", before, now);
     let (none, apart) = (json!({}), json!({"State": 3}));
@@ -1068,7 +1068,12 @@ fn a_script_edited_in_studio_writes_its_file_alone() {
         plan.files((held, &store), (&captured, texts), sent)
             .map(|files| {
                 (files.into_iter())
-                    .map(|file| (file.path, String::from_utf8(file.now.into()).unwrap()))
+                    .map(|file| {
+                        (
+                            file.path,
+                            String::from_utf8(file.now.unwrap().into()).unwrap(),
+                        )
+                    })
                     .collect::<Vec<_>>()
             })
     };
@@ -1611,6 +1616,7 @@ fn the_text_of_a_script_back_in_its_place_is_pulled_with_it() {
             (store.clone(), SnapshotEntry::file(bytes.clone())),
             (of_code.clone(), file("return 1\r\n")),
             ("src/Workspace/A/Other.luau".into(), file("return 1\n")),
+            ("src/Workspace/A".into(), SnapshotEntry::Directory),
         ]),
     };
     let stands = |number: u64, parent: u64, path: &[&str], arrived| TouchedInstance {
@@ -1658,7 +1664,7 @@ fn the_text_of_a_script_back_in_its_place_is_pulled_with_it() {
         )?;
         Ok::<_, String>(
             (files.into_iter())
-                .map(|file| (file.path, file.now.into()))
+                .map(|file| (file.path, file.now.map_or_else(Vec::new, Into::into)))
                 .collect(),
         )
     };
@@ -1692,6 +1698,56 @@ fn the_text_of_a_script_back_in_its_place_is_pulled_with_it() {
         let paths = now.iter().map(|(path, _)| path).collect::<Vec<_>>();
         assert_eq!(paths, [&store, &of_code]);
     }
+
+    // The file of a script goes with it: what is empty here left.
+    let moved = |entries: &[TouchedInstance], rows: Vec<Row>, for_files| {
+        let now = pull(entries, rows, "return 1\n", for_files)?;
+        let mut now = (now.into_iter())
+            .filter(|(path, _)| *path != store)
+            .map(|(path, now)| (path, String::from_utf8(now).unwrap()))
+            .collect::<Vec<_>>();
+        now.sort();
+        Ok::<Vec<(PathBuf, String)>, String>(now)
+    };
+    let at = |name: &str| Path::new("src/Workspace/A").join(format!("{name}.luau"));
+    let named = |name: &str| instance(3, name, "ModuleScript", None);
+    let new = || instance(5, "New", "ModuleScript", None);
+    let at_new = || stands(5, 2, &["Workspace", "A", "New"], Some(2));
+    let gone = || TouchedInstance {
+        kind: "gone".into(),
+        fields: None,
+        debug_ids: vec!["0_3".into()],
+        ..touched("", &["Workspace"], &[])
+    };
+    let text = || "return 1\n".to_string();
+    let none = String::new;
+    for (entries, rows, files) in [
+        (
+            vec![came.clone(), at_new()],
+            vec![(5, None, new())],
+            vec![(at("New"), text())],
+        ),
+        (vec![gone()], vec![], vec![(at("Code"), none())]),
+        (
+            vec![stands(3, 2, &["Workspace", "A", "Renamed"], None)],
+            vec![(3, None, named("Renamed"))],
+            vec![(at("Code"), none()), (at("Renamed"), text())],
+        ),
+        (
+            vec![gone(), came.clone(), stands(5, 2, &at_code, Some(2))],
+            vec![(5, None, instance(5, "Code", "ModuleScript", None))],
+            vec![],
+        ),
+    ] {
+        assert_eq!(moved(&entries, rows.clone(), true), Ok(files));
+        let refused = moved(&entries, rows, false);
+        assert!(refused.is_err() || refused == Ok(vec![]), "{refused:?}");
+    }
+    let first = stands(5, 1, &["Workspace", "New"], Some(2));
+    assert_eq!(
+        moved(&[came.clone(), first], vec![(5, None, new())], true),
+        Err("a script has no place for its file".into())
+    );
 
     let export = |properties: Value| {
         let exported = |at, class: &str, properties: Value| SnapshotInstance {
@@ -2016,7 +2072,7 @@ fn a_store_that_loses_what_a_file_tells_of_is_not_taken() {
         let store = TouchedStore {
             service: "ReplicatedStorage".into(),
             path: "instances/ReplicatedStorage/Shared.renium".into(),
-            now: encoded(&now).into(),
+            now: Some(encoded(&now).into()),
             restructured: Some(now),
             refers_out: false,
         };
@@ -2177,7 +2233,7 @@ fn files_of_a_service_are_written_beside_one_the_project_maps() -> Result<()> {
         let touched = |path: &str, now: &[u8]| TouchedStore {
             service: "ServerStorage".into(),
             path: path.into(),
-            now: now.into(),
+            now: Some(now.into()),
             restructured: None,
             refers_out: false,
         };

@@ -1069,6 +1069,38 @@ fn import_rojo_and_init_convert_the_stock_rojo_place_project() {
 }
 
 #[test]
+fn an_init_that_is_refused_leaves_the_folder_as_it_was() {
+    fn held(folder: &Path, below: &str, all: &mut Vec<String>) {
+        for entry in fs::read_dir(folder).unwrap() {
+            let entry = entry.unwrap();
+            let name = format!("{below}{}", entry.file_name().to_string_lossy());
+            match entry.file_type().unwrap().is_dir() {
+                true => held(&entry.path(), &format!("{name}/"), all),
+                false => all.push(name),
+            }
+        }
+    }
+    for (taken, more, told) in [
+        ("src", "git", "requires a directory at"),
+        ("RENIUM.md/own.txt", "git", "requires a file at"),
+        (".git", "git", "git"),
+    ] {
+        let fx = empty_folder("init-refused");
+        write_files(&fx, &[(taken, "mine"), ("notes.txt", "mine")]);
+        let path = fx.path("");
+        let refused = fx.json(&["init", &path, "--guides", "always", "--with", more]);
+        let refused = refused.err();
+        assert!(refused.contains(told), "{taken}: {refused}");
+        let mut left = Vec::new();
+        held(&fx.root, "", &mut left);
+        left.sort();
+        let mut wanted = [taken, "notes.txt"];
+        wanted.sort_unstable();
+        assert_eq!(left, wanted, "{refused}");
+    }
+}
+
+#[test]
 fn init_maps_the_scripts_a_folder_holds() {
     let rows: [(&[&str], Value); 4] = [
         (

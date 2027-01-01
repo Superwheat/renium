@@ -675,6 +675,55 @@ int main()
         REQUIRE(drawn == (own ? blank : arrow));
     }
 
+    // In a test that Renium started the game in front gets it with a click, and
+    // can always let go. The next test begins anew, and after it all is as ever.
+    wchar_t testName[64]{};
+    std::swprintf(testName, ARRAYSIZE(testName), L"Local\\renium-test-%lu", selfPid);
+    const HANDLE test = CreateEventW(nullptr, TRUE, FALSE, testName);
+    renium_game_mouse::connected = true;
+    for (const bool clicked : {false, true, false})
+    {
+        if (clicked)
+            renium_game_mouse::give();
+        else
+            ResetEvent(test);
+        pointed = 0;
+        holds = false;
+        REQUIRE(Mouse::onHold(&middle) && holds == clicked);
+        REQUIRE(Mouse::onPoint(300, 250) && pointed == clicked);
+        holds = true;
+        REQUIRE(Mouse::onHold(nullptr) && !holds);
+    }
+    CloseHandle(test);
+    REQUIRE(Mouse::onHold(&middle) && holds && Mouse::onPoint(300, 250) && pointed == 1);
+
+#if defined(_M_X64)
+    // A test window loads the panels for people with a click or key in it, not
+    // when it comes to the front, with the click that does that, or by a pointer.
+    bool wasFront = false;
+    const struct { bool front, pressed, used; } looks[]{
+        {false, true, false}, {true, true, false}, {true, false, false}, {true, true, true}, {false, true, false}, {false, false, false}};
+    for (const auto& look : looks)
+    {
+        observedForegroundPid = look.front ? selfPid : selfPid + 1;
+        observedLeftButtonHeld = look.pressed;
+        REQUIRE(renium_panels::isUsed(wasFront) == look.used);
+    }
+    observedLeftButtonHeld = false;
+    observedForegroundPid = selfPid;
+#endif
+
+    // RENIUM_STUDIO_MONITOR names the screen, and one that is not there none.
+    for (const DWORD monitor : {1u, 99u})
+    {
+        int x = CW_USEDEFAULT, y = CW_USEDEFAULT;
+        launchMonitor = monitor;
+        placeOnRequestedMonitor(x, y, 400, 300);
+        POINT at{x, y};
+        REQUIRE((x == CW_USEDEFAULT) == (monitor == 99) && (monitor == 99 || MonitorFromPoint(at, MONITOR_DEFAULTTONULL)));
+    }
+    launchMonitor = 0;
+
     REQUIRE(recordingsKeepTheirSound(selfPid) == 0);
 
     // A Studio that ended with the lock of all Studios leaves it usable, also

@@ -462,6 +462,56 @@ fn set_result(property: &str) -> Value {
 }
 
 #[test]
+fn one_call_reads_several_saved_values() {
+    let fx = Fixture::new("several");
+    let root = fx.path("");
+    let names = |found: &Value| {
+        let found = found.as_array().unwrap().iter();
+        let named = found.map(|one| {
+            one["n"]
+                .as_str()
+                .or(one["name"].as_str())
+                .unwrap()
+                .to_string()
+        });
+        named.collect::<Vec<_>>()
+    };
+    assert_eq!(
+        fx.both(&[
+            "bg",
+            &fx.store_arg("Workspace"),
+            "Lobby.Door",
+            "Anchored",
+            "Transparency",
+            "Owner",
+        ]),
+        json!({ "Anchored": true, "Transparency": 0.5, "Owner": "Ada" })
+    );
+    let both = fx.both(&["in", "Workspace", "Lobby.Door", "Target", "-r", &root]);
+    assert_eq!(names(&both), ["Door", "Target"], "{both}");
+    let place = fx.path("several.rbxl");
+    fx.text(&["bep", "-r", &root, "-o", &place]).ok();
+    // Selectors of one kind are alternatives, those of two kinds narrow each other.
+    for (selectors, expected) in [
+        (&["-n", "Door", "-n", "Target"][..], &["Door", "Target"][..]),
+        (
+            &["-c", "ModuleScript", "-c", "ObjectValue"],
+            &["Config", "Link", "Target"],
+        ),
+        (
+            &["-s", "print('spawn')", "-s", "rounds"],
+            &["Config", "Spawner"],
+        ),
+        (&["-n", "Door", "-n", "Target", "-c", "Part"], &["Door"]),
+    ] {
+        let found = fx.json(&[&["q", &place], selectors].concat()).ok();
+        let mut found = names(&found["matches"]);
+        found.sort();
+        assert_eq!(found, expected, "{selectors:?}");
+    }
+}
+
+#[test]
 fn set_property_writes_every_value_form() {
     let fx = Fixture::new("set-values");
     let store = fx.store_arg("Workspace");
@@ -2111,4 +2161,21 @@ fn set_property_takes_a_place_back_to_its_default() {
         get("Orientation"),
         json!({"_type": "Vector3", "x": 0.0, "y": 90.0, "z": 0.0})
     );
+}
+
+#[test]
+fn commands_without_studio_leave_its_sound_alone() {
+    for (line, resumes) in [
+        (&["rbx", "ck"][..], false),
+        (&["rbx", "report"], false),
+        (&["rbx", "some-plugin"], false),
+        (&["rbx", "status"], true),
+    ] {
+        let command = Cli::try_parse_from(line).unwrap().command;
+        assert_eq!(
+            crate::resumes_global_studio_controls(&command),
+            resumes,
+            "{line:?}"
+        );
+    }
 }

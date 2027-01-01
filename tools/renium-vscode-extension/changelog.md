@@ -4,12 +4,24 @@
 
 ### Fixes
 
+- **Your mouse stays yours when you look at a test.** In a test that an agent started, a first-person game took the mouse to the middle of its view as soon as you switched to Studio. Now it takes the mouse only once you click into the game, and lets go when you leave. A test you start in Studio yourself behaves as before. Since 0.8.1 this happened more often, because tests with `--with` and `--random` run in the Studio you have open. Applies on Windows, macOS and Linux.
 - **Film of a moment in which Studio stood still:** it is as long as what it shows. The pictures drawn right after it were spread out, so the film could come out a second too long.
 - **Changes that Studio tells nobody of now come into the files.** The keys of a curve or a haptic effect, the entries of a `LocalizationTable`, the emotes of a `HumanoidDescription`, the attenuation of an `AudioEmitter` or `AudioListener`, the points of a `Path2D`, the values of a `StyleRule` or `StyleQuery`, and the materials of `MaterialService` were left out by `rbx pl` and Live Sync where nothing else of the instance had changed, and a push could write over them without a conflict. A push now also sets them in an instance that Studio has already; it used to say that nothing had changed.
 - **A push turns a `WeldConstraint` on again** that somebody turned off in Studio, and `rbx cmp` tells of one that is off on one side.
 - **Filters hold for pulls in every project.** In a project that maps no folders, a pull brought what `filters` in `renium.project.jsonc` keeps out of the files.
 - **Rigs stay as the files have them when a push changes their joints.** Parts that a `Motor6D` or `Weld` holds could end up moved, or the joint's `C0` and `C1` other than in the files, when one push changed both.
 - **Part colors arrive as the nearest color Studio can hold.** A color value of 0.3 became 76 of 255 in Studio where a push changed it, and is now 77 as everywhere else.
+- **3D thumbnails in `rbx oc`:** `asset thumbnail-3d`, `avatar avatar-3d` and `avatar outfit-3d` answer again; they asked an address where Roblox has none. `group status` and `matchmaking shutdown-all`, which Roblox no longer offers, are gone.
+- **`rbx rs --quality` of 6 or less on an NVIDIA card:** it makes the smallest file. The card took the number for none at all, and the film came out larger than one at 95.
+- **`jumps` of a film:** the edge of something that moves slowly is no longer named as a change all at once. At low graphics levels Studio draws it in steps of two pixels.
+- **Keeping an instance whose contents the other side deleted.** When a decision (`rbx lon --resolve`, `rbx vcm --prefer`) keeps an instance that the other side deleted, it now keeps everything inside it, and references between those instances no longer ask again. It could come back empty.
+- **Instance deleted in the files and moved elsewhere in Studio.** `rbx pl` and `rbx ps` now report it as one conflict and both decisions work. A pull could undo the deletion or lose the moved instance after the decision.
+- **`rbx init --with git` when Git refuses.** It no longer leaves a `.gitattributes` in the folder.
+- **VS Code warning about `studioHeadlessTurns`.** After `rbx cfg set studioHeadlessTurns true`, the extension no longer calls it an unknown setting.
+- **`rbx re -o film.mp4`** puts the film there. It ended the recording and wrote nothing at that path. With an ending that is neither `.mp4` nor `.png` it now refuses and the recording goes on.
+- **Settings of older versions in the editor.** The extension no longer refuses a settings file that still holds one that is gone, such as `playTeleportNative`.
+- **Commit & Push in the editor works in a project without an `instances` folder.** It ended with "pathspec 'instances' did not match any files".
+- **`rbx bb SERVICE --project-root FOLDER` is taken**, and a read with `--src` of a folder in another project finds that project.
 
 ## 0.8.2 - 2027-01-01
 

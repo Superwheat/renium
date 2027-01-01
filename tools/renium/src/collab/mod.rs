@@ -777,3 +777,173 @@ impl Session {
         value
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    const SCRIPT: &str = "src/ServerScriptService/Main.server.luau";
+    const OTHER: &str = "src/ReplicatedStorage/Shared.luau";
+    const LINES: &str = "one\ntwo\nthree\nfour\nfive\n";
+
+    #[track_caller]
+    fn soon(what: &str, is_so: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !is_so() {
+            assert!(started.elapsed() < Duration::from_secs(40), "{what}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// As when the program ends, which tells the room nothing.
+    fn end(manager: Manager) {
+        for session in manager.sessions.lock_recover().values() {
+            session.stop.store(true, Ordering::Release);
+            if let Some(worker) = session.worker.lock_recover().take() {
+                worker.join().unwrap();
+            }
+            session.room.stop();
+        }
+    }
+
+    fn local() -> StartOptions {
+        StartOptions {
+            name: Some("host".to_string()),
+            relay: None,
+            tunnel: false,
+        }
+    }
+
+    /// Two people share a project, both their programs start again, and the
+    /// host ends it.
+    #[test]
+    fn a_shared_project_outlives_a_restart_and_ends_with_its_host() {
+        let test = "collab::tests::a_shared_project_outlives_a_restart_and_ends_with_its_host";
+        if !crate::tests::support::runs_in_its_own_process(test) {
+            return;
+        }
+        let temporary = std::env::temp_dir();
+        let home = crate::system::files::create_unique_directory(&temporary, "collab").unwrap();
+        for name in ["HOME", "LOCALAPPDATA", "XDG_DATA_HOME", "XDG_STATE_HOME"] {
+            // SAFETY: this test is alone in its process.
+            unsafe { std::env::set_var(name, home.join("user")) };
+        }
+        let (host, guest) = (home.join("host"), home.join("guest"));
+        let write = |root: &Path, file: &str, text: &str| {
+            let file = root.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        };
+        let has = |root: &Path, file: &str, text: &str| {
+            fs::read_to_string(root.join(file)).is_ok_and(|held| held == text)
+        };
+        write(&host, "renium.project.jsonc", "{\"schemaVersion\": 1}\n");
+        write(&host, SCRIPT, LINES);
+        write(&host, OTHER, LINES);
+        // Above what one message of a connection holds by itself.
+        let large = (0..1_500_000).map(|line| format!("-- {line:09}\n"));
+        let large = large.collect::<String>();
+        assert!(large.len() > 16 << 20);
+        write(&host, "src/ReplicatedStorage/Large.luau", &large);
+
+        let manager = Manager::default();
+        let invite = |manager: &Manager, root: &Path| {
+            let status = manager.status(root).unwrap();
+            status["invite"].as_str().unwrap().to_string()
+        };
+        let is_ready = |manager: &Manager, root: &Path| {
+            let status = manager.status(root).unwrap();
+            status["ready"] == true && status["error"].is_null()
+        };
+        let started = manager.start(&host, local()).unwrap();
+        assert_eq!(
+            (&started["role"], &started["name"]),
+            (&json!("host"), &json!("host"))
+        );
+        soon("the host is ready", || is_ready(&manager, &host));
+        let again = manager.start(&host, local()).unwrap_err().to_string();
+        assert!(again.contains("already running") && again.contains("rbx collab stop"));
+        let nothing = manager.start(&home.join("empty"), local()).unwrap_err();
+        assert!(nothing.to_string().contains("no renium.project.jsonc"));
+
+        let first = invite(&manager, &host);
+        let wrong = format!("{first}0");
+        let asked = Instant::now();
+        let refused = manager.join(&guest, &wrong, None).unwrap_err().to_string();
+        assert!(asked.elapsed() < ANSWER_WAIT, "{:?}", asked.elapsed());
+        assert!(refused.contains("does not take this invite"), "{refused}");
+        assert_eq!(manager.status(&guest).unwrap()["running"], false);
+        assert!(!guest.join("renium.project.jsonc").exists());
+        manager.join(&guest, &first, Some("guest".into())).unwrap();
+        soon("the guest is ready", || is_ready(&manager, &guest));
+        assert!(has(&guest, SCRIPT, LINES));
+        assert!(has(&guest, "src/ReplicatedStorage/Large.luau", &large));
+        let people = |root: &Path| {
+            let status = manager.status(root).unwrap();
+            let people = status["participants"].as_array().unwrap().iter();
+            people
+                .map(|one| one["user"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        soon("each sees the other", || {
+            people(&host) == ["host", "guest"] && people(&guest) == ["guest", "host"]
+        });
+        write(&host, SCRIPT, &LINES.replace("one", "host one"));
+        soon("the host's edit", || {
+            has(&guest, SCRIPT, &LINES.replace("one", "host one"))
+        });
+        write(&guest, SCRIPT, LINES);
+        soon("the guest's edit", || has(&host, SCRIPT, LINES));
+
+        end(manager);
+        assert_eq!(listed_folders().len(), 2);
+        write(&host, SCRIPT, &LINES.replace("one", "host one"));
+        write(&guest, SCRIPT, &LINES.replace("five", "guest five"));
+        write(&host, OTHER, &LINES.replace("three", "host three"));
+        write(&guest, OTHER, &LINES.replace("three", "guest three"));
+        let manager = Manager::default();
+        manager.resume_all();
+        soon("the host goes on", || is_ready(&manager, &host));
+        let second = invite(&manager, &host);
+        assert_ne!(first, second);
+        soon("the guest tells what is missing", || {
+            let status = manager.status(&guest).unwrap();
+            let error = status["error"].as_str().unwrap_or_default();
+            status["connected"] == false && error.contains("join again with the invite")
+        });
+        manager.join(&guest, &second, Some("guest".into())).unwrap();
+        let both = LINES
+            .replace("one", "host one")
+            .replace("five", "guest five");
+        soon("both edits are on both sides", || {
+            has(&host, SCRIPT, &both) && has(&guest, SCRIPT, &both)
+        });
+        soon("both versions of a line stay, and that is told", || {
+            let told = |root| manager.status(root).unwrap()["conflicts"].to_string();
+            let kept = |root: &Path| {
+                let text = fs::read_to_string(root.join(OTHER)).unwrap_or_default();
+                ["<<<<<<< ", "host three", "guest three", ">>>>>>> "]
+                    .iter()
+                    .all(|part| text.contains(part))
+            };
+            kept(&host) && kept(&guest) && told(&guest).contains("Shared.luau")
+        });
+
+        assert_eq!(
+            manager.stop(&host).unwrap(),
+            json!({"stopped": true, "role": "host"})
+        );
+        soon("the guest is told of the end", || {
+            let status = manager.status(&guest).unwrap();
+            let error = status["error"].as_str().unwrap_or_default();
+            status["ended"] == true && error.contains("The host ended this session")
+        });
+        manager.stop(&guest).unwrap();
+        assert!(listed_folders().is_empty() && manager.is_idle());
+        assert_eq!(manager.stop(&guest).unwrap(), json!({"stopped": false}));
+        assert!(has(&guest, SCRIPT, &both), "the files stay");
+        let _ = fs::remove_dir_all(&home);
+    }
+}

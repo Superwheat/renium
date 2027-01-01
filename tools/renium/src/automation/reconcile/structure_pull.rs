@@ -6,7 +6,7 @@
 use super::instance_pull::{
     CapturedInstance, OfStore, TAKEN_WITH, accepted_row, by_stores, camera_names, children_of,
     conversions_in, copies_in, files_of_texts, holds_more, holds_scripts, most_captured,
-    names_refused, refused, stands_within, subtree, too_many,
+    names_refused, refused, same_text, stands_within, subtree, too_many,
 };
 use super::*;
 use crate::settings::bytecode::blocks::{UnlikeValues, decode_rows_with_structure};
@@ -163,6 +163,8 @@ pub(crate) struct TakenIn {
     places: Vec<usize>,
     /// The files that scripts left, from the folder of the service.
     left: Vec<PathBuf>,
+    /// The instances of the plan now whose scripts have no file yet.
+    put: BTreeSet<usize>,
     pub(crate) refers_out: bool,
 }
 
@@ -537,29 +539,67 @@ impl<'t> StructurePull<'t> {
             store: taken,
             places,
             left,
+            mut put,
             refers_out,
         } = self.apply(captured, known, as_pulled, pushed)?;
+        let pushed = pushed.is_some();
+        if pushed {
+            // The files have them where the push put them.
+            put.clear();
+        }
         let texts = texts.into_iter().map(|(at, text)| (places[at], text));
-        let scripts = files_of_texts(&self.document, (held, store), texts.collect())?;
+        let (new, texts) = texts.partition::<Vec<_>, _>(|(row, _)| put.contains(row));
+        let scripts = files_of_texts(&self.document, (held, store), texts)?;
         told.extend(scripts.iter().map(|(path, _)| path.clone()));
+        let mut scripts = (scripts.into_iter())
+            .filter_map(|(path, now)| Some((path, Some(now?))))
+            .collect::<Vec<_>>();
         let folder = match left.is_empty() {
             true => PathBuf::new(),
             false => super::merge::script_folder_in_project(store)
                 .map_err(|error| format!("{error:#}"))?,
         };
-        for left in left {
-            let above = left
-                .ancestors()
-                .skip(1)
-                .take_while(|above| *above != Path::new(""));
-            if (above.map(|above| folder.join(above))).any(|above| {
-                held.entries.get(&above) == Some(&SnapshotEntry::Directory)
-                    && !holds_scripts(held, &above)
+        let mut left = (left.into_iter().map(|left| folder.join(left))).collect::<BTreeSet<_>>();
+        if !pushed {
+            left = (left.iter().map(|left| held_script(held, left)))
+                .collect::<Option<_>>()
+                .ok_or("a script that left has no file")?;
+        }
+        let stays = |path: &Path| pushed || !left.contains(path);
+        for left in &left {
+            let above = (left.ancestors().skip(1)).take_while(|above| **above != *folder);
+            if above.into_iter().any(|above| {
+                held.entries.get(above) == Some(&SnapshotEntry::Directory)
+                    && !holds_scripts(held, above, stays)
             }) {
                 return Err("a script left its folder empty".into());
             }
-            told.insert(folder.join(left));
         }
+        if new.len() != put.len() {
+            return Err("a script stands in another file".into());
+        }
+        let rows = new.iter().map(|(row, _)| *row).collect::<Vec<_>>();
+        let paths = super::merge::source_paths_of_rows(&self.document, store, &rows)
+            .map_err(|error| format!("{error:#}"))?;
+        let mut put = BTreeSet::new();
+        for (path, (_, text)) in paths.into_iter().zip(new) {
+            let path = path.ok_or("a script has no file")?;
+            let is_free = held_script(held, &path).is_none_or(|held| !stays(&held));
+            let above = path.parent().and_then(|above| held.entries.get(above));
+            if !is_free || above != Some(&SnapshotEntry::Directory) {
+                return Err("a script has no place for its file".into());
+            }
+            let was = held.entries.get(&path);
+            let stays = matches!(was, Some(SnapshotEntry::File(was)) if same_text(was, &text));
+            put.insert(path.clone());
+            scripts.extend((!stays).then(|| (path, Some(text.into_bytes()))));
+        }
+        if !pushed {
+            let gone = left.difference(&put);
+            scripts.extend(gone.map(|gone| (gone.clone(), None)));
+        }
+        told.extend(put);
+        told.extend(left);
         let (mut files, mut changed) = (Vec::new(), Vec::new());
         if let Some((now, changes)) = taken {
             let document = std::mem::take(&mut self.document);
@@ -572,20 +612,18 @@ impl<'t> StructurePull<'t> {
             files.push(TouchedStore {
                 service: self.service.to_string(),
                 path: store.to_path_buf(),
-                now: now.into(),
+                now: Some(now.into()),
                 restructured,
                 refers_out,
             });
             changed = changes;
         }
-        files.extend((scripts.into_iter()).filter_map(|(path, now)| {
-            Some(TouchedStore {
-                service: self.service.to_string(),
-                path,
-                now: now?.into(),
-                restructured: None,
-                refers_out: false,
-            })
+        files.extend((scripts.into_iter()).map(|(path, now)| TouchedStore {
+            service: self.service.to_string(),
+            path,
+            now: now.map(Into::into),
+            restructured: None,
+            refers_out: false,
         }));
         Ok((files, changed))
     }
@@ -847,6 +885,7 @@ impl<'t> StructurePull<'t> {
                 store: None,
                 places: number,
                 left: Vec::new(),
+                put: BTreeSet::new(),
                 refers_out,
             });
         }
@@ -907,10 +946,11 @@ impl<'t> StructurePull<'t> {
             .filter(|(row, path)| path.is_some() && path.as_ref() != now(*row))
             .filter_map(|(_, path)| path.clone())
             .collect::<Vec<_>>();
-        let taken = |(row, path): (&usize, &Option<PathBuf>)| {
-            path.is_some() && scripts.get(*row) != Some(path)
-        };
-        let moves_files = !left.is_empty() || order.iter().zip(&paths).any(taken);
+        let put = (order.iter().zip(&paths).enumerate())
+            .filter(|(_, (row, path))| path.is_some() && scripts.get(**row) != Some(*path))
+            .map(|(at, _)| at)
+            .collect::<BTreeSet<_>>();
+        let moves_files = (!left.is_empty() || !put.is_empty()) && (pushed.is_some() || !for_files);
         drop(placing);
         let in_files = match pushed {
             Some(pushed) => {
@@ -938,6 +978,7 @@ impl<'t> StructurePull<'t> {
             store: Some((bytes, changes)),
             places: places.ok_or("a captured instance stands nowhere")?,
             left,
+            put,
             refers_out,
         })
     }
@@ -1284,6 +1325,16 @@ impl<'t> StructurePull<'t> {
         }
         changes
     }
+}
+
+/// The file of `held` that the script at `path` has: in its other form too, and
+/// under the older ending.
+fn held_script(held: &ProjectSnapshot, path: &Path) -> Option<PathBuf> {
+    [path.to_path_buf(), path.with_extension("lua")]
+        .into_iter()
+        .flat_map(|path| [Some(path.clone()), other_file_form(&path)])
+        .flatten()
+        .find(|path| matches!(held.entries.get(path), Some(SnapshotEntry::File(_))))
 }
 
 /// Has what `row` refers to by position stand where `places` says.

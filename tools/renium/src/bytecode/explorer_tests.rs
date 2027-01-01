@@ -155,6 +155,41 @@ fn revealing_opens_only_the_parents_and_a_corrupt_store_keeps_the_last_good_view
     assert_eq!(state.reload_services(&services).unwrap(), expected);
 }
 
+#[test]
+fn a_script_that_is_switched_off_is_shown_so() {
+    let (root, mut document) = fixture();
+    let _cleanup = crate::system::files::OnDrop::new(|| {
+        let _ = fs::remove_dir_all(&root);
+    });
+    let kinds = [
+        ("Script", "Enabled", false, true),
+        ("LocalScript", "Disabled", true, true),
+        ("Script", "Enabled", true, false),
+        ("Folder", "Enabled", false, false),
+    ];
+    for (index, (class, property, value, _)) in (1..).zip(&kinds) {
+        let instance = &mut document.instances[index];
+        instance.class_name = (*class).into();
+        instance.properties = [((*property).into(), json!(value))].into_iter().collect();
+    }
+    document
+        .write_file(&service_settings_path(&root.join("Workspace")))
+        .unwrap();
+    let folder = root.to_str().unwrap();
+    let args = ["ed", "--project-root", folder, "--src", folder];
+    let args = ExplorerDaemonArgs::try_parse_from(args).unwrap();
+    let mut state = ExplorerDaemonState::new(args).unwrap();
+    state.initialize().unwrap();
+    for (index, (class, property, value, off)) in (1..).zip(&kinds) {
+        let mut rows = Vec::new();
+        let service = &state.service_states["Workspace"];
+        state.push_instance_row(&mut rows, service, index, 1, ExplorerViewMode::Normal);
+        let flags = rows[0][7].as_u64().unwrap();
+        let shown = flags & u64::from(EXPLORER_ROW_DISABLED) != 0;
+        assert_eq!(shown, *off, "{class} {property}={value}");
+    }
+}
+
 fn fixture() -> (PathBuf, SettingsBytecode) {
     let root = crate::system::files::create_unique_directory(
         &std::env::temp_dir(),
@@ -225,4 +260,21 @@ fn lazy_indexes_preserve_source_references_and_metadata_aliases() {
     );
     assert_eq!(node["canonicalSettingsId"], "script-0");
     assert_eq!(node["settingsFile"], json!(file));
+}
+
+#[test]
+fn a_read_leaves_out_what_the_engine_makes_and_what_is_only_bytes() {
+    let payload = json!({"_type": "SharedString", "base64": "AAAA"});
+    for (name, value, hidden) in [
+        ("MeshSize", json!([1, 2, 3]), true),
+        ("VertexCount", json!(3), true),
+        ("UnscaledVolume", json!(1.5), true),
+        ("UniqueId", json!("1"), true),
+        ("HistoryId", json!("1"), true),
+        ("PhysicalConfigData", payload, true),
+        ("Size", json!([1, 2, 3]), false),
+        ("Anchored", json!(true), false),
+    ] {
+        assert_eq!(hidden_by_default(name, &value), hidden, "{name}");
+    }
 }

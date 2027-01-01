@@ -5618,6 +5618,8 @@ fn launch_play_session(
     let mut watch = LaunchWatch::new(bridge, &launch.edit_runtime_id);
     #[cfg(any(windows, target_os = "linux"))]
     let _child_guard = own_windows.then(|| watch.protect_children(together));
+    let own_game = watch.edit_pid.filter(|_| !own_windows);
+    let mouse = own_game.and_then(crate::studio::game_mouse::start);
     let _panels = watch.hold_panels();
     if own_windows {
         watch.hold_last_test();
@@ -5660,6 +5662,7 @@ fn launch_play_session(
             .filter(|entry| entry["role"] == BRIDGE_ROLE_PLAY_CLIENT)
             .count();
         if server_ready && client_count >= plan.clients_needed() {
+            crate::studio::game_mouse::hand_over(mouse);
             let result = started_result(bridge, launch, plan, clients);
             return Ok(LaunchOutcome::Started(result));
         }
@@ -8775,7 +8778,8 @@ pub(crate) fn record_start_command(args: RecordStartArgs) -> Result<()> {
     print_json_output(&result, false)
 }
 
-pub(crate) fn record_end_command(args: RecordEndArgs) -> Result<()> {
+pub(crate) fn record_end_command(mut args: RecordEndArgs) -> Result<()> {
+    let kept = recording_review::film_path(&mut args.review, args.no_review)?;
     let mut result = try_daemon_control_request(
         op::RECORD_END,
         json!({
@@ -8783,11 +8787,13 @@ pub(crate) fn record_end_command(args: RecordEndArgs) -> Result<()> {
         }),
     )?
     .context("No Renium recording is active")?;
+    let put = kept.map(|kept| recording_review::put_film(&mut result, &kept));
     if result["video"] != false {
         let review = (!args.no_review).then_some(&args.review);
         recording_review::attach_review(&mut result, review);
     }
-    print_tables(&result)
+    print_tables(&result)?;
+    put.unwrap_or(Ok(()))
 }
 
 pub(crate) fn list_clients_command(args: ListClientsArgs) -> Result<()> {
@@ -10910,6 +10916,37 @@ mod compact_result_tests {
         assert_eq!(lines.len() - 2 + left.parse::<usize>().unwrap(), 3002);
         assert!(lines.iter().all(|line| !line.is_empty()));
         assert_eq!(shown_luau_text("short", &[], |_| None), "short");
+    }
+
+    #[test]
+    fn what_costs_a_caller_tokens_is_said_now_and_then() {
+        let mut advice = TokenAdvice::default();
+        let chunk = |name: &str, number: u32| {
+            format!(
+                "local door = workspace:FindFirstChild(\"{name}\")\nlocal near = {{}}\n\
+                 for _, part in workspace:GetDescendants() do if part:IsA(\"BasePart\") and \
+                 (part.Position - door.Position).Magnitude < {number} then table.insert(near, part.Name) end end\n\
+                 return near, #near, door:GetFullName(), door.Position, door.Size, door.Transparency"
+            )
+        };
+        let told = (1..=12)
+            .map(|run| advice.resent(&chunk(&format!("Door{run}"), run)))
+            .collect::<Vec<_>>();
+        let said = told.iter().flatten().copied().collect::<Vec<_>>();
+        assert_eq!(
+            said,
+            [3, 6, 12],
+            "the third time, then each time it doubles"
+        );
+        assert!(
+            (0..9).all(|_| advice.resent("return 1").is_none()),
+            "a short one costs nothing"
+        );
+        let digits = json!({"results": ["1.23456789 2.34567891 3.45678912 4.56789123"]});
+        let few = json!({"results": [1.234_567_89, "1.5 2.25"]});
+        assert!(!advice.long_floats(&digits) && !advice.long_floats(&few));
+        assert!(advice.long_floats(&digits), "the second run of its kind");
+        assert!(resent_chunk_hint(3, true).contains("rbx lc -f FILE"));
     }
 
     #[test]

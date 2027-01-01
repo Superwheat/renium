@@ -340,4 +340,117 @@ mod tests {
             "MossyOldBrickWall"
         );
     }
+    fn made(words: &[&str]) -> Result<Value> {
+        use clap::Parser as _;
+        let typed = [&["rbx", "gm"][..], words].concat();
+        let args = match crate::cli::Cli::try_parse_from(typed)?.command {
+            crate::cli::Commands::GenerateModel(args) => args,
+            _ => unreachable!(),
+        };
+        check(&args)?;
+        let order = order(&args)?;
+        Ok(json!([order.tool, order.arguments, order.place]))
+    }
+
+    #[test]
+    fn each_kind_asks_its_own_tool_for_what_was_given() {
+        let parts = ["--part", "Lid", "--part", "Hinge"];
+        let to = ["--name", "Chest", "--parent", "Workspace.Made"];
+        let place = json!({ "name": "Chest", "parentPath": "Workspace.Made" });
+        let given = |words: &[&str]| made(words).unwrap();
+        assert_eq!(
+            given(&[&["a chest", "--size", "2,3,4"][..], &parts, &to].concat()),
+            json!(["generate_mesh", {
+                "textPrompt": "a chest",
+                "partNames": "Lid,Hinge",
+                "size": { "x": 2.0, "y": 3.0, "z": 4.0 },
+            }, place])
+        );
+        assert_eq!(
+            given(&[&["a chest", "--kind", "parts"][..], &parts, &to].concat()),
+            json!(["generate_procedural_model", {
+                "prompt": "a chest",
+                "partNames": "Lid,Hinge",
+            }, place])
+        );
+        let walk = ["a limp", "--kind", "animation", "--seconds", "3", "--from"];
+        assert_eq!(
+            given(&[&walk[..], &["77"], &to].concat()),
+            json!(["generate_animation", {
+                "textPrompt": "a limp",
+                "duration": 3.0,
+                "inputAssetId": "77",
+            }, place])
+        );
+        assert_eq!(
+            given(&["the old knight", "--kind", "avatar"]),
+            json!(["generate_avatar", {
+                "textPrompt": "the old knight",
+                "avatarName": "OldKnight",
+            }, { "made": "Workspace.OldKnight", "parentPath": null }])
+        );
+        assert_eq!(
+            given(&["rust", "--kind", "texture", "--on", "Workspace.Crate"]),
+            json!(["generate_texture", {
+                "textPrompt": "rust",
+                "instance_path": "Workspace.Crate",
+            }, { "path": "Workspace.Crate" }])
+        );
+    }
+
+    #[test]
+    fn what_a_kind_has_no_use_for_is_refused() {
+        for (words, told) in [
+            (
+                &["x", "--kind", "avatar", "--size", "1,1,1"][..],
+                "--size goes with --kind mesh only",
+            ),
+            (
+                &["x", "--seconds", "3"],
+                "--seconds goes with --kind animation only",
+            ),
+            (&["x", "--kind", "texture"], "--on Workspace.Crate"),
+            (&[], "Describe what to make"),
+            (
+                &["--image", "a.png", "--unanchored"],
+                "do not go with --image",
+            ),
+        ] {
+            let error = made(words).unwrap_err().to_string();
+            assert!(error.contains(told), "{words:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_tools_that_rbx_does_itself_are_named_by_its_commands() {
+        let tools = [
+            json!({ "name": "generate_mesh", "description": "Makes a mesh." }),
+            json!({
+                "name": "generate_scene",
+                "description": "Builds a scene. It takes a while.\nMore.",
+                "inputSchema": {
+                    "required": ["prompt", "datamodel_type"],
+                    "properties": {
+                        "studio_id": { "type": "string" },
+                        "datamodel_type": { "enum": ["Edit", "Server"], "description": "Where" },
+                        "prompt": { "type": "string", "description": "What" },
+                    },
+                },
+            }),
+        ];
+        assert_eq!(
+            listing(&tools),
+            "generate_scene: Builds a scene.\nCommands of rbx do these: generate_mesh = rbx gm"
+        );
+        let about = about(&tools[1]);
+        assert!(
+            about.contains("\nprompt (string, required): What"),
+            "{about}"
+        );
+        assert!(
+            about.contains("\ndatamodel_type (Edit|Server): Where"),
+            "{about}"
+        );
+        assert!(!about.contains("studio_id"), "{about}");
+    }
 }

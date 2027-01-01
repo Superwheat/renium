@@ -65,6 +65,25 @@ const checkInstaller = () => {
       throw new Error(`the installer left ${left.map((entry) => entry.name)} behind in ${shell}`);
     }
   }
+  // The one who installs chooses an editor, none or to leave, before anything is installed.
+  const home = path.join(temporary, "choosing home");
+  const editors = path.join(temporary, "editors");
+  fs.mkdirSync(home);
+  fs.mkdirSync(editors);
+  fs.writeFileSync(path.join(editors, "codium"), "#!/bin/sh\necho 1.0.0 x64\n", { mode: 0o755 });
+  const choose = (input) => {
+    const { status, stdout } = childProcess.spawnSync("sh", [path.join(root, "install.sh"), "--interactive"], {
+      env: { HOME: home, SHELL: "/bin/bash", PATH: `${editors}:/usr/bin:/bin` },
+      encoding: "utf8",
+      input,
+    });
+    return `${status} ${stdout}`;
+  };
+  const left = choose("many\n0\n");
+  expectText(left, "3 ", "VSCodium\n", ". Nowhere: only rbx and the Studio plugin\n0. Exit\n", "Enter a number from 0 to ", "Installation cancelled.");
+  if (fs.existsSync(path.join(home, ".renium"))) throw new Error("leaving the installer installed Renium");
+  const nowhere = left.match(/(\d+)\. Nowhere/)[1];
+  expectText(choose(`${nowhere}\n`), "0 ", "Renium 9.9.9 was installed");
 };
 
 const hasCommand = (command) => childProcess.spawnSync(
@@ -83,6 +102,17 @@ try {
     const stub = path.join(temporary, "renium-stub.cmd");
     fs.writeFileSync(stub, "@echo off\r\necho %1^|%2\r\n");
     const launcher = path.join(packageFiles, "rbx.cmd");
+    // Luau keeps what cmd.exe itself would read otherwise.
+    const luau = "return 1 < 2 and 'a|b & c > d ^ e %PATH% !x!'";
+    const shown = path.join(temporary, "shown.cjs");
+    fs.writeFileSync(shown, "console.log(process.argv.at(-1)); process.exit(0)");
+    const received = childProcess.execFileSync("cmd.exe", ["/d", "/s", "/c", `"rbx.cmd l "${luau.replace("%PATH%", "%%NOT_SET%%")}""`], {
+      cwd: packageFiles,
+      env: { ...process.env, RENIUM_CLI: process.execPath, NODE_OPTIONS: `--require "${shown.replaceAll("\\", "/")}"` },
+      encoding: "utf8",
+      windowsVerbatimArguments: true,
+    }).trim();
+    if (received !== luau.replace("%PATH%", "%%NOT_SET%%")) throw new Error(`rbx.cmd changed the Luau: ${received}`);
     run("cmd.exe", ["/d", "/c", "rbx.cmd f Workspace"], { RENIUM_CLI: stub });
     run("powershell.exe", ["-NoProfile", "-Command", `& '${launcher}' f Workspace`], { RENIUM_CLI: stub });
     if (hasCommand("pwsh.exe")) {

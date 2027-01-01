@@ -481,7 +481,7 @@ struct CookieLogin {
 impl CookieLogin {
     fn new(root: &str, cookie: &str) -> Self {
         // Another address, which an answer may lead to, must not get the cookie.
-        let agent = ureq::AgentBuilder::new()
+        let agent = crate::system::tools::web()
             .redirects(0)
             .timeout_connect(Duration::from_secs(10))
             .timeout_read(Duration::from_secs(120))

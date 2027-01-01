@@ -1640,6 +1640,8 @@ mod tests {
     use clap::Parser;
     use rbx_dom_weak::{InstanceBuilder, WeakDom};
 
+    use crate::tests::web::Web;
+
     #[test]
     fn a_busy_place_is_blamed_on_team_create_only_where_somebody_is_in_it() {
         let nobody = json!({ "data": [] });
@@ -2013,6 +2015,223 @@ mod tests {
         let files = published_files(&root);
         assert_eq!(files["Game.rbxl"], (10, 22));
         assert_eq!(files["Test.rbxl"], (11, 21));
+    }
+
+    /// What `rbx publish --open-cloud` of a file with `more` says for a new
+    /// user whose key may publish to place 20 of universe 10.
+    fn published_file(more: &[&str]) -> Result<Value> {
+        let file = crate::tests::support::temp_dir("publish-file").join("Game.rbxl");
+        write_place(&file, &["Part"]);
+        let file = file.to_str().unwrap();
+        let typed = [
+            &["rbx", "publish", "--open-cloud", "--file", file][..],
+            &["--universe", "10", "--place-id", "20", "--wait-live", "0"],
+            &["--key-env", crate::tests::support::KEY_ENV],
+            more,
+        ]
+        .concat();
+        open_cloud(&args(&typed), None)
+    }
+
+    const UPLOAD: &str = "POST apis.roblox.com/universes/v1/10/places/20/versions?versionType=";
+
+    #[test]
+    fn an_upload_through_open_cloud_names_its_version_and_whether_players_get_it() {
+        if !crate::tests::support::runs_for_a_new_user(
+            "project::publish::tests::an_upload_through_open_cloud_names_its_version_and_whether_players_get_it",
+        ) {
+            return;
+        }
+        let status = std::sync::Arc::new(Mutex::new(json!([])));
+        let listed = status.clone();
+        let web = Web::saying(move |asked| {
+            let page = asked
+                .line()
+                .contains("GET apis.roblox.com/place-version-history-api/v1/20/history");
+            Some(match page {
+                true => json!({ "placeVersions": *listed.lock().unwrap() }).into(),
+                false => json!({ "versionNumber": 7 }).into(),
+            })
+        });
+        let publish = |statuses: Value| {
+            *status.lock().unwrap() = statuses;
+            published_file(&[]).unwrap()
+        };
+        let live = publish(json!([{ "version": 7, "publishStatus": 1 }]));
+        assert_eq!(live["versionNumber"], 7);
+        assert_eq!(
+            (&live["published"], &live["live"]),
+            (&json!(true), &json!(true))
+        );
+        let sent = web.asked();
+        assert_eq!(sent[0].line(), format!("{UPLOAD}Published"));
+        assert_eq!(sent[0].header("x-api-key"), Some("the-key"));
+        assert_eq!(
+            sent[0].header("content-type"),
+            Some("application/octet-stream")
+        );
+        assert!(rbx_binary::from_reader(&sent[0].body[..]).is_ok());
+
+        let replaced = publish(json!([{ "version": 7, "publishStatus": 2 }]));
+        assert_eq!(replaced["live"], false);
+        assert!(replaced["hint"].as_str().unwrap().contains("later publish"));
+        let stored = publish(json!([{ "version": 7, "publishStatus": 0 }]));
+        assert_eq!(stored["live"], false);
+        assert!(stored["hint"].as_str().unwrap().contains("as a save"));
+        let unlisted = publish(json!([]));
+        assert_eq!(
+            (&unlisted["published"], &unlisted["live"]),
+            (&json!(true), &Value::Null)
+        );
+
+        web.asked();
+        let saved = published_file(&["--saved"]).unwrap();
+        assert_eq!(
+            (&saved["published"], &saved["versionNumber"]),
+            (&json!(false), &json!(7))
+        );
+        assert_eq!(web.lines(), [format!("{UPLOAD}Saved")]);
+    }
+
+    /// Studio gives no snapshot of its own here: the answer of the background
+    /// process is the base it was given, or a place without one.
+    #[test]
+    fn a_publish_as_another_place_stands_on_the_version_before_it() {
+        if !crate::tests::support::runs_for_a_new_user(
+            "project::publish::tests::a_publish_as_another_place_stands_on_the_version_before_it",
+        ) {
+            return;
+        }
+        let folder = crate::tests::support::temp_dir("publish-as");
+        let before = folder.join("before.rbxl");
+        write_place(&before, &["Part", "Model"]);
+        let before = fs::read(before).unwrap();
+        crate::daemon::TEST_DAEMON.set(Some(|operation, parameters| match operation {
+            op::STUDIO_STATUS => json!({ "playRunning": false, "placeVersion": 3 }),
+            op::LIVE_STATUS => json!({ "daemon": { "running": false } }),
+            op::PLACE_SNAPSHOT => {
+                let output = Path::new(parameters["output"].as_str().unwrap());
+                match parameters["base"].as_str() {
+                    Some(base) => drop(fs::copy(base, output).unwrap()),
+                    None => write_place(output, &["Folder"]),
+                }
+                json!({ "ok": true, "base": parameters["base"], "instances": 3, "placeId": 5 })
+            }
+            other => panic!("nothing asks for {other}"),
+        }));
+        let known = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (has_history, place) = (known.clone(), before.clone());
+        let web = Web::saying(move |asked| {
+            let line = asked.line();
+            if line.contains("/v1/20/history") {
+                let versions = json!([{ "version": 7 }, { "version": 6 }]);
+                let known = has_history.load(std::sync::atomic::Ordering::Relaxed);
+                return known.then(|| json!({ "placeVersions": versions }).into());
+            }
+            Some(match line.as_str() {
+                version if version.contains("/assetId/20/version/7") => {
+                    json!({ "location": "https://files.rbxcdn.com/place" }).into()
+                }
+                "GET files.rbxcdn.com/place" => place.as_slice().into(),
+                _ => json!({ "versionNumber": 8 }).into(),
+            })
+        });
+        let publish = |more: &[&str]| {
+            let typed = [
+                &["rbx", "publish", "--open-cloud", "--as", "20"][..],
+                &["--universe", "10", "--wait-live", "0"],
+                &["--key-env", crate::tests::support::KEY_ENV],
+                more,
+            ]
+            .concat();
+            publish_as_open_cloud(&args(&typed), None, 20).unwrap()
+        };
+        let uploads = || {
+            let asked = web.asked().into_iter();
+            let uploads = asked.filter(|asked| asked.line().starts_with(UPLOAD));
+            uploads.map(|upload| upload.body).collect::<Vec<_>>()
+        };
+        let kept = folder.join("kept.rbxl");
+        // SAFETY: this process runs this test alone, and nothing else of it
+        // reads its environment now.
+        unsafe { std::env::set_var("RENIUM_PUBLISH_SNAPSHOT", &kept) };
+
+        let tried = publish(&["--dry-run"]);
+        assert_eq!(
+            [&tried["published"], &tried["previousVersion"]],
+            [&json!(false), &json!(7)]
+        );
+        assert!(uploads().is_empty());
+
+        let done = publish(&[]);
+        assert_eq!(
+            [&done["published"], &done["versionNumber"]],
+            [&json!(true), &json!(8)]
+        );
+        assert!(done["base"].is_string(), "{done}");
+        assert_eq!(uploads(), std::slice::from_ref(&before));
+        assert_eq!(fs::read(&kept).unwrap(), before);
+        let base = Path::new(done["base"].as_str().unwrap());
+        assert!(!base.exists(), "the version before it is left behind");
+
+        known.store(false, std::sync::atomic::Ordering::Relaxed);
+        let first = publish(&[]);
+        assert_eq!(
+            [&first["base"], &first["previousVersion"]],
+            [&Value::Null; 2]
+        );
+        assert_eq!(uploads(), [fs::read(&kept).unwrap()]);
+    }
+
+    #[test]
+    fn a_refused_upload_says_what_is_in_its_way_and_is_not_repeated() {
+        if !crate::tests::support::runs_for_a_new_user(
+            "project::publish::tests::a_refused_upload_says_what_is_in_its_way_and_is_not_repeated",
+        ) {
+            return;
+        }
+        let refused = |status: u16, members: Option<Value>, history: Option<Value>| {
+            let web = Web::saying(move |asked| {
+                let page = |body: &Option<Value>| body.clone().map(Into::into);
+                match &asked.address {
+                    members_of if members_of.ends_with("/active_session/members") => page(&members),
+                    history_of if history_of.contains("/v1/20/history") => page(&history),
+                    _ => Some((status, json!({ "message": "Server is busy" })).into()),
+                }
+            });
+            let told = format!("{:#}", published_file(&[]).unwrap_err());
+            let uploads = web.lines();
+            let uploads = uploads.iter().filter(|line| line.starts_with(UPLOAD));
+            assert_eq!(uploads.count(), 1);
+            told
+        };
+        let ann = json!({ "data": [{ "id": 7, "name": "Ann" }] });
+        let history = json!({ "placeVersions": [
+            { "version": 9 }, { "version": 8, "isPublished": true },
+        ] });
+        let nobody = json!({ "data": [] });
+        let told = refused(409, Some(ann), Some(history.clone()));
+        assert!(
+            told.contains("team_create_active") && told.contains("Ann has"),
+            "{told}"
+        );
+        let told = refused(409, Some(nobody), Some(history));
+        assert!(
+            told.contains("unpublished_newer_save") && told.contains("Version 9"),
+            "{told}"
+        );
+        let told = refused(409, None, None);
+        assert!(
+            told.contains("Server is busy") && told.contains("A Team Create session"),
+            "{told}"
+        );
+        let told = refused(403, None, None);
+        assert!(
+            told.contains("HTTP 403") && !told.contains("not confirmed"),
+            "{told}"
+        );
+        let told = refused(500, None, None);
+        assert!(told.contains("Publish was not confirmed"), "{told}");
     }
 
     #[test]
