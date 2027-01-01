@@ -2769,26 +2769,6 @@ fn restore_filtered_baseline_deletions(
     Ok(())
 }
 
-fn value_references_any_id(value: &Value, ids: &HashSet<String>) -> bool {
-    match value {
-        Value::Array(values) => values
-            .iter()
-            .any(|value| value_references_any_id(value, ids)),
-        Value::Object(object) => {
-            let direct = object
-                .get("settingsId")
-                .or_else(|| object.get("instanceId"))
-                .and_then(Value::as_str)
-                .is_some_and(|id| ids.contains(id));
-            direct
-                || object
-                    .values()
-                    .any(|value| value_references_any_id(value, ids))
-        }
-        _ => false,
-    }
-}
-
 #[derive(Clone, Copy)]
 enum FilteredFieldKind {
     Property,
@@ -2800,13 +2780,6 @@ impl FilteredFieldKind {
         match self {
             Self::Property => FilterScope::Property(name),
             Self::Attribute => FilterScope::Attribute(name),
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Property => "property",
-            Self::Attribute => "attribute",
         }
     }
 }
@@ -2839,35 +2812,6 @@ fn apply_reverse_field_filters(
         } else {
             fields.remove(&name);
         }
-    }
-    Ok(())
-}
-
-fn restore_removed_reference_fields(
-    fields: &mut Map<String, Value>,
-    baseline_fields: Option<&Map<String, Value>>,
-    removed_ids: &HashSet<String>,
-    settings_id: &str,
-    kind: FilteredFieldKind,
-) -> Result<()> {
-    let names = fields
-        .iter()
-        .filter_map(|(name, value)| {
-            value_references_any_id(value, removed_ids).then_some(name.clone())
-        })
-        .collect::<Vec<_>>();
-    for name in names {
-        let value = baseline_fields
-            .and_then(|fields| fields.get(&name))
-            .filter(|value| !value_references_any_id(value, removed_ids))
-            .cloned()
-            .with_context(|| {
-                format!(
-                    "Cannot filter Studio-only reference from instance '{settings_id}' {} '{name}'; no safe baseline value exists",
-                    kind.label()
-                )
-            })?;
-        fields.insert(name, value);
     }
     Ok(())
 }
@@ -3020,35 +2964,6 @@ fn apply_reverse_filters(
             document.instances[index].attributes.clear();
         } else {
             remove.insert(index);
-        }
-    }
-    let removed_ids = remove
-        .iter()
-        .map(|index| document.instances[*index].settings_id.clone())
-        .collect::<HashSet<_>>();
-    if !removed_ids.is_empty() {
-        for index in 0..document.instances.len() {
-            if remove.contains(&index) {
-                continue;
-            }
-            let settings_id = document.instances[index].settings_id.clone();
-            let baseline_instance = baseline_by_id
-                .get(&settings_id)
-                .map(|(instance, _, _)| instance);
-            restore_removed_reference_fields(
-                &mut document.instances[index].properties,
-                baseline_instance.map(|instance| &instance.properties),
-                &removed_ids,
-                &settings_id,
-                FilteredFieldKind::Property,
-            )?;
-            restore_removed_reference_fields(
-                &mut document.instances[index].attributes,
-                baseline_instance.map(|instance| &instance.attributes),
-                &removed_ids,
-                &settings_id,
-                FilteredFieldKind::Attribute,
-            )?;
         }
     }
     let kept = (0..document.instances.len())

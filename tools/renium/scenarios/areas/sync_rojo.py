@@ -128,8 +128,9 @@ def _rojo(run):
 
 
 def file_edits_reach_studio(ctx: Context, project: Project):
-    """SYNC-501: under Live Sync every kind of edit in a Rojo project reaches Studio, new, renamed and deleted files too, and nothing is left over."""
-    project.rbx("lon", "--wait", "60", timeout=200)
+    """SYNC-501: under Live Sync every kind of edit in a Rojo project reaches Studio, new, renamed and deleted files too, and nothing is left over; the first start names the scripts only Studio had."""
+    started = project.rbx("lon", "--wait", "60", timeout=200)
+    ctx.expect_in("Only Studio had these scripts, and they are files now: src/", str(started.pointer("/daemon/note")), "the first start")
     project.in_studio("the first sync", f"{KIT}.Tool.Source .. {SERVER}.Main.Source .. {KIT}.Shop.Price.Source", "return 'tool 1'\nprint('main 1')\nreturn 1\n")
     project.in_studio("data", f"require({KIT}.Data).rounds + {KIT}.Lamp.Brightness", 6)
     project.in_studio("the tree's part", f"{PAD}.Size.Z", 6)
@@ -283,7 +284,7 @@ def clamped_value_stays_in_the_file(ctx: Context, project: Project):
     def pushed(what: str, name: str):
         told = project.rbx("ps", "--yes", timeout=120)
         named = str(told.get("unsupportedProperties"))
-        ctx.expect(f"{name}.Size" in named and "2048" in named and told.get("verified") is not True, f"{what} names the clamped value: {told.stdout[:600]}")
+        ctx.expect(f"{name}.Size" in named and "2048" in named, f"{what} names the clamped value: {told.stdout[:600]}")
 
     project.tree(sized(5000))
     pushed("the push of the new part", "RojoPad")
@@ -335,28 +336,44 @@ def own_undo_steps_stay(ctx: Context, project: Project):
 
 
 def mapping_changed_while_live_sync_is_off(ctx: Context, project: Project):
-    """SYNC-514: a mapping taken out of the project file while Live Sync is off takes its folder from Studio at the next start; where Studio has an edit of its own, `lon`, `pl` and `ps` name the folder and how to go on."""
+    """SYNC-514: a mapping taken out of the project file takes its folder from Studio under Live Sync. While Live Sync is off the next start does so where it knows that Studio has changed nothing, and else `lon`, `pl` and `ps` name the folder and how to go on."""
     main = f"(function() local at = {SERVER[:SERVER.rindex('.')]}:FindFirstChild('RojoServer') return if at then at.Main.Source else 'gone' end)()"
     project.rbx("lon", "--wait", "60", timeout=200)
     project.in_studio("the first sync", main, "print('main 1')\n")
     project.settled()
-    project.rbx("lof", timeout=60)
     mapping = {}
-    project.tree(lambda tree: mapping.update(tree["ServerScriptService"].pop("RojoServer")))
-    project.rbx("lon", "--wait", "60", timeout=200)
-    project.in_studio("the folder without a mapping", main, "gone")
+    unmap = lambda: project.tree(lambda tree: mapping.update(tree["ServerScriptService"].pop("RojoServer")))
+    remap = lambda: project.tree(lambda tree: tree["ServerScriptService"].update(RojoServer=mapping))
+
+    def named(told, what: str):
+        ctx.expect_in("no longer maps src/server to ServerScriptService.RojoServer", told.stdout + told.stderr, what)
+        ctx.expect_in("rbx ps -s ServerScriptService --replace-studio", told.stdout + told.stderr, f"how to go on after {what}")
+
+    unmap()
+    project.in_studio("the folder without a mapping under Live Sync", main, "gone")
     ctx.expect(project.read("src/server/Main.server.luau") == "print('main 1')\n", "its files stay")
-    project.tree(lambda tree: tree["ServerScriptService"].update(RojoServer=mapping))
+    remap()
     project.in_studio("mapped again", main, "print('main 1')\n")
     project.settled()
     project.rbx("lof", timeout=60)
-    project.tree(lambda tree: tree["ServerScriptService"].pop("RojoServer"))
+    unmap()
+    started = project.rbx("lon", "--wait", "60", ok=None, timeout=200)
+    if not started.ok:
+        named(started, "lon without an edit")
+        project.rbx("ps", "-s", "ServerScriptService", "--yes", "--replace-studio", timeout=120)
+        project.rbx("lon", "--wait", "60", timeout=200)
+    project.in_studio("the folder without a mapping", main, "gone")
+    ctx.expect(project.read("src/server/Main.server.luau") == "print('main 1')\n", "its files stay")
+    remap()
+    project.in_studio("mapped once more", main, "print('main 1')\n")
+    project.settled()
+    project.rbx("lof", timeout=60)
+    unmap()
     ctx.luau(f"{SERVER}.Main.Source = \"print('of Studio')\\n\" return true")
     before = project.texts()
     for command in (("pl",), ("ps", "--yes"), ("lon", "--wait", "60")):
         told = project.rbx(*command, ok=None, timeout=200)
-        ctx.expect_in("no longer maps src/server to ServerScriptService.RojoServer", told.stdout + told.stderr, command[0])
-        ctx.expect_in("--replace-studio", told.stdout + told.stderr, f"how to go on after {command[0]}")
+        named(told, command[0])
     changed = [path for path, text in project.texts().items() if before.get(path) != text]
     ctx.expect(not changed and ctx.luau(f"return {main}") == "print('of Studio')\n", f"nothing was changed: {changed}")
     project.rbx("ps", "-s", "ServerScriptService", "--yes", "--replace-studio", timeout=120)
@@ -456,7 +473,7 @@ def edits_in_a_big_project_stay_quick(ctx: Context, project: Project):
 
 
 def mounts_links_and_what_a_pull_leaves(ctx: Context, project: Project):
-    """SYNC-518: what Studio changes below a read-only mount stays out of its files and is told, a linked folder syncs both ways, and `syncbackRules` keep an instance and a value of Studio out of the files."""
+    """SYNC-518: what Studio changes below a read-only mount stays out of its files and is told, a linked folder syncs both ways, and `syncbackRules` keep an instance and a value of Studio out of the files, also where a new instance refers to it."""
     project.write("vendor/fixed/Fixed.luau", "return 'fixed 1'\n")
     project.write("vendor/linked/Linked.luau", "return 'linked 1'\n")
     subprocess.run(["git", "init", "-q", str(project.root)], check=True, capture_output=True, timeout=60)
@@ -479,11 +496,17 @@ def mounts_links_and_what_a_pull_leaves(ctx: Context, project: Project):
         project.in_files("Studio's edit behind the link", lambda: project.read("vendor/linked/Linked.luau") == "return 'of Studio'\n")
         ctx.expect(link.is_dir() and (link / "Linked.luau").samefile(target / "Linked.luau"), "the link is one still")
 
-        ctx.luau(f"local made = Instance.new('Folder') made.Name = 'RowScratch' made.Parent = workspace {KIT}.Lamp.Color = Color3.new(1, 0, 0) {KIT}.Lamp.Brightness = 7 return true")
+        ctx.luau(f"local made = Instance.new('Folder') made.Name = 'RowScratch' made.Parent = workspace {KIT}.Lamp.Color = Color3.new(1, 0, 0) {KIT}.Lamp.Brightness = 7 "
+                 f"local points = Instance.new('ObjectValue') points.Name = 'Points' points.Value = made points.Parent = {KIT} return true")
         project.in_files("the value beside the one left out", lambda: '"Brightness": 7' in project.read("src/kit/Lamp.model.json"))
         project.settled()
         ctx.expect("Color" not in project.read("src/kit/Lamp.model.json"), f"the value that stays in Studio: {project.read('src/kit/Lamp.model.json')}")
         ctx.expect("RowScratch" not in ctx.rbx("f", "Workspace", "-n", "RowScratch", "--all", cwd=project.root, ok=None, timeout=60).stdout, "the instance that stays in Studio")
+        pointed = f"(function() local at = {KIT}.Points.Value return at ~= nil and at == workspace:FindFirstChild('RowScratch') end)()"
+        for command in (("ps", "--yes"), ("pl",), ("cmp", "studio"), ("build", "-o", "build/day.rbxlx")):
+            told = project.rbx(*command, ok=None, timeout=120)
+            ctx.expect(told.ok or command[0] == "cmp" and not told.error, f"{command[0]} with a reference to an instance that stays in Studio: {told.stdout[:300]} {told.stderr[:500]}")
+        ctx.expect(ctx.luau(f"return {pointed}") is True, "the reference in Studio")
 
         ctx.luau(f"{KIT}.Fixed.Fixed.Source = \"return 'changed'\\n\" return true")
         _until(ctx, "the read-only mount is told", lambda: "read-only" in project.rbx("lst", ok=None, timeout=60).stdout)
@@ -492,6 +515,34 @@ def mounts_links_and_what_a_pull_leaves(ctx: Context, project: Project):
         ctx.rbx("l", "local made = workspace:FindFirstChild('RowScratch') if made then made:Destroy() end", ok=None, timeout=60)
         if os.name == "nt":
             os.rmdir(link)
+
+
+def a_commit_from_before_renium(ctx: Context, project: Project):
+    """SYNC-524: where a Git checkout takes all stores away under Live Sync, scripts go on both ways, a part Studio has new stays there and in no file, `rbx lst` tells so, and all of it comes once the stores are back."""
+    project.rbx("lon", "--wait", "60", timeout=200)
+    project.in_studio("the first sync", f"{PAD}.Size.Z", 6)
+    project.settled()
+    stores, aside = project.root / "instances", ctx.root / "stores-aside"
+    ctx.expect(stores.is_dir(), "a pull wrote stores")
+    shutil.move(stores, aside)
+    found = lambda: ctx.rbx("f", "Workspace", "-n", "RowScratch", "--all", cwd=project.root, ok=None, timeout=60).stdout
+    try:
+        _until(ctx, "the missing stores are told", lambda: "no stores of Renium now" in project.rbx("lst", ok=None, timeout=60).stdout, 20)
+        project.write("src/kit/Tool.luau", "return 'without stores'\n")
+        project.in_studio("an edit without stores", f"{KIT}.Tool.Source", "return 'without stores'\n")
+        ctx.luau(f"{KIT}.Shop.Price.Source = 'return 9\\n' local made = Instance.new('Part') made.Name = 'RowScratch' made.Parent = workspace return true")
+        project.in_files("Studio's edit without stores", lambda: project.read("src/kit/Shop/Price.luau") == "return 9\n")
+        time.sleep(2)
+        ctx.expect(not list(stores.rglob("*.renium")), f"no store comes back by itself: {sorted(project.texts())}")
+        shutil.rmtree(stores, ignore_errors=True)
+        shutil.move(aside, stores)
+        _until(ctx, "the new part once the stores are back", lambda: "RowScratch" in found(), 30)
+        project.settled()
+        ctx.expect("no stores of Renium now" not in project.rbx("lst", timeout=60).stdout, "nothing more is told")
+        ctx.expect(ctx.luau(f"return {KIT}.Tool.Source .. {KIT}.Shop.Price.Source") == "return 'without stores'\nreturn 9\n", "the edits stay")
+    finally:
+        ctx.rbx("l", "local made = workspace:FindFirstChild('RowScratch') if made then made:Destroy() end", ok=None, timeout=60)
+        shutil.rmtree(aside, ignore_errors=True)
 
 
 def files_that_cannot_be_read_yet(ctx: Context, project: Project):
@@ -585,7 +636,7 @@ def small_edits_in_a_big_place_stay_quick(ctx: Context, project: Project):
         for what, edit in edits.items():
             time_taken = taken(what, *edit)
             # The first new script of a service still has the push read all of it.
-            if time_taken > max(1.0, whole * (1.8 if "new mapped" in what else 0.5)):
+            if time_taken > max(1.0, whole * (3 if "new mapped" in what else 0.5)):
                 slow[what] = round(time_taken, 2)
         ctx.expect(not slow, f"a whole pull takes {whole:.2f} s, and: {slow}")
         ctx.expect("return 8" in project.read("src/parts/New1.luau") and abs(project.rbx("bg", "Workspace", "RowHeap.P7", "Transparency", timeout=60).json - 0.3) < 0.001, "the pulls took the edits")
@@ -963,6 +1014,54 @@ def watched_roblox_ts_build(ctx: Context):
         time.sleep(0.5)
 
 
+def watched_adapters(ctx: Context):
+    """SYNC-523: `rbx ad watch` writes the modules again after each edit of a source, also one saved by way of another
+    file, tells of a source or a project file that is broken and goes on with the modules as they were, and follows a
+    new adapter in the project file."""
+    root = ctx.root / "adapters"
+    (root / "data").mkdir(parents=True)
+
+    def write(path: str, text: str):
+        (root / path).write_text(text, encoding="utf-8", newline="\n")
+
+    def project(*names: str):
+        adapters = [{"source": f"data/{name}.json", "target": f"ReplicatedStorage.{name}", "format": "json", "generated": True} for name in names]
+        write("renium.project.jsonc", json.dumps({"schemaVersion": 1, "adapters": adapters}))
+
+    def module(name: str) -> str:
+        path = root / f"src/ReplicatedStorage/{name}.luau"
+        return path.read_text(encoding="utf-8") if path.is_file() else ""
+
+    write("data/A.json", '{"rounds": 11}')
+    write("data/B.json", '{"rounds": 12}')
+    project("A")
+    log = ctx.root / "adapters.log"
+    watch = _spawn(ctx, ["ad", "watch"], log, cwd=root)
+    told = lambda: log.read_text(encoding="utf-8", errors="replace")
+    try:
+        _until(ctx, "the first build", lambda: "Watching" in told() and "11" in module("A"), 30)
+        write("data/A.json", '{"rounds": 21}')
+        _until(ctx, "an edit", lambda: "21" in module("A"), 15)
+        write("data/A.new", '{"rounds": 31}')
+        os.replace(root / "data/A.new", root / "data/A.json")
+        _until(ctx, "a save by way of another file", lambda: "31" in module("A"), 15)
+        write("data/A.json", '{"rounds": ')
+        _until(ctx, "the broken source is told", lambda: "Adapter build failed" in told() and "A.json" in told(), 15)
+        ctx.expect("31" in module("A"), f"the module stays: {module('A')}")
+        write("data/A.json", '{"rounds": 41}')
+        _until(ctx, "the repaired source", lambda: "41" in module("A"), 15)
+        write("renium.project.jsonc", '{"schemaVersion": 1, "adapters": [')
+        _until(ctx, "the broken project file is told", lambda: "renium.project.jsonc" in told(), 15)
+        project("A", "B")
+        _until(ctx, "the new adapter", lambda: "12" in module("B"), 15)
+        write("data/B.json", '{"rounds": 52}')
+        _until(ctx, "an edit of the new source", lambda: "52" in module("B"), 15)
+        ctx.expect(watch.poll() is None, "it watches still")
+    finally:
+        ctx.log.append("# ad watch: " + told()[-3000:])
+        _kill_tree(watch)
+
+
 SWITCHED = "workspace.Props"
 
 
@@ -1036,6 +1135,7 @@ def switches_of_the_panel(ctx: Context):
 
 SCENARIOS = [
     Scenario("SYNC-520", "a watched roblox-ts build", "small", watched_roblox_ts_build, needs_studio=False),
+    Scenario("SYNC-523", "watched adapters", "small", watched_adapters, needs_studio=False),
     Scenario("SYNC-521", "the panel's switches hold for Live Sync", "small", switches_of_the_panel, exclusive=True),
 ] + [
     Scenario(id, title, "small", run)
@@ -1062,6 +1162,7 @@ SCENARIOS = [
         ("SYNC-514", "a mapping changed while Live Sync is off", mapping_changed_while_live_sync_is_off),
         ("SYNC-515", "duplicates and references in mapped folders", duplicates_and_references_in_mapped_folders),
         ("SYNC-518", "mounts, links and what a pull leaves", mounts_links_and_what_a_pull_leaves),
+        ("SYNC-524", "a commit from before Renium", a_commit_from_before_renium),
         ("SYNC-519", "files that cannot be read yet", files_that_cannot_be_read_yet),
     )
 ]

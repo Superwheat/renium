@@ -14,6 +14,7 @@
 - **Markdown files mapped with an adapter:** a text that begins with a heading or a list no longer starts with an empty line, and a quote or a list item whose text is a paragraph stands behind its mark instead of on the line below.
 - **Ctrl+C on `rbx build --watch` in a roblox-ts project:** the compiler it started ends too. It stayed running and went on writing `out` until its next message.
 - **`rbx lkm` for a target that still stands at its old path:** the next `rbx lk` moves the script there. It went back to the old path, and the command did nothing.
+- **New reference in Studio to an instance that `filters` or `syncbackRules` leave there:** `rbx pl` and Live Sync keep it, and it leads to that instance again. The pull failed with "no safe baseline value exists", or `rbx build` and `rbx cmp` failed after it with "Reference selectors do not identify the same instance".
 - **Filter with `isA` alone:** `renium.project.jsonc` refused it with "has no matching condition". It matches the class and every class that inherits from it.
 
 ## 0.8.2 - 2027-01-01

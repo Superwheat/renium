@@ -8029,6 +8029,16 @@ mod tests {
             }
         })?;
         let staged = stage.root().join("ReplicatedStorage/Kit");
+        // A new instance refers to one that stays in Studio.
+        change("ReplicatedStorage", &|document| {
+            let at = |name| (document.instances.iter()).position(|row| row.name == name);
+            let (kit, scratch) = (at("Kit"), at("Scratch").unwrap());
+            let mut points =
+                crate::tests::support::settings_instance("new:2", "Points", "ObjectValue", kit);
+            let scratch = json!({"_type": "Ref", "instanceIndex": scratch + 1});
+            points.properties.insert("Value".into(), scratch);
+            document.instances.push(points);
+        })?;
         fs::remove_file(staged.join("Kept.luau"))?;
         for script in ["Own", "Tool"] {
             fs::write(
@@ -8068,6 +8078,12 @@ mod tests {
                 assert!(!row.properties.contains_key("Color"), "{}", store.display());
             }
         }
+        let again = stage_project(&load_project(None, Some(&root))?)?;
+        let again = service_settings_path(&again.root().join("ReplicatedStorage"));
+        let again = SettingsBytecode::read_file(&again)?.instances;
+        let points = again.iter().find(|row| row.name == "Points").unwrap();
+        let way = json!(["ReplicatedStorage", "Kit", "Lamp", "Scratch"]);
+        assert_eq!(points.properties["Value"]["pathSegments"], way);
         Ok(())
     }
 
