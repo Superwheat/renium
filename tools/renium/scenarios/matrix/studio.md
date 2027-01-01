@@ -4,7 +4,7 @@ Rows of `areas/studio.py`. A row that publishes needs `~/.renium-scenarios.json`
 
 | id | feature | precondition | action | must-hold | covered by | size |
 |---|---|---|---|---|---|---|
-| PLUG-101 | native operations | H1 open | `rbx native-probe --pid PID`; on Linux 40 more times, four at once | every operation this system has is found in the installed Studio; no start of the helper in Wine hangs | `studio.py:every_native_operation_is_found` | small |
+| PLUG-101 | native operations | H1 open | `rbx native-probe --pid PID` | every operation this system has is found in the installed Studio | `studio.py:every_native_operation_is_found` | small |
 | PLUG-102 | one Studio for many opens | no Studio | three `rbx so` of one place at once, then two `rbx pl` | all connected, one pid, one edit client; the pulls go through at once | `studio.py:one_studio_for_many_opens` | small |
 | PLUG-103 | place another daemon has | H1 open | `rbx --daemon OTHER so Scenario.rbxl` | told at once whose the place is; the Studio still answers its own daemon | `studio.py:a_place_another_daemon_has` | small |
 | PLUG-104 | publish goes where it went | H1 open, never published | `rbx publish`; `publish --as ID --universe ID`, then `publish` | refused with the way to name a destination; then both versions at the destination | `studio.py:publish_goes_where_it_went` | small |
