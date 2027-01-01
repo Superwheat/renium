@@ -5,6 +5,7 @@
 ### Fixes
 
 - **Test with players that ended as it started.** A start right after the last test could end after about 10 s with "The window of a player ended while it started". It now waits for a test server that is still closing, and a player window that Studio replaces no longer counts as a crash.
+- **Working in another agent's trial.** Commands in a Play that another agent started with `--with` keep saying so. The note came once and counted as told even where a script had discarded it. A start that is refused because of another agent's Play now names the command that started it.
 - **`rbx ck -- bash turn.sh` checks `--with`.** It refuses the folder or script that `rbx play --with` would refuse, and checks the syntax of the scripts it names.
 - **"updated 18 agent guides" in copies of a project.** `rbx test --offline` leaves the guides alone.
 - **Film of a moment in which Studio stood still:** it is as long as what it shows. The pictures drawn right after it were spread out, so the film could come out a second too long.

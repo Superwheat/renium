@@ -5033,17 +5033,22 @@ fn ensure_same_players(running: &Value, players: Option<u32>) -> Result<()> {
 }
 
 /// Refuses a start whose players or network the running session does not have.
-fn ensure_same_session(running: &Value, args: &StartStopPlayArgs) -> Result<()> {
+fn ensure_same_session(
+    running: &Value,
+    args: &StartStopPlayArgs,
+    edit_runtime_id: &str,
+) -> Result<()> {
     ensure_same_players(running, args.players)?;
+    let session = sessions::in_the_way(edit_runtime_id);
     if let Some(net) = args.net {
         bail!(
-            "--net goes with a start, and a session is running: `rbx play -r --net {0}` restarts it with that network, and `rbx net set -p 1 --preset {0}` changes client 1 without a restart",
+            "--net goes with a start, and {session}: `rbx play -r --net {0}` restarts it with that network, and `rbx net set -p 1 --preset {0}` changes client 1 without a restart",
             net.name()
         );
     }
     if let Some(trial) = &args.trial {
         bail!(
-            "{0} goes with a start, and a session is running: `rbx play -r {0}` restarts it with those scripts",
+            "{0} goes with a start, and {session}: `rbx play -r {0}` restarts it with those scripts",
             trial.asked
         );
     }
@@ -5063,7 +5068,7 @@ fn start_attempt(
 ) -> Result<AttemptOutcome> {
     let waited = Instant::now();
     if let Some(mut running) = wait_for_studio_play_ready(bridge, &launch.edit_runtime_id, wait)? {
-        ensure_same_session(&running, args)?;
+        ensure_same_session(&running, args, &launch.edit_runtime_id)?;
         saves::ensure_running(bridge, &launch.edit_runtime_id, saves.mode, &args.seed)?;
         if let Some(device) = device {
             running["device"] = device::on_every_client(device::run(
@@ -5176,7 +5181,7 @@ fn start_attempt(
                 let state = PlayState::read(bridge, &launch.edit_runtime_id, None)?;
                 if state.is_running() {
                     let running = state.into_status(bridge);
-                    ensure_same_session(&running, args)?;
+                    ensure_same_session(&running, args, &launch.edit_runtime_id)?;
                     saves::ensure_running(bridge, &launch.edit_runtime_id, saves.mode, &args.seed)?;
                     return Ok(AttemptOutcome::AlreadyRunning(running));
                 }
@@ -9927,7 +9932,7 @@ mod play_state_tests {
         assert!(ensure_same_players(&session("multi", 2), None).is_ok());
         let slow = StartStopPlayArgs::try_parse_from(["play", "-s", "--net", "high"]).unwrap();
         assert_eq!(
-            ensure_same_session(&session("play", 1), &slow)
+            ensure_same_session(&session("play", 1), &slow, "no-window")
                 .unwrap_err()
                 .to_string(),
             "--net goes with a start, and a session is running: `rbx play -r --net high` restarts it with that network, and `rbx net set -p 1 --preset high` changes client 1 without a restart"
