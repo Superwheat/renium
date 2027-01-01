@@ -328,6 +328,13 @@ impl HeldBack {
         Ok(stood)
     }
 
+    /// Whether the files stay at a store that they have as the last sync does,
+    /// for all that Studio has there by `now`.
+    pub(super) fn leaves(self, synced: &FileBytes, now: &FileBytes) -> Result<bool> {
+        let given = self.given_in_place(&[synced.clone(), synced.clone(), now.clone()])?;
+        Ok(given.is_some_and(|(given, _)| given.as_ref() == Some(synced)))
+    }
+
     /// `given` of a store whose instances all stand in the files and in Studio
     /// where the last sync has them, by those with other values alone. `None`
     /// where it takes more to tell which instance is which.

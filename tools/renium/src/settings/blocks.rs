@@ -4921,10 +4921,8 @@ pub(crate) fn values_unlike(left: &[u8], right: &[u8]) -> Result<Option<UnlikeVa
     if !left.holds_structure_of(&right) {
         return Ok(None);
     }
-    let rows = (left.blocks_held_by(&right)?.into_iter().enumerate())
-        .filter(|(_, held)| !held)
-        .flat_map(|(index, _)| left.rows_of_block(index))
-        .collect::<Vec<_>>();
+    let apart = bulk_diff::rows_unlike((&left, &right), &[])?;
+    let rows = apart.into_keys().map(|(row, _)| row).collect::<Vec<_>>();
     let (left, right) = rayon::join(|| left.rows(&rows), || right.rows(&rows));
     let unlike = (left?.into_iter().zip(right?))
         .filter(|((_, left), (_, right))| {

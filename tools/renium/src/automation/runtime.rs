@@ -1148,7 +1148,8 @@ fn pull_once(
         told_aside(&last.path, Path::new(&context.root), &published.unheld)?;
     }
     let learning = crate::app::profile::span("place state learnt");
-    forget_told_changes(&last.path, &published.publish_paths)?;
+    let read = [&published.publish_paths[..], &published.held_back].concat();
+    forget_told_changes(&last.path, &read)?;
     crate::automation::reconcile::learn_pulled(context, bridge, &last, &published, (all, before))?;
     drop(learning);
     let mut result = pull_summary(&parsed_services, &published);

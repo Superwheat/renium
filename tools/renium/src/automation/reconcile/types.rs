@@ -691,15 +691,10 @@ impl VerifiedFullPush {
 
     /// Takes what the switches of Studio's panel hold back at the last pull,
     /// so that the files stand for Studio without it. These are the files of
-    /// `project` then, and `left` tells what Studio has in place of them.
-    pub(super) fn hold_back(&mut self, held: HeldAtPull) -> Result<()> {
-        self.hold_back_beside(held, PathMap::new());
-        self.tell()
-    }
-
-    /// The same where `told` tells some of these changes already. The others
-    /// are yet to be told.
-    pub(super) fn hold_back_beside(&mut self, held: HeldAtPull, mut told: PathMap<String>) {
+    /// `project` then, and `left` has what Studio does in place of them. Where
+    /// `told` tells some of these changes already it goes on to; the others
+    /// are told once a push asks (`tell`).
+    pub(super) fn hold_back(&mut self, held: HeldAtPull, mut told: PathMap<String>) {
         let HeldAtPull { switches, studio } = held;
         self.left = LeftAlone::default();
         self.held_back = None;
@@ -1097,7 +1092,8 @@ fn with_what_was_sent(
     let [Some(then), Some(now), Some(files)] = sides else {
         return Ok(None);
     };
-    if !same_structure_frame(then, now) {
+    // Nothing was sent to it where these are the same.
+    if then == now || !same_structure_frame(then, now) {
         return Ok(None);
     }
     let Some(unlike) = values_unlike(now, files)? else {
@@ -2408,7 +2404,7 @@ impl PullLease<'_> {
             relay: self.relay,
         };
         if let Some(held) = published.held_at_pull.take() {
-            entry.hold_back(held)?;
+            entry.hold_back(held, PathMap::new());
         }
         keep_baseline(bridge, &self.release.runtime_id, entry, "pull");
         Ok(())
@@ -3148,6 +3144,7 @@ impl ScopedPull {
         if let Some(known) = known {
             (taken.stores).retain(|store| !known.is_there(&store.path, &store.now));
         }
+        let mut held_back = self.left_to_studio(args, &mut taken.stores)?;
         let with_edits = std::mem::take(&mut self.edited);
         let edited = |stores: &[TouchedStore]| {
             let moved = stores.iter().map(|store| &store.service);
@@ -3163,6 +3160,7 @@ impl ScopedPull {
             let stores = (&taken.stores[..], &edited(&taken.stores));
             match pull_instance_stores(args, &self.held.project, stores, bridge)? {
                 Some(mut published) => {
+                    published.leave_to_studio(held_back);
                     in_studios_order(&read)?;
                     let (held, root) = ((taken.premise, taken.kept), &args.project_root);
                     drop(taken);
@@ -3180,6 +3178,7 @@ impl ScopedPull {
                 }
                 None => {
                     read.clear();
+                    held_back = None;
                     taken = TouchedStores::none(self.moved.captured());
                 }
             }
@@ -3230,6 +3229,7 @@ impl ScopedPull {
         };
         in_studios_order(&read)?;
         let mut published = published;
+        published.leave_to_studio(held_back);
         let unsent = std::mem::take(&mut self.unsent);
         let held = (premise, kept);
         if let Err(error) = self.keep((bridge, runtime), &args.project_root, &mut published, held) {
@@ -3240,6 +3240,43 @@ impl ScopedPull {
         }
         published.kept_beside(unsent);
         Ok(Some(published))
+    }
+
+    /// Takes the stores out of `stores` that the files have as the last sync
+    /// does and that the switches of Studio's panel keep as they are: what
+    /// Studio has there is held back.
+    fn left_to_studio(
+        &self,
+        args: &crate::cli::PullArgs,
+        stores: &mut Vec<TouchedStore>,
+    ) -> Result<Option<HeldAtPull>> {
+        let switches = args.guard.as_ref().and_then(|guard| guard.switches());
+        let Some(switches) = switches.filter(|_| !stores.is_empty()) else {
+            return Ok(None);
+        };
+        let last = match (&args.last_sync, &args.pair_state) {
+            (None, Some(last)) => last.files(),
+            (last, _) => last.as_ref(),
+        };
+        let mut studio = HeldEntries::new();
+        for store in std::mem::take(stores) {
+            let files = match self.held.project.entries.get(&store.path) {
+                Some(SnapshotEntry::File(files)) if !self.edited.contains(&store.service) => {
+                    Some(files)
+                }
+                _ => None,
+            };
+            let is_synced = |files: &&FileBytes| {
+                last.is_some_and(|last| last.digest(&store.path) == Some(files.sha256()))
+            };
+            match files.filter(is_synced) {
+                Some(files) if switches.leaves(files, &store.now)? => {
+                    studio.insert(store.path, Some(SnapshotEntry::File(store.now)));
+                }
+                _ => stores.push(store),
+            }
+        }
+        Ok((!studio.is_empty()).then_some(HeldAtPull { switches, studio }))
     }
 
     /// Keeps the held files with the scoped services' files as the publish
@@ -3295,7 +3332,11 @@ impl ScopedPull {
         }
         let written = capture_snapshot(root, &published.publish_paths)?;
         let mut held_back = self.held.held_since();
-        let read = ScopeSet::new(&published.publish_paths);
+        let held = published
+            .held_at_pull
+            .iter()
+            .flat_map(|held| held.studio.keys());
+        let read = ScopeSet::new(published.publish_paths.iter().chain(held));
         if let Some(held) = &mut held_back {
             held.studio.retain(|path, _| !read.contains(path));
             let is_told = |path: &PathBuf| self.held.left.files.contains_key(path);
@@ -3355,8 +3396,7 @@ impl ScopedPull {
             relay: self.held.relay,
         };
         if let Some(held) = held_back {
-            entry.hold_back_beside(held, told);
-            entry.tell()?;
+            entry.hold_back(held, told);
         }
         keep_baseline(bridge, runtime, entry, "scoped pull");
         Ok(())

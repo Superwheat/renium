@@ -21,10 +21,10 @@ use crate::app::timing::{
 use crate::automation::reconcile::history;
 use crate::automation::reconcile::{
     HeldAtPull, HeldBack, KeptOrder, KnownUnkept, LastSync, LeftStores, PlacesTaken,
-    ProjectSnapshot, PulledEdits, ScopeSet, SnapshotEntry, StoresApart, Unkept, UnkeptValues,
-    apply_snapshot_paths, capture_snapshot, entry_publish_state, keep_order, kept_order,
-    last_synced_files, last_synced_store, lost_digests, name_moved_as_last, places_in_files,
-    pulled_edits, script_folders, stores_beside_put_back, sync_services,
+    ProjectSnapshot, PulledEdits, ScopeSet, SnapshotEntry, Stood, StoresApart, Unkept,
+    UnkeptValues, apply_snapshot_paths, capture_snapshot, entry_publish_state, keep_order,
+    kept_order, last_synced_files, last_synced_store, lost_digests, name_moved_as_last,
+    places_in_files, pulled_edits, script_folders, stores_beside_put_back, sync_services,
 };
 use crate::automation::{op, presence::OPENS_STUDIO};
 use crate::bytecode::acquire_settings_file_locks;
@@ -1982,6 +1982,13 @@ impl ExportProjectStage {
         let Some((held, state)) = told else {
             return Ok(Default::default());
         };
+        let scope = ScopeSet::new(&self.publish_paths);
+        let gives_values = |path: &PathBuf| is_store_path(path) || config::is_described_json(path);
+        if !staged.keys().any(gives_values) {
+            let mut stood = Stood::default();
+            stood.keep_apart(state, &scope)?;
+            return Ok((Vec::new(), stood.held_at_pull(held)));
+        }
         let last = guard.last_sync.clone();
         let Some(last) = last.or_else(|| last_synced_files(state)) else {
             return Ok(Default::default());
@@ -1998,7 +2005,6 @@ impl ExportProjectStage {
             None if current.get(path) == staged.get(path) => read(project_root, path),
             staged => Ok(staged),
         };
-        let scope = ScopeSet::new(&self.publish_paths);
         let mut stood = held.stand_in(
             project_root,
             (staged.iter())
@@ -3286,6 +3292,20 @@ impl PublishedProjectChanges {
     /// Whether the files have all that Studio changed in what the pull read.
     pub(crate) fn took_all(&self) -> bool {
         self.conflicts.is_empty() && self.unheld.is_empty()
+    }
+
+    /// Has it tell what the switches of Studio's panel `held` back besides.
+    pub(crate) fn leave_to_studio(&mut self, held: Option<HeldAtPull>) {
+        let Some(HeldAtPull { switches, studio }) = held else {
+            return;
+        };
+        let is_known = self.held_back.is_empty() || self.held_at_pull.is_some();
+        self.held_back.extend(studio.keys().cloned());
+        if is_known {
+            let before = self.held_at_pull.take().into_iter();
+            let studio = before.flat_map(|held| held.studio).chain(studio).collect();
+            self.held_at_pull = Some(HeldAtPull { switches, studio });
+        }
     }
 
     /// Whether the files and what the pull kept back of them tell all that

@@ -1426,7 +1426,7 @@ fn known_from_start(
         ..nothing_held(context, bridge, input)?
     };
     let studio = now;
-    known.hold_back(HeldAtPull { switches, studio })?;
+    known.hold_back(HeldAtPull { switches, studio }, PathMap::new());
     Ok(Ok(known))
 }
 
@@ -1741,7 +1741,7 @@ fn hold_last_sync_in(
         .map(|held_back| held.told_still(&held_back.studio, |path| !before.contains_key(path)));
     held.left = LeftAlone::default();
     if let Some(held_back) = held_back {
-        held.hold_back_beside(held_back, told.unwrap_or_default());
+        held.hold_back(held_back, told.unwrap_or_default());
     }
     Ok(moved_stores)
 }
@@ -2069,6 +2069,28 @@ fn reads_more_than(document: &SettingsBytecode, instances: usize) -> bool {
 
 type BuiltReconcilePushPlan = (ReconcilePushPlan, HashMap<String, Arc<SettingsBytecode>>);
 
+/// The changes of those `stores` that hold the same instances in the merged
+/// files and in Studio, under the same ids, read by the ones with other values.
+fn other_values_alone(
+    stores: &HashSet<PathBuf>,
+    sides: [&ProjectSnapshot; 2],
+) -> Vec<(PathBuf, PreparedEditorSettingsChange)> {
+    let change = |path: &PathBuf| {
+        let sides = sides.map(|side| side.entries.get(path));
+        let [
+            Some(SnapshotEntry::File(files)),
+            Some(SnapshotEntry::File(held)),
+        ] = sides
+        else {
+            return None;
+        };
+        let is_alike = same_structure_frame(files, held);
+        let change = is_alike.then(|| super::replacement::edited_store_alone(sides[0], sides[1]));
+        Some((path.clone(), change??))
+    };
+    stores.par_iter().filter_map(change).collect()
+}
+
 /// `studio` is Studio's copy, under the ids of the files' where it took them,
 /// and `captured` the same copy as it came.
 pub(super) fn build_reconcile_push_plan(
@@ -2148,6 +2170,12 @@ pub(super) fn build_reconcile_push_plan(
         })
         .cloned()
         .collect::<HashSet<_>>();
+    if stores_read == StoresRead::ChangedOfBoth {
+        for (path, change) in other_values_alone(&unprepared, [merged, studio]) {
+            unprepared.remove(&path);
+            prepared.insert(path, change);
+        }
+    }
     if !unprepared.is_empty() {
         if stores_read == StoresRead::ChangedOfBoth && !side_prepared.is_empty() {
             unprepared.retain(|path| {
