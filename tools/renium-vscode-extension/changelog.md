@@ -4,6 +4,10 @@
 
 ### Fixes
 
+- **`rbx test --offline` on a busy computer:** a run ends once it has worked for 120 s itself, whatever else the computer does meanwhile. What came until then is kept: results, prints, the test it was in and the line it was at. Before, all of it was lost.
+- **Waits that never end in `rbx test --offline`:** the error names the line that waits, and says whether frames came meanwhile.
+- **More members in `rbx test --offline`:** `Bone.TransformedCFrame` and `TransformedWorldCFrame`, the counts and times of `Stats` (0, with a note that nothing is drawn), base material overrides, persistent players, `GetAssetFetchStatus` and `CreateSurfaceAppearanceAsync`.
+- **`rbx test --offline` takes a folder of a project's files without a project file**, such as a copy to try things in. `fake(module, value)` stands in for a module that others require, and `fps(120)` sets how many frames come in a second.
 - **Your mouse stays yours when you look at a test.** In a test that an agent started, a first-person game took the mouse to the middle of its view as soon as you switched to Studio. Now it takes the mouse only once you click into the game, and lets go when you leave. A test you start in Studio yourself behaves as before. Since 0.8.1 this happened more often, because tests with `--with` and `--random` run in the Studio you have open. Applies on Windows, macOS and Linux.
 - **A Play you started is yours.** `rbx play -x`, `play -r` and `test --push` of an agent ended it. They leave it running now and say so; `--users-play` ends it where you asked for that.
 - **Studio goes on showing your view while an agent takes pictures.** `rbx sc` with `--look-at`, `--around`, `--size` or another view of its own showed that view in your window for some frames, and a part you dragged jumped with it. Applies on Windows, macOS and Linux.
@@ -13,6 +17,8 @@
 - **After a test your script is in front again.** When an agent's test ended, Studio showed the 3D view instead of the script you were in.
 - **Studio's panels are there when you come to a test.** In a test that an agent started in the Studio you have open, the Explorer and the other panels stayed empty until you clicked. Now they load once you are in that window.
 - **Questions in a Studio you opened wait for you.** Renium pressed buttons in some of Studio's windows by itself, also in a Studio it had not opened. And when `rbx so` puts aside work that Studio had kept after a crash, it says where that is.
+- **Even motion in films:** while a recording runs, the game draws in step with it, so its pictures are equally far apart in the game. With a game at 100 to 170 FPS they were 10 to 24 ms apart instead of 16.7, and a film looked as if it had a low frame rate. In a Studio without a window, films at `--fps 30` were uneven too, 14 to 54 ms instead of 33. Where the computer draws too slowly for that, `uneven` in the answer of `rbx re` says so.
+- **`jumps` names motion that does not run on.** `rbx re` and `rbx rf` follow small things and the view through the film and say, with second and area, where something jerks back for a moment, turns round at once, stands and goes by turns, or where many things that stood start in the same frame. Before, `jumps` named only what appears, vanishes or changes at once, so a swarm that jerked back and forth passed as good. It also names a flash of a single frame over a larger part of the picture while smoke rolls through it, which it missed.
 - **Film of a moment in which Studio stood still:** it is as long as what it shows. The pictures drawn right after it were spread out, so the film could come out a second too long.
 - **3D thumbnails in `rbx oc`:** `asset thumbnail-3d`, `avatar avatar-3d` and `avatar outfit-3d` answer again; they asked an address where Roblox has none. `group status` and `matchmaking shutdown-all`, which Roblox no longer offers, are gone.
 - **`rbx rs --quality` of 6 or less on an NVIDIA card:** it makes the smallest file. The card took the number for none at all, and the film came out larger than one at 95.
@@ -46,6 +52,11 @@
 - **`rbx lkm` for a target that still stands at its old path:** the next `rbx lk` moves the script there. It went back to the old path, and the command did nothing.
 - **New reference in Studio to an instance that `filters` or `syncbackRules` leave there:** `rbx pl` and Live Sync keep it, and it leads to that instance again. The pull failed with "no safe baseline value exists", or `rbx build` and `rbx cmp` failed after it with "Reference selectors do not identify the same instance".
 - **Filter with `isA` alone:** `renium.project.jsonc` refused it with "has no matching condition". It matches the class and every class that inherits from it.
+- **Time of day beside new instances in one push:** `rbx ps` no longer sends a new time of day and then says that nothing was sent because Studio changed it. It takes Lighting's two names of the time for one value again.
+- **Removing what Studio did not take whole:** when Studio had not taken a value of an instance, for example one that the project's `filters` hold back, removing or renaming that instance in the files no longer ends in "Studio changed it and the files removed it".
+- **`filters` that keep whole instances from Studio:** `rbx ps` failed with "was not deleted from Studio" or its like when the files removed, added or changed what such a filter names. It now leaves that in Studio as it is and in the files as they have it, and sends the rest.
+- **Live Sync beside such `filters`:** Live Sync took what a filter keeps from Studio for sent. After the next change in Studio it could bring an instance back into the files that they had removed. The files now keep their version, also over a restart of Live Sync.
+- **A class that Roblox does not have:** `rbx ps` said "Native reader class is absent from reflection metadata". It now names the instance and its class, and the class too where Studio knows it but cannot make one.
 
 ## 0.8.2 - 2027-01-01
 

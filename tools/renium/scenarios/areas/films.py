@@ -11,6 +11,7 @@ from pathlib import Path
 from run import Context, Scenario
 
 from areas.looks import WALK, _blue, _pixels, _played, _red, _size, _stop
+from areas.play import needs_sound_output
 
 # A wall in front of the camera that fills the picture, and the camera on it.
 WALL = (
@@ -98,9 +99,10 @@ def what_changes_at_once(ctx: Context):
         ctx.expect(not calm.get("jumps"), f"only moving: {calm.get('jumps')}")
         time.sleep(3)
         film = ctx.root / "jumps.mp4"
-        vanish = "if t > 1 + i * 0.3 then p:Destroy() end"
-        ctx.rbx("lc", "--detach", "swarm", swarm.replace("{seconds}", "7").replace("{vanish}", vanish), "1", timeout=60)
+        vanish = "if _G.filmed and os.clock() - _G.filmed > i * 0.3 then p:Destroy() end"
+        ctx.rbx("lc", "--detach", "swarm", swarm.replace("{seconds}", "12").replace("{vanish}", vanish), "1", timeout=60)
         ctx.rbx("rs", "-p", "1", "--size", "640x360", "--fps", "30", "--level", "3", "--max-seconds", "6", "-o", str(film), timeout=120)
+        _client(ctx, "_G.filmed = os.clock() return true")
         time.sleep(6.2)
         ended = _ended(ctx)
         jumps = ended.get("jumps") or []
@@ -234,6 +236,11 @@ def film_that_follows(ctx: Context):
         for at in (200, 1200, 2200):
             pixel = _middle(ctx, film, "--at-ms", str(at))
             ctx.expect(_red(pixel), f"the runner at {at} ms: {pixel}")
+        detail = (
+            "local colors = Random.new(1) for x = -20, 20 do for z = -20, 20 do local p = Instance.new('Part') p.Anchored = true p.Size = Vector3.new(1, colors:NextNumber(0.5, 2), 1) p.Position = Vector3.new(x, 1, z) "
+            "p.Color = Color3.new(colors:NextNumber(), colors:NextNumber(), colors:NextNumber()) p.Parent = workspace end end return true"
+        )
+        _client(ctx, detail)
         sizes = []
         for quality in ("1", "50", "95"):
             clip = ctx.root / f"q{quality}.mp4"
@@ -278,6 +285,7 @@ def input_and_what_it_shows(ctx: Context):
 def sounds_of_a_film(ctx: Context):
     """FILM-108: re lists the sounds that played with when and how loud, names two that play the same at once,
     and --no-audio leaves the sound out; a sound file is told without Studio."""
+    needs_sound_output()
     _played(ctx)
     try:
         ctx.rbx("l", "--server", (
@@ -342,6 +350,80 @@ def film_put_where_re_says(ctx: Context):
         _stop(ctx)
 
 
+def moves_as_in_the_game(ctx: Context):
+    """FILM-111: what moves evenly in the game does so in a film: its pictures are equally far apart in the
+    game's time, however many the game could draw, and re says nothing of uneven ones. With 30 a second also
+    a computer without a graphics card keeps up."""
+    _played(ctx)
+    try:
+        # The bar crosses the picture once a second, so where it stands tells the time within a second.
+        bar = (
+            "local g = Instance.new('ScreenGui') g.IgnoreGuiInset = true g.DisplayOrder = 1000 g.Parent = game.Players.LocalPlayer.PlayerGui "
+            "local back = Instance.new('Frame') back.Size = UDim2.fromScale(1, 1) back.BackgroundColor3 = Color3.new() back.BorderSizePixel = 0 back.Parent = g "
+            "local b = Instance.new('Frame') b.Size = UDim2.new(0, 40, 1, 0) b.BackgroundColor3 = Color3.new(1, 1, 1) b.BorderSizePixel = 0 b.Parent = back "
+            "game:GetService('RunService').PreRender:Connect(function() b.Position = UDim2.fromScale(os.clock() % 1, 0) end) return true"
+        )
+        _client(ctx, bar)
+
+        def filmed(film: Path) -> tuple[bool, str]:
+            ctx.rbx("rs", "-p", "1", "--size", "1280x360", "--fps", "30", "--level", "1", "--max-seconds", "4", "-o", str(film), timeout=120)
+            time.sleep(4.2)
+            ended = _ended(ctx, "--no-review")
+
+            def at(frame: int) -> float:
+                picture = film.with_name(f"{film.stem}-{frame}.png")
+                ctx.rbx("rf", str(film), "--frame", str(frame), "--crop", "0,0.5,1,0.05", "-o", str(picture), timeout=60)
+                row = [sum(pixel) > 380 for pixel in _pixels(picture)[2]]
+                return next(x for x in range(len(row)) if row[x] and not row[x - 1]) / len(row)
+
+            with ThreadPoolExecutor(4) as pool:
+                places = list(pool.map(at, range(50, 90)))
+            apart = [round(1000 * ((after - before) % 1), 1) for before, after in zip(places, places[1:])]
+            uneven = [one for one in apart if abs(one - 1000 / 30) > 5]
+            return len(uneven) <= 4 and ended.get("uneven") is None, f"ms of the game between two pictures: {apart}, {ended.json}"
+
+        # A computer that is busy with something else may hold one of them up.
+        told = []
+        while len(told) < 3:
+            is_even, said = filmed(ctx.root / f"bar{len(told)}.mp4")
+            told.append(said)
+            if is_even:
+                return
+        ctx.expect(False, f"{told}")
+    finally:
+        _stop(ctx)
+
+
+def motion_that_jerks(ctx: Context) -> None:
+    """FILM-112: jumps names where things jerk back while they move, with the area, and says nothing of the same
+    things while they go on."""
+    _played(ctx)
+    try:
+        things = (
+            "local g = Instance.new('ScreenGui') g.IgnoreGuiInset = true g.DisplayOrder = 1000 g.Parent = game.Players.LocalPlayer.PlayerGui "
+            "local back = Instance.new('Frame') back.Size = UDim2.fromScale(1, 1) back.BackgroundColor3 = Color3.fromRGB(30, 30, 40) back.BorderSizePixel = 0 back.Parent = g "
+            "local function thing(x, y, light) local f = Instance.new('Frame') f.Size = UDim2.fromScale(0.008, 0.014) f.Position = UDim2.fromScale(x, y) "
+            "f.BackgroundColor3 = Color3.fromRGB(light, light, light) f.BorderSizePixel = 0 f.Parent = back return f end "
+            "for i = 0, 119 do thing(0.03 + i % 15 * 0.065 + i // 15 % 2 * 0.02, 0.05 + i // 15 * 0.12, 130) end "
+            "local go = {} for i = 0, 27 do go[i] = thing(0, 0.11 + i % 7 * 0.12, 250) end "
+            "local n, late = 0, { [25] = 2, [26] = 4, [27] = 3 } "
+            "game:GetService('RunService').PreRender:Connect(function() n += 1 local at = n - (_G.jerks and late[n % 50] or 0) "
+            "for i, f in go do f.Position = UDim2.fromScale((i // 7 * 0.25 + i % 7 * 0.03 + at * 0.0025) % 1, f.Position.Y.Scale) end end) return true"
+        )
+        _client(ctx, things)
+        told = {}
+        for jerks in ("false", "true"):
+            _client(ctx, f"_G.jerks = {jerks} return true")
+            ctx.rbx("rs", "-p", "1", "--size", "1280x720", "--fps", "30", "--level", "1", "--max-seconds", "5", "-o", str(ctx.root / f"{jerks}.mp4"), timeout=120)
+            time.sleep(5.2)
+            lines = _ended(ctx, "--no-review").get("jumps") or []
+            told[jerks] = [line for line in lines if any(word in line for word in ("jerks", "turns", "start"))]
+        ctx.expect(told["false"] == [], f"things that go on: {told['false']}")
+        ctx.expect(any("jerks back" in line for line in told["true"]), f"things that jerk back: {told['true']}")
+    finally:
+        _stop(ctx)
+
+
 SCENARIOS = [
     Scenario("FILM-101", "moments by the game's clock", "small", moments_by_the_game_clock),
     Scenario("FILM-102", "what changes at once", "small", what_changes_at_once),
@@ -353,4 +435,6 @@ SCENARIOS = [
     Scenario("FILM-108", "sounds of a film", "small", sounds_of_a_film),
     Scenario("FILM-109", "film of an animation", "small", film_of_an_animation),
     Scenario("FILM-110", "film put where re says", "small", film_put_where_re_says),
+    Scenario("FILM-111", "a film moves as the game does", "small", moves_as_in_the_game),
+    Scenario("FILM-112", "motion that jerks", "small", motion_that_jerks),
 ]

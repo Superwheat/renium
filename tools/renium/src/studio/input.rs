@@ -3936,7 +3936,7 @@ mod windows_of_studio {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-    fn wide(text: &str) -> Vec<u16> {
+    pub(super) fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain([0]).collect()
     }
 
@@ -3954,7 +3954,7 @@ mod windows_of_studio {
     /// A window outside of every screen that never takes the focus by itself.
     /// None where nobody could see one: on a service's desktop, or in Wine
     /// without a display.
-    fn window(class: &[u16], title: &str) -> Option<HWND> {
+    pub(super) fn window(class: &[u16], title: &str) -> Option<HWND> {
         let handle = unsafe {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW,
@@ -3985,7 +3985,7 @@ mod windows_of_studio {
         assert_ne!(unsafe { IsWindowVisible(window) }, 0);
     }
 
-    fn is_below(window: HWND, other: HWND) -> bool {
+    pub(super) fn is_below(window: HWND, other: HWND) -> bool {
         std::iter::successors(Some(other), |at| {
             Some(unsafe { GetWindow(*at, GW_HWNDNEXT) }).filter(|next| !next.is_null())
         })

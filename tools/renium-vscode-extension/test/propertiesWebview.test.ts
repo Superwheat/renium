@@ -84,6 +84,41 @@ test("The filter shows the properties whose name, category or type has the text"
     { name: "Transparency", category: "Appearance", type: "number" }, { name: "Size", type: "Vector3" },
   ].filter(matchesFilter).map((prop) => prop.name).join()`);
   assert.deepEqual(["", "trans", "vector", "other", "zzz"].map(shown), ["Transparency,Size", "Transparency", "Size", "Size", ""]);
+  const input = Object.assign(new Element(), { value: "" });
+  Object.assign(view.context, { filterInput: input, render: () => view.run("drawn = filterText") });
+  for (const listener of source.match(/filterInput\.addEventListener\([^]*?\n {8}\}\);/g)!) { view.run(listener); }
+  input.value = " Trans ";
+  input.dispatch("input");
+  assert.equal(view.run("drawn"), "trans");
+  input.dispatch("keydown", { key: "Escape" });
+  assert.deepEqual([view.run("drawn"), input.value], ["", ""]);
+});
+
+test("Ctrl+Z and Ctrl+Shift+Z take back and repeat the edit of the row, or the last one where no row has the focus", () => {
+  const view = webview();
+  const source = fs.readFileSync(path.resolve(__dirname, "../../resources/properties.html"), "utf8");
+  const sent: { type: string; propertyName?: string }[] = [];
+  const body = Object.assign(new Element(), { closest: () => null });
+  const field = Object.assign(new Element(), { closest: () => ({ dataset: { propertyKey: "Size" } }) });
+  const filter = Object.assign(new Element(), { closest: () => null });
+  Object.assign(view.context, { Element, requestEditorFocusRestore: () => undefined, vscode: { postMessage: (message: typeof sent[0]) => { sent.push(message); } } });
+  Object.assign(view.document, { body });
+  view.run(/function undoOrRedo\([^]*?\n {8}\}/.exec(source)![0]);
+  view.run(/window\.addEventListener\("keydown"[^]*?\n {8}\}\);/.exec(source)![0]);
+  const press = (activeElement: Element, key: string, held: Record<string, boolean | undefined>) => {
+    sent.length = 0;
+    Object.assign(view.document, { activeElement });
+    view.window.dispatch("keydown", { key, preventDefault: () => undefined, ...held });
+    return sent.map(({ type, propertyName }) => [type, propertyName]).flat();
+  };
+  for (const held of [{ ctrlKey: true }, { metaKey: true }]) {
+    assert.deepEqual(press(field, "z", held), ["undo", "Size"]);
+    assert.deepEqual(press(field, "Z", { ...held, shiftKey: true }), ["redo", "Size"]);
+    assert.deepEqual(press(field, "y", held), ["redo", "Size"]);
+    assert.deepEqual(press(body, "z", held), ["undo", undefined], "a checkbox or list was drawn anew after its edit");
+    assert.deepEqual(press(filter, "z", held), [], "the filter keeps its own undo");
+  }
+  assert.deepEqual(press(field, "z", {}), []);
 });
 
 test("Sound rows do not retain document listeners; drag handlers end on release, blur and rerender", () => {

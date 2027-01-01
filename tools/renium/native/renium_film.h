@@ -1,7 +1,10 @@
 #pragma once
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 
 // The memory a recording shares with Studio: this header, then the pictures in
 // NV12, or with all their colors, each at a place of its own. src/studio/film.rs
@@ -47,6 +50,27 @@ static_assert(sizeof(FilmHeader) <= kFilmPictures);
 inline std::uint8_t* FilmPicture(FilmHeader* header, std::size_t slot) {
     return reinterpret_cast<std::uint8_t*>(header) + kFilmPictures + slot * header->slot_bytes;
 }
+
+// The game draws in step with a film, as with a screen of that rate: whatever is
+// ready before its moment waits for it. So the pictures of the film are equally
+// far apart in the game, not only in the file.
+class FilmPace {
+public:
+    // For `a_second` ticks and a film of `fps`. A game slower than this moves in
+    // another way, so it draws several pictures for each of a slower film.
+    FilmPace(double a_second, double fps)
+        : apart_(static_cast<std::int64_t>(a_second / (fps * std::ceil(kSlowest / fps)))) {}
+
+    // When the picture goes out that is ready `now`.
+    std::int64_t Due(std::int64_t now) {
+        if (now >= next_ + apart_) next_ = now;
+        return std::max(now, std::exchange(next_, next_ + apart_));
+    }
+
+private:
+    static constexpr double kSlowest = 30;
+    std::int64_t apart_, next_ = 0;
+};
 
 struct FilmRequest {
     std::uint32_t size, version, start, host;

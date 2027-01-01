@@ -4215,7 +4215,7 @@ pub(super) struct ReviewSelection {
     #[arg(long,value_delimiter=',',value_name="SECONDS",conflicts_with_all=["page","frame"],help="Contact sheet at these times of the game, as workspace:GetServerTimeNow() told them")]
     pub(super) at_game: Vec<f64>,
     /// What does not fit its neighbors: the largest on page 1.
-    #[arg(long,value_name="PAGE",conflicts_with_all=["page","frame","frames","at_ms","at_game"],num_args=0..=1,default_missing_value="1",value_parser = clap::value_parser!(u32).range(1..),help="What changes at once or shows for a moment, 8 on a page, the largest first: each before, at and after")]
+    #[arg(long,value_name="PAGE",conflicts_with_all=["page","frame","frames","at_ms","at_game"],num_args=0..=1,default_missing_value="1",value_parser = clap::value_parser!(u32).range(1..),help="What changes at once, shows for a moment or moves in jerks, 8 on a page, the largest first: each before, at and after")]
     pub(super) jumps: Option<u32>,
     #[arg(
         long,

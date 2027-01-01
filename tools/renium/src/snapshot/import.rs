@@ -3131,6 +3131,34 @@ mod projection_tests {
     use super::*;
 
     #[test]
+    fn two_scripts_for_one_file_are_refused_by_name_and_keep_the_first() -> Result<()> {
+        let parent = std::env::temp_dir().join("renium-one-file-tests");
+        fs::create_dir_all(&parent)?;
+        let root = crate::system::files::create_unique_directory(&parent, "two-")?;
+        let _cleanup = OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        let file = root.join("Shop.luau");
+        write_script_source_file(&file, "return 1", true)?;
+        let refused = write_script_source_file(&file, "return 2", true).unwrap_err();
+        let refused = refused.to_string();
+        assert!(
+            refused.contains("Shop.luau would hold two scripts"),
+            "{refused}"
+        );
+        assert!(
+            refused.contains("Rename one of them in Studio"),
+            "{refused}"
+        );
+        assert_eq!(fs::read_to_string(&file)?, "return 1");
+        write_script_source_file(&file, "return 3", false)?;
+        assert_eq!(fs::read_to_string(&file)?, "return 3");
+        let gone = write_script_source_file(&root.join("Gone/Shop.luau"), "", true).unwrap_err();
+        assert!(gone.to_string().starts_with("Failed to create "), "{gone}");
+        Ok(())
+    }
+
+    #[test]
     fn store_gate_keeps_scripts_and_other_exports_running() -> Result<()> {
         let parent = std::env::temp_dir().join("renium-store-gate-tests");
         fs::create_dir_all(&parent)?;

@@ -1,10 +1,12 @@
 use super::common_state::{PlacesTaken, values_beside_own_changes};
+use super::kept_out::{LeftAtStart, LeftOut, keeps_instances_out, write_beside};
 use super::lost_stores::with_stores_never_had;
 use super::unlike_rows::{ids_under, with_ids};
 use super::*;
 use crate::automation::live::joined;
 use crate::editor::twins::init_files;
 use crate::editor::types::EditedValues;
+use crate::project::storage::store_target;
 use crate::settings::bytecode::blocks::{
     instance_count, reads_in_blocks, same_structure_frame, values_unlike,
 };
@@ -3102,6 +3104,7 @@ impl Coordinator {
             return hold_for_conflicts(context, setup, &mut record, &studio_state, conflicts);
         }
 
+        let mut left_out_there = LeftAtStart::take(context, &studio, &mut merged, &mut changes)?;
         if verify_mode_holds(context, setup, &mut record, &changes)? {
             return Ok(());
         }
@@ -3173,6 +3176,7 @@ impl Coordinator {
             (&changes, &side_differences),
         )?;
         let mut named = places.name_in(&mut merged)?;
+        named.extend(places.name_in(&mut left_out_there.files)?);
         changes.editor.extend(named.iter().cloned());
         named.extend(changes.named.iter().cloned());
         changes.editor.retain(|path| !is_left_out(path));
@@ -3182,7 +3186,7 @@ impl Coordinator {
         // An instance is sent with all its values: those Studio's switches hold
         // back go there as Studio has them. A script can have another file there
         // than in the project then.
-        let (mut whole, mut named_there) = (None, None);
+        let (mut whole, mut named_there) = (None, left_out_there.there.take());
         let mut in_files = HashSet::new();
         if let Some(held) = held_back.as_ref().filter(|_| !changes.studio.is_empty()) {
             let decisions = comparison_decisions(setup, &record);
@@ -3228,14 +3232,11 @@ impl Coordinator {
                 overlay_snapshot_paths(&mut studio, &merged, &named);
                 apply_snapshot_paths(&stage.project_root, &named, &merged)?;
                 stage.note_placed(named.iter().filter(|path| keeps_ids(path, &merged)));
-                publish_captured_studio(
-                    context,
-                    bridge,
-                    stage,
-                    studio,
-                    &studio_guard,
+                left_out_there.publish(
+                    (context, bridge),
+                    (stage, studio, &studio_guard),
                     &changes.editor,
-                    &editor,
+                    [&merged, &editor],
                 )?
             }
         } else {
@@ -3274,6 +3275,7 @@ impl Coordinator {
                     args,
                     expected_project: Some(&editor),
                     kept_stores: (changes.editor.iter().cloned())
+                        .chain(left_out_there.paths.iter().cloned())
                         .chain(left_out.iter().flat_map(|_| {
                             let source = Path::new(&context.source);
                             super::lost_stores::stores_not_there(root, source, &sync_services())
@@ -3297,7 +3299,8 @@ impl Coordinator {
             // that before anything else can fail, or the next reconcile would
             // mistake Renium's own push for a Studio edit and report a conflict.
             if pending.is_empty() {
-                record_pushed_baseline(context, &setup.key, &mut record, &changes.studio, &editor)?;
+                let pushed = left_out_there.pushed([&editor, &merged]);
+                record_pushed_baseline(context, &setup.key, &mut record, &changes.studio, pushed)?;
             } else {
                 record.studio_checkpoint = None;
                 write_record(context, &setup.key, &record)?;
@@ -3306,8 +3309,10 @@ impl Coordinator {
             if !generated_paths.is_empty() {
                 apply_snapshot_paths(&stage.project_root, &generated_paths, &generated)?;
                 let whole = whole.as_mut().map(|(sent, _)| sent);
+                let sent = left_out_there.held_by(&merged);
                 let written = written_by_push(generated, whole, &mut merged)?;
                 changes.studio.extend(written);
+                (changes.editor).extend(left_out_there.take_written(&sent, &merged)?);
             }
             log_reconcile_timing("Studio push", phase);
             let phase = Instant::now();
@@ -3402,6 +3407,7 @@ impl Coordinator {
                         .cloned()
                         .collect();
                     apply_snapshot_paths(&stage.project_root, &overlap, &merged)?;
+                    left_out_there.stage(&stage, &changes.editor, [&merged; 2])?;
                     publish_studio_paths(context, stage, &changes.editor, &editor)?;
                 }
                 let synchronized = (changes.studio.union(&changes.editor))
@@ -3447,6 +3453,7 @@ impl Coordinator {
                 return Ok(());
             }
             if !changes.editor.is_empty() {
+                left_out_there.stage(&stage, &changes.editor, [&merged, &readback])?;
                 publish_studio_paths(context, stage, &changes.editor, &editor)?;
             }
             log_reconcile_timing("readback verification", phase);
@@ -4135,7 +4142,7 @@ impl Coordinator {
         // (`stores_compared_of`).
         let by_changed = crate::editor::sync::project_pushes_stores_as_held(&args)?;
         let how = (by_changed, there.is_some());
-        let mut inputs = incremental_push_inputs(root, baseline, key, &scopes, how)?;
+        let mut inputs = incremental_push_inputs(context, baseline, key, &scopes, how)?;
         let mut promoted_services = promote_heavy_deltas_to_replacement(
             context,
             &inputs.current,
@@ -4151,7 +4158,7 @@ impl Coordinator {
             // rewrites every reference into it from any service, so it plans
             // against the whole project, not the pending scopes alone.
             let full = project_compared_paths(context)?;
-            inputs = incremental_push_inputs(root, baseline, key, &full, (false, false))?;
+            inputs = incremental_push_inputs(context, baseline, key, &full, (false, false))?;
             promoted_services = promote_heavy_deltas_to_replacement(
                 context,
                 &inputs.current,
@@ -4166,6 +4173,7 @@ impl Coordinator {
             prepared: mut prepared_settings,
             mut changed,
             files,
+            left_out,
         } = inputs;
         let files = files.as_ref().unwrap_or(&current);
         // What Studio holds and what it is to hold, where that is not what the
@@ -4350,8 +4358,13 @@ impl Coordinator {
         let supporting_scopes = supporting_settings_scopes(context, &changed)?;
         let mut supporting = capture_snapshot(root, &supporting_scopes)?;
         let lost = baseline.load_scopes(root, key, &lost)?.entries;
-        let kept_stores = lost.keys().cloned().collect::<HashSet<_>>();
+        let mut kept_stores = lost.keys().cloned().collect::<HashSet<_>>();
         supporting.entries.extend(lost);
+        for path in left_out.iter().filter(|path| is_store_path(path)) {
+            let sent = current.entries.get(path).cloned();
+            (supporting.entries).extend(sent.map(|store| (path.clone(), store)));
+            kept_stores.insert(path.clone());
+        }
         let supporting_paths = supporting.entries.keys().cloned().collect::<HashSet<_>>();
         log_reconcile_timing("incremental supporting capture", phase);
         let phase = Instant::now();
@@ -4410,12 +4423,14 @@ impl Coordinator {
                 }
             }
         }
+        let mut written = generated.clone();
+        write_beside(root, &left_out, [synced_now, files], &mut written)?;
         // The stores the push writes over stood beside the changed files.
         let mut left = supporting;
         left.entries
             .retain(|path, _| generated.entries.contains_key(path) && !kept_stores.contains(path));
         left.entries.extend(files.entries.clone());
-        history.commit_push(&left, &generated, &mut summary)?;
+        history.commit_push(&left, &written, &mut summary)?;
         crate::editor::sync::finish_committed_saved_fields(
             saved_fields.as_deref(),
             root,
@@ -4462,7 +4477,7 @@ impl Coordinator {
             )?
         };
         log_reconcile_timing("incremental baseline update", phase);
-        let mut accepted = accepted_editor_entries(root, synced, files, &generated);
+        let mut accepted = accepted_editor_entries(root, synced, files, &written);
         for path in &deferred {
             accepted.remove(root.join(path));
         }
@@ -4657,20 +4672,24 @@ struct IncrementalPushInputs {
     current: ProjectSnapshot,
     prepared: HashMap<PathBuf, PreparedEditorSettingsChange>,
     changed: HashSet<PathBuf>,
-    /// The files as they are, where `current` holds more (`with_kept_scripts`).
+    /// The files as they are, where `current` holds more (`with_kept_scripts`)
+    /// or less of their edits (`LeftOut`).
     files: Option<ProjectSnapshot>,
+    /// Where `filters` keep some of those edits out of the push.
+    left_out: HashSet<PathBuf>,
 }
 
 /// What a push of the files' edits since the last sync goes by. One `beside`
 /// what Studio holds of its own prepares the stores with new values alone by
 /// that: such an edit takes no script from its store.
 fn incremental_push_inputs(
-    root: &Path,
+    context: &BoundContext,
     baseline: &StoredSnapshot,
     key: &str,
     scopes: &[PathBuf],
     (by_changed, beside): (bool, bool),
 ) -> Result<IncrementalPushInputs> {
+    let root = Path::new(&context.root);
     let phase = Instant::now();
     let mut previous = baseline.load_scopes(root, key, scopes)?;
     // A pull notes every file, also an `init` that was no script then.
@@ -4714,7 +4733,7 @@ fn incremental_push_inputs(
         // A script the stores lost goes or stays as its file does, in Studio
         // and in what the push remembers.
         unseen.extend_from_slice(scopes);
-        return incremental_push_inputs(root, baseline, key, &unseen, (by_changed, beside));
+        return incremental_push_inputs(context, baseline, key, &unseen, (by_changed, beside));
     }
     let mut files = None;
     if let Some(whole) = whole {
@@ -4724,16 +4743,44 @@ fn incremental_push_inputs(
         prepared = prepare(&current)?;
     }
     log_reconcile_timing("incremental settings preparation", phase);
-    let changed = (previous.entries.beside(&current.entries))
-        .filter(|(path, [was, now])| !entries_equivalent(path, *was, *now))
-        .map(|(path, _)| path.clone())
-        .collect();
+    let changed_to = |current: &ProjectSnapshot| {
+        (previous.entries.beside(&current.entries))
+            .filter(|(path, [was, now])| !entries_equivalent(path, *was, *now))
+            .map(|(path, _)| path.clone())
+            .collect::<HashSet<_>>()
+    };
+    let mut changed = changed_to(&current);
+    let mut left_out = HashSet::new();
+    if !changed.is_empty() && keeps_instances_out(root)? {
+        // The stores tell what a script is and stands in.
+        let services = services_for_snapshot_paths(context, &changed);
+        let stores = baseline.file_digests(|path| {
+            let target = store_target(path).filter(|_| is_store_path(path));
+            target.is_some_and(|it| it.first().is_some_and(|name| services.contains(name)))
+        });
+        let stores = stores.map(|(path, _)| path);
+        let mut more = stores
+            .filter(|path| !seen.contains(path))
+            .collect::<Vec<_>>();
+        if !more.is_empty() {
+            more.extend_from_slice(scopes);
+            return incremental_push_inputs(context, baseline, key, &more, (by_changed, beside));
+        }
+        if let Some(left) = LeftOut::of(context, [&previous, &current], &changed)? {
+            let held = std::mem::replace(&mut current, left.both);
+            files.get_or_insert(held);
+            left_out = left.paths;
+            prepared = prepare(&current)?;
+            changed = changed_to(&current);
+        }
+    }
     Ok(IncrementalPushInputs {
         previous,
         current,
         prepared,
         changed,
         files,
+        left_out,
     })
 }
 

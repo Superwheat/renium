@@ -1603,6 +1603,56 @@ pub(super) mod transaction_recovery_tests {
     }
 
     #[test]
+    fn every_script_of_a_push_is_read_back_however_many_there_are() {
+        use crate::tests::support::{settings_document, settings_instance};
+        const SCRIPTS: usize = 40;
+        let root = crate::tests::support::temp_dir("many-scripts-read-back");
+        fs::create_dir_all(root.join("src/ReplicatedStorage")).unwrap();
+        fs::write(root.join("renium.project.jsonc"), r#"{"schemaVersion":1}"#).unwrap();
+        let service = "ReplicatedStorage";
+        let mut instances = vec![settings_instance("root", service, service, None)];
+        let mut scripts = Vec::new();
+        for at in 0..SCRIPTS {
+            let name = format!("Script{at}");
+            let file = root.join(format!("src/ReplicatedStorage/{name}.luau"));
+            fs::write(&file, "return 2\n").unwrap();
+            instances.push(settings_instance(&name, &name, "ModuleScript", Some(0)));
+            scripts.push(file);
+        }
+        settings_document(instances)
+            .write_file(&root.join("instances/ReplicatedStorage.renium"))
+            .unwrap();
+        let answer = |result: Value| json!({"ok": true, "result": result});
+        let holds = |source: &str| {
+            let row = |at| json!({"index": at, "source": source, "className": "ModuleScript"});
+            answer(json!({"rows": (0..SCRIPTS).map(row).collect::<Vec<_>>()}))
+        };
+        let mut began = state_response("open");
+        began["result"]["first"] = json!({"answer": {"ok": true, "sourceUpdated": SCRIPTS}});
+        let committed = json!({"ok": true, "state": "committed", "verifiedPushProof": 7});
+        let (bridge, peer) = scripted_bridge(vec![
+            ("getLiveSourceBatch", holds("return 1\n")),
+            ("beginEditorTransaction", began),
+            ("getLiveSourceBatch", holds("return 2\n")),
+            ("commitEditorTransaction", answer(committed)),
+        ]);
+        let project = crate::cli::ProjectSourceArgs {
+            project_root: root.clone(),
+            src_root: "src".into(),
+        };
+        let mut args =
+            PushEditorChangesArgs::new(project, crate::cli::BridgeConnectionArgs::local(0.1));
+        args.changed_paths = scripts;
+        args.yes = true;
+        args.inline_release_tracking = Some(json!({"releaseTrackingGuardId": "push"}));
+        crate::editor::native_roots::RECORDED_WRITES.set(Some(Vec::new()));
+        let summary = push_editor_changes_with_warm_bridge(args, &bridge);
+        crate::editor::native_roots::RECORDED_WRITES.set(None);
+        let (summary, _) = (summary.unwrap(), peer.join().unwrap());
+        assert_eq!(summary["sourceVerified"], json!(SCRIPTS));
+    }
+
+    #[test]
     fn what_a_new_model_holds_is_looked_up_only_where_studio_has_the_model() {
         use crate::tests::support::{settings_document, settings_instance};
         let root = crate::tests::support::temp_dir("new-model-looked-up");
@@ -13672,6 +13722,82 @@ pub(crate) mod sync_tests {
                 "{file:?} {studio:?}"
             );
         }
+    }
+
+    /// Studio ends all lines in one way, so a script whose file mixes two is
+    /// known by the copy of the last sync, not by the digest of what it holds.
+    #[test]
+    fn a_script_of_mixed_line_ends_is_as_the_last_sync_left_it() -> anyhow::Result<()> {
+        use super::{EditorChangeSet, LiveSource, StudioChangedScripts, held_by_studio};
+        use crate::automation::reconcile::LastSync;
+        use crate::editor::types::{EditorHistoryEntry, EditorSourceChange};
+        use crate::snapshot::export::{SyncedFiles, collect_publish_hashes};
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        let root = crate::tests::support::temp_dir("mixed-line-ends");
+        let file = PathBuf::from("src/ServerStorage/Code.luau");
+        std::fs::create_dir_all(root.join("src/ServerStorage"))?;
+        std::fs::write(root.join(&file), "one\r\ntwo\nthree\n")?;
+        let paths = [file.clone()];
+        let state = root.join(".renium/reconcile/pair.pull.rmp");
+        std::fs::create_dir_all(state.parent().unwrap())?;
+        let synced = SyncedFiles {
+            path: state.clone(),
+            ..Default::default()
+        };
+        let hashes = collect_publish_hashes(&root, &paths)?;
+        let synced = synced.remember(&paths, &[], &hashes, Default::default())?;
+        let mut args = crate::cli::PushEditorChangesArgs::new(
+            crate::cli::ProjectSourceArgs {
+                project_root: root.clone(),
+                src_root: "src".into(),
+            },
+            crate::cli::BridgeConnectionArgs::local(0.1),
+        );
+        args.last_sync = Some(Arc::clone(&synced.hashes));
+        args.pair_state = Some(LastSync {
+            state,
+            place: Arc::new(|| None),
+            files: Arc::new(Some(synced).into()),
+            sent: false,
+        });
+        let (service, id) = ("ServerStorage".to_string(), Some("code".to_string()));
+        let segments = vec![service.clone(), "Code".to_string()];
+        let changes = EditorChangeSet {
+            source_changes: vec![EditorSourceChange {
+                service: service.clone(),
+                settings_id: id.clone(),
+                path_segments: segments.clone(),
+                path_ordinals: vec![1, 1],
+                class_name: "ModuleScript".into(),
+                source: Some("one\r\ntwo\nedited\n".into()),
+                deleted: false,
+            }],
+            history_entries: vec![EditorHistoryEntry {
+                service,
+                source_path: Some(root.join(&file)),
+                settings_id: id,
+                path_segments: segments,
+                path_ordinals: vec![1, 1],
+                class_name: "ModuleScript".into(),
+                source_key: None,
+                settings_before: None,
+            }],
+            ..EditorChangeSet::default()
+        };
+        let held = |studio: &str| {
+            let live = LiveSource {
+                source: studio.into(),
+                class_name: Some("ModuleScript".into()),
+            };
+            held_by_studio(&changes, [0].iter(), &HashMap::from([(0, Ok(live))]), &args)
+        };
+        let text = held("one\ntwo\nthree")?.remove(&root.join(&file));
+        assert_eq!(text, Some(Some(b"one\ntwo\nthree\n".to_vec())));
+        let changed = held("one\ntwo\nfour").unwrap_err();
+        assert!(changed.is::<StudioChangedScripts>(), "{changed:#}");
+        Ok(())
     }
 
     /// A push counts the scripts Studio holds without the file's final line

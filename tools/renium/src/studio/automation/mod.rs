@@ -66,6 +66,7 @@ pub(crate) mod recording;
 mod recording_apple;
 mod recording_audio;
 mod recording_event;
+mod recording_jerks;
 mod recording_jumps;
 #[cfg(windows)]
 mod recording_media;
