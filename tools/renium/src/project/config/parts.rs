@@ -91,9 +91,15 @@ fn some_services(root: &Path) -> PathBuf {
     root.join(".renium").join("some-services")
 }
 
-/// Notes that the copy of a project at `root` has only some of its services.
-pub(crate) fn note_some_services(root: &Path) -> Result<()> {
-    write_note(&some_services(root), "")
+/// Notes that the copy of a project at `root` has only `services` of it.
+pub(crate) fn note_some_services(root: &Path, services: &[String]) -> Result<()> {
+    write_note(&some_services(root), &services.join("+"))
+}
+
+/// The services that the copy of a project at `root` has, where these are not
+/// all.
+pub(super) fn noted_services(root: &Path) -> Option<String> {
+    fs::read_to_string(some_services(root)).ok()
 }
 
 fn told_services(root: &Path) -> PathBuf {

@@ -1198,8 +1198,11 @@ pub(crate) fn stage_pushed(
 /// do not take each other's.
 fn pushed_under(loaded: &LoadedProject, authored: &Path) -> PathBuf {
     let key = fs::canonicalize(authored).unwrap_or_else(|_| absolute_path(authored));
-    let services = loaded.project.tree.keys().map(String::as_str);
-    key.join(services.collect::<Vec<_>>().join("+"))
+    let services = super::parts::noted_services(&loaded.root).unwrap_or_else(|| {
+        let services = loaded.project.tree.keys().map(String::as_str);
+        services.collect::<Vec<_>>().join("+")
+    });
+    key.join(services)
 }
 
 /// Has the stamps of files tell what these hold, from `last` where the files

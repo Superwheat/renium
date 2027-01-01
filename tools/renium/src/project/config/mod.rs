@@ -6590,6 +6590,28 @@ mod tests {
     }
 
     #[test]
+    fn a_push_of_one_service_leaves_the_kept_copy_of_another() -> Result<()> {
+        let root = crate::tests::support::temp_dir("copy-of-each");
+        let to_send = |service: &str| {
+            let root = root.join("sent").join(service);
+            fs::create_dir_all(root.join("src").join(service))?;
+            fs::write(root.join("src").join(service).join("T.txt"), "text")?;
+            fs::write(
+                root.join("renium.project.jsonc"),
+                r#"{ "schemaVersion": 1 }"#,
+            )?;
+            note_some_services(&root, &[service.to_string()])?;
+            load_project(None, Some(&root))
+        };
+        let one = to_send("ReplicatedStorage")?;
+        let kept = stage_pushed(&one, &root, None)?.root().to_path_buf();
+        let other = to_send("ServerStorage")?;
+        assert_ne!(stage_pushed(&other, &root, None)?.root(), kept);
+        assert_eq!(stage_pushed(&one, &root, None)?.root(), kept);
+        Ok(())
+    }
+
+    #[test]
     fn what_projects_take_from_elsewhere_follows_their_files() -> Result<()> {
         let root = crate::tests::support::temp_dir("taken-elsewhere");
         fs::create_dir_all(root.join("src/shared/In"))?;
