@@ -5447,6 +5447,9 @@ function BridgePluginRuntime.start(context)
 			or method == "cancelEditorReconcile"
 			or method == "cancelEditorPushReview"
 			or method == "finishEditorBinaryExport"
+		if Config.bridgeRole == "edit" and Config.methodsAfterDrag[method] and params.ownRead ~= true then
+			requireChildModule("BridgeRun").awaitDrag()
+		end
 		Config.studioChanges.noteCollisionGroups()
 		if params.serverChunks and Config.bridgeRole == "play-client" then
 			RuntimeApi.awaitServer(params.serverChunks)
@@ -5487,6 +5490,19 @@ function BridgePluginRuntime.start(context)
 		return answer
 	end
 
+	-- What changes the place, its history or what Studio shows.
+	Config.methodsAfterDrag = {
+		applyEditorChanges = true,
+		beginEditorTransaction = true,
+		commitEditorTransaction = true,
+		finishEditorBinaryImport = true,
+		executeLuau = true,
+		startStopPlay = true,
+		insertAsset = true,
+		generateModel = true,
+		placeMade = true,
+		multiEdit = true,
+	}
 	Config.bridgeExclusiveMethods = {
 		configurePropertyCandidates = true,
 		setExportOptions = true,

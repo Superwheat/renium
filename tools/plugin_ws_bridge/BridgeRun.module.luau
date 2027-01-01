@@ -8,7 +8,33 @@ local BridgeValueCodec = require(script.Parent.BridgeValueCodec)
 -- with the JSON around it.
 local OUTPUT_BYTES = 1024 * 1024
 local LINE_BYTES = 40
+local LONGEST_DRAG = 8
 local BridgeRun = {}
+
+-- Whether Studio still has the button held after the longest drag: it does not
+-- hear of every release outside its window.
+local stays = false
+
+-- What a person drags in the 3D view is one step of Studio's undo only where
+-- nothing else goes into the history meanwhile, and what moves under their mouse
+-- is not where they see it. So this waits until they let go.
+function BridgeRun.awaitDrag()
+	local input = game:GetService("UserInputService")
+	local function isHeld()
+		return input:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+	end
+	if stays or not isHeld() then
+		stays = stays and isHeld()
+		return
+	end
+	local deadline = os.clock() + LONGEST_DRAG
+	repeat
+		task.wait()
+		stays = isHeld()
+	until not stays or os.clock() > deadline
+	-- Their step ends in the frame in which they let go.
+	task.wait()
+end
 
 -- Runs `callback`, which may not yield, without a trace in Studio's undo. The
 -- native helper acts on the two tokens; without it the changes are recorded.

@@ -20,13 +20,22 @@ local function load(tabText: string?)
 	function tab.GetLine(_, line)
 		return string.split(tab.text, "\n")[line]
 	end
+	tab.cursor = { 1, 1, 1, 1 }
 	function tab.GetSelection()
-		return 1, 1, 1, 1
+		return table.unpack(tab.cursor)
 	end
-	function tab.RequestSetSelectionAsync()
+	function tab.RequestSetSelectionAsync(_, ...)
+		tab.cursor, tab.moved = { ... }, true
 		return true
 	end
-	function tab.EditTextAsync(_, text)
+	local function offset(line, character)
+		local lines = string.split(tab.text, "\n")
+		return #table.concat(lines, "\n", 1, line - 1) + (if line > 1 then 1 else 0) + character - 1
+	end
+	function tab.EditTextAsync(_, new, startLine, startCharacter, endLine, endCharacter)
+		local first, last = offset(startLine, startCharacter), offset(endLine, endCharacter)
+		tab.replaced = string.sub(tab.text, first + 1, last)
+		local text = string.sub(tab.text, 1, first) .. new .. string.sub(tab.text, last + 1)
 		if tab.text ~= text then
 			tab.text, instance.Source = text, text
 		end
@@ -68,6 +77,48 @@ assert(instance.Source == "print(2)" and tab.text == "print(2)", "the script has
 instance.Source = "wait"
 assert(documents.setSource(instance, "print(2)"))
 assert(instance.Source == "print(2)" and tab.text == "print(2)", "nor does the end of a longer tab stay")
+
+-- Who types in the tab keeps the cursor and the lines around: only what differs
+-- is edited, and whole lines where a line has letters of more than one byte.
+for _, case in {
+	{ "a\nb\nc\n", "a\nB\nc\n", "b" },
+	{ "a\nb\nc\n", "a\nb\nnew\nc\n", "" },
+	{ "a\nb\nc\n", "a\nc\n", "b\n" },
+	{ "a\nb", "a\nb\nc", "" },
+	{ "local a = 1", "local a = 21", "" },
+	{ "aaaa", "aa", "aa" },
+	{ "", "print(1)", "" },
+	{ "print(1)", "", "print(1)" },
+	{ "a\n-- \u{e9} 1\nc\n", "a\n-- \u{e9} 2\nc\n", "-- \u{e9} 1\n" },
+	{ "a\n-- \u{e9}", "a\n-- \u{e8}", "-- \u{e9}" },
+	{ "x = '\u{e9}' -- 1\ny = 2\n", "x = '\u{e9}' -- 1\ny = 3\n", "2" },
+} do
+	documents, instance, tab = load(case[1])
+	instance.Source = case[1]
+	assert(documents.setSource(instance, case[2]))
+	assert(tab.text == case[2] and instance.Source == case[2], `{case[1]} became {tab.text}`)
+	assert(tab.edits == 1 and tab.replaced == case[3], `{case[1]}: replaced "{tab.replaced}"`)
+end
+
+-- A change on both sides of the cursor: it stays in its line, or where that was.
+local function lines(...)
+	return table.concat({ ... }, "\n")
+end
+local before = lines("local a = 1", "", "local function b()", "\treturn 1", "end", "", "local function c()", "\treturn 1", "end", "", "return c")
+for _, case in {
+	{ 8, lines("-- new", "local a = 2", "", "local function b()", "\treturn 1", "end", "", "local function c()", "\treturn 1", "end", "", "return b"), 9 },
+	{ 9, lines("local a = 2", "", "local function c()", "\treturn 1", "end", "", "return b"), 5 },
+	{ 4, lines("local a = 2", "", "local function b()", "\treturn 3", "end", "", "return b"), 4 },
+	{ 4, "nothing of it", 1 },
+} do
+	documents, instance, tab = load(before)
+	instance.Source, tab.cursor = before, { case[1], 2, case[1], 1 }
+	assert(documents.setSource(instance, case[2]) and tab.text == case[2])
+	assert(tab.moved and tab.cursor[1] == case[3] and tab.cursor[3] == case[3], `line {case[1]} is {tab.cursor[1]} now, not {case[3]}`)
+end
+documents, instance, tab = load(before)
+instance.Source, tab.cursor = before, { 8, 2, 8, 2 }
+assert(documents.setSource(instance, (string.gsub(before, "a = 1", "a = 2"))) and not tab.moved, "Studio moves it itself")
 
 local _
 documents, instance, _ = load(nil)
