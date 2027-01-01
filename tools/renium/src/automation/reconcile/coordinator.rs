@@ -107,6 +107,9 @@ struct ReconcileCapture {
     link_enforcement: Option<crate::project::package_links::LinkEnforcement>,
     publish_paths: Vec<PathBuf>,
     held_back: Option<HeldAtStart>,
+    /// Whether this is what Studio holds in every service, and not the last
+    /// sync in some, which tells of nothing that is held back there.
+    tells_studio: bool,
 }
 
 /// A capture with the paths at which its sides differ, and the stores compared
@@ -314,6 +317,7 @@ impl ReconcileCapture {
             loaded_baseline: None,
             link_enforcement: None,
             held_back: None,
+            tells_studio: false,
         }
     }
 
@@ -373,6 +377,7 @@ fn capture_for_reconcile(
     } else {
         None
     };
+    let tells_studio = selective_capture.is_none();
     let (stage, mut studio, editor) = if let Some(captured) = selective_capture {
         captured
     } else {
@@ -403,6 +408,7 @@ fn capture_for_reconcile(
         link_enforcement,
         publish_paths,
         held_back: None,
+        tells_studio,
     })
 }
 
@@ -428,11 +434,6 @@ enum HeldStart {
 }
 
 impl HeldStart {
-    /// Whether Studio is read for it, where it moved or whole.
-    fn reads_studio(&self) -> bool {
-        matches!(self, Self::NotHeld | Self::Moved { .. })
-    }
-
     /// The files as the start read them, where it did.
     fn files(&self) -> Option<&ProjectSnapshot> {
         if let Self::Unchanged(held) = self {
@@ -824,7 +825,7 @@ fn proved_capture(
         _ => None,
     };
     let compared = compared_capture(context, bridge, pair, studio_state, start)?;
-    let Some((proof, switches)) = proved else {
+    let Some((proof, switches)) = proved.filter(|_| compared.0.tells_studio) else {
         return Ok((compared, None));
     };
     if since.is_some() && !keep_as_read(bridge, runtime, &proof)? {
@@ -1318,7 +1319,8 @@ type KnownFromStart = ((Value, HeldAtPull), HeldEntries);
 /// through: Studio's proof of then, and what is held back beside the files it
 /// left, which it `merged`. What it `sent` is all that Studio has, and where it
 /// `sends` without that nothing tells what Studio has. Nor does anything where
-/// Studio has something in another order or out of its stores (`is_told`).
+/// it read some services alone, or Studio has something in another order or out
+/// of its stores (`is_told`).
 fn left_by_start(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -1345,7 +1347,7 @@ fn left_by_start(
     let (true, Some(checkpoint)) = (is_told, &record.studio_checkpoint) else {
         return not_kept(match is_told {
             true => "Studio changed meanwhile",
-            false => "the files do not stand as in Studio",
+            false => "it did not read all of Studio, or the files stand otherwise there",
         });
     };
     let left = match held_back {
@@ -1924,7 +1926,10 @@ fn capture_moved_services_of(
         crate::project::sourcemap::stage_restructured_stores(&stores, root, &stage.project_root)?;
     }
     log_reconcile_timing("capture of what Studio moved", phase);
-    Ok(Some(ReconcileCapture::of((stage, studio, editor))))
+    Ok(Some(ReconcileCapture {
+        tells_studio: true,
+        ..ReconcileCapture::of((stage, studio, editor))
+    }))
 }
 
 fn finish_same_reconcile(
@@ -2781,7 +2786,6 @@ impl Coordinator {
             return Ok(());
         };
         let runtime = studio_guard.runtime_id.clone();
-        let reads_studio = start.reads_studio();
         let ((capture, side_differences, mut side_prepared), mut proved) =
             proved_capture(context, bridge, (&*setup, &record), &studio_state, start)?;
         let placed_otherwise = capture.placed_otherwise();
@@ -2794,6 +2798,7 @@ impl Coordinator {
             link_enforcement,
             publish_paths,
             held_back,
+            tells_studio,
         } = capture;
         let keep_known = |known, files: &ProjectSnapshot| {
             keep_from_start(context, bridge, &runtime, known, files)
@@ -2870,7 +2875,7 @@ impl Coordinator {
             record.baseline.as_ref(),
             (root, &setup.key),
         )?;
-        let tells_left = reads_studio && apart.is_none() && left_out.is_none();
+        let tells_left = tells_studio && apart.is_none() && left_out.is_none();
         // A folder is published with all it holds.
         let holds_stores = (left_out.iter())
             .flat_map(|left_out| left_out.entries.keys().chain(merged.entries.keys()))

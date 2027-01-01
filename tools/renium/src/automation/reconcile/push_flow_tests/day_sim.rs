@@ -6454,6 +6454,55 @@ fn a_pull_takes_back_what_was_sent_beside_what_a_switch_of_the_panel_holds_back(
 }
 
 #[test]
+fn a_start_that_read_some_services_forgets_nothing_a_switch_of_the_panel_held_back() -> Result<()> {
+    let mut wrong = Vec::new();
+    for switches in [[true, false], [false, true], [true, true]] {
+        for way in [
+            &["lon"][..],
+            &["ps"],
+            &["pl", "ps"],
+            &["lon", "lon"],
+            &["pl", "lon"],
+        ] {
+            let what = format!("{switches:?}, {way:?}");
+            let fixture = day_fixture()?;
+            let mut day = day_held_back(&fixture, switches, |nodes| {
+                nodes.get_mut("mark").unwrap().value = Some("studio".into());
+            })?;
+            day.run(KNOWN)?;
+            day.run("lon")?;
+            // Renium starts anew beside the same Studio.
+            day.bridge.verified_full_pushes.lock_recover().clear();
+            let edit = |day: &Day<'_>, service: &str, id: &str| {
+                day.edit_row(json!({
+                    "op": "set", "service": service, "path": id, "attributes": {"Mine": "files"},
+                }))
+            };
+            edit(&day, "ServerStorage", "other")?;
+            day.run("lon")?;
+            edit(&day, "ReplicatedStorage", "mark")?;
+            for command in way {
+                if let Err(error) = day.run(command) {
+                    wrong.push(format!("{what}: {command}: {error:#}"));
+                }
+            }
+            let (value, attributes, _) =
+                row_in_files(&day, "ReplicatedStorage", "Mark")?.context("no mark")?;
+            let studio = day.studio.borrow().nodes["mark"].clone();
+            let there = studio.value.as_deref();
+            let sent = studio.attributes.contains_key("Mine");
+            if (value != json!("studio"), there, sent) != (true, Some("studio"), true) {
+                wrong.push(format!(
+                    "{what}: the files have {value} {attributes}, Studio {there:?}, sent {sent}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    Ok(())
+}
+
+#[test]
 fn a_pull_knows_when_studio_has_no_longer_what_a_switch_of_the_panel_held_back() -> Result<()> {
     for switches in [[true, false], [false, true], [true, true]] {
         let what = format!("{switches:?}");
