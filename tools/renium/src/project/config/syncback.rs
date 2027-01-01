@@ -21,7 +21,7 @@ use crate::bytecode::edit::validate_settings_model_internal_references;
 use crate::editor::document::EditorDocumentIndex;
 use crate::editor::paths::{
     infer_editor_source_path_spec_in_service, infer_source_script,
-    merge_editor_source_files_into_document, run_context_name, script_of_folder,
+    merge_editor_source_files_into_document, run_context_name, script_of_folder, take_in_folders,
 };
 use crate::editor::sync::is_lua_source_class;
 use crate::editor::twins::{Disk, Named, Sibling, init_files, name_children};
@@ -1359,7 +1359,8 @@ pub(crate) fn projected_settings_writes(
             || after.place.of_source_root
         {
             let sides = (&documents[&after.service], staged.get(&after.service));
-            let rows = with_rows_of_projects(&after.place, &owners, sides, &after.document)?;
+            let rows =
+                with_rows_of_projects(&after.place, &owners, sides, (&after.document, true))?;
             write(after.place.store, rows.unwrap_or(after.document));
         }
     }
@@ -1681,7 +1682,7 @@ fn plan_composed_services(
             plan_reverse_owner(loaded, &part.place, &part.document, None, sources, plan)?;
             let (studio, files) = (&changed.documents, &made.services.documents);
             let sides = (&studio[&part.service], files.get(&part.service));
-            let rows = with_rows_of_projects(&part.place, &owners, sides, &part.document)?;
+            let rows = with_rows_of_projects(&part.place, &owners, sides, (&part.document, false))?;
             if let Some(whole) = rows {
                 let store = part.place.store.clone();
                 plan.writes.insert(store, encode_settings_bytecode(&whole)?);
@@ -1696,14 +1697,15 @@ fn plan_composed_services(
 /// has what these projects make of them, so without the rows a merge takes the files
 /// as gone. The row of a project has the values it has in Studio, and those that
 /// Studio alone has where no other store takes them, as the project is one script:
-/// `files` has what the files make. In a store that is not there yet a project
-/// beside a script of its name has a row alone, which says which of them is the
-/// first. `None` where the store has no such rows.
+/// `files` has what the files make. In a store that is not there yet, and in one
+/// that a push writes, a project beside a script of its name has its rows at once,
+/// as their order says which of the two is which. `None` where the store has no such
+/// rows.
 fn with_rows_of_projects(
     place: &ProjectPlace,
     owners: &[ReverseOwner],
     (studio, files): (&SettingsBytecode, Option<&SettingsBytecode>),
-    document: &SettingsBytecode,
+    (document, is_push): (&SettingsBytecode, bool),
 ) -> Result<Option<SettingsBytecode>> {
     let projects = owners.iter().filter_map(|owner| {
         let folder = (owner.source.parent()).filter(|_| is_nested_project_path(&owner.source))?;
@@ -1714,7 +1716,8 @@ fn with_rows_of_projects(
     if projects.is_empty() || document.instances.is_empty() {
         return Ok(None);
     }
-    let held = match place.store.is_file() {
+    let is_stored = place.store.is_file();
+    let mut held = match is_stored {
         true => SettingsBytecode::read_file(&place.store)?,
         false => SettingsBytecode {
             version: document.version,
@@ -1724,58 +1727,39 @@ fn with_rows_of_projects(
     if held.instances.is_empty() {
         return Ok(None);
     }
-    let children = settings_children_by_parent(&held);
-    // The ids of Studio's rows can be others than those of the store.
-    let named = |document: &SettingsBytecode, children: &[Vec<usize>], below: &Path| {
-        below.iter().fold(vec![0], |above, name| {
-            let rows = above.iter().flat_map(|row| &children[*row]).copied();
-            let is_named = |row: &usize| name == document.instances[*row].name.as_str();
-            rows.filter(is_named).collect::<Vec<_>>()
-        })
-    };
+    let mut children = settings_children_by_parent(&held);
     let there = settings_children_by_parent(document);
+    let of_store = held.instances.len();
+    if is_push || !is_stored {
+        let lacks = |(owner, folder, below): &&(&ReverseOwner, &Path, &Path)| {
+            let name = owner.target.last().map(|name| super::name_and_row(name).0);
+            below.file_name() == name.map(OsStr::new)
+                && !rows_named(document, &there, below).is_empty()
+                && row_of_project(&held, &children, (folder, below)).is_none()
+        };
+        let lacking = projects.iter().filter(lacks).map(|(_, folder, _)| *folder);
+        let lacking = lacking.collect::<Vec<_>>();
+        if !lacking.is_empty() {
+            take_in_folders(&mut held, &place.folder, &lacking)?;
+            children = settings_children_by_parent(&held);
+        }
+    }
     let mut ids = (document.instances.iter())
         .map(|instance| instance.settings_id.clone())
         .collect::<AHashSet<_>>();
     let mut whole = None;
     let mut places = HashMap::new();
     for (owner, folder, below) in projects {
-        // A script beside the folder has a row of this name too, after its own.
-        let stands = |row: &usize| {
-            let is_folder = !is_lua_source_class(&held.instances[*row].class_name);
-            (is_folder, !children[*row].is_empty())
-        };
-        let project = named(&held, &children, below)
-            .into_iter()
-            .rev()
-            .max_by_key(stands);
-        let project = project
-            .filter(|row| stands(row) != (false, false) || script_of_folder(folder).is_some());
-        if project.is_none() && place.store.is_file() {
+        let Some(project) = row_of_project(&held, &children, (folder, below)) else {
             continue;
-        }
+        };
         let made = find_document_target_optional(studio, &owner.target)?;
-        let above = named(document, &there, below.parent().unwrap_or(below));
+        // The ids of Studio's rows can be others than those of the store.
+        let above = rows_named(document, &there, below.parent().unwrap_or(below));
         let (Some(made_at), Some(&above)) = (made, above.first()) else {
             continue;
         };
         let made = &studio.instances[made_at];
-        let Some(project) = project else {
-            let is_named_so = |row: &usize| document.instances[*row].name == made.name;
-            if below.file_name() == Some(OsStr::new(&made.name))
-                && there[above].iter().any(is_named_so)
-            {
-                let whole = whole.get_or_insert_with(|| document.clone());
-                places.insert(made_at, whole.instances.len());
-                whole.instances.push(SettingsBytecodeInstance::new(
-                    made.settings_id.clone(),
-                    made.name.clone(),
-                    "Folder".to_string(),
-                    Some(above),
-                ));
-            }
-            continue;
-        };
         let row = &held.instances[project];
         let given = match files {
             Some(files) => find_document_target_optional(files, &owner.target)?
@@ -1804,6 +1788,9 @@ fn with_rows_of_projects(
         let mut left = vec![(project, above)];
         while let Some((row, above)) = left.pop() {
             let mut instance = held.instances[row].clone();
+            if row == project && row >= of_store {
+                instance.settings_id.clone_from(&made.settings_id);
+            }
             if !ids.insert(instance.settings_id.clone()) {
                 continue;
             }
@@ -1839,6 +1826,32 @@ fn with_rows_of_projects(
         put_in_order_of_store(whole, &places);
     }
     Ok(whole)
+}
+
+/// The rows of `document` at the place that `below` names, from its root on.
+fn rows_named(document: &SettingsBytecode, children: &[Vec<usize>], below: &Path) -> Vec<usize> {
+    below.iter().fold(vec![0], |above, name| {
+        let rows = above.iter().flat_map(|row| &children[*row]).copied();
+        let is_named = |row: &usize| name == document.instances[*row].name.as_str();
+        rows.filter(is_named).collect()
+    })
+}
+
+/// The row that the store `held` has for the project in `folder`, at the place that
+/// `below` names.
+fn row_of_project(
+    held: &SettingsBytecode,
+    children: &[Vec<usize>],
+    (folder, below): (&Path, &Path),
+) -> Option<usize> {
+    // A script beside the folder has a row of this name too, after its own.
+    let stands = |row: &usize| {
+        let is_folder = !is_lua_source_class(&held.instances[*row].class_name);
+        (is_folder, !children[*row].is_empty())
+    };
+    let rows = rows_named(held, children, below).into_iter().rev();
+    let row = rows.max_by_key(stands);
+    row.filter(|row| stands(row) != (false, false) || script_of_folder(folder).is_some())
 }
 
 pub(crate) fn is_nested_project_path(path: &Path) -> bool {

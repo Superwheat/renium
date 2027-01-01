@@ -310,8 +310,12 @@ fn told_by_files(
     has_file: impl Fn(&PathBuf) -> bool,
 ) -> Result<HashSet<String>> {
     let files = source_paths_by_settings_index(document, path)?;
+    // Without children the file can still stand in a folder of its own.
+    let has_file = |file: &PathBuf| {
+        has_file(file) || other_file_form(file).is_some_and(|other| has_file(&other))
+    };
     let scripts = (files.iter().enumerate())
-        .filter(|(_, file)| file.as_ref().is_some_and(&has_file))
+        .filter(|(_, file)| file.as_ref().is_some_and(has_file))
         .map(|(row, _)| row);
     let mut told = HashSet::new();
     for script in scripts {
@@ -321,24 +325,6 @@ fn told_by_files(
             row = above.filter(|above| document.instances[*above].class_name == "Folder");
         }
     }
-    // A project beside a script of its name has a row, which only says where it is.
-    let is_project = |row: &usize| {
-        let instance = &document.instances[*row];
-        let is_beside = |other: &SettingsBytecodeInstance| {
-            (other.parent_index, &other.name) == (instance.parent_index, &instance.name)
-        };
-        let beside = (told.iter()).filter(|other| is_beside(&document.instances[**other]));
-        let mut beside = beside.filter_map(|other| files[*other].as_ref());
-        instance.class_name == "Folder"
-            && beside.any(|file| {
-                let folder = file.with_file_name(&instance.name);
-                let project = ["json", "jsonc"].map(|kind| format!("default.project.{kind}"));
-                project.iter().any(|name| has_file(&folder.join(name)))
-            })
-    };
-    let projects = (0..document.instances.len()).filter(|row| !told.contains(row));
-    let projects = projects.filter(is_project).collect::<Vec<_>>();
-    told.extend(projects);
     Ok((document.instances.iter().enumerate())
         .filter(|(row, _)| told.contains(row) || is_native_container(document, *row))
         .map(|(_, instance)| instance.settings_id.clone())

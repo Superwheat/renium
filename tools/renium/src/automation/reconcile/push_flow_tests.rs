@@ -5489,6 +5489,23 @@ fn a_push_of_a_value_makes_no_project_of_a_folder_again() -> Result<()> {
         assert!(pair.file("N/main.luau").is_file());
         let (sent, answer) = pair.push([&more; 2], true)?;
         assert_eq!(sent, [""; 0], "{shape:?} {answer:?}");
+
+        // The store tells a project from the script that came beside it.
+        fs::create_dir_all(pair.file("Lib/src"))?;
+        let project = r#"{"name":"Lib","tree":{"$path":"src"}}"#;
+        fs::write(pair.file("Lib/default.project.json"), project)?;
+        fs::write(pair.file("Lib/src/init.luau"), "return 1")?;
+        let library = [&more[..], &[("Lib", "ModuleScript", None)]].concat();
+        let (sent, answer) = pair.push([&more, &library], false)?;
+        assert_eq!(sent, ["upsertInstances Lib"], "{shape:?} {answer:?}");
+        fs::write(pair.file("Lib.luau"), "return 1")?;
+        let beside = [&library[..], &library[3..]].concat();
+        let (sent, answer) = pair.push([&library, &beside], false)?;
+        assert_eq!(sent, ["upsertInstances Lib"; 2], "{shape:?} {answer:?}");
+        let rows = SettingsBytecode::read_file(&store)?.instances;
+        let rows = rows.iter().filter(|row| row.name == "Lib");
+        let classes = rows.map(|row| row.class_name.as_str()).collect::<Vec<_>>();
+        assert_eq!(classes, ["Folder", "ModuleScript"], "{shape:?}");
     }
     Ok(())
 }

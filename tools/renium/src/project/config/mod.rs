@@ -7332,7 +7332,60 @@ mod tests {
         let held = held.iter().filter(|row| row.name == "N");
         let classes = held.map(|row| row.class_name.as_str()).collect::<Vec<_>>();
         assert_eq!(classes, ["Folder", "ModuleScript"]);
+
+        // That row goes with the project.
+        fs::remove_dir_all(root.join("lib/N"))?;
+        crate::bytecode::take_in_script_files(&store)?;
+        let held = SettingsBytecode::read_file(&store)?.instances;
+        let held = held.iter().map(|row| (&*row.name, &*row.class_name));
+        let wanted = [
+            ("Shared", "Folder"),
+            ("A", "ModuleScript"),
+            ("N", "ModuleScript"),
+        ];
+        assert_eq!(held.collect::<Vec<_>>(), wanted);
         fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// The first edit after files of one name came gives each a row, and what is in
+    /// the folder stands below the folder's.
+    #[test]
+    fn new_files_of_one_name_have_a_row_each() -> Result<()> {
+        use crate::tests::support::{settings_document, settings_instance, temp_dir};
+        let project = r#"{"name":"x","tree":{"$className":"DataModel","ReplicatedStorage":{"Shared":{"$path":"lib"}}}}"#;
+        for (is_held, below) in [(false, &[][..]), (false, &["zed"]), (true, &["zed"])] {
+            let root = temp_dir("rows-of-new-files");
+            for folder in ["lib/P", "instances/ReplicatedStorage"] {
+                fs::create_dir_all(root.join(folder))?;
+            }
+            fs::write(root.join("default.project.json"), project)?;
+            for file in ["../P", "init"].iter().chain(below) {
+                fs::write(root.join(format!("lib/P/{file}.luau")), "return 1")?;
+            }
+            let store = root.join("instances/ReplicatedStorage/Shared.renium");
+            let mut held = vec![settings_instance("s", "Shared", "Folder", None)];
+            if is_held {
+                held.push(settings_instance("p", "P", "ModuleScript", Some(0)));
+            }
+            settings_document(held).write_file(&store)?;
+            load_project(None, Some(&root))?;
+            crate::bytecode::take_in_script_files(&store)?;
+            let rows = SettingsBytecode::read_file(&store)?.instances;
+            let named = rows
+                .iter()
+                .filter(|row| row.name == "P")
+                .collect::<Vec<_>>();
+            let classes = named.iter().map(|row| &*row.class_name).collect::<Vec<_>>();
+            assert_eq!(classes, ["ModuleScript"; 2], "{is_held} {below:?}");
+            assert_eq!(rows.len(), 3 + below.len(), "{is_held} {below:?}");
+            if let Some(zed) = rows.iter().find(|row| row.name == "zed") {
+                let above = &rows[zed.parent_index.context("No parent")?];
+                let folders = named[usize::from(is_held)];
+                assert_eq!(above.settings_id, folders.settings_id, "{is_held}");
+            }
+            fs::remove_dir_all(root)?;
+        }
         Ok(())
     }
 
