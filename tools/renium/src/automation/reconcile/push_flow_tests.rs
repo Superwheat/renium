@@ -5361,20 +5361,12 @@ impl RojoPair {
         root.join(self.source).join(name)
     }
 
-    /// What `rbx ps` sends to a Studio that holds the first of `studio` and the
-    /// second after it, and its answer. Studio changed since the last push where
-    /// `edited`.
-    fn push(
-        &self,
-        studio: [&[Held]; 2],
-        edited: bool,
-    ) -> Result<(Vec<String>, Map<String, Value>)> {
+    /// Gives what `studio` holds to each look at Studio.
+    fn show(&self, studio: &Arc<Mutex<Vec<Held>>>) {
         use crate::tests::support::{settings_document, settings_instance};
 
-        let (source, [before, after]) = (self.source, studio.map(<[Held]>::to_vec));
-        let studio = Arc::new(Mutex::new(before));
-        let held = Arc::clone(&studio);
-        let (ids, given) = (Arc::clone(&self.ids), Arc::clone(&self.ids));
+        let (source, held) = (self.source, Arc::clone(studio));
+        let given = Arc::clone(&self.ids);
         crate::snapshot::export::STUDIO_EXPORT.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move |services, stage| {
                 for name in services {
@@ -5435,6 +5427,28 @@ impl RojoPair {
                 Ok(())
             }));
         });
+    }
+
+    /// Takes what Studio holds into the files, as `rbx pl` or as Live Sync does.
+    fn pull(&self, studio: &[Held], live: bool) -> Result<()> {
+        self.show(&Arc::new(Mutex::new(studio.to_vec())));
+        let (context, bridge) = (&self.fixture.context, self.fixture.bridge.as_ref().unwrap());
+        let services = json!({ "services": ["ReplicatedStorage"] });
+        crate::automation::runtime::pull_into_files(context, &services, bridge, live)?;
+        Ok(())
+    }
+
+    /// What `rbx ps` sends to a Studio that holds the first of `studio` and the
+    /// second after it, and its answer. Studio changed since the last push where
+    /// `edited`.
+    fn push(
+        &self,
+        studio: [&[Held]; 2],
+        edited: bool,
+    ) -> Result<(Vec<String>, Map<String, Value>)> {
+        let [before, after] = studio.map(<[Held]>::to_vec);
+        let studio = Arc::new(Mutex::new(before));
+        self.show(&studio);
         {
             let mut tracker = self.fixture.tracker.lock().unwrap();
             tracker.changed_since_commit = edited;
@@ -5444,6 +5458,7 @@ impl RojoPair {
         let seen = Arc::clone(&sent);
         self.made.lock().unwrap().clear();
         let made = Arc::clone(&self.made);
+        let ids = Arc::clone(&self.ids);
         MUTATION.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move |_, mut input| {
                 // A plan that names nothing is all there is to send.
@@ -9320,6 +9335,43 @@ fn a_new_library_takes_the_place_of_what_studio_has_there_alone() -> Result<()> 
             false => &["upsertInstances Lib"],
         };
         assert_eq!(sent, rows, "{is_twin} {stood} {has_more} {is_file}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_pull_leaves_new_scripts_where_studio_has_folders() -> Result<()> {
+    const LIB: &str = r#"{"name":"Lib","tree":{"$path":"lib"}}"#;
+    const ONE: &str = r#"{"name":"One","tree":{"$path":"main.luau"}}"#;
+    for live in [false, true] {
+        let pair = RojoPair::new(RojoPair::SHAPES[0])?;
+        fs::write(pair.file("A.luau"), "return 1")?;
+        let held = [("A", "ModuleScript", None)];
+        pair.push([&held; 2], false)?;
+        let new = [
+            ("Lib/default.project.json", LIB),
+            ("Lib/lib/init.luau", "return 'mine'"),
+            ("One/default.project.json", ONE),
+            ("One/main.luau", "return 'mine'"),
+            ("Init/init.luau", "return 'mine'"),
+        ];
+        for (file, text) in new {
+            fs::create_dir_all(pair.file(file).parent().unwrap())?;
+            fs::write(pair.file(file), text)?;
+        }
+        let folders = ["Lib", "One", "Init"].map(|name| (name, "Folder", None));
+        let held = [&[("A", "ModuleScript", Some(1))], &folders[..]].concat();
+        pair.pull(&held, live)?;
+        for (file, text) in new {
+            assert_eq!(fs::read_to_string(pair.file(file))?, text, "{file} {live}");
+        }
+        let store = Path::new(&pair.fixture.context.root);
+        let store = store.join("instances/ReplicatedStorage/Shared.renium");
+        let rows = SettingsBytecode::read_file(&store)?.instances;
+        assert!(
+            rows.iter().any(|row| row.attributes.contains_key("N")),
+            "{live}"
+        );
     }
     Ok(())
 }
