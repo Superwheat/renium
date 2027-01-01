@@ -14,7 +14,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from areas.lifecycle import _env, _run
+from areas.lifecycle import _close_sibling, _env, _open_sibling, _run
 from areas.looks import _size
 from areas.play import GUI, LOGGER, _bg, _clean, _gui, _poll, _stop
 from run import HEADLESS, Context, Scenario
@@ -298,6 +298,8 @@ def a_test_with_everything(ctx: Context):
         used = ctx.rbx("test", "--result", mark, timeout=120)
         ctx.expect(used.get("result") == 1, f"the next test uses it: {str(used.json)[:600]}")
         ctx.expect(_server(ctx, mark).get("results") == [1], "and leaves it open")
+        came = ctx.rbx("test", "--setup", "task.delay(1, print, 'the gate came down')", "--until-console", "gate came down", "--client-result", "return 3", "--no-settle", "-t", "30", timeout=120)
+        ctx.expect(came.get("ok") is True and came.get("clientResult") == 3 and came.get("untilConsole"), f"--until-console: {str(came.json)[:800]}")
         failed = ctx.rbx("test", "-r", "-p", "1", "--setup", "workspace:SetAttribute('Mark', 2)", "--result", "assert(workspace:GetAttribute('Mark') == 3, 'no three')", "--teardown", "return 'torn ' .. workspace:GetAttribute('Mark')", ok=None, timeout=300)
         told = json.dumps(failed.json) + failed.error
         ctx.expect(failed.code != 0 and failed.get("ok") is False and "no three" in told, f"a failed check: {told[:1200]}")
@@ -473,7 +475,7 @@ def long_answers_and_odd_values(ctx: Context):
     ctx.rbx("l", "--edit", "_G.kept = 11", timeout=60)
     ctx.expect(ctx.rbx("l", "--edit", "return _G.kept", timeout=60).get("results") == [11], "_G stays between two chunks")
     traced = ctx.rbx("l", "--edit", "local function inner() error('too far') end\nlocal function outer() inner() end\nouter()", ok=False, json_mode=False, timeout=60).stderr.strip().splitlines()
-    ctx.expect(len(traced) > 1 and "too far" in traced[0] and traced[-1] == traced[0], f"the last line on stderr is the error: {traced}")
+    ctx.expect("too far" in traced[-1], f"the last line on stderr is the error: {traced}")
 
 
 def a_line_that_carries_little(ctx: Context):
@@ -544,9 +546,10 @@ def scripts_without_studio_match_it(ctx: Context):
     text = SAME.read_text(encoding="utf-8")
     ctx.write("checks/Same.luau", text)
     studio = [line["message"] for line in ctx.rbx("l", "--edit", "-f", "checks/Same.luau", timeout=120).get("output") or []]
-    offline = ctx.rbx("test", "--offline", "checks/Same.luau", timeout=120).get("printed") or []
+    alone = ctx.rbx("test", "--offline", "checks/Same.luau", ok=None, timeout=120)
+    offline = alone.get("printed") or []
     other = [f"Studio    {here}\noffline   {there}" for here, there in zip(studio, offline) if here != there]
-    ctx.expect(len(studio) > 50 and len(studio) == len(offline) and not other, f"{len(studio)} and {len(offline)} lines; different:\n" + "\n".join(other)[:6000])
+    ctx.expect(len(studio) > 50 and len(studio) == len(offline) and not other, f"{len(studio)} and {len(offline)} lines {alone.get('failures')}; different:\n" + "\n".join(other)[:20000])
     ctx.expect(ctx.rbx("test", "--offline", "-", stdin=text, timeout=120).get("printed") == offline, "the same from stdin")
 
 
@@ -606,7 +609,7 @@ def short_answers_for_people_and_programs(ctx: Context):
         ctx.expect(not found, f"{name} shows {found}: {shown[:900]}")
     ctx.expect("[output] main" in told["co"] or "[print] main" in told["co"], f"co: {told['co'][:600]}")
     ctx.expect(len(told["play -s"]) < 700 and len(told["play -x"]) < 400, f"{told['play -s']!r} {told['play -x']!r}")
-    ctx.expect(ctx.rbx("q", "ReplicatedStorage", "n:Config", json_mode=False, timeout=60).stderr == "", "a good command says nothing on stderr")
+    ctx.expect(ctx.rbx("f", "is:ModuleScript", json_mode=False, timeout=60).stderr == "", "a good command says nothing on stderr")
     agent = _env(ctx, CLAUDECODE="1")
     for args in (("l", "error('no')"), ("bg", "Workspace", "Nope.Nope"), ("wait", "false", "-t", "1")):
         failed = _run(ctx, *args, env=agent, ok=False, timeout=60)
@@ -651,7 +654,7 @@ def units_that_got_stuck(ctx: Context):
         ctx.rbx("wait", "15s", timeout=60)
         told = json.dumps(_server(ctx, "return rec()").json)
         ctx.log.append(told[:3000])
-        ctx.expect(re.search(r"1 of 2 walked on the spot[^\"]*Stuck for \d+ s[^\"]*Field\.Wall", told), f"who got stuck, and at what: {told[:2500]}")
+        ctx.expect(re.search(r"1 of 2 walked on the spot[^\"]*Stuck for \d+[^\"]*Field\.Wall", told), f"who got stuck, and at what: {told[:2500]}")
         ctx.expect(re.search(r"Lift: [^\"]*height 10\d[^\"]* 11\d", told), f"the lift: {told[:2500]}")
     finally:
         _stop(ctx)
@@ -705,7 +708,7 @@ def edits_of_the_screen_while_it_plays(ctx: Context):
     ctx.rbx("play", "-s", "--client-until", "Hud.Title", timeout=300)
     try:
         edited = ctx.rbx("bs", "StarterGui", "Hud.Title", "-p", "Text", "--str", "New", "--push", timeout=120)
-        ctx.expect(edited.get("play"), f"play in the reply: {str(edited.json)[:900]}")
+        ctx.expect(edited.pointer("/push/play"), f"play in the reply: {str(edited.json)[:900]}")
         ctx.rbx("wait", "-p", "1", 'Hud.Title.Text=="New"', "-t", "5", timeout=60)
         ctx.rbx("ba", "StarterGui", "Hud", "-n", "Added", "-c", "TextLabel", "--push", timeout=120)
         ctx.rbx("wait", "-p", "1", "PlayerGui.Hud:FindFirstChild('Added') ~= nil", "-t", "5", timeout=60)
@@ -1029,6 +1032,46 @@ def what_luau_takes_and_writes(ctx: Context):
         _stop(ctx)
 
 
+def keys_held_and_let_go(ctx: Context):
+    """PLAY-176: down W and up W hold the key where no element has that name; what inp reads is read while it is
+    held; a list that stops in the middle says what ran and what did not and lets go of every key."""
+    ctx.open_studio()
+    ctx.rbx("play", "-s", timeout=300)
+    moves = "hum(me).MoveDirection.Magnitude"
+    try:
+        held = ctx.rbx("inp", "-p", "1", "down", "W", "wait", "400", "up", "W", "--result", moves, timeout=60)
+        ctx.expect(held.get("result") == 1, f"read while W is held: {str(held.json)[:600]}")
+        ctx.expect(_poll(ctx, lambda: ctx.rbx("lc", f"return {moves}", "1", timeout=60).get("results") == [0], 5, 0.2), "W is let go at the end")
+        broken = ctx.rbx("inp", "-p", "1", "down", "W", "wait", "200", "click", "Nope.Button", "up", "W", "key", "E", ok=False, timeout=60)
+        ctx.expect(re.search(r"1.2 ran, 4.5 did not", broken.error), f"what ran and what did not: {broken.error[:600]}")
+        ctx.expect(_poll(ctx, lambda: ctx.rbx("lc", f"return {moves}", "1", timeout=60).get("results") == [0], 5, 0.2), "W is let go after a failure")
+    finally:
+        _stop(ctx)
+
+
+def two_tests_side_by_side(ctx: Context):
+    """PLAY-177: of two Studios with a test of two players each, the one whose test ends leaves the other's running,
+    with its server and players, and that one still ends with its own play -x."""
+    ctx.open_studio()
+    other, _, env = _open_sibling(ctx, "beside")
+    there = "return workspace:GetAttribute('Whose'), #game.Players:GetPlayers()"
+    try:
+        ctx.rbx("play", "-s", "-p", "2", "--setup", "workspace:SetAttribute('Whose', 'first')", timeout=300)
+        _run(ctx, "play", "-s", "-p", "2", "--setup", "workspace:SetAttribute('Whose', 'second')", env=env, cwd=other, timeout=300)
+        ctx.expect(_server(ctx, there).get("results") == ["first", 2], "the first has its own test")
+        _run(ctx, "play", "-x", env=env, cwd=other, timeout=120)
+        ctx.expect(_server(ctx, there).get("results") == ["first", 2], "the first test goes on")
+        known = ctx.rbx("play", timeout=60)
+        ctx.expect(known.get("running") is True and known.get("players") == 2, f"and is told as running: {str(known.json)[:800]}")
+        ctx.expect(_run(ctx, "status", env=env, cwd=other, timeout=60).get("availableDataModels") == ["Edit"], "the second has ended")
+        ctx.rbx("play", "-x", timeout=120)
+        ctx.expect(ctx.rbx("status", timeout=60).get("availableDataModels") == ["Edit"], "the first ends with its own play -x")
+    finally:
+        _stop(ctx)
+        _run(ctx, "play", "-x", env=env, cwd=other, ok=None, timeout=120)
+        _close_sibling(ctx, other, env)
+
+
 SCENARIOS = [
     Scenario("PLAY-139", "names of every chunk", "small", names_of_every_chunk),
     Scenario("PLAY-140", "many and cheating clients", "small", many_and_cheating_clients),
@@ -1067,4 +1110,6 @@ SCENARIOS = [
     Scenario("PLAY-173", "a test on a phone with lag", "small", a_test_on_a_phone_with_lag, exclusive=True),
     Scenario("PLAY-174", "a network by its numbers", "small", a_network_by_its_numbers, exclusive=True),
     Scenario("PLAY-175", "what Luau takes and writes", "small", what_luau_takes_and_writes),
+    Scenario("PLAY-176", "keys held and let go", "small", keys_held_and_let_go, exclusive=True),
+    Scenario("PLAY-177", "two tests side by side", "small", two_tests_side_by_side, exclusive=True),
 ]

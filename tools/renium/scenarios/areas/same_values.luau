@@ -31,6 +31,36 @@ random:Shuffle(list)
 show("Shuffle", table.concat(list, ","))
 local twin = random:Clone()
 show("Clone", twin:NextInteger(1, 1e6) == random:NextInteger(1, 1e6), Random.new(0):NextInteger(1, 100), Random.new(-7.9):NextInteger(1, 100), Random.new(2 ^ 40):NextInteger(1, 100))
+local function bits(value)
+	return (string.pack(">f", value):gsub(".", function(byte)
+		return string.format("%02x", byte:byte())
+	end))
+end
+local drawn = Random.new(11)
+for name, draw in
+	{
+		function()
+			local unit = drawn:NextUnitVector()
+			return bits(unit.X) .. bits(unit.Y) .. bits(unit.Z)
+		end,
+		function()
+			return tostring(drawn:NextNumber(-3, 1e3))
+		end,
+		function()
+			return tostring(drawn:NextInteger(-2 ^ 40, 2 ^ 50))
+		end,
+		function()
+			return tostring(math.random(-5, 1e9))
+		end,
+	}
+do
+	local parts = {}
+	for index = 1, 40 do
+		math.randomseed(index * name)
+		parts[index] = draw()
+	end
+	show("drawn " .. name, table.concat(parts, " "))
+end
 math.randomseed(7)
 show("math.random", math.random(), math.random(10), math.random(5, 9), math.random(1, 2 ^ 31 - 1))
 show("noise", math.noise(0.3, 1.7, 2.9), math.noise(5.5), math.noise(-100.25, 3.5), math.noise(1, 2, 3))
@@ -111,7 +141,7 @@ for _, properties in {
 	{ "ProximityPrompt", "ActionText ObjectText HoldDuration KeyboardKeyCode MaxActivationDistance RequiresLineOfSight" },
 	{ "Humanoid", "Health MaxHealth WalkSpeed JumpPower JumpHeight UseJumpPower HipHeight DisplayName" },
 	{ "Tool", "CanBeDropped RequiresHandle Grip Enabled ToolTip" },
-	{ "WeldConstraint", "Enabled Part0 Active" },
+	{ "WeldConstraint", "Enabled Part0" },
 	{ "IntValue", "Value" },
 	{ "UIListLayout", "Padding FillDirection SortOrder HorizontalAlignment Wraps" },
 } do

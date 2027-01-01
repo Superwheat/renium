@@ -218,6 +218,8 @@ Platform: any; rows that freeze or end processes of a test touch its own alone.
 | PLAY-173 | a test on a phone with lag | `test` with device, orientation, network, place, readings, picture | each of them held; all given back at the end |
 | PLAY-174 | a network by its numbers | `net set` with delay, jitter, loss and rate for each way | `show` names them; the client's ping follows |
 | PLAY-175 | what Luau takes and writes | `lc -p`, `-a`, an answer into a file, several calls at once, `--lifetime` | that player; the values; the file; equal answers counted; the chunk over in time |
+| PLAY-176 | keys held and let go | `inp down W wait 400 up W --result`; a list with a button that is not there | read while the key is held; what ran and what did not; no key stays down |
+| PLAY-177 | two tests side by side | two Studios with `play -s -p 2` each, `play -x` in the second | the first goes on with server and players and ends with its own `play -x` |
 
 ## Notes on rows without a located code path
 
