@@ -3018,7 +3018,9 @@ pub(crate) fn plan_scoped_pull(
     };
     if let Some(live) = live {
         for service in live.services {
-            if !moved.services.contains(service) {
+            // With a switch on, one that a push changed can be among them without
+            // a word of Studio's.
+            if !tells_all || !moved.services.contains(service) {
                 moved.as_a_whole(service, live.paths_moved);
             }
         }
