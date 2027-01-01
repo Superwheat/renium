@@ -19,7 +19,7 @@
 - **New modules with children in `rbx play --with`.** A module and the scripts below it, new or taken into a folder of its own, stand as in the project. The children could land in a folder of the same name beside it, so `require` found nothing in the module.
 - **`rbx test --offline --with`** runs the tests with the scripts tried. It left the option out and answered for the project's. Options that only a Play has, such as `--setup` or `--net`, are refused instead of ignored.
 - **Chunks that begin with a bracket**, such as `(require(me.Kit) :: any).SPEED = 2`, run in Play. They ended with "Expected identifier when parsing expression".
-- **A kept check no longer fails over an error of Roblox's own chat.**
+- **A kept check no longer fails over an error of Roblox's own scripts**, such as the chat or the player list.
 - **`rbx play -r` after a start with `--with`** keeps the process of its own that `-p 1 --mode play` asked for, and with it the slowness of `rbx pf use` and the connection of `rbx net set`. It came back as an ordinary Play at full speed.
 - **`rbx ck -- rbx perf ...` finds options that do not go together.** It called them right, and the command was refused afterwards.
 - **A script in a folder of its own stays there.** Adding, renaming or removing something elsewhere turned `Touch/init.luau` into `Touch.luau` when nothing lay below it.

@@ -15,7 +15,7 @@ use crate::automation::PLACE_NOT_SAVED;
 use crate::daemon::{questions, shortage};
 use crate::project::config::try_resolve_project_path;
 use crate::project::experience::{find_experience_root, resolve_experience_place};
-use crate::studio::automation::{CHAT_START, WAITS};
+use crate::studio::automation::{WAITS, is_of_roblox};
 use crate::system::captures::is_image_file_name;
 use crate::system::files::canonical_path;
 
@@ -528,7 +528,7 @@ pub(super) fn errors(text: &str) -> Vec<String> {
 
 /// What an error is known by from run to run: its message without the side it
 /// came from, how often it came and the ids in it. Nothing for one that is only
-/// told again, or that Roblox's own chat raised.
+/// told again, or that a script of Roblox's own raised.
 pub(super) fn error_key(error: &str) -> Option<String> {
     static KEY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -541,7 +541,7 @@ pub(super) fn error_key(error: &str) -> Option<String> {
     let again = key
         .get(1)
         .is_some_and(|from| from.as_str().ends_with(", again"));
-    let counts = !again && !error.contains(CHAT_START);
+    let counts = !again && !is_of_roblox(&key[2]);
     counts.then(|| ID.replace_all(key[2].trim(), "0").into_owned())
 }
 
@@ -1293,7 +1293,10 @@ mod tests {
     fn an_error_is_known_by_its_message() {
         let text = "3\n[error] server: Shop:12: no pet 1234567 (x5)\n  Script 'Shop', Line 9\n[error] client, your a.luau: a.luau:3: no\n[error] server, again: Shop:12: no pet 1234567 (x50)\n[error] Shop:12: no pet 7654321 (x2) (+3 similar: 1, 2)\nend";
         let chat = "[error] SetCore: CoreGuiChatConnections has not been registered (Roblox's own chat, not the game)";
-        assert_eq!(error_key(chat), None, "what no game can change");
+        let list = "[error] client 1: [Roblox][CoreGui.PlayerList] Requested module failed (+2 more in Roblox's own scripts)\n  Script 'CoreGui.PlayerList', Line 5";
+        for error in [chat, list] {
+            assert_eq!(error_key(error), None, "what no game can change");
+        }
         let keys = errors(text);
         assert_eq!(keys.len(), 4);
         assert!(keys[0].ends_with("Line 9"));

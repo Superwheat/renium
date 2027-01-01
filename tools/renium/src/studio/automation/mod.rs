@@ -39,7 +39,7 @@ use crate::system::cores;
 use crate::system::picture_diff::{Comparison, LOOKS_AGAIN, Picture, still_view};
 
 mod console;
-pub(crate) use console::CHAT_START;
+pub(crate) use console::is_of_roblox;
 pub(crate) mod device;
 mod frames;
 mod gui_capture;
