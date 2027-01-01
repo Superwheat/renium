@@ -159,7 +159,7 @@ def an_agent_leaves_the_users_play(ctx: Context):
     agent = _env(ctx, CLAUDECODE="1")
     # A Play of the user's own takes the usual ports, which this row's background process may not have.
     ports = ",".join(map(str, ctx.rbx("dm", "status", timeout=60).get("bridgePorts")))
-    ctx.luau(f"game:SetAttribute('__ReniumBridgePorts', '{ports}') loadstring([[task.spawn(function() game:GetService('StudioTestService'):ExecutePlayModeAsync({{}}) end)]])() return true")
+    ctx.luau(f"loadstring([[task.spawn(function() game:GetService('StudioTestService'):ExecutePlayModeAsync({{ __renium = {{ bridgePorts = {{ {ports} }} }} }}) end)]])() return true")
     try:
         players = lambda: ctx.rbx("l", "--server", "return #game.Players:GetPlayers()", ok=None, timeout=60).get("results")
         ctx.expect(_poll(ctx, lambda: players() == [1], 60, 0.5), f"their Play can be read: {players()}")
@@ -173,8 +173,7 @@ def an_agent_leaves_the_users_play(ctx: Context):
         _run(ctx, "play", "-x", "--users-play", env=agent, timeout=120)
         ctx.expect(ctx.rbx("play", "--probe", timeout=60).get("running") is not True, "ended where the user asked for it")
     finally:
-        ctx.rbx("play", "-x", ok=None, timeout=120)
-        ctx.luau("game:SetAttribute('__ReniumBridgePorts', nil) return true")
+        ctx.rbx("play", "-x", "--users-play", ok=None, timeout=120)
 
 
 class Screen:
@@ -360,7 +359,8 @@ def hands_keep_working(ctx: Context):
                 time.sleep(0.05)
 
         document = "game:GetService('ScriptEditorService'):FindScriptDocument(game.ReplicatedStorage.Shared.Util)"
-        for name, command in agents.items():
+        # A menu takes the focus at another letter each time.
+        for name, command in [*agents.items(), *[("sp File", agents["sp File"])] * 2]:
             click(left + width * 2 // 5, top + height // 2)
             ctx.luau(f"{document}:ForceSetSelectionAsync(40, 1, 40, 1) return true")
             _beside(ctx, command, types)

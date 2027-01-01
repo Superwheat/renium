@@ -96,7 +96,8 @@ inline void* Widget(const std::string& id) {
 // it works.
 namespace focus {
 inline void *persons = nullptr, *agents = nullptr;
-inline bool lent = false;
+// Whether an agent works, and whether its person has clicked elsewhere since.
+inline bool lent = false, moved = false;
 
 inline void* In(const void* window) {
     return Qt<void*(const void*)>(
@@ -111,15 +112,16 @@ inline void Set(void* widget) {
 }
 
 inline void Lend() {
-    if (std::exchange(lent, true)) return;
+    if (std::exchange(lent, true) && !moved) return;
+    moved = false;
     persons = Qt<void*()>(RENIUM_QT("Widgets", "?focusWidget@QApplication@@SAPEAVQWidget@@XZ", "_ZN12QApplication11focusWidgetEv"));
     const auto windows = MainWindows();
     if (!persons && !windows.empty()) persons = In(windows[0]);
 }
 
-inline void GiveBack() {
-    lent = false;
-    if (!persons || !Lives(persons)) return;
+inline void GiveBack(bool isDone = true) {
+    if (isDone) lent = false;
+    if (!persons || moved || !Lives(persons)) return;
     const auto now = In(WindowOf(persons));
     if (now == persons) return;
     agents = now;
@@ -397,12 +399,13 @@ inline bool SeesInput(void*, const void*, void* message, long*) {
     const auto press = PressOf(message);
     if (press == Press::None) return false;
     // A click puts the focus where they want it now.
-    if (press == Press::Button) focus::persons = nullptr;
+    if (press == Press::Button) focus::moved = true;
     theirs = Clock::now();
     try {
         CloseMenus();
-        // What they type is for what they type in, also while an agent works.
-        if (press == Press::Key && focus::lent) focus::GiveBack();
+        // What they type is for what they type in, also while an agent works: a
+        // click of its own that is still on its way takes the focus once more.
+        if (press == Press::Key && focus::lent) focus::GiveBack(false);
         if (theirs - ours > kOpensWithin) ShowAll();
     } catch (...) {}
     return false;
