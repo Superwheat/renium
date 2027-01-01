@@ -104,25 +104,26 @@ fn merge_sides_with_scripts(
     known_differences: Option<&HashSet<PathBuf>>,
 ) -> Result<(ProjectSnapshot, Vec<Conflict>, MergeChanges)> {
     let Some(lost) = LostFiles::find(sides)? else {
-        return merge_sides_with_stores(sides, decisions, known_differences);
+        return merge_sides_with_stores(sides, None, decisions, known_differences);
     };
     let before = SnapshotSides {
         editor: &lost.files,
         ..*sides
     };
     let (mut merged, conflicts, mut changes) =
-        merge_sides_with_stores(&before, decisions, known_differences)?;
+        merge_sides_with_stores(&before, Some(&lost.scripts), decisions, known_differences)?;
     lost.settle(sides, &mut merged, &mut changes)?;
     Ok((merged, conflicts, changes))
 }
 
 fn merge_sides_with_stores(
     sides: &SnapshotSides<'_>,
+    folders: Option<&HashSet<String>>,
     decisions: ConflictDecisions,
     known_differences: Option<&HashSet<PathBuf>>,
 ) -> Result<(ProjectSnapshot, Vec<Conflict>, MergeChanges)> {
     let found = match with_lost_stores(sides)? {
-        None => without_deleted_scripts(sides)?,
+        None => without_deleted_scripts(sides, folders)?,
         found => found,
     };
     let Some(WithLostStores {
@@ -471,9 +472,13 @@ fn with_lost_stores<'a>(sides: &SnapshotSides<'a>) -> Result<Option<WithLostStor
 
 /// The files with the stores that still have scripts whose files are gone since
 /// the last sync, as those of a project that maps folders do, without these. One
-/// that holds something else stays, which `LostFiles` has the same way. A pull,
-/// which has a store `beside`, leaves them to the next push.
-fn without_deleted_scripts<'a>(sides: &SnapshotSides<'a>) -> Result<Option<WithLostStores<'a>>> {
+/// that holds something else stays, and so does one that is among the `folders`
+/// of `LostFiles`. A pull, which has a store `beside`, leaves them to the next
+/// push.
+fn without_deleted_scripts<'a>(
+    sides: &SnapshotSides<'a>,
+    folders: Option<&HashSet<String>>,
+) -> Result<Option<WithLostStores<'a>>> {
     let Some(baseline) = sides.baseline.filter(|_| sides.beside.is_none()) else {
         return Ok(None);
     };
@@ -494,7 +499,7 @@ fn without_deleted_scripts<'a>(sides: &SnapshotSides<'a>) -> Result<Option<WithL
         if there.is_none_or(|there| there == store) || !baseline.entries.contains_key(path) {
             continue;
         }
-        let Some(store) = store_without_scripts(path, store, &gone)? else {
+        let Some(store) = store_without_scripts(path, store, (&gone, folders))? else {
             continue;
         };
         let found = found.get_or_insert_with(|| WithLostStores {
@@ -511,11 +516,11 @@ fn without_deleted_scripts<'a>(sides: &SnapshotSides<'a>) -> Result<Option<WithL
 }
 
 /// The `store` at `path` without the scripts whose files are `gone`, where it
-/// has such: one that holds something else stays.
+/// has such: one that holds something else stays, and one of the `folders`.
 pub(super) fn store_without_scripts(
     path: &Path,
     store: &SnapshotEntry,
-    gone: &HashSet<&PathBuf>,
+    (gone, folders): (&HashSet<&PathBuf>, Option<&HashSet<String>>),
 ) -> Result<Option<SettingsBytecode>> {
     let folder = script_folder_in_project(path)?;
     if !gone.iter().any(|file| file.starts_with(&folder)) {
@@ -528,6 +533,7 @@ pub(super) fn store_without_scripts(
         .map(|(file, script)| {
             file.as_ref().is_some_and(|file| gone.contains(file))
                 && !crate::editor::paths::has_own_text(script)
+                && !folders.is_some_and(|folders| folders.contains(&script.settings_id))
         })
         .collect::<Vec<_>>();
     for row in 0..instances.len() {

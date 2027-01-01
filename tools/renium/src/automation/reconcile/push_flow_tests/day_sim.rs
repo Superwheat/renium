@@ -646,6 +646,11 @@ fn take_push(
             bail!("{FOLDER_ONLY} is not a property of {}", row.class_name);
         }
         let is_whole = whole(service, store);
+        // The plugin finds one that moved by the id Studio has for it.
+        let id_there = |id: &String| {
+            let there = (input.plan.previous_identities).get(&(service.clone(), id.clone()));
+            there.unwrap_or(id).clone()
+        };
         // What stood in one that is made anew went with the one before.
         let mut lost = HashSet::new();
         let mut place = |row: usize| {
@@ -666,7 +671,9 @@ fn take_push(
             let mut node = sent_node(&document, row, service, told);
             node.parent = (instance.parent_index)
                 .map(|parent| &document.instances[parent].settings_id)
-                .map(|parent| held_in(studio, service, parent).unwrap_or_else(|| parent.clone()));
+                .map(|parent| {
+                    held_in(studio, service, &id_there(parent)).unwrap_or_else(|| parent.clone())
+                });
             if node.source.is_some() {
                 let path = names_down_to(&document, row);
                 let held = held_in(&before, service, id);
@@ -678,9 +685,13 @@ fn take_push(
                     .or_else(|| before.nodes.get(id)?.source.clone())
                     .or(node.source);
             }
-            let known = held_in(studio, service, id).or_else(|| {
-                held_in(&before, service, id).filter(|id| !studio.nodes.contains_key(id))
+            let there = id_there(id);
+            let known = held_in(studio, service, &there).or_else(|| {
+                held_in(&before, service, &there).filter(|id| !studio.nodes.contains_key(id))
             });
+            if let Some(known) = known.as_ref().filter(|_| there != *id) {
+                found_by_place.insert(id.clone(), known.clone());
+            }
             // The plugin knows an instance by its place too, unless the push
             // says that Studio has none there.
             let is_found = known.is_none() && is_whole && !input.plan.recreates(service, id);
@@ -1105,7 +1116,12 @@ impl<'a> Day<'a> {
                 };
                 let outdated = (self.outdated.iter())
                     .any(|(holder, held)| *holder == row.settings_id && held == value);
-                if outdated && value.get("debugId") == there.get("debugId") {
+                // An earlier session gave the same instance another number.
+                let [held, stands] = [&*value, there].map(|side| {
+                    let id = side.get("debugId").and_then(Value::as_str);
+                    id.and_then(|id| id.split('#').next())
+                });
+                if outdated && held == stands {
                     value.clone_from(there);
                     found = true;
                 }
@@ -2157,7 +2173,7 @@ impl<'a> Day<'a> {
         gone.extend(folders.collect::<Vec<_>>());
         let mut rows = (0..document.instances.len()).collect::<Vec<_>>();
         rows.retain(|row| !gone.contains(row));
-        let Some(row) = self.rng.pick(&rows[1..]) else {
+        let Some(row) = self.rng.pick(rows.get(1..).unwrap_or_default()) else {
             return Ok("files: empty store".into());
         };
         let children = crate::settings::tree::settings_children_by_parent(&document);
@@ -3284,6 +3300,89 @@ fn a_store_that_came_back_from_studio_gives_references_its_places() -> Result<()
             "{command}"
         );
         assert_eq!(day.references()?[1]["early"].as_deref(), Some("tool"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_reference_follows_what_studio_renamed_while_its_store_was_gone() -> Result<()> {
+    // Another instance takes the old place in Studio, or none does.
+    for taken in [true, false] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("top", "Top", "Folder", "root"),
+                ("tool", "Tool", "Folder", "top"),
+                ("early", "Early", "ObjectValue", "root2"),
+            ],
+        )?;
+        (day.studio.borrow_mut().nodes.get_mut("early").unwrap()).value = Some("tool".into());
+        day.pull(&[])?;
+        {
+            let mut studio = day.studio.borrow_mut();
+            let [top, mut tool] = ["top", "tool"].map(|id| studio.nodes[id].clone());
+            studio.nodes.get_mut("top").unwrap().name = "Now".into();
+            if taken {
+                tool.parent = Some("other".into());
+                studio.nodes.insert("other".into(), top);
+                studio.nodes.insert("another".into(), tool);
+            }
+        }
+        fs::remove_file(day.root.join(&day.scopes["ReplicatedStorage"][0]))?;
+        day.run("pl ReplicatedStorage")?;
+        let place = path_of_reference(&day, "Early")?;
+        assert_eq!(place, ["ReplicatedStorage", "Now", "Tool"], "{taken}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_script_that_moved_to_a_service_without_its_store_keeps_its_references() -> Result<()> {
+    for pull in ["pl", "pl ServerStorage"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("some", "Some", "Folder", "root"),
+                ("fold", "Fold", "Folder", "root2"),
+                ("refer", "Refer", "ObjectValue", "root2"),
+            ],
+        )?;
+        // Studio crashes with the script unsaved.
+        let code = Node {
+            name: "Code".into(),
+            class: "ModuleScript".into(),
+            parent: Some("fold".into()),
+            value: None,
+            attributes: BTreeMap::new(),
+            source: Some("return 1\n".into()),
+        };
+        day.studio.borrow_mut().nodes.insert("code".into(), code);
+        (day.studio.borrow_mut().nodes.get_mut("refer").unwrap()).value = Some("code".into());
+        day.pull(&[])?;
+        let store = day.root.join(&day.scopes["ReplicatedStorage"][0]);
+        let held = fs::read(&store)?;
+        fs::remove_file(&store)?;
+        let source = day.root.join("src");
+        fs::create_dir_all(source.join("ReplicatedStorage"))?;
+        let was = source.join("ServerStorage/Fold");
+        fs::rename(&was, source.join("ReplicatedStorage/Now"))?;
+        day.reopen()?;
+        day.run_next(pull)?;
+        assert!(!was.exists(), "{pull}");
+        if !store.is_file() {
+            fs::write(&store, held)?;
+        }
+        day.run_next("lon")?;
+        let place = path_of_reference(&day, "Refer")?;
+        assert_eq!(place, ["ReplicatedStorage", "Now", "Code"], "{pull}");
+        let studio = day.studio.borrow();
+        assert_eq!(
+            studio.nodes["refer"].value.as_deref(),
+            Some("code"),
+            "{pull}"
+        );
     }
     Ok(())
 }
@@ -5586,14 +5685,16 @@ fn a_script_goes_into_the_script_that_has_the_place_of_its_folder() -> Result<()
 #[test]
 fn a_folder_both_sides_renamed_stays_one_where_its_store_is_gone() -> Result<()> {
     let folder = "src/ReplicatedStorage";
-    for (above, first) in [
-        ("Top", "pl"),
-        ("Above", "pl"),
-        ("Top", "lon"),
-        ("Above", "ps"),
+    for (above, first, beside) in [
+        ("Top", "pl", ""),
+        ("Above", "pl", ""),
+        ("Top", "lon", ""),
+        ("Above", "ps", ""),
+        ("Above", "pl", "edited"),
+        ("Above", "pl", "away"),
     ] {
         for side in [ConflictSide::Studio, ConflictSide::Editor] {
-            let what = format!("{above}, {first}, {side:?}");
+            let what = format!("{above}, {first}, {beside}, {side:?}");
             let fixture = day_fixture()?;
             let mut day = day_of(
                 &fixture,
@@ -5602,8 +5703,16 @@ fn a_folder_both_sides_renamed_stays_one_where_its_store_is_gone() -> Result<()>
                     ("fold", "Fold", "Folder", "top"),
                     ("mid", "Mid", "StringValue", "fold"),
                     ("code", "Code", "ModuleScript", "mid"),
+                    ("other", "Other", "Folder", "root2"),
                 ],
             )?;
+            if beside == "edited" {
+                day.edit_row(
+                    json!({"op": "set", "path": "ServerStorage.Other", "attrs": {"K": 1}}),
+                )?;
+            } else if beside == "away" {
+                fs::remove_file(day.root.join(&day.scopes["ServerStorage"][0]))?;
+            }
             let source = day.root.join(folder);
             fs::rename(source.join("Top/Fold"), source.join("Top/Mine"))?;
             (day.studio.borrow_mut().nodes.get_mut("fold").unwrap()).name = "Theirs".into();
@@ -5935,6 +6044,49 @@ fn an_edit_sent_after_the_save_is_sent_again_below_a_script_that_moved() -> Resu
         }
     }
     assert_eq!(lost, [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn a_script_sent_after_the_save_stays_when_its_folder_moves() -> Result<()> {
+    for command in ["ps", "lon"] {
+        let fixture = day_fixture()?;
+        let below = [
+            ("kit", "Kit", "ModuleScript", "root"),
+            ("in", "In", "Folder", "kit"),
+            ("box", "Box", "Folder", "root2"),
+            ("far", "Far", "Folder", "root2"),
+            ("code", "Code", "ModuleScript", "box"),
+        ];
+        let mut day = day_of(&fixture, &below)?;
+        day.run("lon")?;
+        day.save()?;
+        let [kit, two, from, to] = [
+            "ReplicatedStorage/Kit",
+            "ReplicatedStorage/Two",
+            "ServerStorage/Box",
+            "ServerStorage/Far",
+        ]
+        .map(|place| day.root.join("src").join(place));
+        fs::create_dir_all(kit.join("Box"))?;
+        fs::copy(from.join("Code.luau"), kit.join("Box/Code.luau"))?;
+        day.run("ps")?;
+        fs::create_dir_all(&to)?;
+        fs::rename(from.join("Code.luau"), to.join("Code.luau"))?;
+        fs::copy(to.join("Code.luau"), kit.with_file_name("Code.luau"))?;
+        fs::rename(&kit, &two)?;
+        day.reopen()?;
+        day.run(command)?;
+        assert!(two.join("Box/Code.luau").is_file(), "{command}");
+        assert!(to.join("Code.luau").is_file(), "{command}");
+        assert_eq!(
+            day.names_of_node(&"code".into()),
+            "ServerStorage/Far/Code",
+            "{command}"
+        );
+        let [files, studio] = day.stand()?;
+        assert_eq!(files, studio, "{command}");
+    }
     Ok(())
 }
 
@@ -8412,13 +8564,14 @@ fn a_script_put_under_what_the_other_side_removed_goes_back_where_it_was() -> Re
 
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    const FAILED: [u64; 59] = [
+    const FAILED: [u64; 60] = [
         1930000392, 7400065, 1680000131, 1670000006, 1650000302, 95, 154, 186, 247, 318, 524, 587,
         894, 1136, 1429, 1983, 2068, 2841, 30249, 32023, 5000292, 6000119, 6000228, 6000538,
         6001484, 6001503, 996000210, 997100899, 1000000704, 1001000270, 1001000539, 1002000305,
         1002000701, 1003002896, 1006005260, 6000108, 6000324, 6000364, 6000443, 6000589, 7200486,
         7400162, 7400167, 7400332, 7800196, 7900406, 7900548, 8100485, 1006014513, 1203000072,
         8310189, 8310333, 8310887, 8311958, 7310117, 7600209, 8311217, 8313425, 1540000549,
+        1800110002,
     ];
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, [false; 4], log).map_err(|error| told(&error))
@@ -8465,11 +8618,11 @@ fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
 /// place, so nothing but where they stand tells them apart.
 #[test]
 fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
-    const FAILED: [u64; 25] = [
+    const FAILED: [u64; 26] = [
         1910000418, 1900000536, 1680000480, 1670000253, 1660000451, 1660000052, 1660000181,
         1660000207, 1660000426, 1650000294, 1630000179, 1620000059, 1620000062, 1610000203,
         8600000457, 8600002152, 1540000567, 1540000163, 1550000351, 1560000067, 1560000534,
-        1560000671, 1550001706, 1800070056, 1800090007,
+        1560000671, 1550001706, 1800070056, 1800090007, 1800130321,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, true, false], log).map_err(|error| told(&error))
@@ -8479,12 +8632,12 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 34] = [
+    const FAILED: [u64; 35] = [
         1910000050, 1910000131, 1690000017, 1680000304, 1680000104, 1670000153, 1640000007,
         1630000314, 1610000621, 1610000213, 1542000210, 1570000274, 1580000279, 1610000307,
         1610000338, 1610000437, 1610000521, 8700000556, 8700001562, 8700002282, 8700003568,
         8700003634, 8700004094, 8700004153, 8900000087, 8900000282, 8900000303, 8900000786,
-        8900000914, 1800050096, 1800030355, 1800080137, 1800060212, 1800100201,
+        8900000914, 1800050096, 1800030355, 1800080137, 1800060212, 1800100201, 1800130016,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))

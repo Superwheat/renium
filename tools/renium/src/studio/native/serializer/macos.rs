@@ -35,7 +35,7 @@ pub(super) fn probe_operation(
     use serde_json::json;
     match operation {
         NativeOperation::Gamepad if crate::studio::headless::of(pid).is_some() => {
-            Ok(json!({"contract": "requests to headless Studio"}))
+            Ok(json!({"contract": "requests to Rodium"}))
         }
         NativeOperation::TaskQueue
         | NativeOperation::Snapshot

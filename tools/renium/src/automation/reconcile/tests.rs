@@ -4197,6 +4197,31 @@ fn what_studio_changed_of_a_script_the_files_removed_is_a_conflict_where_its_row
 }
 
 #[test]
+fn a_folder_left_for_a_deleted_script_keeps_its_attribute() {
+    let store = PathBuf::from("src/ReplicatedStorage/__roblox_sync_settings.renium");
+    let baseline = scripts_snapshot(&[("a", "A", "ModuleScript")], &[("A.luau", "return 1")]);
+    let mut editor = scripts_snapshot(&[("a", "A", "Folder")], &[]);
+    let mut document = settings_document(editor.entries.get(&store)).unwrap();
+    (document.instances[1].attributes).insert("Mine".into(), json!(1));
+    let written = SnapshotEntry::file(encode_settings_bytecode(&document).unwrap());
+    editor.entries.insert(store.clone(), written);
+    let (merged, conflicts) = merge_snapshots(
+        Some(&baseline),
+        &editor,
+        &baseline,
+        ConflictPreference::None,
+    )
+    .unwrap();
+    assert!(conflicts.is_empty(), "{conflicts:?}");
+    let merged = settings_document(merged.entries.get(&store)).unwrap();
+    assert_eq!(merged.instances[1].class_name, "Folder");
+    assert_eq!(
+        merged.instances[1].attributes,
+        document.instances[1].attributes
+    );
+}
+
+#[test]
 fn both_sides_editing_a_script_one_side_renamed_is_a_conflict_at_the_files_path() {
     let baseline = scripts_snapshot(
         &[("a", "A", "ModuleScript")],

@@ -1612,7 +1612,10 @@ impl ExportProjectStage {
                         && !current.contains_key(*path)
                         && !kept.contains(path)
                 })
-                .map(|(path, _)| path.clone())
+                .map(|(path, _)| {
+                    let last = self.last_sync.as_ref().and_then(|last| last.kept(path));
+                    (path.clone(), last)
+                })
                 .collect::<Vec<_>>();
             let stores = PulledStores {
                 changed: &settings_candidates,
@@ -2211,7 +2214,7 @@ impl ExportProjectStage {
         staged: &mut PathMap<PublishEntryState>,
     ) -> Result<Option<Merged>> {
         // A staged script that is as the project has it was not written.
-        let project = held_snapshot(current, scope, [project_root, project_root])?;
+        let mut project = held_snapshot(current, scope, [project_root, project_root])?;
         let mut studio = held_snapshot(staged, scope, [&self.project_root, project_root])?;
         let named = name_moved_as_last(&mut studio, &project, files)?;
         apply_snapshot_paths(&self.project_root, &named, &studio)?;
@@ -2233,10 +2236,29 @@ impl ExportProjectStage {
             let after = unless_gone(fs::read(self.project_root.join(store)))?;
             Ok([held.clone(), after.or(held)].map(|store| store.map(Into::into)))
         };
+        // A Studio that opened without them never had them deleted.
+        let synced = |path: &Path| {
+            let other = crate::automation::reconcile::other_file_form(path);
+            files.hashes.contains_key(path)
+                || other.is_some_and(|other| files.hashes.contains_key(&other))
+        };
+        let waiting = (guard.waiting.iter())
+            .filter(|[was, _]| scope.contains(was) && !synced(was))
+            .filter(|[was, _]| !studio.entries.contains_key(was))
+            .filter_map(|[was, file]| Some((was, fs::read(project_root.join(file)).ok()?)))
+            .collect::<Vec<_>>();
+        for (path, text) in &waiting {
+            (project.entries).insert((*path).clone(), SnapshotEntry::file(text.as_slice()));
+        }
         let (sides, apart) = ((project, &studio), [&here, &there]);
         let Some(mut pulled) = pulled_edits(files, scope, sides, apart, &lost, &beside)? else {
             return Ok(None);
         };
+        for (path, _) in &waiting {
+            pulled.files.entries.remove(*path);
+            pulled.settled.remove(*path);
+            pulled.own.retain(|own| own != *path);
+        }
         let mut both = (files.hashes.keys())
             .filter(|path| scope.contains(path))
             .map(|path| (path.clone(), None))
@@ -2264,6 +2286,11 @@ impl ExportProjectStage {
         let folders = (forms.iter().map(|(_, studio)| studio))
             .chain(&left_out)
             .filter_map(|path| path.parent())
+            .chain(
+                waiting
+                    .iter()
+                    .flat_map(|(path, _)| path.ancestors().skip(1)),
+            )
             .filter(|folder| !current.contains_key(*folder));
         for folder in folders {
             if merged.below(folder).next().is_none() {
@@ -2429,8 +2456,9 @@ impl ExportProjectStage {
 struct PulledStores<'a> {
     /// Those both sides have, which it changes.
     changed: &'a [PathBuf],
-    /// Those the files lack, which Studio gives back.
-    lost: &'a [PathBuf],
+    /// Those the files lack, which Studio gives back, as the last sync kept
+    /// them.
+    lost: &'a [(PathBuf, Option<FileBytes>)],
     /// Those the files keep as they are.
     kept: &'a [PathBuf],
     /// Those that can have work of both sides.
@@ -2479,17 +2507,17 @@ impl PulledStores<'_> {
             let store = file.strip_prefix(project_root).unwrap_or(file);
             if !holds(self.kept, store) && (holds(self.changed, store) || holds(self.merged, store))
             {
-                pulled.push((key.clone(), store.to_path_buf(), Some(file)));
+                pulled.push((key.clone(), store.to_path_buf(), Ok(file)));
             }
         }
-        for store in self.lost {
+        for (store, last) in self.lost {
             let file = project_root.join(store);
             if stores
                 .values()
                 .any(|beside| beside.parent() == file.parent())
                 && let Some(key) = store_key(&file)
             {
-                pulled.push((key, store.clone(), None));
+                pulled.push((key, store.clone(), Err(last)));
             }
         }
         // What the pull leaves as the files have it can say their places.
@@ -2530,11 +2558,14 @@ impl PulledStores<'_> {
                 let Some(is) = read_file_if_present(&stage.join(store))? else {
                     return Ok(None);
                 };
-                let was = file.map(fs::read).transpose()?;
+                let was = match file {
+                    Ok(file) => Some(fs::read(file)?.into()),
+                    Err(_) if !is_said(store) => return Ok(None),
+                    Err(last) => (*last).clone(),
+                };
                 let decoded = |store: &[u8]| SettingsBytecode::decode_structure(store);
                 Ok(match was {
-                    Some(was) if same_structure_frame(&was, &is) => None,
-                    None if !is_said(store) => None,
+                    Some(was) if file.is_ok() && same_structure_frame(&was, &is) => None,
                     Some(was) if is_said(store) => Some((key, Some(decoded(&was)?), decoded(&is)?)),
                     _ => Some((key, None, decoded(&is)?)),
                 })
@@ -2542,11 +2573,10 @@ impl PulledStores<'_> {
             .collect::<Result<Vec<_>>>()?;
         let mut before = BTreeMap::new();
         for (key, was, is) in read.into_iter().flatten() {
-            match was {
-                Some(was) => drop(before.insert(key.clone(), was)),
-                None if !stores.contains_key(key) => places.given_back.push(service(key)),
-                None => {}
+            if !stores.contains_key(key) {
+                places.given_back.push(service(key));
             }
+            before.extend(was.map(|was| (key.clone(), was)));
             places.stores.insert(key.clone(), is);
         }
         places.moved = moved_references_between_documents(&before, &places.stores, &places.placed);
@@ -3269,6 +3299,8 @@ pub(crate) struct PullGuard {
     beside_moves: bool,
     /// The stores the files lost and moved scripts of.
     moved_in: Vec<PathBuf>,
+    /// What `waiting_for_a_store` has.
+    waiting: Vec<[PathBuf; 2]>,
     unkept: Option<PathBuf>,
 }
 
@@ -3357,6 +3389,7 @@ impl PullGuard {
             gone_with_stores: Arc::default(),
             beside_moves: false,
             moved_in: Vec::new(),
+            waiting: Vec::new(),
             unkept: None,
         }
     }
@@ -3389,6 +3422,12 @@ impl PullGuard {
 
     pub(crate) fn with_moves_in(self, moved_in: Vec<PathBuf>) -> Self {
         Self { moved_in, ..self }
+    }
+
+    /// Has the pull leave the instances of the scripts `waiting_for_a_store`:
+    /// their move is followed once that is back.
+    pub(crate) fn beside_waiting(self, waiting: Vec<[PathBuf; 2]>) -> Self {
+        Self { waiting, ..self }
     }
 
     fn refuse_moved_on_both_sides(
@@ -3663,6 +3702,7 @@ impl SyncedFiles {
             gone_with_stores: Arc::default(),
             beside_moves: false,
             moved_in: Vec::new(),
+            waiting: Vec::new(),
             unkept: Some(self.unkept_path()),
         }
     }

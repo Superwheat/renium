@@ -1,4 +1,4 @@
-//! The gamepad, keys and mouse buttons of a Play client. Headless Studio plays
+//! The gamepad, keys and mouse buttons of a Play client. Rodium plays
 //! them itself, and in a Studio with a window its VirtualInputManager does.
 
 use std::collections::BTreeMap;
@@ -56,7 +56,7 @@ impl Player {
         match self {
             // It connects with its first event.
             Self::View(view) if connect => view.play(&[json!({ "key": "Thumbstick1" })]),
-            Self::View(_) => bail!("Headless Studio's gamepad stays connected until the test ends"),
+            Self::View(_) => bail!("Rodium's gamepad stays connected until the test ends"),
             Self::Manager(manager) => play(manager, functions::gamepad_connection(connect), limit),
         }
     }
@@ -262,7 +262,7 @@ pub(crate) fn prune_gamepad_sessions(active: &[String]) {
     (CLIENTS.lock_recover()).retain(|runtime, _| active.contains(runtime));
 }
 
-/// Headless Studio's gamepad goes with its test. A Studio with a window keeps
+/// Rodium's gamepad goes with its test. A Studio with a window keeps
 /// it for the next one unless it is taken away.
 pub(crate) fn disconnect_gamepad_runtimes(runtimes: &[String]) {
     let mut clients = CLIENTS.lock_recover();

@@ -799,7 +799,7 @@ fn stores_without_gone_scripts(
         if !is_store_path(path) || !is_written(path) {
             continue;
         }
-        if let Some(document) = super::merge::store_without_scripts(path, store, &gone)? {
+        if let Some(document) = super::merge::store_without_scripts(path, store, (&gone, None))? {
             let store = SnapshotEntry::file(encode_settings_bytecode(&document)?);
             left.insert(path.clone(), (document, store));
         }
