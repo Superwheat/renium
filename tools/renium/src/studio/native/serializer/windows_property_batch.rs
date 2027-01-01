@@ -28,6 +28,29 @@ pub(crate) struct NativePropertyBatch {
     bindings: HashMap<(usize, String), Binding>,
 }
 
+/// What each call of a batch for `model` passes.
+fn common_parameters(
+    memory: &ProcessMemory,
+    studio: &ModuleEntry,
+    layout: &PackageLayout,
+    model: &ActiveDataModel,
+) -> Result<Vec<u8>> {
+    // These positions belong to Renium's PropertyReadParams ABI, not Studio.
+    // The Studio offsets and entrypoints are discovered and validated before.
+    let mut common = vec![0; SIZE];
+    for (offset, value) in [
+        (0, data_model_task_context(memory, studio, layout, model)?),
+        (8, studio.base + layout.tasks.submit),
+        (32, model.owner),
+        (72, model.layout.class_descriptor),
+        (131488, parent_offset(memory, model)?),
+        (132024, model.layout.self_pointer),
+    ] {
+        put_u64(&mut common, offset, value);
+    }
+    Ok(common)
+}
+
 impl NativePropertyBatch {
     pub(crate) fn new(
         pid: u32,
@@ -57,8 +80,11 @@ impl NativePropertyBatch {
         verify_loaded_image(&memory, studio, layout.image_stamp)?;
         let model = active_data_model_for_path(pid, &memory, studio, &layout, title, model_path)?;
         let targets = resolve_paths(&memory, &model, paths, deadline)?;
+        // Of what the search has read, which would be read again after it.
+        let common = common_parameters(&memory, studio, &layout, &model)?;
         drop(search);
-        let batch = Self::prepared(memory, &current, studio, layout, model, targets, deadline)?;
+        let found = (layout, model, targets, common);
+        let batch = Self::prepared(memory, &current, studio, found, deadline)?;
         crate::app::profile::record_between(
             "native property batch target preparation",
             started,
@@ -90,44 +116,25 @@ impl NativePropertyBatch {
         }
         let current = memory.modules()?;
         let deadline = Instant::now() + field_batch::NATIVE_LIMIT;
-        Self::prepared(
-            memory,
-            &current,
-            studio,
-            layout.clone(),
-            model,
-            targets,
-            deadline,
-        )
+        let search = memory.search();
+        let common = common_parameters(&memory, studio, layout, &model)?;
+        drop(search);
+        let found = (layout.clone(), model, targets, common);
+        Self::prepared(memory, &current, studio, found, deadline)
     }
 
     fn prepared(
         memory: Rc<ProcessMemory>,
         current: &[ModuleEntry],
         studio: &ModuleEntry,
-        layout: PackageLayout,
-        model: ActiveDataModel,
-        targets: Targets<SharedEntry>,
+        (layout, model, targets, common): (
+            PackageLayout,
+            ActiveDataModel,
+            Targets<SharedEntry>,
+            Vec<u8>,
+        ),
         deadline: Instant,
     ) -> Result<Self> {
-        let search = memory.search();
-        // These positions belong to Renium's PropertyReadParams ABI, not Studio.
-        // The Studio offsets and entrypoints are discovered and validated above.
-        let mut common = vec![0; SIZE];
-        for (offset, value) in [
-            (
-                0,
-                data_model_task_context(&memory, studio, &layout, &model)?,
-            ),
-            (8, studio.base + layout.tasks.submit),
-            (32, model.owner),
-            (72, model.layout.class_descriptor),
-            (131488, parent_offset(&memory, &model)?),
-            (132024, model.layout.self_pointer),
-        ] {
-            put_u64(&mut common, offset, value);
-        }
-        drop(search);
         let remaining = deadline
             .checked_duration_since(Instant::now())
             .context("Native target preparation exceeded its deadline; retry the push")?;
