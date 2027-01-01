@@ -132,7 +132,6 @@ fn what_git_holds_stays_while_the_store_says_the_same() {
         assert!(index.file(&root, "b.renium").is_none());
     }
     drop(index);
-    fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
@@ -178,7 +177,6 @@ fn an_id_that_studio_gave_anew_is_no_change_to_git() {
         }
     }
     drop(index);
-    fs::remove_dir_all(&root).unwrap();
 }
 
 /// Git goes by the size of a file alone once that is another one than it wrote.
@@ -224,7 +222,6 @@ fn git_looks_again_at_a_store_that_a_pull_gave_other_ids_alone() {
     assert_eq!(changed(), "");
     pulled("{one of another length}", Some(0.5));
     assert_eq!(changed(), format!("M {path}"));
-    fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
@@ -257,7 +254,6 @@ fn a_payload_a_merge_of_lines_lost_comes_from_an_older_commit() {
     fs::write(&file, lost).unwrap();
     write_stores(&game).unwrap();
     assert_eq!(fs::read(&file).unwrap(), bytes);
-    fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
@@ -290,7 +286,6 @@ fn stores_git_holds_as_files_turn_to_text_without_what_is_not_committed() {
     assert_eq!(other_filter("git", &game), None);
     fs::write(root.join(".gitattributes"), "*.renium filter=lfs\n").unwrap();
     assert_eq!(other_filter("git", &game).as_deref(), Some("lfs"));
-    fs::remove_dir_all(&root).unwrap();
 }
 
 /// Two sessions of Studio gave their new parts one id, and each part has a
