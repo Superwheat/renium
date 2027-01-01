@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -58,6 +58,8 @@ const CHANGES: &str = "changes";
 
 /// The engine ends this long after the last request.
 const IDLE_SECONDS: &str = "1800";
+/// What takes longer could outlast that, counted from the last request noted.
+const LONG_USE: Duration = Duration::from_secs(1700);
 // Its first start on Linux fetches Roblox Studio.
 const START_LIMIT: Duration = Duration::from_secs(1200);
 const OPEN_LIMIT: Duration = Duration::from_secs(120);
@@ -580,18 +582,33 @@ fn left_half_open(sessions: &Path, target: &StudioReopenTarget) -> Option<u32> {
     })
 }
 
-/// Notes that a request goes to the Studio `pid`: only a session that nobody
-/// uses reaches its idle end.
-pub(crate) fn note_use(pid: u32) {
+/// Notes that a request goes to the Studio `pid`, whose answer may take `time`:
+/// only a session that nobody uses reaches its idle end. Where that is long,
+/// the session is in use until the connection that this returns is closed.
+pub(crate) fn note_use(pid: u32, time: Duration) -> Option<TcpStream> {
+    if time > LONG_USE {
+        return of(pid)?.connection();
+    }
     static TOLD: Mutex<BTreeMap<u32, Instant>> = Mutex::new(BTreeMap::new());
     let mut told = TOLD.lock_recover();
     told.retain(|_, at| at.elapsed() < Duration::from_secs(60));
     if told.contains_key(&pid) {
-        return;
+        return None;
     }
     told.insert(pid, Instant::now());
     drop(told);
     thread::spawn(move || of(pid).map(|session| session.call("ping", json!({}), STATUS_LIMIT)));
+    None
+}
+
+/// Keeps the Studio `pid` from its idle end for the next `time`.
+pub(crate) fn stays_in_use(pid: u32, time: Duration) {
+    if let Some(mut connection) = note_use(pid, time) {
+        thread::spawn(move || {
+            let _ = connection.set_read_timeout(Some(time));
+            let _ = connection.read(&mut [0]);
+        });
+    }
 }
 
 /// The engine whose Edit window this is, if one of Renium Studio runs it.
@@ -1267,6 +1284,16 @@ impl Session {
             Ok(Some(Ready::Listens { native_dir, .. })) => native_dir,
             _ => None,
         }
+    }
+
+    /// A connection that asks for nothing.
+    fn connection(&self) -> Option<TcpStream> {
+        let Ready::Listens { port, token, .. } = self.ready().ok()?? else {
+            return None;
+        };
+        let mut stream = connect(port, STATUS_LIMIT).ok()?;
+        writeln!(stream, "{token}").ok()?;
+        Some(stream)
     }
 
     fn call(&self, method: &str, parameters: Value, limit: Duration) -> Result<Value> {

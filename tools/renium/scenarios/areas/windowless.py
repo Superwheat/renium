@@ -79,12 +79,15 @@ def an_engine_that_ends(ctx: Context):
 
 def a_place_nobody_uses(ctx: Context):
     """SESS-012: a place without a window that nobody uses for a while closes, and comes back with its unsaved changes
-    when it is opened again. The program is asked for 20 seconds instead of 30 minutes."""
+    when it is opened again, and one stays open under a long command, a detached run and Live Sync. The program is
+    asked for 20 seconds instead of 30 minutes, and for 100 under Live Sync, which asks Studio twice a minute."""
     pid = _windowless(ctx)
     ctx.rbx("sx", "--terminate", timeout=90)
     program = ctx.rbx("cfg", "get", "studioHeadlessProgram", timeout=60).json
     quick = ctx.root / "quick-headless"
-    quick.write_text(f'#!/bin/bash\nfor word; do [ "$last" != --idle ] || word=20; words+=("$word"); last=$word; done\nexec "{program}" "${{words[@]}}"\n', encoding="utf-8")
+    seconds = ctx.root / "idle-seconds"
+    seconds.write_text("20", encoding="utf-8")
+    quick.write_text(f'#!/bin/bash\nfor word; do [ "$last" != --idle ] || word=$(cat "{seconds}"); words+=("$word"); last=$word; done\nexec "{program}" "${{words[@]}}"\n', encoding="utf-8")
     quick.chmod(0o755)
     ctx.rbx("cfg", "set", "studioHeadlessProgram", str(quick), timeout=60)
     try:
@@ -98,6 +101,24 @@ def a_place_nobody_uses(ctx: Context):
         back = ctx.rbx("so", ctx.place, "--headless", timeout=200)
         ctx.expect("came back" in json.dumps(back.json) + back.stderr, f"what so says of them: {back.json} {back.stderr[:600]}")
         ctx.expect(ctx.luau("return workspace:FindFirstChild('NotSaved') ~= nil") is True, "the unsaved change is there")
+        pid = back.get("pid")
+        ctx.rbx("play", "-s", timeout=300)
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            waiting = pool.submit(ctx.rbx, "wait", "false", "--server", "-t", "3000", ok=None, timeout=120)
+            time.sleep(30)
+            ctx.expect(_runs(pid), "a long command keeps its place open")
+            _stop(ctx)
+            waiting.result()
+        ctx.rbx("play", "-s", timeout=300)
+        ctx.rbx("l", "--server", "--detach", "soak", "task.wait(3000)", "--lifetime", "3000", timeout=60)
+        time.sleep(30)
+        ctx.expect(_runs(pid), "a detached run keeps its place open")
+        ctx.rbx("sx", "--terminate", timeout=90)
+        seconds.write_text("100", encoding="utf-8")
+        pid = ctx.rbx("so", ctx.place, "--headless", timeout=200).get("pid")
+        ctx.rbx("lon", "--wait", "60", timeout=120)
+        time.sleep(115)
+        ctx.expect(_runs(pid), "Live Sync keeps its place open")
     finally:
         ctx.rbx("cfg", "set", "studioHeadlessProgram", program, timeout=60)
         ctx.rbx("sx", "--terminate", ok=None, timeout=90)
@@ -442,7 +463,7 @@ SCENARIOS = [
     Scenario("SESS-009", "a place without a window", "small", a_place_without_a_window),
     Scenario("SESS-010", "an engine that ends", "small", an_engine_that_ends),
     Scenario("SESS-011", "ten players without a window", "small", ten_players_without_a_window, exclusive=True),
-    Scenario("SESS-012", "a place nobody uses", "small", a_place_nobody_uses, platforms=("posix",)),
+    Scenario("SESS-012", "a place nobody uses", "small", a_place_nobody_uses, platforms=("posix",), exclusive=True),
     Scenario("SESS-013", "a process of a test that ends", "small", a_process_of_a_test_that_ends),
     Scenario("SESS-014", "closed while its game saves", "small", closed_while_its_game_saves),
     Scenario("SESS-015", "a level only for a moment", "small", a_level_only_for_a_moment, exclusive=True),

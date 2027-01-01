@@ -28,6 +28,7 @@
 - **`HttpService:UrlEncode` in `rbx test --offline`:** it encodes `-`, `_`, `.`, and `~` as well, as Studio does.
 - **Two gamepad buttons in one `rbx inp`:** in `down ButtonB key ButtonX up ButtonB` the game heard X before B, and the next button of `key DPadUp key DPadLeft` before the first was let go. Each now arrives in the order asked.
 - **A saved place after a test:** it stays saved. For each test Renium wrote notes on the place itself, and taking them off again counted as a change, so `rbx play -x` and `rbx status` called the place unsaved in Rodium.
+- **A long command in a Studio without a window:** the place stays open for it. After 30 minutes without another command it closed in the middle of a longer `rbx wait` or `rbx l`, or of a run that `--detach` had started.
 - **A place whose Studio without a window ended:** it opens without a window again also where a command from another project folder opens it. There it came back in an ordinary Studio.
 - **`rbx turn --copy --own` in a project open without a window:** the Studio of the turn opens without one too. It opened an ordinary Studio on the screen unless `studioHeadlessTurns` was set; `--window` still asks for one.
 - **A folder with the id of another service's script**, as projects from older versions have them: `rbx ps` and Live Sync leave it a folder. After a Studio that ended by itself, they could stop with "has different classes for ReplicatedStorage/Shared".

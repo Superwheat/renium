@@ -1161,6 +1161,13 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
     if kept.is_some() {
         strip_kept_runner_fields(&mut result);
     }
+    if args.runner.detach.is_some()
+        && let Ok(pin) = bridge.runtime_pin_for_selector(target, player)
+        && let Ok(pid) = bridge.studio_pid_for_runtime(target, &pin.runtime_id)
+    {
+        let time = Duration::from_secs_f64(args.runner.lifetime);
+        crate::studio::headless::stays_in_use(pid, time);
+    }
     if let Some(lift) = lift {
         match args.runner.detach.as_deref() {
             Some(name) => fps::leave_on(
