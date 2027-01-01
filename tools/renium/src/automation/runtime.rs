@@ -7622,6 +7622,57 @@ mod tests {
         }
     }
 
+    /// Studio's own tool saves a place that is open from Roblox; the notes it
+    /// gets are the title in the version history.
+    #[test]
+    fn a_place_from_roblox_is_saved_there_under_the_title_it_was_given() {
+        use crate::studio::automation::roblox_tools::tests::studio_with_tools;
+        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture, respond};
+        use tungstenite::{WebSocket, protocol::Role};
+        let root = reopen_project("save-title", Some("published:10:5"));
+        let state = automation::State::default();
+        let mut processes = [(); 2].map(|()| crate::tests::support::sleeper());
+        let [first, second] = processes.each_ref().map(std::process::Child::id);
+        let alone = studio_with_tools(first, false);
+        let context = bind_as_command(&state, &alone, &root, op::STUDIO_SAVE, &json!({}));
+        let save = |bridge: &BridgeServer, pid: u32, note: Option<&str>| {
+            let parameters = json!({ "pid": pid, "note": note });
+            save_studio(&context, &parameters, &state, bridge, 5.)
+        };
+        let saved = save(&alone, first, Some("New shop")).unwrap();
+        let took = json!({ "studio_id": "mine", "notes": "New shop" });
+        assert_eq!(
+            saved,
+            json!({ "ok": true, "status": "Saved", "took": took })
+        );
+        let saved = save(&alone, first, None).unwrap();
+        assert_eq!(saved["took"], json!({ "studio_id": "mine" }));
+        let busy = save(&alone, first, Some("busy")).unwrap();
+        assert_eq!(busy["ok"], false, "{busy}");
+
+        let shared = studio_with_tools(second, true);
+        let saved = save(&shared, second, None).unwrap();
+        assert_eq!(saved["persistence"], "teamCreate", "{saved}");
+        let saved = save(&shared, second, Some("New shop")).unwrap();
+        assert_eq!(saved["took"], took);
+        for process in &mut processes {
+            process.kill().unwrap();
+            process.wait().unwrap();
+        }
+
+        let local = fixture();
+        let mut info = edit_info("file", 0);
+        info.game_id = None;
+        let peer = connect(&local, 0, info);
+        respond(
+            WebSocket::from_raw_socket(peer, Role::Client, None),
+            json!({}),
+        );
+        let told = save(&local, std::process::id(), Some("New shop"));
+        let told = told.unwrap_err().to_string();
+        assert!(told.contains("This place is a file"), "{told}");
+    }
+
     #[test]
     fn a_place_file_counts_as_written_once_its_end_is_there() {
         let file =

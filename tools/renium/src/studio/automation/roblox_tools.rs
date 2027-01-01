@@ -618,7 +618,7 @@ pub(crate) fn request(parameters: &Value, bridge: &Arc<BridgeServer>) -> Result<
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -678,6 +678,10 @@ mod tests {
             { "name": "heard", "inputSchema": kinds(&[]) },
             { "name": "store_image", "inputSchema": kinds(&[("filePath", "string")]) },
             { "name": "fails", "inputSchema": kinds(&[("studio_id", "string")]) },
+            { "name": "save_place", "inputSchema": kinds(&[
+                ("studio_id", "string"),
+                ("notes", "string"),
+            ]) },
             { "name": "generate_mesh", "inputSchema": kinds(&[
                 ("studio_id", "string"),
                 ("async", "boolean"),
@@ -715,6 +719,11 @@ mod tests {
                 Some("execute_luau") if call["arguments"]["studio_id"] == "mine" => text("one"),
                 Some("execute_luau") => text("nil"),
                 Some("heard") => data(json!({ "heard": heard })),
+                Some("save_place") => {
+                    let busy = call["arguments"]["notes"] == "busy";
+                    let status = if busy { "Failed" } else { "Saved" };
+                    data(json!({ "status": status, "took": call["arguments"] }))
+                }
                 Some("fails") => {
                     let mut answer = text("Roblox has no room for it");
                     answer["isError"] = json!(true);
@@ -743,8 +752,9 @@ mod tests {
     }
 
     /// A bridge with the Studio `one`, whose MCP program a test stands in for.
-    /// Its plugin says what it was asked to place.
-    fn studio_with_tools(pid: u32) -> Arc<BridgeServer> {
+    /// Its plugin says what it was asked to place, and whether several people
+    /// edit its place.
+    pub(crate) fn studio_with_tools(pid: u32, team_create: bool) -> Arc<BridgeServer> {
         use tungstenite::{Message, WebSocket, protocol::Role};
         TEST_PROGRAMS.lock_recover().insert(pid, || {
             let mut program = Command::new(std::env::current_exe().unwrap());
@@ -761,7 +771,8 @@ mod tests {
         thread::spawn(move || {
             while let Ok(Message::Text(text)) = peer.read() {
                 let asked = serde_json::from_str::<Value>(&text).unwrap();
-                let result = json!({ "ok": true, "placed": asked["params"] });
+                let result =
+                    json!({ "ok": true, "placed": asked["params"], "teamCreate": team_create });
                 let answer = json!({ "id": asked["id"], "ok": true, "result": result });
                 if peer.send(Message::text(answer.to_string())).is_err() {
                     break;
@@ -773,7 +784,7 @@ mod tests {
 
     #[test]
     fn a_tool_runs_in_the_studio_of_the_project_and_what_it_makes_goes_to_its_place() {
-        let bridge = studio_with_tools(4_000_000_001);
+        let bridge = studio_with_tools(4_000_000_001, false);
         let picture = crate::tests::support::temp_dir("tool-picture").join("chest.png");
         fs::write(&picture, "").unwrap();
         let wanted = json!({ "name": "Chest", "parentPath": "Workspace.Made" });
@@ -818,13 +829,20 @@ mod tests {
 
     #[test]
     fn the_tools_of_studio_are_listed_and_a_wrong_call_says_what_is_wrong() {
-        let bridge = studio_with_tools(4_000_000_002);
+        let bridge = studio_with_tools(4_000_000_002, false);
         let listed = request(&json!({}), &bridge).unwrap();
         let names = listed["tools"].as_array().unwrap().iter();
         let names = names
             .map(|tool| tool["name"].as_str().unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(names, ["heard", "store_image", "fails", "generate_mesh"]);
+        let all = [
+            "heard",
+            "store_image",
+            "fails",
+            "save_place",
+            "generate_mesh",
+        ];
+        assert_eq!(names, all);
         for (tool, arguments, told) in [
             ("fails", json!({}), "Roblox has no room for it"),
             ("fly", json!({}), "has no tool fly; `rbx tool` lists"),
