@@ -157,7 +157,13 @@ pub(super) fn touched(
     for (path, rows) in &sent.values {
         if let Some(SnapshotEntry::File(store)) = held.entries.get(path) {
             let store = SettingsBytecode::held_structure(store).unwrap();
-            let names = rows.keys().map(|row| store.instances[*row].name.clone());
+            // Of a service that is captured whole the rows are not told anew.
+            let service = crate::project::storage::service_of_store(path);
+            let is_whole = service.is_some_and(|at| matches!(moved.touched.get(&at), Some(None)));
+            let rows = rows
+                .keys()
+                .filter(|row| !is_whole || **row < store.instances.len());
+            let names = rows.map(|row| store.instances[*row].name.clone());
             SENT_TO.with(|slot| slot.borrow_mut().extend(names));
         }
     }
