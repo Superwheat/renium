@@ -736,7 +736,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 				.. "local state, print, warn, __reniumTurns = __renium.state, __renium.print, __renium.warn, __renium.turns "
 				.. "__renium.run(function(...) "
 				.. (if #names > 0
-					then `local {declared} = __renium.names(require, \{ "{table.concat(names, '", "')}"{if params.me then `, me = "{params.me}"` else ""}{if #leftNames > 0 then `, left = "{leftNames[#leftNames]}"` else ""} }, {declared}) `
+					then `local {declared} = __renium.names(require, \{ "{table.concat(names, '", "')}"{if params.me then `, me = "{params.me}"` else ""}{if #leftNames > 0 then `, left = "{leftNames[#leftNames]}"` else ""} }, {declared}); `
 					else "")
 				.. `{BridgeWatchdog.instrumentLuau(params.code, "__reniumTurns")}\nend)`
 		)

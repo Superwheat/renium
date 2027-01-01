@@ -386,6 +386,9 @@ def _trial(ctx, started, mode):
     said = lambda text: ctx.rbx("co", "--server", "--grep", text, timeout=60).get("matched")
     for text, count in (("^tried$", 1), ("^extra$", 1), ("^own", 0)):
         ctx.expect(_poll(ctx, lambda: said(text) == count), f"{text} {count} times in the console of mode {mode}")
+    # Kits is new with the module it holds, Crate a folder of the place that became a module.
+    held = ctx.rbx("l", "--server", "(require(game.ReplicatedStorage.Kits) :: any).speed = 4 return Kits.speed, Kits.part, require(game.ReplicatedStorage.Crate), #game.ReplicatedStorage:QueryDescendants('#Kits')", timeout=60)
+    ctx.expect(held.get("results") == [4, "part", "held", 1], f"a new module has what it holds in mode {mode}: {held.stdout[:600]}")
     edit = ctx.rbx("l", "--edit", "return game.ServerScriptService.Main.Source", timeout=60)
     ctx.expect_in('print("own"', str(edit.json), "the Edit window keeps its script")
 
@@ -393,9 +396,11 @@ def _trial(ctx, started, mode):
 def a_trial_runs_in_one_test_alone(ctx: Context):
     """PLAY-136: --with runs other scripts, a new one and none in place of the project's in one ordinary Play
     or test with a server of its own, while the files and the Edit window keep theirs; --random gives two
-    starts the same numbers; play -r runs the project's."""
+    starts the same numbers; play -r runs the project's, and keeps the process and the slowness of its player."""
     ctx.write(MAIN, 'print("own", math.random(1, 1e9))\n')
-    ctx.rbx("ps", MAIN, "--yes", timeout=120)
+    lid = "src/ReplicatedStorage/Crate/Lid.luau"
+    ctx.write(lid, 'return "held"\n')
+    ctx.rbx("ps", MAIN, lid, "--yes", timeout=120)
     said = lambda text: ctx.rbx("co", "--server", "--grep", text, timeout=60)
     try:
         with tempfile.TemporaryDirectory() as other:
@@ -403,18 +408,25 @@ def a_trial_runs_in_one_test_alone(ctx: Context):
             tried.mkdir(parents=True)
             (tried / "Main.server.luau").write_text('print("tried")\n', encoding="utf-8")
             (tried / "Extra.server.luau").write_text('print("extra")\n', encoding="utf-8")
+            for file, text in {"Kits/Art.luau": 'return "part"', "Kits/init.luau": "return { speed = 1, part = require(script.Art) }", "Crate/init.luau": "return require(script.Lid)"}.items():
+                module = Path(other) / "src/ReplicatedStorage" / file
+                module.parent.mkdir(parents=True, exist_ok=True)
+                module.write_text(text + "\n", encoding="utf-8")
             started = ctx.rbx("play", "-s", "--with", other, timeout=300)
             _trial(ctx, started, "play")
             apart = ctx.rbx("play", "-r", "-p", "1", "--mode", "play", "--with", other, timeout=300)
             _trial(ctx, apart, "multi")
-        ctx.expect_in("new: src/ServerScriptService/Extra.server.luau", str(started.get("trial")), "trial")
+            ctx.rbx("pf", "use", "4x", "-p", "1", timeout=60)
+        ctx.expect(re.search(r"new: .*src/ServerScriptService/Extra\.server\.luau", str(started.get("trial"))), f"trial: {started.get('trial')}")
         ctx.expect_in('print("own"', ctx.read(MAIN), "the project keeps its script")
         again = ctx.rbx("play", "-r", timeout=300)
-        ctx.expect(again.get("mode") == "play" and str(again.get("trial")).startswith("none"), f"play -r after a trial: {again.json}")
+        ctx.expect(again.get("mode") == "multi" and str(again.get("trial")).startswith("none"), f"play -r after a trial: {again.json}")
+        slow = ctx.rbx("pf", "show", "-p", "1", timeout=60)
+        ctx.expect(slow.get("timesSlower") == 4, f"its player is as slow as before: {slow.json}")
         ctx.expect(_poll(ctx, lambda: said("^own").get("matched") == 1), "play -r runs the project's script")
         numbers = []
         for _ in range(2):
-            ctx.rbx("play", "-r", "--random", "7", timeout=300)
+            ctx.rbx("play", "-r", "-p", "1", "--random", "7", timeout=300)
             _poll(ctx, lambda: said("^own").get("matched") == 1)
             numbers.append(re.findall(r"own (\d+)", str(said("^own").json)))
         ctx.expect(numbers[0] and numbers[0] == numbers[1], f"--random 7 twice: {numbers}")
@@ -2113,6 +2125,14 @@ def _keeps_global_sound(row):
     return kept
 
 
+def needs_sound_output() -> None:
+    """Skips the row on a Windows without anything that plays sound: Studio makes none there."""
+    if sys.platform == "win32" and not HEADLESS:
+        asked = ["powershell", "-NoProfile", "-Command", "@(Get-CimInstance Win32_SoundDevice).Count"]
+        if subprocess.run(asked, capture_output=True, text=True, timeout=60).stdout.strip() == "0":
+            raise ScenarioSkip("this computer has no sound output")
+
+
 @_keeps_global_sound
 def audio_mute_and_unmute(ctx: Context):
     """PLAY-126: audio status reports the mode and sessions; mute mutes every session, unmute and off clear
@@ -2121,10 +2141,7 @@ def audio_mute_and_unmute(ctx: Context):
     if HEADLESS:
         ctx.expect("never heard" in str(ctx.rbx("audio", "mute", timeout=60).get("note")), "audio mute without a window")
         return
-    if sys.platform == "win32":
-        asked = ["powershell", "-NoProfile", "-Command", "@(Get-CimInstance Win32_SoundDevice).Count"]
-        if subprocess.run(asked, capture_output=True, text=True, timeout=60).stdout.strip() == "0":
-            raise ScenarioSkip("this computer has no sound output")
+    needs_sound_output()
     ctx.rbx("audio", "off", "--global", ok=None, timeout=60)
     try:
         status = ctx.rbx("audio", timeout=60)

@@ -439,8 +439,9 @@ impl Known {
 
     /// `stand_in` for the instance at `target` and those below it, and
     /// whether that changed `studio`. A value that the `files` changed since
-    /// stands as the last sync has it, which is `synced`. The files of a store
-    /// have the values of its own instances alone.
+    /// stands as the last sync has it, which is `synced`, and so does one whose
+    /// instance they removed, renamed or moved since. The files of a store have
+    /// the values of its own instances alone.
     pub(crate) fn give<'a>(
         &mut self,
         target: &[String],
@@ -452,22 +453,30 @@ impl Known {
         for row in (self.rows.iter_mut())
             .filter(|row| row.path_segments.starts_with(target) && !(is_store && row.described))
         {
-            let (Some(wanted), Some(place)) =
-                (row.value_in(files, target), row.row_in(studio, target))
-            else {
+            let Some(place) = row.row_in(studio, target) else {
                 continue;
             };
             let held = row.held(&studio.instances[place]);
-            let edited = !row.same(&wanted, &row.files);
-            let sent = || {
-                !edited
-                    || synced()
-                        .and_then(|synced| row.value_in(synced, target))
-                        .is_some_and(|was| row.same(&was, &row.files))
+            let was_sent = || {
+                synced()
+                    .and_then(|synced| row.value_in(synced, target))
+                    .is_some_and(|was| row.same(&was, &row.files))
             };
-            let differs = !row.same(&wanted, &held)
-                && (row.studio.as_ref()).is_none_or(|known| row.same(known, &held))
-                && sent();
+            let is_known = (row.studio.as_ref()).is_none_or(|known| row.same(known, &held));
+            let Some(wanted) = row.value_in(files, target) else {
+                let was_sent = was_sent();
+                if was_sent && is_known && !row.same(&row.files, &held) {
+                    row.give(&mut studio.instances[place]);
+                    given = true;
+                }
+                if was_sent || is_store {
+                    self.changed |= row.differs || row.edited;
+                    (row.differs, row.edited) = (false, false);
+                }
+                continue;
+            };
+            let edited = !row.same(&wanted, &row.files);
+            let differs = !row.same(&wanted, &held) && is_known && (!edited || was_sent());
             let edited = differs && edited;
             self.changed |=
                 (differs, edited) != (row.differs, row.edited) || differs && row.studio.is_none();
@@ -550,7 +559,8 @@ pub(super) fn after_push(
 }
 
 /// Gives `synced`, the stores as the last sync left them, Studio's values
-/// where Studio did not take the files': there the files hold an edit still.
+/// where Studio did not take the files': there the files hold an edit still,
+/// and an instance they removed, renamed or moved has none of Studio's.
 pub(super) fn leave_unsent(
     files: &SyncedFiles,
     (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
@@ -572,7 +582,7 @@ pub(super) fn leave_unsent(
             let [wanted, held] = [&wanted, &held].map(|side| row.value_in(side, &target));
             held.filter(|held| {
                 (row.studio.as_ref()).is_none_or(|known| row.same(known, held))
-                    && wanted.is_some_and(|wanted| !row.same(&wanted, held))
+                    && wanted.is_none_or(|wanted| !row.same(&wanted, held))
             })
         })?;
         (synced.entries).extend(left.map(|bytes| (path.clone(), SnapshotEntry::file(bytes))));

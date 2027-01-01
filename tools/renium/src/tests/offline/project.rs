@@ -693,6 +693,91 @@ return buffer.readu32(drawn, 0), buffer.readu32(drawn, 4), buffer.readu32(drawn,
     );
 }
 
+#[test]
+fn offline_tests_run_with_the_scripts_tried() {
+    let root = temp_dir("offline-with");
+    let fx = Fixture { root };
+    write_files(
+        &fx,
+        &[
+            (
+                "renium.project.jsonc",
+                "{ \"schemaVersion\": 1, \"tree\": {} }",
+            ),
+            ("src/ReplicatedStorage/Price.luau", "return 5\n"),
+            ("src/ReplicatedStorage/Kit/Part.luau", "return 1\n"),
+            (
+                "src/ReplicatedStorage/Price.spec.luau",
+                "it(\"costs\", function() expect(require(script.Parent.Price)).to.equal(5) end)\n",
+            ),
+            (
+                "src/ReplicatedStorage/Gone.spec.luau",
+                "it(\"is there\", function() error(\"it ran\") end)\n",
+            ),
+            (
+                "try/src/ReplicatedStorage/Price.luau",
+                "return require(script.Parent.Kit).base + 1\n",
+            ),
+            (
+                "try/src/ReplicatedStorage/Kit/init.luau",
+                "return { base = require(\"./Kit/Part\") + require(script.Wide.Deep) }\n",
+            ),
+            ("try/src/ReplicatedStorage/Kit/Wide/Deep.luau", "return 3\n"),
+            (
+                "try/src/ReplicatedStorage/Kit/Kit.spec.luau",
+                "it(\"holds\", function() expect(#script.Parent:GetChildren()).to.equal(3) end)\n",
+            ),
+            ("bad.luau", "local lamp = {}\nreturn lamp.on()\n"),
+        ],
+    );
+    let project = fx.path("renium.project.jsonc");
+    let folder = fx.path("try");
+    let run = |words: &[&str]| {
+        fx.text(&[&["test", "--offline"], words, &["--project", &project]].concat())
+    };
+    let gone = ["--with", "Gone.spec="];
+    let all = run(&["--with", &folder, gone[0], gone[1]]).ok();
+    assert_eq!([&all["passed"], &all["files"]], [2, 2], "{all}");
+    let said = all["trial"].as_str().unwrap();
+    for part in ["Price.luau", "new: ", "Kit/init.luau", "taken out: "] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    // The project's own run is as it was.
+    let own = run(&[]);
+    assert_eq!(own.value["passed"], 1, "{}", own.value);
+    assert!(own.value["failures"].to_string().contains("it ran"));
+    // One script, by its path in the project or in the folder tried.
+    for script in [
+        "src/ReplicatedStorage/Kit/Kit.spec.luau".to_string(),
+        fx.path("try/src/ReplicatedStorage/Kit/Kit.spec.luau"),
+    ] {
+        let one = run(&[&script, "--with", &folder]).ok();
+        assert_eq!([&one["passed"], &one["files"]], [1, 1], "{script}: {one}");
+    }
+    let bad = format!("Price={}", fx.path("bad.luau"));
+    let spec = "src/ReplicatedStorage/Price.spec.luau";
+    let told = run(&[spec, "--with", &bad]).value["failures"].to_string();
+    assert!(
+        told.contains("Price.luau:2: ") && told.contains("`lamp.on` is nil"),
+        "{told}"
+    );
+    for (words, why) in [
+        (&["--with", "Nobody="][..], "no script Nobody"),
+        (&["--with", "missing"], "no such folder or file"),
+        (
+            &[
+                "src/ReplicatedStorage/Gone.spec.luau",
+                "--with",
+                "Gone.spec=",
+            ],
+            "is not there with these --with",
+        ),
+    ] {
+        let error = run(words).error.unwrap();
+        assert!(error.contains(why), "{words:?}: {error}");
+    }
+}
+
 /// The commits of two branches that change a script below a mapped folder,
 /// more than one list holds.
 fn the_history_of_a_mapped_script(fx: &Fixture, project: &str) {
@@ -4161,6 +4246,31 @@ fn an_edit_changes_the_one_script_its_target_names() {
     link(relink).ok();
     link("lk").ok();
     assert_eq!(fs::read_to_string(&copy).unwrap(), "return 1\n");
+}
+
+#[test]
+fn links_that_are_up_to_date_are_neither_named_nor_written() {
+    let fx = Fixture::new("links-up-to-date");
+    let root = fx.path("");
+    let run = |args: &[&str]| fx.json(&[args, &["-r", &root]].concat()).ok();
+    let shared = "ReplicatedStorage.Shared";
+    let folder = ["--link-folder", "links", "--id", "shared", "--path", shared];
+    run(&[&["lkp", "--service", "ReplicatedStorage"], &folder[..]].concat());
+    let copy = ["--id", "shared", "--path", "ReplicatedStorage.Copy"];
+    run(&[&["lka", "--service", "ReplicatedStorage"], &copy[..]].concat());
+    let first = run(&["lk"]);
+    assert_ne!(first["changedPaths"], json!([]), "{first}");
+    let store = fx.store("ReplicatedStorage");
+    let held = || {
+        let written = fs::metadata(&store).unwrap().modified().unwrap();
+        (fs::read(&store).unwrap(), written)
+    };
+    let before = held();
+    let again = run(&["lk"]);
+    assert_eq!(again["processedTargets"], json!(2), "{again}");
+    let changed = again["changedPaths"].as_array().map_or(0, Vec::len);
+    assert_eq!(changed, 0, "{again}");
+    assert!(held() == before);
 }
 
 /// A metadata file describes its instance by name, so it has to go where that

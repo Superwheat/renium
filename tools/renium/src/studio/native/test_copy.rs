@@ -23,6 +23,9 @@ pub(crate) struct Swap {
     pub(crate) path: Vec<String>,
     pub(crate) class: String,
     pub(crate) run_context: Option<String>,
+    /// Its file is the `init` of a folder, which a new one takes the place of.
+    #[serde(default)]
+    pub(crate) holds: bool,
     /// The bytes of the project's version; a new script has none.
     pub(crate) length: Option<usize>,
     /// Neither this nor `patches` takes the script out.
@@ -291,6 +294,8 @@ struct Place<'a> {
     gone: HashSet<i32>,
     taken: HashSet<i32>,
     added: Vec<Added>,
+    /// The folders whose children new scripts take over, by these.
+    folders: HashMap<i32, i32>,
 }
 
 impl Place<'_> {
@@ -304,8 +309,9 @@ impl Place<'_> {
     fn named(&self, parents: &[i32], name: &str) -> Vec<i32> {
         let mut found = Vec::new();
         for &parent in parents {
-            if let Some(from) = self.starts.get(parent as usize) {
-                let children = &self.children[*from..self.starts[parent as usize + 1]];
+            let holder = *self.folders.get(&parent).unwrap_or(&parent) as usize;
+            if holder < self.of.len() {
+                let children = &self.children[self.starts[holder]..self.starts[holder + 1]];
                 let named = |child: &&i32| self.names[**child as usize] == name.as_bytes();
                 found.extend(children.iter().filter(named));
             }
@@ -364,9 +370,8 @@ impl Place<'_> {
             self.set(script, source.clone().into_bytes());
         } else if swap.goes() {
             let children = self.starts[script as usize]..self.starts[script as usize + 1];
-            if self.children[children]
-                .iter()
-                .all(|it| self.gone.contains(it))
+            if (self.children[children].iter()).all(|it| self.gone.contains(it))
+                && self.added.iter().all(|it| it.parent != script)
             {
                 self.gone.insert(script);
             } else {
@@ -403,7 +408,15 @@ impl Place<'_> {
                 parents.push(under);
             }
         }
+        let folder = self
+            .named(&parents, name)
+            .into_iter()
+            .find(|it| swap.holds && self.class(*it) == "Folder" && (*it as usize) < self.of.len());
         let added = self.new_instance(&swap.class, name, under);
+        if let Some(folder) = folder {
+            self.gone.insert(folder);
+            self.folders.insert(added, folder);
+        }
         let added = &mut self.added[added as usize - self.of.len()];
         added.source.clone_from(&swap.source);
         added.run_context.clone_from(&swap.run_context);
@@ -567,6 +580,7 @@ fn with_swaps(copy: &[u8], swaps: &[Swap]) -> Result<Vec<u8>> {
         gone: HashSet::new(),
         taken: HashSet::new(),
         added: Vec::new(),
+        folders: HashMap::new(),
     };
     let failed = swaps.iter().filter_map(|swap| {
         let error = place.put(swap).err()?;
@@ -590,7 +604,10 @@ fn with_swaps(copy: &[u8], swaps: &[Swap]) -> Result<Vec<u8>> {
             .iter()
             .zip(&parent)
             .filter(|(it, _)| !place.gone.contains(it));
-        (child, parent) = kept.map(|(child, parent)| (*child, *parent)).unzip();
+        let taken = place.folders.iter().map(|(new, folder)| (*folder, *new));
+        let taken = taken.collect::<HashMap<_, _>>();
+        let under = |parent: &i32| *taken.get(parent).unwrap_or(parent);
+        (child, parent) = kept.map(|(child, parent)| (*child, under(parent))).unzip();
         child.extend((0..place.added.len()).map(|at| (count + at) as i32));
         parent.extend(place.added.iter().map(|it| it.parent));
         let mut data = vec![0];
@@ -802,6 +819,51 @@ mod tests {
                 "+ ModuleScript /ReplicatedStorage/New/Deep/Rules: return 8",
                 "+ Script /ReplicatedStorage/New/Deep/Hud runs as 2: return 9",
                 "+ Script /Server/Shop/Buy: return 7",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_new_module_takes_the_place_of_a_folder_of_its_name() {
+        let copy = copy();
+        let new = |path: &str, source: &str| swap(path, "ModuleScript", None, Some(source));
+        let holder = |path: &str, source: &str| Swap {
+            holds: true,
+            ..new(path, source)
+        };
+        let swaps = [
+            holder("ServerScriptService/Shop", "return 1"),
+            holder("ReplicatedStorage/Kits", "return 2"),
+            new("ServerScriptService/Shop/Tax", "return 3"),
+            new("ReplicatedStorage/Kits/Packed", "return 4"),
+            new("ReplicatedStorage/Old/Part", "return 5"),
+            swap(
+                "ServerScriptService/Shop/Sell",
+                "Script",
+                Some("print('sell')"),
+                Some("print('sold')"),
+            ),
+            swap(
+                "ReplicatedStorage/Old",
+                "ModuleScript",
+                Some("return 2"),
+                None,
+            ),
+        ];
+        let made = with_swaps(&copy, &swaps).unwrap();
+        assert_eq!(
+            differs(&told(&copy), &told(&made)),
+            [
+                "- Folder /Server/Shop",
+                "- ModuleScript /ReplicatedStorage/Old: return 2",
+                "- Script /Server/Shop/Sell: print('sell')",
+                "+ ModuleScript /ReplicatedStorage/Kits/Packed: return 4",
+                "+ ModuleScript /ReplicatedStorage/Kits: return 2",
+                "+ ModuleScript /ReplicatedStorage/Old/Part: return 5",
+                "+ ModuleScript /ReplicatedStorage/Old: return nil",
+                "+ ModuleScript /Server/Shop/Tax: return 3",
+                "+ ModuleScript /Server/Shop: return 1",
+                "+ Script /Server/Shop/Sell: print('sold')",
             ]
         );
     }
