@@ -6165,6 +6165,50 @@ fn a_new_script_goes_below_the_removed_one_that_a_decision_brings_back() -> Resu
     Ok(())
 }
 
+/// The files remove a script and put another one into its folder, which is the
+/// instance the script was: what refers to that goes on to do so.
+#[test]
+fn a_reference_stays_on_the_folder_that_a_removed_script_leaves() -> Result<()> {
+    for command in ["ps", "lon"] {
+        for (is_synced, pulls) in [(true, false), (true, true), (false, true)] {
+            let what = format!("{command}, {is_synced}, {pulls}");
+            let fixture = day_fixture()?;
+            let below = [
+                ("tool", "Tool", "ModuleScript", "root"),
+                ("link", "Link", "ObjectValue", "root2"),
+            ];
+            let mut day = day_of(&fixture, &below)?;
+            let refer = |day: &Day<'_>| {
+                let mut studio = day.studio.borrow_mut();
+                studio.nodes.get_mut("link").unwrap().value = Some("tool".into());
+            };
+            if is_synced {
+                refer(&day);
+            }
+            day.run("lon")?;
+            let folder = day.root.join("src/ReplicatedStorage");
+            fs::remove_file(folder.join("Tool.luau"))?;
+            fs::create_dir_all(folder.join("Tool"))?;
+            fs::write(folder.join("Tool/Gear.luau"), "return 'gear'\n")?;
+            if !is_synced {
+                refer(&day);
+            }
+            if pulls {
+                day.run("pl")?;
+            }
+            day.run(command)?;
+            let studio = day.studio.borrow();
+            assert_eq!(studio.nodes["tool"].class, "Folder", "{what}");
+            let target = studio.nodes["link"].value.as_deref();
+            assert_eq!(target, Some("tool"), "{what}");
+            drop(studio);
+            let path = path_of_reference(&day, "Link")?;
+            assert_eq!(path, ["ReplicatedStorage", "Tool"], "{what}");
+        }
+    }
+    Ok(())
+}
+
 /// The folder a script stands in is a script's on the other branch, whose store
 /// has no row of the first one yet.
 #[test]
@@ -10072,14 +10116,14 @@ fn a_script_put_under_what_the_other_side_removed_goes_back_where_it_was() -> Re
 
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    const FAILED: [u64; 61] = [
+    const FAILED: [u64; 63] = [
         1930000392, 7400065, 1680000131, 1670000006, 1650000302, 95, 154, 186, 247, 318, 524, 587,
         894, 1136, 1429, 1983, 2068, 2841, 30249, 32023, 5000292, 6000119, 6000228, 6000538,
         6001484, 6001503, 996000210, 997100899, 1000000704, 1001000270, 1001000539, 1002000305,
         1002000701, 1003002896, 1006005260, 6000108, 6000324, 6000364, 6000443, 6000589, 7200486,
         7400162, 7400167, 7400332, 7800196, 7900406, 7900548, 8100485, 1006014513, 1203000072,
         8310189, 8310333, 8310887, 8311958, 7310117, 7600209, 8311217, 8313425, 1540000549,
-        1800120330, 1800110002,
+        1800120330, 1800110002, 2400000732, 2500000124,
     ];
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, [false; 4], log).map_err(|error| told(&error))
