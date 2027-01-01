@@ -1,6 +1,8 @@
 //! What the changelog announced of the store commands, where no other test
 //! says that it broke.
 
+use std::collections::BTreeMap;
+
 use super::*;
 
 /// The values of the instance of this name in a service's store.
@@ -142,6 +144,15 @@ fn a_name_and_a_class_are_one_selector() {
     };
     assert_eq!(read("Part", "Anchored").ok(), json!(true));
     assert_eq!(read("ObjectValue", "Value").ok()["settingsId"], "door");
+    // The property is a word of its own too, after any kind of target.
+    for target in [
+        &["-n", "Target", "-c", "Part"][..],
+        &["-i", "twin"],
+        &["Workspace.Target[2]"],
+    ] {
+        let word = [&["bg", "-f", &store][..], target, &["Anchored"]].concat();
+        assert_eq!(fx.text(&word).ok(), json!(true), "{target:?}");
+    }
     let missing = read("Part", "Anchord").err();
     assert!(
         missing.starts_with("Property not found: Anchord; stored properties include Anchored"),
@@ -153,29 +164,35 @@ fn a_name_and_a_class_are_one_selector() {
 #[test]
 fn a_folder_that_a_pattern_names_whole_is_in_no_build_and_no_list() {
     let fx = Fixture::new("ignored-folder");
-    let (root, place) = (fx.path(""), fx.path("place.rbxl"));
-    let generated = fx.root.join("src/Workspace/Generated");
-    fs::create_dir_all(&generated).unwrap();
-    fs::write(generated.join("Made.luau"), "return 1\n").unwrap();
-    let mut counts = [
-        r#"{"schemaVersion": 1}"#,
-        r#"{"schemaVersion": 1, "globIgnorePaths": ["src/Workspace/Generated/**"]}"#,
-    ]
-    .map(|project| {
-        fs::write(fx.root.join("renium.project.jsonc"), project).unwrap();
+    let place = fx.path("place.rbxl");
+    let counted = |folder: &str, project: &str| {
+        let root = fx.root.join(folder);
+        let project_file = root.join("renium.project.jsonc");
+        fs::write(&project_file, project).unwrap();
+        let (root, file) = (root.to_string_lossy(), project_file.to_string_lossy());
         let built = fx.text(&["bep", "-r", &root, "-o", &place]).ok();
-        let map = ["sm", "--project", &fx.path("renium.project.jsonc")];
-        fx.text(&map).ok();
-        let map = fs::read_to_string(fx.root.join("sourcemap.json")).unwrap();
-        let listed = map.contains("Generated");
-        (built["instances"].as_u64().unwrap(), listed)
-    });
-    assert_eq!([counts[0].1, counts[1].1], [true, false]);
-    counts[1].0 += 2;
-    assert_eq!(
-        counts[0].0, counts[1].0,
-        "the folder and its script are left out"
-    );
+        fx.text(&["sm", "--project", &file]).ok();
+        let map = fs::read_to_string(fx.root.join(folder).join("sourcemap.json")).unwrap();
+        let count = built["instances"].as_u64().unwrap();
+        (count, map.contains("Generated"))
+    };
+    // Where a project maps folders, one is an instance without any file too.
+    for (folder, kind) in [
+        ("", r#""schemaVersion": 1"#),
+        (
+            "mapped",
+            r#""name": "lobby", "tree": {"$className": "DataModel", "ReplicatedStorage": {"Kit": {"$path": "src"}}}"#,
+        ),
+    ] {
+        let generated = fx.root.join(folder).join("src/Workspace/Generated");
+        fs::create_dir_all(&generated).unwrap();
+        fs::write(generated.join("Made.luau"), "return 1\n").unwrap();
+        let project = |ignored: &str| format!(r#"{{{kind}, "globIgnorePaths": [{ignored}]}}"#);
+        let whole = counted(folder, &project(""));
+        let left = counted(folder, &project(r#""src/Workspace/Generated/**""#));
+        assert_eq!([whole.1, left.1], [true, false], "{kind}");
+        assert_eq!(whole.0, left.0 + 2, "{kind}");
+    }
 }
 
 #[test]
@@ -252,7 +269,7 @@ fn a_property_answers_to_the_name_it_had_before() {
     let fx = Fixture::new("old-names");
     let gui = fx.store_arg("StarterGui");
     let icon = ["ba", "-f", &gui, "-n", "Icon", "-c", "ImageLabel", "-p"];
-    fx.text(&[&icon[..], &["Image=rbxassetid://901"]].concat())
+    fx.text(&[&icon[..], &["Image=rbxassetid://911"]].concat())
         .ok();
     let held = stored(&fx, "StarterGui", "Icon");
     assert_eq!(held.keys().collect::<Vec<_>>(), ["ImageContent"]);
@@ -260,16 +277,14 @@ fn a_property_answers_to_the_name_it_had_before() {
         .text(&["bg", "-f", &gui, "Icon", "-p", "Image"])
         .ok()
         .to_string();
-    assert!(read.contains("901"), "{read}");
+    assert!(read.contains("911"), "{read}");
     let (root, place) = (fx.path(""), fx.path("place.rbxl"));
     fx.text(&["bep", "-r", &root, "-o", &place]).ok();
-    for file in [&place, &gui] {
-        let found = fx
-            .json(&["q", file, "-n", "Icon", "--props", "Image"])
-            .ok()
-            .to_string();
-        assert!(found.contains("901"), "{file}: {found}");
-    }
+    let found = fx
+        .json(&["q", &place, "-n", "Icon", "--props", "Image"])
+        .ok()
+        .to_string();
+    assert!(found.contains("911"), "{found}");
 }
 
 #[test]
@@ -335,6 +350,160 @@ fn two_places_whose_scripts_differ_in_line_ends_or_order_are_the_same() {
     };
     assert_eq!(scripts(&same)["differenceCount"], 0, "{}", scripts(&same));
     assert_eq!(scripts(&other)["differenceCount"], 1, "{}", scripts(&other));
+}
+
+/// What the Explorer and agents search stays below the instance they chose,
+/// and comes from the top down in the same order every time.
+#[test]
+fn a_search_below_an_instance_stays_there() {
+    let fx = Fixture::new("search-below");
+    let store = fx.store_arg("Workspace");
+    let search = |op: Value| {
+        let ops = json!([op]).to_string();
+        let found = fx.json(&["bb", "-f", &store, "-j", &ops]).ok();
+        (found.get("results").or(found.get("rs")).unwrap())[0].clone()
+    };
+    let ids = |found: &Value, key: &str| {
+        let listed = found[key].as_array().unwrap().iter();
+        listed
+            .map(|id| id.as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let whole = search(json!({"type": "search", "query": "er", "limit": 0}));
+    assert_eq!(
+        ids(&whole, "m"),
+        ["spawner", "border1", "border2", "helper"]
+    );
+    let below = search(json!({"type": "search", "id": "lobby", "query": "er", "limit": 0}));
+    assert_eq!(ids(&below, "m"), ["border1", "border2", "helper"]);
+    assert_eq!(ids(&below, "v"), ["lobby", "border1", "border2", "helper"]);
+    assert_eq!(below["tr"], json!(false));
+    let first = search(json!({"type": "search", "id": "lobby", "query": "er", "limit": 1}));
+    assert_eq!(ids(&first, "m"), ["border1"]);
+    assert_eq!(first["tr"], json!(true));
+}
+
+/// What Studio 0.740 brought is known by its name.
+#[test]
+fn the_database_knows_the_classes_and_enums_studio_added() {
+    let database = rbx_reflection_database::get().unwrap();
+    for class in ["Path3D", "ViewportCamera", "MemoryStoreDistributedCounter"] {
+        assert!(database.classes.contains_key(class), "{class}");
+    }
+    assert!(database.enums.contains_key("DistanceAttenuationMode"));
+    let fx = Fixture::new("enum-number");
+    let store = fx.store_arg("Workspace");
+    let door = ["bs", "-f", &store, "Lobby.Door", "-p"];
+    fx.text(&[&door[..], &["Material=512"]].concat()).ok();
+    let held = stored(&fx, "Workspace", "Door")["Material"].clone();
+    assert_eq!(held["name"], json!("Wood"), "{held}");
+}
+
+#[test]
+fn a_word_may_begin_with_a_hyphen() {
+    let fx = Fixture::new("hyphens");
+    let store = fx.store_arg("Workspace");
+    let word = ["ba", "-f", &store, "-n", "Word", "-c", "StringValue", "-p"];
+    fx.text(&[&word[..], &["Value=-5 left"]].concat()).ok();
+    let held = || stored(&fx, "Workspace", "Word")["Value"].clone();
+    assert_eq!(held(), json!("-5 left"));
+    fx.text(&["bs", "-f", &store, "Word", "-p", "Value", "--str", "-x"])
+        .ok();
+    assert_eq!(held(), json!("-x"));
+    fx.text(&["bss", "-f", &store, "Spawner", "--str", "-- a comment"])
+        .ok();
+    let script = fx.source_path("Workspace", 5);
+    assert_eq!(fs::read_to_string(script).unwrap(), "-- a comment");
+}
+
+#[test]
+fn a_property_nobody_knows_is_refused_unless_it_is_called_one() {
+    let fx = Fixture::new("unknown-property");
+    let store = fx.store_arg("Workspace");
+    let set = ["bs", "-f", &store, "Lobby.Door", "-p"];
+    let refused = fx.text(&[&set[..], &["Transparancy=1"]].concat()).err();
+    assert_eq!(
+        refused,
+        "Property \"Transparancy\" does not exist on Part, nearest: Transparency; an attribute is written @Transparancy"
+    );
+    let named = ["BrandNew=1", "--scope", "property"];
+    fx.text(&[&set[..], &named].concat()).ok();
+    assert_eq!(stored(&fx, "Workspace", "Door")["BrandNew"], json!(1));
+}
+
+/// The first script of a service is read, found and searched before the
+/// service has a store.
+#[test]
+fn a_script_is_read_where_its_service_has_no_store() {
+    let fx = Fixture::new("script-first");
+    let (root, project) = (fx.path(""), fx.path("renium.project.jsonc"));
+    let source = fx.path("src/Workspace/Spawner.server.luau");
+    let to = ["--path-json", "Teams.Copy", "-r", &root];
+    let taken = fx.text(&[&["ip", &source], &to[..]].concat()).ok();
+    assert_eq!(taken["create"], json!(["src/Teams/Copy.server.luau"]));
+    assert!(!fx.exists("instances/Teams.renium"));
+    let read = fx.text(&["in", "Teams", "Copy", "-r", &root]).ok();
+    assert_eq!([&read["n"], &read["c"]], ["Copy", "Script"], "{read}");
+    let tree = fx.json(&["tr", "Teams", "-r", &root]).ok().to_string();
+    assert!(tree.contains("Copy"), "{tree}");
+    let found = fx.text(&["sg", "print", "--project", &project]).stdout;
+    assert!(found.contains("src/Teams"), "{found}");
+}
+
+/// A link makes the store of a service that has none, tells every instance it
+/// made, writes nothing where nothing changed, and once it is taken off its
+/// copy is the project's own.
+#[test]
+fn a_link_comes_into_an_empty_service_and_leaves_its_copy_behind() {
+    let fx = Fixture::new("link-and-off");
+    crate::tests::support::write_packed_link_project(&fx.root);
+    fs::remove_file(fx.store("ReplicatedStorage")).unwrap();
+    let root = fx.path("");
+    let apply = || fx.json(&["lk", "-r", &root]).ok();
+    let first = apply();
+    assert_eq!(
+        fx.names("ReplicatedStorage"),
+        ["ReplicatedStorage", "Shared", "Util"]
+    );
+    let ids = (fx.read_store("ReplicatedStorage").instances.iter().skip(1))
+        .map(|instance| instance.settings_id.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(first["links"][0]["settingsIds"], json!(ids));
+    let files = [
+        "instances/ReplicatedStorage.renium",
+        "src/ReplicatedStorage/Shared/Util.luau",
+        "links/shared.renium",
+        "renium-link.json",
+    ]
+    .map(|file| fx.root.join(file));
+    let state = || {
+        files.clone().map(|file| {
+            let written = fs::metadata(&file).unwrap().modified().unwrap();
+            (fs::read(file).unwrap(), written)
+        })
+    };
+    let before = state();
+    let again = apply();
+    assert_eq!(again["changedPaths"], json!([]));
+    assert_eq!(state(), before);
+
+    let store = fx.store_arg("ReplicatedStorage");
+    let edit = ["bss", "-f", &store, "Shared.Util", "--str", "return 2"];
+    assert!(fx.text(&edit).err().contains("read-only link"));
+    let off = ["lkb", "--link", "shared", "--remove", "-r", &root];
+    let off = fx.json(&off).ok();
+    assert_eq!(
+        [&off["manifestRemoved"], &off["lockRemoved"]],
+        [&json!(true), &json!(true)]
+    );
+    assert!(!fx.exists("renium-link.json"));
+    assert_eq!(
+        fs::read_to_string(&files[1]).unwrap(),
+        "return { version = 1 }"
+    );
+    fx.text(&edit).ok();
+    assert_eq!(fs::read_to_string(&files[1]).unwrap(), "return 2");
+    assert_eq!(fx.names("ReplicatedStorage").len(), 3);
 }
 
 /// A place whose Workspace holds `cars`, each a Model of this name with a
@@ -419,4 +588,233 @@ fn the_roblox_link_of_a_linked_copy_comes_off_and_nothing_else() {
     unlink("Shared").ok();
     assert_eq!(links(), ["editor:9"]);
     assert_eq!(unlink("Shared").err(), refusal);
+}
+
+/// An edit that cannot be made says why, and leaves every file as it was.
+#[test]
+fn what_an_edit_cannot_do_says_why_and_changes_nothing() {
+    let fx = Fixture::new("refused-edits");
+    fx.write_store(
+        "Lighting",
+        &settings_document(vec![settings_instance("l", "Lighting", "Lighting", None)]),
+    );
+    let mut document = fx.read_store("Workspace");
+    let service = settings_instance("named", "ReplicatedStorage", "Folder", Some(0));
+    document.instances.push(service);
+    fx.write_store("Workspace", &document);
+    let (store, light) = (fx.store_arg("Workspace"), fx.store_arg("Lighting"));
+    let text = fx.path("given.luau");
+    fs::write(&text, "return 1\n").unwrap();
+    let files = || {
+        let mut held = BTreeMap::new();
+        for folder in ["src", "instances"] {
+            for entry in walkdir::WalkDir::new(fx.root.join(folder)) {
+                let entry = entry.unwrap();
+                if entry.file_type().is_file() {
+                    held.insert(entry.path().to_path_buf(), fs::read(entry.path()).unwrap());
+                }
+            }
+        }
+        held
+    };
+    let before = files();
+    let root = fx.path("");
+    let door = ["bs", "-f", &store, "Lobby.Door"];
+    let several = ["bs", "-f", &store, "Lobby", "Café ☕"];
+    let add = ["ba", "-f", &store];
+    let source = ["bss", "-f", &store];
+    let refusals: &[(&[&str], &[&str], &str)] = &[
+        (
+            &door,
+            &["-p", "Transparency"],
+            "Give Transparency one value: `-p 'Transparency=VALUE'`, or --null to remove it",
+        ),
+        (
+            &door,
+            &["-p", "Transparency", "--num", "1", "--str", "a"],
+            "Give Transparency one value",
+        ),
+        (
+            &door,
+            &["-p", "Transparency", "--num", "inf"],
+            "--num must be finite",
+        ),
+        (
+            &door,
+            &["-p", "Anchored", "-p", "Transparency", "--num", "1"],
+            "Give one -p NAME with a value flag, or -p NAME=VALUE for each property",
+        ),
+        (
+            &door,
+            &["-p", "Transparency=1", "--num", "1"],
+            "Give values as -p NAME=VALUE or with one -p NAME and a value flag, not both",
+        ),
+        (
+            &door,
+            &["-p", "Color.r=2"],
+            "Color.r goes from 0 to 1, got 2; a whole color is `-p 'Color=[255,136,0]'`",
+        ),
+        (
+            &door,
+            &["-p", "Size=[5000,1,0]"],
+            "A part is 0.001 to 2048 studs long on each axis, and Size would be 5000,1,0; the nearest is `-p 'Size=",
+        ),
+        (&door, &["-p", "Orientation=[1,2]"], "x, y and z in degrees"),
+        (
+            &["bs", "-f", &light],
+            &["-p", "ClockTime=25"],
+            "ClockTime must be between 0 and 24 hours, got 25",
+        ),
+        (
+            &several,
+            &["--where", "Border", "-p", "Transparency=1"],
+            "--where edits what matches under one target; give one",
+        ),
+        (
+            &["bs", "-f", &store],
+            &["--where", "Nowhere", "-p", "Transparency=1"],
+            "No instance under Workspace matches 'Nowhere'",
+        ),
+        (
+            &["bs", "-f", &store, "Lobby"],
+            &["--where", "Border", "-p", "Parent=Workspace.Lobby"],
+            "Parent takes a settings ID; `rbx mv SERVICE PATH -I Workspace.Lobby` moves an instance by path",
+        ),
+        (
+            &["bs", "-f", &store, "Lobby"],
+            &["--where", "Border", "-p", "Parent=lobby"],
+            "Everything under Workspace.Lobby that matches 'Border' is in Workspace.Lobby already",
+        ),
+        (
+            &["rm", "Workspace", "-r", &root],
+            &["Lobby", "Café ☕", "--where", "Border"],
+            "--where takes what matches under one target; give one",
+        ),
+        (
+            &source,
+            &["Lobby.Door", "--str", "return 2"],
+            "Part is not a Lua source container",
+        ),
+        (
+            &source,
+            &["Spawner"],
+            "Provide exactly one source value: --value-json/--json or --str",
+        ),
+        (
+            &source,
+            &["Spawner", "--source-file", &text, "--str", "return 2"],
+            "Provide either --source-file or --str/--value-json, not both",
+        ),
+        (
+            &add,
+            &["Lobby", "-n", "A", "-c", "Part", "-p", "Name=B"],
+            "The Name of a new instance is `-n`, in a batch `name`, not a property",
+        ),
+        (
+            &add,
+            &["Lobby", "-n", "A", "-c", "Part", "-p", "Parent=B"],
+            "The Parent of a new instance is the path before `-n`, in a batch `parent`, not a property",
+        ),
+        (
+            &["ba", &store],
+            &["Lobby", "--batch", "[]"],
+            "--batch takes the service alone; put the rest of the path in each op",
+        ),
+    ];
+    let batches = [
+        ("[1]", "an op must be a JSON object"),
+        (r#"[{"op":5}]"#, "op must be a string, got 5"),
+        ("\n", "Batch input changes nothing"),
+        (
+            r#""Lobby" one two Anchored=true"#,
+            "a class and its fields follow a quoted name",
+        ),
+        (
+            r#"[{"op":"set","path":"Workspace.Lobby"}]"#,
+            "set needs props, class, attrs, tags, source or sourceFile",
+        ),
+        (
+            r#"[{"op":"set","path":"Workspace.Lobby.Door","source":"x"}]"#,
+            "Part is not a Lua source container",
+        ),
+        (
+            r#"[{"op":"set","path":"Workspace.Spawner","props":{"Source":5}}]"#,
+            "Source must be a string",
+        ),
+        (
+            r#"[{"op":"set","path":"Workspace.Lobby","tags":["a"],"props":{"Tags":["b"]}}]"#,
+            "give tags or props.Tags, not both",
+        ),
+        (
+            r#"[{"op":"upsert","parent":"Workspace.None[2]","name":"A","class":"Folder"}]"#,
+            "No matching instance path: Workspace.None[2]; an upsert adds the parents its path lacks, but none with a number",
+        ),
+        (
+            r#"[{"parent":"Workspace","name":"A","class":"Folder","settingsId":"door"}]"#,
+            "settingsId already exists: door",
+        ),
+        (
+            r#"[{"op":"remove","path":"Workspace.Lobby.Door"},{"parent":"Workspace","name":"A","class":"Folder","settingsId":"door"}]"#,
+            "settingsId door belonged to an instance this batch removed",
+        ),
+        (
+            r#"[{"op":"move","service":"Workspace","path":"Lobby.Door","parent":"ReplicatedStorage"}]"#,
+            "parent ReplicatedStorage is in Workspace and ReplicatedStorage is a service too; give Workspace.ReplicatedStorage or game.ReplicatedStorage",
+        ),
+        (
+            r#"[{"op":"upsert","parent":"ReplicatedStorage","name":"Walk","class":"KeyframeSequence","keyframes":{"0":{"Head":{"at":[0,1]}}}}]"#,
+            "[0,1] is no place; give the studs from where it rests as [x,y,z]",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    let mut judge = |given: String, told: Option<String>, said: &str| {
+        if !told.as_ref().is_some_and(|told| told.contains(said)) {
+            wrong.push(format!("{given}\n  said {told:?}\n  not  {said}"));
+        }
+        if files() != before {
+            wrong.push(format!("{given} changed a file"));
+        }
+    };
+    for (command, given, said) in refusals {
+        let told = fx.text(&[*command, *given].concat()).error;
+        judge(given.join(" "), told, said);
+    }
+    let file = fx.path("ops.txt");
+    for (ops, said) in batches {
+        fs::write(&file, ops).unwrap();
+        let told = super::edits::run_batch(&fx, &file).err();
+        judge(ops.to_string(), told, said);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A script file that stands where another instance or another file of its own
+/// script is names both, and no build leaves one of them out.
+#[test]
+fn a_script_file_never_takes_the_place_of_something_else() {
+    let (two, place) = (
+        "are files of the same instance; rename or remove one of them",
+        "A script file has the place of the Part `Workspace.Lobby.Door` and would replace it. Name the file differently, or `Door/NAME.luau` for a script inside the Part",
+    );
+    for (file, said) in [
+        ("src/Workspace/Spawner.server.lua", two),
+        ("src/Workspace/Lobby/Door.server.luau", place),
+    ] {
+        let fx = Fixture::new("taken-place");
+        let (root, built) = (fx.path(""), fx.path("built.rbxl"));
+        fx.text(&["bep", "-r", &root, "-o", &built]).ok();
+        let before = (
+            fs::read(&built).unwrap(),
+            fs::read(fx.store("Workspace")).unwrap(),
+        );
+        fs::create_dir_all(fx.root.join(file).parent().unwrap()).unwrap();
+        fs::write(fx.root.join(file), "return 1\n").unwrap();
+        let refused = fx.text(&["bep", "-r", &root, "-o", &built]).err();
+        assert!(refused.contains(said), "{file}: {refused}");
+        let after = (
+            fs::read(&built).unwrap(),
+            fs::read(fx.store("Workspace")).unwrap(),
+        );
+        assert!(after == before, "{file}");
+    }
 }

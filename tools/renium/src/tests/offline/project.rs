@@ -4179,7 +4179,7 @@ fn a_part_that_a_project_places_stands_there_in_the_build() {
         &[
             (
                 "renium.project.jsonc",
-                r#"{"schemaVersion": 1, "tree": {"$className": "DataModel", "Workspace": {
+                r#"{"schemaVersion": 1, "tree": {"Workspace": {
                     "Set": {"$className": "Part", "$properties": {"Position": [4, 5, 6], "Orientation": [0, 90, 0]}},
                     "Parts": {"$path": "src/parts"}
                 }}}"#,
@@ -4248,4 +4248,129 @@ fn the_state_renium_keeps_of_a_project_is_not_in_git() {
     assert_eq!(of_state(&seen()), ["?? .renium/.gitignore"]);
     let kept = fs::read_to_string(fx.root.join(".renium/.gitignore")).unwrap();
     assert!(kept.starts_with("# mine\n"), "{kept}");
+}
+
+/// `xp` tells of a file where it goes, by which rule of the project, and
+/// which way a filter lets it.
+#[test]
+fn a_file_is_told_with_its_rule_and_the_ways_it_goes() {
+    let fx = Fixture::new("explain-path");
+    let mapped = mapped_project(&fx);
+    let told = |path: &str| fx.json(&["xp", path, "--project", &mapped]).ok();
+    let script = told("src/server/Main.server.luau");
+    assert_eq!(
+        (&script["owned"], &script["matches"], &script["stagedPaths"]),
+        (
+            &json!(true),
+            &json!([{"kind": "tree", "source": "src/server", "target": "ServerScriptService"}]),
+            &json!(["ServerScriptService/Main.server.luau"]),
+        )
+    );
+    let text = told("src/server/boot.server.txt");
+    let rule = &text["matches"][1];
+    assert_eq!(
+        (&rule["kind"], &rule["use"], &rule["selected"]),
+        (&json!("syncRule"), &json!("serverScript"), &json!(true))
+    );
+    assert_eq!(rule["targetName"], json!("boot"));
+    let ignored = told("src/generated/skip.json");
+    assert_eq!(
+        [&ignored["ignored"], &ignored["owned"]],
+        [&json!(true), &json!(false)]
+    );
+    let shared = told("shared/Util.luau");
+    assert_eq!(
+        shared["matches"],
+        json!([{"kind": "mount", "ownership": "read-only", "source": "shared", "target": "ReplicatedStorage.Shared"}])
+    );
+    let way = &shared["filterCandidates"][0];
+    assert_eq!(
+        [&way["path"], &way["filesToStudio"], &way["studioToFiles"]],
+        ["ReplicatedStorage/Shared/Util", "ignore", "include"]
+    );
+    assert_eq!(way["matchingFilters"][0]["class"], json!("ModuleScript"));
+}
+
+/// A data file that the project turns into a module is found, read, built and
+/// explained as one, and none of that touches the files.
+#[test]
+fn a_data_file_turned_into_a_module_is_found_like_any_script() {
+    let fx = empty_folder("adapted");
+    let project = r#"{"schemaVersion": 1, "sourceRoot": "src", "adapters": [
+        {"source": "data/rate.json", "target": "ServerScriptService.Rate", "generated": true}]}"#;
+    let files = [
+        ("renium.project.jsonc", project),
+        ("data/rate.json", r#"{"speed": 31}"#),
+        ("src/ServerScriptService/Main.server.luau", "return 1\n"),
+    ];
+    write_files(&fx, &files);
+    let (root, file) = (fx.path(""), fx.path("renium.project.jsonc"));
+    let place = fx.path("built.rbxl");
+    let round = || {
+        for read in [
+            &["f", "Rate", "-r", &root][..],
+            &["tr", "ServerScriptService", "-r", &root],
+            &["in", "ServerScriptService", "Rate", "-r", &root],
+        ] {
+            let told = fx.json(read).ok().to_string();
+            assert!(
+                told.contains("Rate") && told.contains("ModuleScript"),
+                "{read:?}: {told}"
+            );
+        }
+        let explained = fx.json(&["xp", "data/rate.json", "--project", &file]).ok();
+        assert_eq!(
+            explained["matches"][0]["kind"],
+            json!("adapter"),
+            "{explained}"
+        );
+        let valid = fx.json(&["pv", "--project", &file]).ok();
+        assert_eq!(valid["adapters"], json!(1));
+        fx.text(&["bep", "-r", &root, "-o", &place]).ok();
+        let built = fx.json(&["q", &place, "-n", "Rate", "--props", "Source"]);
+        let built = built.ok()["matches"][0]["props"]["Source"].to_string();
+        assert!(built.contains("speed") && built.contains("31"), "{built}");
+    };
+    round();
+    round();
+    for (path, text) in files {
+        assert_eq!(fs::read_to_string(fx.root.join(path)).unwrap(), text);
+    }
+}
+
+/// What changes below a folder mounted into a service goes into the folder,
+/// unless it is mounted to be read only; a project of nothing else builds.
+#[test]
+fn a_mounted_folder_takes_what_changed_where_it_may() {
+    let fx = empty_folder("mounts");
+    let (lib, place) = ("lib/Tool.luau", fx.path("built.rbxl"));
+    let project = |ownership: &str, text: &str| {
+        let mount =
+            json!({"source": "lib", "target": "ReplicatedStorage.Lib", "ownership": ownership});
+        let project = json!({"schemaVersion": 1, "mounts": [mount]}).to_string();
+        write_files(&fx, &[("renium.project.jsonc", &project), (lib, text)]);
+    };
+    let held = || fs::read_to_string(fx.root.join(lib)).unwrap();
+    project("exclusive", "return 2\n");
+    fx.text(&["bep", "-r", &fx.path(""), "-o", &place]).ok();
+    let built = fx.json(&["q", &place, "-n", "Tool", "--props", "Source"]);
+    let built = built.ok();
+    assert_eq!(
+        built["matches"][0]["props"]["Source"],
+        json!("return 2\n"),
+        "{built}"
+    );
+    let file = fx.path("renium.project.jsonc");
+    let taken = || fx.text(&["syncback", &file, "-i", &place, "-y"]);
+    project("read-only", "return 1\n");
+    let told = taken();
+    assert_eq!(held(), "return 1\n");
+    let told = format!("{} {} {:?}", told.stdout, told.value, told.error);
+    assert!(
+        told.contains("ReplicatedStorage.Lib, which renium.project.jsonc mounts read-only"),
+        "{told}"
+    );
+    project("exclusive", "return 1\n");
+    taken().ok();
+    assert_eq!(held(), "return 2\n");
 }
