@@ -3475,6 +3475,17 @@ fn stage_nested_project_at_target(
     stage: &Path,
     target: &[String],
 ) -> Result<()> {
+    stage_nested_project(nested, stage, target, false)
+}
+
+/// `stage_nested_project_at_target`, for a target that the stage has no row for
+/// where it `is_new`.
+fn stage_nested_project(
+    nested: &LoadedProject,
+    stage: &Path,
+    target: &[String],
+    is_new: bool,
+) -> Result<()> {
     let path = fs::canonicalize(&nested.path)
         .with_context(|| format!("Failed to resolve nested project {}", nested.path.display()))?;
     let inserted = NESTED_STAGE_STACK.with(|stack| stack.borrow_mut().insert(path.clone()));
@@ -3524,12 +3535,14 @@ fn stage_nested_project_at_target(
             }
         } else if nested.project.root.class_name.is_none()
             && left_class.is_none()
+            && !is_new
             && source.is_dir()
             && stage_target_class(stage, target)?.is_some_and(|class| is_lua_source_class(&class))
         {
             // The store has the script that its files make of it.
             override_stage_identity(stage, target, Some("Folder"), None)?;
         } else if nested.project.root.class_name.is_none()
+            && !is_new
             && source.is_file()
             && stage_target_class(stage, target)?.as_deref() == Some("Folder")
         {
@@ -3679,6 +3692,9 @@ fn stage_nested_project_at_target(
 /// of a store takes in every script file below its folder. `rows` are those of what
 /// stands in the stage.
 fn leave_out_files_of_projects(service_dir: &Path, rows: &mut [usize]) -> Result<()> {
+    if !has_stores() {
+        return Ok(());
+    }
     let projects = note_stage(|record| std::mem::take(&mut record.folder_projects));
     let projects = projects.unwrap_or_default();
     if projects.is_empty() {
@@ -3708,6 +3724,30 @@ fn leave_out_files_of_projects(service_dir: &Path, rows: &mut [usize]) -> Result
     keep_stage_document(service_settings_path(service_dir), document)?;
     note_stage(|record| record.folder_projects = projects);
     Ok(())
+}
+
+/// Whether a store of the project gave the service that is staged some of its rows.
+fn has_stores() -> bool {
+    note_stage(|record| record.stores.is_empty()) != Some(true)
+}
+
+/// The `targets`, each with whether a store gave the stage a row for it.
+fn with_rows_there(stage: &Path, targets: Vec<Vec<String>>) -> Result<Vec<(Vec<String>, bool)>> {
+    let Some(service) = targets.first().map(|target| target[0].clone()) else {
+        return Ok(Vec::new());
+    };
+    if !has_stores() {
+        return Ok(targets.into_iter().map(|target| (target, false)).collect());
+    }
+    let document = take_service_document(stage, &service)?;
+    let children = settings_children_by_parent(&document);
+    let found = targets.into_iter().map(|target| {
+        let row = find_target_by_rows(&document, &children, &target)?;
+        Ok((target, row.is_some()))
+    });
+    let found = found.collect::<Result<_>>();
+    keep_stage_document(service_settings_path(&stage.join(service)), document)?;
+    found
 }
 
 /// `find_document_target_optional` for many targets, where the `children` of each
@@ -4449,14 +4489,21 @@ fn stage_standing(
         let staged = stage_sync_rule(loaded, stage, (file, relative, &staged), rule, &mut places);
         staged_unless_gone(file, staged)?;
     }
+    let mut alone = Vec::new();
+    if places.is_none() {
+        let targets = folder_projects.iter();
+        let targets = targets.map(|(staged, _)| stage_target(stage, staged));
+        alone = with_rows_there(stage, targets.collect::<Result<_>>()?)?;
+    }
+    let mut alone = alone.into_iter();
     for (staged, nested) in folder_projects {
-        let target = match &mut places {
-            Some(places) => places.stage_project(stage, &staged, &nested)?,
-            None => {
-                let target = stage_target(stage, &staged)?;
-                stage_nested_project_at_target(&nested, stage, &target)?;
+        let target = match (&mut places, alone.next()) {
+            (None, Some((target, is_there))) => {
+                stage_nested_project(&nested, stage, &target, !is_there)?;
                 target
             }
+            (Some(places), _) => places.stage_project(stage, &staged, &nested)?,
+            (None, None) => bail!("A project in a folder has no target"),
         };
         if target.iter().any(|name| name_and_row(name).1.is_some()) {
             note_stage(|record| {
