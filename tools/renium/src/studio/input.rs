@@ -156,10 +156,6 @@ mod recording_capture;
 #[path = "input/background_dialog.rs"]
 mod background_dialog;
 
-#[cfg(target_os = "macos")]
-#[path = "input/macos_shield.rs"]
-mod macos_shield;
-
 #[cfg(target_os = "linux")]
 #[path = "input/linux.rs"]
 mod platform;
@@ -297,12 +293,12 @@ pub(crate) fn windowless(pid: u32, client: bool) -> Option<Result<StudioWindow>>
     }))
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 pub struct InputShield {
     _guard: platform::InputShield,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 pub fn input_shield(window: &StudioWindow) -> Result<InputShield> {
     platform::input_shield(window.handle()?).map(|guard| InputShield { _guard: guard })
 }
@@ -2730,15 +2726,7 @@ mod platform {
     }
 
     pub struct WindowHandle {
-        pid: i32,
-        window_number: u32,
         pub(super) view: std::sync::Mutex<View>,
-    }
-
-    pub type InputShield = super::macos_shield::InputShield;
-
-    pub fn input_shield(handle: &WindowHandle) -> Result<InputShield> {
-        super::macos_shield::input_shield(handle.pid, handle.window_number)
     }
 
     fn cf_string(text: &str) -> CFStringRef {
@@ -2752,7 +2740,6 @@ mod platform {
     struct WindowRecord {
         owner: String,
         pid: i32,
-        window_number: u32,
         rect: CGRect,
     }
 
@@ -3522,7 +3509,6 @@ mod platform {
             let owner_pid_key = cf_string("kCGWindowOwnerPID");
             let bounds_key = cf_string("kCGWindowBounds");
             let layer_key = cf_string("kCGWindowLayer");
-            let number_key = cf_string("kCGWindowNumber");
             let mut records = Vec::new();
             for index in 0..CFArrayGetCount(list) {
                 let dict = CFArrayGetValueAtIndex(list, index) as CFDictionaryRef;
@@ -3540,22 +3526,13 @@ mod platform {
                 let Some(rect) = cf_rect(CFDictionaryGetValue(dict, bounds_key)) else {
                     continue;
                 };
-                let window_number = cf_number_i32(CFDictionaryGetValue(dict, number_key))
-                    .and_then(|number| u32::try_from(number).ok())
-                    .unwrap_or(0);
-                records.push(WindowRecord {
-                    owner,
-                    pid,
-                    window_number,
-                    rect,
-                });
+                records.push(WindowRecord { owner, pid, rect });
             }
             CFRelease(list);
             CFRelease(owner_name_key);
             CFRelease(owner_pid_key);
             CFRelease(bounds_key);
             CFRelease(layer_key);
-            CFRelease(number_key);
             Ok(records)
         }
     }
@@ -3789,23 +3766,18 @@ mod platform {
         });
         let record = records.remove(0);
         let label = format!("pid {}: {}", record.pid, record.owner);
-        Ok((label, handle(record.pid, record.window_number, 0)).into())
+        Ok((label, handle(record.pid as u32, 0)).into())
     }
 
-    fn handle(pid: i32, window_number: u32, view: i64) -> WindowHandle {
-        let view = std::sync::Mutex::new(View::new(pid as u32, view));
-        WindowHandle {
-            pid,
-            window_number,
-            view,
-        }
+    fn handle(pid: u32, view: i64) -> WindowHandle {
+        let view = std::sync::Mutex::new(View::new(pid, view));
+        WindowHandle { view }
     }
 
     /// The 3D view in the window of a Studio.
     pub fn studio_window(pid: u32) -> Result<StudioWindow> {
         let place = studio_view(pid, true)?.context(COVERED)?;
-        let handle = handle(i32::try_from(pid)?, place.window as u32, place.view);
-        Ok((format!("Studio PID {pid}"), handle).into())
+        Ok((format!("Studio PID {pid}"), handle(pid, place.view)).into())
     }
 
     pub(super) fn find(pid: u32, _: std::time::Duration) -> Result<Option<i64>> {

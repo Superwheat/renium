@@ -6020,16 +6020,6 @@ fn play_virtual_input(
     player: Option<&str>,
     actions: Vec<Value>,
 ) -> Result<Value> {
-    #[cfg(target_os = "macos")]
-    let _shield = {
-        let pid = bridge.studio_pid_for_selector(BridgeTarget::Client, player)?;
-        input_inject::has_studio_window(pid)
-            .then(|| {
-                let viewport = client_viewport_size(bridge, player);
-                input_inject::input_shield(&input_inject::window_for_pid(pid, viewport)?)
-            })
-            .transpose()?
-    };
     let mut batches = VecDeque::from(
         if actions
             .first()
