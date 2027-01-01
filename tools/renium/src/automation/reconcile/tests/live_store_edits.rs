@@ -54,7 +54,7 @@ struct Counts {
     unstored: AtomicUsize,
 }
 
-fn edit(seed: u64, rng: &mut SimRng, store: &mut SettingsBytecode) {
+pub(super) fn edit(seed: u64, rng: &mut SimRng, store: &mut SettingsBytecode) {
     let values = |rng: &mut SimRng, store: &mut SettingsBytecode| {
         for _ in 0..1 + rng.below(3) {
             change_an_instance(rng, store);

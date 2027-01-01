@@ -13,11 +13,12 @@ use serde_json::{Value, json};
 
 use super::context as bound_context;
 use super::reconcile::{
-    AppliedEditorChanges, BaselineSide, Conflict, Coordinator, LiveChanges, PairConfiguration,
-    PairIdentity, PairMode, PairSetup, deferred_fields_error, edited_aside,
-    files_beside_unreadable, files_that_cannot_go, held_pull_proof, is_source_path,
-    lost_with_a_store, make_ready_to_send, push_project_delta, retry_where_studio_changed,
-    sent_again, services_to_make_ready, settle_aside, studio_change_guard_from_state, unkept_note,
+    AppliedEditorChanges, BaselineSide, ComparedInstead, Conflict, Coordinator, HeldBack,
+    HeldEntries, HoldsLastSync, LiveChanges, PairConfiguration, PairIdentity, PairMode, PairSetup,
+    deferred_fields_error, edited_aside, files_beside_unreadable, files_that_cannot_go,
+    held_pull_proof, is_source_path, lost_with_a_store, make_ready_to_send, more_than_texts,
+    push_project_delta, retry_where_studio_changed, sent_again, services_to_make_ready,
+    settle_aside, studio_change_guard_from_state, unkept_note,
 };
 use super::runtime::{
     acknowledge_pulled_changes, automation_failure_ref, automation_pull_args, automation_push_args,
@@ -2082,7 +2083,8 @@ impl Manager {
         bridge: &BridgeServer,
         stop: &mut dyn FnMut() -> Result<Value>,
     ) {
-        hold_last_sync(&self.coordinator, (context, bridge), key, Some(stop));
+        let studio = (context, bridge);
+        hold_last_sync(&self.coordinator, studio, key, (Some(stop), true, None));
     }
 
     pub(crate) fn stop(&self, context_id: u64) -> Value {
@@ -2754,9 +2756,9 @@ fn hold_last_sync(
     coordinator: &Coordinator,
     (context, bridge): (&BoundContext, &BridgeServer),
     key: &str,
-    stop: Option<&mut dyn FnMut() -> Result<Value>>,
+    how: HoldsLastSync<'_, '_>,
 ) {
-    if let Err(error) = coordinator.hold_last_sync(context, key, bridge, stop) {
+    if let Err(error) = coordinator.hold_last_sync(context, key, bridge, how) {
         log_global(
             5,
             format_args!("[renium] baseline: not kept as Live Sync leaves it: {error:#}"),
@@ -2811,8 +2813,11 @@ fn pull_studio_changes(
     bridge.pin_runtime(BridgeTarget::Edit, runtime_id);
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
     let mut args = automation_pull_args(context, &json!({}))?;
-    args.guard = Some(guard.clone());
-    args.pair_state = Some(crate::automation::reconcile::pair_state(context, bridge)?);
+    let last_sync = crate::automation::reconcile::pair_state(context, bridge)?;
+    let held_back = Arc::new(OnceLock::from(HeldBack::told(&state)));
+    let guard = guard.clone();
+    args.guard = Some(guard.holding_back(held_back, last_sync.state.clone()));
+    args.pair_state = Some(last_sync);
     let changes = LiveChanges {
         services: &services,
         paths_moved: state["referencePathsMayChange"] == true,
@@ -2881,6 +2886,7 @@ type AskedAhead = Receiver<Result<StudioPushState>>;
 
 struct StudioPushState {
     pending: bool,
+    holds_back: bool,
     guard: StudioChangeGuard,
 }
 
@@ -2906,6 +2912,7 @@ fn studio_push_state(context: &BoundContext, bridge: &BridgeServer) -> Result<St
         pending: state["dirtyServices"]
             .as_array()
             .is_some_and(|services| !services.is_empty()),
+        holds_back: HeldBack::told(&state).is_some(),
         guard,
     })
 }
@@ -3635,6 +3642,10 @@ struct LiveLoop {
     // Files a pull kept back while Studio also changed them: their next
     // push goes through the three-way comparison instead of overwriting.
     studio_conflicts: BTreeSet<PathBuf>,
+    /// Whether a switch of Studio's panel held something back when a push last
+    /// asked, and the stores that Studio holds otherwise for it.
+    holds_back: bool,
+    beside: Option<HeldEntries>,
     shared_links_due: Option<Instant>,
     shared_links_error: Option<String>,
 }
@@ -3694,6 +3705,8 @@ impl LiveLoop {
             unready: None,
             missing: BTreeSet::new(),
             studio_conflicts: BTreeSet::new(),
+            holds_back: false,
+            beside: None,
             shared_links_due: None,
             shared_links_error: None,
         })
@@ -3898,12 +3911,27 @@ impl LiveLoop {
         }
     }
 
-    fn push_guard(&mut self, ahead: Option<AskedAhead>) -> Result<Option<StudioChangeGuard>> {
+    fn push_guard(
+        &mut self,
+        paths: &[PathBuf],
+        ahead: Option<AskedAhead>,
+    ) -> Result<Option<StudioChangeGuard>> {
         match self.push_state(ahead) {
-            Ok(state) if state.pending && !self.pulled_around(&state.guard) => {
+            Ok(state) => {
+                let Some(goes_beside) = self.goes_beside(&state, paths) else {
+                    return Ok(None);
+                };
+                if goes_beside && !state.pending || self.pulled_around(&state.guard) {
+                    return Ok(Some(state.guard));
+                }
+                if (paths.iter()).any(|path| self.project.full_push.contains(path))
+                    && let Err(error) = self.project.reread(&self.context)
+                {
+                    self.block_unreadable_push(paths, &error);
+                    return Ok(None);
+                }
                 self.reconcile_concurrent_changes()
             }
-            Ok(state) => Ok(Some(state.guard)),
             Err(error) if automation_failure_ref(&error).0.c == "no_studio" => Err(error),
             Err(error) => {
                 self.control.fail(format!(
@@ -3914,6 +3942,36 @@ impl LiveLoop {
                 Ok(None)
             }
         }
+    }
+
+    /// Whether the edits at `paths` can go from the last sync, or beside what a
+    /// switch of Studio's panel holds back. `None` while a command is at work,
+    /// which finds the baseline that this takes meanwhile.
+    fn goes_beside(&mut self, state: &StudioPushState, paths: &[PathBuf]) -> Option<bool> {
+        self.holds_back = state.holds_back;
+        self.beside = None;
+        let kept = |path: &Path| path.is_file() && self.baseline.contains_key(path);
+        if !state.holds_back || !more_than_texts(paths, kept) {
+            return Some(true);
+        }
+        if state.pending {
+            return Some(false);
+        }
+        let _gate = self.bridge.try_acquire_edit_gate(
+            self.context.runtime_id.as_deref(),
+            &self.context.root,
+            "live-sync",
+        )?;
+        let studio = (&self.context, &self.pair_key[..]);
+        let beside = (self.coordinator).studio_beside_edits(studio, &self.bridge, paths);
+        self.beside = beside.unwrap_or_else(|error| {
+            log_global(
+                5,
+                format_args!("[renium] what Studio holds is compared: {error:#}"),
+            );
+            None
+        });
+        Some(self.beside.is_some())
     }
 
     /// Whether what Studio changed is only what a pull left for the stores the
@@ -4256,7 +4314,8 @@ impl LiveLoop {
             return None;
         }
         let push_started = Instant::now();
-        let push_changes = || {
+        let mut left_by_push = None;
+        let mut push_changes = || {
             if push.refresh_project {
                 let validation_paths = push.captured.keys().cloned().collect::<Vec<_>>();
                 self.coordinator
@@ -4269,14 +4328,16 @@ impl LiveLoop {
                         &self.pair_key,
                         &self.bridge,
                         &push.sent(),
-                        Some(&push.guard),
+                        (Some(&push.guard), self.beside.as_ref()),
                     )
                     .and_then(
                         |AppliedEditorChanges {
                              accepted,
                              summary,
                              deferred,
+                             left,
                          }| {
+                            left_by_push = left;
                             let deferred = deferred_fields_error(&summary)?.map(|error| {
                                 let files = (deferred.into_iter())
                                     .map(|path| absolute(path, &self.project.root))
@@ -4302,7 +4363,8 @@ impl LiveLoop {
         };
         if result.is_ok() && !push.refresh_project {
             let studio = (&self.context, &*self.bridge);
-            hold_last_sync(&self.coordinator, studio, &self.pair_key, None);
+            let how = (None, self.holds_back, left_by_push.as_ref());
+            hold_last_sync(&self.coordinator, studio, &self.pair_key, how);
         }
         drop(gate);
         log_global(
@@ -4559,7 +4621,7 @@ impl LiveLoop {
         let guard = if compares || paths.iter().any(|path| conflicts.contains(path)) {
             self.reconcile_concurrent_changes()?
         } else {
-            self.push_guard(ahead)?
+            self.push_guard(paths, ahead)?
         };
         let Some(guard) = guard else {
             return Ok(true);
@@ -4576,6 +4638,10 @@ impl LiveLoop {
         let Some(result) = result else {
             return Ok(true);
         };
+        if (result.as_ref()).is_err_and(|error| error.is::<ComparedInstead>()) {
+            self.reconcile_concurrent_changes()?;
+            return Ok(true);
+        }
         match result {
             Ok(generated_paths) => self.record_push_success(&push, generated_paths),
             Err(error) => self.record_push_failure(&push, error),

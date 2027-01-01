@@ -36,7 +36,7 @@ pub(super) struct CopyRead {
 }
 
 pub(super) struct UnlikeRows {
-    base: CopyRead,
+    pub(super) base: CopyRead,
     pub(super) files: CopyRead,
     pub(super) studio: CopyRead,
 }
@@ -475,6 +475,22 @@ fn read_what_tells_them(rows: &mut RowsBeside, stores: [&[u8]; 2]) -> Result<()>
 }
 
 impl UnlikeRows {
+    /// The three documents with every instance, those that all three hold the
+    /// same without their values.
+    pub(super) fn whole(&self, documents: [SettingsBytecode; 3]) -> [SettingsBytecode; 3] {
+        let [base, files, studio] = documents;
+        let (base, (files, studio)) = rayon::join(
+            || self.base.with_the_rest(base),
+            || {
+                rayon::join(
+                    || self.files.with_the_rest(files),
+                    || self.studio.with_the_rest(studio),
+                )
+            },
+        );
+        [base, files, studio]
+    }
+
     /// How the instances of the three documents are named.
     pub(super) fn names(&self) -> [InstanceNames<'_>; 3] {
         [&self.base, &self.files, &self.studio]
@@ -483,6 +499,31 @@ impl UnlikeRows {
 }
 
 impl CopyRead {
+    pub(super) fn store(&self) -> &[u8] {
+        &self.store
+    }
+
+    /// All instances of this copy, without their values.
+    pub(super) fn instances(&self) -> &[SettingsBytecodeInstance] {
+        &self.structure.instances
+    }
+
+    pub(super) fn ids_of_the_rest(&self) -> impl Iterator<Item = &str> {
+        let mut stands = self.stands.iter().peekable();
+        let rows = self.structure.instances.iter().enumerate();
+        rows.filter(move |(row, _)| stands.next_if_eq(&row).is_none())
+            .map(|(_, instance)| &*instance.settings_id)
+    }
+
+    /// The store of `document`, which holds all instances of this copy or of
+    /// the others, with the values of those that were read alone.
+    pub(super) fn encoded_whole(&self, mut document: SettingsBytecode) -> Result<Vec<u8>> {
+        reindex_references(&mut document);
+        EditedStore::with_rows(&self.store, Arc::clone(&self.structure), &self.read)?
+            .rewriting_moved_blocks()
+            .encode_restructured(&document)
+    }
+
     /// The store of what the merge made of `own`, this copy's document in it,
     /// or of that document itself: each instance that was not read with the
     /// values this copy holds, and the rest where they stand.
@@ -838,6 +879,57 @@ pub(super) fn held_structure(entry: &SnapshotEntry) -> Option<Arc<SettingsByteco
         SnapshotEntry::File(store) => SettingsBytecode::held_structure(store).ok(),
         _ => None,
     }
+}
+
+/// `store`, which holds the instances of `structure`, with those at `rows`
+/// having what `now` holds otherwise than `was` as it is there.
+pub(super) fn with_values_at(
+    store: &[u8],
+    structure: &Arc<SettingsBytecode>,
+    rows: &[usize],
+    [was, now]: [&[SettingsBytecodeInstance]; 2],
+) -> Result<Vec<u8>> {
+    const ATTRIBUTES: &str = "Attributes";
+    let _span = crate::app::profile::span("values of a store written");
+    let apart = |at: usize| {
+        let sides = [&was[at], &now[at]].map(|side| &side.properties);
+        let names = sides.into_iter().flat_map(Map::keys);
+        names.filter(move |name| sides[0].get(*name) != sides[1].get(*name))
+    };
+    let mut names = (0..rows.len()).flat_map(apart).collect::<AHashSet<_>>();
+    let attributes = ATTRIBUTES.to_string();
+    let gives_attributes = (was.iter().zip(now)).any(|(was, now)| was.attributes != now.attributes);
+    if gives_attributes {
+        names.insert(&attributes);
+    }
+    let mut touched = vec![false; structure.instances.len()];
+    for row in rows {
+        touched[*row] = true;
+    }
+    let patch = |row: usize, held: &mut SettingsBytecodeInstance| {
+        let at = rows.partition_point(|held| *held < row);
+        for name in apart(at) {
+            match now[at].properties.get(name) {
+                Some(value) => held.properties.insert(name.clone(), value.clone()),
+                None => held.properties.remove(name),
+            };
+        }
+        if gives_attributes {
+            held.attributes.clone_from(&now[at].attributes);
+        }
+    };
+    let is_named = |name: &str| names.iter().any(|held| *held == name);
+    if let Some(written) = BlockStore::open(store)?.patched(&touched, &is_named, &patch)? {
+        return Ok(written);
+    }
+    store_changed(store, structure, rows, |document| {
+        for (row, now) in rows.iter().zip(now) {
+            let held = &mut document.instances[*row];
+            held.properties.clone_from(&now.properties);
+            held.attributes.clone_from(&now.attributes);
+        }
+        Ok(())
+    })
 }
 
 /// `rows_changed` of a store that holds the instances of `structure`.

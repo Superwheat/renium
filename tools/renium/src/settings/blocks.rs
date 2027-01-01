@@ -2182,6 +2182,9 @@ impl<'a> BlockStore<'a> {
                 for value in values.chain(instance.attributes.values()) {
                     for_each_reference(value, &mut |_| refers = true);
                 }
+                if refers {
+                    return Ok(None);
+                }
                 collect_settings_instance_values(&mut collected, &lookup, row, instance)?;
             }
             let table = (open.strings.iter())

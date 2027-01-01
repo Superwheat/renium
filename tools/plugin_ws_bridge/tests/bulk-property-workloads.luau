@@ -1253,12 +1253,18 @@ do
 	scored = part("HeldAttr", w.roots.Workspace, "dbg-held", { Score = 1 })
 	w.roots.Workspace.children[1] = scored
 	relayed(w, tracker, "held-guard", WS, LAZY_RELAY, { "lazyTracking" })
-	for _, sent in { false, true } do
-		tracker.setOptions({ syncbackProperties = sent })
-		w.relayChanged.fire(scored)
-		local dirty = #tracker.getState({ start = false }).dirtyServices
-		assert(dirty == (if sent then 1 else 0), `an attribute with syncbackProperties = {sent} left {dirty} dirty services`)
+	local function dirtyServices(): number
+		return #tracker.getState({ start = false }).dirtyServices
 	end
+	tracker.setOptions({ syncbackProperties = false })
+	w.relayChanged.fire(scored)
+	assert(dirtyServices() == 0, "an attribute was told with syncbackProperties off")
+	local generation = tracker.serviceGeneration("Workspace")
+	tracker.setOptions({ syncbackProperties = true })
+	assert(dirtyServices() == 1, "what the switch held back was not told once it was on")
+	assert(tracker.serviceGeneration("Workspace") > generation, "a proof from before the switch still holds")
+	w.relayChanged.fire(scored)
+	assert(dirtyServices() == 1)
 	tracker.stop()
 
 	w, tracker = harness()

@@ -34,6 +34,25 @@ pub(super) fn own_changes(
     Ok(changes)
 }
 
+/// The same of what `studio` holds at the paths of `new`, where `files` have
+/// what the files hold.
+pub(super) fn own_changes_beside(
+    files: &HeldEntries,
+    studio: &ProjectSnapshot,
+    new: &HashSet<PathBuf>,
+) -> Result<PathMap<String>> {
+    let has_file = |file: &PathBuf| match files.get(file) {
+        Some(held) => held.is_some(),
+        None => studio.entries.contains_key(file),
+    };
+    let mut changes = PathMap::new();
+    for (path, held) in files.iter().filter(|(path, _)| new.contains(*path)) {
+        let sides = [held.as_ref(), studio.entries.get(path)];
+        changes.extend(told_by(path, sides, has_file)?.map(|digest| (path.clone(), digest)));
+    }
+    Ok(changes)
+}
+
 /// Names Studio's own changes under `paths`, `now`, that no push named with
 /// these changes yet, or `all` of them.
 pub(super) fn untold_changes(
