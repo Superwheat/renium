@@ -175,6 +175,50 @@ Platform: `perf` everywhere; `pf` Windows only (elsewhere E"Performance profiles
 | PLAY-138 | `lc` after `l --server` | H1, Play | 12 times: `l --server` sets an attribute and makes a Folder; `lc` reads both | the new value and the Folder every time | plugin BridgeRuntimeApi | play.py:client_sees_what_the_server_changed | small |
 | PLAY-137 | `perf scene --all` | H1, Play | six parts; `--all --top 2 --out`; `--resume`; `--all --server` | the six as one line `Thing*`; the list goes on; the server tells `physics` alone | studio/automation/monitor/scene.rs | play.py:scene_thing_by_thing | small |
 
+## L. A day of testing (areas/playtest.py)
+
+Platform: any; rows that freeze or end processes of a test touch its own alone.
+
+| id | feature | action | must-hold |
+|---|---|---|---|
+| PLAY-139 | names and helpers of every chunk | `l --server` and `lc` with players, characters and modules by name; `stand`, `change`, `till`, `dummy`, `rec` | each name is what it says; each helper acts and says what came of it; `rec` tells what happened between two calls |
+| PLAY-140 | many clients, and cheating ones | `crowd`; `fuzz` of a remote; `lc --times --server` | characters that walk, and are gone afterwards; the handler's errors follow the flood; the answers counted |
+| PLAY-141 | servers in one Edit chunk | `server()` several times, `skip`, `fail`, `crash` | modules of their own, shared stores and messages; what a real server would lose is lost; nothing stays |
+| PLAY-142 | saves at the end of Play | `play -x`, `saved`, `--seed`, `--saves fresh` | PlayerRemoving and BindToClose have finished; saves of a player who left too; the copy goes on into the next start until `fresh` |
+| PLAY-143 | a start with everything | `play -s --push`, `--at`, setup, waits and results of both sides, screen, console, picture; a second start | the named scripts alone; results in the order typed; an error with its line; the second start says what runs |
+| PLAY-144 | ends of a start | `--stop-after`, with two players and with a wait that fails; `play -r` of a Run session; `--device off` | all windows gone, or the session still open; no wait for a player; `-x` answers once the test has ended; no fixed wait for a device |
+| PLAY-145 | `test` with everything | `--push` of a broken script, `--keep-open`, `-r`, a check that fails with `--teardown` | nothing started; the next test uses the session; the teardown ran; `ok` false and why |
+| PLAY-146 | errors during a `wait` | an error that is cured, a name nothing has, `--strict`, `--tolerant`, `1000`, `--read`, `--shot` | goes on, ends, ends at the first, ends at none; milliseconds; both come with an unmet answer too |
+| PLAY-147 | what came of an input | `inp` with `--read`, `--sample`, a picture and frames; a click that misses | what changed, the values, the moments asked for; why it missed, and `--failure-shot` |
+| PLAY-148 | presses | `pr` with the right button, for a time, right after a start | the game counts button and time; the element is waited for |
+| PLAY-149 | console of both sides | `co --all`, `-e`, `--level`, `con`, a text with a hyphen, `play -x` | both sides in one call; errors alone; an unknown level refused; the session's errors at its end |
+| PLAY-150 | what a chunk leaves behind | a connection made by `l --server`, with and without `--detach`; `wait 125s` | ends after 120 s of the game, told by the next command; not with `--detach`; later lines in the console |
+| PLAY-151 | long answers and odd values | `--read-output` with an offset and a text; code with a hyphen; 17 digits; `_G` in Edit | read without Studio; the same values; `_G` stays |
+| PLAY-152 | a narrow line | `play -s -p 1 --net slow`, `net set --in-rate`, `net watch`, `net restore` | so much and no more comes through, counted by the second; the whole line afterwards |
+| PLAY-153 | pictures on several devices | `dev set` of several with a closed screen, `--resolution`, `--pixel-density`, `--details` | a picture of each; the last one stays; the numbers asked for |
+| PLAY-154 | scripts without Studio | one script by `rbx test --offline`, from a file, from stdin and in Studio (`same_values.luau`) | the same lines each time |
+| PLAY-155 | a map out of a running test | `mep --server`, then `model()` without Studio | what the script built |
+| PLAY-156 | leftover windows | `play --kill-orphans` beside a test that runs | the leftover gone, the test untouched |
+| PLAY-157 | answers for people and programs | `status`, `cs`, `play`, `wait`, `inp`, `co` as text; a failure in json mode | no ids; one line an entry; one JSON value on stderr |
+| PLAY-158 | a slow join | `play -s --join` | the phases, and the script that made the player wait |
+| PLAY-159 | units that got stuck | `rec` of a folder of NPCs and of a moving part | the one at the wall by name, not the one that arrived; how the part went |
+| PLAY-160 | streaming | `restream` of a part | gone on the client, then back |
+| PLAY-161 | a screen as a tree | `ui NAME`, `--depth`, `--limit`, `--include overlaps` | what differs from the defaults; cut; what lies over a button |
+| PLAY-162 | a screen edited while it plays | `bs --push`, `ba --push`, `prop`, `del` | shown at once in the test; the last two refused at once |
+| PLAY-163 | players by name, and their deaths | `Workspace.p2` for `go` and `sc`; a deadly `inp` | that character; the death told, also where the game takes the character away |
+| PLAY-164 | paths and keys of a screen | `StarterGui.Shop.BuyButton` for `inp` and `wait`; a key with a text box; a click by text | the player's own copy; the key told as taken; the button found |
+| PLAY-165 | Studio closed in Play | picture, Luau and input afterwards, with the Edit window open again | each fails; none is answered by Edit |
+| PLAY-166 | walk, look and use in one call | `inp` with `go`, a key and `look`, then a picture | the prompt used; the sign in the middle of the picture |
+| PLAY-167 | the cost of watching | 20,000 changed properties in Edit and in Play | Play takes less than half of Edit, whose watcher tells changes |
+| PLAY-168 | a script of commands | `ck -- PYTHON turn.py` | each mistake by name; reads answered; nothing changed |
+| PLAY-169 | a window that stands still | the window of a test stopped while it opens (not on Windows) | closed, and the test started again by itself |
+| PLAY-170 | nothing sent out of a test | `play -s --block-http` with a web server of this computer | reads arrive; what would be sent is stopped |
+| PLAY-171 | a player who never comes | `play --add-players` with that window stopped (not on Windows; only when named) | ends in time and names the players who are there |
+| PLAY-172 | a test of other scripts | `test --with`, `--random` | the other Shop in this test alone; the same numbers each time; the project as before |
+| PLAY-173 | a test on a phone with lag | `test` with device, orientation, network, place, readings, picture | each of them held; all given back at the end |
+| PLAY-174 | a network by its numbers | `net set` with delay, jitter, loss and rate for each way | `show` names them; the client's ping follows |
+| PLAY-175 | what Luau takes and writes | `lc -p`, `-a`, an answer into a file, several calls at once, `--lifetime` | that player; the values; the file; equal answers counted; the chunk over in time |
+
 ## Notes on rows without a located code path
 
 - N1: `--mode server` is `run` (mod.rs:1135) and answers `mode:"run"`.

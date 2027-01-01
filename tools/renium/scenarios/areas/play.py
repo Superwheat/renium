@@ -1862,6 +1862,10 @@ def graphics_quality_show_set_restore(ctx: Context):
     try:
         changed = ctx.rbx("gfx", "set", "--edit", "5" if before[0] != 5 else "6", timeout=60)
         ctx.expect(changed.get("changed"), f"gfx set: {changed.json}")
+        plain = ctx.rbx("gfx", "7", timeout=60)
+        ctx.expect((plain.pointer("/settings/edit"), plain.pointer("/settings/play")) == (7, 7), f"gfx 7: {plain.json}")
+        play_only = ctx.rbx("gfx", "set", "--play", "9", timeout=60)
+        ctx.expect((play_only.pointer("/settings/edit"), play_only.pointer("/settings/play")) == (7, 9), f"gfx set --play 9: {play_only.json}")
         maxed = ctx.rbx("gfx", "max", timeout=60)
         ctx.expect((maxed.pointer("/settings/edit"), maxed.pointer("/settings/play")) == (21, 21), f"gfx max: {maxed.json}")
         auto = ctx.rbx("gfx", "auto", timeout=60)

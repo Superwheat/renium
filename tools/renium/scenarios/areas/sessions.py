@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 
-from run import Context, Scenario
+from run import HEADLESS, Context, Scenario, ScenarioSkip, terminate_pids
 
 PAD = (
     "local s = Instance.new('ScreenGui') s.Name = 'Pad' s.Parent = game.StarterGui "
@@ -196,6 +196,55 @@ def queries_of_the_guide(ctx: Context):
     ctx.expect(counted.json == {".5": 1, "0": 3}, f"--count-by: {counted.json}")
 
 
+def _windowless(ctx: Context) -> int:
+    """Opens the place without a window and answers with the process of its engine."""
+    if not HEADLESS:
+        raise ScenarioSkip("this Studio has a window")
+    ctx.open_studio()
+    return ctx.rbx("status", timeout=60).pointer("/clients/0/pid")
+
+
+def a_place_without_a_window(ctx: Context):
+    """SESS-009: a place without a window opens once, keeps no history to undo, is never held back or heard, and a
+    command for Studio's own window says that there is none."""
+    pid = _windowless(ctx)
+    again = ctx.rbx("so", ctx.place, timeout=120)
+    ctx.expect(again.get("alreadyOpen") is True and again.get("pid") == pid, f"a second so: {again.json}")
+    kept = ctx.luau("local history = game:GetService('ChangeHistoryService') history:SetWaypoint('a') local part = Instance.new('Part', workspace) part.Name = 'Kept' history:SetWaypoint('b') pcall(history.Undo, history) task.wait(0.2) local there = workspace:FindFirstChild('Kept') ~= nil part:Destroy() return there")
+    ctx.expect(kept is True, "an undo takes nothing back")
+    for command, said in ((("sp", "File"), "window"), (("fps",), "full rate"), (("audio",), "never heard")):
+        told = ctx.rbx(*command, ok=None, timeout=60)
+        ctx.expect(said in json.dumps(told.json) + told.error, f"{command}: {str(told.json)[:600]} {told.error[:300]}")
+
+
+def changes_come_back_without_a_window(ctx: Context):
+    """SESS-010: when the engine of a place without a window is ended from outside, the next command names the way on,
+    and the place opens again with the changes that were not saved."""
+    pid = _windowless(ctx)
+    ctx.luau("local part = Instance.new('Part') part.Name = 'NotSaved' part.Anchored = true part.Parent = workspace return true")
+    ctx.rbx("wait", "70s", timeout=120)
+    terminate_pids([pid])
+    gone = ctx.rbx("l", "--edit", "return 1", ok=False, timeout=60)
+    ctx.expect("rbx ro" in gone.error, f"after the end of the engine: {gone.error[:600]}")
+    opened = ctx.reopen_studio()
+    ctx.log.append(json.dumps(opened.json)[:1500] + opened.stderr[:800])
+    ctx.expect(ctx.luau("return workspace:FindFirstChild('NotSaved') ~= nil") is True, f"what was not saved: {str(opened.json)[:900]} {opened.stderr[:600]}")
+
+
+def ten_players_without_a_window(ctx: Context):
+    """SESS-011: a test without windows takes more players than one with them, each on a client of its own, and all of
+    them end with it."""
+    _windowless(ctx)
+    try:
+        begun = ctx.rbx("play", "-s", "-p", "10", "--result", "#game.Players:GetPlayers()", timeout=600)
+        ctx.expect(begun.get("result") == 10, f"ten players: {str(begun.json)[:900]}")
+        names = {ctx.rbx("lc", "return game.Players.LocalPlayer.Name", str(player), timeout=60).get("results")[0] for player in (1, 5, 10)}
+        ctx.expect(names == {"Player1", "Player5", "Player10"}, f"each on its own client: {names}")
+    finally:
+        _stop(ctx)
+    ctx.expect(len(ctx.rbx("cs", timeout=60).get("clients")) == 1, "only Edit is left")
+
+
 SCENARIOS = [
     Scenario("SESS-001", "start waits and answers", "small", start_waits_and_answers),
     Scenario("SESS-002", "start condition is remembered", "small", start_condition_is_remembered),
@@ -205,4 +254,7 @@ SCENARIOS = [
     Scenario("SESS-006", "where memory and traffic go", "small", where_memory_and_traffic_go),
     Scenario("SESS-007", "queries of the guide", "small", queries_of_the_guide, needs_studio=False),
     Scenario("SESS-008", "a device has only its own input", "small", a_device_has_only_its_own_input, exclusive=True),
+    Scenario("SESS-009", "a place without a window", "small", a_place_without_a_window),
+    Scenario("SESS-010", "changes come back without a window", "small", changes_come_back_without_a_window),
+    Scenario("SESS-011", "ten players without a window", "small", ten_players_without_a_window, exclusive=True),
 ]

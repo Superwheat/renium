@@ -92,3 +92,6 @@ Size small = baseplate fixture. All rows run on Windows, macOS and Linux.
 | SESS-006 | cost | `perf scene`, `assets`, `network` | the busy remote by name |
 | SESS-007 | queries | classes, values, parts of values, parents, `or`; `--count-by` | exactly those instances |
 | SESS-008 | input of a device | a phone, a tablet and a console, a key and a picture on each | touch or a gamepad alone from the game's first line on; the key arrives; the picture has the whole screen |
+| SESS-009 | a place without a window | a second `ro`, an undo, `sp` and other commands for a window | one Studio; no history; never held back or heard; that there is no window |
+| SESS-010 | an engine that ends | the process ended after unsaved changes, a command, `ro` | the way on named; the changes there again |
+| SESS-011 | many players without a window | `play -s -p 10`, `play -x` | each on a client of its own; all of them gone |
