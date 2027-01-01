@@ -1,0 +1,508 @@
+co -n 5 -s 7 -c --grep Sold -F --level error,warn
+  console {"all":false,"clear":true,"client":false,"fixed":true,"fromOldest":false,"grep":"Sold","level":["error","warn"],"limit":5,"server":false,"sinceSeq":7}
+co --server --grep 'Sold.*'
+  console {"all":false,"clear":false,"client":false,"fixed":false,"fromOldest":false,"grep":"Sold.*","limit":50,"server":true,"sinceSeq":0}
+co --all
+  console {"all":true,"clear":false,"client":false,"fixed":false,"fromOldest":false,"limit":50,"server":false,"sinceSeq":0}
+co -e
+  console {"all":true,"clear":false,"client":false,"fixed":false,"fromOldest":false,"level":["error"],"limit":50,"server":false,"sinceSeq":0}
+co --client
+  console {"all":false,"clear":false,"client":true,"fixed":false,"fromOldest":false,"limit":50,"server":false,"sinceSeq":0}
+co -p 2
+  console {"all":false,"clear":false,"client":false,"fixed":false,"fromOldest":false,"limit":50,"player":"2","server":false,"sinceSeq":0}
+l 'return 1'
+  luau {"client":false,"code":"return 1","edit":false,"keepAliveSeconds":120.0,"lifetime":600.0,"opensStudio":true,"server":false,"stop":false,"timeout":10.0}
+l -e 'return 1' --edit -t 30
+  luau {"client":false,"code":"return 1","edit":true,"keepAliveSeconds":120.0,"lifetime":600.0,"opensStudio":true,"server":false,"stop":false,"timeout":30.0}
+l --server --times 5 'return 1'
+  luau {"client":false,"code":"return 1","edit":false,"keepAliveSeconds":120.0,"lifetime":600.0,"opensStudio":true,"server":true,"stop":false,"timeout":10.0,"times":5}
+l -c 'return 1' -a 5 -a Sword
+  luau {"args":["5","Sword"],"client":true,"code":"return 1","edit":false,"keepAliveSeconds":120.0,"lifetime":600.0,"opensStudio":true,"server":false,"stop":false,"timeout":10.0}
+l --server --detach watch --lifetime 30 'state.a = 1 task.wait(5)'
+  luau {"client":false,"code":"state.a = 1 task.wait(5)","detach":"watch","edit":false,"keepAliveSeconds":120.0,"lifetime":30.0,"opensStudio":true,"server":true,"stop":false,"timeout":10.0}
+l --collect watch --stop
+  luau {"client":false,"collect":"watch","edit":false,"keepAliveSeconds":120.0,"lifetime":600.0,"opensStudio":true,"server":false,"stop":true,"timeout":10.0}
+lc 'return me.Name' 2
+  luau {"client":false,"code":"return me.Name","edit":false,"keepAliveSeconds":120.0,"lifetime":600.0,"opensStudio":true,"player":"2","server":false,"stop":false,"timeout":10.0}
+dev
+  device {"action":"status","details":false}
+dev list
+  device {"action":"list","details":false}
+dev set 'iPhone 7' --orientation portrait --scaling fit --resolution 800x600 --pixel-density 200 --details -p 1
+  device {"action":"set","details":true,"device":"iPhone 7","orientation":"portrait","pixelDensity":200.0,"player":"1","resolution":"800x600","scalingMode":"fit"}
+dev off
+  device {"action":"stop","details":false}
+net
+  network-simulation {"action":"show"}
+net presets
+net watch -p 2
+  network-simulation {"action":"watch","player":"2"}
+net set -p 1 --preset mid --in-delay 50 --out-delay 60 --in-jitter 5 --out-jitter 10 --in-loss 0.1 --out-loss 0.2 --in-rate 2 --out-rate 0.5
+  network-simulation {"action":"set","player":"1","preset":"mid","values":{"inDelay":50.0,"inJitter":5.0,"inLoss":0.1,"inRate":2.0,"outDelay":60.0,"outJitter":10.0,"outLoss":0.2,"outRate":0.5}}
+net reset
+  network-simulation {"action":"reset"}
+net restore -p 1
+  network-simulation {"action":"restore","player":"1"}
+gfx
+  render-quality {"action":"show"}
+gfx 5
+  render-quality {"action":"set","values":{"edit":5,"play":5}}
+gfx set --edit auto --play 21 -p 1
+  render-quality {"action":"set","player":"1","values":{"edit":0,"play":21}}
+gfx max
+  render-quality {"action":"set","values":{"edit":21,"play":21}}
+gfx auto
+  render-quality {"action":"set","values":{"edit":0,"play":0}}
+gfx restore
+  render-quality {"action":"restore"}
+access mode
+  property-access {"acceptRisk":false,"action":"mode"}
+access read Workspace.Door Locked Workspace.Cafe --ords 1,1 -p 1
+  property-access {"action":"read","more":["Workspace.Cafe"],"ords":[1,1],"player":"1","property":"Locked","target":"Workspace.Door"}
+access batch Workspace.Door GetMass [[],[]] --ords 1,1
+  property-access {"action":"batch","arguments":[[],[]],"function":"GetMass","ords":[1,1],"target":"Workspace.Door"}
+access write Workspace.Door Locked true
+  property-access {"action":"write","property":"Locked","target":"Workspace.Door","value":true}
+access call Workspace.Door GetMass
+  property-access {"action":"call","function":"GetMass","target":"Workspace.Door"}
+access approve r-1
+  property-access {"action":"approve","requestId":"r-1"}
+access reject r-1
+  property-access {"action":"reject","requestId":"r-1"}
+perf -p 1 --seconds 0.1 --budget 8.3 --top 3
+  performance-monitor {"action":"start","player":"1","seconds":0.1,"server":false}
+  performance-monitor {"action":"stop","player":"1","server":false}
+perf --server --seconds 0.1
+  performance-monitor {"action":"start","seconds":0.1,"server":true}
+  performance-monitor {"action":"stop","server":true}
+perf -p 1 --seconds 0.1 --size 1080p
+  performance-monitor {"action":"start","player":"1","seconds":0.1,"server":false,"size":[1920,1080]}
+  performance-monitor {"action":"stop","player":"1","server":false}
+perf start -p 1 --seconds 60
+  performance-monitor {"action":"start","player":"1","seconds":60.0,"server":false}
+perf stop -p 1 --capture abc
+  performance-monitor {"action":"stop","captureId":"abc","player":"1","server":false}
+perf -p 1 --seconds 0.5 --since 'boom()' --every 0.1 --step 0.25
+  performance-monitor {"action":"start","player":"1","seconds":0.5,"server":false}
+  luau {"code":"local over = os.clock() + 0.5 task.wait(0.1) local function run() boom()\nend loc","keepAliveSeconds":120.0,"player":"1","timeout":10.5}
+  performance-monitor {"action":"stop","player":"1","server":false}
+perf -p 1 --seconds 0.5 --a 'a()' --b 'b()'
+  performance-monitor {"action":"start","player":"1","seconds":10.75,"server":false}
+  luau {"code":"local undo = shared.reniumUndo shared.reniumUndo = nil if undo then undo() end; ","keepAliveSeconds":120.0,"player":"1","timeout":10.06}
+  luau {"code":"local undo = shared.reniumUndo shared.reniumUndo = nil if undo then undo() end; ","keepAliveSeconds":120.0,"player":"1","timeout":10.06}
+  luau {"code":"local undo = shared.reniumUndo shared.reniumUndo = nil if undo then undo() end; ","keepAliveSeconds":120.0,"player":"1","timeout":10.06}
+  luau {"code":"local undo = shared.reniumUndo shared.reniumUndo = nil if undo then undo() end; ","keepAliveSeconds":120.0,"player":"1","timeout":10.06}
+  luau {"code":"local undo = shared.reniumUndo shared.reniumUndo = nil if undo then undo() end; ","keepAliveSeconds":120.0,"player":"1","timeout":10.06}
+  luau {"code":"local undo = shared.reniumUndo shared.reniumUndo = nil if undo then undo() end; ","keepAliveSeconds":120.0,"player":"1","timeout":10.06}
+  luau {"code":"local undo = shared.reniumUndo shared.reniumUndo = nil if undo then undo() end; ","keepAliveSeconds":120.0,"player":"1","timeout":10.06}
+  luau {"code":"local undo = shared.reniumUndo shared.reniumUndo = nil if undo then undo() end; ","keepAliveSeconds":120.0,"player":"1","timeout":10.06}
+  luau {"code":"local undo = shared.reniumUndo shared.reniumUndo = nil if undo then undo() end; ","keepAliveSeconds":120.0,"player":"1","timeout":10.06}
+  performance-monitor {"action":"stop","player":"1","server":false}
+perf -p 1 --seconds 0.5 --variant one '' --variant two 'c()'
+  performance-monitor {"action":"start","player":"1","seconds":10.75,"server":false}
+  luau {"code":"local undo = shared.reniumUndo shared.reniumUndo = nil if undo then undo() end; ","keepAliveSeconds":120.0,"player":"1","timeout":10.06}
+  luau {"code":"local undo = shared.reniumUndo shared.reniumUndo = nil if undo then undo() end; ","keepAliveSeconds":120.0,"player":"1","timeout":10.06}
+  luau {"code":"local undo = shared.reniumUndo shared.reniumUndo = nil if undo then undo() end; ","keepAliveSeconds":120.0,"player":"1","timeout":10.06}
+  luau {"code":"local undo = shared.reniumUndo shared.reniumUndo = nil if undo then undo() end; ","keepAliveSeconds":120.0,"player":"1","timeout":10.06}
+  luau {"code":"local undo = shared.reniumUndo shared.reniumUndo = nil if undo then undo() end; ","keepAliveSeconds":120.0,"player":"1","timeout":10.06}
+  luau {"code":"local undo = shared.reniumUndo shared.reniumUndo = nil if undo then undo() end; ","keepAliveSeconds":120.0,"player":"1","timeout":10.06}
+  luau {"code":"local undo = shared.reniumUndo shared.reniumUndo = nil if undo then undo() end; ","keepAliveSeconds":120.0,"player":"1","timeout":10.06}
+  luau {"code":"local undo = shared.reniumUndo shared.reniumUndo = nil if undo then undo() end; ","keepAliveSeconds":120.0,"player":"1","timeout":10.06}
+  luau {"code":"local undo = shared.reniumUndo shared.reniumUndo = nil if undo then undo() end; ","keepAliveSeconds":120.0,"player":"1","timeout":10.06}
+  performance-monitor {"action":"stop","player":"1","server":false}
+perf -p 1 --repeat 30 'open()'
+  luau {"code":"(function(run) local repeated = Instance.new('BindableFunction') repeated.OnInvo","detach":"perf-repeat","lifetime":126.0,"player":"1"}
+  luau {"code":"shared.reniumRepeated:Invoke(6)","player":"1","timeout":42.0}
+perf heap --server --top 5
+  performance-monitor {"action":"heap","server":true,"target":"server","top":5}
+perf scene -p 1 --all
+  performance-monitor {"action":"start","draw":true,"player":"1","scriptsOnly":true,"seconds":120.0,"server":false}
+  performance-monitor {"action":"start","draw":false,"scriptsOnly":true,"seconds":120.0,"server":true}
+  luau {"code":"local TIMED, DARK = true, false  -- What each thing on this client takes of a fr","detach":"perf-scene","lifetime":3600.0,"player":"1"}
+  luau {"code":"return shared.reniumScene:Invoke(\"list\", {})","player":"1","timeout":118.0}
+  performance-monitor {"action":"stop","draw":true,"player":"1","server":false}
+  performance-monitor {"action":"stop","draw":false,"server":true}
+  luau {"collect":"perf-scene","player":"1","stop":true}
+perf scene -p 1 Workspace.Lobby
+  performance-monitor {"action":"start","draw":true,"player":"1","scriptsOnly":true,"seconds":120.0,"server":false}
+  performance-monitor {"action":"start","draw":false,"scriptsOnly":true,"seconds":120.0,"server":true}
+  luau {"code":"local TIMED, DARK = true, false  -- What each thing on this client takes of a fr","detach":"perf-scene","lifetime":3600.0,"player":"1"}
+  luau {"code":"return shared.reniumScene:Invoke(\"list\", {{[\"names\"]={\"Workspace\",\"Lobby\"},[\"num","player":"1","timeout":118.0}
+  performance-monitor {"action":"stop","draw":true,"player":"1","server":false}
+  performance-monitor {"action":"stop","draw":false,"server":true}
+  luau {"collect":"perf-scene","player":"1","stop":true}
+perf changing -p 1
+  performance-monitor {"action":"start","draw":true,"player":"1","scriptsOnly":true,"seconds":120.0,"server":false}
+  performance-monitor {"action":"start","draw":false,"scriptsOnly":true,"seconds":120.0,"server":true}
+  luau {"code":"local TIMED, DARK = true, false  -- What each thing on this client takes of a fr","detach":"perf-scene","lifetime":3600.0,"player":"1"}
+  luau {"code":"return shared.reniumScene:Invoke(\"changes\", 2)","player":"1","timeout":118.0}
+  performance-monitor {"action":"stop","draw":true,"player":"1","server":false}
+  performance-monitor {"action":"stop","draw":false,"server":true}
+  luau {"collect":"perf-scene","player":"1","stop":true}
+perf assets -p 1
+  performance-monitor {"action":"assets","player":"1","server":false,"top":10}
+perf network -p 1
+  luau {"code":"local TOP = 10 local SECONDS = 5 -- Which remotes and which changes replicate, c","player":"1","timeout":15.0}
+pf ls
+  performance-profile {"action":"list"}
+pf show
+  performance-profile {"action":"show"}
+pf use 4x -p 2
+  network-simulation {"action":"set","player":"2","values":{"slower":4.0}}
+pf off -p 2
+  network-simulation {"action":"set","player":"2","values":{"slower":1.0}}
+audio status --pid 4242
+  ! PID 4242 is not Roblox Studio
+audio mute -p 1
+  studio-audio {"action":"mute","player":"1"}
+fps status --pid 4242
+  ! PID 4242 is not Roblox Studio
+fps unlock --server
+  studio-fps {"action":"unlock","server":true}
+as sword --type Decal -l 3 --creator Roblox --cursor abc --details
+  roblox ["GET","https://apis.roblox.com/toolbox-service/v2/assets:search?searchCategoryType=Decal&query=sword&maxPageSize=3&pageToken=abc&userId=1",{}]
+ai 903 --parent Workspace.Trees --name Palm --type Model
+  asset-insert {"assetId":903,"assetType":"Model","name":"Palm","parentPath":"Workspace.Trees"}
+gm 'a cabin' --size 24,16,20 --name Cabin --parent Workspace --max-triangles 4000 --generate-textures false --unanchored
+  generate-model {"anchored":false,"generateTextures":false,"maxTriangles":4000,"name":"Cabin","parentPath":"Workspace","prompt":"a cabin","size":[24.0,16.0,20.0]}
+gm 'a chest' --kind parts --part Box --part Lid --segmentation explicit
+  studio-tool {"arguments":{"partNames":"Box,Lid","prompt":"a chest","segmentation":"explicit"},"place":{"name":null,"parentPath":null},"tool":"generate_procedural_model","waitSeconds":0.0}
+gm 'waves' --kind animation --seconds 2 --from 42
+  studio-tool {"arguments":{"duration":2.0,"inputAssetId":"42","textPrompt":"waves"},"place":{"name":null,"parentPath":null},"tool":"generate_animation","waitSeconds":0.0}
+gm 'rusty' --kind texture --on Workspace.Door --image ROOT/icon.png
+  studio-tool {"arguments":{"instance_path":"Workspace.Door","textPrompt":"rusty"},"image":{"as":"hintImage","file":"<root>/icon.png"},"place":{"path":"Workspace.Door"},"tool":"generate_texture","waitSeconds":0.0}
+js job-1
+  job-status {"jobId":"job-1","waitSeconds":0.0}
+js job-1 --wait-seconds 2
+  job-status {"jobId":"job-1","waitSeconds":2.0}
+tool
+  studio-tool {}
+tool segment_mesh instance_path=Workspace.Chest 'parts=["lid"]' --wait-job 20
+  studio-tool {"arguments":{"instance_path":"Workspace.Chest","parts":"[\"lid\"]"},"tool":"segment_mesh","waitSeconds":20.0}
+iu ROOT/icon.png --user 5 --name Shop --description Hi --login --moderation-wait 3 --details
+  image-upload {"batch":{"details":true,"files":[{"assetId":null,"assetType":"Image","description":"Hi","groupId":null,"name":"Shop","sha256":"4c4b6a3be1314ab86138bef4314dde022e600960d8689a2c8f8631802d20dab6","source":"<root>/icon.png","userId":5}],"journal":"<root>/.renium/uploads.json","moderationWait":3,"resubmit":false,"verify":false},"description":"Hi","images":["<root>/icon.png"],"keyEnv":"ROBLOX_API_KEY","name":"Shop","userId":5,"via":"login","waitSeconds":30.0}
+iu ROOT/icon.png --group 9 --upload-wait-seconds 4 --login
+  image-upload {"description":"","groupId":9,"images":["<root>/icon.png"],"keyEnv":"ROBLOX_API_KEY","via":"login","waitSeconds":4.0}
+play -s
+  play-start {"blockHttp":false,"coverSeconds":30,"leave":false,"noReady":false,"plain":false,"restart":false,"shot":false,"untilTimeout":120.0}
+play -s --mode run
+  play-start {"blockHttp":false,"coverSeconds":30,"leave":false,"mode":"run","noReady":false,"plain":false,"restart":false,"shot":false,"untilTimeout":120.0}
+play -s -p 2 --device 'iPhone 7' --orientation landscape --scaling fit --net high
+  play-start {"blockHttp":false,"coverSeconds":30,"device":"iPhone 7","leave":false,"net":"high","noReady":false,"orientation":"landscape","plain":true,"players":2,"restart":false,"scalingMode":"fit","shot":false,"untilTimeout":120.0}
+play -s --until 'shared.Ready' --client-until 'Shop.Window' -t 90 --result 'return 1' --client-result 'return 2' --at 1,2,3 --console 5
+  play-start {"blockHttp":false,"coverSeconds":0,"leave":false,"noReady":false,"plain":false,"restart":false,"shot":false,"untilTimeout":90.0}
+  luau {"code":"till(function() return me.Character and me.Character:FindFirstChild('HumanoidRoo","server":true,"timeout":60.0}
+  wait {"condition":"shared.Ready","interval":0.1,"server":true,"timeout":90.0}
+  wait {"client":true,"condition":"Shop.Window","interval":0.1,"player":1,"timeout":90.0}
+  luau {"code":"return 1","server":true,"timeout":90.0}
+  luau {"client":true,"code":"return 2","player":1,"timeout":90.0}
+  console {"clear":false,"fromOldest":false,"limit":5,"server":true,"sinceSeq":0}
+play -s --no-ready
+  play-start {"blockHttp":false,"coverSeconds":30,"leave":false,"noReady":true,"plain":false,"restart":false,"shot":false,"untilTimeout":120.0}
+play -s --setup 'a()' --teardown 'b()' --saves fresh --seed 'Coins/{id}=5' --random 7 --block-http --plain
+  cap {"restart":false}
+play -r
+  play-stop {"restart":true}
+  live-status {"settleWaitSeconds":30.0}
+  play-start {"blockHttp":false,"coverSeconds":30,"leave":false,"noReady":false,"plain":false,"restart":true,"shot":false,"untilTimeout":120.0}
+play -x --errors
+  console {"all":true,"clear":false,"client":false,"fromOldest":false,"level":["error","stuck"],"limit":50,"server":false,"sinceSeq":0,"untold":true}
+  play-stop {"blockHttp":false,"coverSeconds":30,"leave":false,"noReady":false,"plain":false,"restart":false,"shot":false,"untilTimeout":120.0}
+play --leave -p 2
+  play-start {"blockHttp":false,"coverSeconds":30,"leave":true,"noReady":false,"plain":false,"players":2,"restart":false,"shot":false,"untilTimeout":120.0}
+play --add-players 1
+  play-start {"addPlayers":1,"blockHttp":false,"coverSeconds":30,"leave":false,"noReady":false,"plain":false,"restart":false,"shot":false,"untilTimeout":120.0}
+play --kill-orphans
+  studios {"killOrphans":true}
+play
+  play-start {"blockHttp":false,"coverSeconds":30,"leave":false,"noReady":false,"plain":false,"restart":false,"shot":false,"untilTimeout":120.0}
+test --until 'shared.Ready' --server 'return 1' --device 'iPhone 7' --orientation portrait --scaling actual --keep-open
+  play-start {"blockHttp":false,"coverSeconds":10,"device":"iPhone 7","leave":false,"noReady":false,"orientation":"portrait","plain":false,"restart":false,"scalingMode":"actual","shot":false,"untilTimeout":120.0}
+  wait {"condition":"shared.Ready","interval":0.1,"result":"return 1","server":true,"timeout":120.0}
+pr Shop.Buy -p 1
+  press {"hold":30,"path":"Shop.Buy","player":"1","right":false,"world":false}
+pr Workspace.Door --world --right --hold 250 -p 1
+  press {"hold":250,"path":"Workspace.Door","player":"1","right":true,"world":true}
+pr -i 12 -p 1
+  press {"hold":30,"id":"12","player":"1","right":false,"world":false}
+ty Hello --path Shop.Box --enter -p 1
+  type {"enter":true,"path":"Shop.Box","player":"1","text":"Hello"}
+wait 'shared.Ready' --server -t 20 --interval 0.5 --strict
+  wait {"client":false,"condition":"shared.Ready","interval":0.5,"noSettle":false,"server":true,"shot":false,"strict":true,"timeout":20.0,"tolerant":false}
+wait 'Shop.Window' -p 1 --result 'return 1' --read Shop.Title.Text --no-settle
+  wait {"client":false,"condition":"Shop.Window","interval":0.25,"noSettle":true,"player":"1","result":"return 1","server":false,"shot":false,"strict":false,"timeout":60.0,"tolerant":false}
+  ui {"noSettle":true,"player":"1","read":["Shop.Title.Text"]}
+wait 'shared.Ready' --tolerant -c
+  wait {"client":true,"condition":"shared.Ready","interval":0.25,"noSettle":false,"server":false,"shot":false,"strict":false,"timeout":60.0,"tolerant":true}
+wait 1s
+  wait {"condition":"1s","timeout":1.0}
+go Workspace.Lobby.Door -p 1 --near 3 --through characters -t 60 --speed-multiplier 2
+  goto {"near":3.0,"player":"1","speedMultiplier":2.0,"targets":["Workspace.Lobby.Door"],"through":["characters"],"timeout":60.0,"tp":false}
+go --pos -330,300,1485 -p 1 --tp
+  goto {"player":"1","pos":["-330,300,1485"],"speedMultiplier":1.0,"timeout":300.0,"tp":true}
+inp -p 1 click Shop.Buy key E hold W 300 --result 'return 1' --read Shop.Title.Text --no-settle
+  input {"actions":[{"action":"click","path":"Shop.Buy"},{"action":"key-press","key":"E"},{"action":"key-down","key":"W"},{"action":"wait","ms":300},{"action":"key-up","key":"W"}],"noSettle":true,"player":"1","read":["Shop.Title.Text"],"result":{"bridgePorts":"8781,8782","bridgeWaitSeconds":8.0,"client":true,"code":"return 1","player":"1","timeout":10},"timeAction":false}
+  luau {"client":true,"code":"return 1","player":"1","timeout":10}
+inp -p 1 key E --sample 'return 1'
+  input {"actions":[{"action":"key-press","key":"E"}],"noSettle":false,"player":"1","sample":["return 1"],"timeAction":false}
+inp -p 1 key E --profile 1
+  input {"actions":[{"action":"key-press","key":"E"}],"noSettle":false,"player":"1","profileSeconds":1.0,"timeAction":false}
+ui -p 1 --limit 20 --include-offscreen
+  ui {"depth":1000,"includeOffscreen":true,"limit":20,"player":"1"}
+ui Shop -p 1 --depth 2 --include layout,overlaps
+  ui {"depth":2,"include":["layout","overlaps"],"includeOffscreen":false,"limit":200,"path":"Shop","player":"1"}
+sc --studio -o ROOT/a.png
+  shot {"client":false,"noSettle":false,"output":"<root>/a.png","still":false,"studio":true,"view":{"clear":false,"fov":null,"from":null,"level":null,"lit":false,"lookAt":null,"noUi":false,"play":[]}}
+sc -p 1 --preview Shop.Window --preview-set Visible=true --language de,ar --crop 0,0,10,10 --annotate Shop.Buy --wait-assets 2 --no-settle
+  shot {"annotate":"Shop.Buy","client":false,"crop":"0,0,10,10","languages":["de","ar"],"noSettle":true,"player":"1","preview":"Shop.Window","previewSet":["Visible=true"],"still":false,"studio":false,"view":{"clear":false,"fov":null,"from":null,"level":null,"lit":false,"lookAt":null,"noUi":false,"play":[]},"waitAssets":2.0}
+sc --client --size 512x512 --level 3 --no-ui --lit
+  shot {"client":true,"noSettle":false,"size":"512x512","still":false,"studio":false,"view":{"clear":false,"fov":null,"from":null,"level":3,"lit":true,"lookAt":null,"noUi":true,"play":[]}}
+sc --look-at Workspace.Lobby.Door --from 1,2,3 --fov 40
+  shot {"client":false,"noSettle":false,"still":false,"studio":false,"view":{"clear":false,"fov":40.0,"from":"1,2,3","level":null,"lit":false,"lookAt":"Workspace.Lobby.Door","noUi":false,"play":[]}}
+sc --look-at Workspace.Lobby.Door --around
+  shot {"around":1,"client":false,"noSettle":false,"still":false,"studio":false,"view":{"clear":false,"fov":null,"from":null,"level":null,"lit":false,"lookAt":"Workspace.Lobby.Door","noUi":false,"play":[]}}
+sc -p 1 --run 'boom()' --frames-ms 0,100
+  record-start {"audio":true,"client":false,"maxSeconds":120,"play":false,"player":"1","studio":false,"view":{"clear":false,"fov":null,"from":null,"level":null,"lit":false,"lookAt":null,"noUi":false,"play":[]}}
+sc -p 1 --levels 1,21
+  shot {"client":false,"noSettle":false,"player":"1","still":false,"studio":false,"view":{"clear":false,"fov":null,"from":null,"level":1,"lit":false,"lookAt":null,"noUi":false,"play":[]}}
+rs -p 1 --size 1280x720 --fps 30 --max-seconds 5 --quality 60 --no-audio -o ROOT/a.mp4
+  record-start {"audio":false,"client":false,"fps":30.0,"maxSeconds":5.0,"output":"<root>/a.mp4","player":"1","quality":60.0,"size":"1280x720","studio":false,"view":{"clear":false,"fov":null,"from":null,"level":null,"lit":false,"lookAt":null,"noUi":false,"play":[]}}
+rs --studio --when 'shared.Ready' --timeout 30
+  record-start {"audio":true,"client":false,"fps":60.0,"quality":80.0,"studio":true,"timeout":30.0,"view":{"clear":false,"fov":null,"from":null,"level":null,"lit":false,"lookAt":null,"noUi":false,"play":[]},"when":"shared.Ready"}
+rs --client --look-at Workspace.Lobby.Door --no-ui --level 21
+  record-start {"audio":true,"client":true,"fps":60.0,"quality":80.0,"studio":false,"view":{"clear":false,"fov":null,"from":null,"level":21,"lit":false,"lookAt":"Workspace.Lobby.Door","noUi":true,"play":[]}}
+re
+  record-end {}
+re --no-review
+  record-end {}
+re rec-1 --at-game 12.5,13
+  record-end {"recordingId":"rec-1"}
+re rec-1 --page 2
+  record-end {"recordingId":"rec-1"}
+re rec-1 --frame 4 --crop 0,0,10,10
+  record-end {"recordingId":"rec-1"}
+sp
+  studio-plugins {"all":false,"close":false,"look":false}
+sp 'Tag Editor' click Search text Lava --shot
+  studio-plugins {"actions":[{"action":"click","path":"Search"},{"action":"text","text":"Lava"}],"all":false,"close":false,"look":false,"name":"Tag Editor","shot":{"file":null}}
+  shot {"studio":true}
+sp Import --file ROOT/icon.png --all
+  studio-plugins {"all":true,"close":false,"files":["<root>/icon.png"],"look":false,"name":"Import"}
+sp Resize -p 1
+  studio-plugins {"all":false,"close":false,"look":false,"name":"Resize","player":"1"}
+st --stop
+  live-stop {"ackActionResults":"{}","compact":true,"contextBound":false,"manageFiles":true,"replaceServices":false,"reset":false,"takeOver":false}
+st --reset -s Workspace --replace-services --clear-pending --no-start --runtime-id abc --suppress-seconds 2 --event-wait-seconds 1
+  live-status {"ackActionResults":"{}","compact":true,"contextBound":false,"eventWaitSeconds":1.0,"manageFiles":true,"replaceServices":true,"reset":true,"runtimeId":"abc","services":["Workspace"],"suppressSeconds":2.0,"takeOver":false}
+st --ack-seq 5 --ack-runtime-settings-seq 6 --ack-actions a,b --ack-action-results '{"a":1}' --context-bound
+  live-start {"ackActionResults":"{\"a\":1}","ackActions":["a","b"],"ackRuntimeSettingsSeq":6,"ackSeq":5,"compact":true,"contextBound":true,"manageFiles":true,"replaceServices":true,"reset":true,"takeOver":false}
+st --initial-sync-priority verify --initial-conflict-preference studio --take-over
+  live-start {"ackActionResults":"{}","compact":true,"contextBound":false,"initialConflictPreference":"studio","initialSyncPriority":"verify","manageFiles":true,"replaceServices":true,"reset":true,"takeOver":true}
+lon --wait 3 --details
+  live-start {"ackActionResults":"{}","compact":false,"contextBound":false,"manageFiles":true,"replaceServices":true,"reset":true,"settleWaitSeconds":3.0,"takeOver":false}
+lon --prefer studio
+  live-start {"ackActionResults":"{}","compact":true,"contextBound":false,"manageFiles":true,"replaceServices":true,"reset":true,"resolveConflictPreference":"studio","takeOver":false}
+lst
+  live-status {"ackActionResults":"{}","compact":true,"contextBound":false,"manageFiles":true,"replaceServices":false,"reset":false,"takeOver":false}
+lst --details --wait 3
+  live-status {"ackActionResults":"{}","compact":false,"contextBound":false,"manageFiles":true,"replaceServices":false,"reset":false,"settleWaitSeconds":3.0,"takeOver":false}
+lst --wait 240
+  live-status {"ackActionResults":"{}","compact":true,"contextBound":false,"manageFiles":true,"replaceServices":false,"reset":false,"settleWaitSeconds":120.0,"takeOver":false}
+retry-pending
+  retry-pending {"ackActionResults":"{}","compact":true,"contextBound":false,"manageFiles":true,"replaceServices":false,"reset":false,"takeOver":false}
+discard-pending
+  discard-pending {"ackActionResults":"{}","compact":true,"contextBound":false,"manageFiles":true,"replaceServices":false,"reset":false,"takeOver":false}
+pl -s Workspace --replace-local --export-all-properties --quiet-timings --src-dir src
+  pull {"exportAllProperties":true,"opensStudio":true,"replaceLocal":true,"services":["Workspace"],"srcDir":"src"}
+ps ROOT/src/Workspace/Spawner.server.luau --no-check --yes
+  push (approved) {"allowProtectedWrites":true,"changedPaths":["<root>/src/Workspace/Spawner.server.luau"],"deferToLiveSync":false,"destructive":false,"disableServiceReader":false,"exactTargetIds":false,"opensStudio":true,"overridePackages":false,"replaceStudio":false,"reviewReport":true,"slowImport":false,"srcDir":"src","upsertInstancesOnly":false,"verify":false,"verifySources":false,"yes":true}
+ps --verify ROOT/src/Workspace/Spawner.server.luau
+  push (approved) {"allowProtectedWrites":true,"changedPaths":["<root>/src/Workspace/Spawner.server.luau"],"deferToLiveSync":false,"destructive":false,"disableServiceReader":false,"exactTargetIds":false,"opensStudio":true,"overridePackages":false,"replaceStudio":false,"reviewReport":true,"slowImport":false,"srcDir":"src","upsertInstancesOnly":false,"verify":true,"verifySources":false,"yes":true}
+ps --no-review --link-cache-dir ROOT/cache --override-packages -s Workspace
+  push {"allowProtectedWrites":false,"changedPaths":["<root>/instances/Workspace.renium"],"deferToLiveSync":false,"destructive":false,"disableServiceReader":false,"exactTargetIds":false,"linkCacheDir":"<root>/cache","opensStudio":true,"overridePackages":true,"replaceStudio":false,"reviewReport":true,"services":["Workspace"],"slowImport":false,"srcDir":"src","upsertInstancesOnly":false,"verify":false,"verifySources":false,"yes":false}
+ps -i spawner -t Source -u --slow-import --verify-sources
+  cap {"opensStudio":true}
+  push (approved) {"allowProtectedWrites":true,"changedPaths":["<root>/instances/Workspace.renium"],"confirmImportOptions":true,"deferToLiveSync":false,"destructive":false,"disableServiceReader":false,"exactTargetIds":false,"opensStudio":true,"overridePackages":false,"replaceStudio":false,"reviewReport":true,"slowImport":true,"srcDir":"src","targetProperties":["Source"],"targetSettingsIds":["spawner"],"upsertInstancesOnly":true,"verify":false,"verifySources":true,"yes":false}
+ps --replace-studio --yes
+  push (approved) {"allowProtectedWrites":true,"deferToLiveSync":false,"destructive":true,"disableServiceReader":false,"exactTargetIds":false,"opensStudio":true,"overridePackages":false,"replaceStudio":true,"reviewReport":true,"slowImport":false,"srcDir":"src","upsertInstancesOnly":false,"verify":false,"verifySources":false,"yes":true}
+del Workspace Lobby.Door --no-review
+  remove {"className":"Part","editor":true,"overridePackages":false,"pathOrdinals":[1,1,1],"pathSegments":["Workspace","Lobby","Door"],"reviewReport":true,"service":"Workspace","settingsId":"door","srcDir":"src","yes":false}
+del Workspace -i door --yes --override-packages -c Part
+  remove (approved) {"className":"Part","editor":true,"overridePackages":true,"pathOrdinals":[1,1,1],"pathSegments":["Workspace","Lobby","Door"],"reviewReport":true,"service":"Workspace","settingsId":"door","srcDir":"src","yes":true}
+rev --list
+pd Workspace.Lobby
+  package-desync {"target":"Workspace.Lobby","timeout":120.0}
+pu Workspace.Lobby
+  package-update {"target":"Workspace.Lobby","timeout":120.0}
+pp Workspace.Lobby
+  package-publish {"target":"Workspace.Lobby","timeout":120.0}
+prop Workspace.Lobby.Door -n Transparency -j 0.5 --yes
+  set-property (approved) {"className":"Part","editor":true,"overridePackages":false,"pathOrdinals":[1,1,1],"pathSegments":["Workspace","Lobby","Door"],"property":"Transparency","reviewReport":true,"scope":"property","service":"Workspace","settingsId":"door","srcDir":"src","value":0.5,"yes":true}
+prop Workspace.Lobby.Door -S attribute -n Price -j 5 --yes
+  set-property (approved) {"className":"Part","editor":true,"overridePackages":false,"pathOrdinals":[1,1,1],"pathSegments":["Workspace","Lobby","Door"],"property":"Price","reviewReport":true,"scope":"attribute","service":"Workspace","settingsId":"door","srcDir":"src","value":5,"yes":true}
+me ROOT/src/Workspace/Spawner.server.luau spawn swap
+  multi-edit {"edits":[{"newString":"swap","oldString":"spawn","replaceAll":false}],"filePath":"Workspace.Spawner"}
+ro --no-wait
+  studio-open (approved) {"check":false}
+ro --check
+  studio-open {"check":true}
+save --pid 4242 --note 'for v2'
+  studio-save (approved) {"note":"for v2","pid":4242}
+save
+  studio-save (approved) {}
+sx --save
+  studio-close (approved) {"localAction":"saveAndClose"}
+sx --terminate --pid 4242
+  studio-close (approved) {"localAction":"terminate","pid":4242}
+cs --wait 0.1
+  studios {}
+  studios {}
+collab start --local --name Ann --root ROOT
+  collab-start {"name":"Ann","root":"<root>","tunnel":false}
+collab start --relay wss://x.example --root ROOT
+  collab-start {"relay":"wss://x.example","root":"<root>","tunnel":true}
+collab join renium://x --name Bo --root ROOT
+  collab-join {"invite":"renium://x","name":"Bo","root":"<root>"}
+collab status
+  collab-status {"root":"<root>"}
+collab stop
+  collab-stop {"root":"<root>"}
+collab invite
+  collab-status {"root":"<root>"}
+terrain --area 0,0,10,10
+  ! Workspace.Terrain is empty in the saved place. `rbx terrain WORLD.luau` builds a world (`rbx terrain --help` shows such a file); a map of parts is judged by `rbx sc --look-at Workspace`
+rv
+  review-apply {"decision":"apply","studioDecision":true}
+publish --dry-run
+  studio-status {"all":false}
+  live-status {"compact":true,"filesOnly":true,"manageFiles":true}
+  place-publish {"allowPending":false,"dryRun":true}
+oc analytics metrics --field metric=DailyActiveUsers --field granularity=OneDay --compact --nonzero --summary --anonymous --universe 1 --place-id 2
+  roblox ["POST","https://apis.roblox.com/analytics-query-api/v1/universes/1/metrics",{"body":{"granularity":"OneDay","metric":"DailyActiveUsers"}}]
+oc universe migrate 2 --preview --anonymous --universe 1 --place-id 2
+  roblox ["GET","https://apis.roblox.com/server-management/v1/universes/1/restarts:forecast",{}]
+ip ROOT/add --destination src/ReplicatedStorage/Shared --push
+  push (approved) {"allowProtectedWrites":true,"changedPaths":["<root>/src/ReplicatedStorage/Shared/Added.luau"],"deferToLiveSync":false,"destructive":false,"disableServiceReader":false,"exactTargetIds":false,"overridePackages":false,"replaceStudio":false,"reviewReport":true,"slowImport":false,"srcDir":"src","upsertInstancesOnly":false,"verify":false,"verifySources":false,"yes":true}
+publish --open-cloud --dry-run --wait-live 3
+  ! Publishing requires a universe ID; configure the experience or pass --universe ID
+turn
+  turn {"action":"show"}
+turn lamps -x
+  turn {"action":"show"}
+  turn {"action":"end","name":"lamps"}
+mv Workspace.Spawner ServerScriptService --push
+  luau {"changesPlace":true,"code":"local lost = {} local function at(target, optional, anywhere) local names, ordin","edit":true,"given":[[[["Workspace","Spawner"],[1,1],"spawner"],[["ServerScriptService"],[1],"sss"]],[],[],[[1,2]],[],[]],"timeout":600}
+  push (approved) {"allowProtectedWrites":true,"changedPaths":["<root>/instances/ServerScriptService.renium","<root>/src/ServerScriptService/Spawner.server.luau"],"deferToLiveSync":false,"destructive":false,"disableServiceReader":false,"editedValues":[{"ids":["spawner"],"names":["Parent"]}],"exactTargetIds":true,"overridePackages":false,"replaceStudio":false,"reviewReport":true,"slowImport":false,"srcDir":"src","targetSettingsIds":["spawner"],"upsertInstancesOnly":false,"verify":false,"verifySources":true,"yes":true}
+rn Workspace.Cafe Bar --push
+  ! Workspace.Cafe is not in Workspace. `rbx pl -s Workspace` pulls what only Studio has
+oc data entries Coins -l 30 --filter 'id.startsWith("g")' --scope vip --cursor abc --all --anonymous --universe 1 --place-id 2
+  roblox ["GET","https://apis.roblox.com/cloud/v2/universes/1/data-stores/Coins/scopes/vip/entries?filter=id.startsWith%28%22g%22%29&maxPageSize=30&pageToken=abc",{}]
+oc data stores --pages 2 --anonymous --universe 1 --place-id 2
+  roblox ["GET","https://apis.roblox.com/cloud/v2/universes/1/data-stores?maxPageSize=100",{}]
+oc data get Coins 5 --select a.b --raw --anonymous --universe 1 --place-id 2
+oc data get Coins 5 6 --sum '*' --group-by 1,2 --anonymous --universe 1 --place-id 2
+oc data update Coins 5 {"a":1} --if-match e1 --query validateOnly=true --anonymous --universe 1 --place-id 2
+  roblox ["PATCH","https://apis.roblox.com/cloud/v2/universes/1/data-stores/Coins/entries/5?validateOnly=true",{"body":{"value":{"a":1}},"ifMatch":"e1"}]
+oc data create Coins 5 7 -o ROOT/answer.json --anonymous --universe 1 --place-id 2
+  roblox ["POST","https://apis.roblox.com/cloud/v2/universes/1/data-stores/Coins/entries?id=5",{"body":{"value":7}}]
+oc ordered create Top 5 10 --anonymous --universe 1 --place-id 2
+  roblox ["POST","https://apis.roblox.com/cloud/v2/universes/1/ordered-data-stores/Top/scopes/global/entries?id=5",{"body":{"value":10}}]
+oc memory queue-add Jobs {"a":1} --anonymous --universe 1 --place-id 2
+  roblox ["POST","https://apis.roblox.com/cloud/v2/universes/1/memory-store/queues/Jobs/items",{"body":{"data":{"a":1}}}]
+oc secret list --anonymous --universe 1 --place-id 2
+  roblox ["GET","https://apis.roblox.com/cloud/v2/universes/1/secrets?limit=100",{}]
+oc notification send 156 msg-1 --anonymous --universe 1 --place-id 2
+  roblox ["POST","https://apis.roblox.com/cloud/v2/users/156/notifications",{"body":{"payload":{"messageId":"msg-1"},"source":{"universe":"universes/1"}}}]
+oc advertising universes --anonymous --universe 1 --place-id 2
+  roblox ["GET","https://apis.roblox.com/ads-management/v1/advertisable-universes",{}]
+oc avatar thumbnail 156 --wait --wait-timeout 1 --anonymous --universe 1 --place-id 2
+  roblox ["GET","https://apis.roblox.com/cloud/v2/users/156:generateThumbnail",{}]
+oc badge create --form name=Won --file files=ROOT/icon.png --content-type image/png --anonymous --universe 1 --place-id 2
+  roblox ["POST","https://apis.roblox.com/legacy-badges/v1/universes/1/badges",{"contentType":"image/png","files":{"files":"<root>/icon.png"},"form":{"name":"Won"}}]
+oc experiment get exp-1 --anonymous --universe 1 --place-id 2
+  roblox ["GET","https://apis.roblox.com/creator-configs-public-api/v1/experimentation/universes/1/experiments/exp-1",{}]
+oc event list --anonymous --universe 1 --place-id 2
+  roblox ["GET","https://apis.roblox.com/virtual-events/v3/universes/1/game-events",{}]
+oc ai speech Hello --anonymous --universe 1 --place-id 2
+  roblox ["POST","https://apis.roblox.com/cloud/v2/universes/1:generateSpeechAsset",{"body":{"text":"Hello"}}]
+oc matchmaking status --anonymous --universe 1 --place-id 2
+  roblox ["GET","https://apis.roblox.com/matchmaking-api/v1/client-status",{}]
+oc thumbnail list --anonymous --universe 1 --place-id 2
+  roblox ["GET","https://apis.roblox.com/thumbnail-personalization-api/v1/universes/1/thumbnails?limit=100",{}]
+oc user get 156 --anonymous --universe 1 --place-id 2
+  roblox ["GET","https://apis.roblox.com/cloud/v2/users/156",{}]
+oc group get 7 --anonymous --universe 1 --place-id 2
+  roblox ["GET","https://apis.roblox.com/cloud/v2/groups/7",{}]
+oc localization badge-icons 9 --anonymous --universe 1 --place-id 2
+  roblox ["GET","https://apis.roblox.com/legacy-game-internationalization/v1/badges/9/icons",{}]
+oc interaction follow 156 1 --anonymous --universe 1 --place-id 2
+  roblox ["POST","https://apis.roblox.com/legacy-followings/v1/users/156/universes/1",{}]
+oc team list 1 --anonymous --universe 1 --place-id 2
+  roblox ["GET","https://apis.roblox.com/legacy-develop/v1/universes/multiget/teamcreate?ids=1",{}]
+oc asset deliver 42 --anonymous --universe 1 --place-id 2
+  roblox ["GET","https://apis.roblox.com/asset-delivery-api/v1/assetId/42",{}]
+oc creator-store get 42 --anonymous --universe 1 --place-id 2
+  roblox ["GET","https://apis.roblox.com/cloud/v2/creator-store-products/42",{}]
+oc config get InExperienceConfig --anonymous --universe 1 --place-id 2
+  roblox ["GET","https://apis.roblox.com/creator-configs-public-api/v1/configs/universes/1/repositories/InExperienceConfig",{}]
+oc luau run 'return 1' --anonymous --universe 1 --place-id 2
+  roblox ["POST","https://apis.roblox.com/cloud/v2/universes/1/places/2/luau-execution-session-tasks",{"body":{"script":"return 1"}}]
+oc pass list --anonymous --universe 1 --place-id 2
+  roblox ["GET","https://apis.roblox.com/game-passes/v1/universes/1/game-passes/creator",{}]
+oc universe --anonymous --universe 1 --place-id 2
+  roblox ["GET","https://apis.roblox.com/cloud/v2/universes/1",{}]
+oc place --anonymous --universe 1 --place-id 2
+  roblox ["GET","https://apis.roblox.com/cloud/v2/universes/1/places/2",{}]
+oc restriction list --anonymous --universe 1 --place-id 2
+  roblox ["GET","https://apis.roblox.com/cloud/v2/universes/1/user-restrictions",{}]
+oc product create Sword --price 10 --description Sharp --image ROOT/icon.png --for-sale --regional-pricing --managed-pricing --anonymous --universe 1 --place-id 2
+  roblox ["POST","https://apis.roblox.com/developer-products/v2/universes/1/developer-products",{"files":{"imageFile":"<root>/icon.png"},"form":{"description":"Sharp","isForSale":true,"isManagedPricingEnabled":true,"isRegionalPricingEnabled":true,"name":"Sword","price":10}}]
+oc product update 8 --name Blade --store-page=false --for-sale=false --anonymous --universe 1 --place-id 2
+  roblox ["PATCH","https://apis.roblox.com/developer-products/v2/universes/1/developer-products/8",{"form":{"isForSale":false,"name":"Blade","storePageEnabled":false}}]
+  roblox ["GET","https://apis.roblox.com/developer-products/v2/universes/1/developer-products/8/creator",{}]
+oc server list --active --anonymous --universe 1 --place-id 2
+  roblox ["GET","https://apis.roblox.com/server-management/v1/universes/1/places/2/versions/-/game-servers?MaxPageSize=100",{}]
+oc server logs 3 --active --grep boom --severity error,warning --anonymous --universe 1 --place-id 2
+  roblox ["GET","https://apis.roblox.com/server-management/v1/universes/1/places/2/versions/3/game-servers?Filter=status+%3D%3D+%22active%22&MaxPageSize=100",{}]
+oc server forecast --anonymous --universe 1 --place-id 2
+  roblox ["GET","https://apis.roblox.com/server-management/v1/universes/1/restarts:forecast",{}]
+oc request post /cloud/v2/users/{id}/x --param id=5 --query a=b --field c.d=1 --header x-a=b --if-none-match e2 --anonymous --universe 1 --place-id 2
+  roblox ["POST","https://apis.roblox.com/cloud/v2/users/5/x?a=b",{"body":{"c.d":1},"headers":{"x-a":"b"},"ifNoneMatch":"e2"}]
+oc request post /x --json-part j={"a":1} --form f=g --file h=ROOT/icon.png --anonymous --universe 1 --place-id 2
+  roblox ["POST","https://apis.roblox.com/x",{"files":{"h":"<root>/icon.png"},"form":{"f":"g"},"jsonParts":{"j":{"a":1}}}]
+oc request post /x --url-field u=v --anonymous --universe 1 --place-id 2
+  roblox ["POST","https://apis.roblox.com/x",{"urlEncoded":{"u":"v"}}]
+oc request post /x --body-file ROOT/icon.png --content-type image/png --anonymous --universe 1 --place-id 2
+  roblox ["POST","https://apis.roblox.com/x",{"contentType":"image/png","rawFile":"<root>/icon.png"}]
+oc request post /x --json ROOT/body.json --anonymous --universe 1 --place-id 2
+  roblox ["POST","https://apis.roblox.com/x",{"body":{"a":1}}]
+oc batch --json ROOT/batch.json --anonymous --universe 1 --place-id 2
+  roblox ["GET","https://apis.roblox.com/cloud/v2/users/1",{}]
+  roblox ["DELETE","https://apis.roblox.com/y",{}]
+oc image-upload ROOT/icon.png --user 5 --name Icon --description Nice --wait-seconds 1 --anonymous --universe 1 --place-id 2
+  ! Image upload requires API key or OAuth authentication
+oc image-upload ROOT/icon.png --group 7 --anonymous --universe 1 --place-id 2
+  ! Image upload requires API key or OAuth authentication
+oc fetch -o ROOT/got.rbxl --version 3 --anonymous --universe 1 --place-id 2
+  ! cloud fetch requires an API key
+oc fetch -r ROOT/new --anonymous --universe 1 --place-id 2
+  ! cloud fetch requires an API key
+oc secret list --key-env RENIUM_TEST_UNSET --universe 1
+  ! No Open Cloud API key: RENIUM_TEST_UNSET is not set
+oc secret list --oauth-env RENIUM_TEST_UNSET --universe 1
+  ! RENIUM_TEST_UNSET is not set in this process environment
+as --shot ROOT/found.png "sword"
+  roblox ["GET","https://apis.roblox.com/toolbox-service/v2/assets:search?searchCategoryType=Model&query=%22sword%22&maxPageSize=5",{}]
+tool generate_mesh --about
+  studio-tool {}
+gm --image-asset-id 5 'a box'
+  generate-model {"imageAssetId":5,"name":"GeneratedModel","parentPath":"Workspace","prompt":"a box"}
+sc --states 'dark=workspace.Lamp.Enabled = false' --states 'light=workspace.Lamp.Enabled = true'
+  luau {"client":false,"code":"workspace.Lamp.Enabled = false"}
+  shot {"client":false,"noSettle":false,"still":true,"studio":false,"view":{"clear":false,"fov":null,"from":null,"level":null,"lit":false,"lookAt":null,"noUi":false,"play":[]}}
+sc --look-at Workspace.Lobby --play 507766388
+  shot {"client":false,"noSettle":false,"still":false,"studio":false,"view":{"clear":false,"fov":null,"from":null,"level":null,"lit":false,"lookAt":"Workspace.Lobby","noUi":false,"play":["507766388"]}}
+iu --manifest ROOT/uploads.json --verify --journal ROOT/journal.json
+iu --manifest ROOT/uploads.json --resubmit --key-env RENIUM_TEST_UNSET --oauth-env RENIUM_TEST_UNSET
+  image-upload {"batch":{"details":false,"files":[{"assetId":null,"assetType":"Image","description":"","groupId":null,"name":"A","sha256":"4c4b6a3be1314ab86138bef4314dde022e600960d8689a2c8f8631802d20dab6","source":"icon.png","userId":1}],"journal":"<root>/.renium/uploads.json","moderationWait":null,"resubmit":true,"verify":false},"description":"","keyEnv":"RENIUM_TEST_UNSET","oauthEnv":"RENIUM_TEST_UNSET","waitSeconds":30.0}
+iu --clean

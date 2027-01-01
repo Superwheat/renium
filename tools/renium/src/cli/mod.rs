@@ -11,6 +11,8 @@ use serde::Deserialize;
 
 pub(crate) mod args;
 pub(crate) mod config;
+#[cfg(test)]
+mod covered;
 pub(crate) mod dispatch;
 mod examples;
 pub(crate) mod guides;

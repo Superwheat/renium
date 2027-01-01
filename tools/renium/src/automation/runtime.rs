@@ -9367,12 +9367,16 @@ mod tests {
         let (began, asked) = std::sync::mpsc::channel();
         let (release, others_answered) = std::sync::mpsc::channel::<()>();
         let mut slow_side = Some((began, others_answered));
-        for (window, place) in [("slow-a", 31), ("fast-b", 32)] {
-            let peer = connect(&bridge, 0, edit_info(window, place));
-            let slow_side = slow_side.take();
+        type Slow = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+        let serve = |peer, window: &'static str, slow_side: Option<Slow>| {
             std::thread::spawn(move || {
                 let mut peer =
                     WebSocket::from_raw_socket(peer, tungstenite::protocol::Role::Client, None);
+                let answer = |request: &Value| {
+                    let answer = json!({ "id": request["id"], "ok": true,
+                        "result": { "ok": true, "window": window, "output": [], "messages": [] } });
+                    Message::Text(answer.to_string().into())
+                };
                 while let Ok(message) = peer.read() {
                     let Message::Text(text) = message else {
                         continue;
@@ -9381,16 +9385,19 @@ mod tests {
                     if let Some((began, others_answered)) = &slow_side
                         && request["method"] == "multiEdit"
                     {
+                        let limit = Duration::from_secs(20);
                         began.send(()).unwrap();
-                        let _ = others_answered.recv_timeout(Duration::from_secs(20));
+                        let _ = others_answered.recv_timeout(limit);
                     }
-                    let answer = json!({ "id": request["id"], "ok": true,
-                        "result": { "ok": true, "window": window, "output": [], "messages": [] } });
-                    if peer.send(Message::Text(answer.to_string().into())).is_err() {
+                    if peer.send(answer(&request)).is_err() {
                         break;
                     }
                 }
             });
+        };
+        for (window, place) in [("slow-a", 31), ("fast-b", 32)] {
+            let peer = connect(&bridge, 0, edit_info(window, place));
+            serve(peer, window, slow_side.take());
             let bound = automation_parse_response_with_lease(
                 &signed_fixture_request(
                     &state,
@@ -9449,15 +9456,18 @@ mod tests {
             })
         };
         asked.recv_timeout(Duration::from_secs(20)).unwrap();
-        for (id, operation) in [
-            (941, op::STUDIO_STATUS),
-            (942, op::CONSOLE),
-            (943, op::JOB_STATUS),
+        // The slow request holds one of the connections that a Studio has.
+        serve(connect(&bridge, 1, edit_info("slow-a", 31)), "slow-a", None);
+        for (id, operation, studio) in [
+            (941, op::STUDIO_STATUS, b),
+            (942, op::CONSOLE, b),
+            (943, op::JOB_STATUS, b),
+            (944, op::JOB_STATUS, a),
         ] {
             let reply = automation_parse_response_with_lease(
                 &signed_fixture_request(
                     &state,
-                    json!({ "v": 1, "id": id, "op": operation, "cx": b, "p": {} }),
+                    json!({ "v": 1, "id": id, "op": operation, "cx": studio, "p": {} }),
                 ),
                 &state,
                 &bridge,
@@ -9465,11 +9475,13 @@ mod tests {
                 None,
             );
             if operation == op::JOB_STATUS {
-                assert_eq!(reply.r.unwrap()["window"], "fast-b");
+                let window = if id == 943 { "fast-b" } else { "slow-a" };
+                let told = serde_json::to_value(&reply).unwrap();
+                assert_eq!(told["r"]["window"], window, "{told}");
             }
             assert!(
                 !slow.is_finished(),
-                "op {operation} on the other Studio waited behind Studio A's request"
+                "op {operation} ({id}) waited behind Studio A's request"
             );
         }
         release.send(()).unwrap();

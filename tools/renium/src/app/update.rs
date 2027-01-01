@@ -3005,6 +3005,51 @@ mod result_tests {
     use super::*;
 
     #[test]
+    fn an_editor_that_has_to_restart_first_is_told_from_one_that_fails() {
+        let restart = "Error: Please restart VS Code before reinstalling Renium.";
+        assert!(editor_requires_restart(restart));
+        assert!(!editor_requires_restart(
+            "Error: EACCES, restart as administrator"
+        ));
+        assert!(!editor_requires_restart(
+            "Extension 'renium.vsix' was installed."
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn what_plays_sounds_and_counts_frames_ends_before_its_folder_is_replaced() {
+        use std::os::windows::process::CommandExt;
+
+        let root = crate::tests::support::temp_dir("workers-under");
+        let program = root.join("rbx.exe");
+        fs::copy(r"C:\Windows\System32\cmd.exe", &program).unwrap();
+        let start = |command: &str| {
+            std::process::Command::new(&program)
+                .arg(command)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(0x0800_0000)
+                .spawn()
+                .unwrap()
+        };
+        let mut workers = ["fps-worker", "audio-global-worker"].map(start);
+        let mut server = start("mcp");
+        stop_audio_and_fps_workers_under(&root.join("other"));
+        for worker in &mut workers {
+            assert!(worker.try_wait().unwrap().is_none());
+        }
+        stop_audio_and_fps_workers_under(&root);
+        for worker in &mut workers {
+            worker.wait().unwrap();
+        }
+        assert!(server.try_wait().unwrap().is_none());
+        server.kill().unwrap();
+        server.wait().unwrap();
+    }
+
+    #[test]
     fn a_tool_managers_program_is_known_wherever_its_folder_lies() {
         let root = crate::tests::support::temp_dir("tool-managers");
         let program = |home: &str, folder: &str| root.join(home).join(folder).join("renium");

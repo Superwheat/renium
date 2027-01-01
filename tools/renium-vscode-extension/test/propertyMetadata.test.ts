@@ -38,3 +38,19 @@ test("defaults come from the bundled database, read once until it is replaced", 
     assert.equal(reads.length, expected * 2);
   }
 });
+
+test("A script's switch is one row named Enabled, however its store spells it", () => {
+  const loader = Module as unknown as { _load(request: string, parent: NodeModule | null, isMain: boolean): unknown };
+  const original = loader._load;
+  loader._load = (request, parent, isMain) => request === "vscode" ? {} : original.call(loader, request, parent, isMain);
+  let properties: typeof import("../src/explorerProperties");
+  try {
+    properties = require("../src/explorerProperties");
+  } finally {
+    loader._load = original;
+  }
+  for (const [stored, on] of [[{ Disabled: true }, false], [{ Disabled: false }, true], [{ Enabled: false }, false]] as const) {
+    const rows = properties.propertyRowsForNode({ className: "Script", properties: stored } as never);
+    assert.deepEqual(rows.filter(row => /^(Enabled|Disabled)$/.test(row.name)).map(row => [row.name, row.value]), [["Enabled", on]], JSON.stringify(stored));
+  }
+});

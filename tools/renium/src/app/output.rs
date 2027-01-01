@@ -59,47 +59,26 @@ pub(crate) fn record_plugin_watchdog_incident(entry: &Value) {
     if let Some(path) = plugin_watchdog_log_path() {
         append_watchdog_jsonl(&path, entry);
     }
-    let kind = entry
-        .get("incident")
-        .and_then(|inc| inc.get("kind"))
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    let source = entry
-        .get("incident")
-        .and_then(|inc| inc.get("source"))
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    let phase = entry
-        .get("incident")
-        .and_then(|inc| inc.get("phase"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let elapsed_ms = entry
-        .get("incident")
-        .and_then(|inc| inc.get("elapsedMs"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let max_slice_ms = entry
-        .get("incident")
-        .and_then(|inc| inc.get("maxSliceMs"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let error = entry
-        .get("incident")
-        .and_then(|inc| inc.get("error"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    log_global(1, format_args!("{}", watchdog_line(&entry["incident"])));
+}
+
+fn watchdog_line(incident: &Value) -> String {
+    let text = |name: &str| incident[name].as_str();
+    let ms = |name: &str| incident[name].as_u64().unwrap_or(0);
+    let kind = text("kind").unwrap_or("unknown");
     // All that is known of a stall is what was open while it lasted.
     let named = match kind {
         "heartbeat_stall" => "open",
         _ => "source",
     };
-    log_global(
-        1,
-        format_args!(
-            "[renium-watchdog] kind={kind} {named}={source} phase={phase} elapsedMs={elapsed_ms} maxSliceMs={max_slice_ms} error={error}"
-        ),
-    );
+    format!(
+        "[renium-watchdog] kind={kind} {named}={} phase={} elapsedMs={} maxSliceMs={} error={}",
+        text("source").unwrap_or("unknown"),
+        text("phase").unwrap_or(""),
+        ms("elapsedMs"),
+        ms("maxSliceMs"),
+        text("error").unwrap_or("")
+    )
 }
 
 pub(crate) fn open_daemon_log() {
@@ -1442,6 +1421,32 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_stall_names_what_was_open_and_not_a_culprit() {
+        let line = |kind: &str| {
+            watchdog_line(&json!({"kind": kind, "source": "request:play", "elapsedMs": 1200}))
+        };
+        assert!(line("heartbeat_stall").contains(" open=request:play "));
+        assert!(line("slow_slice").contains(" source=request:play "));
+        assert!(line("slow_slice").contains(" elapsedMs=1200 "));
+    }
+
+    #[test]
+    fn a_full_log_goes_aside_once() {
+        let root = crate::tests::support::temp_dir("log-aside");
+        let (log, aside) = (root.join("daemon.log"), root.join("daemon.log.1"));
+        std::fs::write(&log, "new").unwrap();
+        rotate_if_large(&log);
+        assert!(!aside.exists());
+        let file = std::fs::File::options().write(true).open(&log).unwrap();
+        file.set_len(LOG_FILE_LIMIT + 1).unwrap();
+        drop(file);
+        std::fs::write(&aside, "old").unwrap();
+        rotate_if_large(&log);
+        assert!(!log.exists());
+        assert_eq!(aside.metadata().unwrap().len(), LOG_FILE_LIMIT + 1);
+    }
 
     #[test]
     fn a_terminal_is_sent_no_control_characters_from_project_data() {

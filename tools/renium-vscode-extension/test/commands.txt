@@ -1,0 +1,259 @@
+renium.studioAudio
+  choose Renium: Studio Audio: All Studio Windows, Selected Window
+renium.openMenu
+  choose Renium: Sync, $(cloud-download) Pull from Studio, $(cloud-upload) Push to Studio, $(broadcast) Start Live Sync, $(history) Enable Sync on Save, Collaboration, $(broadcast) Collaborate, Project, $(list-tree) Places..., $(git-branch) Git, $(package) Packages & Links..., $(save) Build & Export..., Tools, $(radio-tower) Studio Tools..., $(tools) Settings & Diagnostics..., $(versions) Check for Updates
+renium.collab.start
+  choose Start Collaboration: $(globe) Direct tunnel, $(server) Relay, $(home) This machine only
+renium.collab.join
+  ask Join Collaboration
+renium.collab.copyInvite
+  say No collaboration session is running.
+renium.collab.stop
+  say No collaboration session is running.
+renium.collab.menu
+  choose Renium Collaboration: $(broadcast) Start Collaboration, $(plug) Join Collaboration
+renium.installStudioPlugin
+  rbx setup
+  say Studio plugin installed. Restart Roblox Studio to load it.
+renium.retryPendingEditorChanges
+  say No editor changes are pending.
+renium.discardPendingEditorChanges
+  say No editor changes are pending.
+renium.projectTools
+  choose Renium: Settings & Diagnostics: Project, $(check) Diagnose Project, $(json) Open Project Configuration, Help, $(book) Show CLI Documentation, $(output) Show Output
+renium.projectDoctor
+  rbx doctor --root PROJECT
+renium.projectBuild
+  rbx build --project PROJECT/renium.project.jsonc --sourcemap
+renium.placePublish
+  choose Publish Place: Studio (default), Open Cloud
+renium.projectConfig
+  show PROJECT/renium.project.jsonc
+renium.followConsole
+  background process starts
+  studio console {"limit":200,"sinceSeq":0,"fromOldest":false}
+renium.checkUpdates
+  rbx --output-mode json update check
+  say Could not check for Renium updates. The release manifest signature could not be verified.
+renium.repairInstallation
+  rbx setup --repair
+renium.uninstallStudioPlugin
+  say Remove the Renium Studio plugin? [Uninstall]
+renium.openExplorer
+  run workbench.view.extension.reniumContainer
+renium.managePlaces
+  choose Renium: Places: $(add) Add Connected Place
+renium.pullFromStudio
+  studio pull {"services":["ALL SERVICES"],"bridgeWaitSeconds":8,"bridgePorts":"8781,8782","destructive":true}
+  run renium.fileExplorer.refreshServices ["ALL SERVICES"]
+  say Pull from Studio completed.
+renium.pushToStudio
+  studio push {"bridgeWaitSeconds":8,"bridgePorts":"8781,8782","changedPaths":[],"targetSettingsIds":[],"targetProperties":[],"verifySources":false,"upsertInstancesOnly":false,"overridePackages":false,"destructive":true}
+  say Push to Studio completed.
+renium.exportGameFile
+  choose Export Game File: rbxl, rbxlx
+renium.syncWallyPackages
+  say No wally.toml was found at the project root. [Create starter wally.toml, Cancel]
+  say Wally package sync cancelled because no wally.toml was found.
+renium.link.apply
+  say No link manifest found at PROJECT/renium-link.json. Use "Add Link" first.
+  run renium.fileExplorer.refresh
+renium.link.add
+  choose Renium Link: source type: Local file, Local folder, Git repository, Wally package
+renium.link.status
+  say No links exist yet. Use "Add Link" to create one.
+renium.link.break
+  say Open or select a linked file first.
+renium.link.revealSource
+  say Open or select a linked file first.
+renium.link.addFromFile
+  say Right-click a script under src/ to link it.
+renium.packages.refresh
+  run renium.properties.clearPackageNode
+renium.packages.viewUses
+  say Select a package to view uses.
+renium.packages.delete
+  say Select a package to delete.
+renium.startLiveSync
+  background process starts
+  studio liveStatus {"services":"ALL SERVICES","bridgeWaitSeconds":8,"bridgePorts":"8781,8782","contextBound":true}
+  set editorLiveSyncEnabled=true
+  studio liveStart {"services":"ALL SERVICES","bridgeWaitSeconds":8,"bridgePorts":"8781,8782","contextBound":true,"manageFiles":true,"pullChanges":true,"filesPaused":true,"resetFilesPaused":true,"replaceServices":true,"initialSyncMode":"reconcile","initialConflictPreference":"none"}
+  studio liveStop {"services":"ALL SERVICES","bridgeWaitSeconds":8,"bridgePorts":"8781,8782","contextBound":true,"manageFiles":true,"pullChanges":true,"filesPaused":false,"resetFilesPaused":false,"replaceServices":false,"initialSyncMode":"reconcile","initialConflictPreference":"none"}
+  say Studio change state did not return a plugin result.
+renium.stopLiveSync
+  say Live sync is not running.
+renium.serve
+  background process starts
+  say Serve started. Studio can now connect (ports 8781,8782).
+renium.stopServe
+  background process stops
+  say Serve stopped.
+renium.gitSync
+  run workbench.view.extension.reniumContainer
+  run renium.fileExplorer.showGit
+renium.fileExplorer.openScript
+renium.fileExplorer.addInstance
+renium.fileExplorer.deleteInstance
+renium.fileExplorer.desyncPackageLink
+renium.fileExplorer.copyPath
+renium.fileExplorer.showHistory
+renium.fileExplorer.importModel
+  say Select an Explorer node to import into.
+renium.fileExplorer.exportModel
+  say Select an Explorer instance to export.
+renium.openMenu < $(cloud-download) Pull from Studio
+  choose Renium: $(cloud-download) Pull from Studio
+  studio pull {"services":["ALL SERVICES"],"bridgeWaitSeconds":8,"bridgePorts":"8781,8782","destructive":true}
+  run renium.fileExplorer.refreshServices ["ALL SERVICES"]
+  say Pull from Studio completed.
+renium.openMenu < $(cloud-upload) Push to Studio
+  choose Renium: $(cloud-upload) Push to Studio
+  studio push {"bridgeWaitSeconds":8,"bridgePorts":"8781,8782","changedPaths":[],"targetSettingsIds":[],"targetProperties":[],"verifySources":false,"upsertInstancesOnly":false,"overridePackages":false,"destructive":true}
+  say Push to Studio completed.
+renium.openMenu < $(history) Enable Sync on Save
+  choose Renium: $(history) Enable Sync on Save
+  set autoSyncOnSave=true
+  say Auto sync on save enabled.
+renium.openMenu < $(broadcast) Collaborate
+  choose Renium: $(broadcast) Collaborate
+  choose Renium Collaboration: $(broadcast) Start Collaboration, $(plug) Join Collaboration
+renium.openMenu < $(list-tree) Places...
+  choose Renium: $(list-tree) Places...
+  choose Renium: Places: $(add) Add Connected Place
+renium.openMenu < $(git-branch) Git
+  choose Renium: $(git-branch) Git
+  run workbench.view.extension.reniumContainer
+  run renium.fileExplorer.showGit
+renium.openMenu < $(package) Packages & Links...
+  choose Renium: $(package) Packages & Links...
+  choose Renium: Packages & Links: $(package) Sync Wally Packages, $(link) Sync Links, $(add) Add Link...
+renium.openMenu < $(save) Build & Export...
+  choose Renium: $(save) Build & Export...
+  choose Renium: Build & Export: $(package) Build Project, $(cloud-upload) Publish Place..., $(save) Export Place File...
+renium.openMenu < $(radio-tower) Studio Tools...
+  choose Renium: $(radio-tower) Studio Tools...
+  choose Renium: Studio Tools: Studio, $(radio-tower) Start Studio Connection, $(terminal) Follow Studio Console, $(unmute) Studio Audio, Plugin, $(cloud-download) Install or Update Studio Plugin, $(tools) Repair Studio Plugin, $(trash) Uninstall Studio Plugin...
+renium.openMenu < $(tools) Settings & Diagnostics...
+  choose Renium: $(tools) Settings & Diagnostics...
+  choose Renium: Settings & Diagnostics: Project, $(check) Diagnose Project, $(json) Open Project Configuration, Help, $(book) Show CLI Documentation, $(output) Show Output
+renium.openMenu < $(versions) Check for Updates
+  choose Renium: $(versions) Check for Updates
+  rbx --output-mode json update check
+  say Could not check for Renium updates. The release manifest signature could not be verified.
+renium.projectTools < $(check) Diagnose Project
+  choose Renium: Settings & Diagnostics: $(check) Diagnose Project
+  rbx doctor --root PROJECT
+renium.projectTools < $(json) Open Project Configuration
+  choose Renium: Settings & Diagnostics: $(json) Open Project Configuration
+  show PROJECT/renium.project.jsonc
+renium.studioAudio < All Studio Windows
+  choose Renium: Studio Audio: All Studio Windows
+  choose Renium: Studio Audio (all windows): Mute, Restore Audio, Mute While Unfocused, Turn Off Audio Control
+renium.studioAudio < Selected Window
+  choose Renium: Studio Audio: Selected Window
+  choose Renium: Studio Audio (selected window): Mute, Unmute, Mute While Unfocused, Turn Off Audio Control
+renium.exportGameFile < rbxl < HOME/out
+  choose Export Game File: rbxl
+  ask Export Game File
+  rbx bep -r PROJECT -d src -s ALL SERVICES -o HOME/out.rbxl --format rbxl
+  say Exported game file to HOME/out.rbxl.
+renium.exportGameFile < rbxlx < HOME/out.rbxl
+  choose Export Game File: rbxlx
+  ask Export Game File
+  rbx bep -r PROJECT -d src -s ALL SERVICES -o HOME/out.rbxl --format rbxl
+  say Exported game file to HOME/out.rbxl.
+renium.uninstallStudioPlugin < Uninstall
+  say Remove the Renium Studio plugin? [Uninstall]
+  rbx setup --uninstall
+renium.placePublish < Studio (default)
+  choose Publish Place: Studio (default)
+  rbx publish --project PROJECT/renium.project.jsonc --output-mode json --dry-run
+  say Publish preview did not confirm a destination; nothing was published
+renium.placePublish < Open Cloud
+  choose Publish Place: Open Cloud
+  rbx publish --project PROJECT/renium.project.jsonc --output-mode json --open-cloud --dry-run
+  say Publish preview did not confirm a destination; nothing was published
+renium.managePlaces < $(add) Add Connected Place
+  choose Renium: Places: $(add) Add Connected Place
+  studio studios {"all":true,"waitSeconds":8}
+  say No Studio place is connected. Open the place in Studio, then try again.
+renium.link.add < Local file
+  choose Renium Link: source type: Local file
+  ask Renium Link: choose the source file
+renium.link.add < Local folder
+  choose Renium Link: source type: Local folder
+  ask Renium Link: choose the source folder
+renium.link.add < Git repository
+  choose Renium Link: source type: Git repository
+  ask Renium Link: source
+renium.link.add < Git repository < https://github.com/some/body < main < sub
+  choose Renium Link: source type: Git repository
+  ask Renium Link: source
+  ask Renium Link: git ref
+  ask Renium Link: subpath
+  choose Renium Link: target service: ALL SERVICES
+renium.link.add < Wally package
+  choose Renium Link: source type: Wally package
+  ask Renium Link: source
+renium.link.add < Wally package < some/package@1.0.0 < ReplicatedStorage
+  choose Renium Link: source type: Wally package
+  ask Renium Link: source
+  ask Renium Link: version
+  choose Renium Link: target service: ALL SERVICES
+renium.syncWallyPackages < Create starter wally.toml
+  say No wally.toml was found at the project root. [Create starter wally.toml, Cancel]
+  say Created starter wally.toml. Add dependencies, then run Sync Wally Packages again.
+renium.studioAudio < All Studio Windows < Mute
+  choose Renium: Studio Audio: All Studio Windows
+  choose Renium: Studio Audio (all windows): Mute
+  rbx audio mute --global
+  say Studio audio (all windows): mute.
+renium.studioAudio < Selected Window < Turn Off Audio Control
+  choose Renium: Studio Audio: Selected Window
+  choose Renium: Studio Audio (selected window): Turn Off Audio Control
+  studio studioAudio {"action":"off"}
+  say Studio audio (selected window): off.
+renium.link.add < Local file < HOME/project/src/ServerScriptService/Door.server.luau < ReplicatedStorage < Shared.Door < Later
+  choose Renium Link: source type: Local file
+  ask Renium Link: choose the source file
+  choose Renium Link: target service: ReplicatedStorage
+  ask Renium Link: target path
+  rbx --output-mode json link-add -r PROJECT --manifest renium-link.json --source-type local --source src/ServerScriptService/Door.server.luau --service ReplicatedStorage --path ["Shared","Door"]
+  say Link added. Apply it now? [Sync now, Later]
+  run renium.fileExplorer.refresh
+renium.link.add < Git repository < https://github.com/some/body < main < sub < ReplicatedStorage < Shared.Body < Later
+  choose Renium Link: source type: Git repository
+  ask Renium Link: source
+  ask Renium Link: git ref
+  ask Renium Link: subpath
+  choose Renium Link: target service: ReplicatedStorage
+  ask Renium Link: target path
+  rbx --output-mode json link-add -r PROJECT --manifest renium-link.json --source-type git --source https://github.com/some/body --ref main --subpath sub --service ReplicatedStorage --path ["Shared","Body"]
+  say Link added. Apply it now? [Sync now, Later]
+  run renium.fileExplorer.refresh
+renium.link.status
+  say No links exist yet. Use "Add Link" to create one.
+renium.link.apply
+  say No link manifest found at PROJECT/renium-link.json. Use "Add Link" first.
+  run renium.fileExplorer.refresh
+renium.packages.refresh
+  run renium.properties.clearPackageNode
+renium.projectTools < $(output) Show Output
+  choose Renium: Settings & Diagnostics: $(output) Show Output
+renium.openMenu < $(radio-tower) Studio Tools... < $(tools) Repair Studio Plugin
+  choose Renium: $(radio-tower) Studio Tools...
+  choose Renium: Studio Tools: $(tools) Repair Studio Plugin
+  rbx setup --repair
+renium.openMenu < $(save) Build & Export... < $(package) Build Project
+  choose Renium: $(save) Build & Export...
+  choose Renium: Build & Export: $(package) Build Project
+  rbx build --project PROJECT/renium.project.jsonc --sourcemap
+renium.openMenu < $(package) Packages & Links... < $(link) Sync Links
+  choose Renium: $(package) Packages & Links...
+  choose Renium: Packages & Links: $(link) Sync Links
+  say No link manifest found at PROJECT/renium-link.json. Use "Add Link" first.
+  run renium.fileExplorer.refresh
+renium.stopServe
+  background process stops
+  say Serve stopped.

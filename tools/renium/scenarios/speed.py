@@ -39,6 +39,8 @@ PLACE_FILE = HOME / "speed-place.txt"
 RBX = os.environ.get("RENIUM_SPEED_RBX") or os.environ.get("RENIUM_SCENARIO_RBX") or "rbx"
 DAEMON = os.environ.get("RENIUM_SPEED_DAEMON") or "speed"
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+# One of a few milliseconds is told from noise by many.
+QUICK = 40
 PARTS = 500
 SCRIPTS = 200
 SLOWER_RATIO = 1.5
@@ -158,6 +160,20 @@ def offline(run: Run, source: Path, root: Path) -> None:
         expect(bool(stores), "the import wrote no store")
         run.timed("render the biggest store as text", ["vct", f"instances/{stores[-1].name}"], folder, json_mode=False, timeout=600)
         run.timed("write the sourcemap", ["sm", "-o", "sourcemap.json"], folder, timeout=600)
+        run.timed("query a place file", ["q", "place.rbxl", "is:Script Enabled=false"], folder, timeout=600)
+        made = script_file(folder, 1)
+        made.parent.mkdir(parents=True)
+        made.write_text("return 1\n", encoding="utf-8")
+        run.timed("remove an instance, first edit", ["rm", "ServerScriptService", "SpeedRun"], folder, timeout=600)
+        expect(not made.exists(), "the removed script is still there")
+        made.parent.mkdir(parents=True)
+        made.write_text("return 1\n", encoding="utf-8")
+        for name, args in (
+            ("read a script", ["sr", made.relative_to(folder)]),
+            ("show a service", ["tr", "Workspace", "-d", "1"]),
+            ("find a script by name", ["f", "ServerScriptService", "-n", "M001"]),
+        ):
+            run.sample(f"{name}, {QUICK} times", sum(run.rbx(args, folder)[0] for _ in range(QUICK)))
         shutil.rmtree(folder, ignore_errors=True)
 
 

@@ -1,6 +1,7 @@
 use super::*;
 
 mod offline;
+mod shipped;
 pub(crate) mod support;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};

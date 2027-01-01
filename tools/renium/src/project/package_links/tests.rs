@@ -1357,6 +1357,54 @@ fn link_add_unbreaks_matching_target() {
 }
 
 #[test]
+fn a_shared_folder_renamed_in_its_place_is_told_with_what_names_it_anew() {
+    let fixture = shared_fixture("shared-link-renamed");
+    share_public(&fixture, true);
+    let (mut document, public) = SharedFixture::public(&fixture.lobby);
+    document.instances[public].name = "Common".into();
+    document
+        .write_file(&SharedFixture::store(&fixture.lobby))
+        .unwrap();
+    let told = shared_status(&fixture.root).to_string();
+    assert!(
+        told.contains("is not in lobby any more") && told.contains("rbx --place lobby lkp --share"),
+        "{told}"
+    );
+}
+
+#[test]
+fn a_model_moved_over_and_over_keeps_a_proper_rotation() {
+    let (sin, cos) = 0.7f64.sin_cos();
+    let noisy = 0.99998;
+    let saved = json!([
+        1.0,
+        2.0,
+        3.0,
+        cos * noisy,
+        0.0,
+        sin * noisy,
+        0.0,
+        noisy,
+        0.0,
+        -sin * noisy,
+        0.0,
+        cos * noisy
+    ]);
+    let mut place = LinkCFrame::from_json(&saved).unwrap();
+    for _ in 0..50 {
+        place = place.then(LinkCFrame::from_json(&saved).unwrap().inverse());
+        place = place.then(LinkCFrame::from_json(&saved).unwrap());
+    }
+    for axis in 0..3 {
+        let length = (0..3)
+            .map(|row| place.rotation[row][axis].powi(2))
+            .sum::<f64>();
+        assert!((length - 1.0).abs() < 1e-9, "axis {axis}: {length}");
+    }
+    assert!((place.position[0] - 1.0).abs() < 1e-9);
+}
+
+#[test]
 fn shared_link_all_places_creates_missing_roots() {
     let fixture = shared_fixture("shared-link-all-places");
     let status = |experience| {
