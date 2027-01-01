@@ -418,6 +418,46 @@ fn a_check_goes_as_far_as_its_options_say() {
     }
 }
 
+/// A start that would refuse its `--with` is refused by the check before it.
+#[test]
+fn a_check_reads_what_a_start_tries_in_place_of_the_projects_scripts() {
+    let (scratch, game) = project("check-with");
+    let main = "Workspace/Main.server.luau";
+    for (folder, file, text) in [
+        ("laid", main, "print(1)\n"),
+        ("odd", "base/Main.server.luau", "print(1)\n"),
+        ("broken", main, "print(\n"),
+    ] {
+        let file = game.join("try").join(folder).join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+    fs::write(game.join("src").join(main), "print(0)\n").unwrap();
+
+    for (line, wrong) in [
+        ("play -s --with try/laid", ""),
+        ("play -s --with try/odd", "has no place in the project"),
+        ("play -r --with try/none", "try/none"),
+        ("test --until true --with try/broken", "Main.server.luau"),
+    ] {
+        let words = line.split(' ');
+        let told = run(
+            &scratch,
+            &game,
+            &["ck", "--"].into_iter().chain(words).collect::<Vec<_>>(),
+        );
+        let said = format!("{}{}", told.out, told.err).replace('\\', "/");
+        assert_eq!(told.ok, wrong.is_empty(), "{line}: {said}");
+        assert!(said.contains(wrong), "{line}: {said}");
+        if cfg!(unix) {
+            fs::write(game.join("turn.sh"), format!("rbx {line}\n")).unwrap();
+            let told = run(&scratch, &game, &["ck", "--", "bash", "turn.sh"]);
+            assert_eq!(told.ok, wrong.is_empty(), "{line}: {}", told.out);
+            assert!(told.out.contains(wrong), "{line}: {}", told.out);
+        }
+    }
+}
+
 /// Commands that stay or go by a file, by the clock or by a name.
 #[test]
 fn options_about_files_and_times_are_followed() {
