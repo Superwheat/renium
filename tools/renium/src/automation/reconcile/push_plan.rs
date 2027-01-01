@@ -379,6 +379,9 @@ pub(crate) fn empty_folders_apart(
         })
     };
     folders.retain(|folder| is_empty(files, folder) && is_empty(studio, folder));
+    if folders.is_empty() {
+        return Ok(folders);
+    }
     let loaded = config::load_project(None, Some(root))?;
     let mut mapped = config::projection_source_owner_paths(&loaded);
     if loaded.shares_with_rojo() && config::project_requires_temporary_stage(&loaded)? {

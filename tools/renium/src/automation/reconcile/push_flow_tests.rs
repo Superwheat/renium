@@ -5405,6 +5405,14 @@ fn a_push_sends_that_files_of_one_name_went() -> Result<()> {
                 ("T", "LocalScript", Some(1)),
             ],
         ),
+        (
+            [&both[..], &[("T.meta.json", meta), ("T.txt", "x")]].concat(),
+            vec![
+                ("T", "ModuleScript", Some(1)),
+                ("T", "LocalScript", Some(1)),
+                ("T", "StringValue", Some(1)),
+            ],
+        ),
     ];
     for shape in RojoPair::SHAPES {
         for (files, made) in &cases {

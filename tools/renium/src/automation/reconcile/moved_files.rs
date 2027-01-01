@@ -672,7 +672,9 @@ fn follow_as_found(
     if matches!(reach, Reach::Some(_)) {
         stores.note_replaced(&files, &edited)?;
     }
+    let pairing = crate::app::profile::span("moved scripts paired");
     let (mut moves, left, gone) = stores.moved_scripts(&gone, &files, &edited, whole, bridge)?;
+    drop(pairing);
     if whole && reach == Reach::Whole && !stores.away.is_empty() {
         stores.refuse_taken_along(&gone, &changed)?;
     }
@@ -759,8 +761,9 @@ pub(crate) fn with_moved(
         .map(|script| script.file)
         .collect::<Vec<_>>();
     paths.extend(along);
-    let gone = (synced.hashes.keys())
-        .filter(|path| is_source_path(path))
+    let _span = crate::app::profile::span("files gone with the moved looked for");
+    let scripts = synced.hashes.keys().filter(|path| is_source_path(path));
+    let gone = (scripts.collect::<Vec<_>>().into_par_iter())
         .filter(|path| !away.iter().any(|(_, folder)| path.starts_with(folder)))
         .map(|path| root.join(path))
         .filter(|path| {
@@ -771,11 +774,11 @@ pub(crate) fn with_moved(
                     && (!path.exists() || left && !now.contains(&case_folded_path_key(path)))
             })
         })
-        .flat_map(|path| {
+        .flat_map_iter(|path| {
             let now = other_file_form(&path).filter(|now| now.exists());
             std::iter::once(path).chain(now)
         });
-    paths.extend(gone);
+    paths.extend(gone.collect::<Vec<_>>());
     Ok(paths.into_iter().collect())
 }
 
@@ -1672,6 +1675,9 @@ impl Stores<'_> {
     /// the last sync, where each has its file and that of a new one stands
     /// where it was.
     fn note_replaced(&mut self, on_disk: &[PathBuf], edited: &BTreeSet<String>) -> Result<()> {
+        if edited.is_empty() {
+            return Ok(());
+        }
         let mut left = BTreeMap::<String, HashMap<String, Place>>::new();
         let synced = on_disk.iter().filter(|path| self.is_synced(path));
         let places = synced.filter_map(|path| self.folders.place(path));
