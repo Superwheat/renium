@@ -24,6 +24,11 @@ struct Work<'a> {
     files_crossed: bool,
     /// The Live Sync that runs, with the files and Studio as it left them.
     live: Option<(String, ProjectSnapshot, Tree)>,
+    /// Whether Live Sync hears of Studio's edits only what Studio's plugin tells.
+    hears: bool,
+    /// Whether it looks at what is held back beside that too, as it does before an
+    /// edit that it sends.
+    looks: Option<Rng>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -45,6 +50,28 @@ fn holds_code(tree: &Tree, id: &str) -> bool {
     (tree.subtree(id).iter()).any(|id| tree.nodes[id].source.is_some())
 }
 
+/// Whether Studio's plugin tells of what changed in `service` between two trees.
+fn tells([was, now]: [&Tree; 2], service: &str, switches: [bool; 2]) -> bool {
+    let ids = was.nodes.keys().chain(now.nodes.keys());
+    ids.collect::<BTreeSet<_>>().into_iter().any(|id| {
+        let [before, after] = [was, now].map(|tree| {
+            let here = tree.service_of(id) == Some(service);
+            tree.nodes.get(id).filter(|_| here)
+        });
+        let moved = match (before, after) {
+            (Some(before), Some(after)) => {
+                let place = |node: &Node| (node.name.clone(), node.parent.clone());
+                before.source != after.source
+                    || place(before) != place(after)
+                    || before != after && !switches[0]
+            }
+            _ => before != after,
+        };
+        let at = if after.is_some() { now } else { was };
+        moved && (!switches[1] || holds_code(at, id))
+    })
+}
+
 impl<'a> Work<'a> {
     fn of(day: Day<'a>, rng: Rng, switches: [bool; 2]) -> Self {
         Self {
@@ -57,6 +84,8 @@ impl<'a> Work<'a> {
             crossed: false,
             files_crossed: false,
             live: None,
+            hears: false,
+            looks: None,
         }
     }
 
@@ -435,11 +464,18 @@ impl<'a> Work<'a> {
                 .map(|(id, node)| (id.clone(), node.clone()))
                 .collect::<BTreeMap<_, _>>()
         };
-        let services = SERVICES
-            .iter()
-            .filter(|service| of(&studio, service) != of(&there, service));
+        let services = SERVICES.iter().filter(|service| match self.hears {
+            true => tells([&studio, &there], service, self.switches),
+            false => of(&studio, service) != of(&there, service),
+        });
         let services = services.map(|service| service.to_string());
         let services = services.collect::<Vec<_>>();
+        let looks = (self.looks.as_mut()).is_some_and(|rng| rng.below(2) == 0);
+        if looks && services.is_empty() {
+            let day = &self.day;
+            day.arm();
+            (day.coordinator).hold_last_sync(day.context, &key, day.bridge, (None, true, None))?;
+        }
         let sent = match (services.is_empty(), changed.is_empty()) {
             (true, true) => Some(false),
             (true, false) => push_live(&self.day, &key, &changed)?
@@ -497,7 +533,7 @@ impl<'a> Work<'a> {
 }
 
 /// Answers whether the work of a seed went to its end, or to a decision.
-fn run(seed: u64, log: &mut Vec<String>, limited: bool) -> Result<bool> {
+fn run(seed: u64, log: &mut Vec<String>, [limited, hears]: [bool; 2]) -> Result<bool> {
     let mut limits = Rng(seed.wrapping_mul(0xd134_2543_de82_ef95) | 1);
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let fixture = day_fixture()?;
@@ -515,6 +551,8 @@ fn run(seed: u64, log: &mut Vec<String>, limited: bool) -> Result<bool> {
     let sets = std::env::var_os("RENIUM_SIM_PLAIN").is_none();
     let switches = SWITCHES[rng.below(3)].map(|set| set && sets);
     let mut work = Work::of(day, rng, switches);
+    work.hears = hears;
+    work.looks = hears.then(|| Rng(seed.wrapping_mul(0xa076_1d64_78bd_642f) | 1));
     work.day.tracker.lock_recover().renumbers = work.rng.below(2) == 0;
     work.day.run("lon")?;
     if work.rng.below(2) == 0 {
@@ -591,20 +629,28 @@ fn run(seed: u64, log: &mut Vec<String>, limited: bool) -> Result<bool> {
 
 #[test]
 fn seeded_work_beside_the_switches_of_the_panel_stays_where_it_belongs() {
-    run_all(false);
+    run_all([false, false]);
+}
+
+#[test]
+fn seeded_work_beside_the_switches_stays_while_live_sync_hears_less_of_it() {
+    run_all([false, true]);
 }
 
 #[test]
 fn seeded_work_beside_the_switches_and_values_studio_does_not_keep_stays_too() {
-    run_all(true);
+    run_all([true, false]);
 }
 
-fn run_all(limited: bool) {
+fn run_all(how: [bool; 2]) {
     let decided = AtomicUsize::new(0);
     // Each of these lost something of Studio's or had it twice once.
-    let named = [120_744, 120_766, 160_028, 160_914, 160_921];
+    let named = [
+        120_744, 120_766, 160_028, 160_914, 160_921, 170_570, 412_128, 416_924, 418_540, 429_415,
+        434_747, 435_087, 445_176,
+    ];
     let seeds = run_seeds_and(120, &named, |seed, log| {
-        let ended = run(seed, log, limited);
+        let ended = run(seed, log, how);
         let ended = ended.map_err(|error| format!("{}\n{}", log.join("\n"), told(&error)))?;
         decided.fetch_add(usize::from(!ended), Ordering::Relaxed);
         Ok(())
@@ -612,7 +658,7 @@ fn run_all(limited: bool) {
     let decided = decided.into_inner() as u64;
     eprintln!("{decided} of {seeds} ended at a decision");
     // Values that Studio does not keep take one often, with a switch or without.
-    let few = limited || seeds < 100 || decided * 2 < seeds;
+    let few = how[0] || seeds < 100 || decided * 2 < seeds;
     assert!(few, "{decided} of {seeds}");
 }
 
@@ -779,7 +825,44 @@ fn what_only_code_mode_left_behind_goes_once_a_script_comes_below_it() -> Result
         &[("pl", &moves), ("lon", &adds_there), (LIVE, &comes)],
     ];
     let mut wrong = Vec::new();
+    let none = |_: &mut Day<'_>| Ok(());
+    let heard: [&[Step<'_>]; 6] = [
+        &[("lon", &none), (LIVE, &moves), (LIVE, &comes)],
+        &[
+            ("lon", &none),
+            (LIVE, &moves),
+            (LIVE, &edits),
+            (LIVE, &comes),
+        ],
+        &[
+            ("lon", &none),
+            (LIVE, &moves),
+            (LIVE, &edits_there),
+            (LIVE, &comes),
+        ],
+        &[
+            ("lon", &none),
+            (LIVE, &moves),
+            (LIVE, &adds_there),
+            (LIVE, &comes),
+        ],
+        &[("lon", &moves), (LIVE, &edits), (LIVE, &comes)],
+        &[
+            ("lon", &none),
+            (LIVE, &moves),
+            (LIVE, &edits),
+            ("pl", &comes),
+        ],
+    ];
     for known in [false, true] {
+        for (at, steps) in heard.iter().enumerate() {
+            let what = format!("known {known}, heard {at}");
+            match in_only_code_mode_of(known, &below, steps, true) {
+                Ok([files, studio]) if files == studio => {}
+                Ok([files, studio]) => wrong.push(format!("{what}: {files:?}, Studio {studio:?}")),
+                Err(error) => wrong.push(format!("{what}: {error:#}")),
+            }
+        }
         for (at, steps) in steps.iter().enumerate() {
             let commands = steps
                 .iter()
@@ -809,6 +892,16 @@ fn in_only_code_mode(
     below: &[(&str, &str, &str, &str)],
     steps: &[Step<'_>],
 ) -> Result<[BTreeSet<String>; 2]> {
+    in_only_code_mode_of(known, below, steps, false)
+}
+
+/// The same where Live Sync `hears` only what Studio's plugin tells.
+fn in_only_code_mode_of(
+    known: bool,
+    below: &[(&str, &str, &str, &str)],
+    steps: &[Step<'_>],
+    hears: bool,
+) -> Result<[BTreeSet<String>; 2]> {
     let fixture = day_fixture()?;
     let day = day_of(&fixture, below)?;
     {
@@ -816,6 +909,7 @@ fn in_only_code_mode(
         (tracker.switches, tracker.proves) = ([false, true], known);
     }
     let mut work = Work::of(day, Rng(1), [false, true]);
+    work.hears = hears;
     for (command, edit) in steps {
         edit(&mut work.day)?;
         let went = work.attempt(command).with_context(|| command.to_string())?;

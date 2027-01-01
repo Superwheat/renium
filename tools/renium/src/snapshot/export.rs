@@ -1608,6 +1608,7 @@ impl ExportProjectStage {
             back,
             merged,
             unlike,
+            beside_kept,
         } = match guard {
             Some(guard) => self.unsynced_paths(&guard, project_root, &current, &mut staged)?,
             None => Default::default(),
@@ -1732,7 +1733,7 @@ impl ExportProjectStage {
         log_phase("concurrency check", phase);
         let phase = Instant::now();
         let kept_back = match conflicts.is_empty() && self.studio_overrides.is_empty() {
-            true => self.studio_side(&preserved, &held, &staged)?,
+            true => self.studio_side(&preserved, &held, (&staged, &beside_kept))?,
             false => None,
         };
         let operated = ScopeSet::new(&operation_paths);
@@ -1912,16 +1913,34 @@ impl ExportProjectStage {
         })
     }
 
-    /// What Studio holds at the paths `preserved` and where a merge left more in
-    /// the files, which `held` tells; `None` where the stage does not have it.
+    /// What Studio holds at the paths `preserved`, `beside_kept` and where a merge
+    /// left more in the files, which `held` tells; `None` where the stage does not
+    /// have it.
     fn studio_side(
         &self,
         preserved: &[PathBuf],
         held: &StudioOverrides,
-        staged: &PathMap<PublishEntryState>,
+        (staged, beside_kept): (&PathMap<PublishEntryState>, &PathMap<PublishEntryState>),
     ) -> Result<Option<StudioOverrides>> {
         let mut studio = held.clone();
-        for path in preserved.iter().filter(|path| !held.contains_key(*path)) {
+        let is_folder = |state: &PublishEntryState| *state == PublishEntryState::Directory;
+        let (folders, files) =
+            (beside_kept.iter()).partition::<Vec<_>, _>(|(_, state)| is_folder(state));
+        let paths = files.iter().map(|(path, _)| (*path).clone());
+        let mut beside = capture_snapshot(&self.project_root, &paths.collect::<Vec<_>>())?;
+        for (path, state) in files {
+            let entry = beside.entries.remove(path);
+            if entry.as_ref().map(entry_publish_state).as_ref() != Some(state) {
+                return Ok(None);
+            }
+            studio.insert(path.clone(), entry);
+        }
+        let folders = folders.into_iter().map(|(path, _)| path.clone());
+        studio.extend(folders.map(|path| (path, Some(SnapshotEntry::Directory))));
+        for path in preserved.iter() {
+            if held.contains_key(path) || beside_kept.contains_key(path) {
+                continue;
+            }
             let mut stage = capture_snapshot(&self.project_root, std::slice::from_ref(path))?;
             let entry = stage.entries.remove(path);
             if entry.as_ref().map(entry_publish_state).as_ref() != staged.get(path) {
@@ -2016,6 +2035,9 @@ impl ExportProjectStage {
             (&last, &scope),
             [&files, &studio],
         )?;
+        if guard.reads_together && !stood.unread.is_empty() {
+            return Err(CameFromUnread(stood.unread).into());
+        }
         let sourcemap = Path::new("sourcemap.json");
         if stood.restructured
             && let Some(state) = current.get(sourcemap)
@@ -2150,7 +2172,9 @@ impl ExportProjectStage {
             if !conflicts.contains(&local) && !guard.synced(&studio, staged.get(&studio)) {
                 conflicts.push(local);
             }
-            staged.remove(&studio);
+            if let Some(state) = staged.remove(&studio) {
+                found.beside_kept.insert(studio.clone(), state);
+            }
             kept.push(studio);
         }
         if merges || kept.len() != known {
@@ -2159,13 +2183,15 @@ impl ExportProjectStage {
         kept.extend(moved);
         let roots = self.source_roots(project_root)?;
         let synced = synced.into_iter();
-        found.gone.extend(keep_scripts_of_kept_stores(
+        let (gone, beside_kept) = keep_scripts_of_kept_stores(
             (project_root, &roots),
             &kept,
             current,
             staged,
             synced.filter(|path| crate::automation::reconcile::is_source_path(path)),
-        ));
+        );
+        found.gone.extend(gone);
+        found.beside_kept.extend(beside_kept);
         found.gone.sort_unstable();
         found.gone.dedup();
         (found.kept, found.conflicts) = (kept, conflicts);
@@ -2731,6 +2757,9 @@ struct Unsynced {
     merged: Vec<PathBuf>,
     /// Beside a conflict, Studio's side of the stores that differ from it.
     unlike: BTreeMap<PathBuf, FileBytes>,
+    /// The script files and folders that Studio has and the files do not, which
+    /// keep their store or the other form of the script.
+    beside_kept: PathMap<PublishEntryState>,
 }
 
 /// What `merge_edits` answers, with Studio's side of the stores that differ from
@@ -2804,17 +2833,18 @@ fn held_snapshot(
 
 /// Leaves the script files of a store the files keep as they are where Studio
 /// added, removed or moved some: that store holds the instances of the old
-/// ones. Returns the scripts of `synced` neither side has there any more.
+/// ones. Returns the scripts of `synced` neither side has there any more, and
+/// what Studio has there that the files do not.
 fn keep_scripts_of_kept_stores<'a>(
     (project_root, source_roots): (&Path, &[PathBuf]),
     kept: &[PathBuf],
     current: &PathMap<PublishEntryState>,
     staged: &mut PathMap<PublishEntryState>,
     synced: impl Iterator<Item = &'a PathBuf>,
-) -> Vec<PathBuf> {
+) -> (Vec<PathBuf>, PathMap<PublishEntryState>) {
     let kept = kept.iter().map(PathBuf::as_path).collect::<HashSet<_>>();
     if !kept.iter().any(|path| is_store_path(path)) {
-        return Vec::new();
+        return Default::default();
     }
     let of_kept_store = |path: &Path| {
         let path = project_root.join(path);
@@ -2824,7 +2854,14 @@ fn keep_scripts_of_kept_stores<'a>(
         Some(kept.contains(store.strip_prefix(project_root).ok()?))
     };
     let held = |path: &Path| !kept.contains(path) && of_kept_store(path) == Some(true);
-    staged.retain(|path, _| current.contains_key(path) || !held(path));
+    let mut beside_kept = PathMap::new();
+    staged.retain(|path, state| {
+        let stays = current.contains_key(path) || !held(path);
+        if !stays {
+            beside_kept.insert(path.clone(), state.clone());
+        }
+        stays
+    });
     for (path, state) in current {
         if !staged.contains_key(path) && held(path) {
             staged.insert(path.clone(), state.clone());
@@ -2832,7 +2869,7 @@ fn keep_scripts_of_kept_stores<'a>(
     }
     let gone = synced
         .filter(|path| !current.contains_key(*path) && !staged.contains_key(*path) && held(path));
-    gone.cloned().collect()
+    (gone.cloned().collect(), beside_kept)
 }
 
 /// The folder a script file's instance sits in and the name it goes by, both
@@ -3458,6 +3495,8 @@ pub(crate) struct PullGuard {
     /// What Studio's switches hold back, once Studio told, and where the state
     /// of the last sync is.
     held_back: Option<(ToldSwitches, PathBuf)>,
+    /// Whether the pull stops where something comes from a store it did not read.
+    reads_together: bool,
 }
 
 pub(crate) type ToldSwitches = Arc<OnceLock<Option<HeldBack>>>;
@@ -3474,6 +3513,19 @@ impl std::fmt::Display for MovedOnBothSides {
 }
 
 impl std::error::Error for MovedOnBothSides {}
+
+/// Something came from these stores that the pull did not read: alone it would
+/// leave that in both. Nothing was written.
+#[derive(Debug)]
+pub(crate) struct CameFromUnread(pub(crate) BTreeSet<PathBuf>);
+
+impl std::fmt::Display for CameFromUnread {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "Studio moved something out of {:?}", self.0)
+    }
+}
+
+impl std::error::Error for CameFromUnread {}
 
 /// The digest of what both sides hold at some paths, `None` for nothing.
 pub(crate) type SettledFiles = PathMap<Option<String>>;
@@ -3550,6 +3602,7 @@ impl PullGuard {
             waiting: Vec::new(),
             unkept: None,
             held_back: None,
+            reads_together: false,
         }
     }
 
@@ -3597,6 +3650,13 @@ impl PullGuard {
     pub(crate) fn holding_back(self, switches: ToldSwitches, state: PathBuf) -> Self {
         Self {
             held_back: Some((switches, state)),
+            ..self
+        }
+    }
+
+    pub(crate) fn reading_together(self) -> Self {
+        Self {
+            reads_together: true,
             ..self
         }
     }
@@ -3886,6 +3946,7 @@ impl SyncedFiles {
             waiting: Vec::new(),
             unkept: Some(self.unkept_path()),
             held_back: None,
+            reads_together: false,
         }
     }
 

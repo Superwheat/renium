@@ -2679,6 +2679,16 @@ pub(super) fn service_of_store(path: &Path) -> Option<String> {
     target.map(|mut target| target.swap_remove(0))
 }
 
+/// Whether a pull stopped because something came from other stores, all of
+/// them of `services`.
+fn came_from_within(error: &anyhow::Error, services: &BTreeSet<String>) -> bool {
+    let unread = error.downcast_ref::<crate::snapshot::export::CameFromUnread>();
+    unread.is_some_and(|unread| {
+        let mut stores = unread.0.iter().filter_map(|store| service_of_store(store));
+        stores.all(|service| services.contains(&service))
+    })
+}
+
 /// The stores a project holds, each with its service.
 fn held_stores(project: &ProjectSnapshot) -> Vec<(String, &PathBuf, &SnapshotEntry)> {
     (project.entries.iter())
@@ -3169,7 +3179,12 @@ impl ScopedPull {
         stop_listing();
         if taken.whole.is_empty() {
             let stores = (&taken.stores[..], &edited(&taken.stores));
-            match pull_instance_stores(args, &self.held.project, stores, bridge)? {
+            let pulled = match pull_instance_stores(args, &self.held.project, stores, bridge) {
+                // Another store of a service that the pull reads: whole it has both.
+                Err(error) if came_from_within(&error, &self.moved.captured()) => None,
+                pulled => pulled?,
+            };
+            match pulled {
                 Some(mut published) => {
                     published.leave_to_studio(held_back);
                     in_studios_order(&read)?;

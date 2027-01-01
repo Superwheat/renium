@@ -110,6 +110,8 @@ struct Elsewhere<'a> {
     stays: HashMap<(&'a Path, usize), Option<SettingsBytecodeInstance>>,
     /// The stores of what stays, each with that which has it in Studio.
     apart: BTreeSet<[PathBuf; 2]>,
+    /// The stores that Studio was not read for and something comes from.
+    unread: BTreeSet<PathBuf>,
 }
 
 /// Where a pair keeps which stores hold something apart, for its last sync at
@@ -141,6 +143,9 @@ pub(crate) struct Stood {
     pub(crate) restructured: bool,
     /// The stores of what stays where it was while Studio has it in another one.
     apart: BTreeSet<[PathBuf; 2]>,
+    /// The stores that Studio was not read for and something comes from: they still
+    /// have it too.
+    pub(crate) unread: BTreeSet<PathBuf>,
 }
 
 /// An instance as the files get it, and its rows in the last sync and in
@@ -296,7 +301,7 @@ impl HeldBack {
             (stood.studio).insert(store.path.to_path_buf(), Some(there));
             stood.files.insert(store.path.to_path_buf(), Some(bytes));
         }
-        stood.apart = elsewhere.apart;
+        (stood.apart, stood.unread) = (elsewhere.apart, elsewhere.unread);
         for (path, synced, files, held) in described {
             let values = |bytes: &FileBytes| -> Result<Value> {
                 config::parse_jsonc_value(std::str::from_utf8(bytes)?)
@@ -1388,6 +1393,9 @@ fn from_other_services<'a>(
                 let code = code[*at] || is_code(new.store, 1, new.at);
                 let below = row.parent_index.is_some_and(|parent| comes[parent]);
                 comes[*at] = code || below || new.files.is_some();
+                if comes[*at] && new.files.is_none() {
+                    found.unread.insert(path.clone());
+                }
                 let before = match comes[*at] {
                     true => {
                         let files = new.in_files().unwrap_or(&row).clone();

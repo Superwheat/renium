@@ -3642,6 +3642,40 @@ impl Coordinator {
     /// services it read too: what one holds back may stand in another.
     pub(crate) fn pull_live_changes(
         &self,
+        pair: (&BoundContext, &str),
+        bridge: &BridgeServer,
+        info: &crate::studio::bridge::BridgeInfoPayload,
+        args: &mut crate::cli::PullArgs,
+        changes: &LiveChanges<'_>,
+    ) -> Result<(
+        crate::snapshot::export::PublishedProjectChanges,
+        Vec<String>,
+    )> {
+        args.guard = args.guard.take().map(PullGuard::reading_together);
+        let mut services = changes.services.to_vec();
+        loop {
+            let changes = LiveChanges {
+                services: &services,
+                ..*changes
+            };
+            let error = match self.pull_live_once(pair, bridge, info, args, &changes) {
+                Err(error) => error,
+                pulled => return pulled,
+            };
+            let unread = error.downcast_ref::<crate::snapshot::export::CameFromUnread>();
+            let unread = unread.iter().flat_map(|unread| &unread.0);
+            let unread = unread.filter_map(|store| service_of_store(store));
+            let more = unread.filter(|service| !services.contains(service));
+            let more = more.collect::<Vec<_>>();
+            if more.is_empty() {
+                return Err(error);
+            }
+            services.extend(more);
+        }
+    }
+
+    fn pull_live_once(
+        &self,
         (context, key): (&BoundContext, &str),
         bridge: &BridgeServer,
         info: &crate::studio::bridge::BridgeInfoPayload,
