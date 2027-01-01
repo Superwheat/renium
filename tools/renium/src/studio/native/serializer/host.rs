@@ -171,7 +171,7 @@ fn end_with(pid: u32) -> Result<()> {
         if let Some(code) = process.code() {
             eprintln!("{}{code}", wire::ENDED);
         }
-        hang_box::close_left();
+        hang_box::close_left(pid);
         std::process::exit(0);
     });
     Ok(())
