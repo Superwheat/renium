@@ -12,8 +12,8 @@ use super::unlike_rows::{UnlikeRows, under_ids_of, unlike_rows, with_values_at};
 use super::*;
 use crate::editor::paths::SOURCE_PATH_CONTEXT_PROPERTY;
 use crate::settings::bytecode::blocks::{
-    RowBatches, decode_rows_with_structure, instance_count, reads_in_blocks, same_structure_frame,
-    values_unlike,
+    BlockStore, RowBatches, decode_rows_with_structure, instance_count, reads_in_blocks,
+    same_structure_frame, values_unlike,
 };
 use crate::settings::bytecode::{for_each_reference, reference_leads_out_of};
 use crate::settings::equivalence::{
@@ -997,7 +997,12 @@ fn take_ids_of_the_sync([synced, files, held]: &mut [FileBytes; 3]) -> Result<Op
     {
         return Ok(None);
     }
-    let told = under_ids_of(synced, held)?.map(FileBytes::from);
+    let in_place = BlockStore::open(&**held)?.with_ids_of(&BlockStore::open(&**synced)?)?;
+    let told = match in_place {
+        None => under_ids_of(synced, held)?,
+        in_place => in_place,
+    };
+    let told = told.map(FileBytes::from);
     let told = told.filter(|told| same_structure_frame(synced, told));
     Ok(told.map(|told| std::mem::replace(held, told)))
 }
