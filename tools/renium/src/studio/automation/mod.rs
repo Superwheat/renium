@@ -26,6 +26,7 @@ use crate::cli::{
     UiArgs, WaitUntilArgs,
 };
 use crate::daemon::{can_ask_daemon, daemon_control_request, shortage, try_daemon_control_request};
+use crate::editor::sync::keeps_out_of_undo;
 use crate::snapshot::import::parse_services;
 use crate::studio::bridge::{
     BRIDGE_ROLE_EDIT, BRIDGE_ROLE_PLAY_CLIENT, BRIDGE_ROLE_PLAY_SERVER, BridgeServer, BridgeTarget,
@@ -1131,7 +1132,7 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
         request["file"] = json!(file.map(|name| name.to_string_lossy()));
     }
     if args.own_edit {
-        request["nativeHistorySuppress"] = json!(crate::editor::sync::keeps_out_of_undo(bridge));
+        request["nativeHistorySuppress"] = json!(keeps_out_of_undo(bridge));
         request["tracking"] = json!(args.tracking);
     }
     let kept = request["keepAliveSeconds"].as_f64();
@@ -8195,6 +8196,9 @@ impl View {
             .map(|(mut known, path)| (known["places"][path].take(), known["lacks"][path].take()));
         let (spots, lacks) = known.unwrap_or_default();
         let runtime = bridge.runtime_pin_for_selector(target, player)?.runtime_id;
+        if target == BridgeTarget::Edit {
+            keeps_out_of_undo(bridge);
+        }
         let mut said = bridge.call_for_selector_runtime_with_timeout(
             "cameraCapture",
             json!({

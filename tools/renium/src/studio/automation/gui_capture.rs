@@ -1,4 +1,5 @@
 use super::*;
+use crate::editor::sync::keeps_out_of_undo;
 use crate::snapshot::export::fetch_text_chunks;
 use crate::system::picture;
 
@@ -69,6 +70,9 @@ fn drawn_view(
     player: Option<&str>,
     preview: &Value,
 ) -> Result<(u32, u32, Vec<u8>)> {
+    if target == BridgeTarget::Edit && !preview.is_null() {
+        keeps_out_of_undo(bridge);
+    }
     let taken =
         bridge.call_for_selector("takePicture", json!({"preview":preview}), target, player)?;
     ensure_plugin_api_ok(&taken)?;
