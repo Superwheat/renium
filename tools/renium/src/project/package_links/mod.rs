@@ -2496,7 +2496,8 @@ fn stage_settings_document_writes(
     Ok(())
 }
 
-const COPY_IDENTITY_PROPERTIES: [&str; 3] = ["UniqueId", "HistoryId", "ScriptGuid"];
+/// What Studio gives an instance anew each time it makes one.
+pub(crate) const COPY_IDENTITY_PROPERTIES: [&str; 3] = ["UniqueId", "HistoryId", "ScriptGuid"];
 
 fn capture_copy_identity_properties(
     document: &SettingsBytecode,

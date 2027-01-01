@@ -538,7 +538,7 @@ def screen_beside_its_design(ctx: Context):
     ctx.rbx("mip", "StarterGui", "-m", str(design), "--push", timeout=120)
     names = ctx.luau("local t = {} for _, d in game.StarterGui:GetDescendants() do t[#t + 1] = d:GetFullName() .. ':' .. d.ClassName end return t")
     same = ctx.rbx("sc", "--preview", "StarterGui.Shop", "--like", str(design), timeout=120)
-    ctx.expect("Title" not in str(same.get("unlike")) , f"just made from it: {same.json} {names}")
+    ctx.expect(same.pointer("/design/checked") == 2 and same.pointer("/design/off") == [], f"just made from it: {same.json} {names}")
     ctx.luau("for _, d in game.StarterGui:GetDescendants() do if d.Name == 'Title' then d.Position += UDim2.fromOffset(37, 0) end end return true")
     moved = ctx.rbx("sc", "--preview", "StarterGui.Shop", "--like", str(design), timeout=120)
     ctx.expect("Title" in str(moved.json) and "37" in str(moved.json), f"37 px to the right: {moved.json}")

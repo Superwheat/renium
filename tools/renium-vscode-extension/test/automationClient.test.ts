@@ -63,6 +63,15 @@ test("a new project waits for Studio as long as Renium's answer takes, not count
   assert.equal(await client.ensureContext({ projectRoot: process.cwd(), bridgeWaitSeconds: 8 }, true, 0), 1);
 });
 
+test("a project that cannot be opened says why, and its first request has time to start Renium", async () => {
+  const client = new AutomationClient({ appendLine() {} } as never, () => "") as any;
+  client.send = async (_config: unknown, _label: string, _op: number, _id: number, _parameters: unknown, options: { timeoutMs: number }) => {
+    assert.ok(options.timeoutMs >= 10_000);
+    return { code: 1, automationError: { c: "port_taken", m: "Another Renium has the port" }, output: "" };
+  };
+  await assert.rejects(client.ensureContext({ projectRoot: process.cwd(), bridgeWaitSeconds: 1 }, true), /Another Renium has the port/);
+});
+
 function reader(): { feed(data: Buffer | string): void; lines: string[]; errors: Error[] } {
   const lines: string[] = [];
   const errors: Error[] = [];

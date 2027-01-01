@@ -828,6 +828,7 @@ fn append_editor_property_changes_with_paths(
                 attributes,
                 deleted_attributes: Vec::new(),
                 attributes_complete,
+                ..Default::default()
             })
     };
     let made = (document.instances.par_iter().enumerate()).filter_map(change);
@@ -1418,6 +1419,7 @@ mod native_property_tests {
             instance_count: 18,
             external_references_post_applied: true,
             viewport_references_post_applied: true,
+            extremes: Vec::new(),
             imported: std::sync::OnceLock::new(),
             groups: vec![EditorBinaryImportGroup {
                 service: "Workspace".into(),
@@ -1666,6 +1668,7 @@ mod native_property_tests {
             instance_count: 6,
             external_references_post_applied: true,
             viewport_references_post_applied: false,
+            extremes: Vec::new(),
             imported: std::sync::OnceLock::new(),
             groups: vec![EditorBinaryImportGroup {
                 service: "Workspace".into(),

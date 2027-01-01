@@ -1103,7 +1103,7 @@ mod tests {
     use super::*;
     use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs};
     use crate::editor::history::restore_history_item;
-    use crate::editor::paths::{build_editor_source_paths_by_index, editor_run_context_value};
+    use crate::editor::paths::{editor_run_context_value, named_source_paths_by_index};
     use crate::settings::EXTERNAL_SOURCE_MARKER;
     use crate::settings::bytecode::{SettingsBytecodeInstance, decode_settings_bytecode};
     use crate::settings::tree::WHOLE_STORE_PASSES;
@@ -1201,7 +1201,7 @@ mod tests {
         document
             .write_file(&service_settings_path(&service_dir))
             .unwrap();
-        let paths = build_editor_source_paths_by_index(&document, SERVICE, &service_dir);
+        let paths = named_source_paths_by_index(&document, SERVICE, &service_dir);
         for path in paths.into_iter().flatten() {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, format!("-- {}\n", path.display())).unwrap();
