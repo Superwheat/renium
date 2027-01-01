@@ -88,7 +88,7 @@ def what_changes_at_once(ctx: Context):
         quiet = ctx.root / "quiet.mp4"
         swarm = (
             "local f = Instance.new('Folder') f.Name = 'Swarm' f.Parent = workspace for i = 1, 12 do local p = Instance.new('Part') p.Name = 'S' .. i p.Anchored = true p.Size = Vector3.new(5, 5, 1) p.Material = Enum.Material.Neon p.Color = Color3.new(1, 1, 0) p.Parent = f end "
-            "local began = os.clock() while os.clock() - began < {seconds} do local t = os.clock() - began for i = 1, 12 do local p = f:FindFirstChild('S' .. i) if p then p.Position = Vector3.new(-44 + (i - 1) % 6 * 17 + math.sin(t * 2 + i) * 2, if i > 6 then 912 else 890, 4) {vanish} end end task.wait() end f:Destroy() return true"
+            "local began, turn = os.clock(), 0 while os.clock() - began < {seconds} do local t = os.clock() - began turn += 1 / 30 for i = 1, 12 do local p = f:FindFirstChild('S' .. i) if p then p.Position = Vector3.new(-44 + (i - 1) % 6 * 17 + math.sin(turn + i) * 2, if i > 6 then 912 else 890, 4) {vanish} end end task.wait() end f:Destroy() return true"
         )
         ctx.rbx("lc", "--detach", "quiet", swarm.replace("{seconds}", "6").replace("{vanish}", ""), "1", timeout=60)
         time.sleep(1)
