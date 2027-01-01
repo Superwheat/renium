@@ -833,6 +833,10 @@ mod tests {
             ("print(`{coins} of {1}`)\nprint(coins)", "coins 1 2"),
             ("setfenv(1, {}) print(any)", ""),
             ("return function(...) return ... end", ""),
+            ("const a, b = c, 1 print(a, b)", "c 1"),
+            ("const a = a", "a 1"),
+            ("const function f(n) return f, n, g end f()", "g 1"),
+            ("type function T(x) return y end\nprint(x)", "x 2"),
         ] {
             let found = undefined("A.luau", source)
                 .into_iter()

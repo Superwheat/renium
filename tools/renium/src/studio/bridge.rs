@@ -661,11 +661,7 @@ pub(crate) fn merge_team_create(values: impl Iterator<Item = Option<bool>>) -> O
     values.flatten().max()
 }
 
-#[derive(Default)]
-pub(crate) struct SourceBatchMap {
-    pub(crate) by_index: HashMap<usize, String>,
-    pub(crate) by_key: HashMap<String, String>,
-}
+pub(crate) type SourcesByIndex = HashMap<usize, String>;
 
 pub(crate) struct BridgeSocket {
     pub(crate) port: u16,

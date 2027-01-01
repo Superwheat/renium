@@ -408,4 +408,39 @@ mod tests {
             ]
         );
     }
+
+    /// The volume and the group's volume count, and a few sounds have no middle.
+    #[test]
+    fn the_sound_that_stands_out_is_told_with_the_volume_that_evens_it() {
+        use crate::studio::sound::{listen, tests::wav};
+        let tone = |peak: f64| {
+            let turn = std::f64::consts::TAU / 48.0;
+            let wave = (0..48_000).map(|at| [(peak * (turn * f64::from(at)).sin()) as f32; 2]);
+            listen(wav(&wave.collect::<Vec<_>>())).unwrap()
+        };
+        let asked = |title: &str, volume: f64| super::Asked {
+            title: title.into(),
+            id: None,
+            file: None,
+            written: false,
+            gain: super::decibels(volume),
+            volume,
+        };
+        let mut sounds =
+            Vec::from(["Step", "Coin", "Click"].map(|name| (asked(name, 0.5), tone(0.1))));
+        sounds.push((asked("Boss", 0.5), tone(0.7)));
+        let told = |sounds: &[(super::Asked, crate::studio::sound::Heard)]| {
+            super::uneven(sounds.iter().map(|(asked, heard)| (asked, heard)))
+        };
+        let of_boss = told(&sounds);
+        assert_eq!(of_boss.len(), 1, "{of_boss:?}");
+        assert!(
+            of_boss[0].starts_with("Boss: 17 dB louder than the middle of these 4 effects (")
+                && of_boss[0].ends_with("; Volume=0.071 evens it"),
+            "{of_boss:?}"
+        );
+        assert!(told(&sounds[1..]).is_empty());
+        sounds[3].0 = asked("Boss", 0.0);
+        assert!(told(&sounds).is_empty(), "a silent one is meant");
+    }
 }

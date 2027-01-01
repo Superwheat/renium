@@ -693,6 +693,141 @@ return buffer.readu32(drawn, 0), buffer.readu32(drawn, 4), buffer.readu32(drawn,
     );
 }
 
+/// What one script returns in a project of its own.
+fn returned_by(name: &str, script: &str) -> String {
+    let fx = empty_folder(name);
+    write_files(
+        &fx,
+        &[
+            ("renium.project.jsonc", r#"{"schemaVersion": 1}"#),
+            ("src/ReplicatedStorage/Shop.luau", "return {}\n"),
+            ("checks/It.luau", script),
+        ],
+    );
+    let project = fx.path("renium.project.jsonc");
+    let words = ["test", "--offline", "checks/It.luau", "--project", &project];
+    let told = fx.text(&words).ok();
+    told["returned"].as_str().unwrap_or_default().to_string()
+}
+
+#[test]
+fn offline_tests_count_with_frames_sides_and_colors_as_roblox_does() {
+    let script = r#"local one, two = Vector2.new(6, 8), Vector2.new(3, -2)
+assert(one + two == Vector2.new(9, 6) and one - two == Vector2.new(3, 10) and -one == Vector2.new(-6, -8))
+assert(one / two == Vector2.new(2, -4) and one / 2 == Vector2.new(3, 4) and 2 * one == Vector2.new(12, 16))
+assert(one:Dot(two) == 2 and one:Cross(two) == -36 and one:Lerp(two, 0.5) == Vector2.new(4.5, 3))
+assert(one.Magnitude == 10 and one.Unit:FuzzyEq(Vector2.new(0.6, 0.8)))
+
+local small, large = UDim.new(0.25, 10.9), UDim.new(1, -4)
+assert(small.Offset == 10 and small + large == UDim.new(1.25, 6) and small - large == UDim.new(-0.75, 14))
+assert(-large == UDim.new(-1, 4) and large.Scale == 1)
+local size = UDim2.new(small, large)
+assert(size == UDim2.new(0.25, 10, 1, -4) and size.X == small and size.Height == large)
+assert(size + UDim2.fromScale(0.5, 1) == UDim2.new(0.75, 10, 2, -4))
+assert(size - UDim2.fromOffset(4.5, 6) == UDim2.new(0.25, 6, 1, -10))
+
+local red = Color3.fromRGB(255, 0, 51)
+assert(red == Color3.new(1, 0, 0.2) and red:Lerp(Color3.new(0, 1, 0.2), 0.25) == Color3.new(0.75, 0.25, 0.2))
+
+local at, ahead = Vector3.new(1, 2, 3), Vector3.new(0, 0, 2)
+local frame = CFrame.lookAlong(at, ahead)
+assert(frame.LookVector == Vector3.zAxis and frame.RightVector == -Vector3.xAxis and frame.Position == at)
+assert((frame - at).Position == Vector3.zero and (frame - at).LookVector == Vector3.zAxis)
+assert(CFrame.fromMatrix(at, -Vector3.xAxis, Vector3.yAxis) == frame)
+assert(CFrame.fromMatrix(at, -Vector3.xAxis, Vector3.yAxis, -Vector3.zAxis) == frame)
+assert(frame:ToObjectSpace(frame) == CFrame.identity and frame:PointToObjectSpace(at + ahead) == Vector3.new(0, 0, -2))
+assert(at:Max(Vector3.new(2, 0, 3)) == Vector3.new(2, 2, 3) and at:Min(Vector3.new(2, 0, 3)) == Vector3.new(1, 0, 3))
+
+local told = {}
+for _, wrong in {
+    function() return one + 1 end,
+    function() return frame - size end,
+    function() return size + red end,
+    function() return one:Dot() end,
+    function() return one:Dot(1) end,
+    function() return red:Lerp(one, 1) end,
+    function() return one.Z end,
+} do
+    local _, why = pcall(wrong)
+    table.insert(told, (string.gsub(tostring(why), "^.-:%d+: ", "")))
+end
+return table.concat(told, "; ")
+"#;
+    let told = [
+        "invalid argument #2 (Vector2 expected, got number)",
+        "invalid argument #2 (Vector3 expected, got UDim2)",
+        "invalid argument #2 (UDim2 expected, got Color3)",
+        "Argument 2 missing or nil",
+        "Unable to cast double to Vector2",
+        "Unable to cast Vector2 to Color3",
+        "Z is not a valid member of Vector2",
+    ];
+    assert_eq!(returned_by("unit-kinds", script), told.join("; "));
+}
+
+#[test]
+fn offline_tests_meet_a_ball_a_cylinder_and_a_turned_part_where_they_are() {
+    let script = r#"local function part(shape, at, size)
+    local made = Instance.new("Part")
+    made.Name, made.Shape, made.Anchored, made.Size, made.CFrame = shape.Name, shape, true, size, at
+    made.Parent = workspace
+    return made
+end
+local ball = part(Enum.PartType.Ball, CFrame.new(10, 0, 0), Vector3.one * 4)
+part(Enum.PartType.Cylinder, CFrame.new(0, 0, -30), Vector3.new(4, 6, 6))
+part(Enum.PartType.Block, CFrame.new(0, 0, 30) * CFrame.Angles(0, math.rad(45), 0), Vector3.new(4, 4, 4))
+local told = {}
+local function tell(what, hit)
+    local text = hit and string.format("%s %.2f (%d, %d, %d)", hit.Instance.Name, hit.Distance, math.round(hit.Normal.X), math.round(hit.Normal.Y), math.round(hit.Normal.Z))
+    table.insert(told, `{what}: {text or "nothing"}`)
+end
+local along, down = Vector3.xAxis * 50, Vector3.yAxis * -50
+tell("ball", workspace:Raycast(Vector3.zero, along))
+tell("beside the ball", workspace:Raycast(Vector3.new(0, 1.9, 1.9), along))
+tell("top", workspace:Raycast(Vector3.new(0, 10, -30), down))
+tell("cap", workspace:Raycast(Vector3.new(-10, 0, -30), along))
+tell("beside the cap", workspace:Raycast(Vector3.new(-10, 2.5, -27.5), along))
+tell("edge", workspace:Blockcast(CFrame.new(-10, 0, 30), Vector3.one * 2, along))
+tell("block", workspace:Blockcast(CFrame.new(), Vector3.one * 2, along))
+
+local function names(found)
+    for index, met in found do
+        found[index] = met.Name
+    end
+    return if #found > 0 then table.concat(found, " ") else "nothing"
+end
+table.insert(told, "box at its corner: " .. names(workspace:GetPartBoundsInBox(CFrame.new(10, 2.2, 2.2), Vector3.one)))
+table.insert(told, "too far: " .. names(workspace:GetPartBoundsInRadius(Vector3.new(10, 3, 0), 0.5)))
+table.insert(told, "near: " .. names(workspace:GetPartBoundsInRadius(Vector3.new(10, 3, 0), 1.5)))
+local probe = part(Enum.PartType.Block, CFrame.new(10, 1.9, 1.9), Vector3.one * 0.5)
+table.insert(told, "part at its corner: " .. names(workspace:GetPartsInPart(probe)))
+probe.Position = Vector3.new(10, 1.2, 1.2)
+table.insert(told, "part in it: " .. names(workspace:GetPartsInPart(probe)))
+probe.Position = Vector3.new(0, 10, -30)
+tell("part falls", workspace:Shapecast(probe, down))
+ball:Destroy()
+tell("gone", workspace:Raycast(Vector3.zero, along))
+return table.concat(told, "; ")
+"#;
+    let told = [
+        "ball: Ball 8.00 (-1, 0, 0)",
+        "beside the ball: nothing",
+        "top: Cylinder 7.00 (0, 1, 0)",
+        "cap: Cylinder 8.00 (-1, 0, 0)",
+        "beside the cap: nothing",
+        "edge: Block 6.17 (-1, 0, 0)",
+        "block: Ball 7.00 (-1, 0, 0)",
+        "box at its corner: Ball",
+        "too far: nothing",
+        "near: Ball",
+        "part at its corner: nothing",
+        "part in it: Ball",
+        "part falls: Cylinder 6.75 (0, 1, 0)",
+        "gone: nothing",
+    ];
+    assert_eq!(returned_by("unit-shapes", script), told.join("; "));
+}
+
 #[test]
 fn offline_tests_run_with_the_scripts_tried() {
     let root = temp_dir("offline-with");
@@ -4451,4 +4586,107 @@ fn adapters_write_back_only_what_was_changed() {
     assert_eq!([changed(), changed()], [1, 0]);
     let text = |name: &str| fs::read_to_string(fx.path(&format!("data/{name}.txt"))).unwrap();
     assert_eq!([text("one"), text("two")], ["one", "zwei"]);
+}
+
+#[test]
+fn a_syncback_writes_a_color_as_it_stood_and_scripts_into_the_project_inside() {
+    let fx = empty_folder("rojo-syncback-inside");
+    let place = r#"<roblox version="4">
+<Item class="Lighting" referent="1"><Properties><string name="Name">Lighting</string>
+<Color3 name="OutdoorAmbient"><R>0</R><G>0.5019608</G><B>1</B></Color3></Properties></Item>
+<Item class="ReplicatedStorage" referent="4"><Properties><string name="Name">ReplicatedStorage</string></Properties>
+<Item class="Folder" referent="5"><Properties><string name="Name">Kit</string></Properties>
+<Item class="ModuleScript" referent="6"><Properties><string name="Name">A</string>
+<ProtectedString name="Source">return 2</ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="7"><Properties><string name="Name">New</string>
+<ProtectedString name="Source">return 3</ProtectedString></Properties></Item></Item></Item>
+</roblox>"#;
+    let project = r##"{"name": "Place", "tree": {"$className": "DataModel",
+  "Lighting": {"$properties": {"OutdoorAmbient": "#40404a"}},
+  "ReplicatedStorage": {"Kit": {"$path": "lib"}}}}"##;
+    write_files(
+        &fx,
+        &[
+            ("default.project.json", project),
+            (
+                "lib/default.project.json",
+                r#"{"name": "Kit", "tree": {"$path": "source"}}"#,
+            ),
+            ("lib/source/A.luau", "return 1"),
+            ("Place.rbxlx", place),
+        ],
+    );
+    let (file, input) = (fx.path("default.project.json"), fx.path("Place.rbxlx"));
+    fx.text(&["syncback", &file, "-i", &input, "-y"]).ok();
+    let read = |file: &str| fs::read_to_string(fx.path(file)).unwrap();
+    assert_eq!(read("lib/source/A.luau"), "return 2");
+    assert_eq!(read("lib/source/New.luau"), "return 3");
+    assert!(read("default.project.json").contains(r##""#0080ff""##));
+}
+
+#[test]
+fn a_store_is_built_at_the_place_a_project_mounts_it() {
+    let fx = empty_folder("store-mounted");
+    let held =
+        |id: &str, name: &str, class: &str, parent| settings_instance(id, name, class, parent);
+    let mut holder = held("holder", "Holder", "ObjectValue", Some(0));
+    let handle = json!({"_type": "Ref", "settingsId": "handle", "pathSegments": ["Made", "Handle"], "pathOrdinals": [1, 1]});
+    holder.properties.insert("Value".into(), handle);
+    let one = settings_document(vec![
+        held("made", "Made", "Model", None),
+        holder,
+        held("handle", "Handle", "Part", Some(0)),
+    ]);
+    let two = settings_document(vec![
+        held("made", "Left", "Folder", None),
+        held("right", "Right", "Folder", None),
+    ]);
+    fs::create_dir(fx.root.join("kits")).unwrap();
+    one.write_file(&fx.root.join("kits/one.renium")).unwrap();
+    two.write_file(&fx.root.join("kits/two.renium")).unwrap();
+    let project = r#"{"schemaVersion": 1, "mounts": [
+        {"source": "kits/one.renium", "target": "ReplicatedStorage.Kit"},
+        {"source": "kits/two.renium", "target": "ReplicatedStorage.Pair"}
+    ]}"#;
+    write_files(&fx, &[("renium.project.jsonc", project)]);
+    let path = |name: &str| built_instance(&fx, name, "Name")["path"].clone();
+    assert_eq!(path("Handle"), "ReplicatedStorage.Kit.Handle");
+    assert_eq!(path("Left"), "ReplicatedStorage.Pair.Left");
+    assert_eq!(path("Right"), "ReplicatedStorage.Pair.Right");
+    let target = place_reference_target(
+        &fx.root.join("built.rbxl"),
+        "ReplicatedStorage.Kit.Holder",
+        "Value",
+    );
+    assert_eq!(target.as_deref(), Some("ReplicatedStorage.Kit.Handle"));
+}
+
+#[test]
+fn a_path_is_explained_with_the_filters_that_hold_it_back() {
+    let fx = Fixture::new("explained");
+    let filters = r#"{"schemaVersion": 1, "filters": [
+        {"class": "Script", "direction": "studio-to-files"},
+        {"isA": "LuaSourceContainer", "property": "Source", "direction": "files-to-studio"},
+        {"name": "Nobody"}
+    ]}"#;
+    write_files(&fx, &[("renium.project.jsonc", filters)]);
+    let script = fx.source_path("Workspace", 5);
+    let project = fx.path("renium.project.jsonc");
+    let told = fx
+        .json(&["xp", &script.to_string_lossy(), "--project", &project])
+        .ok();
+    let of_script = &told["filterCandidates"][0];
+    assert_eq!(
+        (&of_script["path"], &of_script["id"]),
+        (&json!("Workspace/Spawner"), &json!("spawner")),
+        "{told}"
+    );
+    assert_eq!(of_script["filesToStudio"], "include");
+    assert_eq!(of_script["studioToFiles"], "ignore");
+    assert_eq!(
+        of_script["fieldFilters"]["property:Source"],
+        json!({"filesToStudio": "ignore", "studioToFiles": "ignore"})
+    );
+    let by = told["filters"].as_array().unwrap().iter();
+    assert_eq!(by.map(|rule| &rule["index"]).collect::<Vec<_>>(), [0, 1]);
 }

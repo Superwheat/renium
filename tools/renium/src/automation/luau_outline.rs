@@ -792,6 +792,9 @@ local asserted = function()
 end :: (
 \t() -> string
 )
+const function total(list)
+end
+const pick = function(list) end
 return Shop
 ";
         assert_eq!(
@@ -805,6 +808,8 @@ return Shop
                 "15-15 Shop.handlers[\"open\"]()",
                 "16-20 wrapped(value)",
                 "21-25 asserted()",
+                "26-27 total(list)",
+                "28-28 pick(list)",
             ]
         );
     }

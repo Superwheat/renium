@@ -706,3 +706,84 @@ pub(super) fn saved(data: &[u8], size: V, made: V) -> Result<Option<Vec<Shape>>>
     ensure!(!shapes.is_empty(), "it holds no body");
     Ok(Some(shapes))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CORNERS: [V; 4] = [
+        [0.0, 0.0, 0.0],
+        [2.0, 0.0, 0.0],
+        [0.0, 2.0, 0.0],
+        [0.0, 0.0, 2.0],
+    ];
+
+    fn words(numbers: &[u32]) -> Vec<u8> {
+        numbers.iter().flat_map(|n| n.to_le_bytes()).collect()
+    }
+
+    fn corners() -> Vec<u8> {
+        let numbers = CORNERS.iter().flatten();
+        numbers.flat_map(|n| (*n as f32).to_le_bytes()).collect()
+    }
+
+    /// What a ray down at this place meets of the shape in twice its size.
+    fn met_at(data: &[u8], x: f64, z: f64) -> Option<(f64, V)> {
+        let shapes = saved(data, [4.0; 3], [2.0; 3]).unwrap().unwrap();
+        assert_eq!(shapes.len(), 1);
+        shapes[0].met([x, 10.0, z], [0.0, -10.0, 0.0])
+    }
+
+    fn is_the_corner_of_a_box(data: &[u8]) {
+        let (share, facing) = met_at(data, 1.0, 1.0).unwrap();
+        assert!((share - 0.8).abs() < 1e-6, "{share}");
+        assert!(
+            facing
+                .iter()
+                .all(|part| (part - 3f64.sqrt() / 3.0).abs() < 1e-6)
+        );
+        assert!(met_at(data, 2.5, 2.0).is_none());
+    }
+
+    #[test]
+    fn a_saved_mesh_collides_as_its_hull_in_the_size_it_has_now() {
+        let hull = [
+            words(&[0, 0, 12, 4]),
+            corners(),
+            words(&[12, 0, 1, 2, 0, 3, 1, 1, 3, 2, 2, 3, 0]),
+        ]
+        .concat();
+        let plain = [b"CSGPHS".to_vec(), words(&[3]), hull.clone()].concat();
+        is_the_corner_of_a_box(&plain);
+        is_the_corner_of_a_box(&[b"CSGPHS".to_vec(), words(&[6]), vec![0; 40], hull].concat());
+
+        // One corner more than the first triangle, a branch, and both end.
+        let (steps, count) = (0o477, 10);
+        let head = words(&[1, 4, 0, 0, 0, 0, count, 4, 0]);
+        let packed = [head, vec![0; 24], words(&[steps]), corners()].concat();
+        let packed = zstd::encode_all(&packed[..], 3).unwrap();
+        let packed = [b"CSGPHS".to_vec(), words(&[8]), vec![1, 0], packed].concat();
+        is_the_corner_of_a_box(&packed);
+    }
+
+    #[test]
+    fn a_saved_shape_that_is_a_box_or_damaged_is_told_from_one_with_a_hull() {
+        let of = |parts: &[&[u8]]| [&[&b"CSGPHS"[..]], parts].concat().concat();
+        let (size, made) = ([4.0; 3], [2.0; 3]);
+        for data in [of(&[&words(&[0])]), of(&[&words(&[7]), &[2]])] {
+            assert!(saved(&data, size, made).unwrap().is_none());
+        }
+        for (data, why) in [
+            (b"something".to_vec(), "no collision shape"),
+            (of(&[&words(&[9])]), "version 9"),
+            (
+                of(&[&words(&[3]), &words(&[0, 0, 12, 4, 0])]),
+                "ends too early",
+            ),
+            (of(&[&words(&[3])]), "holds no body"),
+        ] {
+            let told = saved(&data, size, made).err().unwrap().to_string();
+            assert!(told.contains(why), "{told}");
+        }
+    }
+}
