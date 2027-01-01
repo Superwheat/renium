@@ -5046,6 +5046,42 @@ fn a_script_stays_where_it_moved_when_the_folder_it_left_comes_back() -> Result<
 }
 
 #[test]
+fn an_instance_no_pull_read_stays_in_a_place_opened_again() -> Result<()> {
+    for command in ["lon", "ps"] {
+        let fixture = day_fixture()?;
+        let below = [
+            ("one", "One", "Folder", "root"),
+            ("two", "Two", "Folder", "root"),
+            ("value", "Value", "ObjectValue", "root2"),
+        ];
+        let mut day = day_of(&fixture, &below)?;
+        (day.studio.borrow_mut().nodes.get_mut("value"))
+            .context("no value")?
+            .value = Some("one".into());
+        day.run("pl")?;
+        {
+            let nodes = &mut day.studio.borrow_mut().nodes;
+            let mut own = nodes["two"].clone();
+            own.name = "Own".into();
+            own.parent = Some("root2".into());
+            nodes.insert("own".into(), own);
+        }
+        day.save()?;
+        (day.studio.borrow_mut().nodes.get_mut("one"))
+            .context("no folder")?
+            .parent = Some("two".into());
+        // Writes the way to One in the store of the other service.
+        day.run_next("pl ReplicatedStorage")?;
+        day.reopen()?;
+        day.run_next(command)?;
+        let [_, studio] = day.stand()?;
+        assert!(studio.contains("ServerStorage/Own"), "{command}");
+        assert!(studio.contains("ReplicatedStorage/Two/One"), "{command}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_script_missing_in_a_returned_store_stays_beside_a_new_one() -> Result<()> {
     for last in ["lon", "ps"] {
         let fixture = day_fixture()?;

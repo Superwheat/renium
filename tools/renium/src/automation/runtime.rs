@@ -1150,7 +1150,13 @@ fn pull_once(
     let learning = crate::app::profile::span("place state learnt");
     let read = [&published.publish_paths[..], &published.held_back].concat();
     forget_told_changes(&last.path, &read)?;
-    crate::automation::reconcile::learn_pulled(context, bridge, &last, &published, (all, before))?;
+    crate::automation::reconcile::learn_pulled(
+        context,
+        bridge,
+        &last,
+        &published,
+        (&parsed_services, all, before),
+    )?;
     drop(learning);
     let mut result = pull_summary(&parsed_services, &published);
     let mut stays_out = BTreeSet::from_iter(published.held_back.iter().cloned());
