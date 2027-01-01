@@ -185,6 +185,12 @@ jobs:
           node tools/renium/tests/launcher-smoke.mjs
           node --test tools/renium-reports/test/*.test.mjs
 
+      - name: Test the collaboration relay
+        if: matrix.parts == 'rest'
+        run: |
+          npm ci --prefix tools/renium-relay --no-audit --no-fund
+          npm test --prefix tools/renium-relay
+
   # Every run above takes the simulations through the same few seeds. The
   # nightly run takes seeds no run before it had, so the search goes on
   # between changes; a failure prints the seed that replays it.
@@ -564,6 +570,7 @@ jobs:
           tar -xf tests.tar tools/renium/target/x86_64-pc-windows-msvc/fast/renium.exe
           Remove-Item tests.tar, tests.tar.zst
           "RENIUM_CLI_BUILD=$(Join-Path $PWD 'tools/renium/target/x86_64-pc-windows-msvc/fast/renium.exe')" >> $env:GITHUB_ENV
+          & tools/renium/tests/program-needs.ps1 -Program tools/renium/target/x86_64-pc-windows-msvc/fast/renium.exe
           node tools/renium-vscode-extension/scripts/sync-assets.mjs --docs-only
 
       - name: Build both Studio plugin formats
@@ -577,6 +584,11 @@ jobs:
           if ((Get-Item -LiteralPath $pluginBinary).Length -lt 16) { throw "Rojo produced an unexpectedly small binary plugin" }
           if (-not ([IO.File]::ReadAllText($pluginXml).Contains("<roblox"))) { throw "The XML plugin is not a Roblox model" }
           Copy-Item -LiteralPath $pluginBinary -Destination tools/renium-vscode-extension/assets/Renium.rbxm -Force
+
+      - name: Install, update and uninstall it as a package
+        shell: powershell
+        run: |
+          & tools/renium/tests/install-windows.ps1 -Cli $env:RENIUM_CLI_BUILD -Plugin (Join-Path $env:RUNNER_TEMP "Renium.rbxm")
 
       - name: Test Studio plugin modules
         run: |

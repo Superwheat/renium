@@ -8,6 +8,7 @@
     "types": ["node"]
   },
   "include": [
+    "src/extension.ts",
     "src/cliResolution.ts",
     "src/gitSync.ts",
     "src/agentInstructions.ts",

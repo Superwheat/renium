@@ -153,6 +153,16 @@ Enumerated 2026-11-01 from the code, the guides (links.md, projects.md, plugins.
 | PLUG-056 | simultaneous same-line edits | C1; Main 5 lines | host "line 3 host" and guest "line 3 guest" within 1 ms, so both saves may be folded into the room before either arrives | both folders end with both versions between `<<<<<<< host`/`>>>>>>> room` (or `<<<<<<< guest`) markers, never `line 3 host\nline 3 guest` | col/mirror.rs:470 (`mark_concurrent`: a remote save recorded against the same shared text as the pending local save); col/document.rs:92, 426 | runner PLUG-056; `edits_of_the_same_line_flushed_before_either_arrives_keep_both_versions_between_markers`, `crlf_edits_of_the_same_line_flushed_before_either_arrives_keep_both_versions_between_markers` | small |
 | PLUG-057 | link added while the room runs | C1, no manifest; host writes links/Logger.luau first (stays local) | host `rbx lka --id logger --source links/Logger.luau RS[Logger]` | guest gets renium-link.json and links/Logger.luau from that one save; guest `lks` `linkCount` 1 | col/mirror.rs:615 (`flush_local` refreshes the inputs before filtering a manifest save and rescans); plk/mod.rs:373 (the manifest path is watched before it exists) | runner PLUG-057; `a_link_manifest_saved_while_the_room_runs_reaches_a_guest_with_its_sources`, `a_link_added_to_the_manifest_while_the_room_runs_reaches_a_guest_with_its_source` | small |
 
+## I. Studio's own undo, Git and shared sessions beside an open Studio
+
+| id | feature | precondition | action | must-hold | how proven | covered by | size |
+|---|---|---|---|---|---|---|---|
+| LINK-101 | a push adds no undo step | Studio open, Live Sync off; an undo step "Mine" of the person | `ps` of a script, a value and a new instance; Studio's undo | the undo is "Mine" before and after; what was pushed stays after it | ChangeHistoryService:GetCanUndo | runner LINK-101 | small |
+| LINK-102 | a push puts terrain back | terrain filled and pulled | paint, `ps --replace-studio`; clear, push; Studio's undo, push | the voxels are the pulled ones each time | Terrain:ReadVoxels | runner LINK-102 | small |
+| LINK-103 | an undo keeps the selection | Props.Crate selected | `ps` of a value; `rev --sync latest --apply-studio` | the value is back, Props.Crate is selected | Selection:Get | runner LINK-103 | small |
+| LINK-104 | Git under Live Sync | repository made with `vci`, `lon` | checkout of a branch, merge of two that changed one store, `stash -u`, an edit in Studio, `stash pop` | Studio and the files are what Git wrote each time and stay so; Studio's edit stays | both sides read until they agree | runner LINK-104 | small |
+| LINK-105 | a shared session with Studio | `lon`, `collab start --local`, a guest joined | the guest edits a script, a new script and a value; Studio edits a script and a value | the host's Studio has the guest's, the guest's files have Studio's | both sides read until they agree | runner LINK-105 | small |
+
 ## Notes on rows without a located code path
 
 - N1: `rbx collab relay deploy` needs Node.js and a Cloudflare browser sign-in (col/relay.rs:131); no unattended row.

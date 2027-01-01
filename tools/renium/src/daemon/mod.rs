@@ -1812,6 +1812,9 @@ thread_local! {
     /// answers for it.
     pub(crate) static TEST_DAEMON: std::cell::Cell<Option<TestAnswer>> =
         const { std::cell::Cell::new(None) };
+    /// Whether the request that `TEST_DAEMON` answers was approved beforehand.
+    pub(crate) static TEST_APPROVED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 #[cfg(not(test))]
@@ -1902,6 +1905,7 @@ fn ask_daemon(
 ) -> Result<Option<Value>> {
     #[cfg(test)]
     if let Some(answer) = TEST_DAEMON.get() {
+        TEST_APPROVED.set(approved);
         return Ok(Some(answer(operation, &parameters)).filter(|answer| !answer.is_null()));
     }
     let opcode = automation::opcode_by_id(operation)?;
@@ -2371,6 +2375,19 @@ mod connection_limit_tests {
     use std::io::{BufRead, BufReader};
 
     use super::*;
+
+    #[test]
+    fn freed_memory_goes_back_within_a_moment() {
+        release_freed_memory_when_idle();
+        // SAFETY: reading an option has no preconditions.
+        let option = |option| unsafe { libmimalloc_sys::mi_option_get(option) };
+        assert_eq!([option(5), option(15)], [1, 100]);
+    }
+
+    #[test]
+    fn a_command_waits_long_enough_for_a_daemon_on_a_loaded_computer() {
+        assert!(SHARED_DAEMON_START_TIMEOUT >= Duration::from_secs(15));
+    }
 
     #[test]
     fn a_connection_over_the_limit_is_told_the_daemon_is_busy() {

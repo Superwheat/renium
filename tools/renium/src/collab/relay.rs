@@ -156,3 +156,76 @@ pub(crate) fn deploy() -> Result<Value> {
     set_default_relay(Some(&url))?;
     Ok(json!({ "relay": url, "deployed": true, "workspace": root.display().to_string() }))
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn a_relay_is_put_up_and_rooms_are_made_there() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let test = "collab::relay::tests::a_relay_is_put_up_and_rooms_are_made_there";
+        if !crate::tests::support::runs_in_its_own_process(test) {
+            return;
+        }
+        let (folder, _removed) = crate::tests::support::folder_for_programs("relay");
+        for name in ["HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "PATH"] {
+            let value = match name {
+                "PATH" => format!("{}:/usr/bin:/bin", folder.display()),
+                _ => folder.display().to_string(),
+            };
+            // SAFETY: this test is alone in its process.
+            unsafe { std::env::set_var(name, value) };
+        }
+        let says = |name: &str, script: &str| {
+            let program = folder.join(name);
+            let asked = folder.join("asked");
+            let script = format!(
+                "#!/bin/sh\necho {name} \"$@\" >> '{}'\n{script}\n",
+                asked.display()
+            );
+            fs::write(&program, script).unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let asked = || {
+            let asked = fs::read_to_string(folder.join("asked")).unwrap_or_default();
+            let _ = fs::remove_file(folder.join("asked"));
+            let words = asked.lines().map(|line| line.split(' ').take(2));
+            words
+                .map(Vec::from_iter)
+                .map(|words| words.join(" "))
+                .collect::<Vec<_>>()
+        };
+
+        assert!(set_default_relay(Some("ftp://a.example")).is_err());
+        assert_eq!(default_relay(), None);
+        set_default_relay(Some(" https://own.example/ ")).unwrap();
+        assert_eq!(default_relay().as_deref(), Some("https://own.example"));
+
+        says("npm", "exit 1");
+        says("npx", "echo nothing");
+        assert!(deploy().unwrap_err().to_string().starts_with("npm install"));
+        assert_eq!(asked(), ["npm install"]);
+        says("npm", "");
+        let told = deploy().unwrap_err().to_string();
+        assert!(told.contains("no workers.dev address"), "{told}");
+        assert_eq!(asked(), ["npm install", "npx --yes"]);
+        assert_eq!(default_relay().as_deref(), Some("https://own.example"));
+
+        says(
+            "npx",
+            "cat src/index.ts wrangler.toml > ../deployed; echo '  https://r.me.workers.dev/ (1 s)'",
+        );
+        assert_eq!(deploy().unwrap()["relay"], "https://r.me.workers.dev");
+        assert_eq!(asked(), ["npx --yes"]);
+        assert_eq!(default_relay().as_deref(), Some("https://r.me.workers.dev"));
+        let deployed = relay_workspace().unwrap().join("../deployed");
+        let deployed = fs::read_to_string(deployed).unwrap();
+        assert_eq!(deployed, [WORKER_SOURCE, WORKER_CONFIG].concat());
+
+        set_default_relay(None).unwrap();
+        assert_eq!(default_relay(), None);
+    }
+}

@@ -22,6 +22,7 @@ use super::*;
 use crate::editor::types::{BulkColumnKind, BulkPropertyValues, EditorBulkPropertyPatch};
 use crate::tests::support::{SimRng as Rng, run_seeds_and, told};
 
+mod beside_git;
 mod panel_switches;
 
 type Marks = BTreeMap<String, usize>;
@@ -392,7 +393,7 @@ fn touched(
                     restructured,
                     refers_out,
                     path,
-                    now,
+                    now: Some(now),
                 });
             }
         }

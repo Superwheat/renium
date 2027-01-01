@@ -6599,6 +6599,25 @@ mod tests {
     }
 
     #[test]
+    fn a_decoded_store_outlasts_a_rest_of_the_daemon() {
+        let name = "settings::bytecode::tests::a_decoded_store_outlasts_a_rest_of_the_daemon";
+        if !crate::tests::support::runs_in_its_own_process(name) {
+            return;
+        }
+        let document = SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: vec![hierarchy_instance("a", None)],
+        };
+        let bytes = encode_settings_bytecode(&document).unwrap();
+        let first = cached_settings_document(&bytes).unwrap();
+        crate::daemon::memory::drop_caches();
+        assert!(Arc::ptr_eq(
+            &first,
+            &cached_settings_document(&bytes).unwrap()
+        ));
+    }
+
+    #[test]
     fn settings_bytecode_rejects_parent_cycles_on_decode() {
         let document = SettingsBytecode {
             version: SETTINGS_BINARY_VERSION,

@@ -1064,6 +1064,11 @@ pub(crate) struct AttributeGuard {
 }
 
 impl AttributeGuard {
+    #[cfg(test)]
+    pub(crate) fn of_nothing() -> Self {
+        Self { kept: None }
+    }
+
     pub(crate) fn finish(&mut self) -> Result<()> {
         self.kept
             .take()
@@ -1153,6 +1158,12 @@ pub(crate) struct Heard(#[allow(dead_code)] Kept);
 pub(crate) fn hear(pid: u32) -> Result<Heard> {
     let (kept, ()) = Desk::open(pid)?.prepare("heard", ())?;
     Ok(Heard(kept))
+}
+
+pub(crate) fn hold_mouse(pid: u32, starts: bool) -> Result<crate::studio::game_mouse::Held> {
+    let (kept, told) = Desk::open(pid)?.prepare("mouse", starts)?;
+    let _by = Box::new(kept);
+    Ok(crate::studio::game_mouse::Held { told, _by })
 }
 
 pub(crate) struct AudioTap {

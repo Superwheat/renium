@@ -208,7 +208,11 @@ pub(crate) fn studio_log_for_process(pid: u32, started_unix: Option<u64>) -> Opt
 const LOG_STARTUP_BYTES: u64 = 1024 * 1024;
 
 fn studio_log_startup(pid: u32, started_unix: Option<u64>) -> Option<String> {
-    let file = std::fs::File::open(studio_log_for_process(pid, started_unix)?).ok()?;
+    log_startup(&studio_log_for_process(pid, started_unix)?)
+}
+
+fn log_startup(log: &Path) -> Option<String> {
+    let file = std::fs::File::open(log).ok()?;
     let mut head = Vec::new();
     file.take(LOG_STARTUP_BYTES).read_to_end(&mut head).ok()?;
     Some(String::from_utf8_lossy(&head).into_owned())
@@ -1686,6 +1690,17 @@ mod tests {
     };
 
     #[test]
+    fn a_process_is_as_old_as_it_is() {
+        let mut process = crate::tests::support::sleeper();
+        let started = super::studio_process_started_unix(process.id());
+        process.kill().unwrap();
+        process.wait().unwrap();
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        let age = now.abs_diff(started.unwrap());
+        assert!(age <= 20, "{age} s old");
+    }
+
+    #[test]
     fn a_studio_from_before_an_update_is_named_with_the_step_that_helps() {
         let part = |plugin: &str, replaced: [bool; 2]| {
             super::outdated_part(plugin, "0.8.0", replaced[0], replaced[1])
@@ -2122,6 +2137,19 @@ mod tests {
             });
             assert!(verdict.contains(expected), "{verdict}");
         }
+    }
+
+    #[test]
+    fn a_long_log_is_read_only_at_its_start() {
+        let log = crate::tests::support::temp_dir("long-log").join("0.1_Studio.log");
+        let start = "t,2.1 [FLog::PlaceManager] Start to open place\n";
+        std::fs::write(&log, start).unwrap();
+        assert_eq!(super::log_startup(&log).as_deref(), Some(start));
+        let file = std::fs::File::options().write(true).open(&log).unwrap();
+        file.set_len(40 * super::LOG_STARTUP_BYTES).unwrap();
+        let read = super::log_startup(&log).unwrap();
+        assert!(read.starts_with(start));
+        assert_eq!(read.len() as u64, super::LOG_STARTUP_BYTES);
     }
 
     #[test]

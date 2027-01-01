@@ -1164,7 +1164,7 @@ def console_filters_fold_and_follow(ctx: Context):
         newer = _poll(ctx, lambda: (lambda r: r if r.get("entries") else None)(ctx.rbx("co", "--server", "--since-seq", str(mark), timeout=60)))
         ctx.expect(newer and [e.get("message") for e in newer.get("entries")] == ["again"], f"since-seq: {newer and newer.json}")
         ctx.rbx("l", "--server", "--detach", "ticker", "local L = require(game.ReplicatedStorage.Log) task.wait(1.5) for i = 1, 3 do L.p('follow tick') task.wait(0.3) end", timeout=60)
-        streamed = _stream(ctx, 5, "co", "--server", "-f", "--grep", "follow tick")
+        streamed = _stream(ctx, 5, "co", "--server", "-f", "--interval-ms", "100", "--grep", "follow tick")
         ticks = re.findall(r"follow tick(?: \(x(\d+)\))?\r?$", streamed, re.MULTILINE)
         ctx.expect(sum(int(times or 1) for times in ticks) == 3, f"co -f: {streamed[:600]!r}")
     finally:

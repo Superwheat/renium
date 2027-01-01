@@ -1,5 +1,6 @@
 // This program plays Studio: its own calls are led to the rules for panels, and
 // what goes through them stays as it was.
+#include "../renium_connection_macos.h"
 #include "../renium_settings_wait.h"
 
 #include <sys/socket.h>
@@ -164,7 +165,7 @@ int main()
     int ends[2];
     check(!socketpair(AF_UNIX, SOCK_STREAM, 0, ends), "no connection for the test");
     hold();
-    releaseAfter(ends[0]);
+    whenClosed(ends[0], release);
     check(isHeld() && getenv(kHeld), "a test does not lack panels");
     studioBegins(held);
     studioWorks(held);

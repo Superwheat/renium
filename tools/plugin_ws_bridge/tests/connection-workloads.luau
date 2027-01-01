@@ -187,6 +187,7 @@ for _, failure in { "success-send", "error-send", "error-event", "closed-event" 
 	assert(not config.programConnected("one"), "a Renium without a connection is gone")
 	assert(not config.bridgeChannels[1].ready, "reconnect must not retain the previous registration")
 	local reconnect = assert(reconnectTimer(), `{failure} must schedule one reconnect`)
+	assert(reconnect.seconds == context.fastReconnectSeconds, `{failure} must try again fast`)
 	failSend = false
 	reconnect.callback()
 	sockets[#sockets].Opened:Fire()

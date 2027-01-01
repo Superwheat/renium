@@ -66,6 +66,10 @@ Size small = baseplate fixture. All rows run on Windows, macOS and Linux.
 | TOOL-013 | turns | `turn NAME MINUTES WHY` by three agents, a command without a turn, `turn`, `-x`, `turn … -- COMMAND` | the order of asking; whose turn it is and why; files stay readable; free at the end |
 | TOOL-014 | checks that stay true | a number that is never the same; another base value; a function renamed or called with too few arguments | a range, then a failure; `brokenChecks` in `ck`, `ck --types`, `se` and `ps`; found by `sg` |
 | TOOL-015 | Studio's own windows | `sp --all`, `sp Explorer --shot`, `sp Studio --shot`, a name typed into Properties and a click on a row further down, three texts in the Explorer's search box, a double click on a script, three menus of the ribbon, the menu of two panels' titles, `sp "Beta Features"`, `sp Cancel` | windows and commands listed; what a panel shows and its picture, of Studio itself only the 3D view; the part has the name and the value; each text takes the place of the last; the script opens; each menu lists its items, and Cancel closes nothing but menus; the dialog opens and closes |
+| TOOL-101 | setup of a test | `play -s --setup` with a loop and a connection, `go` right after, `inp click Shop.Buy` past a Frame | both go on a second later; the walk arrives; the button is found |
+| TOOL-102 | a Studio that ends | `l` for 100 s, `sx --terminate` meanwhile | an answer within 10 s that names `rbx ro` |
+| TOOL-103 | checks and watchers | `ck --strict --all`, `se --modernize`, `sm --watch --interval-ms`, `ad watch --interval-ms`; no Studio | what may be nil; `task.wait`; each output follows its file within 3 s |
+| TOOL-104 | a turn of its own | `turn NAME 5 --copy --own -- rbx l …` | the command ran in a second Studio; the first one is unchanged |
 
 ## E. Pictures and films (areas/looks.py)
 
@@ -99,6 +103,7 @@ Size small = baseplate fixture. All rows run on Windows, macOS and Linux.
 | FILM-107 | inputs | `inp --frames-ms --crop`, `--profile`, `--failure-shot`, `wait --result --shot` | before and after the press; frame times and what was hit; a picture of the failure; value and picture |
 | FILM-108 | sounds | three sounds in a film, two of them the same at once, `rs --no-audio` | each with its time; the two named; no sound track |
 | FILM-109 | animations | `rs --studio --look-at R15 --play` a KeyframeSequence, `re` | other poses half a second later; `motion`; nothing left in Workspace |
+| FILM-110 | where a film goes | `re -o clips/film.mp4` with and without `--no-review`, `re -o film.mov` | the film in a new folder, read by `rf` with its `gameTime`; refused, and the recording goes on |
 
 ## F. Tests and what is read from them (areas/sessions.py)
 

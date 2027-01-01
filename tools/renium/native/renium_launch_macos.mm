@@ -1,9 +1,9 @@
 #import <AppKit/AppKit.h>
 #import <objc/runtime.h>
 #include <atomic>
+#include <cerrno>
 #include <mutex>
 #include <cstdlib>
-#include <ctime>
 #include <cstring>
 #include <limits.h>
 #include <mach-o/dyld.h>
@@ -17,6 +17,8 @@
 #include "renium_saves_macos.h"
 #include "renium_settings_wait.h"
 #endif
+#include "renium_connection_macos.h"
+#include "renium_game_mouse_qt.h"
 #include "renium_players_macos.h"
 #include "renium_test_copy.h"
 
@@ -100,13 +102,6 @@ const char* childExecutable(const char* path)
     return enginePath[0] && std::strcmp(path, enginePath) == 0 ? launcherPath : path;
 }
 
-double now()
-{
-    struct timespec value{};
-    clock_gettime(CLOCK_MONOTONIC, &value);
-    return value.tv_sec + value.tv_nsec / 1e9;
-}
-
 bool backgroundRequest()
 {
     // Like the Windows guard, this lasts for the process's lifetime: late
@@ -120,7 +115,7 @@ bool backgroundRequest()
     // AppKit's user activation remains intact (Dock, Cmd-Tab, clicking a
     // window). Only Studio's own unsolicited requests are suppressed.
     NSEvent* event = NSApp.currentEvent;
-    if (event && now() - event.timestamp < 0.5)
+    if (event && renium_game_mouse::seconds() - event.timestamp < 0.5)
         switch (event.type)
         {
             case NSEventTypeLeftMouseDown:
@@ -162,6 +157,11 @@ void applyPointerOwnership(bool owner)
         if (owner) originalHide(NSCursor.class, @selector(hide));
         else originalUnhide(NSCursor.class, @selector(unhide));
     }
+}
+
+void applyPointerOwnership()
+{
+    applyPointerOwnership(NSApp.active && !renium_game_mouse::isWithheld());
 }
 
 CGError pointerWarp(CGPoint point)
@@ -220,12 +220,32 @@ void installPointerGuard()
                         // application became active through the user (Dock,
                         // Cmd-Tab, a click) or the system: the guard is over.
                         guarded.store(false, std::memory_order_relaxed);
-                        applyPointerOwnership(true);
+                        applyPointerOwnership(!renium_game_mouse::isWithheld());
                     }];
     [center addObserverForName:NSApplicationWillResignActiveNotification
                         object:nil
                          queue:nil
                     usingBlock:^(NSNotification*) { applyPointerOwnership(false); }];
+}
+
+// The tests that Renium runs here, and whether somebody has clicked into the
+// game of the last one.
+std::atomic<int> tests{0};
+std::atomic<bool> clicked{false};
+std::atomic<bool> watchesClicks{false};
+
+// On the thread of Studio's windows.
+bool watchClicks()
+{
+    if (!watchesClicks && renium_game_mouse::connect())
+        watchesClicks = [NSEvent
+            addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown
+                                         handler:^NSEvent*(NSEvent* event) {
+                                             const double at = event.timestamp;
+                                             renium_game_mouse::attempt([at] { renium_game_mouse::onPress(at); });
+                                             return event;
+                                         }] != nil;
+    return watchesClicks;
 }
 
 using Activate = void (*)(id, SEL, BOOL);
@@ -268,6 +288,19 @@ void frontRegardless(id window, SEL selector)
         originalOrder(window, @selector(orderWindow:relativeTo:), NSWindowBelow, 0);
     else originalFrontRegardless(window, selector);
 }
+}
+
+namespace renium_game_mouse
+{
+static bool isWithheld() { return watchesClicks && tests > 0 && !clicked; }
+
+static void give()
+{
+    clicked = true;
+    applyPointerOwnership();
+}
+
+static double seconds() { return NSProcessInfo.processInfo.systemUptime; }
 }
 
 extern "C" bool ReniumArmLaunchGuard()
@@ -327,10 +360,27 @@ extern "C" bool ReniumWantPanels()
 extern "C" void ReniumReleasePanelsAfter(int connection)
 {
 #if defined(__arm64__)
-    renium_panels::releaseAfter(connection);
+    whenClosed(connection, renium_panels::release);
 #else
     close(connection);
 #endif
+}
+
+// Renium starts a test here, or one that it started runs here now, until it
+// closes this connection.
+extern "C" void ReniumHoldMouse(bool starts, int connection)
+{
+    ++tests;
+    if (starts) clicked = false;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!watchClicks()) return;
+        applyPointerOwnership();
+        renium_game_mouse::attempt(starts ? renium_game_mouse::onStart : renium_game_mouse::onJoin);
+    });
+    whenClosed(connection, [] {
+        --tests;
+        dispatch_async(dispatch_get_main_queue(), ^{ applyPointerOwnership(); });
+    });
 }
 
 // Kind 1 separates the saves of this Studio and its tests as the order says, and
