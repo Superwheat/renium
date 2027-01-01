@@ -1160,6 +1160,12 @@ pub(crate) fn hear(pid: u32) -> Result<Heard> {
     Ok(Heard(kept))
 }
 
+pub(crate) fn hold_mouse(pid: u32, starts: bool) -> Result<crate::studio::game_mouse::Held> {
+    let (kept, told) = Desk::open(pid)?.prepare("mouse", starts)?;
+    let _by = Box::new(kept);
+    Ok(crate::studio::game_mouse::Held { told, _by })
+}
+
 pub(crate) struct AudioTap {
     kept: Kept,
     state: TapState,
@@ -1241,6 +1247,60 @@ mod tests {
     use std::time::UNIX_EPOCH;
 
     use super::*;
+
+    /// A shell stands in for Wine's server and another one for Studio.
+    #[test]
+    fn a_wine_server_that_greets_nobody_is_told_from_a_studio_that_hangs() {
+        use std::os::unix::net::UnixListener;
+        use std::process::{Child, Stdio};
+        let root = crate::tests::support::temp_dir("wine-stands");
+        let prefix = root.join("prefix");
+        fs::create_dir(&prefix).unwrap();
+        let of = fs::metadata(&prefix).unwrap();
+        let folder = root.join(format!("server-{:x}-{:x}", of.dev(), of.ino()));
+        fs::create_dir(&folder).unwrap();
+        let shell = crate::tests::support::program_dir("wine-stands").join("wine64-preloader");
+        fs::copy("/bin/sh", &shell).unwrap();
+        let wait = |folder: &Path| -> Child {
+            let mut waits = Command::new(&shell);
+            waits.args(["-c", "read line"]).current_dir(folder);
+            let waits = waits.env_clear().env("WINEPREFIX", &prefix);
+            let waits = waits.stdin(Stdio::piped()).spawn().unwrap();
+            // The system fills this in a moment after the start.
+            while fs::read(format!("/proc/{}/environ", waits.id()))
+                .unwrap()
+                .is_empty()
+            {
+                thread::yield_now();
+            }
+            waits
+        };
+        let mut studio = wait(&root);
+        assert_eq!(wine_stands(studio.id()), None, "no server runs");
+        let line = UnixListener::bind(folder.join("socket")).unwrap();
+        let mut server = wait(&folder);
+        let told = wine_stands(studio.id()).expect("the server greets nobody");
+        for part in [
+            &format!("pid {}", server.id()),
+            "hangs",
+            "rbx sx --terminate",
+        ] {
+            assert!(told.contains(part), "{told}");
+        }
+        let greets = thread::spawn(move || {
+            // The first caller is the one that went without a greeting.
+            for _ in 0..2 {
+                let (mut caller, _) = line.accept().unwrap();
+                let _ = std::io::Write::write_all(&mut caller, &[0]);
+            }
+        });
+        assert_eq!(wine_stands(studio.id()), None, "one that greets works");
+        greets.join().unwrap();
+        for process in [&mut studio, &mut server] {
+            process.kill().unwrap();
+            process.wait().unwrap();
+        }
+    }
 
     #[test]
     fn a_lone_linux_program_takes_the_windows_one_of_an_installation_of_its_version() {

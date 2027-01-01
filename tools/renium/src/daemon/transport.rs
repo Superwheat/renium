@@ -94,13 +94,22 @@ pub(crate) fn is_loopback_endpoint(address: &SocketAddr) -> bool {
 /// of connections, it has none left for a moment and ends a new one at once with
 /// "address in use", which tells nothing of the port that was asked.
 pub(crate) fn connect_here(address: &SocketAddr, limit: Duration) -> io::Result<TcpStream> {
-    let asked = Instant::now();
-    loop {
+    once_a_port_is_left(limit, || {
         #[cfg(windows)]
         if windows_listens(address).is_ok_and(|listens| !listens) {
             return Err(io::ErrorKind::ConnectionRefused.into());
         }
-        match TcpStream::connect_timeout(address, limit) {
+        TcpStream::connect_timeout(address, limit)
+    })
+}
+
+fn once_a_port_is_left<T>(
+    limit: Duration,
+    mut connect: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let asked = Instant::now();
+    loop {
+        match connect() {
             Err(error) if error.kind() == io::ErrorKind::AddrInUse && asked.elapsed() < limit => {
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -437,7 +446,11 @@ pub(crate) fn ports_connected_from(pid: u32) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::{connect_here, own_process_holds, pid_for_tcp_connection, ports_connected_from};
+    use super::{
+        connect_here, once_a_port_is_left, own_process_holds, pid_for_tcp_connection,
+        ports_connected_from,
+    };
+    use std::io;
     use std::net::{TcpListener, TcpStream};
     use std::time::{Duration, Instant};
 
@@ -452,6 +465,31 @@ mod tests {
             assert!(connect_here(&address, Duration::from_secs(5)).is_err());
             assert!(asked.elapsed() < Duration::from_secs(1));
         }
+    }
+
+    /// Windows says "address in use" for a moment when it has no port left for
+    /// the connection itself, which tells nothing of the other end.
+    #[test]
+    fn a_connection_waits_for_a_free_port_and_for_nothing_else() {
+        let tried = std::cell::Cell::new(0);
+        let connect = |fails: u32, kind: io::ErrorKind| {
+            tried.set(0);
+            once_a_port_is_left(Duration::from_millis(200), || {
+                tried.set(tried.get() + 1);
+                match tried.get() > fails {
+                    true => Ok(()),
+                    false => Err(kind.into()),
+                }
+            })
+        };
+        assert!(connect(3, io::ErrorKind::AddrInUse).is_ok());
+        assert_eq!(tried.get(), 4);
+        let refused = connect(1, io::ErrorKind::ConnectionRefused).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
+        assert_eq!(tried.get(), 1);
+        let asked = Instant::now();
+        assert!(connect(u32::MAX, io::ErrorKind::AddrInUse).is_err());
+        assert!(asked.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

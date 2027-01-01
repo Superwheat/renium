@@ -62,7 +62,15 @@ fn program(pid: u32) -> Result<PathBuf> {
     Ok(program)
 }
 
+/// The program that a test has in place of Studio's own, by its Studio.
+#[cfg(test)]
+static TEST_PROGRAMS: Mutex<BTreeMap<u32, fn() -> Command>> = Mutex::new(BTreeMap::new());
+
 fn command(pid: u32) -> Result<Command> {
+    #[cfg(test)]
+    if let Some(program) = TEST_PROGRAMS.lock_recover().get(&pid) {
+        return Ok(program());
+    }
     let program = program(pid)?;
     #[cfg(target_os = "linux")]
     let command = {
@@ -610,7 +618,7 @@ pub(crate) fn request(parameters: &Value, bridge: &Arc<BridgeServer>) -> Result<
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -649,5 +657,210 @@ mod tests {
         assert_eq!(job.told(Duration::ZERO).unwrap()["status"], "running");
         end.send(()).unwrap();
         assert_eq!(job.told(ASK_LIMIT).unwrap()["text"], "made");
+    }
+    const STANDS_IN: &str = "RENIUM_TEST_STUDIO_MCP";
+
+    /// No test of its own: others start it in place of Studio's MCP program. It
+    /// serves the Studio `mine` beside another one, asks for more rights, and
+    /// its tool `heard` tells what came to it.
+    #[test]
+    fn stands_in_for_the_program_of_studio() {
+        if std::env::var_os(STANDS_IN).is_none() {
+            return;
+        }
+        let kinds = |kinds: &[(&str, &str)]| {
+            let kinds = kinds.iter();
+            let kinds = kinds.map(|(name, kind)| (name.to_string(), json!({ "type": kind })));
+            json!({ "properties": Value::Object(kinds.collect()) })
+        };
+        let tools = json!([
+            { "name": "request_permission_change", "inputSchema": kinds(&[]) },
+            { "name": "heard", "inputSchema": kinds(&[]) },
+            { "name": "store_image", "inputSchema": kinds(&[("filePath", "string")]) },
+            { "name": "fails", "inputSchema": kinds(&[("studio_id", "string")]) },
+            { "name": "save_place", "inputSchema": kinds(&[
+                ("studio_id", "string"),
+                ("notes", "string"),
+            ]) },
+            { "name": "generate_mesh", "inputSchema": kinds(&[
+                ("studio_id", "string"),
+                ("async", "boolean"),
+                ("datamodel_type", "string"),
+                ("textPrompt", "string"),
+                ("maxTriangles", "integer"),
+                ("hintImage", "string"),
+            ]) },
+        ]);
+        let text = |text: &str| json!({ "content": [{ "type": "text", "text": text }] });
+        let data = |data: Value| json!({ "structuredContent": data });
+        // The harness prints the name of this test without an end of its line.
+        std::println!();
+        let mut heard = Vec::new();
+        let mut waited = 0;
+        for line in std::io::stdin().lines() {
+            let asked = serde_json::from_str::<Value>(&line.unwrap()).unwrap();
+            if asked["method"] == "notifications/initialized" {
+                for (id, method) in [(900, "elicitation/create"), (901, "ping")] {
+                    std::println!("{}", json!({ "id": id, "method": method, "params": {} }));
+                }
+                continue;
+            }
+            if asked["method"].is_null() {
+                heard.push(asked);
+                continue;
+            }
+            let call = &asked["params"];
+            let result = match call["name"].as_str() {
+                None if asked["method"] == "tools/list" => json!({ "tools": tools }),
+                None => json!({}),
+                Some("list_roblox_studios") => {
+                    data(json!({ "studios": [{ "id": "other" }, { "id": "mine" }] }))
+                }
+                Some("execute_luau") if call["arguments"]["studio_id"] == "mine" => text("one"),
+                Some("execute_luau") => text("nil"),
+                Some("heard") => data(json!({ "heard": heard })),
+                Some("save_place") => {
+                    let busy = call["arguments"]["notes"] == "busy";
+                    let status = if busy { "Failed" } else { "Saved" };
+                    data(json!({ "status": status, "took": call["arguments"] }))
+                }
+                Some("fails") => {
+                    let mut answer = text("Roblox has no room for it");
+                    answer["isError"] = json!(true);
+                    answer
+                }
+                Some("wait_job_finished") => {
+                    waited += 1;
+                    data(match waited {
+                        1 => json!({ "status": "Running" }),
+                        _ => json!({
+                            "status": "Completed",
+                            "jobResult": data(json!({ "tag": "made-1" })),
+                        }),
+                    })
+                }
+                Some(tool) => {
+                    heard.push(json!([tool, call["arguments"]]));
+                    match tool {
+                        "store_image" => text("rbxtemp://1"),
+                        _ => data(json!({ "jobId": "7" })),
+                    }
+                }
+            };
+            std::println!("{}", json!({ "id": asked["id"], "result": result }));
+        }
+    }
+
+    /// A bridge with the Studio `one`, whose MCP program a test stands in for.
+    /// Its plugin says what it was asked to place, and whether several people
+    /// edit its place.
+    pub(crate) fn studio_with_tools(pid: u32, team_create: bool) -> Arc<BridgeServer> {
+        use tungstenite::{Message, WebSocket, protocol::Role};
+        TEST_PROGRAMS.lock_recover().insert(pid, || {
+            let mut program = Command::new(std::env::current_exe().unwrap());
+            let test =
+                "studio::automation::roblox_tools::tests::stands_in_for_the_program_of_studio";
+            program.args(["--exact", test, "--nocapture"]);
+            program.env(STANDS_IN, "1");
+            program
+        });
+        let bridge = Arc::new(crate::studio::bridge::routing_tests::fixture());
+        let info = crate::studio::bridge::routing_tests::edit_info("one", 5);
+        let peer = crate::studio::bridge::routing_tests::connect_from(pid, &bridge, 0, info);
+        let mut peer = WebSocket::from_raw_socket(peer, Role::Client, None);
+        thread::spawn(move || {
+            while let Ok(Message::Text(text)) = peer.read() {
+                let asked = serde_json::from_str::<Value>(&text).unwrap();
+                let result =
+                    json!({ "ok": true, "placed": asked["params"], "teamCreate": team_create });
+                let answer = json!({ "id": asked["id"], "ok": true, "result": result });
+                if peer.send(Message::text(answer.to_string())).is_err() {
+                    break;
+                }
+            }
+        });
+        bridge
+    }
+
+    #[test]
+    fn a_tool_runs_in_the_studio_of_the_project_and_what_it_makes_goes_to_its_place() {
+        let bridge = studio_with_tools(4_000_000_001, false);
+        let picture = crate::tests::support::temp_dir("tool-picture").join("chest.png");
+        fs::write(&picture, "").unwrap();
+        let wanted = json!({ "name": "Chest", "parentPath": "Workspace.Made" });
+        let order = json!({
+            "tool": "generate_mesh",
+            "arguments": { "textPrompt": "12", "maxTriangles": "500" },
+            "image": { "file": picture, "as": "hintImage" },
+            "place": wanted,
+        });
+        let begun = request(&order, &bridge).unwrap();
+        assert_eq!(begun["status"], "running");
+        let wait = json!({ "job": begun["jobId"], "waitSeconds": 60 });
+        let made = request(&wait, &bridge).unwrap();
+        for (name, value) in [
+            ("name", "Chest"),
+            ("parentPath", "Workspace.Made"),
+            ("tag", "made-1"),
+        ] {
+            assert_eq!(made["placed"][name], value, "{made}");
+        }
+        let heard = request(&json!({ "tool": "heard", "waitSeconds": 60 }), &bridge).unwrap();
+        let heard = heard["result"]["heard"].as_array().unwrap();
+        let of = |name: &str| heard.iter().find(|call| call[0] == name).unwrap();
+        let stored = of("store_image")[1]["filePath"].as_str().unwrap();
+        assert!(stored.ends_with("chest.png"), "{stored}");
+        assert_eq!(
+            of("generate_mesh")[1],
+            json!({
+                "studio_id": "mine",
+                "async": true,
+                "datamodel_type": "Edit",
+                "textPrompt": "12",
+                "maxTriangles": 500,
+                "hintImage": "rbxtemp://1",
+            })
+        );
+        // Its form for more rights is the user's; only the other question is answered.
+        let answer = |id: u64| heard.iter().find(|answer| answer["id"] == id).unwrap();
+        assert!(answer(900)["error"].is_object() && answer(900)["result"].is_null());
+        assert!(answer(901)["result"].is_object());
+    }
+
+    #[test]
+    fn the_tools_of_studio_are_listed_and_a_wrong_call_says_what_is_wrong() {
+        let bridge = studio_with_tools(4_000_000_002, false);
+        let listed = request(&json!({}), &bridge).unwrap();
+        let names = listed["tools"].as_array().unwrap().iter();
+        let names = names
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        let all = [
+            "heard",
+            "store_image",
+            "fails",
+            "save_place",
+            "generate_mesh",
+        ];
+        assert_eq!(names, all);
+        for (tool, arguments, told) in [
+            ("fails", json!({}), "Roblox has no room for it"),
+            ("fly", json!({}), "has no tool fly; `rbx tool` lists"),
+            ("fails", json!({ "far": "1" }), "fails takes no far"),
+            (
+                "generate_mesh",
+                json!({ "maxTriangles": "many" }),
+                "maxTriangles of generate_mesh is",
+            ),
+        ] {
+            let order = json!({ "tool": tool, "arguments": arguments, "waitSeconds": 60 });
+            let error = format!("{:#}", request(&order, &bridge).unwrap_err());
+            assert!(error.contains(told), "{tool}: {error}");
+        }
+        let gone = request(&json!({ "job": "t0" }), &bridge).unwrap_err();
+        assert!(
+            gone.to_string().contains("There is no job t0 now"),
+            "{gone}"
+        );
     }
 }
