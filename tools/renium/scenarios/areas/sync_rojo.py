@@ -311,7 +311,7 @@ def _keep_steps(ctx: Context):
 
 
 def own_undo_steps_stay(ctx: Context, project: Project):
-    """SYNC-507: what Live Sync brings is no step of Studio's undo, and the steps somebody made before stay, also when much arrives at once."""
+    """SYNC-507: what Live Sync brings is no step of Studio's undo, and the steps somebody made before stay, also when much arrives at once; after an undo, chunks that only read leave the step to redo."""
     _keep_steps(ctx)
     project.rbx("lon", "--wait", "60", timeout=200)
     project.in_studio("the first sync", f"{PAD}.Size.Z", 6)
@@ -328,6 +328,8 @@ def own_undo_steps_stay(ctx: Context, project: Project):
     ctx.luau(undo)
     project.in_studio("the undone move", f"{PAD}.Position.Y < 49", True)
     project.in_studio("what Live Sync brought", f"#{KIT}.Heap:GetChildren() + #{KIT}.Tool.Source", 600 + len("return 'beside the step'\n"))
+    # Studio's own windows change while a chunk reads, and that is no edit.
+    ctx.luau("local label = game:GetService('PluginGuiService'):FindFirstChildWhichIsA('TextLabel', true) local name = label.Name label.Name ..= ' ' label.Name = name task.wait() return 1")
     ctx.luau("game:GetService('ChangeHistoryService'):Redo() return true")
     project.in_studio("the move again", f"{PAD}.Position.Y > 49", True)
 
@@ -983,7 +985,8 @@ def switches_of_the_panel(ctx: Context):
         return lambda: script.is_file() and f"switch {number}" in script.read_text(encoding="utf-8")
 
     def part(name: str):
-        return ctx.rbx("bg", "Workspace", f"Props.{name}", "-p", "Transparency", ok=None).json
+        found = ctx.rbx("bg", "Workspace", f"Props.{name}", "-p", "Transparency", ok=None).json
+        return None if isinstance(found, dict) else found
 
     def studio(number: int):
         ctx.luau(

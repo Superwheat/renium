@@ -222,7 +222,12 @@ end
 -- was seen; reading then costs the user nothing. A chunk that undoes or redoes
 -- itself gets no step while there is more to redo. Two steps in a row differ in
 -- name, which is how `changedAt` tells that the second was kept.
-local function beginUndoStep(history: ChangeHistoryService, step: string?, code: string): () -> ()
+local function beginUndoStep(
+	history: ChangeHistoryService,
+	step: string?,
+	code: string,
+	isSavedChange: (any, string?) -> boolean
+): () -> ()
 	local _, last = history:GetCanUndo()
 	local name = if step == "rbx l" then "rbx l " else "rbx l"
 	local canRedo = history:GetCanRedo()
@@ -234,8 +239,8 @@ local function beginUndoStep(history: ChangeHistoryService, step: string?, code:
 		end
 	else
 		for _, signal in { (game :: any).ItemChanged, game.DescendantAdded, game.DescendantRemoving } do
-			table.insert(connections, signal:Connect(function()
-				changed = true
+			table.insert(connections, signal:Connect(function(instance, property)
+				changed = changed or isSavedChange(instance, property)
 			end))
 		end
 	end
@@ -6333,7 +6338,8 @@ updateMouse()
 				return BridgeRun.withoutUndo(ownEdit)
 			end
 		elseif params.ownRead ~= true then
-			finishUndoStep = beginUndoStep(game:GetService("ChangeHistoryService"), runtimeContext.undoStep(), code)
+			finishUndoStep = beginUndoStep(
+				game:GetService("ChangeHistoryService"), runtimeContext.undoStep(), code, runtimeContext.isSavedChange)
 		end
 		local endLongRun = BridgeParallel.beginLongRun(timeoutSeconds)
 		local executionThread = task.defer(function()
