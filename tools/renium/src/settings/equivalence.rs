@@ -10451,23 +10451,23 @@ pub(crate) fn plugin_accesses_property_natively(
 }
 
 /// Values that the plugin sets through functions of the class, as the keys of a
-/// curve, and reads back there. They are saved in a form of Studio's own, and no
-/// plugin's capture has them.
+/// curve, and reads back there. They are saved in a form of Studio's own, so a
+/// capture of the plugin alone has those of the last sync (`keep_unread`).
 pub(crate) fn plugin_unpacks_property(class_name: &str, name: &str) -> bool {
-    matches!(
-        (class_name, name),
-        (
-            "FloatCurve" | "MarkerCurve" | "RotationCurve" | "ValueCurve",
-            "ValuesAndTimes"
-        ) | ("HapticEffect", "WaveformData")
-            | (
-                "HumanoidDescription",
-                "EmotesDataInternal" | "EquippedEmotesDataInternal"
-            )
-            | ("Path2D", "PropertiesSerialize")
-            | ("StyleQuery", "ConditionsSerialize")
-            | ("StyleRule", "PropertyTransitionsSerialize")
-    )
+    unpacked_fields(class_name).contains(&name)
+}
+
+/// Those values of a class.
+pub(crate) fn unpacked_fields(class_name: &str) -> &'static [&'static str] {
+    match class_name {
+        "FloatCurve" | "MarkerCurve" | "RotationCurve" | "ValueCurve" => &["ValuesAndTimes"],
+        "HapticEffect" => &["WaveformData"],
+        "HumanoidDescription" => &["EmotesDataInternal", "EquippedEmotesDataInternal"],
+        "Path2D" => &["PropertiesSerialize"],
+        "StyleQuery" => &["ConditionsSerialize"],
+        "StyleRule" => &["PropertyTransitionsSerialize"],
+        _ => &[],
+    }
 }
 
 pub(crate) fn reconciliation_property_is_unreadable(
@@ -10533,6 +10533,7 @@ pub(crate) fn reconciliation_property_is_unknown_when_absent(
         )
         || database.is_some_and(|database| {
             reconciliation_property_is_unreadable(database, class_name, name)
+                && !plugin_unpacks_property(class_name, name)
                 || crate::rbx::decode::is_unexposed_service_property(database, class_name, name)
                 || match crate::rbx::encode::rbx_property_descriptor(database, class_name, name) {
                     None => true,
@@ -11203,6 +11204,37 @@ mod tests {
                 database, class, "Enabled"
             ));
         }
+    }
+
+    /// The files of a description whose emotes nobody set have none of them, and
+    /// a curve without keys holds no bytes: where the other side has some, they
+    /// differ.
+    #[test]
+    fn values_that_only_functions_set_differ_from_none() {
+        let database = rbx_reflection_database::get().unwrap();
+        let held = [
+            ("FloatCurve", "ValuesAndTimes"),
+            ("MarkerCurve", "ValuesAndTimes"),
+            ("RotationCurve", "ValuesAndTimes"),
+            ("ValueCurve", "ValuesAndTimes"),
+            ("HapticEffect", "WaveformData"),
+            ("HumanoidDescription", "EmotesDataInternal"),
+            ("HumanoidDescription", "EquippedEmotesDataInternal"),
+            ("Path2D", "PropertiesSerialize"),
+            ("StyleQuery", "ConditionsSerialize"),
+            ("StyleRule", "PropertyTransitionsSerialize"),
+        ];
+        for (class, name) in held {
+            let compares = |has: bool| {
+                let value = json!("some");
+                reconciliation_property_compares(Some(database), class, name, &value, has, !has)
+            };
+            assert!(compares(true) && compares(false), "{class}.{name}");
+        }
+        let count = |class: &&str| unpacked_fields(class).len();
+        let classes = held.map(|(class, _)| class);
+        let classes = std::collections::BTreeSet::from(classes);
+        assert_eq!(classes.iter().map(count).sum::<usize>(), held.len());
     }
 
     #[test]

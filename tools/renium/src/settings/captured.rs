@@ -2797,19 +2797,67 @@ pub(crate) fn held_unique_ids(
     Ok(kept)
 }
 
-/// Gives the instances of `state` the UniqueIds the store `held` has for them.
-pub(crate) fn keep_unique_ids(state: &mut ServiceState, held: &[u8]) -> Result<()> {
+/// The values of `unpacked_fields` that the store `held` has for the instances
+/// of `observed`, each with the place of its instance. Namesakes that nothing
+/// tells apart have them in their order.
+fn held_unpacked_values(
+    held: &[u8],
+    observed: impl FnOnce() -> Result<SettingsBytecode>,
+) -> Result<Vec<(usize, String, Value)>> {
+    use crate::settings::equivalence::{settings_ids_told_in_order, unpacked_fields};
+
+    let reference = SettingsBytecode::held_structure(held)?;
+    let rows = (reference.instances.iter().enumerate())
+        .filter(|(_, instance)| !unpacked_fields(&instance.class_name).is_empty())
+        .map(|(row, _)| row)
+        .collect::<Vec<_>>();
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let observed = observed()?;
+    let Some((_, in_store, _)) = settings_ids_told_in_order(&reference, &observed) else {
+        return Ok(Vec::new());
+    };
+    let (instances, _) = crate::settings::bytecode::property_edit::decode_rows(held, &rows)?;
+    let held = (rows.into_iter().zip(instances)).collect::<HashMap<_, _>>();
+    let mut kept = Vec::new();
+    for (index, row) in in_store.into_iter().enumerate() {
+        let class = &observed.instances[index].class_name;
+        let held = row.and_then(|row| held.get(&row));
+        let Some(held) = held.filter(|held| held.class_name == *class) else {
+            continue;
+        };
+        let values = unpacked_fields(class).iter();
+        let values = values.filter_map(|name| held.properties.get_key_value(*name));
+        kept.extend(values.map(|(name, value)| (index, name.clone(), value.clone())));
+    }
+    Ok(kept)
+}
+
+/// Gives the instances of `state` what a capture of the plugin alone cannot
+/// read, as the store `held` has it for them: the UniqueIds and the values of
+/// `unpacked_fields`.
+pub(crate) fn keep_unread(state: &mut ServiceState, held: &[u8]) -> Result<()> {
     let records = collect_service_settings_binary_instances(state);
-    let kept = held_unique_ids(held, || {
+    let observed = || {
         let lookup = build_settings_binary_instance_lookup(state, &records);
         skeleton_parallel(state, &records, &lookup)
-    })?;
+    };
+    let ids = held_unique_ids(held, observed)?;
+    let values = match state.native_properties_by_instance {
+        None => held_unpacked_values(held, observed)?,
+        Some(_) => Vec::new(),
+    };
     let places = records.iter().map(|record| record.source_index);
     let places = places.collect::<Vec<_>>();
     drop(records);
-    for (index, id) in kept {
+    let ids = ids.into_iter().map(|(index, id)| {
         let value = json!({"_type": "UniqueId", "value": id});
-        (state.instances[places[index]].properties).insert(UNIQUE_ID.into(), value);
+        (index, UNIQUE_ID.to_string(), value)
+    });
+    for (index, name, value) in ids.chain(values) {
+        let properties = &mut state.instances[places[index]].properties;
+        properties.entry(name).or_insert(value);
     }
     Ok(())
 }

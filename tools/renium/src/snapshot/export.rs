@@ -44,7 +44,7 @@ use crate::project::structural::{
 };
 use crate::roblox::schema::{configure_bridge_property_candidates, load_rbx_dom_property_schema};
 use crate::settings::bytecode::blocks::same_structure_frame;
-use crate::settings::bytecode::captured::{UNIQUE_ID, keep_unique_ids};
+use crate::settings::bytecode::captured::{UNIQUE_ID, keep_unread};
 use crate::settings::bytecode::property_edit::root_values;
 use crate::settings::bytecode::{SettingsBytecode, encode_settings_bytecode, holds_any_string_set};
 use crate::settings::equivalence::{SettingsAlignment, align_settings_bytes_to_reference};
@@ -4651,6 +4651,99 @@ fn what_a_capture_cannot_read_stays_as_the_last_sync_left_it() -> Result<()> {
     Ok(())
 }
 
+/// The keys of a curve and the emotes of a description stay in the files where
+/// the plugin alone captures, whatever the format of the store; what the native
+/// part read stands as it is.
+#[test]
+fn a_capture_of_the_plugin_alone_has_the_values_that_only_functions_read() -> Result<()> {
+    use crate::settings::bytecode::SettingsBytecodeInstance;
+
+    let keys = |text: &str| json!({"_type": "BinaryString", "base64": text});
+    let held = [
+        ("Walk", "FloatCurve", "ValuesAndTimes", keys("AAAB")),
+        ("Walk", "FloatCurve", "ValuesAndTimes", keys("AAAC")),
+        (
+            "Rig",
+            "HumanoidDescription",
+            "EmotesDataInternal",
+            json!("Wave^5^\\"),
+        ),
+        ("Was", "RotationCurve", "ValuesAndTimes", keys("AAAD")),
+    ];
+    let service = "ReplicatedStorage";
+    let mut document = SettingsBytecode {
+        version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
+        instances: vec![SettingsBytecodeInstance::new(
+            "root".into(),
+            service.into(),
+            service.into(),
+            None,
+        )],
+    };
+    for (index, (name, class, property, value)) in held.iter().enumerate() {
+        let id = format!("one{index}");
+        let mut one = SettingsBytecodeInstance::new(id, (*name).into(), (*class).into(), Some(0));
+        one.properties.insert((*property).into(), value.clone());
+        document.instances.push(one);
+    }
+    let root = crate::tests::support::temp_dir("unread-values");
+    let _cleanup = OnDrop::new(|| {
+        let _ = fs::remove_dir_all(&root);
+    });
+    fs::create_dir_all(&root)?;
+    let store = root.join("held.renium");
+    let now = [
+        ("Rig", "HumanoidDescription", "EmotesDataInternal"),
+        ("Walk", "FloatCurve", "ValuesAndTimes"),
+        ("New", "FloatCurve", "ValuesAndTimes"),
+        ("Was", "FloatCurve", "ValuesAndTimes"),
+        ("Walk", "FloatCurve", "ValuesAndTimes"),
+    ];
+    let captured = |native: bool| -> Result<Vec<Option<Value>>> {
+        let instance =
+            |index: usize, name: &str, class: &str| crate::snapshot::types::SnapshotInstance {
+                name: name.into(),
+                class_name: class.into(),
+                instance_index: Some(index + 1),
+                parent_index: (index > 0).then_some(1),
+                debug_id: Some(format!("0_{}", index + 90)),
+                ..Default::default()
+            };
+        let mut instances = vec![instance(0, service, service)];
+        let rows = now.iter().enumerate();
+        instances.extend(rows.map(|(index, (name, class, _))| instance(index + 1, name, class)));
+        let parts = ExportedSnapshotParts {
+            class_defaults: json!({}),
+            unread_root_fields: Vec::new(),
+            open_root_fields: Vec::new(),
+            native_properties_by_instance: native.then(|| vec![Vec::new(); instances.len()]),
+            instances,
+        };
+        let held = parts.unread_from(service, || Ok(None), &store)?;
+        let state = exported_parts_to_service_state(service, parts, held)?;
+        let rows = state.instances[1..].iter().zip(now);
+        Ok(rows
+            .map(|(row, (.., name))| row.properties.get(name).cloned())
+            .collect())
+    };
+    let kept = [
+        Some(held[2].3.clone()),
+        Some(held[0].3.clone()),
+        None,
+        None,
+        Some(held[1].3.clone()),
+    ];
+    for bytes in [
+        encode_settings_bytecode(&document)?,
+        crate::settings::bytecode::encode_settings_bytecode_v11(&document)?,
+    ] {
+        fs::write(&store, bytes)?;
+        assert_eq!(captured(false)?, kept);
+        assert_eq!(captured(true)?, [const { None }; 5]);
+    }
+    Ok(())
+}
+
 /// The publication baseline of a stage's publish paths.
 pub(crate) type PublishBaseline<'a> = &'a dyn Fn(&[PathBuf]) -> Result<PathMap<PublishEntryState>>;
 
@@ -6066,7 +6159,7 @@ pub(crate) fn exported_parts_to_service_state(
         state.native_properties_by_instance = Some(native_properties);
     }
     if let Some(store) = store {
-        keep_unique_ids(&mut state, &store)?;
+        keep_unread(&mut state, &store)?;
     }
     #[cfg(feature = "count-live-memory")]
     super::memory::measure(service, &state);
