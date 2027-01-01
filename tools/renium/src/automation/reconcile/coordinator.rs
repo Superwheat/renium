@@ -1743,7 +1743,7 @@ fn left_beside(
 fn hold_last_sync_in(
     held: &mut VerifiedFullPush,
     (root, key): (&Path, &str),
-    last_sync: &StoredSnapshot,
+    (last_sync, at_hand): (&StoredSnapshot, Option<&ProjectSnapshot>),
     there: Option<(HeldBack, HeldEntries)>,
 ) -> Result<bool> {
     if held.held_at_pull().is_some() || there.is_some() {
@@ -1764,13 +1764,18 @@ fn hold_last_sync_in(
     let moved_stores = moved.iter().any(|path| is_store_path(path));
     let as_pulled = moved.iter().all(|path| super::merge::is_source_path(path))
         && sourcemap_as_left(root, held)?;
-    let mut files = last_sync.load_scopes(root, key, &moved)?;
-    let mut before = (moved.into_iter())
-        .map(|path| {
-            let entry = files.entries.remove(&path);
-            (path, entry)
-        })
-        .collect::<HeldEntries>();
+    let at_hand = |path: &PathBuf| {
+        let entry = at_hand?.entries.get(path)?;
+        (last_sync.holds_entry(path, entry)).then(|| (path.clone(), Some(entry.clone())))
+    };
+    let mut before = (moved.iter()).filter_map(at_hand).collect::<HeldEntries>();
+    let stored = (moved.into_iter()).filter(|path| !before.contains_key(path));
+    let stored = stored.collect::<Vec<_>>();
+    let mut files = last_sync.load_scopes(root, key, &stored)?;
+    before.extend(stored.into_iter().map(|path| {
+        let entry = files.entries.remove(&path);
+        (path, entry)
+    }));
     held.project.exchange(&mut before);
     if !as_pulled {
         let pulled = held.take_pulled();
@@ -3549,7 +3554,8 @@ impl Coordinator {
             let there = left_beside(&held, switches);
             let is_told = switches.is_none() || there.is_some() || held.held_at_pull().is_some();
             // Where a switch is set that can be Studio's own.
-            if hold_last_sync_in(&mut held, (root, key), &last_sync, there)? && !is_told {
+            let last_sync = (&last_sync, None);
+            if hold_last_sync_in(&mut held, (root, key), last_sync, there)? && !is_told {
                 (held.proof, held.sourcemap, held.pulled) = (Value::Null, None, None);
             }
         }
@@ -3619,6 +3625,7 @@ impl Coordinator {
         };
         let synced = (|| {
             let _span = crate::app::profile::span("held state: as Live Sync leaves it");
+            let at_hand = left.map(|left| &left.synced);
             let left = left.filter(|_| asks && !held.proof.is_null());
             let from = match left {
                 Some(_) => &held.proof,
@@ -3699,7 +3706,7 @@ impl Coordinator {
                 }
             }
             let root = Path::new(&context.root);
-            hold_last_sync_in(&mut held, (root, key), baseline, there)?;
+            hold_last_sync_in(&mut held, (root, key), (baseline, at_hand), there)?;
             held.left.stands = studio_order::kept_namesakes(&pull_state_path(root, key))?;
             held.proof = proof.clone();
             held.renew();
@@ -4330,11 +4337,16 @@ impl Coordinator {
             write_record(context, key, record)?;
         }
         log_reconcile_timing("incremental record write", phase);
+        let left = left_there.filter(|_| pending.is_empty()).map(|mut left| {
+            left.synced.clone_from(synced_now);
+            left.synced.entries.extend(generated.entries);
+            left
+        });
         Ok(AppliedEditorChanges {
             accepted,
             summary,
             deferred,
-            left: left_there.filter(|_| pending.is_empty()),
+            left,
         })
     }
 

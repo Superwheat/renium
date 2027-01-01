@@ -55,10 +55,12 @@ pub(crate) struct AppliedEditorChanges {
 }
 
 /// What a push left in Studio: the proof its commit took, and the stores it
-/// changed there, each as it was and as it is.
+/// changed there, each as it was and as it is. And the files it put into the
+/// last sync.
 pub(crate) struct LeftByPush {
     pub(super) proof: Value,
     pub(super) stores: Vec<(PathBuf, [SnapshotEntry; 2])>,
+    pub(super) synced: ProjectSnapshot,
 }
 
 impl LeftByPush {
@@ -76,7 +78,11 @@ impl LeftByPush {
             Some((path.clone(), sides))
         });
         let stores = stores.collect::<Option<Vec<_>>>()?;
-        (!proof.is_null()).then_some(Self { proof, stores })
+        (!proof.is_null()).then(|| Self {
+            proof,
+            stores,
+            synced: ProjectSnapshot::default(),
+        })
     }
 }
 
