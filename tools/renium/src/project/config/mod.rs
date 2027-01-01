@@ -4877,7 +4877,10 @@ pub(crate) fn user_headless_program() -> Result<Option<PathBuf>> {
 /// The kind of Studio that a turn opens for itself, where the user chose one.
 pub(crate) fn user_turn_studio() -> Option<crate::studio::renium::Kind> {
     let config = read_json_object_or_empty(&user_config_path().ok()?).ok()?;
-    (config["studioHeadlessTurns"] == true).then_some(crate::studio::renium::Kind::Headless)
+    Some(match config["studioHeadlessTurns"].as_bool()? {
+        true => crate::studio::renium::Kind::Headless,
+        false => crate::studio::renium::Kind::Usual,
+    })
 }
 
 fn user_program(key: &str) -> Result<Option<String>> {
@@ -5788,7 +5791,7 @@ fn writable_user_config_path() -> Result<PathBuf> {
     Ok(path)
 }
 
-fn user_config_path() -> Result<PathBuf> {
+pub(crate) fn user_config_path() -> Result<PathBuf> {
     if cfg!(windows) {
         return Ok(current_user_config(
             windows_user_config_path()?,
