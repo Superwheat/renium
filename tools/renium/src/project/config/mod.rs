@@ -6751,6 +6751,37 @@ mod tests {
         Ok(())
     }
 
+    /// Two modules of one name keep their rows once a store has them.
+    #[test]
+    fn a_module_beside_a_folder_of_its_name_stays_the_one_it_was() -> Result<()> {
+        let root = crate::tests::support::temp_dir("module-beside-folder");
+        let source = root.join("src/ReplicatedStorage");
+        fs::create_dir_all(source.join("V.x"))?;
+        fs::write(
+            root.join("default.project.json"),
+            r#"{ "name": "x", "tree": { "$className": "DataModel", "ReplicatedStorage": { "$path": "src/ReplicatedStorage" } } }"#,
+        )?;
+        for file in ["V.x/init.luau", "V.x.client.luau", "V.x.luau"] {
+            fs::write(source.join(file), "return 1")?;
+        }
+        let meta = r#"{"attributes":{"N":1}}"#;
+        fs::write(source.join("V.x.meta.json"), meta)?;
+        let services = ["ReplicatedStorage".to_string()];
+        let rows = || Ok::<_, anyhow::Error>(services_to_send((&root, &root), &services, &[])?);
+        let own = |document: &SettingsBytecode| {
+            let mut rows = document.instances.iter();
+            let own =
+                rows.find(|row| row.class_name == "ModuleScript" && row.attributes.is_empty());
+            own.map(|row| row.settings_id.clone())
+        };
+        let first = rows()?.remove("ReplicatedStorage").context("No service")?;
+        assert!(own(&first).is_some());
+        first.write_file(&crate::system::files::service_settings_path(&source))?;
+        assert_eq!(own(&rows()?["ReplicatedStorage"]), own(&first));
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
     /// A copy of a project that lacks a script does not take its folder for an
     /// empty one.
     #[test]

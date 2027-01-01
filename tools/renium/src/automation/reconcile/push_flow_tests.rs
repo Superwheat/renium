@@ -5171,10 +5171,11 @@ struct RojoPair {
     fixture: Fixture,
     source: &'static str,
     /// The ids that pushes gave the instances, which Studio keeps.
-    ids: Arc<Mutex<HashMap<(String, String), String>>>,
+    ids: Arc<Mutex<Vec<(String, String, String)>>>,
 }
 
-/// An instance in the mapped folder: its name, its class and its attribute.
+/// An instance in the mapped folder: its name, its class and its attribute. That
+/// of a folder's script ends with `/init`.
 type Held = (&'static str, &'static str, Option<u8>);
 
 impl RojoPair {
@@ -5248,8 +5249,24 @@ impl RojoPair {
                         }
                         let above = Some(rows.len() - 1);
                         for &(name, class, attribute) in &*held.lock().unwrap() {
+                            let file = format!(
+                                "{}.luau",
+                                match class {
+                                    "LocalScript" => format!("{name}.client"),
+                                    "Script" => format!("{name}.server"),
+                                    _ => name.to_string(),
+                                }
+                            );
+                            let name = name.trim_end_matches("/init");
+                            let beside = rows
+                                .iter()
+                                .filter(|row| row.name == name && row.class_name == class)
+                                .count();
                             let given = given.lock().unwrap();
-                            let id = given.get(&(name.into(), class.into())).cloned();
+                            let mut given = given
+                                .iter()
+                                .filter(|(_, own, of)| own == name && of == class);
+                            let id = given.nth(beside).map(|(id, ..)| id.clone());
                             let id = id.unwrap_or_else(|| format!("{name} {class}"));
                             let mut row = settings_instance(id, name, class, above);
                             let attribute = attribute.map(|value| ("N".into(), json!(value)));
@@ -5258,12 +5275,11 @@ impl RojoPair {
                                 row.properties.insert("Value".into(), json!("x"));
                             }
                             rows.push(row);
-                            let kind = match class {
-                                "ModuleScript" => "",
-                                "LocalScript" => ".client",
-                                _ => continue,
-                            };
-                            fs::write(below.join(format!("{name}{kind}.luau")), "return 1")?;
+                            if class.ends_with("Script") {
+                                let file = below.join(file);
+                                fs::create_dir_all(file.parent().unwrap())?;
+                                fs::write(file, "return 1")?;
+                            }
                         }
                     }
                     settings_document(rows).write_file(&service_settings_path(&captured))?;
@@ -5293,12 +5309,14 @@ impl RojoPair {
                         format!("{} {name}", change.mode)
                     });
                     seen.lock().unwrap().extend(rows);
-                    ids.lock()
-                        .unwrap()
-                        .extend(change.instances.iter().filter_map(|row| {
-                            let kind = (row.path_segments.last()?.clone(), row.class_name.clone());
-                            Some((kind, row.settings_id.clone()))
-                        }));
+                    let mut ids = ids.lock().unwrap();
+                    for row in &change.instances {
+                        ids.retain(|(id, ..)| *id != row.settings_id);
+                        if change.mode != "deleteInstances" {
+                            let name = row.path_segments.last().cloned().unwrap_or_default();
+                            ids.push((row.settings_id.clone(), name, row.class_name.clone()));
+                        }
+                    }
                 }
                 *studio.lock().unwrap() = after;
                 let (generated, read) = input.written(&mut changes)?;
@@ -5446,6 +5464,59 @@ fn a_push_sends_that_files_of_one_name_went() -> Result<()> {
                 assert_eq!(held.len(), 0, "{shape:?} {files:?}");
             }
         }
+    }
+    Ok(())
+}
+
+/// Files of one name go after the folder of that name did.
+#[test]
+fn a_push_sends_that_files_went_after_the_folder_of_their_name() -> Result<()> {
+    let text = "return 1";
+    let beside = [
+        ("T.x.luau", text),
+        ("T.x.client.luau", text),
+        ("T.x.txt", "x"),
+        ("T.x.meta.json", r#"{"attributes":{"N":1}}"#),
+    ];
+    let script = ("A", "ModuleScript", None);
+    let of = |class, attribute| ("T.x", class, attribute);
+    let inits = [
+        ("init.luau", "ModuleScript"),
+        ("init.server.luau", "Script"),
+    ];
+    let left = [
+        script,
+        of("ModuleScript", Some(1)),
+        of("LocalScript", Some(1)),
+        of("StringValue", Some(1)),
+    ];
+    for (shape, (init, class)) in RojoPair::SHAPES
+        .iter()
+        .flat_map(|it| inits.map(|init| (*it, init)))
+    {
+        let all = [&[script, ("T.x/init", class, None)], &left[1..]].concat();
+        let pair = RojoPair::new(shape)?;
+        fs::write(pair.file("A.luau"), text)?;
+        let (sent, answer) = pair.push([&[script]; 2], false)?;
+        assert_eq!(sent, [""; 0], "{shape:?} {init} {answer:?}");
+        for (file, text) in beside {
+            fs::write(pair.file(file), text)?;
+        }
+        fs::create_dir(pair.file("T.x"))?;
+        fs::write(pair.file("T.x").join(init), text)?;
+        let (sent, answer) = pair.push([&[script], &all], false)?;
+        assert_eq!(sent.len(), 4, "{shape:?} {init} {answer:?}");
+        fs::remove_dir_all(pair.file("T.x"))?;
+        let (sent, answer) = pair.push([&all, &left], false)?;
+        assert_eq!(sent, ["deleteInstances T.x"], "{shape:?} {init} {answer:?}");
+        for (file, _) in beside {
+            fs::remove_file(pair.file(file))?;
+        }
+        let (sent, answer) = pair.push([&left, &[script]], false)?;
+        assert_eq!(
+            sent, ["deleteInstances T.x"; 3],
+            "{shape:?} {init} {answer:?}"
+        );
     }
     Ok(())
 }

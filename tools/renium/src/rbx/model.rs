@@ -1394,6 +1394,34 @@ fn directory_instance(
     Ok(((*class_name).to_string(), properties, file))
 }
 
+/// Puts each folder in the sorted `entries` behind the scripts of its name: of
+/// two alike the first is that of `Shop.luau`, not of `Shop/init.luau`
+/// (`twins::pair`).
+fn folders_last(entries: &mut [Entry], naming: &config::ProjectScriptNaming) {
+    for at in (0..entries.len()).rev() {
+        if entries[at].of.is_none_or(|of| of.is_file()) {
+            continue;
+        }
+        let key = |entry: &Entry| entry.name.to_string_lossy().to_ascii_lowercase();
+        let own = key(&entries[at]);
+        let is_of_it = |entry: &Entry| {
+            let script = infer_source_script(&entry.name.to_string_lossy(), naming);
+            let name = script.and_then(|(_, name, _)| name);
+            name.is_some_and(|name| name.eq_ignore_ascii_case(&own))
+        };
+        let beside = entries[at + 1..]
+            .iter()
+            .take_while(|entry| key(entry).starts_with(&own));
+        let last = beside
+            .enumerate()
+            .filter(|(_, entry)| is_of_it(entry))
+            .last();
+        if let Some((last, _)) = last {
+            entries[at..=at + 1 + last].rotate_left(1);
+        }
+    }
+}
+
 fn append_source_only_children(
     rows: &mut SourceRows,
     (directory, mut entries): (&Path, Vec<Entry>),
@@ -1412,6 +1440,9 @@ fn append_source_only_children(
     };
     entries.sort_by_cached_key(|entry| entry.name.to_string_lossy().to_ascii_lowercase());
     twins::luau_first(&mut entries, |entry| &entry.path);
+    if resolved_naming.apart {
+        folders_last(&mut entries, resolved_naming);
+    }
     for entry in entries {
         let path = entry.path.as_path();
         check_utf8_name(path)?;
