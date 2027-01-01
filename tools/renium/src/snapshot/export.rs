@@ -23,8 +23,8 @@ use crate::automation::reconcile::{
     HeldAtPull, HeldBack, KeptOrder, KnownUnkept, LastSync, LeftStores, PlacesTaken,
     ProjectSnapshot, PulledEdits, ScopeSet, SnapshotEntry, StoresApart, Unkept, UnkeptValues,
     apply_snapshot_paths, capture_snapshot, entry_publish_state, keep_order, kept_order,
-    last_synced_files, last_synced_store, name_moved_as_last, places_in_files, pulled_edits,
-    script_folders, stores_beside_put_back, sync_services,
+    last_synced_files, last_synced_store, lost_digests, name_moved_as_last, places_in_files,
+    pulled_edits, script_folders, stores_beside_put_back, sync_services,
 };
 use crate::automation::{op, presence::OPENS_STUDIO};
 use crate::bytecode::acquire_settings_file_locks;
@@ -1199,14 +1199,15 @@ impl ExportProjectStage {
 
     /// Has the stores that say what the files did name what Studio moved, or
     /// gives back with a lost store, by its place in the stores `pulled`.
-    /// Answers those that changes, and which of those that are not pulled have
-    /// work that Studio does not.
+    /// Answers those that changes, which of those that are not pulled have
+    /// work that Studio does not, and what Studio holds of the pulled ones.
     fn stage_moved_reference_updates(
         &mut self,
         project_root: &Path,
         pulled: &PulledStores<'_>,
-    ) -> Result<[Vec<PathBuf>; 2]> {
+    ) -> Result<([Vec<PathBuf>; 2], StudioOverrides)> {
         let mut updated = BTreeSet::new();
+        let mut studio = StudioOverrides::default();
         let mut unsynced = Vec::new();
         let mut seen_store_sets = HashSet::new();
         for current_source_root in self.source_roots(project_root)? {
@@ -1225,6 +1226,7 @@ impl ExportProjectStage {
             if sought.is_empty() {
                 continue;
             }
+            let replaced = std::cell::LazyCell::new(|| taken.replaced());
             for current_path in stores.values() {
                 let relative = current_path.strip_prefix(project_root)?.to_path_buf();
                 let from_studio = self.publish_baseline.contains_key(&relative)
@@ -1246,14 +1248,19 @@ impl ExportProjectStage {
                 };
                 let by_id = NamedById::of(&document.instances, &taken.stores, &taken.placed);
                 let is_it = is_to_moved(&taken.stores);
+                // Studio can mean what stands at an old place now.
+                let is_it = |reference: &_, moved: &MovedReference| {
+                    is_it(reference, moved)
+                        && !(from_studio && replaced.contains(&moved.settings_id))
+                };
                 let mut changed = false;
                 for instance in &mut document.instances {
                     let mut instance_changed = false;
                     let is_link = instance.class_name == "PackageLink";
                     for values in [&mut instance.properties, &mut instance.attributes] {
                         instance_changed |= !is_link && by_id.refer(values);
-                        instance_changed |=
-                            !from_studio && rewrite_moved_references(values, &taken.moved, &is_it);
+                        instance_changed |= !(is_link && from_studio)
+                            && rewrite_moved_references(values, &taken.moved, is_it);
                     }
                     if instance_changed && is_link {
                         bail!(
@@ -1279,6 +1286,10 @@ impl ExportProjectStage {
                 if let Some(parent) = staged_path.parent() {
                     fs::create_dir_all(parent)?;
                 }
+                if staged_path.is_file() {
+                    let held = SnapshotEntry::file(fs::read(&staged_path)?);
+                    studio.insert(relative.clone(), Some(held));
+                }
                 write_bytes_if_changed(&staged_path, &encode_settings_bytecode(&document)?)?;
                 updated.insert(relative.clone());
                 if !synced && !from_studio && !pulled.kept.contains(&relative) {
@@ -1288,7 +1299,7 @@ impl ExportProjectStage {
             }
         }
         normalize_owned_paths(&mut self.publish_paths);
-        Ok([updated.into_iter().collect(), unsynced])
+        Ok(([updated.into_iter().collect(), unsynced], studio))
     }
 
     /// The stores the pull writes or leaves alike that the files had otherwise,
@@ -1593,7 +1604,7 @@ impl ExportProjectStage {
             mut gone,
             own,
             both,
-            held,
+            mut held,
             back,
             merged,
             unlike,
@@ -1608,6 +1619,10 @@ impl ExportProjectStage {
         if repair_reference_paths || own_stores {
             settings_candidates
                 .retain(|path| !kept.contains(path) && current.get(path) != staged.get(path));
+            let reopened = std::cell::LazyCell::new(|| {
+                let synced = self.last_sync.as_ref();
+                synced.map(|synced| lost_digests(project_root, synced))
+            });
             let lost = (staged.iter())
                 .filter(|(path, state)| {
                     matches!(state, PublishEntryState::File { .. })
@@ -1616,7 +1631,11 @@ impl ExportProjectStage {
                         && !kept.contains(path)
                 })
                 .map(|(path, _)| {
-                    let last = self.last_sync.as_ref().and_then(|last| last.kept(path));
+                    let last = self.last_sync.as_ref().and_then(|last| {
+                        let before = reopened.as_ref().and_then(|lost| lost.get(path));
+                        (before.and_then(|digest| last.kept_as(path, digest)))
+                            .or_else(|| last.kept(path))
+                    });
                     (path.clone(), last)
                 })
                 .collect::<Vec<_>>();
@@ -1627,8 +1646,10 @@ impl ExportProjectStage {
                 merged: &merged,
                 beside,
             };
-            let [repaired, mut unsynced] =
+            let ([repaired, mut unsynced], mut studio) =
                 self.stage_moved_reference_updates(project_root, &stores)?;
+            studio.retain(|path, _| !held.contains_key(path));
+            held.extend(studio);
             refresh_publish_hashes(project_root, &mut current, &repaired)?;
             refresh_publish_hashes(&self.project_root, &mut staged, &repaired)?;
             left.retain(|path| !repaired.contains(path));
@@ -2547,6 +2568,31 @@ impl PulledPlaces {
             .map(|path| path.split('\0').map(ToString::to_string).collect());
         let given_back = self.given_back.iter().map(|service| vec![service.clone()]);
         paths.chain(given_back).collect()
+    }
+
+    /// The instances that moved and have another one at their old place.
+    fn replaced(&self) -> HashSet<String> {
+        let name = |key: &str| {
+            let path = key.split('\u{1}').next()?;
+            path.rsplit('\0').next().map(str::to_string)
+        };
+        let names = self.moved.keys().filter_map(|key| name(key));
+        let names = names.collect::<HashSet<_>>();
+        let mut replaced = HashSet::new();
+        for (key, store) in &self.stores {
+            let rows = (store.instances.iter().enumerate())
+                .filter(|(_, row)| names.contains(&row.name))
+                .map(|(at, _)| at)
+                .collect::<Vec<_>>();
+            for place in self.placed.paths(store, key, &rows).into_values() {
+                let key = crate::bytecode::edit::instance_path_parts_key(
+                    &place.path_segments,
+                    &place.path_ordinals,
+                );
+                replaced.extend(self.moved.get(&key).map(|moved| moved.settings_id.clone()));
+            }
+        }
+        replaced
     }
 }
 

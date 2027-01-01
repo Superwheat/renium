@@ -9805,3 +9805,110 @@ fn what_studio_made_in_a_folder_that_left_its_service_can_be_deleted_after_a_reo
     assert_eq!(day.stand()?, [left.clone().into(), left.into()]);
     Ok(())
 }
+
+/// A reference in the files to what Studio renamed in another service: set
+/// there just now, or of an instance that Studio lacks beside a conflict.
+#[test]
+fn a_reference_of_the_files_alone_follows_a_rename_in_studio() -> Result<()> {
+    for (set, command) in [
+        (true, "pl"),
+        (true, "pl ReplicatedStorage"),
+        (false, "pl"),
+        (false, "pl ReplicatedStorage"),
+    ] {
+        let fixture = day_fixture()?;
+        let below = [
+            ("top", "Top", "Folder", "root"),
+            ("thing", "Thing", "StringValue", "top"),
+            ("second", "Second", "StringValue", "root"),
+            ("side", "Side", "StringValue", "root2"),
+        ];
+        let mut day = day_of(&fixture, &below)?;
+        let refer = Node {
+            name: "Refer".into(),
+            class: "ObjectValue".into(),
+            parent: Some("root2".into()),
+            value: Some(if set { "second" } else { "thing" }.into()),
+            attributes: BTreeMap::new(),
+            source: None,
+        };
+        (day.studio.borrow_mut().nodes).insert("refer".into(), refer);
+        day.pull(&[])?;
+        let own = |id: &str, value: Value| {
+            day.edit_row(json!({
+                "op": "set", "service": "ServerStorage", "path": id, "props": {"Value": value},
+            }))
+        };
+        if set {
+            let path = ["ReplicatedStorage", "Top", "Thing"];
+            own(
+                "refer",
+                json!({"_type": "Ref", "pathSegments": path, "pathOrdinals": [1, 1, 1]}),
+            )?;
+            day.edit_row(json!({
+                "op": "set", "service": "ServerStorage", "path": "side", "attrs": {"K": "k"},
+            }))?;
+        } else {
+            let store = day.root.join(&day.scopes["ServerStorage"][0]);
+            let with = fs::read(&store)?;
+            day.edit_row(json!({"op": "remove", "service": "ServerStorage", "path": "refer"}))?;
+            day.run_next("lon")?;
+            fs::write(&store, with)?;
+            day.edit_row(json!({
+                "op": "set", "service": "ServerStorage", "path": "side", "props": {"Value": "f"},
+            }))?;
+        }
+        {
+            let nodes = &mut day.studio.borrow_mut().nodes;
+            nodes.get_mut("top").context("no folder")?.name = "Named".into();
+            if !set {
+                nodes.get_mut("side").context("no value")?.value = Some("s".into());
+            }
+        }
+        day.run_next(command)?;
+        let path = path_of_reference(&day, "Refer")?;
+        assert_eq!(
+            path,
+            ["ReplicatedStorage", "Named", "Thing"],
+            "{set}, {command}"
+        );
+        if set {
+            day.run_next("ps")?;
+            let nodes = &day.studio.borrow().nodes;
+            assert_eq!(nodes["refer"].value.as_deref(), Some("thing"), "{command}");
+            assert_eq!(nodes["side"].attributes.len(), 1, "{command}");
+        }
+    }
+    Ok(())
+}
+
+/// Studio opened a save from before it moved the target to another service,
+/// whose store the files lost since.
+#[test]
+fn a_reference_into_a_lost_store_follows_its_target_to_an_older_save() -> Result<()> {
+    let fixture = day_fixture()?;
+    let below = [
+        ("top", "Top", "Folder", "root2"),
+        ("thing", "Thing", "Folder", "top"),
+        ("refer", "Refer", "ObjectValue", "root2"),
+    ];
+    let mut day = day_of(&fixture, &below)?;
+    let node = |day: &Day, id: &str, change: &dyn Fn(&mut Node)| {
+        change(day.studio.borrow_mut().nodes.get_mut(id).unwrap());
+    };
+    node(&day, "refer", &|refer| refer.value = Some("thing".into()));
+    day.pull(&[])?;
+    day.save()?;
+    node(&day, "top", &|top| top.parent = Some("root".into()));
+    day.pull(&[])?;
+    day.reopen()?;
+    fs::remove_file(day.root.join(&day.scopes["ReplicatedStorage"][0]))?;
+    day.run_next("pl")?;
+    let store = SettingsBytecode::read_file(&day.root.join(&day.scopes["ServerStorage"][0]))?;
+    let mut rows = store.instances.iter();
+    let refer = rows.find(|row| row.name == "Refer").context("no holder")?;
+    let target = refer.properties["Value"]["instanceIndex"].as_u64();
+    let target = target.context("It leads out of its store")?;
+    assert_eq!(store.instances[usize::try_from(target)? - 1].name, "Thing");
+    Ok(())
+}
