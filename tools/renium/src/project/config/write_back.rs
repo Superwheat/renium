@@ -290,22 +290,28 @@ impl<'a> Lookup<'a> {
     /// numbers. With a `class` those of another one that a script file or a
     /// folder of their own can hold are left out.
     pub(super) fn alike(&self, target: &[String], class: Option<&str>) -> Vec<usize> {
-        let Some((name, above)) = target.split_last() else {
-            return Vec::new();
-        };
-        let children = self
-            .at(above)
-            .map_or(&[][..], |above| &self.children[above]);
-        let name = name_and_row(name).0;
-        let named = children
-            .iter()
-            .map(|child| &self.document.instances[*child])
-            .filter(|row| row.name == name)
-            .enumerate();
-        let alike = named.filter(|(_, row)| {
+        let alike = self.named(target).enumerate().filter(|(_, row)| {
             class.is_none_or(|class| row.class_name == class || !is_of_files(row))
         });
         alike.map(|(at, _)| at + 1).collect()
+    }
+
+    /// The instances called as the one at `target`, beside it.
+    fn named(&self, target: &[String]) -> impl Iterator<Item = &SettingsBytecodeInstance> {
+        let (name, above) = target.split_last().unzip();
+        let above = above.and_then(|above| self.at(above));
+        let children = above.map_or(&[][..], |above| &self.children[above]);
+        let name = name.map_or("", |name| name_and_row(name).0);
+        let rows = children
+            .iter()
+            .map(|child| &self.document.instances[*child]);
+        rows.filter(move |row| row.name == name)
+    }
+
+    /// The class of the one with the number `nth` among these.
+    pub(super) fn class_of(&self, target: &[String], nth: usize) -> Option<&str> {
+        let row = self.named(target).nth(nth.checked_sub(1)?)?;
+        Some(&row.class_name)
     }
 
     pub(super) fn class_at(&self, target: &[String]) -> Option<&str> {

@@ -1359,6 +1359,9 @@ struct StageRecord {
     /// by their project files, each with its target.
     #[serde(default)]
     projects: Vec<(PathBuf, Vec<String>)>,
+    /// All folders that are projects of their own, each with its target.
+    #[serde(skip)]
+    folder_projects: Vec<(PathBuf, Vec<String>)>,
     /// What the projects in it take in from outside of their folders.
     #[serde(default)]
     elsewhere: BTreeSet<PathBuf>,
@@ -2116,7 +2119,7 @@ pub(crate) fn default_project_in(folder: &Path) -> Option<PathBuf> {
     default_projects_of(folder).find(|path| path.is_file())
 }
 
-fn is_default_project(name: &OsStr) -> bool {
+pub(crate) fn is_default_project(name: &OsStr) -> bool {
     DEFAULT_PROJECTS.iter().any(|project| name == *project)
 }
 
@@ -2776,6 +2779,9 @@ impl<'a> StagedPlaces<'a> {
             let mut staged = target.join(owner_target);
             let segments = path_segments(relative);
             let nested = (self.seen).project_along(&self.loaded, &owner, &segments)?;
+            // A script beside a project can have its name, and can be gone.
+            let is_in = |folder: &Path| source.starts_with(absolute_path(folder));
+            let nested = nested.filter(|(nested, _)| nested.path.parent().is_some_and(is_in));
             if let Some((nested, depth)) = nested {
                 if depth > 0 {
                     staged.extend(relative.components().take(depth - 1));
@@ -2824,7 +2830,15 @@ pub(crate) fn scripts_of_folder<T>(
         .collect::<Vec<_>>();
     let staged = match project.sync_rules.is_empty() {
         true => Vec::new(),
-        false => project_source_to_staged_relatives(loaded, folder)?,
+        false => {
+            // Looking for who else takes the folder in reads all that is mapped.
+            let (mut places, mut own) = (StagedPlaces::of(loaded)?, Vec::new());
+            places.below(&absolute_path(folder), Path::new(""), &mut own)?;
+            match own.is_empty() {
+                true => places.of_source(folder)?,
+                false => own,
+            }
+        }
     };
     let mut kept = Vec::with_capacity(files.len());
     for (path, file) in files.drain(..) {
@@ -6576,6 +6590,28 @@ mod tests {
     }
 
     #[test]
+    fn a_push_of_one_service_leaves_the_kept_copy_of_another() -> Result<()> {
+        let root = crate::tests::support::temp_dir("copy-of-each");
+        let to_send = |service: &str| {
+            let root = root.join("sent").join(service);
+            fs::create_dir_all(root.join("src").join(service))?;
+            fs::write(root.join("src").join(service).join("T.txt"), "text")?;
+            fs::write(
+                root.join("renium.project.jsonc"),
+                r#"{ "schemaVersion": 1 }"#,
+            )?;
+            note_some_services(&root, &[service.to_string()])?;
+            load_project(None, Some(&root))
+        };
+        let one = to_send("ReplicatedStorage")?;
+        let kept = stage_pushed(&one, &root, None)?.root().to_path_buf();
+        let other = to_send("ServerStorage")?;
+        assert_ne!(stage_pushed(&other, &root, None)?.root(), kept);
+        assert_eq!(stage_pushed(&one, &root, None)?.root(), kept);
+        Ok(())
+    }
+
+    #[test]
     fn what_projects_take_from_elsewhere_follows_their_files() -> Result<()> {
         let root = crate::tests::support::temp_dir("taken-elsewhere");
         fs::create_dir_all(root.join("src/shared/In"))?;
@@ -7037,6 +7073,42 @@ mod tests {
         Ok(())
     }
 
+    /// A project that maps one file keeps its row where a script of its name comes
+    /// beside it or goes.
+    #[test]
+    fn a_project_of_one_file_is_the_same_with_and_without_a_twin() -> Result<()> {
+        let root = crate::tests::support::temp_dir("one-file-project");
+        let source = root.join("src/ReplicatedStorage");
+        fs::create_dir_all(source.join("L"))?;
+        fs::write(
+            root.join("default.project.json"),
+            r#"{ "name": "x", "tree": { "$className": "DataModel", "ReplicatedStorage": { "$path": "src/ReplicatedStorage" } } }"#,
+        )?;
+        fs::write(
+            source.join("L/default.project.json"),
+            r#"{ "name": "L", "tree": { "$path": "main.luau" } }"#,
+        )?;
+        fs::write(source.join("L/main.luau"), "return 1")?;
+        let rows = || -> Result<Vec<String>> {
+            let services = ["ReplicatedStorage".to_string()];
+            let sent = services_to_send((&root, &root), &services, &[])?;
+            let rows = sent["ReplicatedStorage"].instances.iter();
+            let rows = rows.filter(|row| row.name == "L" && row.class_name == "ModuleScript");
+            Ok(rows.map(|row| row.settings_id.clone()).collect())
+        };
+        let mut alone = rows()?;
+        fs::write(source.join("L.luau"), "return 2")?;
+        let mut both = rows()?;
+        fs::remove_dir_all(source.join("L"))?;
+        fs::create_dir_all(source.join("Other"))?;
+        fs::write(source.join("Other/init.server.luau"), "return 3")?;
+        alone.extend(rows()?);
+        alone.sort();
+        both.sort();
+        assert_eq!(both, alone);
+        Ok(())
+    }
+
     /// A copy of a project that lacks a script does not take its folder for an
     /// empty one.
     #[test]
@@ -7137,6 +7209,406 @@ mod tests {
                         "{tree} {gone:?}"
                     );
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Where a script comes beside a synced one that Studio cannot tell from it, a
+    /// pull takes what Studio has for the synced one, and the new one for unsent.
+    #[test]
+    fn a_new_script_alike_leaves_the_synced_one_as_it_is() -> Result<()> {
+        use crate::settings::bytecode::{SETTINGS_BINARY_VERSION, SettingsBytecodeInstance};
+        use crate::snapshot::export::SyncedFiles;
+        use crate::system::{files::sha256_hex, path_map::PathMap};
+        let shared = Path::new("src/shared");
+        let alone: &[(&str, &str)] = &[("T.luau", "return 1")];
+        let others: [&[(&str, &str)]; 3] = [
+            &[("T/init.luau", "return 2")],
+            &[
+                (
+                    "T/default.project.json",
+                    r#"{ "name": "T", "tree": { "$path": "main.luau" } }"#,
+                ),
+                ("T/main.luau", "return 2"),
+            ],
+            &[
+                (
+                    "T/default.project.json",
+                    r#"{ "name": "T", "tree": { "$path": "lib" } }"#,
+                ),
+                ("T/lib/init.luau", "return 2"),
+            ],
+        ];
+        let orders = others.map(|other| [(alone, other), (other, alone)]);
+        let orders = orders.as_flattened().iter();
+        let trees = [
+            r#"{ "$path": "src/shared" }"#,
+            r#"{ "Shared": { "$path": "src/shared" } }"#,
+        ];
+        let cases = orders.flat_map(|order| trees.map(|tree| (order, tree)));
+        for (((first, second), tree), is_built) in
+            cases.flat_map(|case| [(case, false), (case, true)])
+        {
+            let root = crate::tests::support::temp_dir("alike-since");
+            let write = |files: &[(&str, &str)]| -> Result<()> {
+                for (file, text) in files {
+                    let path = root.join(shared).join(file);
+                    fs::create_dir_all(path.parent().context("No folder")?)?;
+                    fs::write(path, text)?;
+                }
+                Ok(())
+            };
+            write(first)?;
+            fs::write(
+                root.join("default.project.json"),
+                format!(
+                    r#"{{ "name": "x", "tree": {{ "$className": "DataModel", "ReplicatedStorage": {tree} }} }}"#
+                ),
+            )?;
+            let loaded = load_project(None, Some(&root))?;
+            let studio = stage_project(&loaded)?;
+            let from = studio.root().join("ReplicatedStorage");
+            if is_built {
+                // Rojo built the place, so Studio has ids of its own.
+                let mut instances = Vec::new();
+                let names = [
+                    ("ReplicatedStorage", "ReplicatedStorage"),
+                    ("Shared", "Folder"),
+                    ("T", "ModuleScript"),
+                ];
+                for (name, class) in names {
+                    if name == "Shared" && !tree.contains(name) {
+                        continue;
+                    }
+                    let above = instances.len().checked_sub(1);
+                    let id = format!("studio-{name}");
+                    instances.push(SettingsBytecodeInstance::new(
+                        id,
+                        name.into(),
+                        class.into(),
+                        above,
+                    ));
+                }
+                let version = SETTINGS_BINARY_VERSION;
+                let store = SettingsBytecode { version, instances };
+                store.write_file(&crate::system::files::service_settings_path(&from))?;
+            }
+            write(second)?;
+            let stage = stage_project(&loaded)?.dated();
+            let to = stage.root().join("ReplicatedStorage");
+            crate::system::files::retry_denied(|| fs::remove_dir_all(&to))?;
+            projection::copy_directory_tree(&from, &to)?;
+            let mut hashes = PathMap::new();
+            for (file, text) in *first {
+                hashes.insert(shared.join(file), sha256_hex(text.as_bytes()));
+            }
+            let last = SyncedFiles {
+                path: root.join(".renium/last"),
+                hashes: Arc::new(hashes),
+                ..Default::default()
+            };
+            for (file, text) in *first {
+                last.keep(&shared.join(file), *text)?;
+            }
+            let unheld =
+                syncback_project_projection(&loaded, &stage, Some(&last), &mut Default::default())?;
+            let case = format!("{first:?} {second:?} {tree} {is_built}");
+            assert!(unheld.iter().all(|unheld| unheld.note.is_none()), "{case}");
+            for (files, is_synced) in [(first, true), (second, false)] {
+                for (file, text) in *files {
+                    let now = fs::read_to_string(root.join(shared).join(file)).ok();
+                    let stays = now.as_deref() == Some(*text) || now.is_none() && !is_synced;
+                    assert!(stays, "{file} {now:?} in {case}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A script beside a project of its name whose file went since is still there in
+    /// Studio as that file, and no copy of the project.
+    #[test]
+    fn a_script_beside_a_project_goes_with_its_file() -> Result<()> {
+        use crate::snapshot::export::SyncedFiles;
+        use crate::system::{files::sha256_hex, path_map::PathMap};
+        for (source, script) in [("main.luau", "T/main.luau"), ("lib", "T/lib/init.luau")] {
+            // The last one has a copy of the project in Studio, too.
+            for (twin, copy) in [
+                ("T.luau", None),
+                ("T.server.luau", None),
+                ("T.server.luau", Some("T.luau")),
+            ] {
+                let root = crate::tests::support::temp_dir("script-beside-project");
+                let shared = root.join("src/shared");
+                let project = format!(r#"{{ "name": "T", "tree": {{ "$path": "{source}" }} }}"#);
+                let files = [
+                    (twin, "return 1"),
+                    ("T/default.project.json", &project),
+                    (script, "return 2"),
+                ];
+                fs::create_dir_all(shared.join("T/lib"))?;
+                fs::write(
+                    root.join("default.project.json"),
+                    r#"{ "name": "x", "tree": { "$className": "DataModel", "ReplicatedStorage": { "Shared": { "$path": "src/shared" } } } }"#,
+                )?;
+                let mut hashes = PathMap::new();
+                for (file, text) in files {
+                    fs::write(shared.join(file), text)?;
+                    let path = Path::new("src/shared").join(file);
+                    hashes.insert(path, sha256_hex(text.as_bytes()));
+                }
+                if let Some(copy) = copy {
+                    fs::write(shared.join(copy), "return 2")?;
+                }
+                let loaded = load_project(None, Some(&root))?;
+                let studio = stage_project(&loaded)?;
+                for file in copy.iter().chain([&twin]) {
+                    fs::remove_file(shared.join(file))?;
+                }
+                let stage = stage_project(&loaded)?.dated();
+                let [from, to] =
+                    [&studio, &stage].map(|stage| stage.root().join("ReplicatedStorage"));
+                crate::system::files::retry_denied(|| fs::remove_dir_all(&to))?;
+                projection::copy_directory_tree(&from, &to)?;
+                let last = SyncedFiles {
+                    path: root.join(".renium/last"),
+                    hashes: Arc::new(hashes),
+                    ..Default::default()
+                };
+                let unheld = syncback_project_projection(
+                    &loaded,
+                    &stage,
+                    Some(&last),
+                    &mut Default::default(),
+                )?;
+                assert_eq!(unheld.len(), copy.iter().len(), "{source} {twin}");
+                for (file, text) in files {
+                    let held = fs::read_to_string(shared.join(file)).ok();
+                    assert_eq!(held.as_deref(), Some(text), "{source} {twin} {file}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `rbx bs` counts the instances of one name in the store, and `rbx tr` shows
+    /// them as the files and the store make them.
+    #[test]
+    fn instances_of_one_name_have_the_order_of_their_store() -> Result<()> {
+        use crate::tests::support::{settings_document, settings_instance, temp_dir};
+        let shapes = [
+            (
+                r#""Shared":{"$path":"lib"}"#,
+                "/Shared.renium",
+                ["Shared", "Folder"],
+            ),
+            (r#""$path":"lib""#, ".renium", ["ReplicatedStorage"; 2]),
+        ];
+        let own = r#"{"name":"Lib","tree":{"$path":"main.luau"}}"#;
+        let kinds: [&[_]; 3] = [
+            &[("X.luau", "X")],
+            &[("init.luau", "Lib"), ("X.luau", "X")],
+            &[("default.project.json", own), ("main.luau", "Lib")],
+        ];
+        let held: [&[_]; 4] = [
+            &[],
+            &["Script", "Folder"],
+            &["Folder", "Script"],
+            &["Folder"],
+        ];
+        for ((tree, store, [name, class]), kind, held) in shapes.iter().flat_map(|shape| {
+            let held = held.iter().map(move |held| (shape, held));
+            held.flat_map(|(shape, held)| kinds.iter().map(move |kind| (shape, kind, held)))
+        }) {
+            let root = temp_dir("order-of-store");
+            fs::create_dir_all(root.join("lib/Lib"))?;
+            fs::create_dir_all(root.join("lib/Lib-a"))?;
+            fs::create_dir_all(root.join("instances/ReplicatedStorage"))?;
+            let project = format!(
+                r#"{{"name":"x","tree":{{"$className":"DataModel","ReplicatedStorage":{{{tree}}}}}}}"#
+            );
+            fs::write(root.join("default.project.json"), project)?;
+            for file in [
+                "Lib.luau",
+                "Lib.server.luau",
+                "Lib.client.luau",
+                "Lib-a/A.luau",
+                "Lib b.luau",
+            ] {
+                fs::write(root.join("lib").join(file), "return 1")?;
+            }
+            for (file, text) in *kind {
+                fs::write(root.join("lib/Lib").join(file), text)?;
+            }
+            let store = root.join(format!("instances/ReplicatedStorage{store}"));
+            let mut rows = vec![settings_instance("s", *name, *class, None)];
+            for class in *held {
+                rows.push(settings_instance(*class, "Lib", *class, Some(0)));
+                if *class == "Folder" {
+                    let (file, _) = kind[kind.len() - 1];
+                    let (name, above) = (file.trim_end_matches(".luau"), Some(rows.len() - 1));
+                    rows.push(settings_instance("below", name, "ModuleScript", above));
+                }
+            }
+            settings_document(rows).write_file(&store)?;
+            let loaded = load_project(None, Some(&root))?;
+            let of_name = |store: &Path| {
+                let rows = SettingsBytecode::read_file(store)?.instances;
+                let rows = rows.into_iter().filter(|row| row.name == "Lib");
+                let rows = rows.map(|row| (row.settings_id, row.class_name));
+                Ok::<_, anyhow::Error>(rows.unzip::<_, _, Vec<_>, Vec<_>>())
+            };
+            let shown = || {
+                let stage = stage_project(&loaded)?;
+                of_name(&service_settings_path(
+                    &stage.root().join("ReplicatedStorage"),
+                ))
+            };
+            let before = shown()?.1;
+            crate::bytecode::take_in_script_files(&store)?;
+            let (ids, classes) = shown()?;
+            assert_eq!(ids.len(), 4, "{tree} {kind:?} {held:?}");
+            assert_eq!(ids, of_name(&store)?.0, "{tree} {kind:?} {held:?}");
+            if held.is_empty() {
+                // As Rojo builds them.
+                let own = ["Folder", "ModuleScript"][usize::from(kind.len() > 1)];
+                let wanted = [own, "LocalScript", "ModuleScript", "Script"];
+                assert_eq!(classes, wanted, "{tree} {kind:?}");
+            }
+            // A service without other sources has its files only once it is read.
+            if before.len() == classes.len() {
+                assert_eq!(classes, before, "{tree} {kind:?} {held:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Studio has one script for a project in a folder, and the store of the folder
+    /// around it a row for the project and one for its file, once an edit wrote it.
+    #[test]
+    fn a_store_keeps_the_rows_of_a_project_in_its_folder() -> Result<()> {
+        use crate::tests::support::{settings_document, settings_instance, temp_dir};
+        let root = temp_dir("rows-of-projects");
+        let project = r#"{"name":"x","tree":{"$className":"DataModel","ReplicatedStorage":{"Shared":{"$path":"lib"}}}}"#;
+        let own = r#"{"name":"N","tree":{"$path":"main.luau","$attributes":{"Given":1}}}"#;
+        for folder in ["lib/N", "instances/ReplicatedStorage"] {
+            fs::create_dir_all(root.join(folder))?;
+        }
+        for (file, text) in [
+            ("default.project.json", project),
+            ("lib/A.luau", "A"),
+            ("lib/N/default.project.json", own),
+            ("lib/N/main.luau", "N"),
+            ("lib/N.luau", "Beside"),
+        ] {
+            fs::write(root.join(file), text)?;
+        }
+        let store = root.join("instances/ReplicatedStorage/Shared.renium");
+        let mut held = settings_document(vec![
+            settings_instance("s", "Shared", "Folder", None),
+            settings_instance("a", "A", "ModuleScript", Some(0)),
+            settings_instance("n", "N", "Folder", Some(0)),
+            settings_instance("m", "main", "ModuleScript", Some(2)),
+            settings_instance("b", "N", "ModuleScript", Some(0)),
+        ]);
+        for name in ["Stays", "Changes", "Goes"] {
+            (held.instances[2].attributes).insert(name.to_string(), json!(1));
+        }
+        held.write_file(&store)?;
+        let loaded = load_project(None, Some(&root))?;
+        let stage = stage_project(&loaded)?.dated();
+        let staged = service_settings_path(&stage.root().join("ReplicatedStorage"));
+        let mut document = SettingsBytecode::read_file(&staged)?;
+        let row = document.instances.iter_mut().find(|row| row.name == "N");
+        let row = row.context("No N")?;
+        (row.properties).insert("Tags".to_string(), json!(["New"]));
+        let attributes = &mut row.attributes;
+        assert_eq!(attributes.len(), 4);
+        attributes.remove("Goes");
+        for name in ["Changes", "New"] {
+            attributes.insert(name.to_string(), json!(2));
+        }
+        document.write_file(&staged)?;
+        syncback_project_projection(&loaded, &stage, None, &mut Default::default())?;
+        let held = SettingsBytecode::read_file(&store)?.instances;
+        let row = |name: &str| held.iter().find(|row| row.name == name);
+        let row = |name: &str| row(name).with_context(|| format!("No row of {name}"));
+        let wanted = json!({"Stays": 1, "Changes": 2, "New": 2});
+        assert_eq!(json!(row("N")?.attributes), wanted);
+        assert_eq!(json!(row("N")?.properties), json!({"Tags": ["New"]}));
+        assert_eq!(row("N")?.class_name, "Folder");
+        let above = row("main")?.parent_index.context("No parent")?;
+        assert_eq!(held[above].name, "N");
+        // The script beside it stays the second of the name, as in Studio.
+        let beside = held.iter().filter(|row| row.name == "N").nth(1);
+        assert_eq!(beside.context("No other N")?.settings_id, "b");
+        assert_eq!(held.len(), 5);
+        assert_eq!(fs::read_to_string(root.join("lib/N/main.luau"))?, "N");
+
+        // A store that Studio makes anew says which of the two is the first.
+        fs::remove_file(&store)?;
+        let stage = stage_project(&loaded)?.dated();
+        let staged = service_settings_path(&stage.root().join("ReplicatedStorage"));
+        let mut document = SettingsBytecode::read_file(&staged)?;
+        let row = document.instances.iter_mut().find(|row| row.name == "A");
+        (row.context("No A")?.attributes).insert("New".to_string(), json!(1));
+        document.write_file(&staged)?;
+        syncback_project_projection(&loaded, &stage, None, &mut Default::default())?;
+        let held = SettingsBytecode::read_file(&store)?.instances;
+        let held = held.iter().filter(|row| row.name == "N");
+        let classes = held.map(|row| row.class_name.as_str()).collect::<Vec<_>>();
+        assert_eq!(classes, ["Folder", "ModuleScript"]);
+
+        // That row goes with the project.
+        fs::remove_dir_all(root.join("lib/N"))?;
+        crate::bytecode::take_in_script_files(&store)?;
+        let held = SettingsBytecode::read_file(&store)?.instances;
+        let held = held.iter().map(|row| (&*row.name, &*row.class_name));
+        let wanted = [
+            ("Shared", "Folder"),
+            ("A", "ModuleScript"),
+            ("N", "ModuleScript"),
+        ];
+        assert_eq!(held.collect::<Vec<_>>(), wanted);
+        Ok(())
+    }
+
+    /// The first edit after files of one name came gives each a row, and what is in
+    /// the folder stands below the folder's.
+    #[test]
+    fn new_files_of_one_name_have_a_row_each() -> Result<()> {
+        use crate::tests::support::{settings_document, settings_instance, temp_dir};
+        let project = r#"{"name":"x","tree":{"$className":"DataModel","ReplicatedStorage":{"Shared":{"$path":"lib"}}}}"#;
+        for (is_held, below) in [(false, &[][..]), (false, &["zed"]), (true, &["zed"])] {
+            let root = temp_dir("rows-of-new-files");
+            for folder in ["lib/P", "instances/ReplicatedStorage"] {
+                fs::create_dir_all(root.join(folder))?;
+            }
+            fs::write(root.join("default.project.json"), project)?;
+            for file in ["../P", "init"].iter().chain(below) {
+                fs::write(root.join(format!("lib/P/{file}.luau")), "return 1")?;
+            }
+            let store = root.join("instances/ReplicatedStorage/Shared.renium");
+            let mut held = vec![settings_instance("s", "Shared", "Folder", None)];
+            if is_held {
+                held.push(settings_instance("p", "P", "ModuleScript", Some(0)));
+            }
+            settings_document(held).write_file(&store)?;
+            load_project(None, Some(&root))?;
+            crate::bytecode::take_in_script_files(&store)?;
+            let rows = SettingsBytecode::read_file(&store)?.instances;
+            let named = rows
+                .iter()
+                .filter(|row| row.name == "P")
+                .collect::<Vec<_>>();
+            let classes = named.iter().map(|row| &*row.class_name).collect::<Vec<_>>();
+            assert_eq!(classes, ["ModuleScript"; 2], "{is_held} {below:?}");
+            assert_eq!(rows.len(), 3 + below.len(), "{is_held} {below:?}");
+            if let Some(zed) = rows.iter().find(|row| row.name == "zed") {
+                let above = &rows[zed.parent_index.context("No parent")?];
+                let folders = named[usize::from(is_held)];
+                assert_eq!(above.settings_id, folders.settings_id, "{is_held}");
             }
         }
         Ok(())

@@ -4,6 +4,7 @@
 
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -153,6 +154,24 @@ pub(crate) fn pair(rows: &[Sibling], files: &[Standing], takes_on: bool) -> Vec<
             found[file] = Some(row);
         }
     }
+    // Of scripts alike the first is that of the folder, as Rojo builds it.
+    if let Some(folder) = files.iter().position(|file| file.form == Form::InFolder)
+        && let Some(own) = found[folder]
+    {
+        let kind = |row: usize| {
+            let row = &rows[row];
+            (row.class, row.context, row.stands_alone())
+        };
+        let is_before = |file: &usize| {
+            files[*file].form == Form::Alone
+                && found[*file].is_some_and(|row| row < own && kind(row) == kind(own))
+        };
+        let mut before = (0..files.len()).filter(is_before).collect::<Vec<_>>();
+        before.sort_by_key(|file| std::cmp::Reverse(found[*file]));
+        for file in before {
+            found.swap(folder, file);
+        }
+    }
     found
 }
 
@@ -169,6 +188,17 @@ fn extensions(naming: &ProjectScriptNaming) -> &'static [&'static str] {
         ScriptExtensionPolicy::Luau => &["luau"],
         ScriptExtensionPolicy::Preserve => &["luau", "lua"],
     }
+}
+
+/// The files that a script beside `folder` with its name may have, each with its class.
+pub(crate) fn scripts_named(
+    naming: &ProjectScriptNaming,
+    folder: &Path,
+) -> impl Iterator<Item = (PathBuf, String)> {
+    let stem = folder.file_name().and_then(OsStr::to_str);
+    let files = script_files(naming, stem.unwrap_or_default()).into_iter();
+    let alone = files.filter(|(_, standing)| standing.form == Form::Alone);
+    alone.map(|(file, standing)| (folder.with_file_name(file), standing.class))
 }
 
 /// The files a script called `stem` may have, from the folder it is in, each
@@ -707,7 +737,7 @@ mod tests {
     #[test]
     fn instances_of_one_name_find_their_files() {
         type Case<'a> = (&'a [(&'a str, &'a str)], &'a [&'a str]);
-        let cases: [Case; 8] = [
+        let cases: [Case; 10] = [
             (
                 &[
                     ("Script", "T.server.luau"),
@@ -733,6 +763,19 @@ mod tests {
                     ("LocalScript", "T.client.lua"),
                 ],
                 &["T/init.luau", "T.client.lua"],
+            ),
+            // Rojo builds the script of the folder first.
+            (
+                &[("ModuleScript", "T/init.luau"), ("ModuleScript", "T.luau")],
+                &["T.luau", "T/init.luau"],
+            ),
+            (
+                &[
+                    ("ModuleScript", "T/init.luau"),
+                    ("LocalScript", "T.client.luau"),
+                    ("ModuleScript", "T.luau"),
+                ],
+                &["T.client.luau", "T.luau", "T/init.luau"],
             ),
             // Studio alone has these yet.
             (

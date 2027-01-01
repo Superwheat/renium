@@ -375,7 +375,7 @@ fn stands_in_order(document: &SettingsBytecode, before: &SettingsBytecode) -> bo
     ids.is_empty() || !held.any(|was| ids.contains(was.settings_id.as_str()))
 }
 
-fn remap_ref_indices(document: &mut SettingsBytecode, old_to_new: &[Option<usize>]) {
+pub(crate) fn remap_ref_indices(document: &mut SettingsBytecode, old_to_new: &[Option<usize>]) {
     for instance in &mut document.instances {
         let properties = referring_values_mut(&mut instance.properties);
         for value in properties.chain(referring_values_mut(&mut instance.attributes)) {

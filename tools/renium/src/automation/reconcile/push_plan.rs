@@ -1060,10 +1060,15 @@ pub(crate) fn reconciliation_push_plan_for_paths_with_prepared_settings(
                 }
                 let targets_before = plan.target_settings_ids.len();
                 let phase = Instant::now();
+                let service = settings_service_name(&path, &prepared.current, &prepared.previous)?;
+                let previous = match plan.initial_native_services.contains(&service) {
+                    true => None,
+                    false => with_rows_of_files(&path, prepared, studio)?,
+                };
                 append_aligned_settings_push_plan(
                     &path,
                     &prepared.current,
-                    &prepared.previous,
+                    previous.as_ref().unwrap_or(&prepared.previous),
                     &mut plan,
                 )?;
                 log_reconcile_timing("incremental settings delta", phase);
@@ -1102,6 +1107,69 @@ pub(crate) fn reconciliation_push_plan_for_paths_with_prepared_settings(
     plan.target_settings_ids.sort();
     plan.target_settings_ids.dedup();
     Ok(plan)
+}
+
+/// What Studio has of the store at `path`, with the instances of the script files
+/// that `studio` holds and its store doesn't name, as those of a project in a folder,
+/// which makes other instances of them. They have no values here. `None` where there
+/// are none.
+fn with_rows_of_files(
+    path: &Path,
+    change: &PreparedEditorSettingsChange,
+    studio: &ProjectSnapshot,
+) -> Result<Option<SettingsBytecode>> {
+    let (current, previous) = (&change.current, &change.previous);
+    let scripts = |store: &SettingsBytecode| {
+        let rows = store.instances.iter().enumerate();
+        let scripts = rows.filter(|(_, row)| is_lua_source_class(&row.class_name));
+        scripts.map(|(row, _)| row).collect::<Vec<_>>()
+    };
+    let (had, mut new) = (scripts(previous), scripts(current));
+    let ids = had.iter().map(|row| &previous.instances[*row].settings_id);
+    let ids = ids.collect::<ahash::AHashSet<_>>();
+    new.retain(|row| !ids.contains(&current.instances[*row].settings_id));
+    let files = |store: &SettingsBytecode, rows: &[usize]| {
+        let places = source_paths_of_rows(store, path, rows)?.into_iter();
+        let places = (rows.iter().zip(places))
+            .filter_map(|(row, place)| Some((store.instances[*row].settings_id.clone(), place?)));
+        let held = |file: &Path| studio.entries.contains_key(file);
+        let mut files = paths_as_held(places.collect(), held);
+        files.retain(|_, file| held(file));
+        Ok::<_, anyhow::Error>(files)
+    };
+    let mut made = files(current, &new)?;
+    if made.is_empty() {
+        return Ok(None);
+    }
+    let named = files(previous, &had)?.into_values().collect::<HashSet<_>>();
+    made.retain(|_, file| !named.contains(file));
+    new.retain(|row| made.contains_key(&current.instances[*row].settings_id));
+    if new.is_empty() {
+        return Ok(None);
+    }
+    let mut whole = previous.clone();
+    let mut rows = (previous.instances.iter().enumerate())
+        .map(|(row, instance)| (instance.settings_id.as_str(), row))
+        .collect::<AHashMap<_, _>>();
+    for script in new {
+        let above = |row: &usize| current.instances[*row].parent_index;
+        let mut line = std::iter::successors(Some(script), above).collect::<Vec<_>>();
+        line.reverse();
+        let mut parent = None;
+        for instance in line.into_iter().map(|row| &current.instances[row]) {
+            let row = rows.entry(&instance.settings_id).or_insert_with(|| {
+                whole.instances.push(SettingsBytecodeInstance::new(
+                    instance.settings_id.clone(),
+                    instance.name.clone(),
+                    instance.class_name.clone(),
+                    parent,
+                ));
+                whole.instances.len() - 1
+            });
+            parent = Some(*row);
+        }
+    }
+    Ok(Some(whole))
 }
 
 /// The files of the scripts that `plan`, from its target `from` on, makes,

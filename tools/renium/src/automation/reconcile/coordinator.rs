@@ -3949,6 +3949,10 @@ impl Coordinator {
             .filter(|path| is_source_path(path) && path.is_file())
             .collect::<Vec<_>>();
         super::moved_files::refuse_twins(root, new.iter())?;
+        let sent = paths
+            .iter()
+            .map(|path| path.strip_prefix(root).unwrap_or(path));
+        studio_order::refuse_alike_sent(root, sent, |path| baseline.holds(path))?;
         let saved = (new.into_iter())
             .filter(|path| other_file_form(path).is_some_and(|form| form.is_file()))
             .collect::<Vec<_>>();

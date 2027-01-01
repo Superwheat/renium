@@ -1603,7 +1603,7 @@ impl ExportProjectStage {
             conflicts,
             mut gone,
             own,
-            both,
+            mut both,
             mut held,
             back,
             merged,
@@ -1612,6 +1612,9 @@ impl ExportProjectStage {
             Some(guard) => self.unsynced_paths(&guard, project_root, &current, &mut staged)?,
             None => Default::default(),
         };
+        // The stage has them only as the copy of the files that it is.
+        let unsent = ScopeSet::new(&self.not_sent_yet());
+        both.retain(|path, _| !unsent.contains(path));
         log_phase("local work", phase);
         let phase = Instant::now();
         let mut left = kept.clone();
@@ -6554,7 +6557,7 @@ fn staged_project(
         fs::create_dir_all(config::remembered_files(staged_root))?;
     }
     if (sync_services().iter()).any(|service| !services.contains(service)) {
-        config::note_some_services(staged_root)?;
+        config::note_some_services(staged_root, services)?;
     }
     config::load_project(Some(&staged), None)
 }
@@ -6626,6 +6629,43 @@ mod publication_tests {
         let files = files.unwrap();
         let told = [&built, Path::new(SOURCE)].map(|path| files.contains_key(path));
         assert_eq!(told, [true, false]);
+    }
+
+    /// What the project maps since and Studio never had is not taken as synced by a
+    /// pull that merges what both sides changed.
+    #[test]
+    fn a_pull_with_a_conflict_leaves_what_is_unsent_unsent() -> Result<()> {
+        let mut fixture = Fixture::new();
+        drop(fixture.stage.take());
+        let scopes = [PathBuf::from("src")];
+        let source = fixture.root.join(SOURCE);
+        fs::write(&source, "return 1")?;
+        let state = fixture.root.join(".renium/reconcile/pair.pull.rmp");
+        let synced = SyncedFiles {
+            path: state.clone(),
+            ..Default::default()
+        };
+        let hashes = collect_publish_hashes(&fixture.root, &scopes)?;
+        let synced = synced.remember(&scopes, &[], &hashes, SettledFiles::new())?;
+        let new = source.with_file_name("New");
+        fs::create_dir_all(&new)?;
+        fs::write(new.join("init.luau"), "return 2")?;
+        fs::write(&source, "return 3")?;
+        let services = ["ReplicatedStorage".into()];
+        let mut stage = ExportProjectStage::create(&fixture.root, Path::new("src"), &services)?;
+        fs::write(stage.project_root.join(SOURCE), "return 4")?;
+        let new = new.strip_prefix(&fixture.root)?.to_path_buf();
+        stage.unheld.lock_recover().push(config::Unheld {
+            service: "ReplicatedStorage".into(),
+            path: new.clone(),
+            kind: config::UnheldKind::Unsent,
+            note: None,
+        });
+        stage.pull_guard = Some(synced.guard());
+        let published = stage.publish(&fixture.root, false)?;
+        assert!(published.both.contains_key(Path::new(SOURCE)));
+        assert!(!published.both.contains_key(new.join("init.luau").as_path()));
+        Ok(())
     }
 
     /// Studio's copy of a nested project is its files', wherever an import puts

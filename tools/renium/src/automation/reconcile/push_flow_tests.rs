@@ -5170,7 +5170,27 @@ fn live_sync_sends_that_a_folder_with_scripts_is_gone() -> Result<()> {
 #[test]
 fn live_sync_takes_away_the_instances_of_deleted_files_of_one_name() -> Result<()> {
     type Case<'a> = (&'a [&'a str], &'a [&'a str], &'a [&'a str]);
-    let cases: [Case; 3] = [
+    let cases: [Case; 7] = [
+        (
+            &["T.luau", "T/default.project.json", "T/main.luau"],
+            &["T.luau"],
+            &["T ModuleScript"],
+        ),
+        (
+            &["T.server.luau", "T/default.project.json", "T/main.luau"],
+            &["T.server.luau"],
+            &["T Script"],
+        ),
+        (
+            &["T.luau", "T/default.project.json", "T/lib/init.luau"],
+            &["T.luau"],
+            &["T ModuleScript"],
+        ),
+        (
+            &["T.server.luau", "T/default.project.json", "T/lib/init.luau"],
+            &["T.server.luau"],
+            &["T Script"],
+        ),
         (
             &["T.client.luau", "T/init.luau"],
             &["T.client.luau", "T"],
@@ -5214,9 +5234,16 @@ fn live_sync_takes_away_the_instances_of_deleted_files_of_one_name() -> Result<(
                 ),
             )?;
             for file in files.iter().chain([&"A.luau"]) {
+                let text = match *file {
+                    "T/default.project.json" if files.contains(&"T/main.luau") => {
+                        r#"{ "name": "T", "tree": { "$path": "main.luau" } }"#
+                    }
+                    "T/default.project.json" => r#"{ "name": "T", "tree": { "$path": "lib" } }"#,
+                    _ => "return 1",
+                };
                 let file = root.join(source).join(file);
                 fs::create_dir_all(file.parent().unwrap())?;
-                fs::write(file, "return 1")?;
+                fs::write(file, text)?;
             }
             // The store has the instances as the push of these files left it.
             let services = ["ReplicatedStorage".to_string()];
@@ -5284,10 +5311,12 @@ struct RojoPair {
     source: &'static str,
     /// The ids that pushes gave the instances, which Studio keeps.
     ids: Arc<Mutex<Vec<(String, String, String)>>>,
+    /// The names of those the last push takes as none of Studio's.
+    made: Arc<Mutex<Vec<String>>>,
 }
 
 /// An instance in the mapped folder: its name, its class and its attribute. That
-/// of a folder's script ends with `/init`.
+/// of a folder's script ends with `/init`, and one below it starts with its name.
 type Held = (&'static str, &'static str, Option<u8>);
 
 impl RojoPair {
@@ -5323,6 +5352,7 @@ impl RojoPair {
             fixture,
             source,
             ids: Arc::default(),
+            made: Arc::default(),
         })
     }
 
@@ -5369,7 +5399,13 @@ impl RojoPair {
                                     _ => name.to_string(),
                                 }
                             );
+                            let text = match name {
+                                "Twin/init" => "return 2",
+                                _ => "return 1",
+                            };
                             let name = name.trim_end_matches("/init");
+                            let (folder, name) = name.rsplit_once('/').unwrap_or(("", name));
+                            let folder = rows.iter().rposition(|row| row.name == folder);
                             let beside = rows
                                 .iter()
                                 .filter(|row| row.name == name && row.class_name == class)
@@ -5379,8 +5415,8 @@ impl RojoPair {
                                 .iter()
                                 .filter(|(_, own, of)| own == name && of == class);
                             let id = given.nth(beside).map(|(id, ..)| id.clone());
-                            let id = id.unwrap_or_else(|| format!("{name} {class}"));
-                            let mut row = settings_instance(id, name, class, above);
+                            let id = id.unwrap_or_else(|| format!("{name} {class} {beside}"));
+                            let mut row = settings_instance(id, name, class, folder.or(above));
                             let attribute = attribute.map(|value| ("N".into(), json!(value)));
                             row.attributes.extend(attribute);
                             if class == "StringValue" {
@@ -5390,7 +5426,7 @@ impl RojoPair {
                             if class.ends_with("Script") {
                                 let file = below.join(file);
                                 fs::create_dir_all(file.parent().unwrap())?;
-                                fs::write(file, "return 1")?;
+                                fs::write(file, text)?;
                             }
                         }
                     }
@@ -5406,6 +5442,8 @@ impl RojoPair {
         }
         let sent = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&sent);
+        self.made.lock().unwrap().clear();
+        let made = Arc::clone(&self.made);
         MUTATION.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move |_, mut input| {
                 // A plan that names nothing is all there is to send.
@@ -5421,6 +5459,10 @@ impl RojoPair {
                         format!("{} {name}", change.mode)
                     });
                     seen.lock().unwrap().extend(rows);
+                    let new = (change.instances.iter())
+                        .filter(|row| input.plan.recreates(&change.service, &row.settings_id))
+                        .filter_map(|row| row.path_segments.last().cloned());
+                    made.lock().unwrap().extend(new);
                     let mut ids = ids.lock().unwrap();
                     for row in &change.instances {
                         ids.retain(|(id, ..)| *id != row.settings_id);
@@ -5450,6 +5492,115 @@ impl RojoPair {
         sent.retain(|row| row != "upsertInstances Shared");
         Ok((sent, answer))
     }
+}
+
+/// The store names the files of a project in a folder by their own places once an
+/// edit wrote it. A push of it makes none of what Studio has of the project again.
+#[test]
+fn a_push_of_a_value_makes_no_project_of_a_folder_again() -> Result<()> {
+    use crate::bytecode::{add_batch::new_store_document, take_in_script_files, write_store};
+
+    for shape in RojoPair::SHAPES {
+        let pair = RojoPair::new(shape)?;
+        let put = |name: &str| -> Result<()> {
+            fs::create_dir(pair.file(name))?;
+            let project = format!(r#"{{"name":"{name}","tree":{{"$path":"main.luau"}}}}"#);
+            fs::write(pair.file(&format!("{name}/default.project.json")), project)?;
+            Ok(fs::write(
+                pair.file(&format!("{name}/main.luau")),
+                "return 1",
+            )?)
+        };
+        fs::write(pair.file("A.luau"), "return 1")?;
+        let store = Path::new(&pair.fixture.context.root).join(match pair.source {
+            "src/shared" => "instances/ReplicatedStorage/Shared.renium",
+            _ => "instances/ReplicatedStorage.renium",
+        });
+        write_store(&store, &new_store_document(&store, "")?)?;
+        take_in_script_files(&store)?;
+        put("N")?;
+        let held = ["A", "N"].map(|name| (name, "ModuleScript", None));
+        let (sent, answer) = pair.push([&held[..1], &held], false)?;
+        assert_eq!(sent, ["upsertInstances N"], "{shape:?} {answer:?}");
+        take_in_script_files(&store)?;
+        let mut document = SettingsBytecode::read_file(&store)?;
+        let row = document.instances.iter_mut().find(|row| row.name == "N");
+        let attributes = &mut row.context("No N")?.attributes;
+        attributes.insert("N".into(), json!(1));
+        write_store(&store, &document)?;
+        let edited = [held[0], ("N", "ModuleScript", Some(1))];
+        let (sent, answer) = pair.push([&held, &edited], false)?;
+        assert_eq!(sent, ["upsertInstances N"], "{shape:?} {answer:?}");
+        assert_eq!(*pair.made.lock().unwrap(), [""; 0], "{shape:?}");
+
+        // Studio changed something since, so the two are merged.
+        put("M")?;
+        let more = [edited[0], edited[1], ("M", "ModuleScript", None)];
+        let (sent, answer) = pair.push([&edited, &more], true)?;
+        assert_eq!(sent, ["upsertInstances M"], "{shape:?} {answer:?}");
+        assert!(pair.file("N/main.luau").is_file());
+        let (sent, answer) = pair.push([&more; 2], true)?;
+        assert_eq!(sent, [""; 0], "{shape:?} {answer:?}");
+
+        // The store tells a project from the script that came beside it.
+        fs::create_dir_all(pair.file("Lib/src"))?;
+        let project = r#"{"name":"Lib","tree":{"$path":"src"}}"#;
+        fs::write(pair.file("Lib/default.project.json"), project)?;
+        fs::write(pair.file("Lib/src/init.luau"), "return 1")?;
+        let library = [&more[..], &[("Lib", "ModuleScript", None)]].concat();
+        let (sent, answer) = pair.push([&more, &library], false)?;
+        assert_eq!(sent, ["upsertInstances Lib"], "{shape:?} {answer:?}");
+        fs::write(pair.file("Lib.luau"), "return 1")?;
+        let beside = [&library[..], &library[3..]].concat();
+        let (sent, answer) = pair.push([&library, &beside], false)?;
+        assert_eq!(sent, ["upsertInstances Lib"; 2], "{shape:?} {answer:?}");
+        let rows = SettingsBytecode::read_file(&store)?.instances;
+        let rows = rows.iter().filter(|row| row.name == "Lib");
+        let classes = rows.map(|row| row.class_name.as_str()).collect::<Vec<_>>();
+        assert_eq!(classes, ["Folder", "ModuleScript"], "{shape:?}");
+    }
+    Ok(())
+}
+
+/// Studio has the scripts of one name as Rojo builds them, that of the folder
+/// first. A first push finds each where it is, so there is nothing to send.
+#[test]
+fn a_first_push_finds_the_scripts_that_rojo_built_beside_a_folder() -> Result<()> {
+    let library = (
+        "Twin/default.project.json",
+        r#"{"name":"Twin","tree":{"$path":"lib"}}"#,
+    );
+    let (own, below) = (("Twin/lib/init.luau", "return 2"), "Twin/lib/In.luau");
+    let (init, beside) = (("Twin/init.luau", "return 2"), "Twin/In.luau");
+    let kinds: [&[_]; 4] = [
+        &[library, own, (below, "return 1")],
+        &[library, own],
+        &[init, (beside, "return 1")],
+        &[init],
+    ];
+    let shapes = RojoPair::SHAPES.iter();
+    for (shape, files) in shapes.flat_map(|shape| kinds.map(|files| (*shape, files))) {
+        let pair = RojoPair::new(shape)?;
+        for (file, text) in files.iter().chain(&[("Twin.luau", "return 1")]) {
+            let file = pair.file(file);
+            fs::create_dir_all(file.parent().unwrap())?;
+            fs::write(file, text)?;
+        }
+        let has_child = files.iter().any(|(file, _)| file.ends_with("In.luau"));
+        let mut held = vec!["Twin/init", "Twin/In", "Twin"];
+        held.retain(|name| has_child || !name.ends_with("In"));
+        let held = held.iter().map(|name| (*name, "ModuleScript", None));
+        let held = held.collect::<Vec<_>>();
+        let (sent, answer) = pair.push([&held, &held], false)?;
+        assert_eq!(answer["ok"], json!(true), "{shape:?} {files:?} {answer:?}");
+        assert_eq!(sent, [""; 0], "{shape:?} {files:?} {answer:?}");
+        // Nor did Studio change anything.
+        assert!(
+            !answer.contains_key("note"),
+            "{shape:?} {files:?} {answer:?}"
+        );
+    }
+    Ok(())
 }
 
 /// A folder of a mapped project that holds nothing is an instance too: a push

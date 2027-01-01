@@ -417,8 +417,6 @@ struct Control {
     observer_thread: Mutex<Option<thread::JoinHandle<()>>>,
     /// Ends the wait of the session's worker for the next event.
     waker: OnceLock<Waker>,
-    /// The thread of the session, once it waits for work of another one.
-    loop_thread: OnceLock<thread::Thread>,
     retry: AtomicBool,
     retry_pull: AtomicBool,
     review_settled: AtomicBool,
@@ -514,7 +512,6 @@ impl Control {
             observer_lease: Mutex::new(None),
             observer_thread: Mutex::new(None),
             waker: OnceLock::new(),
-            loop_thread: OnceLock::new(),
             retry: AtomicBool::new(false),
             retry_pull: AtomicBool::new(false),
             review_settled: AtomicBool::new(false),
@@ -810,17 +807,21 @@ impl Control {
         Some(SyncActivity { control: self })
     }
 
-    /// Waits until nothing is left to sync and nothing went on for the quiet
-    /// period, which begins when it was `asked` at the earliest.
+    /// Waits until the files saved by now are read, nothing is left to sync
+    /// and nothing went on for the quiet period, which begins when it was
+    /// `asked` at the earliest.
     fn wait_settled(&self, asked: Instant, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
+        let mark = self.mark();
         let mut active = self.sync_active.lock_recover();
         loop {
+            let is_read = self.saved.lock_recover().read >= mark;
             let status = self.status.lock_recover();
             let plugin = self.plugin_state.lock_recover();
             let plugin_pending = studio_has_pending_changes(&plugin)
                 && !waits_for_stores(status.left_for_stores, &plugin);
-            let settled = !*active
+            let settled = is_read
+                && !*active
                 && !status.paused
                 && status.pending_paths.is_empty()
                 && !plugin_pending
@@ -906,6 +907,7 @@ impl Control {
             saved.read = mark;
             drop(saved);
             self.saved_settled.notify_all();
+            self.sync_idle.notify_all();
         }
     }
 
@@ -1101,9 +1103,6 @@ impl Control {
     fn request_stop(&self) {
         self.stop.store(true, Ordering::Release);
         self.wake();
-        if let Some(waiting) = self.loop_thread.get() {
-            waiting.unpark();
-        }
         if let Some(lease) = self.observer_lease.lock_recover().as_ref() {
             lease.cancel();
         }
@@ -3635,6 +3634,12 @@ struct SavedFiles {
     read: usize,
 }
 
+/// Another thread finds what to make ready, or makes the copies of `service`.
+struct Readying {
+    service: Option<String>,
+    work: thread::JoinHandle<Vec<String>>,
+}
+
 struct LiveLoop {
     context: BoundContext,
     bridge: Arc<BridgeServer>,
@@ -3666,6 +3671,7 @@ struct LiveLoop {
     _sends_on: SendsOn,
     /// The services to make ready for their first push, once these are known.
     unready: Option<Vec<String>>,
+    readying: Option<Readying>,
     /// The stores last said to be missing.
     missing: BTreeSet<PathBuf>,
     // Files a pull kept back while Studio also changed them: their next
@@ -3732,6 +3738,7 @@ impl LiveLoop {
             mark: 0,
             _sends_on: SendsOn::begin(),
             unready: None,
+            readying: None,
             missing: BTreeSet::new(),
             studio_conflicts: BTreeSet::new(),
             holds_back: false,
@@ -3794,10 +3801,15 @@ impl LiveLoop {
         if !self.push_waits() {
             return Duration::from_millis(50);
         }
+        let least = match self.readying {
+            Some(_) => EVENT_DEBOUNCE,
+            None => Duration::ZERO,
+        };
         EVENT_DEBOUNCE
             .max(self.push_retry_delay)
             .saturating_sub(self.last_event.elapsed())
             .min(Duration::from_millis(50))
+            .max(least)
     }
 
     fn process_events(&mut self) -> Result<bool> {
@@ -4602,7 +4614,7 @@ impl LiveLoop {
     }
 
     fn maybe_push(&mut self) -> Result<bool> {
-        if !self.push_due() {
+        if !self.push_due() || self.waits_for_a_copy() {
             return Ok(false);
         }
         let ahead = self.asked_ahead.take();
@@ -4683,8 +4695,9 @@ impl LiveLoop {
         }
     }
 
-    /// Makes the copies of a service that its first push would wait for, one
-    /// service at a time while nothing else is to do.
+    /// Finds the services to make ready, or begins to make the copies of one
+    /// that its first push would wait for, while nothing else is to do. Only
+    /// pushes go on meanwhile, and the end of the session does not wait.
     fn make_ready(&mut self) {
         let is_quiet = !self.push_ready && !self.studio.pull_ready && self.pending.is_empty();
         if !is_quiet
@@ -4694,45 +4707,54 @@ impl LiveLoop {
         {
             return;
         }
-        let left = self.make_next_ready().unwrap_or_else(|error| {
-            // The push itself tells what is wrong.
-            log_global(4, format_args!("[renium] no push made ready: {error:#}"));
-            Vec::new()
-        });
-        self.unready = Some(left);
-    }
-
-    /// Finds the services to make ready, or makes the next of them ready, and
-    /// tells which are left. That takes a while in a large project, so it is
-    /// not waited for past the end of the session, which has no use for it.
-    fn make_next_ready(&mut self) -> Result<Vec<String>> {
         let context = self.context.clone();
-        let known = self.unready.take();
+        let waker = self.project.watcher.waker();
+        let mut known = self.unready.take();
+        let service = known.as_mut().and_then(Vec::pop);
         let files = match known {
             Some(_) => Vec::new(),
             None => self.baseline.keys().cloned().collect(),
         };
-        let waiting = thread::current();
-        let _ = self.control.loop_thread.set(waiting.clone());
+        let copied = service.clone();
         let work = thread::spawn(move || {
             let _selection = bound_context::select_for_thread(&context);
-            let left = match known {
-                None => services_to_make_ready(&context, files.iter()),
-                Some(mut left) => (left.pop())
-                    .map_or(Ok(()), |service| make_ready_to_send(&context, &service))
-                    .map(|()| left),
+            let left = match (known, copied) {
+                (Some(left), Some(service)) => {
+                    make_ready_to_send(&context, &service).map(|()| left)
+                }
+                _ => services_to_make_ready(&context, files.iter()),
             };
             crate::daemon::memory::after_background_work();
-            waiting.unpark();
-            left
+            waker.wake();
+            left.unwrap_or_else(|error| {
+                // The push itself tells what is wrong.
+                log_global(4, format_args!("[renium] no push made ready: {error:#}"));
+                Vec::new()
+            })
         });
-        while !work.is_finished() {
-            if !self.running() {
-                return Ok(Vec::new());
-            }
-            thread::park_timeout(EVENT_DEBOUNCE);
+        self.readying = Some(Readying { service, work });
+    }
+
+    fn still_copies(&mut self) -> bool {
+        if let Some(done) = self.readying.take_if(|it| it.work.is_finished()) {
+            self.unready = Some(done.work.join().unwrap_or_default());
         }
-        (work.join()).map_err(|_| anyhow::anyhow!("It was not finished"))?
+        self.readying.is_some()
+    }
+
+    /// Whether the push that is due may send some of the service whose copies
+    /// are being made.
+    fn waits_for_a_copy(&mut self) -> bool {
+        if !self.still_copies() {
+            return false;
+        }
+        let Some(service) = self.readying.as_ref().and_then(|it| it.service.as_ref()) else {
+            return false;
+        };
+        let project = Some(Path::new(&self.context.project));
+        let sent = config::load_project(project, None)
+            .and_then(|loaded| config::services_of_sources(&loaded, &self.pending_push_paths()));
+        !sent.is_ok_and(|sent| sent.is_some_and(|sent| !sent.contains(service)))
     }
 
     fn pull_due(&self) -> bool {
@@ -5042,7 +5064,7 @@ impl LiveLoop {
             }
             self.take_back_unfinished();
             self.hold_missing_stores();
-            if self.maybe_push()? {
+            if self.maybe_push()? || self.still_copies() {
                 continue;
             }
             if self.maybe_retry_reconcile()? {
@@ -5206,6 +5228,17 @@ mod tests {
             *control.last_activity.lock_recover() = asked;
             assert_eq!((settled(), unsettled().is_none()), (waits, waits), "{left}");
         }
+        let watcher = crate::system::watch::FileWatcher::new(8).unwrap();
+        control.waker.set(watcher.waker()).unwrap();
+        let limit = Duration::from_secs(10);
+        thread::scope(|scope| {
+            let wait = scope.spawn(|| control.wait_settled(asked, limit));
+            let news = watcher.receiver().recv_timeout(limit).unwrap().unwrap();
+            thread::sleep(SETTLE_QUIET_PERIOD * 2);
+            assert!(!wait.is_finished(), "a file just saved may be unread");
+            control.has_read(news.tracker().unwrap());
+            assert!(wait.join().unwrap());
+        });
     }
 
     #[test]
