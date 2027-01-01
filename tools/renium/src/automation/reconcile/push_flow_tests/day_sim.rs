@@ -285,8 +285,9 @@ fn captured(
 }
 
 thread_local! {
-    /// How often `renumber` gave ids to a capture of the day.
-    static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The instance that each id of a read of the day names, by its id in the
+    /// model.
+    static READ_AS: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Gives the instances of a capture ids that no other read of Studio gave them.
@@ -301,12 +302,13 @@ fn renumber(captured: &mut ProjectSnapshot) -> Result<()> {
     }
     let ids = stores.iter().flat_map(|(_, store)| &store.instances);
     let ids = ids.map(|row| row.settings_id.clone()).collect::<Vec<_>>();
-    let read = READS.get() + 1;
-    READS.set(read);
+    let first = 1000 + READ_AS.with_borrow(Vec::len);
     let anew = |id: &str| {
         let at = ids.iter().position(|known| known == id)?;
-        Some(format!("debug:7_{}", read * 1000 + at))
+        Some(format!("debug:7_{}", first + at))
     };
+    let named = ids.iter().filter_map(|id| Some((anew(id)?, id.clone())));
+    READ_AS.with_borrow_mut(|read| read.extend(named.collect::<Vec<_>>()));
     for (path, mut store) in stores {
         for row in store
             .instances
@@ -505,19 +507,14 @@ fn held_in(studio: &Tree, service: &str, id: &str) -> Option<String> {
         .find(|id| studio.nodes.contains_key(id) && studio.service_of(id) == Some(service))
 }
 
-/// The id the model gives the instance of `service` that `row` is: the plugin
-/// finds one that the files know by another id, and it keeps its UniqueId.
-fn instance_of(
-    studio: &Tree,
-    service: &str,
-    (id, row): (&str, &SettingsBytecodeInstance),
-) -> Option<String> {
+/// `held_in` for an id of a read of Studio too, by which the plugin finds the
+/// instance as long as the session lasts.
+fn instance_of(studio: &Tree, service: &str, id: &str) -> Option<String> {
     held_in(studio, service, id).or_else(|| {
-        let own = row.properties.get("UniqueId")?;
-        let is_it = |id: &&String| {
-            super::super::sim::unique_id(id) == *own && studio.service_of(id) == Some(service)
-        };
-        studio.nodes.keys().find(is_it).cloned()
+        READ_AS.with_borrow(|read| {
+            let (_, known) = read.iter().find(|(named, _)| named == id)?;
+            held_in(studio, service, known)
+        })
     })
 }
 
@@ -730,7 +727,7 @@ fn take_push(
             let instance = &document.instances[row];
             let id = &instance.settings_id;
             let is_made = input.plan.recreates(service, id);
-            let went = instance_of(&before, service, (id, instance)).filter(|id| gone.contains(id));
+            let went = instance_of(&before, service, id).filter(|id| gone.contains(id));
             let above = (instance.parent_index).is_some_and(|above| lost.contains(&above));
             let is_named = named.contains(&format!("{service}/{id}"));
             if let Some(went) = went.filter(|_| is_made || above && !is_named) {
@@ -743,15 +740,14 @@ fn take_push(
             let told = references.get(&(service.clone(), id.clone()));
             let mut node = sent_node(&document, row, service, told);
             node.parent = (instance.parent_index)
-                .map(|parent| &document.instances[parent])
+                .map(|parent| &document.instances[parent].settings_id)
                 .map(|parent| {
-                    let id = id_there(&parent.settings_id);
-                    instance_of(studio, service, (&id, parent))
-                        .unwrap_or_else(|| parent.settings_id.clone())
+                    instance_of(studio, service, &id_there(parent))
+                        .unwrap_or_else(|| parent.clone())
                 });
             if node.source.is_some() {
                 let path = names_down_to(&document, row);
-                let held = instance_of(&before, service, (id, instance));
+                let held = instance_of(&before, service, id);
                 let sent = sources.get(&(service.clone(), id.clone()));
                 node.source = (sent.map(|(source, _)| source.clone()))
                     .or_else(|| lost.contains(&row).then(String::new))
@@ -761,9 +757,8 @@ fn take_push(
                     .or(node.source);
             }
             let there = id_there(id);
-            let known = instance_of(studio, service, (&there, instance)).or_else(|| {
-                instance_of(&before, service, (&there, instance))
-                    .filter(|id| !studio.nodes.contains_key(id))
+            let known = instance_of(studio, service, &there).or_else(|| {
+                instance_of(&before, service, &there).filter(|id| !studio.nodes.contains_key(id))
             });
             let is_other = |known: &&String| ![id, &twin(id, service)].contains(known);
             if let Some(known) = known.as_ref().filter(is_other) {
@@ -811,17 +806,7 @@ fn take_push(
         for change in (changes.instance_changes.iter()).filter(|change| change.service == *service)
         {
             for instance in &change.instances {
-                let held = rows.get(&instance.settings_id).map_or_else(
-                    || held_in(&before, service, &instance.settings_id),
-                    |row| {
-                        instance_of(
-                            &before,
-                            service,
-                            (&instance.settings_id, &document.instances[*row]),
-                        )
-                    },
-                );
-                let held = held.is_some();
+                let held = instance_of(&before, service, &instance.settings_id).is_some();
                 let is_made = input.plan.recreates(service, &instance.settings_id);
                 if let Some(row) = rows.get(&instance.settings_id)
                     && (!held || is_made || change.mode == "replaceInstances")
@@ -3161,7 +3146,7 @@ pub(super) fn no_record(identity: &PairIdentity) -> PairRecord {
 }
 
 fn day_fixture() -> Result<Fixture> {
-    READS.set(0);
+    READ_AS.take();
     let mut fixture = Fixture::new()?;
     fixture.context.experience.clone_from(&fixture.context.root);
     (fixture.context.place_id, fixture.context.game_id) = (None, None);
