@@ -299,7 +299,9 @@ def panels_are_there_for_who_comes(ctx: Context):
 
 
 TYPED = "somebody writes this line while an agent works"
-RED = """local part = workspace:FindFirstChild("Red") or Instance.new("Part") part.Name = "Red" part.Anchored = true part.Size = Vector3.new(6, 6, 6)
+RED = """local floor = workspace:FindFirstChild("Floor") or Instance.new("Part") floor.Name = "Floor" floor.Anchored = true
+floor.Size = Vector3.new(200, 1, 200) floor.Position = Vector3.new(0, 499.5, 0) floor.Parent = workspace
+local part = workspace:FindFirstChild("Red") or Instance.new("Part") part.Name = "Red" part.Anchored = true part.Size = Vector3.new(6, 6, 6)
 part.Position = Vector3.new(0, 503, 0) part.Color = Color3.new(1, 0, 0) part.Material = Enum.Material.Neon part.Parent = workspace
 local camera = workspace.CurrentCamera camera.CFrame, camera.Focus = CFrame.lookAt(Vector3.new(30, 525, 30), part.Position), CFrame.new(part.Position)
 game.Selection:Set({}) game.ChangeHistoryService:SetWaypoint("red") return true"""
@@ -405,8 +407,6 @@ def a_drag_goes_where_they_drag(ctx: Context):
 
                 _beside(ctx, command, drags)
                 dragged = ctx.luau(WHERE)
-                if name == "nobody" and dragged == begun:
-                    raise ScenarioSkip("no tool that drags is chosen in this Studio")
                 ctx.expect(dragged != begun, f"dragged beside {name}: it stands at {dragged}")
                 _hand(work.user, -3, 0x11, ord("Z"), ord("Z") | 256, 0x11 | 256)  # Ctrl+Z
                 ctx.expect(_poll(ctx, lambda: ctx.luau(WHERE) == begun, 3, 0.2), f"one step undoes the drag beside {name}: {begun}, {dragged}, {ctx.luau(WHERE)}")
