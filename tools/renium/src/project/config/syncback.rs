@@ -28,6 +28,7 @@ use crate::settings::bytecode::{
     SettingsBytecode, SettingsBytecodeInstance, decode_settings_bytecode, encode_settings_bytecode,
     reindex_reference_indices, reindex_store_reference_indices, visit_reference_objects_mut,
 };
+use crate::settings::equivalence::align_settings_ids_to_reference;
 use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::export::SyncedFiles;
 use crate::snapshot::refs::{remap_record_reference_ids, store_service};
@@ -64,10 +65,10 @@ use super::{
     ProjectionStage, ReverseOwner, ReverseSource, StageRoot, Unheld, UnheldKind, absolute_path,
     active_target_ordinals, cache_script_naming, cached_script_naming, filter_allows_scope,
     filter_path_segments, folder_project, load_nested_project, load_project, maps_folder_projects,
-    may_change, names_of, parse_jsonc_value, path_slash, project_part, project_script_naming,
-    project_source_roots, project_source_to_staged_relatives, project_tree_nodes, recording_stage,
-    scripts_of_folder, target_is_within, targets_are_equal, with_project_target, with_target_parts,
-    write_project_parts,
+    may_change, name_and_row, names_of, parse_jsonc_value, path_slash, project_part,
+    project_script_naming, project_source_roots, project_source_to_staged_relatives,
+    project_tree_nodes, recording_stage, scripts_of_folder, target_is_within, targets_are_equal,
+    with_project_target, with_target_parts, write_project_parts,
 };
 
 fn adapter_key(adapter: &AdapterSpec) -> String {
@@ -615,6 +616,84 @@ fn copies_beside<'a>(
     copies
 }
 
+/// Gives Studio's rows the ids of the project's in services where only its row
+/// tells a project from others of its name. Has the scripts beside it stand
+/// where their files are, and gives its id to the one of them that has the
+/// text of its script, where another was taken for it.
+fn tell_projects_apart(
+    made: &Composed,
+    owners: &[ReverseOwner],
+    changed: &mut StagedServices,
+) -> Result<()> {
+    let mut matched = HashSet::new();
+    for target in owners.iter().map(|owner| &owner.target) {
+        let (service, id) = (
+            &target[0],
+            target.last().and_then(|name| name_and_row(name).1),
+        );
+        let (Some(id), true) = (id, changed.documents.contains_key(service)) else {
+            continue;
+        };
+        if matched.insert(service) {
+            let held = changed.documents.get_mut(service);
+            for (held, made) in held.into_iter().zip(made.services.documents.get(service)) {
+                align_settings_ids_to_reference(made, held);
+            }
+        }
+        let own = made.services.sources(service)?;
+        changed.sources(service)?;
+        let StagedServices {
+            documents, sources, ..
+        } = &mut *changed;
+        let document = documents.get_mut(service).context("No service")?;
+        let held = sources.get_mut(service).and_then(OnceCell::get_mut);
+        let held = held.context("No scripts")?;
+        let rows = &document.instances;
+        let Some(at) = rows.iter().position(|row| row.settings_id == id) else {
+            continue;
+        };
+        let is_beside = |other: &usize| {
+            let (row, other) = (&rows[at], &rows[*other]);
+            row.parent_index == other.parent_index && row.name == other.name
+        };
+        let beside = (0..rows.len()).filter(is_beside).collect::<Vec<_>>();
+        let has_text = |row: usize, of: usize| {
+            let texts = (held.get(&rows[row].settings_id)).zip(own.get(&rows[of].settings_id));
+            texts.is_some_and(|(held, own)| held.text == own.text)
+        };
+        let is_exchanged = |other: &usize| {
+            let is_like = *other != at && rows[*other].class_name == rows[at].class_name;
+            let stands = has_text(at, at) || has_text(*other, *other);
+            is_like && !stands && (has_text(*other, at) || has_text(at, *other))
+        };
+        let other = beside.iter().find(|other| is_exchanged(other));
+        let ids = other.map(|other| [at, *other].map(|row| rows[row].settings_id.clone()));
+        let beside = beside.iter().map(|row| &rows[*row].settings_id);
+        for id in beside.cloned().collect::<Vec<_>>() {
+            if let (Some(held), Some(own)) = (held.get_mut(&id), own.get(&id)) {
+                (held.in_folder, held.extension) = (own.in_folder, own.extension.clone());
+            }
+        }
+        if let Some([one, other]) = ids {
+            let texts = [&one, &other].map(|id| held.get(id).map(|held| held.text.clone()));
+            for (id, text) in [&other, &one].into_iter().zip(texts) {
+                if let Some((held, text)) = held.get_mut(id).zip(text) {
+                    held.text = text;
+                }
+            }
+            let ids = HashMap::from([(one.clone(), other.clone()), (other, one)]);
+            for row in &mut document.instances {
+                if let Some(id) = ids.get(&row.settings_id) {
+                    row.settings_id.clone_from(id);
+                }
+                remap_record_reference_ids(&mut row.properties, &ids, Some(service));
+                remap_record_reference_ids(&mut row.attributes, &ids, Some(service));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Takes from `owners` those whose place Studio does not have, which stay as
 /// the files have them, and gives the places Studio has them at instead. Each
 /// that was there at the `last_sync` is told, and so is a read-only mount that
@@ -643,7 +722,7 @@ fn settle_owners(
                     studio.services.held(&owner.target)?,
                 );
             if changed {
-                let (target, source) = (owner.target.join("."), named(&owner.source));
+                let (target, source) = (names_of(&owner.target).join("."), named(&owner.source));
                 plan.unheld.push(Unheld {
                     note: Some(format!(
                         "Studio changed {target}, which {project} mounts read-only. Edit {source}, make the mount writable, or put it back with `rbx ps {source} --replace-studio`."
@@ -682,16 +761,17 @@ fn settle_owners(
         }
         let gone = |depth: &usize| {
             let target = &owner.target[..*depth];
-            studio_place(made, held, target).is_none_or(|place| names_of(&place) != *target)
+            let place = studio_place(made, held, target);
+            place.is_none_or(|place| names_of(&place) != names_of(target))
         };
         let depth = (2..owner.target.len())
             .find(gone)
             .unwrap_or(owner.target.len());
         let lost = owner.target[..depth].to_vec();
-        let (target, source) = (lost.join("."), named(&owner.source));
+        let (target, source) = (names_of(&lost).join("."), named(&owner.source));
         let note = match studio_place(made, held, &lost)
             .map(|place| names_of(&place))
-            .filter(|place| *place != lost)
+            .filter(|place| *place != names_of(&lost))
         {
             Some(place) => {
                 let now = place.join(".");
@@ -1518,14 +1598,15 @@ fn plan_composed_services(
         }
         known.save()?;
     }
-    let changed = StagedServices::of(stage.root(), documents);
-    let mut studio = Studio::of(&changed);
     let mut owners = owners_in(loaded, &made.stage)?;
     for made in made.stage.transforms().filter(|made| made.is_project()) {
         let nested = load_nested_project(&made.source)?;
         owners.push(owner_of_project(made.target.clone(), nested));
     }
     owners.sort_by_key(|owner| owner.target.len());
+    let mut changed = StagedServices::of(stage.root(), documents);
+    tell_projects_apart(&made, &owners, &mut changed)?;
+    let mut studio = Studio::of(&changed);
     let apart = loaded.shares_with_rojo();
     let adapters =
         (loaded.project.adapters.iter()).filter(|it| it.direction != AdapterDirection::FromProject);

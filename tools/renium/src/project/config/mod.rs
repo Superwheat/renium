@@ -14,6 +14,7 @@ use ahash::AHashMap;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use globset::{Glob, GlobMatcher};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -49,7 +50,7 @@ mod write_back;
 
 use crate::system::LockRecover;
 use crate::system::contents::Looks;
-use crate::system::listing::{Kind, held_once, is_private};
+use crate::system::listing::{Kind, Listing, held_once, is_private};
 use crate::system::tools::child_command;
 use adapter_format::{AdapterFormat, adapter_format, adapter_output_path, format_of_file};
 pub(crate) use adapter_format::{
@@ -111,7 +112,7 @@ type ProjectionCacheEntry = Arc<Mutex<Option<CachedProjection>>>;
 /// Every file and folder a staged copy was built from, as it was on disk
 /// then. An entry is named by its source root and its path below that root,
 /// so two spellings of the project folder name the same entries.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct ProjectionInputs {
     /// When the first of them was looked at.
     taken: SystemTime,
@@ -1254,6 +1255,22 @@ impl LoadedProject {
         is_rojo_project(&self.tree_file())
     }
 
+    /// What this project in another one takes in from outside of the folder that
+    /// it stands for.
+    fn sources_elsewhere(&self) -> Vec<PathBuf> {
+        let folder = self.path.parent().map(absolute_path).unwrap_or_default();
+        let is_folder = self.path.file_name().is_some_and(is_default_project);
+        if is_folder && absolute_path(&self.root) == folder {
+            return Vec::new();
+        }
+        let mut sources = projection::source_paths(self);
+        if !self.project.names_its_sources {
+            sources.push(absolute_path(&self.root.join(&self.project.source_root)));
+        }
+        sources.retain(|source| !is_folder || !source.starts_with(&folder));
+        sources
+    }
+
     /// Whether a mapped folder has no part of another one inside it. In a Rojo
     /// project it has, and the files there stand in both places.
     fn keeps_sources_apart(&self) -> bool {
@@ -1316,6 +1333,9 @@ struct StageRecord {
     /// by their project files, each with its target.
     #[serde(default)]
     projects: Vec<(PathBuf, Vec<String>)>,
+    /// What the projects in it take in from outside of their folders.
+    #[serde(default)]
+    elsewhere: BTreeSet<PathBuf>,
     /// The other services its files refer to by path.
     outward: BTreeSet<String>,
     /// Whether they refer to an instance by a Rojo id that this service does
@@ -1363,6 +1383,9 @@ impl StageRecord {
                 *file = now;
             }
         }
+        self.elsewhere = (std::mem::take(&mut self.elsewhere).into_iter())
+            .map(|source| moved(&source).unwrap_or(source))
+            .collect();
         self.stores = (std::mem::take(&mut self.stores).into_iter())
             .map(|(store, digest)| (moved(&store).unwrap_or(store), digest))
             .collect();
@@ -1863,6 +1886,9 @@ pub(crate) struct ProjectWatchInputs {
 pub(crate) fn project_watch_inputs(loaded: &LoadedProject) -> Result<ProjectWatchInputs> {
     let mut inputs = ProjectWatchInputs::default();
     project_watch_inputs_into(loaded, &mut inputs, &mut BTreeSet::new())?;
+    for source in sources_elsewhere(loaded)? {
+        record_project_watch_input(&mut inputs, &source);
+    }
     Ok(inputs)
 }
 
@@ -2072,6 +2098,68 @@ fn maps_folder_projects(loaded: &LoadedProject) -> Result<bool> {
         }
     }
     Ok(nested)
+}
+
+/// What the projects in the mapped folders take in from other places.
+pub(crate) fn sources_elsewhere(loaded: &LoadedProject) -> Result<Vec<PathBuf>> {
+    let own = mapped_sources(loaded);
+    let taken = taken_elsewhere(loaded)?
+        .into_iter()
+        .map(|(source, _)| source);
+    let is_new = |source: &PathBuf| !own.iter().any(|own| source.starts_with(own));
+    Ok(taken
+        .filter(is_new)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect())
+}
+
+/// These sources, each with the project file that names it.
+fn taken_elsewhere(loaded: &LoadedProject) -> Result<Vec<(PathBuf, PathBuf)>> {
+    if !maps_folder_projects(loaded)? {
+        return Ok(Vec::new());
+    }
+    #[derive(PartialEq)]
+    struct Asked(PathBuf, Vec<PathBuf>);
+    let mut searched = mapped_sources(loaded);
+    searched.reverse();
+    let asked = Asked(loaded.path.clone(), searched.clone());
+    let search = || {
+        let (mut next, mut taken) = (0, Vec::new());
+        while let Some(source) = searched.get(next).cloned() {
+            let is_known = searched[..next]
+                .iter()
+                .any(|known| source.starts_with(known));
+            next += 1;
+            if is_known {
+                continue;
+            }
+            let listing = Listing::of(&source);
+            let files = match source.is_file() {
+                true => std::slice::from_ref(&source),
+                false => listing.under(&source),
+            };
+            let files = files.iter().filter(|file| is_nested_project_path(file));
+            let files = files.collect::<Vec<_>>().into_par_iter();
+            let leads_out = |file: &&PathBuf| {
+                !file.file_name().is_some_and(is_default_project)
+                    || fs::read(file).is_ok_and(|text| memchr::memmem::find(&text, b"..").is_some())
+            };
+            for file in files.filter(leads_out).collect::<Vec<_>>() {
+                // What is wrong with it is told where the project is put together.
+                let Ok((project, root)) = load_instance_project(file) else {
+                    continue;
+                };
+                let nested = LoadedProject::new(file.clone(), root, project);
+                for source in nested.sources_elsewhere() {
+                    searched.push(source.clone());
+                    taken.push((source, file.clone()));
+                }
+            }
+        }
+        Ok(taken)
+    };
+    held_once(asked, |_| true, search)
 }
 
 /// The name of the instance a project file in a mapped folder describes.
@@ -2442,10 +2530,17 @@ pub(crate) fn project_source_to_staged_paths(
             .and_then(OsStr::to_str)
             .and_then(|name| infer_source_script(name, &project_script_naming(&loaded.project)))
             .is_some();
-    // A file in a mapped folder has its own name in the copy already.
+    // A file in a mapped folder has its own name in the copy already. Another
+    // one is the script of the folder that its instance has there.
     let copy_at = |mapped: &Path| match mapped.file_name() == source.file_name() {
         true => mapped.to_path_buf(),
-        false => file_target_destination(loaded, source, mapped),
+        false => {
+            let of_folder = file_target_destination(loaded, source, &mapped.join("init"));
+            match of_folder.is_file() {
+                true => of_folder,
+                false => file_target_destination(loaded, source, mapped),
+            }
+        }
     };
     for relative in places.of_source(source)? {
         let mapped = stage_root.join(&relative);
@@ -2553,6 +2648,10 @@ pub(crate) struct StagedPlaces<'a> {
     owners: Vec<(PathBuf, PathBuf, bool)>,
     seen: FoldersSeen,
     nested: HashMap<PathBuf, StagedPlaces<'static>>,
+    /// What projects in mapped folders take in from other places.
+    elsewhere: Option<Arc<[(PathBuf, PathBuf)]>>,
+    /// Where each of those projects stands.
+    others: HashMap<PathBuf, (Vec<PathBuf>, StagedPlaces<'static>)>,
 }
 
 impl<'a> StagedPlaces<'a> {
@@ -2572,6 +2671,8 @@ impl<'a> StagedPlaces<'a> {
             loaded,
             seen: FoldersSeen::default(),
             nested: HashMap::new(),
+            elsewhere: None,
+            others: HashMap::new(),
         })
     }
 
@@ -2584,10 +2685,51 @@ impl<'a> StagedPlaces<'a> {
             ]);
         }
         let mut mapped = Vec::new();
-        self.below(&source, Path::new(""), &mut mapped)?;
+        self.everywhere(&source, &mut Vec::new(), &mut mapped)?;
         mapped.sort();
         mapped.dedup();
         Ok(mapped)
+    }
+
+    /// `below`, and where projects in mapped folders have the `source` too, but
+    /// for those that are looked up already, `within` which this one is.
+    fn everywhere(
+        &mut self,
+        source: &Path,
+        within: &mut Vec<PathBuf>,
+        mapped: &mut Vec<PathBuf>,
+    ) -> Result<()> {
+        self.below(source, Path::new(""), mapped)?;
+        let elsewhere = match &self.elsewhere {
+            Some(elsewhere) => Arc::clone(elsewhere),
+            None => taken_elsewhere(&self.loaded)?.into(),
+        };
+        self.elsewhere = Some(Arc::clone(&elsewhere));
+        for (taken, file) in &*elsewhere {
+            if !source.starts_with(taken) || within.contains(file) {
+                continue;
+            }
+            let (places, mut nested) = match self.others.remove(file) {
+                Some(known) => known,
+                None => {
+                    let is_folder = file.file_name().is_some_and(is_default_project);
+                    let above = file.ancestors().nth(1 + usize::from(is_folder));
+                    let mut places = Vec::new();
+                    within.push(file.clone());
+                    self.everywhere(above.unwrap_or(file), within, &mut places)?;
+                    within.pop();
+                    let nested = load_nested_project(file)?;
+                    let name = nested_project_name(&nested);
+                    let places = places.iter().map(|place| place.join(&name)).collect();
+                    (places, StagedPlaces::mounted(Cow::Owned(nested), true)?)
+                }
+            };
+            for place in &places {
+                nested.below(source, place, mapped)?;
+            }
+            self.others.insert(file.clone(), (places, nested));
+        }
+        Ok(())
     }
 
     fn below(&mut self, source: &Path, target: &Path, mapped: &mut Vec<PathBuf>) -> Result<()> {
@@ -6404,6 +6546,48 @@ mod tests {
         Ok(())
     }
 
+    /// Files that a project in a mapped folder takes from outside of it are
+    /// watched, and a copy of them is not used again once they changed.
+    #[test]
+    fn a_kept_copy_goes_with_a_file_from_elsewhere() -> Result<()> {
+        let root = crate::tests::support::temp_dir("file-from-elsewhere");
+        let vendor = root.join("vendor/lib");
+        fs::create_dir_all(&vendor)?;
+        fs::create_dir_all(root.join("src/shared"))?;
+        fs::write(
+            root.join("default.project.json"),
+            r#"{ "name": "x", "tree": { "$className": "DataModel", "ReplicatedStorage": { "Shared": { "$path": "src/shared" } } } }"#,
+        )?;
+        fs::write(
+            root.join("src/shared/Lib.project.json"),
+            r#"{ "name": "Lib", "tree": { "$path": "../../vendor/lib" } }"#,
+        )?;
+        let loaded = load_project(None, Some(&root))?;
+        for (age, text) in [(60, "first"), (30, "second")] {
+            for file in ["Script.luau", "Text.txt"] {
+                fs::write(vendor.join(file), text)?;
+                let file = fs::File::options().write(true).open(vendor.join(file))?;
+                file.set_modified(SystemTime::now() - Duration::from_secs(age))?;
+            }
+            let staged = stage_project(&loaded)?;
+            let staged = staged.root().join("ReplicatedStorage");
+            let store = SettingsBytecode::read_file(&service_settings_path(&staged))?;
+            let row = store.instances.iter().find(|row| row.name == "Text");
+            assert_eq!(row.context("No Text")?.properties["Value"], json!(text));
+            let script = lent::read_script(&staged.join("Shared/Lib/Script.luau"))?;
+            assert_eq!(script, text);
+        }
+        let places = project_source_to_staged_relatives(&loaded, &vendor.join("Script.luau"))?;
+        assert_eq!(
+            places,
+            [Path::new("ReplicatedStorage/Shared/Lib/Script.luau")]
+        );
+        let watched = project_watch_inputs(&loaded)?.directories;
+        assert!(watched.contains(&absolute_path(&vendor)), "{watched:?}");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
     /// The store keeps the id a folder got before it took another name, which
     /// is that of a new folder of the old one.
     #[test]
@@ -6660,7 +6844,8 @@ mod tests {
     }
 
     /// A folder that is a project of its own and the script of its name beside it
-    /// are an instance each, and each gets what is changed of it.
+    /// are an instance each, and each gets what is changed of it. Another
+    /// project there is one instance as before.
     #[test]
     fn a_project_in_a_folder_stands_beside_the_script_of_its_name() -> Result<()> {
         let shapes = [
@@ -6674,7 +6859,8 @@ mod tests {
             for (path, own) in [("lib", "lib/init.luau"), ("main.luau", "main.luau")] {
                 let root = crate::tests::support::temp_dir("project-beside-script");
                 let files = ["src/Lib.luau", &format!("src/Lib/{own}")].map(|file| root.join(file));
-                for file in &files {
+                let other = root.join("src/Other").join(own);
+                for file in files.iter().chain([&other]) {
                     fs::create_dir_all(file.parent().context("No folder")?)?;
                     fs::write(file, "return 0")?;
                 }
@@ -6684,19 +6870,33 @@ mod tests {
                         r#"{{ "name": "x", "tree": {{ "$className": "DataModel", "ReplicatedStorage": {tree} }} }}"#
                     ),
                 )?;
-                fs::write(
-                    root.join("src/Lib/default.project.json"),
-                    format!(r#"{{ "name": "Lib", "tree": {{ "$path": "{path}" }} }}"#),
-                )?;
+                for name in ["Lib", "Other"] {
+                    fs::write(
+                        root.join("src").join(name).join("default.project.json"),
+                        format!(r#"{{ "name": "{name}", "tree": {{ "$path": "{path}" }} }}"#),
+                    )?;
+                }
                 let services = ["ReplicatedStorage".to_string()];
                 let rows = services_to_send((&root, &root), &services, &[])?;
                 let rows = rows["ReplicatedStorage"].instances.iter();
-                let rows = rows.filter(|row| row.name == "Lib" && row.class_name == "ModuleScript");
-                assert_eq!(rows.count(), 2, "{tree} {path}");
+                let rows = rows.filter(|row| row.name == "Lib" || row.name == "Other");
+                let classes = rows.map(|row| row.class_name.as_str()).collect::<Vec<_>>();
+                assert_eq!(classes, ["ModuleScript"; 3], "{tree} {path}");
 
                 let loaded = load_project(None, Some(&root))?;
                 let stage = stage_project(&loaded)?;
                 let staged = ["Lib.luau", "Lib/init.luau"];
+                let mut places = StagedPlaces::of(&loaded)?;
+                for (source, staged) in files
+                    .iter()
+                    .zip(staged)
+                    .chain([(&other, "Other/init.luau")])
+                {
+                    let found =
+                        project_source_to_staged_paths(&loaded, &mut places, source, stage.root())?;
+                    let staged = stage.root().join(place).join(staged);
+                    assert_eq!(found[0], staged, "{tree} {path}");
+                }
                 for file in staged {
                     let file = stage.root().join(place).join(file);
                     assert_eq!(fs::read_to_string(&file)?, "return 0");

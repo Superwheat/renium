@@ -1417,6 +1417,7 @@ impl CachedProjection {
             return fresh(inputs);
         };
         kept.move_to(loaded);
+        let inputs = kept.with_elsewhere(loaded, inputs);
         let (changed, other_files) = match Arc::ptr_eq(&kept.inputs, &inputs) {
             true => (Vec::new(), false),
             false => stale_projection_inputs(loaded, &kept.inputs, &inputs),
@@ -1439,6 +1440,28 @@ impl CachedProjection {
         kept.renew(loaded, stale, &[], Some(&[]))?;
         kept.inputs = inputs;
         Ok((kept, other_files))
+    }
+
+    /// `inputs` with what the projects in mapped folders take in from other
+    /// places, which only composing them tells.
+    fn with_elsewhere(
+        &self,
+        loaded: &LoadedProject,
+        inputs: Arc<ProjectionInputs>,
+    ) -> Arc<ProjectionInputs> {
+        let elsewhere = self.services.values().flat_map(|record| &record.elsewhere);
+        let is_new = |source: &&PathBuf| !inputs.roots.values().any(|it| source.starts_with(it));
+        let mut elsewhere = elsewhere.filter(is_new).cloned().collect::<Vec<_>>();
+        if elsewhere.is_empty() {
+            return inputs;
+        }
+        elsewhere.sort_unstable();
+        elsewhere.dedup_by(|source, above| source.starts_with(above));
+        let mut inputs = Arc::unwrap_or_clone(inputs);
+        for source in elsewhere {
+            inputs.look_at(loaded, &source, false);
+        }
+        Arc::new(inputs)
     }
 
     /// Has the copy be one of `loaded`, the same project in a folder that may
@@ -1686,6 +1709,7 @@ impl CachedProjection {
             let whole = !has_some_services(&loaded.root);
             complete_outward_references(&composed, (&self.copy.0, rest), whole)?;
             self.services.extend(composed);
+            self.inputs = self.with_elsewhere(loaded, Arc::clone(&self.inputs));
         }
         Ok(())
     }
@@ -1887,25 +1911,30 @@ fn projection_inputs(loaded: &LoadedProject) -> Result<ProjectionInputs> {
         {
             continue;
         }
+        // The store folder also holds lock and temporary files while a push
+        // or a pull writes; only the stores are read.
+        inputs.look_at(loaded, root, store_roots.contains(root));
+    }
+    Ok(inputs)
+}
+
+impl ProjectionInputs {
+    fn look_at(&mut self, loaded: &LoadedProject, root: &Path, stores_only: bool) {
         // A root is named by its place in the project, which stays the same
         // when the root is deleted or the project folder is spelled another way.
         let root_key = root
             .strip_prefix(&loaded.root)
             .map_or_else(|_| projection_path_key(root), path_slash);
-        inputs.roots.insert(root_key.clone(), root.clone());
-        // The store folder also holds lock and temporary files while a push
-        // or a pull writes; only the stores are read.
-        let stores_only = store_roots.contains(root);
+        self.roots.insert(root_key.clone(), root.to_path_buf());
         for (path, stamp) in stamps_below(root) {
             let is_folder = matches!(stamp, ProjectionInputStamp::Directory);
             if stores_only && !is_folder && !path_extension_is(&path, &["renium"]) {
                 continue;
             }
             let relative = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
-            inputs.stamps.insert((root_key.clone(), relative), stamp);
+            self.stamps.insert((root_key.clone(), relative), stamp);
         }
     }
-    Ok(inputs)
 }
 
 /// What stands at and below `root`, but for the private folders of git and
@@ -3355,6 +3384,7 @@ fn stage_nested_project_at_target(
     }
     let result = (|| -> Result<()> {
         validate_nested_project(nested)?;
+        note_stage(|record| record.elsewhere.extend(nested.sources_elsewhere()));
         let source = nested.root.join(&nested.project.source_root);
         if nested.project.optional_root
             && nested.project.root.class_name.is_none()
@@ -3447,7 +3477,8 @@ fn stage_nested_project_at_target(
             }
         }
         let folder = target_fs_path(stage, target);
-        if is_beside_others && folder.is_dir() && nested.project.root.class_name.is_none() {
+        let has_folder = (is_beside_others || source.is_file()) && folder.is_dir();
+        if has_folder && nested.project.root.class_name.is_none() {
             let naming = super::cached_script_naming(&folder);
             let (class, properties) =
                 crate::rbx::model::source_directory_instance(&folder, "", &naming)?;

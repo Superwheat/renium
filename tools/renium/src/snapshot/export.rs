@@ -6244,6 +6244,15 @@ fn collect_configured_export_paths(
             }
         }
     }
+    for source in config::sources_elsewhere(loaded)? {
+        // What lies outside of the project is not its own to write.
+        if let Ok(source) = source.strip_prefix(project_root) {
+            if clone_project_data {
+                clone_paths.push(source.to_path_buf());
+            }
+            publish_paths.push(source.to_path_buf());
+        }
+    }
     for mount in &loaded.project.mounts {
         clone_paths.push(mount.source.clone());
         if mount.ownership != config::MountOwnership::ReadOnly {
@@ -6526,6 +6535,121 @@ mod publication_tests {
             there,
             wanted.map(|(name, text)| (name.to_string(), text.to_string()))
         );
+        Ok(())
+    }
+
+    /// Studio's scripts go back into their own files where one is that of a
+    /// project beside another one of its name, in whichever order they stand.
+    #[test]
+    fn a_project_beside_a_script_takes_back_its_own_text() -> Result<()> {
+        use crate::snapshot::import::import_service_state_with_sourcemap_virtual;
+        use crate::snapshot::types::SnapshotInstance;
+        let service = "ReplicatedStorage";
+        let shapes = [
+            (
+                "Lib/default.project.json",
+                "lib",
+                "src/shared/Lib/lib/init.luau",
+            ),
+            (
+                "Lib/default.project.json",
+                "main.luau",
+                "src/shared/Lib/main.luau",
+            ),
+            (
+                "Lib.project.json",
+                "../../vendor/lib",
+                "vendor/lib/init.luau",
+            ),
+            (
+                "Lib/default.project.json",
+                "../../../vendor/lib",
+                "vendor/lib/init.luau",
+            ),
+            ("Lib.project.json", "../../vendor/m.luau", "vendor/m.luau"),
+        ];
+        let mut wrong = Vec::new();
+        for (project, path, main) in shapes {
+            let texts = [("main", "file"), ("edited", "file"), ("main", "edited")];
+            for (at, (own, file)) in texts.repeat(4).into_iter().enumerate() {
+                // A capture of Live Sync stages the staged copy once more.
+                let (first, twice) = (at % 2 == 0, at >= 6);
+                let root = crate::tests::support::temp_dir("project-back");
+                let write = |path: &str, text: &str| {
+                    let file = root.join(path);
+                    fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    fs::write(file, text).unwrap();
+                };
+                write(
+                    "default.project.json",
+                    r#"{"name":"P","tree":{"$className":"DataModel","ReplicatedStorage":{"Shared":{"$path":"src/shared"}}}}"#,
+                );
+                let nested = format!(r#"{{"name":"Lib","tree":{{"$path":"{path}"}}}}"#);
+                write(&format!("src/shared/{project}"), &nested);
+                write(main, "main");
+                write("src/shared/Lib.luau", "file");
+                let services = [service.to_string()];
+                let stage = ExportProjectStage::create(&root, Path::new("src"), &services)?;
+                let row = |id: usize, name: &str, class: &str, text: &str| SnapshotInstance {
+                    name: name.into(),
+                    class_name: class.into(),
+                    debug_id: Some(format!("0_{}", id + 90)),
+                    instance_index: Some(id),
+                    parent_index: (id > 1).then(|| (id - 1).min(2)),
+                    properties: match text {
+                        "" => Map::new(),
+                        text => Map::from_iter([("Source".to_string(), json!(text))]),
+                    },
+                    ..Default::default()
+                };
+                let texts = if first { [own, file] } else { [file, own] };
+                let state = build_service_state_from_instances(
+                    service,
+                    None,
+                    vec![
+                        row(1, service, service, ""),
+                        row(2, "Shared", "Folder", ""),
+                        row(3, "Lib", "ModuleScript", texts[0]),
+                        row(4, "Lib", "ModuleScript", texts[1]),
+                    ],
+                    HashMap::new(),
+                    true,
+                )?;
+                let copy = twice.then(|| {
+                    let (root, source) = (&stage.import_project_root, &stage.import_src_dir);
+                    ExportProjectStage::create_with_background_copy(root, source, &services)
+                });
+                let copy = copy.transpose()?;
+                let to = copy.as_ref().unwrap_or(&stage);
+                to.wait_for_copy()?;
+                import_service_state_with_sourcemap_virtual(
+                    state,
+                    &to.import_project_root,
+                    &to.import_project_root.join(&to.import_src_dir),
+                    None,
+                    service,
+                    (&Mutex::new(())).into(),
+                    to.virtual_scripts.as_ref(),
+                )?;
+                if twice {
+                    let to = &stage.import_project_root;
+                    finish_export_publication(copy, to, false, None, || Ok(()))?;
+                }
+                stage.finish_projection(false)?;
+                let read = |file: &str| fs::read_to_string(stage.project_root.join(file)).ok();
+                let scripts = ["src", "vendor"]
+                    .into_iter()
+                    .flat_map(|folder| walkdir::WalkDir::new(stage.project_root.join(folder)))
+                    .filter_map(|entry| Some(entry.ok()?.into_path()))
+                    .filter(|path| path.is_file() && !path.ends_with(project));
+                let held = (read(main), read("src/shared/Lib.luau"), scripts.count());
+                if held != (Some(own.to_string()), Some(file.to_string()), 2) {
+                    wrong.push(format!("{path} {first} {twice} {own} {file}: {held:?}"));
+                }
+                fs::remove_dir_all(root)?;
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
         Ok(())
     }
 
