@@ -1903,7 +1903,6 @@ fn a_script_that_studio_cannot_tell_from_the_one_beside_it_is_refused() {
         let sent = files.entries.keys().map(PathBuf::as_path);
         let found = refuse_alike_sent(&root, sent, |path| studio.entries.contains_key(path));
         assert_eq!(found.is_err(), is_refused, "{case}");
-        fs::remove_dir_all(root).unwrap();
     }
 }
 

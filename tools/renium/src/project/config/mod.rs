@@ -7084,7 +7084,6 @@ mod tests {
         alone.sort();
         both.sort();
         assert_eq!(both, alone);
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -7276,7 +7275,7 @@ mod tests {
             write(second)?;
             let stage = stage_project(&loaded)?.dated();
             let to = stage.root().join("ReplicatedStorage");
-            fs::remove_dir_all(&to)?;
+            crate::system::files::retry_denied(|| fs::remove_dir_all(&to))?;
             projection::copy_directory_tree(&from, &to)?;
             let mut hashes = PathMap::new();
             for (file, text) in *first {
@@ -7301,7 +7300,6 @@ mod tests {
                     assert!(stays, "{file} {now:?} in {case}");
                 }
             }
-            fs::remove_dir_all(root)?;
         }
         Ok(())
     }
@@ -7349,7 +7347,7 @@ mod tests {
                 let stage = stage_project(&loaded)?.dated();
                 let [from, to] =
                     [&studio, &stage].map(|stage| stage.root().join("ReplicatedStorage"));
-                fs::remove_dir_all(&to)?;
+                crate::system::files::retry_denied(|| fs::remove_dir_all(&to))?;
                 projection::copy_directory_tree(&from, &to)?;
                 let last = SyncedFiles {
                     path: root.join(".renium/last"),
@@ -7367,7 +7365,6 @@ mod tests {
                     let held = fs::read_to_string(shared.join(file)).ok();
                     assert_eq!(held.as_deref(), Some(text), "{source} {twin} {file}");
                 }
-                fs::remove_dir_all(root)?;
             }
         }
         Ok(())
@@ -7461,7 +7458,6 @@ mod tests {
             if before.len() == classes.len() {
                 assert_eq!(classes, before, "{tree} {kind:?} {held:?}");
             }
-            fs::remove_dir_all(root)?;
         }
         Ok(())
     }
@@ -7553,7 +7549,6 @@ mod tests {
             ("N", "ModuleScript"),
         ];
         assert_eq!(held.collect::<Vec<_>>(), wanted);
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -7593,7 +7588,6 @@ mod tests {
                 let folders = named[usize::from(is_held)];
                 assert_eq!(above.settings_id, folders.settings_id, "{is_held}");
             }
-            fs::remove_dir_all(root)?;
         }
         Ok(())
     }
