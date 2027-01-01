@@ -1066,9 +1066,14 @@ fn import_rojo_and_init_convert_the_stock_rojo_place_project() {
         })
     );
     assert_eq!(converted["tree"]["Lighting"].get("$className"), None);
+    let scripts = &converted["tree"]["StarterPlayer"]["StarterPlayerScripts"];
+    assert_eq!(scripts["$className"], "StarterPlayerScripts", "{scripts}");
     let created = fx.text(&["init", &fx.path("")]);
     assert_eq!(created.error, None);
     let files = "created AGENTS.md, RENIUM.md, CLAUDE.md, renium.project.jsonc, .renium/.gitignore, RENIUM/\nGoes by default.project.json, which Rojo reads too: change the tree there";
+    // The project file names no class for the folder that players' scripts run from.
+    let scripts = built_instance(&fx, "StarterPlayerScripts", "Name");
+    assert_eq!(scripts["className"], "StarterPlayerScripts");
     assert!(created.stdout.contains(files), "{}", created.stdout);
     assert_eq!(
         built_instance(&fx, "Baseplate", "Anchored,CFrame,Size")["props"],
