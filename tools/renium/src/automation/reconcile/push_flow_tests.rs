@@ -6359,6 +6359,46 @@ fn a_push_by_id_follows_the_order_studio_is_known_to_have() -> Result<()> {
     Ok(())
 }
 
+/// Without the observer no later pull of the session gets a proof, and each
+/// reads the services whole.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_live_sync_that_drops_the_baseline_keeps_its_observer() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+    let args = automation_push_args(context, &json!({}), false)?;
+    for is_kept in [true, false] {
+        let held = VerifiedFullPush {
+            connections: bridge.runtime_connection_signature("push-fixture"),
+            input: plain_push_input(&args)?,
+            project: ProjectSnapshot::default(),
+            paths: Vec::new(),
+            proof: json!({"test": true}),
+            expires: Instant::now() + Duration::from_secs(600),
+            sourcemap: None,
+            pulled: None,
+            left: LeftAlone::default(),
+            held_back: None,
+            relay: Some(NativeRelay::of_nothing()),
+        };
+        keep_baseline(bridge, "push-fixture", held, "test");
+        let relay = LiveRelay::hold(bridge, "push-fixture");
+        let held = take_followed_baseline(context, bridge, &plain_push_input(&args)?);
+        let held = held.context("nothing is held")?;
+        assert!(held.held.relay.is_none());
+        if is_kept {
+            held.keep(bridge, "push-fixture", "test");
+        }
+        drop(relay);
+        let kept = bridge.verified_full_pushes.lock_recover();
+        let kept = kept.get("push-fixture").map(|held| held.relay.is_some());
+        assert_eq!(kept, is_kept.then_some(true));
+        let live = bridge.live_attribute_relays.lock_recover();
+        assert_eq!(live.contains_key("push-fixture"), !is_kept);
+    }
+    Ok(())
+}
+
 /// Live Sync names same-named siblings by their order in Studio, which it keeps
 /// with what a push tells of it.
 #[test]

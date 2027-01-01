@@ -94,6 +94,54 @@ pub(crate) const BASELINE_IDLE: Duration = Duration::from_secs(12 * 60 * 60);
 /// The native attribute observer a proof stands on, which ends with its holder.
 pub(crate) type NativeRelay = crate::studio::native::serializer::AttributeGuard;
 
+/// The observer of a live session while it syncs: a baseline that the sync
+/// drops, as one that fails does, would end it, and nothing else gives the
+/// session's next pulls a proof.
+pub(crate) struct LiveRelay<'a> {
+    bridge: &'a BridgeServer,
+    runtime: &'a str,
+    relay: Option<NativeRelay>,
+}
+
+impl<'a> LiveRelay<'a> {
+    pub(crate) fn hold(bridge: &'a BridgeServer, runtime: &'a str) -> Self {
+        let relay = of_held(bridge, runtime, |held| held.relay.take()).flatten();
+        Self {
+            bridge,
+            runtime,
+            relay,
+        }
+    }
+}
+
+impl Drop for LiveRelay<'_> {
+    fn drop(&mut self) {
+        let Self {
+            bridge, runtime, ..
+        } = *self;
+        if self.relay.is_some() {
+            of_held(bridge, runtime, |held| held.relay = self.relay.take());
+        }
+        if let Some(relay) = self.relay.take() {
+            (bridge.live_attribute_relays.lock_recover()).insert(runtime.into(), relay);
+        }
+    }
+}
+
+/// What `of` says of the runtime's baseline, whose files may yet follow.
+fn of_held<T>(
+    bridge: &BridgeServer,
+    runtime: &str,
+    of: impl FnOnce(&mut VerifiedFullPush) -> T,
+) -> Option<T> {
+    if let Some(held) = bridge.verified_full_pushes.lock_recover().get_mut(runtime) {
+        return Some(of(held));
+    }
+    let key = (std::ptr::from_ref(bridge) as usize, runtime.to_string());
+    let mut pending = PENDING_TARGETED_BASELINES.lock_recover();
+    pending.get_mut(&key).map(|pending| of(&mut pending.held))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum StructuralPathChange {
     WholeService,
