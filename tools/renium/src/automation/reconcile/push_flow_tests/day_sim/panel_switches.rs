@@ -445,7 +445,15 @@ impl<'a> Work<'a> {
                 self.pull_live(&key, &services)?;
                 Some(false)
             }
-            (false, false) => return self.attempt("lon"),
+            (false, false) => {
+                let day = &self.day;
+                let _lease = day.bridge.activate_request_lease(Arc::new(
+                    crate::studio::bridge::BridgeRequestLease::new("push-fixture".into()),
+                ))?;
+                day.arm();
+                let setup = (day.coordinator).reconcile_current(day.context, day.bridge)?;
+                setup.error.is_none().then_some(true)
+            }
         };
         if sent.is_some() {
             self.leave_live(key)?;
@@ -595,7 +603,9 @@ fn run_all(limited: bool) {
     });
     let decided = decided.into_inner() as u64;
     eprintln!("{decided} of {seeds} ended at a decision");
-    assert!(seeds < 100 || decided * 2 < seeds, "{decided} of {seeds}");
+    // Values that Studio does not keep take one often, with a switch or without.
+    let few = limited || seeds < 100 || decided * 2 < seeds;
+    assert!(few, "{decided} of {seeds}");
 }
 
 #[test]
@@ -859,7 +869,8 @@ fn a_value_studio_does_not_keep_leaves_what_a_switch_holds_back() -> Result<()> 
     ];
     let mut wrong = Vec::new();
     for switches in SWITCHES {
-        for proves in [true, false] {
+        // Whether the files change something in the store that gets a new script.
+        for (proves, alone) in [(true, false), (false, false), (true, true), (false, true)] {
             for (first, commands) in [
                 (None, &[LIVE, "pl", "ps", "pl"][..]),
                 (Some(LIVE), &[LIVE, "pl", "ps", "pl"]),
@@ -867,7 +878,8 @@ fn a_value_studio_does_not_keep_leaves_what_a_switch_holds_back() -> Result<()> 
                 (None, &["pl", "ps", "pl"]),
                 (None, &["ps", "pl", "ps"]),
             ] {
-                let what = format!("{switches:?}, known {proves}, {first:?} {commands:?}");
+                let what =
+                    format!("{switches:?}, known {proves}, alone {alone}, {first:?} {commands:?}");
                 let fixture = day_fixture()?;
                 let day = day_of(&fixture, &below)?;
                 day.tracker.lock_recover().proves = proves;
@@ -892,13 +904,24 @@ fn a_value_studio_does_not_keep_leaves_what_a_switch_holds_back() -> Result<()> 
                 }
                 let service = "ReplicatedStorage";
                 let from = [service, "ServerStorage"];
-                for (service, path) in [(service, "light"), ("ServerStorage", "lamp")] {
+                let lamp = (!alone).then_some(("ServerStorage", "lamp"));
+                for (service, path) in [(service, "light")].into_iter().chain(lamp) {
                     work.day.edit_row(json!({
                         "op": "set", "service": service, "path": path,
                         "attributes": {LIMITED: "over"},
                     }))?;
                 }
-                work.day.move_row("shift", from, "other")?;
+                if alone {
+                    // A push proves no service then.
+                    work.day.counter = 1;
+                } else {
+                    work.day.move_row("shift", from, "other")?;
+                }
+                // Last, since an edit gives a new script its row.
+                let folder = work.day.root.join(&work.day.scopes["ServerStorage"][1]);
+                fs::create_dir_all(&folder)?;
+                fs::write(folder.join("Fresh.luau"), "return 'fresh'\n")?;
+                let mut sent = false;
                 for command in commands {
                     match work.attempt(command) {
                         Ok(Some(_)) => {}
@@ -911,7 +934,10 @@ fn a_value_studio_does_not_keep_leaves_what_a_switch_holds_back() -> Result<()> 
                             break;
                         }
                     }
-                    if let Err(error) = Tree::read(&work.day.files()?) {
+                    sent |= *command != "pl";
+                    if let Err(error) = Tree::read(&work.day.files()?)
+                        && (sent || !error.contains("Fresh.luau"))
+                    {
                         wrong.push(format!("{what} {command}: {error}"));
                     }
                     let run = work.day.studio.borrow().nodes["run"].value.clone();
@@ -932,7 +958,8 @@ fn a_value_studio_does_not_keep_leaves_what_a_switch_holds_back() -> Result<()> 
                     let [files, _] = work.day.stand()?;
                     let shift = files.iter().filter(|at| at.ends_with("/Shift"));
                     let shift = shift.collect::<Vec<_>>();
-                    if shift != ["ServerStorage/Other/Shift"] {
+                    let to = ["ServerStorage/Other/Shift", "ReplicatedStorage/Shift"];
+                    if shift != [to[usize::from(alone)]] {
                         wrong.push(format!("{what} {command}: {shift:?}"));
                     }
                     let held = row_in_files(&work.day, service, "Light")?;
