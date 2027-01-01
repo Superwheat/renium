@@ -9,6 +9,7 @@
 - **Removing what Studio did not take whole:** when Studio had not taken a value of an instance, for example one that the project's `filters` hold back, removing or renaming that instance in the files no longer ends in "Studio changed it and the files removed it".
 - **`filters` that keep whole instances from Studio:** `rbx ps` failed with "was not deleted from Studio" or its like when the files removed, added or changed what such a filter names. It now leaves that in Studio as it is and in the files as they have it, and sends the rest.
 - **Live Sync beside such `filters`:** Live Sync took what a filter keeps from Studio for sent. After the next change in Studio it could bring an instance back into the files that they had removed. The files now keep their version, also over a restart of Live Sync.
+- **A class that Roblox does not have:** `rbx ps` said "Native reader class is absent from reflection metadata". It now names the instance and its class, and the class too where Studio knows it but cannot make one.
 
 ## 0.8.2 - 2027-01-01
 

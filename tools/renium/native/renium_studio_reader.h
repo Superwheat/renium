@@ -258,8 +258,10 @@ public:
                 throw std::runtime_error("Invalid native reader class plan");
             const auto name = reinterpret_cast<void*(__fastcall*)(const std::string*)>(contract.intern)(&item.name);
             const auto factory = reinterpret_cast<void*(__fastcall*)(void*)>(contract.lookup)(name);
-            if (!factory || !entries.emplace(factory, Entry{item.count, 0, static_cast<std::uint32_t>(factories.size()), {}}).second)
-                throw std::runtime_error("Native reader class factory is missing or duplicated");
+            if (!factory)
+                throw std::runtime_error("Studio cannot create an instance of the class " + item.name);
+            if (!entries.emplace(factory, Entry{item.count, 0, static_cast<std::uint32_t>(factories.size()), {}}).second)
+                throw std::runtime_error("Native reader class factory is duplicated");
             factories.push_back(factory);
         }
         created.reserve(count);
