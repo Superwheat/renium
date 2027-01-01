@@ -86,7 +86,6 @@
 - **Attribute or child added in Studio to a script whose file is deleted:** in a Rojo project that maps folders such as `src/shared`, `rbx lon` asks which side stays, as in other projects. It deleted the script with the new attribute without a word, or left a Folder in its place, and `rbx ps` did the same with the attribute.
 - **Studio edit of a script that the files had moved, taken back by Git, then an older save:** the edit no longer comes back over the files after `rbx lon` took it, Git reverted it and Studio reopens the save. `rbx ps` left it in Studio without a word.
 - **Script in a folder whose place a script takes on another Git branch:** after a switch between two such branches `rbx ps` and `rbx lon` made a second folder of that name in Studio and put the script there. It goes into the script that has the place now.
-- **Reference in files that were not sent yet, to an instance renamed in Studio:** `rbx pl` left the old name in them, so a place built from the files had the reference empty. It writes the new name now.
 - **New script in the folder of a removed one:** when the files removed a script or folder in which Studio had made something new, and got a new script in a folder of that name, deciding for Studio's side left two instances of that name, or the push stopped with an error. It stays one now, with what both sides made in it.
 - **Reference to an instance the files moved, whose old place another one takes:** when Studio had renamed a folder above it, `rbx ps` and `rbx lon` pointed the reference in Studio at the new instance there. It stays with the one that moved.
 - **`rbx ps` and `rbx lon` never ended:** when Git had brought back the `instances` file a script had moved out of, so two of them held it, and its file was then deleted, the command went on for ever. The script goes from both now.
@@ -98,6 +97,7 @@
 - **Reference in an older `instances` file that Git brought back:** when Studio had renamed the target since and the files had something new under the old name, `rbx lon` left the reference in the files on the new instance. It gets the target's new name now.
 - **Script copied on a Git branch that lacks a service:** when that service has a script with the same text in Studio, `rbx ps` and `rbx lon` took it out of there and into the copy's place. The copy is a new script now, and the service keeps its own.
 - **Something added in Studio to a folder that the files had moved to another service, then an older save:** when Studio reopens that save and it is deleted there, `rbx lon` no longer puts it back.
+- **Reference in the files to something renamed or moved in Studio:** `rbx pl` writes the new path also where the reference was not sent yet (just set with `rbx ba`, for example), or where both sides changed something else in its service. It kept the old path, so a place built from the files had the reference empty.
 - **Scripts with one text, moved on disk before Studio opens an older save:** the next `rbx ps` or `rbx lon` could take the file of a script sent after that save for another's, and its attributes were lost. Renium goes by the text each script had last now.
 
 ## 0.8.1 - 2026-12-31

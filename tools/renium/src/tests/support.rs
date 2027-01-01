@@ -181,7 +181,8 @@ impl SimRng {
 /// Runs a simulation once per seed and fails with every seed that did not
 /// hold. `RENIUM_SIM_SEEDS=N` runs N seeds instead of `default_seeds`,
 /// `RENIUM_SIM_FIRST=S` starts at seed S, and `RENIUM_SIM_SEED=S` replays one
-/// seed and prints its steps; `RENIUM_SIM_SEED=S,T` runs those without them.
+/// seed and prints its steps; `RENIUM_SIM_SEED=S,T` runs those, and prints them
+/// with `RENIUM_SIM_DUMP`.
 /// Gives the number of seeds it ran. One that does not end stops the tests.
 pub(crate) fn run_seeds(
     default_seeds: u64,
@@ -225,7 +226,8 @@ pub(crate) fn run_seeds_and(
                 .collect()
         }
     };
-    let steps_asked = std::env::var_os("RENIUM_SIM_SEED").is_some() && seeds.len() == 1;
+    let steps_asked = std::env::var_os("RENIUM_SIM_SEED").is_some()
+        && (seeds.len() == 1 || std::env::var_os("RENIUM_SIM_DUMP").is_some());
     let count = seeds.len();
     // The code under simulation runs its own work on the shared thread pool,
     // so the seeds are spread over a few plain threads instead of that pool.
