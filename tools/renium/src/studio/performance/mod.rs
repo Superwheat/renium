@@ -1196,7 +1196,13 @@ pub(super) struct CommitInfo {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_saved_name, times_slower};
+    use super::*;
+
+    #[test]
+    fn only_a_memory_cap_above_what_studio_holds_needs_room() {
+        assert!(!commit_check_needed(8, 8) && commit_check_needed(8, 9));
+        assert_eq!(projected_commit(20, 8, 10, 3), 25);
+    }
 
     #[test]
     fn a_player_is_as_slow_as_its_device_or_a_number() {
@@ -1209,6 +1215,21 @@ mod tests {
             assert_eq!(times_slower(name).unwrap(), times, "{name}");
         }
         assert!(times_slower("nokia").is_err());
+    }
+
+    #[test]
+    fn memory_is_written_with_its_unit_and_headroom_counts_from_what_studio_holds() {
+        for (text, bytes) in [("512", 512), ("1.5k", 1536), ("2 MB", 2 << 20), ("1g", GIB)] {
+            assert_eq!(parse_bytes(text).unwrap(), bytes, "{text}");
+        }
+        for wrong in ["g", "1t", "0"] {
+            assert!(parse_bytes(wrong).is_err(), "{wrong}");
+        }
+        let room = MemoryPlan::Headroom(5);
+        assert_eq!(materialize_memory_cap(&room, 10, false, Some(12)), Some(15));
+        assert_eq!(materialize_memory_cap(&room, 11, true, Some(15)), Some(15));
+        let fixed = MemoryPlan::Absolute(7);
+        assert_eq!(materialize_memory_cap(&fixed, 10, true, None), Some(7));
     }
 
     #[test]

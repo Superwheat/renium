@@ -255,6 +255,17 @@ fn recording_review_refuses_a_trimmed_video_and_rounds_frame_times() {
     fs::write(&video, include_bytes!("fixtures/trimmed.mp4")).unwrap();
     let error = review(&video, None, None, None).unwrap_err();
     assert!(format!("{error:#}").contains("edit list"), "{error:#}");
+    for (mark, at, value, cause) in [
+        (b"avc1", 3, b'3', "avc1"),
+        (b"stss", 15, 2, "starts with a keyframe"),
+    ] {
+        let mut film = include_bytes!("fixtures/keyframes-without-restart.mp4").to_vec();
+        let found = film.windows(4).rposition(|bytes| bytes == mark).unwrap();
+        film[found + at] = value;
+        fs::write(&video, film).unwrap();
+        let error = format!("{:#}", review(&video, None, None, None).unwrap_err());
+        assert!(error.contains(cause), "{error}");
+    }
     assert_eq!(milliseconds(1, 3), Some(333));
     assert_eq!(milliseconds(2, 3), Some(667));
     assert_eq!(milliseconds(989, 29_970), Some(33));
