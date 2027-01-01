@@ -105,4 +105,135 @@ assert(instance.Source == "print(2) a a" and tab.text == "print(2) a a", instanc
 edited = creator.multiEdit({ filePath = "Workspace.Main", edits = { { oldString = "absent", newString = "b" } } })
 assert(not edited.ok and instance.Source == "print(2) a a")
 
+-- The tabs of Studio's script editor around a push that replaces, moves and removes scripts.
+local function editor()
+	local tabs, service, place, refuses = {}, {}, {}, {}
+	local function open(script, text, selection)
+		local shown = { text = text or script.Source, selection = selection or { 1, 1, 1, 1 } }
+		function shown.IsCommandBar() return script.bar == true end
+		function shown.GetScript() return script end
+		function shown.GetText() return shown.text end
+		function shown.GetLineCount() return #string.split(shown.text, "\n") end
+		function shown.GetLine(_, line) return string.split(shown.text, "\n")[line] end
+		function shown.GetSelection() return table.unpack(shown.selection) end
+		function shown.RequestSetSelectionAsync(_, ...)
+			shown.selection = { ... }
+			return true
+		end
+		function shown.EditTextAsync(_, edited)
+			shown.text = edited
+			return true
+		end
+		function shown.CloseAsync()
+			if refuses.close then return false, refuses.close end
+			table.remove(tabs, assert(table.find(tabs, shown)))
+			return true
+		end
+		table.insert(tabs, shown)
+		return shown
+	end
+	local function of(script)
+		for _, shown in tabs do
+			if shown.GetScript() == script then return shown end
+		end
+		return nil
+	end
+	function service.GetScriptDocuments() return table.clone(tabs) end
+	function service.FindScriptDocument(_, script) return of(script) end
+	function service.OpenScriptDocumentAsync(_, script)
+		if refuses.open then return false, refuses.open end
+		if not refuses.silent then open(script) end
+		return true
+	end
+	function service.GetEditorSource() error("no editor source here") end
+	local identity = {
+		getRefPathParts = function(script) return script.path, { 1, 1 } end,
+		pathCacheKey = function(path) return table.concat(path, "/") end,
+		liveInstance = function(script) return if script and not script.gone then script else nil end,
+		resolvePathSegments = function(path) return place[table.concat(path, "/")] end,
+	}
+	local function script(name, source, props)
+		local made = { path = { "Workspace", name }, Source = source, id = `id of {name}` }
+		for key, value in props or {} do made[key] = value end
+		function made.GetDebugId() return made.id end
+		function made.GetFullName() return table.concat(made.path, ".") end
+		function made.IsA() return not made.isFolder end
+		return made
+	end
+	local made = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeScriptDocuments.module.luau"), {
+		environment = {
+			game = { GetService = function() return service end },
+			script = { Parent = {} },
+			require = function() return identity end,
+		},
+	})()
+	return made, { open = open, of = of, script = script, tabs = tabs, place = place, refuses = refuses }
+end
+local function fails(part, callback, ...)
+	local ok, problem = pcall(callback, ...)
+	assert(not ok and string.find(problem, part, 1, true), `"{part}" is not in {problem}`)
+end
+
+do
+	local made, studio = editor()
+	local old, new = studio.script("Main", "a\nbc"), studio.script("Main", "a\nbc")
+	studio.open(old, "a\nbc draft", { 2, 9, 2, 1 })
+	studio.open(studio.script("Bar", "", { bar = true }))
+	studio.open(studio.script("Else", "", { path = { "Lighting", "Else" } }))
+	assert(made.isOpen(old) and not made.isOpen(new))
+	local unsaved = made.unsaved()
+	assert(unsaved[old] == "a\nbc draft")
+	unsaved[old] = nil
+	assert(next(unsaved) == nil, "only a tab with other text is unsaved")
+	local entries = made.capture({ "Workspace" })
+	assert(#entries == 1 and entries[1].dirty and entries[1].key == "Workspace/Main" and entries[1].debugId == "id of Main")
+	assert(#made.capture({ "Workspace" }, { ["Workspace/Other"] = true }) == 0)
+
+	made.apply(entries, nil, nil, { [old] = new })
+	local shown = studio.of(new)
+	assert(shown.text == "a\nbc draft" and table.concat(shown.selection, " ") == "2 9 2 1", "the draft and the cursor go with the script")
+	assert(studio.of(old) == nil and #studio.tabs == 3, "the tab of the old one is closed")
+
+	-- One the push gave another source shows that, with the cursor inside it.
+	local pushed = studio.script("Main", "x")
+	made.apply(made.capture({ "Workspace" }), { [new] = true }, nil, { [new] = pushed })
+	assert(studio.of(pushed).text == "x" and table.concat(studio.of(pushed).selection, " ") == "1 2 1 1" and not studio.of(new))
+
+	-- One that left is looked for by its path, in the staged ones first, and is it only with the same id.
+	pushed.gone = true
+	local staged, again = studio.script("Main", "x"), studio.script("Main", "x")
+	entries = made.capture({ "Workspace" })
+	assert(not entries[1].dirty)
+	made.apply(entries, nil, nil, nil, function(path) return if path[2] == "Main" then staged else nil end)
+	assert(studio.of(staged) and not studio.of(pushed))
+	staged.gone = true
+	studio.place["Workspace/Main"] = again
+	made.apply(made.capture({ "Workspace" }))
+	assert(studio.of(again) and not studio.of(staged))
+	again.gone = true
+	studio.place["Workspace/Main"] = studio.script("Main", "x", { id = "another" })
+	made.apply(made.capture({ "Workspace" }))
+	assert(#studio.tabs == 2, "the tab of a removed script closes")
+
+	local folder = studio.script("Kind", "")
+	studio.open(folder)
+	entries = made.capture({ "Workspace" })
+	folder.isFolder = true
+	fails("Could not restore open script document Workspace.Kind", made.apply, entries)
+	folder.isFolder = false
+	local next = studio.script("Kind", "")
+	studio.refuses.open = "no room"
+	fails("Could not open replacement script document Workspace.Kind: no room", made.apply, entries, nil, nil, { [folder] = next })
+	studio.refuses.open, studio.refuses.silent = nil, true
+	fails("did not open for Workspace.Kind", made.apply, entries, nil, nil, { [folder] = next })
+	studio.refuses.silent, studio.refuses.close = nil, "busy"
+	fails("Could not close replaced script document: busy", made.apply, entries, nil, nil, { [folder] = next })
+	studio.refuses.close = nil
+	made.close(folder)
+	assert(not made.isOpen(folder) and made.isOpen(next))
+	made.close(folder)
+	local read, source = made.readSource(studio.script("Plain", "print(5)"))
+	assert(read and source == "print(5)", "a script is read without the editor's help")
+end
+
 print("Script documents: a script gets the text its open tab already shows")
