@@ -21,7 +21,8 @@ use crate::bytecode::edit::validate_settings_model_internal_references;
 use crate::editor::document::EditorDocumentIndex;
 use crate::editor::paths::{
     infer_editor_source_path_spec_in_service, infer_source_script,
-    merge_editor_source_files_into_document, run_context_name, script_of_folder, take_in_folders,
+    merge_editor_source_files_into_document, run_context_name, script_of_folder, script_suffix,
+    source_context, take_in_folders,
 };
 use crate::editor::sync::is_lua_source_class;
 use crate::editor::twins::{Disk, Named, Sibling, init_files, name_children};
@@ -620,14 +621,17 @@ fn copies_beside<'a>(
 /// Gives Studio's rows the ids of the project's in services where only its row
 /// tells a project from others of its name. Has the scripts beside it stand
 /// where their files are, and gives its id to the one of them that has the
-/// text of its script, where another was taken for it.
+/// text of its script, where another was taken for it. Where Studio has just one
+/// of two alike, it is the one that both sides held at the `last_sync`.
 fn tell_projects_apart(
+    (loaded, last_sync): (&LoadedProject, Option<&SyncedFiles>),
     made: &Composed,
     owners: &[ReverseOwner],
     changed: &mut StagedServices,
 ) -> Result<()> {
+    let naming = project_script_naming(&loaded.project);
     let mut matched = HashSet::new();
-    for target in owners.iter().map(|owner| &owner.target) {
+    for ReverseOwner { target, source, .. } in owners {
         let (service, id) = (
             &target[0],
             target.last().and_then(|name| name_and_row(name).1),
@@ -649,6 +653,37 @@ fn tell_projects_apart(
         let document = documents.get_mut(service).context("No service")?;
         let held = sources.get_mut(service).and_then(OnceCell::get_mut);
         let held = held.context("No scripts")?;
+        let files = made.services.documents.get(service);
+        let alone = files.and_then(|files| Some((files, one_of_alike(files, document, id)?)));
+        if let Some((files, (at, other))) = alone {
+            let other = &files.instances[other];
+            let was = document.instances[at].settings_id.clone();
+            let text = |id: &str| own.get(id).map(|own| &own.text);
+            let context = other
+                .properties
+                .get("RunContext")
+                .and_then(run_context_name);
+            let suffix = script_suffix(&naming, &other.class_name, source_context(context));
+            let extension = own.get(&other.settings_id).map_or("", |own| &own.extension);
+            let name = format!("{}{}.{extension}", other.name, suffix.unwrap_or_default());
+            let project = files_of(source);
+            let was_held = [project, &project.with_file_name(name)]
+                .map(|file| last_sync.is_some_and(|last| last.held_below(&loaded.root, file)));
+            let has = held.get(&was).map(|held| &held.text);
+            let is_others = match was_held {
+                [project, script] if project != script => script,
+                _ => has.is_some() && has == text(&other.settings_id) && has != text(id),
+            };
+            let now = if is_others { &other.settings_id } else { id };
+            if let Some(mut script) = held.remove(&was) {
+                if let Some(own) = own.get(now) {
+                    (script.in_folder, script.extension) = (own.in_folder, own.extension.clone());
+                }
+                held.insert(now.to_string(), script);
+            }
+            give_ids(document, service, &HashMap::from([(was, now.to_string())]));
+            continue;
+        }
         let rows = &document.instances;
         let Some(at) = rows.iter().position(|row| row.settings_id == id) else {
             continue;
@@ -683,16 +718,54 @@ fn tell_projects_apart(
                 }
             }
             let ids = HashMap::from([(one.clone(), other.clone()), (other, one)]);
-            for row in &mut document.instances {
-                if let Some(id) = ids.get(&row.settings_id) {
-                    row.settings_id.clone_from(id);
-                }
-                remap_record_reference_ids(&mut row.properties, &ids, Some(service));
-                remap_record_reference_ids(&mut row.attributes, &ids, Some(service));
-            }
+            give_ids(document, service, &ids);
         }
     }
     Ok(())
+}
+
+/// Gives the rows of `document` the other one of their `ids`, and what refers to them.
+fn give_ids(document: &mut SettingsBytecode, service: &str, ids: &HashMap<String, String>) {
+    for row in &mut document.instances {
+        if let Some(id) = ids.get(&row.settings_id) {
+            row.settings_id.clone_from(id);
+        }
+        remap_record_reference_ids(&mut row.properties, ids, Some(service));
+        remap_record_reference_ids(&mut row.attributes, ids, Some(service));
+    }
+}
+
+/// The row of the one script that Studio has where the files make two with nothing
+/// in them that only their order tells apart, the project with the `id` and a
+/// script beside it, and the row of that script in the files.
+fn one_of_alike(
+    files: &SettingsBytecode,
+    studio: &SettingsBytecode,
+    id: &str,
+) -> Option<(usize, usize)> {
+    let at = files
+        .instances
+        .iter()
+        .position(|row| row.settings_id == id)?;
+    let own = &files.instances[at];
+    let above = &files.instances[own.parent_index?].settings_id;
+    let alike = |document: &SettingsBytecode| {
+        let rows = &document.instances;
+        let above = rows.iter().position(|row| row.settings_id == *above)?;
+        let is_alike = |at: &usize| {
+            let row = &rows[*at];
+            row.parent_index == Some(above)
+                && (&row.name, &row.class_name) == (&own.name, &own.class_name)
+                && !rows.iter().any(|below| below.parent_index == Some(*at))
+        };
+        Some((0..rows.len()).filter(is_alike).collect::<Vec<_>>())
+    };
+    let ([one, other], [there]) = (&alike(files)?[..], &alike(studio)?[..]) else {
+        return None;
+    };
+    let other = [(*one, *other), (*other, *one)];
+    let (_, other) = other.into_iter().find(|(own, _)| *own == at)?;
+    is_lua_source_class(&own.class_name).then_some((*there, other))
 }
 
 /// Takes from `owners` those whose place Studio does not have, which stay as
@@ -1612,7 +1685,7 @@ fn plan_composed_services(
     }
     owners.sort_by_key(|owner| owner.target.len());
     let mut changed = StagedServices::of(stage.root(), documents);
-    tell_projects_apart(&made, &owners, &mut changed)?;
+    tell_projects_apart((loaded, last_sync), &made, &owners, &mut changed)?;
     let mut studio = Studio::of(&changed);
     let apart = loaded.shares_with_rojo();
     let adapters =

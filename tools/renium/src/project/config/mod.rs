@@ -2119,7 +2119,7 @@ pub(crate) fn default_project_in(folder: &Path) -> Option<PathBuf> {
     default_projects_of(folder).find(|path| path.is_file())
 }
 
-fn is_default_project(name: &OsStr) -> bool {
+pub(crate) fn is_default_project(name: &OsStr) -> bool {
     DEFAULT_PROJECTS.iter().any(|project| name == *project)
 }
 
@@ -7157,6 +7157,119 @@ mod tests {
                         !classes.any(|class| ["StringValue", "LocalizationTable"].contains(&class)),
                         "{tree} {gone:?}"
                     );
+                }
+            }
+            fs::remove_dir_all(root)?;
+        }
+        Ok(())
+    }
+
+    /// Where a script comes beside a synced one that Studio cannot tell from it, a
+    /// pull takes what Studio has for the synced one, and the new one for unsent.
+    #[test]
+    fn a_new_script_alike_leaves_the_synced_one_as_it_is() -> Result<()> {
+        use crate::settings::bytecode::{SETTINGS_BINARY_VERSION, SettingsBytecodeInstance};
+        use crate::snapshot::export::SyncedFiles;
+        use crate::system::{files::sha256_hex, path_map::PathMap};
+        let shared = Path::new("src/shared");
+        let alone: &[(&str, &str)] = &[("T.luau", "return 1")];
+        let others: [&[(&str, &str)]; 3] = [
+            &[("T/init.luau", "return 2")],
+            &[
+                (
+                    "T/default.project.json",
+                    r#"{ "name": "T", "tree": { "$path": "main.luau" } }"#,
+                ),
+                ("T/main.luau", "return 2"),
+            ],
+            &[
+                (
+                    "T/default.project.json",
+                    r#"{ "name": "T", "tree": { "$path": "lib" } }"#,
+                ),
+                ("T/lib/init.luau", "return 2"),
+            ],
+        ];
+        let orders = others.map(|other| [(alone, other), (other, alone)]);
+        let orders = orders.as_flattened().iter();
+        let trees = [
+            r#"{ "$path": "src/shared" }"#,
+            r#"{ "Shared": { "$path": "src/shared" } }"#,
+        ];
+        let cases = orders.flat_map(|order| trees.map(|tree| (order, tree)));
+        for (((first, second), tree), is_built) in
+            cases.flat_map(|case| [(case, false), (case, true)])
+        {
+            let root = crate::tests::support::temp_dir("alike-since");
+            let write = |files: &[(&str, &str)]| -> Result<()> {
+                for (file, text) in files {
+                    let path = root.join(shared).join(file);
+                    fs::create_dir_all(path.parent().context("No folder")?)?;
+                    fs::write(path, text)?;
+                }
+                Ok(())
+            };
+            write(first)?;
+            fs::write(
+                root.join("default.project.json"),
+                format!(
+                    r#"{{ "name": "x", "tree": {{ "$className": "DataModel", "ReplicatedStorage": {tree} }} }}"#
+                ),
+            )?;
+            let loaded = load_project(None, Some(&root))?;
+            let studio = stage_project(&loaded)?;
+            let from = studio.root().join("ReplicatedStorage");
+            if is_built {
+                // Rojo built the place, so Studio has ids of its own.
+                let mut instances = Vec::new();
+                let names = [
+                    ("ReplicatedStorage", "ReplicatedStorage"),
+                    ("Shared", "Folder"),
+                    ("T", "ModuleScript"),
+                ];
+                for (name, class) in names {
+                    if name == "Shared" && !tree.contains(name) {
+                        continue;
+                    }
+                    let above = instances.len().checked_sub(1);
+                    let id = format!("studio-{name}");
+                    instances.push(SettingsBytecodeInstance::new(
+                        id,
+                        name.into(),
+                        class.into(),
+                        above,
+                    ));
+                }
+                let version = SETTINGS_BINARY_VERSION;
+                let store = SettingsBytecode { version, instances };
+                store.write_file(&crate::system::files::service_settings_path(&from))?;
+            }
+            write(second)?;
+            let stage = stage_project(&loaded)?.dated();
+            let to = stage.root().join("ReplicatedStorage");
+            fs::remove_dir_all(&to)?;
+            projection::copy_directory_tree(&from, &to)?;
+            let mut hashes = PathMap::new();
+            for (file, text) in *first {
+                hashes.insert(shared.join(file), sha256_hex(text.as_bytes()));
+            }
+            let last = SyncedFiles {
+                path: root.join(".renium/last"),
+                hashes: Arc::new(hashes),
+                ..Default::default()
+            };
+            for (file, text) in *first {
+                last.keep(&shared.join(file), *text)?;
+            }
+            let unheld =
+                syncback_project_projection(&loaded, &stage, Some(&last), &mut Default::default())?;
+            let case = format!("{first:?} {second:?} {tree} {is_built}");
+            assert!(unheld.iter().all(|unheld| unheld.note.is_none()), "{case}");
+            for (files, is_synced) in [(first, true), (second, false)] {
+                for (file, text) in *files {
+                    let now = fs::read_to_string(root.join(shared).join(file)).ok();
+                    let stays = now.as_deref() == Some(*text) || now.is_none() && !is_synced;
+                    assert!(stays, "{file} {now:?} in {case}");
                 }
             }
             fs::remove_dir_all(root)?;
