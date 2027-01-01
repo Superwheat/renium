@@ -3466,6 +3466,7 @@ pub(crate) struct ReconcilePushPlan {
     pub(crate) previous_identities: HashMap<(String, String), String>,
     pub(crate) instance_deletes: Vec<EditorInstanceChange>,
     pub(crate) property_removals: Vec<EditorPropertyChange>,
+    pub(crate) removed_joints: Vec<EditorPropertyChange>,
     pub(crate) geometry_properties: HashMap<(String, String), Vec<String>>,
     pub(crate) attribute_only_instances: HashSet<(String, String)>,
     pub(crate) in_place_instances: HashSet<(String, String)>,

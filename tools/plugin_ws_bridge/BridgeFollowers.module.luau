@@ -1,15 +1,25 @@
 local RbxDomModule = require(script.Parent.RbxDom)
+local BridgeValueEquality = require(script.Parent.BridgeValueEquality)
 local BridgeFollowers = {}
 
 -- What Studio changes along with a value a push writes: the parts joined to a
 -- moved part, for which it raises no event, what a scaled model holds, and
 -- another saved value of the same instance, which `beside` names. A push keeps
--- what they held before its writes.
+-- what they held before its writes. `joints` are those it writes to, and
+-- `rowsPlace` says that rows to come place parts.
 export type Followers = {
 	instances: { Instance },
 	before: { [Instance]: { [string]: any } },
 	beside: { [Instance]: { [string]: boolean } },
+	joints: { [Instance]: Joint },
+	isLoose: boolean?,
+	rowsPlace: boolean?,
 }
+
+-- The part a joint held when the push began, the one it gets back once it is
+-- fastened again, and whether its row is still to come.
+type Joint = { was: Instance?, part: Instance?, isComing: boolean }
+type Write = (instance: Instance, name: string, value: any) -> ()
 
 -- By the name and class of a value, the one that its setter changes too, or
 -- that it sets the bounds of.
@@ -57,7 +67,51 @@ local SCALED_TYPES = {
 }
 
 function BridgeFollowers.new(): Followers
-	return { instances = {}, before = {}, beside = {} }
+	return { instances = {}, before = {}, beside = {}, joints = {} }
+end
+
+-- Tells that the push writes `name` of `instance`, in a row to come or not.
+function BridgeFollowers.expectWrite(followers: Followers, instance: any, name: string, isRow: boolean)
+	if name == "CFrame" and isRow and instance:IsA("BasePart") then
+		followers.rowsPlace = true
+	end
+	if not JOINT_WRITES[name] or not (instance:IsA("JointInstance") or instance:IsA("WeldConstraint")) then
+		return
+	end
+	local joint = followers.joints[instance]
+	if joint == nil then
+		joint = { was = instance.Part1, isComing = isRow }
+		followers.joints[instance] = joint
+		followers.isLoose = nil
+	end
+	joint.isComing = joint.isComing or isRow
+end
+
+-- Unfastens the joints that the push writes to, or `only` one of them. A part
+-- placed then takes none along through them, and their new offsets move none.
+function BridgeFollowers.loosen(followers: Followers, write: Write, only: Instance?)
+	if followers.isLoose then
+		return
+	end
+	for instance: any, joint in pairs(followers.joints) do
+		if (only == nil or only == instance) and instance.Part1 ~= nil then
+			joint.part = instance.Part1
+			write(instance, "Part1", nil)
+		end
+	end
+	followers.isLoose = only == nil or nil
+end
+
+-- Fastens them again, but for those whose row is still to come.
+function BridgeFollowers.fasten(followers: Followers, write: Write, only: Instance?)
+	for instance, joint in pairs(followers.joints) do
+		local part = joint.part
+		if part ~= nil and not joint.isComing and (only == nil or only == instance) then
+			joint.part = nil
+			followers.isLoose = nil
+			write(instance, "Part1", part)
+		end
+	end
 end
 
 -- Whether a value is only another view of what is saved, as the axes of an
@@ -137,9 +191,10 @@ local function watchAssembly(followers: Followers, part: BasePart): { BasePart }
 	return connected :: { BasePart }
 end
 
+-- An unfastened joint leaves its parts a rounding away from where they stood.
 local function hasMoved(followers: Followers, part: BasePart): boolean
 	local before = followers.before[part]
-	return before ~= nil and before.CFrame ~= nil and before.CFrame ~= part.CFrame
+	return before ~= nil and before.CFrame ~= nil and not BridgeValueEquality.valuesEqual(before.CFrame, part.CFrame)
 end
 
 -- Called ahead of a write. True for a part whose assembly this push already

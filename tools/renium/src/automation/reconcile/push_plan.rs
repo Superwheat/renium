@@ -998,6 +998,7 @@ pub(crate) fn amend_reconciled_changes(
     changes
         .bulk_property_patches
         .append(&mut plan.bulk_property_patches);
+    changes.removed_joints.append(&mut plan.removed_joints);
     changes.capture_before_terrain |= plan.capture_before_terrain;
     if changes.before_terrain_smooth.is_none() {
         changes.before_terrain_smooth = plan.before_terrain_smooth.take();
@@ -1426,6 +1427,38 @@ fn collect_unchanged_native_properties(
     unchanged
 }
 
+/// The joints among the `removed` instances, as changes that unfasten them.
+fn joints_among(
+    observed: &SettingsBytecode,
+    service: &str,
+    removed: &HashSet<usize>,
+) -> Vec<EditorPropertyChange> {
+    let holds_parts = |index: &usize| {
+        let class = &observed.instances[*index].class_name;
+        class == "WeldConstraint" || crate::bytecode::inherits(class, "JointInstance")
+    };
+    let joints = (removed.iter().copied())
+        .filter(holds_parts)
+        .collect::<Vec<_>>();
+    if joints.is_empty() {
+        return Vec::new();
+    }
+    let places = build_editor_instance_paths_for_indices(observed, service, &joints);
+    let unfastened = places.into_iter().map(|(index, place)| {
+        let joint = &observed.instances[index];
+        EditorPropertyChange {
+            service: service.to_string(),
+            settings_id: Some(joint.settings_id.clone()),
+            path_segments: place.path_segments,
+            path_ordinals: place.path_ordinals,
+            class_name: joint.class_name.clone(),
+            reset_properties: vec!["Part1".into()],
+            ..Default::default()
+        }
+    });
+    unfastened.collect()
+}
+
 pub(crate) fn append_aligned_settings_push_plan(
     path: &Path,
     desired: &SettingsBytecode,
@@ -1781,6 +1814,7 @@ pub(crate) fn append_aligned_settings_push_plan(
     if root_removals.is_empty() {
         return Ok(());
     }
+    (plan.removed_joints).extend(joints_among(observed, &service, &removed));
     let observed_paths =
         build_editor_instance_paths_for_indices(observed, &service, &root_removals);
     let mut descriptors = Vec::with_capacity(root_removals.len());

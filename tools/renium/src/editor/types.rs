@@ -587,12 +587,21 @@ pub(crate) struct EditorBulkPropertyPatch {
     pub(crate) package_targets: Vec<BulkPackageTarget>,
 }
 
+impl EditorBulkPropertyPatch {
+    pub(crate) fn places_instances(&self) -> bool {
+        (self.columns.iter()).any(|column| column.property_name == "CFrame")
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct EditorChangeSet {
     pub(crate) instance_changes: Vec<EditorInstanceChange>,
     pub(crate) source_changes: Vec<EditorSourceChange>,
     pub(crate) property_changes: Vec<EditorPropertyChange>,
     pub(crate) bulk_property_patches: Vec<EditorBulkPropertyPatch>,
+    /// The joints among and below the removed instances. Where a patch places
+    /// parts before the instances change, Studio unfastens these first.
+    pub(crate) removed_joints: Vec<EditorPropertyChange>,
     pub(crate) history_entries: Vec<EditorHistoryEntry>,
     /// What Studio holds of the scripts that the push changes, by service and
     /// source key; none of one it lacks.

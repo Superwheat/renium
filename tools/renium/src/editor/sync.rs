@@ -2663,6 +2663,10 @@ impl<'a> EditorTransaction<'a> {
                     )
                 }) || property_change_needs_post_native_apply(change)
             })
+            .chain(changes.removed_joints.iter().filter(|joint| {
+                let mut patches = changes.bulk_property_patches.iter();
+                patches.any(|patch| patch.service == joint.service && patch.places_instances())
+            }))
             .collect::<Vec<_>>();
         json!({
             "transactionId": id,
@@ -13611,6 +13615,54 @@ pub(crate) mod sync_tests {
                 sent["sourceChanges"].as_array().unwrap().is_empty(),
                 !snapshot
             );
+        }
+    }
+
+    /// Studio unfastens a removed joint ahead of a patch that places parts of
+    /// its service, and hears of it with no other push.
+    #[test]
+    fn a_removed_joint_goes_ahead_of_a_patch_that_places_parts() {
+        use crate::editor::types::{
+            BulkColumnKind, BulkPropertyColumn, BulkPropertyValues, EditorBulkPropertyPatch,
+        };
+        let patch = |service: &str, name: &str| EditorBulkPropertyPatch {
+            service: service.into(),
+            strings: Vec::new(),
+            nodes: Vec::new(),
+            columns: vec![BulkPropertyColumn {
+                kind: BulkColumnKind::Property,
+                property_name: name.into(),
+                rows: Vec::new(),
+                values: BulkPropertyValues::F64(Vec::new()),
+            }],
+            field_count: 0,
+            instance_count: 0,
+            expected_terrain_digest: None,
+            return_old_values: false,
+            package_targets: Vec::new(),
+        };
+        let joint = EditorPropertyChange {
+            service: "Workspace".into(),
+            class_name: "Weld".into(),
+            reset_properties: vec!["Part1".into()],
+            ..Default::default()
+        };
+        for (patches, sent) in [
+            (vec![], 0),
+            (vec![patch("Workspace", "Transparency")], 0),
+            (vec![patch("ReplicatedStorage", "CFrame")], 0),
+            (vec![patch("Workspace", "CFrame")], 1),
+        ] {
+            let changes = EditorChangeSet {
+                bulk_property_patches: patches,
+                removed_joints: vec![joint.clone()],
+                ..Default::default()
+            };
+            let services = vec!["Workspace".to_string()];
+            let told = EditorTransaction::parameters(&changes, None, "id", services, None);
+            let told = told["propertyChanges"].as_array().unwrap();
+            assert_eq!(told.len(), sent);
+            assert!(told.iter().all(|row| row["className"] == "Weld"));
         }
     }
 

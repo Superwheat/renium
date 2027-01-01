@@ -2317,12 +2317,15 @@ local function writePropertyForSync(
 		end
 		return false, result
 	end
-	local okBefore, before = false, nil
-	if propertyName == "CFrame" then
-		okBefore, before = readProperty(instance, propertyName)
-	end
 	local isScale = propertyName == "Scale" and instance:IsA("Model")
 	local followers = if ctx == nil then nil else ctx.followers or isScale and BridgeFollowers.new() or nil
+	local okBefore, before = false, nil
+	if propertyName == "CFrame" then
+		if followers ~= nil and next(followers.joints) ~= nil and not followers.isLoose and instance:IsA("BasePart") then
+			BridgeFollowers.loosen(followers, BridgeEditorSync._partWriter(ctx))
+		end
+		okBefore, before = readProperty(instance, propertyName)
+	end
 	local alone = followers ~= nil
 		and BridgeFollowers.beforeWrite(followers, instance, propertyName, value, readProperty, ctx.getPropertySchema)
 	local token = if ctx ~= nil then ctx.expectPropertyEvent(instance, propertyName, value) else nil
@@ -3621,7 +3624,7 @@ local function changedPropertyNames(properties, forVerification)
 	for propertyName in pairs(properties) do
 		propertyName = tostring(propertyName)
 		if not BridgeFollowers.leads(propertyName) and propertyName ~= "MeshSize"
-			and propertyName ~= "Anchored"
+			and propertyName ~= "Anchored" and propertyName ~= "Part1"
 			and (propertyName ~= "TextScaled" or properties.TextWrapped == nil)
 			and (propertyName ~= "TextWrapped" or properties.TextScaled ~= true or forVerification) then
 			names[#names + 1] = propertyName
@@ -3633,6 +3636,10 @@ local function changedPropertyNames(properties, forVerification)
 	-- written at all, which keeps the engine's flips out of the change journal.
 	if properties.TextScaled ~= nil and properties.TextWrapped ~= nil then
 		names[#names + 1] = "TextScaled"
+	end
+	-- A joint moves what it holds with every offset it gets after both parts.
+	if properties.Part1 ~= nil then
+		names[#names + 1] = "Part1"
 	end
 	return names
 end
@@ -4201,6 +4208,15 @@ local function applyPropertyChange(
 		return
 	end
 	local properties = change.properties
+	local followers = ctx.followers
+	local joint = if followers ~= nil then followers.joints[instance] else nil
+	local function gives(propertyName: string): boolean
+		return type(properties) == "table" and properties[propertyName] ~= nil
+			or table.find(change.resetProperties or {}, propertyName) ~= nil
+	end
+	if joint ~= nil and (gives("Part0") or gives("Part1")) then
+		BridgeFollowers.loosen(followers, BridgeEditorSync._partWriter(ctx), instance)
+	end
 	local heldAnchored = if ctx.editorTransaction then ctx.editorTransaction.heldAnchored else nil
 	local placesHeld = heldAnchored ~= nil and heldAnchored[instance] == true
 	local function reset(leads: boolean)
@@ -4211,6 +4227,9 @@ local function applyPropertyChange(
 		end
 	end
 	reset(true)
+	if joint ~= nil then
+		reset(false)
+	end
 	if type(properties) == "table" then
 		if instance:IsA("Terrain") and (properties.SmoothGrid ~= nil or properties.PhysicsGrid ~= nil) then
 			queueNativeRootWrite(instance, "SmoothGrid", {
@@ -4247,7 +4266,15 @@ local function applyPropertyChange(
 		end
 	end
 
-	reset(false)
+	if joint == nil then
+		reset(false)
+	else
+		joint.isComing = false
+		if gives("Part1") then
+			joint.part = nil
+		end
+		BridgeFollowers.fasten(followers, BridgeEditorSync._partWriter(ctx), instance)
+	end
 
 	local deletedAttributes = change.deletedAttributes
 	if type(deletedAttributes) == "table" then
@@ -5152,6 +5179,7 @@ function TransactionState.captureProperties(
 	changes: { any },
 	metadataTargets: { Instance },
 	metadataSeen: { [Instance]: boolean },
+	followers: any,
 	ctx: { [string]: any }
 ): ({ any }, { [Instance]: { [string]: boolean } }, { MeshPart })
 	local properties = {}
@@ -5170,6 +5198,7 @@ function TransactionState.captureProperties(
 			for rawPropertyName in pairs(change.properties or {}) do
 				local propertyName = tostring(rawPropertyName)
 				if propertyName ~= "Tags" then
+					BridgeFollowers.expectWrite(followers, instance, propertyName, true)
 					TransactionState.captureProperty(
 						instance,
 						propertyName,
@@ -5181,6 +5210,7 @@ function TransactionState.captureProperties(
 				end
 			end
 			for _, rawPropertyName in ipairs(change.resetProperties or {}) do
+				BridgeFollowers.expectWrite(followers, instance, tostring(rawPropertyName), true)
 				TransactionState.captureProperty(
 					instance,
 					tostring(rawPropertyName),
@@ -5209,9 +5239,10 @@ end
 
 function TransactionState.captureSnapshot(serviceNames: { string }, params: { [string]: any }, ctx: { [string]: any })
 	local metadataTargets = {}
+	local followers = BridgeFollowers.new()
 	local sources, sourceKeys = TransactionState.captureSources(params.sourceChanges, ctx)
 	local properties, unreadablePropertyNames, meshes =
-		TransactionState.captureProperties(params.propertyChanges, metadataTargets, {}, ctx)
+		TransactionState.captureProperties(params.propertyChanges, metadataTargets, {}, followers, ctx)
 	return {
 		metadata = TransactionState.captureMetadata(metadataTargets),
 		properties = properties,
@@ -5221,7 +5252,7 @@ function TransactionState.captureSnapshot(serviceNames: { string }, params: { [s
 		unreadablePropertyNames = unreadablePropertyNames,
 		currentCamera = Workspace.CurrentCamera,
 		currentCameraParent = if Workspace.CurrentCamera then Workspace.CurrentCamera.Parent else nil,
-		followers = BridgeFollowers.new(),
+		followers = followers,
 		scriptDocuments = ScriptDocumentState.capture(
 			serviceNames,
 			if params.captureAllScriptDocuments then nil else sourceKeys
@@ -5294,11 +5325,51 @@ function TransactionState.restoreFollowers(followers: any, replacements: { [Inst
 	restore(false)
 end
 
+-- Writes the part a joint holds, for BridgeFollowers.
+function BridgeEditorSync._partWriter(ctx: { [string]: any })
+	return function(joint: Instance, name: string, part: Instance?)
+		local ok, err = writePropertyForSync(joint, name, part, ctx)
+		if not ok then
+			error(`Could not fasten {joint:GetFullName()}: {err}`, 0)
+		end
+	end
+end
+
+-- No joint stays unfastened past a push whose row for it never came.
+function TransactionState.fastenLeft(followers: any, ctx)
+	if followers == nil then
+		return
+	end
+	for instance, joint in pairs(followers.joints) do
+		joint.isComing = false
+		if not instance:IsDescendantOf(game) then
+			joint.part = nil
+		end
+	end
+	BridgeFollowers.fasten(followers, BridgeEditorSync._partWriter(ctx))
+end
+
+-- Unfastens the joints that the push wrote to while a rollback puts the parts
+-- back, and fastens each to the part it held after it.
+function TransactionState.restoreJoints(followers: any, replacements: { [Instance]: Instance }, isHeld: boolean, ctx)
+	if followers == nil then
+		return
+	end
+	for original, joint in pairs(followers.joints) do
+		local instance: any = replacements[original] or original
+		local part = if isHeld and joint.was ~= nil then replacements[joint.was] or joint.was else nil
+		if instance.Part1 ~= part and instance:IsDescendantOf(game) then
+			BridgeEditorSync._partWriter(ctx)(instance, "Part1", part)
+		end
+	end
+end
+
 function TransactionState.restoreMetadata(
 	snapshot: { [string]: any },
 	replacements: { [Instance]: Instance },
 	ctx: { [string]: any }
 )
+	TransactionState.restoreJoints(snapshot.followers, replacements, false, ctx)
 	for _, entry in ipairs(snapshot.metadata) do
 		local instance = replacements[entry.instance] or entry.instance
 		local desiredAttributes = entry.attributes
@@ -5357,6 +5428,9 @@ function TransactionState.restoreMetadata(
 	end)
 	table.move(following, 1, #following, #entries + 1, entries)
 	for _, entry in ipairs(entries) do
+		if entry.name == "Part1" and snapshot.followers ~= nil and snapshot.followers.joints[entry.instance] ~= nil then
+			continue
+		end
 		local instance = replacements[entry.instance] or entry.instance
 		local value = if typeof(entry.value) == "Instance"
 			then replacements[entry.value] or entry.value
@@ -5557,6 +5631,7 @@ function TransactionState.restoreMetadata(
 		end
 	end
 	TransactionState.restoreFollowers(snapshot.followers, replacements, ctx)
+	TransactionState.restoreJoints(snapshot.followers, replacements, true, ctx)
 	for _, entry in ipairs(snapshot.sources or {}) do
 		local instance = replacements[entry.instance] or entry.instance
 		local okRead, currentSource = readScriptSource(instance)
@@ -8993,6 +9068,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			end
 		end
 		assertCommitActive()
+		TransactionState.fastenLeft(session.snapshot.followers, ctx)
 		local function assertStudioUnchanged()
 			for serviceName, generation in pairs(session.studioGenerations or {}) do
 				local currentGeneration = ctx.studioChangeGeneration(serviceName)
@@ -11708,6 +11784,9 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			end, function(change)
 				return not verifyOnly and change.properties ~= nil and change.properties.Name ~= nil
 			end)
+			if not aborted and not verifyOnly then
+				runStep(BridgeFollowers.fasten, ctx.followers, BridgeEditorSync._partWriter(ctx))
+			end
 		end
 		stats.verificationRow = nil
 
@@ -12455,6 +12534,24 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					instance, ctx)
 			end
 
+			local followers = session.snapshot.followers
+			local function writePart(joint: Instance, name: string, part: Instance?)
+				BridgeFollowers.beforeWrite(followers, joint, name, part, readProperty, ctx.getPropertySchema)
+				BridgeEditorSync._partWriter(ctx)(joint, name, part)
+			end
+			local placesParts = followers.rowsPlace == true
+			for _, col in ipairs(decodedColumns) do
+				placesParts = placesParts or col.kind == "property" and col.propName == "CFrame"
+			end
+			for _, col in ipairs(if placesParts then decodedColumns else {}) do
+				if col.kind == "property" and (col.propName == "C0" or col.propName == "C1" or col.propName == "Enabled") then
+					for idx = 1, col.count do
+						local instance = nodeInstance(col, idx)
+						BridgeFollowers.expectWrite(followers, instance, col.propName, false)
+					end
+				end
+			end
+
 			local function applyColumn(col: any, first: number, last: number)
 				local colKind, propName, encoding = col.kind, col.propName, col.encoding
 				local rowsBuf, desiredValues, skipIdx = col.rowsBuf, col.desired, col.skipIdx
@@ -12495,13 +12592,19 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					)
 				end
 				local isCFrame = isProperty and encoding == "cframe"
-				local followers = session.snapshot.followers
 				local mayLead = isProperty and BridgeFollowers.mayLead(propName)
 				local describes = false
 				for _, className in { "HumanoidDescription", "BodyPartDescription", "AccessoryDescription" } do
 					describes = describes or isProperty and RbxDomModule.findCanonicalPropertyDescriptor(className, propName) ~= nil
 				end
 				local function assign(instance: any, desired: any)
+					if
+						mayLead
+						and next(followers.joints) ~= nil
+						and (followers.rowsPlace or propName == "CFrame" and instance:IsA("BasePart"))
+					then
+						BridgeFollowers.loosen(followers, writePart)
+					end
 					expectedFor[instance] = desired
 					if describes and string.find(instance.ClassName, "Description", 1, true) then
 						ctx.expectPropertyEvent(instance, propName, desired)
@@ -12735,6 +12838,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					applyColumn(col, 1, col.count)
 				end
 			end
+			BridgeFollowers.fasten(followers, writePart)
 			if stats.propertyUpdated > 0 and type(session.unsetPivotChecks) == "table" then
 				for _, entry in ipairs(session.unsetPivotChecks) do
 					local model = entry.model
