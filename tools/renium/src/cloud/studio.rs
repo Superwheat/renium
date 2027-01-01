@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use serde_json::{Map, Value, json};
 
 use super::transport::API_ROOT;
@@ -106,9 +106,19 @@ pub(super) fn send(
     }
 }
 
-/// What the user allows an agent for the open game.
-pub(super) fn permissions() -> Result<Value> {
-    let answer = tool("get_permissions", &json!({}))?;
+/// What the user allows an agent for the game `universe`, or for the open one.
+pub(super) fn permissions(universe: Option<i64>) -> Result<Value> {
+    let game = match universe {
+        Some(universe) => json!({ "experience_id": universe }),
+        None => json!({}),
+    };
+    let answer = tool("get_permissions", &game).map_err(|error| {
+        let told = format!("{error:#}");
+        anyhow!(told.replace(
+            "pass the experience_id of another experience",
+            "name another game with `--universe ID`"
+        ))
+    })?;
     let game = &answer["result"]["experience"];
     let game = if game.is_object() {
         game

@@ -388,7 +388,7 @@ fn where_a_film_stands_still_is_told() {
 
 #[test]
 fn what_a_film_knows_is_told_and_shown_with_it() {
-    use crate::studio::automation::recording_jumps::Jumps;
+    use crate::studio::automation::recording_jumps::{Jump, Jumps, Kind};
     let fixture = Fixture::new();
     let video = fixture.video(29);
     let plain = fs::read(&video).unwrap();
@@ -405,12 +405,14 @@ fn what_a_film_knows_is_told_and_shown_with_it() {
         }
         jumps.see(&luma, (640, 360), step);
     }
+    let mut jumps = jumps.end();
+    assert_eq!(jumps.len(), 1);
+    jumps.push(Jump::new(31, Kind::Back(34), [0.5, 0.25, 0.1, 0.2], 300.0));
     let notes = Notes {
         server_time: 1000.5,
         level: Some(8),
-        jumps: jumps.end(),
+        jumps,
     };
-    assert_eq!(notes.jumps.len(), 1);
     notes.add_to(&video).unwrap();
     assert_eq!(json!(Notes::of(&video)), json!(notes));
     assert!(fs::read(&video).unwrap().starts_with(&plain));
@@ -419,6 +421,11 @@ fn what_a_film_knows_is_told_and_shown_with_it() {
     let line = lines[0].as_str().unwrap();
     assert!(
         line.starts_with("#21 ") && line.contains("for one frame"),
+        "{line}"
+    );
+    let line = lines[1].as_str().unwrap();
+    assert!(
+        line.starts_with("#31 ") && line.contains("32,12,6,10: what moves jerks back and goes on"),
         "{line}"
     );
     assert!(Path::new(told["jumpsPicture"].as_str().unwrap()).exists());

@@ -95,3 +95,17 @@ for _, step in {
 	assert((settings.controlHost.Parent == settings.left) == step[2], `a settings row {step[1]} wide`)
 	assert((settings.left.Size.xs == 1 and settings.left.Size.X == 0) == step[2])
 end
+-- A new layout changes the row's own size, which tells of a change again.
+local frame, arranged = {}, 0
+local resized = taken("arrange", {
+	arrangeScheduled = false,
+	applyArrangement = function() arranged += 1 end,
+	task = { defer = function(run) table.insert(frame, run) end },
+})
+for _ = 1, 2 do
+	arranged = 0
+	for _ = 1, 3 do resized() end
+	assert(arranged == 0 and #frame == 1, "a change of size waits for the end of the frame")
+	table.remove(frame)()
+	assert(arranged == 1, "and lays the row out once")
+end

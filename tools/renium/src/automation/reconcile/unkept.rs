@@ -440,8 +440,8 @@ impl Known {
     /// `stand_in` for the instance at `target` and those below it, and
     /// whether that changed `studio`. A value that the `files` changed since
     /// stands as the last sync has it, which is `synced`, and so does one whose
-    /// instance they removed, renamed or moved since. The files of a store
-    /// have the values of its own instances alone.
+    /// instance they removed, renamed or moved since. The files of a store have
+    /// the values of its own instances alone.
     pub(crate) fn give<'a>(
         &mut self,
         target: &[String],
@@ -464,12 +464,15 @@ impl Known {
             };
             let is_known = (row.studio.as_ref()).is_none_or(|known| row.same(known, &held));
             let Some(wanted) = row.value_in(files, target) else {
-                if is_known && !row.same(&row.files, &held) && was_sent() {
+                let was_sent = was_sent();
+                if was_sent && is_known && !row.same(&row.files, &held) {
                     row.give(&mut studio.instances[place]);
                     given = true;
                 }
-                self.changed |= std::mem::take(&mut row.differs);
-                row.edited = false;
+                if was_sent || is_store {
+                    self.changed |= row.differs || row.edited;
+                    (row.differs, row.edited) = (false, false);
+                }
                 continue;
             };
             let edited = !row.same(&wanted, &row.files);

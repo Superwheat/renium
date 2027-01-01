@@ -2137,6 +2137,14 @@ def _keeps_global_sound(row):
     return kept
 
 
+def needs_sound_output() -> None:
+    """Skips the row on a Windows without anything that plays sound: Studio makes none there."""
+    if sys.platform == "win32" and not HEADLESS:
+        asked = ["powershell", "-NoProfile", "-Command", "@(Get-CimInstance Win32_SoundDevice).Count"]
+        if subprocess.run(asked, capture_output=True, text=True, timeout=60).stdout.strip() == "0":
+            raise ScenarioSkip("this computer has no sound output")
+
+
 @_keeps_global_sound
 def audio_mute_and_unmute(ctx: Context):
     """PLAY-126: audio status reports the mode and sessions; mute mutes every session, unmute and off clear
@@ -2145,10 +2153,7 @@ def audio_mute_and_unmute(ctx: Context):
     if HEADLESS:
         ctx.expect("never heard" in str(ctx.rbx("audio", "mute", timeout=60).get("note")), "audio mute without a window")
         return
-    if sys.platform == "win32":
-        asked = ["powershell", "-NoProfile", "-Command", "@(Get-CimInstance Win32_SoundDevice).Count"]
-        if subprocess.run(asked, capture_output=True, text=True, timeout=60).stdout.strip() == "0":
-            raise ScenarioSkip("this computer has no sound output")
+    needs_sound_output()
     ctx.rbx("audio", "off", "--global", ok=None, timeout=60)
     try:
         status = ctx.rbx("audio", timeout=60)

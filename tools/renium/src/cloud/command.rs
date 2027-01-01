@@ -658,10 +658,12 @@ pub(super) fn result(args: OpenCloudArgs, project: Option<&Path>) -> Result<Valu
                 if anonymous || oauth_env.is_some() {
                     bail!("cloud key requires an API key");
                 }
-                match super::transport::keyless(&key_env) {
-                    true => super::studio::permissions()
-                        .context("There is no API key (`rbx oc key add NAME` stores one)")?,
-                    false => super::introspect_key(&key_env).map_err(cloud_error)?,
+                if super::transport::keyless(&key_env) {
+                    let universe = identity().ok().and_then(|found| found.game_id);
+                    super::studio::permissions(universe)
+                        .context("There is no API key (`rbx oc key add NAME` stores one)")?
+                } else {
+                    super::introspect_key(&key_env).map_err(cloud_error)?
                 }
             }
             Some(KeyAction::Add { name }) => {

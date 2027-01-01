@@ -559,3 +559,78 @@ pub(super) fn input_shield(viewport: isize) -> Result<InputShield> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::studio::input::windows_of_studio::{is_below, wide, window};
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowRect, SWP_NOSIZE};
+
+    /// The outline of a shield, where it is over this window.
+    fn outline_over(window: HWND) -> Option<HWND> {
+        let class = wide("ReniumInputOutline");
+        let mut outline = null_mut();
+        loop {
+            outline = unsafe { FindWindowExW(null_mut(), outline, class.as_ptr(), null()) };
+            if outline.is_null() {
+                return None;
+            }
+            let bounds = |window| {
+                let mut rect = unsafe { std::mem::zeroed::<RECT>() };
+                unsafe { GetWindowRect(window, &mut rect) };
+                (rect.left, rect.top, rect.right, rect.bottom)
+            };
+            if bounds(outline) == bounds(window) && is_below(window, outline) {
+                return Some(outline);
+            }
+        }
+    }
+
+    #[test]
+    fn the_shield_outlines_the_viewport_and_lets_input_pass_at_once() {
+        let Some(studio) = window(&wide("STATIC"), "viewport") else {
+            return;
+        };
+        let in_front = unsafe { GetForegroundWindow() };
+        let on_screen = SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER;
+        unsafe { SetWindowPos(studio, null_mut(), 10, 10, 0, 0, on_screen) };
+        let shield = input_shield(studio as isize).unwrap();
+        assert!(
+            outline_over(studio).is_some(),
+            "the viewport has no outline"
+        );
+        assert_eq!(unsafe { GetForegroundWindow() }, in_front);
+        // No program knows this key. Each of its events waits for the shield's hook.
+        let event = |flags| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0xe8,
+                    dwFlags: flags,
+                    ..unsafe { std::mem::zeroed() }
+                },
+            },
+        };
+        // Each comes alone: of several at once the hook answers all in one round.
+        let events = [0, KEYEVENTF_KEYUP].repeat(20).into_iter();
+        let mut waits = events
+            .map(|flags| {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                let began = std::time::Instant::now();
+                let size = size_of::<INPUT>() as i32;
+                assert_eq!(unsafe { SendInput(1, &event(flags), size) }, 1);
+                began.elapsed()
+            })
+            .collect::<Vec<_>>();
+        waits.sort();
+        let half = waits[waits.len() / 2];
+        assert!(half < std::time::Duration::from_millis(5), "{waits:?}");
+        drop(shield);
+        assert!(outline_over(studio).is_none());
+        unsafe { DestroyWindow(studio) };
+    }
+}

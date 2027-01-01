@@ -3512,7 +3512,7 @@ mod extension_tests {
 
     #[test]
     fn an_editor_that_takes_no_extension_is_named_with_the_way_to_try_again() {
-        let (folder, _removed) = crate::tests::support::folder_for_programs("editors");
+        let folder = crate::tests::support::program_dir("editors");
         let editor = |name: &str, script: &str| {
             let cli = folder.join(name);
             fs::write(&cli, format!("#!/bin/sh\n{script}\n")).unwrap();

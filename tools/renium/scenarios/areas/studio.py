@@ -101,7 +101,7 @@ def requests_without_a_key(ctx: Context):
     listed = games.get("experiences") or []
     ctx.expect(listed and games.get("count") == len(listed), f"games of the account: {games.json}")
     ctx.expect(all(game.get("source") == "login" and game.get("universeId") and game.get("rootPlaceId") for game in listed), f"each comes with its ids: {listed}")
-    may = _run(ctx, "oc", "key", env=env, ok=None, timeout=120)
+    may = _run(ctx, "oc", "key", "--universe", str(listed[0]["universeId"]), env=env, ok=None, timeout=120)
     stores = _run(ctx, "oc", "data", "stores", "--universe", str(listed[0]["universeId"]), env=env, ok=False, timeout=120)
     ctx.expect_in("rbx oc key add NAME", stores.error, "the way to a key")
     if HEADLESS:
@@ -182,6 +182,28 @@ def packages_of_roblox(ctx: Context):
         _close_sibling(ctx, other, env)
 
 
+def script_of_a_data_file_on_both_sides(ctx: Context):
+    """PLUG-108: a script that a .json file makes, edited in Studio after the file's push, is not written over by
+    the file's next one: the push tells of Studio's edit, and only the file's own push goes over it."""
+    tree = {"$className": "DataModel", "ReplicatedStorage": {"Shop": {"$path": "shop"}}}
+    ctx.write("default.project.json", json.dumps({"name": "shop", "tree": tree}) + "\n")
+    ctx.write("renium.project.jsonc", '{"schemaVersion": 1, "rojoProject": "default.project.json"}\n')
+    price = lambda: ctx.luau("return require(game.ReplicatedStorage.Shop.Prices:Clone()).axe")
+    ctx.write("shop/Prices.json", '{"axe": 5}\n')
+    ctx.open_studio()
+    for at in (5, 6):
+        ctx.write("shop/Prices.json", f'{{"axe": {at}}}\n')
+        ctx.rbx("ps", "--yes", timeout=180)
+        ctx.expect(price() == at, f"the file's {at} in Studio")
+    ctx.luau('game.ReplicatedStorage.Shop.Prices.Source = "return { axe = 9 }" return true')
+    ctx.write("shop/Prices.json", '{"axe": 7}\n')
+    told = ctx.rbx("ps", "--yes", timeout=180).json
+    ctx.expect_in("Studio changed ReplicatedStorage.Shop.Prices", told.get("note") or "", "the push tells of Studio's edit")
+    ctx.expect(price() == 9, "Studio's edit stays")
+    ctx.rbx("ps", "shop/Prices.json", "--yes", timeout=180)
+    ctx.expect(price() == 7, "the file's 7, once it is named")
+
+
 SCENARIOS = [
     Scenario("PLUG-101", "native operations found", "small", every_native_operation_is_found),
     Scenario("PLUG-102", "one Studio for many opens", "small", one_studio_for_many_opens),
@@ -190,4 +212,5 @@ SCENARIOS = [
     Scenario("PLUG-105", "requests without a key", "small", requests_without_a_key),
     Scenario("PLUG-106", "tools of Studio", "small", tools_of_studio),
     Scenario("PLUG-107", "packages of Roblox", "small", packages_of_roblox),
+    Scenario("PLUG-108", "script of a data file on both sides", "small", script_of_a_data_file_on_both_sides),
 ]
