@@ -21,6 +21,7 @@ use crate::automation::chunk_names::{self, Chunk, Side};
 use crate::automation::luau_types::check_chunks;
 use crate::automation::turn;
 use crate::project::config::{self, LoadedProject};
+use crate::project::unit_tests;
 use crate::studio::automation::trial::changed_by;
 use crate::studio::automation::{
     condition_client, read_luau_file, returning_luau_body, screen_condition, take_inline_luau,
@@ -189,6 +190,11 @@ fn problems(words: &[String], manner: &Manner) -> Result<Problems> {
         for (name, _) in names {
             checks::find(root.as_deref(), &name).map_err(anyhow::Error::msg)?;
         }
+    }
+    if let Commands::Test(test) = &command
+        && let (Some(asked), Some(loaded)) = (&test.offline, &project)
+    {
+        unit_tests::check(asked, &test.with, loaded)?;
     }
     let chunks = chunks(&mut command)?;
     queue::check(command)?;

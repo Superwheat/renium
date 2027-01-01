@@ -16,6 +16,13 @@
 - **`rbx re -o film.mp4`** puts the film there. It ended the recording and wrote nothing at that path. With an ending that is neither `.mp4` nor `.png` it now refuses and the recording goes on.
 - **Settings of older versions in the editor.** The extension no longer refuses a settings file that still holds one that is gone, such as `playTeleportNative`.
 - **Commit & Push in the editor works in a project without an `instances` folder.** It ended with "pathspec 'instances' did not match any files".
+- **New modules with children in `rbx play --with`.** A module and the scripts below it, new or taken into a folder of its own, stand as in the project. The children could land in a folder of the same name beside it, so `require` found nothing in the module.
+- **`rbx test --offline --with`** runs the tests with the scripts tried. It left the option out and answered for the project's. Options that only a Play has, such as `--setup` or `--net`, are refused instead of ignored.
+- **Chunks that begin with a bracket**, such as `(require(me.Kit) :: any).SPEED = 2`, run in Play. They ended with "Expected identifier when parsing expression".
+- **A kept check no longer fails over an error of Roblox's own scripts**, such as the chat or the player list.
+- **`rbx play -r` after a start with `--with`** keeps the process of its own that `-p 1 --mode play` asked for, and with it the slowness of `rbx pf use` and the connection of `rbx net set`. It came back as an ordinary Play at full speed.
+- **`rbx ck -- rbx perf ...` finds options that do not go together.** It called them right, and the command was refused afterwards.
+- **A script in a folder of its own stays there.** Adding, renaming or removing something elsewhere turned `Touch/init.luau` into `Touch.luau` when nothing lay below it.
 - **`rbx bb SERVICE --project-root FOLDER` is taken**, and a read with `--src` of a folder in another project finds that project.
 
 ## 0.8.2 - 2027-01-01
@@ -62,7 +69,7 @@ This release opens all of Studio's own UI to `rbx sp`, updates Renium to Studio 
 - **`rbx ps A B C` sends existing files.** Missing files are listed in `notFound` instead of aborting the push.
 - **`rbx pl` notes when Live Sync beat it.** When a pull finds nothing new, `note` names the files Live Sync just wrote.
 - **Function scopes, longer lists, and `--each second` in `rbx perf analyze --scope`.** `--scope Pets.step` measures a script function, and Renium's own chunks no longer appear beside game scopes. `--scope` now accepts lists up to 4,096 characters (was 256, with longer ones refused), and `--each second` prints one line per second (previously only a number of seconds was accepted).
-- **`rbx perf stop` marks repeat reads.** When no recording started since the last read, `again` states the numbers are from that prior recording.
+- **`rbx perf stop` refuses to answer twice.** When no recording started since the last stop, it is an error instead of the old numbers; `--capture ID` reads that recording again.
 - **Report unreachable Roblox assets during tests.** When Roblox cannot be reached, the next answer reports how many meshes, pictures, and sounds are missing (previously only console warnings).
 - **Richer `jumps` and `gaps` in film reviews.** `jumps` now detects disappearing or appearing items inside moving groups (such as swarms) and color-only changes, even at low FPS on slow machines. Lists the largest 8 first (was 4 total), and `rbx rf FILM --jumps 2` pages to the next ones. `rbx re` and `rbx rf` report unusual picture pauses under `gaps`.
 

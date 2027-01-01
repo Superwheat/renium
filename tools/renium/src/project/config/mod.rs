@@ -832,8 +832,9 @@ pub struct ProjectScriptNaming {
     pub plugin_suffix: String,
     pub client_run_context_suffix: String,
     pub server_run_context: ServerRunContext,
-    /// A script in a folder of its own stays there without children too: the
-    /// project maps these files, and a library in them may map that folder.
+    /// A script in a folder of its own stays there when it loses its children
+    /// too: the project maps these files, and a library in them may map that
+    /// folder.
     #[serde(default)]
     pub keeps_folders: bool,
     /// Each file of one name is an instance, as Rojo has it.

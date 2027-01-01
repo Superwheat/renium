@@ -8521,6 +8521,7 @@ mod tests {
                     edit_runtime_id: "gate-a".into(),
                     net: None,
                     first: true,
+                    lent: false,
                 };
                 crate::studio::automation::start_fixture_launch(
                     &self.bridge,

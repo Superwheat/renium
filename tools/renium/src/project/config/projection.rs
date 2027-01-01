@@ -1125,7 +1125,7 @@ fn scripts_of_other_names(
         .collect::<ahash::AHashSet<_>>();
     let is_file = |path: &Path| there.contains(path);
     let by_name =
-        crate::editor::paths::source_paths_among(document, service, folder, &rows, &is_file);
+        crate::editor::paths::source_paths_among(document, service, folder, &rows, &is_file, false);
     let has_another_context = |row: usize, file: &Path| {
         let held = document.instances[row].properties.get("RunContext");
         held.and_then(run_context_name).is_some_and(|held| {
@@ -2501,8 +2501,14 @@ fn script_path_in_stage(
     let row = find_document_target(document, target)?;
     let folder = stage.join(service);
     let is_file = |path: &Path| lent::stands(path);
-    let paths =
-        crate::editor::paths::source_paths_among(document, service, &folder, &[row], &is_file);
+    let paths = crate::editor::paths::source_paths_among(
+        document,
+        service,
+        &folder,
+        &[row],
+        &is_file,
+        false,
+    );
     let path = paths.into_iter().next().flatten();
     path.with_context(|| format!("{} has no file", names_of(target).join(".")))
 }
@@ -2884,6 +2890,7 @@ fn import_model_at_target(stage: &Path, target: &[String], model: &Path) -> Resu
         &service_dir,
         &of_scripts,
         &is_file,
+        false,
     );
     let mut made = HashSet::new();
     for ((index, bytes), source_path) in scripts.into_iter().zip(source_paths) {

@@ -389,6 +389,7 @@ pub(crate) fn check(command: Commands) -> Result<()> {
         Commands::ScriptEdit(edit) => script_edit::check(edit),
         Commands::External(args) => crate::plugins::check(args),
         Commands::Turn(turn) => crate::automation::turn::check(&turn),
+        Commands::PerformanceMonitor(perf) => crate::studio::automation::monitor::check(perf),
         _ => Ok(()),
     }
 }
