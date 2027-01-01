@@ -317,6 +317,17 @@ impl Response {
         notice
     }
 
+    /// A last notice for whose sake the command fails.
+    pub fn failing(id: u64, text: &str) -> Self {
+        let mut notice = Self::notice(id, text);
+        notice.r = Some(json!({ "notice": text, "last": true, "fails": true }));
+        notice
+    }
+
+    pub fn is_failing(&self) -> bool {
+        (self.r.as_ref()).is_some_and(|notice| notice["fails"] == true)
+    }
+
     pub fn is_last_notice(&self) -> bool {
         self.r.as_ref().is_some_and(|notice| notice["last"] == true)
     }

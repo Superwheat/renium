@@ -51,6 +51,8 @@ static int self() { return getpid(); }
 #endif
 
 constexpr const char *kInstance = "-instanceId", *kSession = "-parentSessionGuid";
+// A script started the test. Players say so where their server does.
+constexpr const char *kOfScript = "-studiotestservicemode";
 // The folder of Studio with those scripts.
 constexpr std::string_view kScripts = "/scripts/PlayerScripts/";
 
@@ -101,6 +103,13 @@ static void set(Arguments& arguments, std::string_view name, std::string value)
     const auto at = std::find(arguments.begin(), arguments.end(), name);
     if (at != arguments.end() && at + 1 != arguments.end())
         at[1] = std::move(value);
+}
+
+static void follow(Arguments& player, const Arguments& server, const char* flag)
+{
+    std::erase(player, flag);
+    if (std::find(server.begin(), server.end(), flag) != server.end())
+        player.insert(std::find(player.begin(), player.end(), "-port"), flag);
 }
 
 // The place that a Studio saved last for a test, or none if that is long ago.
@@ -301,6 +310,7 @@ static std::vector<Arguments> early(const Arguments& server)
             if (const auto own = value(server, player[name]); !own.empty() && player[name + 1][0] != '-')
                 player[name + 1] = own;
         player[0] = program;
+        follow(player, server, kOfScript);
         set(player, "-task", "StartClient");
         set(player, "-port", std::to_string(ports[0].number));
         set(player, "-rbxTransportPort", std::to_string(ports[1].number));

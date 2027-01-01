@@ -1704,6 +1704,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         "seed": args.seed,
         "coverSeconds": args.cover_seconds,
         "blockHttp": args.block_http,
+        "failOnErrors": args.fail_on_errors,
         "net": args.net,
         "device": args.device,
         "orientation": args.orientation,
@@ -3632,6 +3633,9 @@ fn validate_play_args(args: &StartStopPlayArgs) -> Result<()> {
     {
         bail!("--with and --random go with a start: rbx play -r --with ../old");
     }
+    if args.fail_on_errors && !args.start && !args.restart && args.players.is_none() {
+        bail!("--fail-on-errors goes with a start: rbx play -r --fail-on-errors");
+    }
     if (!args.with.is_empty() || args.random.is_some()) && args.mode.as_deref() == Some("run") {
         bail!("--with and --random need a player: leave --mode run out");
     }
@@ -3830,6 +3834,7 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
     #[cfg(any(windows, target_os = "linux"))]
     let _child_guard = watch.protect_children(false);
     let before = runtime_ids(&session_play_clients(bridge, &server));
+    watch.windows.players = count as usize;
     ensure_room(watch.edit_pid, before.len(), count)?;
     if let Some(engine) = watch.edit_pid.and_then(crate::studio::headless::of) {
         engine.expect_players(before.len() as u32 + count)?;
@@ -4395,12 +4400,16 @@ fn leftover_test_processes(edit_pid: u32) -> Vec<u32> {
 
 /// The windows of tests that ended, and when. Studio has closed the place and
 /// saved then, but its process takes up to half a minute to go.
-static ENDED_WINDOWS: std::sync::Mutex<Vec<(u32, Instant)>> = std::sync::Mutex::new(Vec::new());
+static ENDED_WINDOWS: std::sync::Mutex<Vec<(u32, u32, Instant)>> =
+    std::sync::Mutex::new(Vec::new());
 
-fn note_ended_windows(windows: impl IntoIterator<Item = u32>) {
+/// Notes windows of a test of the Edit window `edit` that have ended. That of an
+/// ordinary Play is the Edit window itself, which goes on.
+fn note_ended_windows(edit: u32, windows: impl IntoIterator<Item = u32>) {
     let at = Instant::now();
+    let windows = windows.into_iter().filter(|pid| *pid != edit);
     crate::system::LockRecover::lock_recover(&ENDED_WINDOWS)
-        .extend(windows.into_iter().map(|pid| (pid, at)));
+        .extend(windows.map(|pid| (edit, pid, at)));
 }
 
 /// The windows of a test that `edit_pid` runs, without those of an earlier one
@@ -4410,12 +4419,30 @@ fn running_test_processes(edit_pid: u32) -> Vec<u32> {
 }
 
 fn without_ended(mut windows: Vec<u32>) -> Vec<u32> {
-    let mut ended = crate::system::LockRecover::lock_recover(&ENDED_WINDOWS);
-    ended.retain(|(pid, at)| {
-        at.elapsed() < Duration::from_secs(60) && crate::daemon::is_process_alive(*pid)
-    });
-    windows.retain(|pid| !ended.iter().any(|(window, _)| window == pid));
+    let ended = ended_windows(None);
+    windows.retain(|pid| !ended.contains(pid));
     windows
+}
+
+/// The windows of the ended tests of one Edit window, or of all, whose
+/// processes are still there.
+fn ended_windows(edit: Option<u32>) -> Vec<u32> {
+    let mut ended = crate::system::LockRecover::lock_recover(&ENDED_WINDOWS);
+    ended.retain(|(_, pid, at)| at.elapsed() < Duration::from_secs(60) && remains(*pid));
+    let own = ended
+        .iter()
+        .filter(|(of, ..)| edit.is_none_or(|edit| edit == *of));
+    own.map(|(_, pid, _)| *pid).collect()
+}
+
+/// Whether a process is there, also one that has ended but that nobody has
+/// taken note of yet.
+fn remains(pid: u32) -> bool {
+    #[cfg(windows)]
+    return crate::daemon::is_process_alive(pid);
+    #[cfg(unix)]
+    // SAFETY: signal 0 only asks.
+    return unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
 }
 
 /// Windows of the last test that stand still. When its server ends between the
@@ -4424,11 +4451,26 @@ fn without_ended(mut windows: Vec<u32>) -> Vec<u32> {
 struct StandingStill(Vec<u32>);
 
 impl StandingStill {
+    /// One that is ending already cannot be held, so the request waits for it:
+    /// it takes some tenths of a second to give back its memory.
     fn new(windows: Vec<u32>) -> Self {
-        for pid in &windows {
-            crate::studio::input::hold_studio_process(*pid, true);
+        let hold = |pid| crate::studio::input::hold_studio_process(pid, true);
+        Self::by(windows, hold, remains)
+    }
+
+    fn by(windows: Vec<u32>, hold: impl Fn(u32) -> bool, remains: impl Fn(u32) -> bool) -> Self {
+        const LONGEST: Duration = Duration::from_secs(3);
+        let (held, going) = windows.into_iter().partition::<Vec<_>, _>(|pid| hold(*pid));
+        let held = Self(held);
+        let asked = Instant::now();
+        while asked.elapsed() < LONGEST && going.iter().any(|pid| remains(*pid)) {
+            thread::sleep(PLAY_POLL / 5);
         }
-        Self(windows)
+        if !going.is_empty() {
+            // Studio hears of it a moment later.
+            thread::sleep(PLAY_POLL * 2);
+        }
+        held
     }
 }
 
@@ -4452,7 +4494,8 @@ fn close_frozen_test(
     let silent = bridge.silent_for(server["runtimeId"].as_str()?);
     let edit = (silent >= SERVER_IS_FROZEN)
         .then(|| bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id))?;
-    close_test_processes(leftover_test_processes(edit.ok()?));
+    let edit = edit.ok()?;
+    close_test_processes(edit, leftover_test_processes(edit));
     Some(silent)
 }
 
@@ -4475,7 +4518,7 @@ fn close_deserted_players(bridge: &BridgeServer, edit_runtime_id: &str, state: &
     if !players.is_empty()
         && (leftover_test_processes(edit).iter()).all(|process| players.contains(process))
     {
-        close_test_processes(players);
+        close_test_processes(edit, players);
     }
 }
 
@@ -4483,8 +4526,9 @@ fn terminate_test_process(pid: u32) -> Result<()> {
     crate::studio::input::terminate_studio_process(pid)
 }
 
-/// Ends these windows of a test. Returns those it ended.
-fn close_test_processes(mut pids: Vec<u32>) -> Vec<u32> {
+/// Ends these windows of a test that the Edit window `edit` runs. Returns those
+/// it ended.
+fn close_test_processes(edit: u32, mut pids: Vec<u32>) -> Vec<u32> {
     pids.retain(|pid| match terminate_test_process(*pid) {
         Ok(()) => true,
         Err(error) => {
@@ -4500,6 +4544,7 @@ fn close_test_processes(mut pids: Vec<u32>) -> Vec<u32> {
             5,
             format_args!("[renium] closed leftover Studio test processes: {pids:?}"),
         );
+        note_ended_windows(edit, pids.iter().copied());
     }
     pids
 }
@@ -4537,7 +4582,7 @@ fn close_leftover_test_processes(
         wait(PLAY_POLL);
         leftover = running_test_processes(edit_pid);
     }
-    close_test_processes(leftover)
+    close_test_processes(edit_pid, leftover)
 }
 
 fn edit_client<'a>(clients: &'a [Value], runtime_id: &str) -> Option<&'a Value> {
@@ -4998,18 +5043,28 @@ fn ensure_same_players(running: &Value, players: Option<u32>) -> Result<()> {
 }
 
 /// Refuses a start whose players or network the running session does not have.
-fn ensure_same_session(running: &Value, args: &StartStopPlayArgs) -> Result<()> {
+fn ensure_same_session(
+    running: &Value,
+    args: &StartStopPlayArgs,
+    edit_runtime_id: &str,
+) -> Result<()> {
     ensure_same_players(running, args.players)?;
+    let session = sessions::in_the_way(edit_runtime_id);
     if let Some(net) = args.net {
         bail!(
-            "--net goes with a start, and a session is running: `rbx play -r --net {0}` restarts it with that network, and `rbx net set -p 1 --preset {0}` changes client 1 without a restart",
+            "--net goes with a start, and {session}: `rbx play -r --net {0}` restarts it with that network, and `rbx net set -p 1 --preset {0}` changes client 1 without a restart",
             net.name()
         );
     }
     if let Some(trial) = &args.trial {
         bail!(
-            "{0} goes with a start, and a session is running: `rbx play -r {0}` restarts it with those scripts",
+            "{0} goes with a start, and {session}: `rbx play -r {0}` restarts it with those scripts",
             trial.asked
+        );
+    }
+    if args.fail_on_errors && !sessions::failed_on_errors(edit_runtime_id) {
+        bail!(
+            "--fail-on-errors goes with a start, and {session}: `rbx play -r --fail-on-errors` restarts it so"
         );
     }
     Ok(())
@@ -5028,7 +5083,7 @@ fn start_attempt(
 ) -> Result<AttemptOutcome> {
     let waited = Instant::now();
     if let Some(mut running) = wait_for_studio_play_ready(bridge, &launch.edit_runtime_id, wait)? {
-        ensure_same_session(&running, args)?;
+        ensure_same_session(&running, args, &launch.edit_runtime_id)?;
         saves::ensure_running(bridge, &launch.edit_runtime_id, saves.mode, &args.seed)?;
         if let Some(device) = device {
             running["device"] = device::on_every_client(device::run(
@@ -5080,6 +5135,9 @@ fn start_attempt(
             saves,
             launch.net,
         );
+        if args.fail_on_errors {
+            sessions::fail_on_errors(&launch.edit_runtime_id);
+        }
     };
     match launched {
         Ok(LaunchOutcome::Started(mut result)) => {
@@ -5141,7 +5199,7 @@ fn start_attempt(
                 let state = PlayState::read(bridge, &launch.edit_runtime_id, None)?;
                 if state.is_running() {
                     let running = state.into_status(bridge);
-                    ensure_same_session(&running, args)?;
+                    ensure_same_session(&running, args, &launch.edit_runtime_id)?;
                     saves::ensure_running(bridge, &launch.edit_runtime_id, saves.mode, &args.seed)?;
                     return Ok(AttemptOutcome::AlreadyRunning(running));
                 }
@@ -5196,14 +5254,17 @@ struct LaunchWatch {
     edit_pid: Option<u32>,
     baseline: HashSet<u32>,
     begun: bool,
-    /// The windows of a test with several players and the role of each.
-    windows: HashMap<u32, &'static str>,
+    windows: TestWindows,
     looked: Instant,
     /// The windows that did nothing at the last looks.
     idle: HashMap<u32, Idle>,
     /// The windows of tests that ran before without an Edit window.
     left_before: HashSet<u32>,
     last_test: Option<StandingStill>,
+    /// Whether windows of an ended test were there as this one began.
+    follows: bool,
+    /// Whether Studio started a server that does not know of its test.
+    is_lost: bool,
 }
 
 /// A window of a test that has not connected yet: its log, how much that and the
@@ -5268,29 +5329,29 @@ impl LaunchWatch {
                 .map(|pid| studio_child_pids(&table, pid))
                 .unwrap_or_default(),
             begun: false,
-            windows: HashMap::new(),
+            windows: TestWindows::default(),
             looked: Instant::now(),
             idle: HashMap::new(),
             left_before: windows_left(&table),
             last_test: None,
+            follows: false,
+            is_lost: false,
         }
     }
 
     /// Keeps the server of the last test from ending until Studio has started
     /// that of this one.
     fn hold_last_test(&mut self) {
-        let mut going = self
-            .edit_pid
-            .map(leftover_test_processes)
-            .unwrap_or_default();
-        let running = without_ended(going.clone());
-        going.retain(|pid| !running.contains(pid));
+        // One that is ending has no command line any more that tells its test,
+        // so the list of those that ended is all there is.
+        let going = ended_windows(Some(self.edit_pid.unwrap_or_default()));
+        self.follows = !going.is_empty();
         self.last_test = Some(StandingStill::new(going));
     }
 
     /// Whether the window of the test's server runs.
     fn serves(&self) -> bool {
-        let mut windows = self.windows.iter();
+        let mut windows = self.windows.roles.iter();
         windows.any(|(pid, role)| {
             *role == BRIDGE_ROLE_PLAY_SERVER && crate::daemon::is_process_alive(*pid)
         })
@@ -5323,14 +5384,21 @@ impl LaunchWatch {
         if self.serves() {
             self.last_test = None;
         }
-        self.look()?;
+        self.look(PLAYER_IS_REPLACED)?;
         if !closes {
             return Ok(None);
+        }
+        let edit = self.edit_pid.unwrap_or_default();
+        if self.is_lost {
+            close_test_processes(edit, self.windows.roles.keys().copied().collect());
+            return Ok(Some(
+                "Studio took the end of the last test for the end of this one".to_string(),
+            ));
         }
         let Some((pid, role)) = self.standing_still(clients) else {
             return Ok(None);
         };
-        close_test_processes(self.windows.keys().copied().collect());
+        close_test_processes(edit, self.windows.roles.keys().copied().collect());
         let whose = if role == BRIDGE_ROLE_PLAY_SERVER {
             "the test server"
         } else {
@@ -5346,8 +5414,8 @@ impl LaunchWatch {
     fn standing_still(&mut self, clients: &[Value]) -> Option<(u32, &'static str)> {
         let connected = |pid: u32| clients.iter().any(|client| client["pid"] == pid);
         let serves = (clients.iter()).any(|client| client["role"] == BRIDGE_ROLE_PLAY_SERVER)
-            || (self.windows.values()).all(|role| *role == BRIDGE_ROLE_PLAY_CLIENT);
-        let expected = self.windows.iter().filter(|(pid, role)| {
+            || (self.windows.roles.values()).all(|role| *role == BRIDGE_ROLE_PLAY_CLIENT);
+        let expected = self.windows.roles.iter().filter(|(pid, role)| {
             !connected(**pid) && (serves || **role == BRIDGE_ROLE_PLAY_SERVER)
         });
         for (&pid, &role) in expected {
@@ -5370,7 +5438,7 @@ impl LaunchWatch {
         None
     }
 
-    fn look(&mut self) -> Result<()> {
+    fn look(&mut self, patience: Duration) -> Result<()> {
         let Some(edit) = self.edit_pid else {
             return Ok(());
         };
@@ -5379,16 +5447,21 @@ impl LaunchWatch {
         for test in tests {
             if !self.baseline.contains(&test.pid)
                 && let Some(role) = test.test_role
-                && self.windows.insert(test.pid, role).is_none()
+                && self.windows.roles.insert(test.pid, role).is_none()
             {
+                if self.follows && role == BRIDGE_ROLE_PLAY_SERVER {
+                    let lines = test_processes::studio_command_lines();
+                    let mut own = lines.iter().filter(|(pid, _)| *pid == test.pid);
+                    self.is_lost = own.any(|(_, line)| !test_processes::knows_its_test(line));
+                }
                 crate::project::workflows::expect_launched_studio(test.pid);
                 test_processes::end_with_its_edit(test.pid);
             }
         }
-        lost_window(&self.windows, &table, edit)?;
+        self.windows.check(&table, edit, patience)?;
         // All windows of a test use one sign-in, so any of them tells. The Edit
         // window works on with the one it began with.
-        let window = self.windows.keys().next();
+        let window = self.windows.roles.keys().next();
         if window.is_some_and(|pid| crate::studio::diagnosis::studio_process_signed_out(*pid)) {
             bail!(
                 "Studio is signed out: the windows of the test showed the Roblox sign-in instead of the place. Save and reopen Studio with `rbx ro`, sign in there, then run the command again."
@@ -5461,28 +5534,59 @@ impl LaunchWatch {
     }
 }
 
-fn lost_window(
-    windows: &HashMap<u32, &'static str>,
-    table: &[test_processes::StudioProcess],
-    edit: u32,
-) -> Result<()> {
-    let runs = |pid| table.iter().any(|process| process.pid == pid);
-    let lost = windows.iter().find(|(pid, _)| !runs(**pid));
-    // Without any window left the test has ended, whichever window was first.
-    let Some((pid, role)) = lost.filter(|_| runs(edit) && windows.keys().any(|pid| runs(*pid)))
-    else {
-        return Ok(());
-    };
-    let what = if *role == BRIDGE_ROLE_PLAY_SERVER {
-        "The window of the test server"
-    } else {
-        "The window of a player"
-    };
-    bail!(
-        "{what} (pid {pid}) ended while it started. Run the command again{}.{}",
-        crate::studio::diagnosis::IF_IT_ENDS_AGAIN,
-        shortage::at_start()
-    )
+/// So long after a player's window ended, no other one comes in its place.
+const PLAYER_IS_REPLACED: Duration = Duration::from_secs(3);
+
+/// The windows of a test with several players.
+#[derive(Default)]
+struct TestWindows {
+    roles: HashMap<u32, &'static str>,
+    /// How many players Studio has been asked for.
+    players: usize,
+    /// Since when one of them is gone.
+    gone: Option<Instant>,
+}
+
+impl TestWindows {
+    /// Fails where one has ended. A player that started together with its server
+    /// but otherwise than Studio wants it ends as Studio starts another one.
+    fn check(
+        &mut self,
+        table: &[test_processes::StudioProcess],
+        edit: u32,
+        patience: Duration,
+    ) -> Result<()> {
+        let runs = |pid: u32| table.iter().any(|process| process.pid == pid);
+        let plays = |role: &str| role == BRIDGE_ROLE_PLAY_CLIENT;
+        let running = self.roles.iter();
+        let running = running.filter(|(pid, role)| plays(role) && runs(**pid));
+        if running.count() >= self.players {
+            self.roles.retain(|pid, role| !plays(role) || runs(*pid));
+        }
+        let lost = self.roles.iter().filter(|(pid, _)| !runs(**pid));
+        let lost = lost.min_by_key(|(_, role)| plays(role));
+        // Without any window left the test has ended, whichever window was first.
+        let Some((pid, role)) =
+            lost.filter(|_| runs(edit) && self.roles.keys().any(|pid| runs(*pid)))
+        else {
+            self.gone = None;
+            return Ok(());
+        };
+        let since = *self.gone.get_or_insert_with(Instant::now);
+        if plays(role) && since.elapsed() < patience {
+            return Ok(());
+        }
+        let what = if plays(role) {
+            "The window of a player"
+        } else {
+            "The window of the test server"
+        };
+        bail!(
+            "{what} (pid {pid}) ended while it started. Run the command again{}.{}",
+            crate::studio::diagnosis::IF_IT_ENDS_AGAIN,
+            shortage::at_start()
+        )
+    }
 }
 
 fn launch_status_outcome(
@@ -5654,9 +5758,9 @@ fn launch_play_session(
     let slow_line = launch.net.is_some_and(|net| net.rates().is_some());
     let mut arrived = 0;
     let mut given = started;
-    let mut later = plan
-        .players()
-        .map_or(0, |players| players - first_players(players));
+    let first = plan.players().map_or(0, first_players);
+    watch.windows.players = first as usize;
+    let mut later = plan.players().unwrap_or_default() - first;
     loop {
         let clients = test_launch_clients(bridge, launch);
         let server = clients
@@ -5677,6 +5781,7 @@ fn launch_play_session(
             && let Some(server) = server.and_then(|server| server["runtimeId"].as_str())
         {
             add_players(bridge, server, later)?;
+            watch.windows.players += later as usize;
             later = 0;
         }
         // The new windows are looked for always, but not during a question to Studio,
@@ -5700,7 +5805,7 @@ fn launch_play_session(
                     Err(error) => {
                         // Studio ends a test once one of its windows crashed.
                         if sessions::end_test_value(status).is_none() {
-                            watch.look()?;
+                            watch.look(Duration::ZERO)?;
                         }
                         return Err(error);
                     }
@@ -5855,7 +5960,7 @@ fn kept_plan(
 }
 
 fn restart_play_result(
-    args: StartStopPlayArgs,
+    mut args: StartStopPlayArgs,
     bridge: &BridgeServer,
     wait: PollWait<'_>,
 ) -> Result<Value> {
@@ -5884,6 +5989,7 @@ fn restart_play_result(
             .unwrap_or(SavesMode::Real),
         block_http: args.block_http || kept.is_some_and(|saves| saves.block_http),
     };
+    args.fail_on_errors |= !args.plain && sessions::failed_on_errors(&edit_runtime_id);
     let tried = sessions::tried(&edit_runtime_id).filter(|_| args.trial.is_none());
     let previous = kept_plan(previous, &edit_runtime_id, &args);
     let (plan, note) = restart_plan(&args, previous, running);
@@ -9440,8 +9546,10 @@ pub(crate) fn stop_play_session(
         result["closeErrors"] = json!(closing.errors);
     }
     // Time enough for BindToClose: what still runs now does not end by itself.
-    if Instant::now() < deadline {
-        note_ended_windows(connected);
+    if Instant::now() < deadline
+        && let Ok(edit) = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id)
+    {
+        note_ended_windows(edit, connected);
     }
     let closed =
         close_leftover_test_processes(bridge, edit_runtime_id, Duration::from_secs(5), wait);
@@ -9904,7 +10012,7 @@ mod play_state_tests {
         assert!(ensure_same_players(&session("multi", 2), None).is_ok());
         let slow = StartStopPlayArgs::try_parse_from(["play", "-s", "--net", "high"]).unwrap();
         assert_eq!(
-            ensure_same_session(&session("play", 1), &slow)
+            ensure_same_session(&session("play", 1), &slow, "no-window")
                 .unwrap_err()
                 .to_string(),
             "--net goes with a start, and a session is running: `rbx play -r --net high` restarts it with that network, and `rbx net set -p 1 --preset high` changes client 1 without a restart"
@@ -10691,9 +10799,39 @@ mod play_state_tests {
     }
 
     #[test]
+    fn a_start_waits_for_a_window_that_ends_already() {
+        let (stands, ends) = (0x7fff_fff0, 0x7fff_fff4);
+        let looks = std::cell::Cell::new(0);
+        let remains = |pid| {
+            looks.set(looks.get() + 1);
+            pid == ends && looks.get() < 4
+        };
+        let still = StandingStill::by(vec![stands, ends], |pid| pid == stands, remains);
+        assert_eq!((&still.0, looks.get()), (&vec![stands], 4));
+
+        let shell = if cfg!(windows) { "cmd" } else { "/bin/sh" };
+        let mut window = crate::system::tools::hidden_command(shell)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        while crate::daemon::is_process_alive(window.id()) {
+            thread::sleep(PLAY_POLL);
+        }
+        assert!(!crate::studio::input::hold_studio_process(
+            window.id(),
+            true
+        ));
+        window.wait().unwrap();
+    }
+
+    #[test]
     fn a_start_leaves_the_windows_of_an_ended_test_alone_while_they_go() {
         let (going, gone, new) = (std::process::id(), 0x7fff_fff0, 0x7fff_fff4);
-        note_ended_windows([going, gone]);
+        // An ordinary Play runs in the Edit window, which nobody may hold.
+        note_ended_windows(going, [going]);
+        assert!(ended_windows(Some(going)).is_empty());
+        note_ended_windows(1, [going, gone]);
         assert_eq!(without_ended(vec![going, gone, new]), [gone, new]);
     }
 
@@ -10705,21 +10843,49 @@ mod play_state_tests {
             studio: true,
             test_role: None,
         };
-        let windows = HashMap::from([(11, BRIDGE_ROLE_PLAY_SERVER), (12, BRIDGE_ROLE_PLAY_CLIENT)]);
-        let [edit, server, player] = [process(10, 1), process(11, 10), process(12, 11)];
-        for (table, told) in [
-            (vec![edit.clone(), server.clone(), player.clone()], None),
-            (vec![edit.clone(), server], Some("a player (pid 12)")),
-            (vec![edit, player], Some("the test server (pid 11)")),
-            (vec![process(10, 1)], None),
-            (vec![], None),
+        let windows = [(11, BRIDGE_ROLE_PLAY_SERVER), (12, BRIDGE_ROLE_PLAY_CLIENT)];
+        let another = (13, BRIDGE_ROLE_PLAY_CLIENT);
+        let (no_time, a_while) = (Duration::ZERO, Duration::from_secs(60));
+        for (windows, patience, running, told) in [
+            (&windows[..], no_time, &[10, 11, 12][..], None),
+            (&windows, no_time, &[10, 11], Some("a player (pid 12)")),
+            (&windows, a_while, &[10, 11], None),
+            (
+                &windows,
+                no_time,
+                &[10, 12],
+                Some("the test server (pid 11)"),
+            ),
+            (
+                &windows,
+                a_while,
+                &[10, 12],
+                Some("the test server (pid 11)"),
+            ),
+            (&windows, no_time, &[10], None),
+            (&windows, no_time, &[], None),
+            // Studio ended a player and started another one in its place.
+            (
+                &[windows[0], windows[1], another],
+                no_time,
+                &[10, 11, 13],
+                None,
+            ),
         ] {
-            let error = lost_window(&windows, &table, 10).err();
+            let mut windows = TestWindows {
+                roles: windows.iter().copied().collect(),
+                players: 1,
+                gone: None,
+            };
+            let table = running.iter().map(|pid| process(*pid, 10));
+            let error = windows
+                .check(&table.collect::<Vec<_>>(), 10, patience)
+                .err();
             let error = error.map(|error| error.to_string());
             assert_eq!(
                 error.as_ref().map(|error| error.contains(told.unwrap())),
                 told.map(|_| true),
-                "{error:?}"
+                "{running:?}: {error:?}"
             );
         }
     }
