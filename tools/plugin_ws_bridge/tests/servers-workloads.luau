@@ -51,7 +51,7 @@ end
 
 local real = {
 	Players = { MaxPlayers = 4 },
-	RunService = {},
+	RunService = { Name = "Run Service", Pause = function(self) return self end },
 	HttpService = {
 		JSONEncode = function(_, value) return serde.encode("json", value) end,
 		JSONDecode = function(_, value) return serde.decode("json", value) end,
@@ -68,6 +68,7 @@ local Instance = { new = function()
 		GetTeleportData = function() return data end,
 	}
 end }
+local plainInstance = Instance.new
 local function utc() return 1000 + math.floor(clock) end
 local function moment(millis) return { UnixTimestampMillis = millis, UnixTimestamp = millis // 1000 } end
 local source = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeServers.module.luau"), {
@@ -82,6 +83,7 @@ local source = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeServers.modul
 		DateTime = { now = function() return moment(utc() * 1000) end, fromUnixTimestampMillis = moment },
 		Random = { new = function() return { NextNumber = function(_, low, high) return low + (high - low) * 0.5 end } end },
 		Instance = Instance,
+		tick = utc,
 	},
 })()
 
@@ -510,5 +512,96 @@ during(function()
 		assert(sent == ann, "the game's own way to send still runs")
 		return true
 	end)
+end)
+-- What a server tells of itself and its players, and the other ways to wait, to send and to keep.
+during(function()
+	Instance.new = plainInstance
+	local server, skip = cloud()
+	local a, b = server(), server()
+	local players, seen, waited = a.game:GetService("Players"), {}, nil
+	local connection = players.PlayerAdded:Connect(function(player) table.insert(seen, player.Name) end)
+	players.PlayerAdded:Once(function(player) table.insert(seen, `once {player.Name}`) end)
+	task.spawn(function() waited = players.PlayerAdded:Wait() end)
+	players.PlayerRemoving:Connect(function(player) table.insert(seen, `bye {player.Name}`) end)
+	local ann = a.join("Ann", 1)
+	assert(connection.Connected and waited == ann)
+	connection:Disconnect()
+	local bob = a.join("Bob", 2)
+	assert(not connection.Connected and waited == ann)
+	assert(ann:IsA("Player") and ann:IsA("Instance") and not ann:IsA("Model") and ann:IsDescendantOf(a.game))
+	ann:Kick("spam")
+	bob:Kick()
+	assert(not ann:IsDescendantOf(a.game) and #players:GetPlayers() == 0)
+	assert(table.concat(a.said, "; ") == "Ann was kicked: spam; Bob was kicked")
+	table.sort(seen)
+	assert(table.concat(seen, " ") == "Ann bye Ann bye Bob once Ann", table.concat(seen, " "))
+
+	local run = a.game:GetService("RunService")
+	assert(run:IsServer() and run:IsRunning() and not (run:IsClient() or run:IsStudio() or run:IsEdit()), "as in a live server")
+	assert(run.Name == "Run Service" and run:Pause() == real.RunService, "what has no stand-in is asked of the real service")
+	assert(a.game:GetService("BadgeService"):GetBadgeInfoAsync(50).IsEnabled)
+
+	local heard = 0
+	local listening = b.game:GetService("MessagingService"):SubscribeAsync("t", function() heard += 1 end)
+	a.game:GetService("MessagingService"):PublishAsync("t", 1)
+	task.wait(1)
+	listening:Disconnect()
+	a.game:GetService("MessagingService"):PublishAsync("t", 1)
+	task.wait(1)
+	assert(heard == 1, "who no longer listens hears nothing")
+
+	local memory, stores = a.game:GetService("MemoryStoreService"), a.game:GetService("DataStoreService")
+	local map, ranks = memory:GetHashMap("Bag"), memory:GetSortedMap("Bag")
+	for _, key in { "x", "y", "z" } do
+		map:SetAsync(key, `is {key}`, 60)
+		ranks:SetAsync(key, 1, 60)
+	end
+	map:RemoveAsync("y")
+	local pages = map:ListItemsAsync(1)
+	assert(pages:GetCurrentPage()[1].value == "is x" and not pages.IsFinished)
+	pages:AdvanceToNextPageAsync()
+	assert(pages:GetCurrentPage()[1].key == "z" and pages.IsFinished and ranks:GetSizeAsync() == 3)
+	stores:GetGlobalDataStore():SetAsync("best", 7)
+	assert(b.game:GetService("DataStoreService"):GetGlobalDataStore():RemoveAsync("best") == 7)
+	assert(stores:GetGlobalDataStore():GetAsync("best") == nil)
+
+	local after = nil
+	a.require(function(env)
+		local started = env.tick()
+		env.task.delay(600, function(word) after = `{word} {math.floor(env.tick() - started)}` end, "after")
+		assert(env.os.time({ year = 2001 }) == env.os.time({ year = 1999 }), "a date of the game's own is not shifted")
+		return true
+	end)
+	task.wait(1)
+	assert(after == nil)
+	skip(600)
+	task.wait(1)
+	assert(after == "after 601", after)
+end)
+
+-- The older calls that send players on arrive as well.
+during(function()
+	local server = cloud()
+	local lobby = server()
+	local teleports = lobby.game:GetService("TeleportService")
+	local function sent(name, id, send)
+		local player = lobby.join(name, id)
+		local result = send(player)
+		task.wait(1)
+		local target = server(name)
+		assert(target ~= lobby, `{name} is still in the lobby`)
+		return target, target.Players:FindFirstChild(name):GetJoinData(), result
+	end
+	local first, data = sent("Ann", 1, function(player) teleports:Teleport(9, player, "hi") end)
+	assert(first.game.PlaceId == 9 and data.TeleportData == "hi" and data.Members == nil)
+	assert(sent("Bob", 2, function(player) teleports:TeleportToPlaceInstance(9, first.game.JobId, player) end) == first)
+	local code, id = teleports:ReserveServerAsync(9)
+	local private = sent("Carl", 3, function(player) teleports:TeleportToPrivateServer(9, code, { player }) end)
+	assert(private ~= first and private.game.PrivateServerId == id)
+	local party, _, jobId = sent("Dan", 4, function(player) return teleports:TeleportPartyAsync(9, { player }) end)
+	assert(party.game.JobId == jobId)
+	local here, _, placeId, job = teleports:GetPlayerPlaceInstanceAsync(3)
+	assert(not here and placeId == 9 and job == private.game.JobId)
+	refused(function() teleports:GetPlayerPlaceInstanceAsync(99) end, "is on no server")
 end)
 print("Edit chunks run several servers that share memory stores and messages")

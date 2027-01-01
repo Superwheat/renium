@@ -254,6 +254,57 @@ held = ui.requestEditorPushReview({ changeCount = 5, changesThreshold = 0, rows 
 assert(held.effectiveCount == 4, `{held.effectiveCount} {table.concat(held.lines, "\n")}`)
 assert(select(2, string.gsub(table.concat(held.lines), "Gravity", "")) == 2, table.concat(held.lines, "\n"))
 
+-- Where an instance goes and where it was are told by their paths, also a place that Studio does not have yet.
+rig.Parent = workspace
+local moved = table.clone(helpers)
+moved.resolveInstance = function()
+	return rig.children[3]
+end
+moved.readProperty = function()
+	return true, rig.children[4]
+end
+local away = group("ManualWeld", { "Map", "ManualWeld" }, { { kind = "property", name = "Partner", value = "x" } })
+away.pathOrdinals = { 1, 2, 1 }
+for row, expected in {
+	[away] = "Workspace.Map[2].ManualWeld: Parent Workspace.Rig -> Workspace.Map[2]; Partner Workspace.Rig.ManualWeld[4] -> x",
+	[group("ManualWeld", { "ManualWeld" }, added)] = "Workspace.ManualWeld: Parent Workspace.Rig -> Workspace",
+} do
+	lines = ReviewModel.lines(ReviewModel.buildTree({}, { row }, moved).roots, 9)
+	assert(lines[1] == expected, lines[1])
+end
+
+-- A value that cannot be read without its instance is told as it was sent.
+local sent = {
+	Font = { { family = "rbxasset://fonts/families/Oswald.json", weight = "Enum.FontWeight.Bold", style = "Enum.FontStyle.Italic" }, "Oswald, Bold, Italic" },
+	Plain = { { Family = "" }, "Default, Regular, Normal" },
+	Color = { { _type = "Color3", r = 1, g = 0.5, b = 0 }, "255, 128, 0" },
+	Size = { { _type = "Vector3", x = 1, y = 2.5 }, "1, 2.5, 0" },
+	Offset = { { _type = "Vector2", x = 3 }, "3, 0" },
+	Shape = { { _type = "EnumItem", name = "Enum.PartType.Ball" }, "Ball" },
+	Reach = { { _type = "Float", value = "inf" }, "inf" },
+	Range = { { _type = "NumberRange" }, "NumberRange" },
+	Tags = { { "Lava", "Kills" }, "Lava, Kills" },
+	NoTags = { {}, "None" },
+	Other = { { { 1 } }, "Structured value" },
+	Locked = { true, "true" },
+	Title = { "a\0b", "Binary data (3 bytes)" },
+}
+local unread, entries = table.clone(helpers), {}
+unread.decodeValue = function()
+	return false
+end
+for name, value in sent do
+	table.insert(entries, { kind = "property", name = name, value = value[1] })
+end
+local props = ReviewModel.buildTree({}, { group("Part", { "New" }, entries) }, unread).roots[1].children[1].props
+assert(#props == #entries)
+for _, prop in props do
+	assert(prop.newText == sent[prop.name][2], `{prop.name} is shown as {prop.newText}`)
+	if prop.name == "Font" then
+		assert(prop.components[1].newText == "Oswald" and prop.components[2].newText == "Bold" and prop.components[3].newText == "Italic")
+	end
+end
+
 print("review tree workloads passed")
 
 -- New and edited scripts and the folders around them need no approval; what else a row holds does.
