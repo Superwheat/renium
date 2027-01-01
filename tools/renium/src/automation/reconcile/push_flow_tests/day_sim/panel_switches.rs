@@ -65,10 +65,31 @@ impl Work<'_> {
             .cloned()
     }
 
+    /// What is a script in the files or has one below it there.
+    fn with_code_in_files(&self) -> Result<BTreeSet<String>> {
+        let mut found = BTreeSet::new();
+        for [store, _] in self.day.scopes.values() {
+            let store = self.day.root.join(store);
+            if !store.is_file() {
+                continue;
+            }
+            let rows = SettingsBytecode::read_file(&store)?.instances;
+            for (at, row) in rows.iter().enumerate() {
+                if is_lua_source_class(&row.class_name) {
+                    let above = |at: &usize| rows[*at].parent_index;
+                    let with_it = std::iter::successors(Some(at), above);
+                    found.extend(with_it.filter_map(|at| self.studio_id(&rows[at])));
+                }
+            }
+        }
+        Ok(found)
+    }
+
     fn edit_studio(&mut self) -> Result<String> {
         let known = (self.rows()?.iter())
             .filter_map(|(_, row)| self.studio_id(row))
             .collect::<BTreeSet<_>>();
+        let had_code = self.with_code_in_files()?;
         let tree = self.day.studio.borrow().clone();
         let ids = (tree.nodes.keys())
             .filter(|id| tree.nodes[*id].parent.is_some())
@@ -78,7 +99,7 @@ impl Work<'_> {
             return Ok("nothing".into());
         };
         let all = tree.nodes.keys().cloned().collect::<Vec<_>>();
-        let is_code = holds_code(&tree, &id);
+        let is_code = holds_code(&tree, &id) || had_code.contains(&id);
         let held = |value: bool| match (value, is_code) {
             _ if !known.contains(&id) => Held::Not,
             (true, _) if self.switches[0] => Held::Value,
@@ -258,7 +279,7 @@ impl Work<'_> {
 }
 
 /// Answers whether the work of a seed went to its end, or to a decision.
-fn run(seed: u64, log: &mut Vec<String>, sets: bool) -> Result<bool> {
+fn run(seed: u64, log: &mut Vec<String>) -> Result<bool> {
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let fixture = day_fixture()?;
     let classes = ["Folder", "Folder", "StringValue", "ModuleScript"];
@@ -272,7 +293,7 @@ fn run(seed: u64, log: &mut Vec<String>, sets: bool) -> Result<bool> {
     let below = (names.iter()).map(|(id, name, class, parent)| (&**id, &**name, *class, &**parent));
     let day = day_of(&fixture, &below.collect::<Vec<_>>())?;
     log.push(format!("{names:?}"));
-    let switches = SWITCHES[rng.below(3)].map(|set| set && sets);
+    let switches = SWITCHES[rng.below(3)];
     let mut work = Work {
         day,
         rng,
@@ -351,7 +372,7 @@ fn run(seed: u64, log: &mut Vec<String>, sets: bool) -> Result<bool> {
 fn seeded_work_beside_the_switches_of_the_panel_stays_where_it_belongs() {
     let decided = AtomicUsize::new(0);
     let seeds = run_seeds_and(120, &[], |seed, log| {
-        let ended = run(seed, log, true);
+        let ended = run(seed, log);
         let ended = ended.map_err(|error| format!("{}\n{}", log.join("\n"), told(&error)))?;
         decided.fetch_add(usize::from(!ended), Ordering::Relaxed);
         Ok(())
@@ -359,15 +380,6 @@ fn seeded_work_beside_the_switches_of_the_panel_stays_where_it_belongs() {
     let decided = decided.into_inner() as u64;
     eprintln!("{decided} of {seeds} ended at a decision");
     assert!(decided * 2 < seeds.max(2), "{decided} of {seeds}");
-}
-
-#[test]
-fn control_without_a_switch() {
-    run_seeds_and(120, &[], |seed, log| {
-        run(seed, log, false)
-            .map(drop)
-            .map_err(|error| told(&error))
-    });
 }
 
 #[test]

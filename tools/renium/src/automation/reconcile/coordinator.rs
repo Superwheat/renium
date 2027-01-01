@@ -143,6 +143,41 @@ impl HeldAtStart {
         }
     }
 
+    /// What a push sends for Studio to have the `merged` files beside what is
+    /// held back of it, which `studio` is without, and what takes a decision.
+    /// The `changes` of Studio are then those to all it holds.
+    fn sent_beside(
+        &self,
+        [merged, studio]: [&ProjectSnapshot; 2],
+        decisions: ConflictDecisions,
+        changes: &mut MergeChanges,
+    ) -> Result<(ProjectSnapshot, Vec<Conflict>)> {
+        let held = studio.unlike(&self.there).cloned();
+        let held = held.collect::<HashSet<_>>();
+        // A merge names all instances as its last sync does, and what was read
+        // of Studio has ids of that read.
+        let files = |path: &Path| match merged.entries.get(path) {
+            Some(SnapshotEntry::File(bytes)) => Some(bytes.clone()),
+            _ => None,
+        };
+        let last = super::unlike_rows::with_the_files_ids(merged, studio, (|_: &Path| None, files));
+        let sides = SnapshotSides {
+            baseline: Some(&last),
+            editor: merged,
+            studio: &self.there,
+            paired: None,
+            aligned: None,
+            lost: &[],
+            beside: None,
+        };
+        let (sent, conflicts, now) = merge_snapshot_sides(&sides, decisions, Some(&held))?;
+        changes.studio.retain(|path| !held.contains(path));
+        changes.studio.extend(now.studio);
+        (changes.aligned_studio).retain(|path, _| !held.contains(path));
+        changes.aligned_studio.extend(now.aligned_studio);
+        Ok((sent, conflicts))
+    }
+
     /// What the files get of the store at `path` that a push wrote as it `is`
     /// in Studio now: what that made beside what was `sent` goes into what the
     /// `files` have, which are without what the switches hold back.
@@ -2684,21 +2719,12 @@ impl Coordinator {
         // back go there as Studio has them.
         let mut whole = None;
         if let Some(held) = held_back.as_ref().filter(|_| !changes.studio.is_empty()) {
-            let sides = SnapshotSides {
-                baseline: Some(&studio),
-                editor: &merged,
-                studio: &held.there,
-                paired: None,
-                aligned: None,
-                lost: &[],
-                beside: None,
-            };
-            let (sent, conflicts, now) =
-                merge_snapshot_sides(&sides, comparison_decisions(setup, &record), None)?;
+            let decisions = comparison_decisions(setup, &record);
+            let (sent, conflicts) =
+                held.sent_beside([&merged, &studio], decisions, &mut changes)?;
             if !conflicts.is_empty() {
                 return hold_for_conflicts(context, setup, &mut record, &studio_state, conflicts);
             }
-            (changes.studio, changes.aligned_studio) = (now.studio, now.aligned_studio);
             whole = Some((sent, &held.there));
         }
         let there = whole.as_ref().map_or(&studio, |(_, there)| there);

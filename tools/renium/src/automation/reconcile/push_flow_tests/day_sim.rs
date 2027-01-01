@@ -284,6 +284,11 @@ fn captured(
     Ok((captured, staged))
 }
 
+thread_local! {
+    /// How often `renumber` gave ids to a capture of the day.
+    static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Gives the instances of a capture ids that no other read of Studio gave them.
 fn renumber(captured: &mut ProjectSnapshot) -> Result<()> {
     let mut stores = Vec::new();
@@ -296,9 +301,11 @@ fn renumber(captured: &mut ProjectSnapshot) -> Result<()> {
     }
     let ids = stores.iter().flat_map(|(_, store)| &store.instances);
     let ids = ids.map(|row| row.settings_id.clone()).collect::<Vec<_>>();
+    let read = READS.get() + 1;
+    READS.set(read);
     let anew = |id: &str| {
         let at = ids.iter().position(|known| known == id)?;
-        Some(format!("debug:7_{}", 1000 + at))
+        Some(format!("debug:7_{}", read * 1000 + at))
     };
     for (path, mut store) in stores {
         for row in store
@@ -496,6 +503,18 @@ fn held_in(studio: &Tree, service: &str, id: &str) -> Option<String> {
     [id.to_string(), twin(id, service)]
         .into_iter()
         .find(|id| studio.nodes.contains_key(id) && studio.service_of(id) == Some(service))
+}
+
+/// The id the model gives the instance of `service` that `row` is: the plugin
+/// finds one that the files know by another id, and it keeps its UniqueId.
+fn instance_of(studio: &Tree, service: &str, row: &SettingsBytecodeInstance) -> Option<String> {
+    held_in(studio, service, &row.settings_id).or_else(|| {
+        let own = row.properties.get("UniqueId")?;
+        let is_it = |id: &&String| {
+            super::super::sim::unique_id(id) == *own && studio.service_of(id) == Some(service)
+        };
+        studio.nodes.keys().find(is_it).cloned()
+    })
 }
 
 /// The instance at `row` as a push describes it, with the reference into
@@ -702,7 +721,7 @@ fn take_push(
             let instance = &document.instances[row];
             let id = &instance.settings_id;
             let is_made = input.plan.recreates(service, id);
-            let went = held_in(&before, service, id).filter(|id| gone.contains(id));
+            let went = instance_of(&before, service, instance).filter(|id| gone.contains(id));
             let above = (instance.parent_index).is_some_and(|above| lost.contains(&above));
             let is_named = named.contains(&format!("{service}/{id}"));
             if let Some(went) = went.filter(|_| is_made || above && !is_named) {
@@ -715,11 +734,14 @@ fn take_push(
             let told = references.get(&(service.clone(), id.clone()));
             let mut node = sent_node(&document, row, service, told);
             node.parent = (instance.parent_index)
-                .map(|parent| &document.instances[parent].settings_id)
-                .map(|parent| held_in(studio, service, parent).unwrap_or_else(|| parent.clone()));
+                .map(|parent| &document.instances[parent])
+                .map(|parent| {
+                    instance_of(studio, service, parent)
+                        .unwrap_or_else(|| parent.settings_id.clone())
+                });
             if node.source.is_some() {
                 let path = names_down_to(&document, row);
-                let held = held_in(&before, service, id);
+                let held = instance_of(&before, service, instance);
                 let sent = sources.get(&(service.clone(), id.clone()));
                 node.source = (sent.map(|(source, _)| source.clone()))
                     .or_else(|| lost.contains(&row).then(String::new))
@@ -728,8 +750,8 @@ fn take_push(
                     .or_else(|| before.nodes.get(id)?.source.clone())
                     .or(node.source);
             }
-            let known = held_in(studio, service, id).or_else(|| {
-                held_in(&before, service, id).filter(|id| !studio.nodes.contains_key(id))
+            let known = instance_of(studio, service, instance).or_else(|| {
+                instance_of(&before, service, instance).filter(|id| !studio.nodes.contains_key(id))
             });
             // The plugin knows an instance by its place too, unless the push
             // says that Studio has none there.
@@ -773,7 +795,11 @@ fn take_push(
         for change in (changes.instance_changes.iter()).filter(|change| change.service == *service)
         {
             for instance in &change.instances {
-                let held = held_in(&before, service, &instance.settings_id).is_some();
+                let held = rows.get(&instance.settings_id).map_or_else(
+                    || held_in(&before, service, &instance.settings_id),
+                    |row| instance_of(&before, service, &document.instances[*row]),
+                );
+                let held = held.is_some();
                 let is_made = input.plan.recreates(service, &instance.settings_id);
                 if let Some(row) = rows.get(&instance.settings_id)
                     && (!held || is_made || change.mode == "replaceInstances")
@@ -3112,6 +3138,7 @@ pub(super) fn no_record(identity: &PairIdentity) -> PairRecord {
 }
 
 fn day_fixture() -> Result<Fixture> {
+    READS.set(0);
     let mut fixture = Fixture::new()?;
     fixture.context.experience.clone_from(&fixture.context.root);
     (fixture.context.place_id, fixture.context.game_id) = (None, None);

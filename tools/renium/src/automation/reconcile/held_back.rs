@@ -12,10 +12,12 @@ use super::unlike_rows::{UnlikeRows, unlike_rows, with_values_at};
 use super::*;
 use crate::editor::paths::SOURCE_PATH_CONTEXT_PROPERTY;
 use crate::settings::bytecode::blocks::{
-    decode_rows_with_structure, reads_in_blocks, same_structure_frame, values_unlike,
+    RowBatches, decode_rows_with_structure, reads_in_blocks, same_structure_frame, values_unlike,
 };
 use crate::settings::bytecode::{for_each_reference, reference_leads_out_of};
-use crate::settings::equivalence::{align_instance_values, canonicalize_instances};
+use crate::settings::equivalence::{
+    align_instance_values, canonicalize_instances, persistent_identity_text,
+};
 use crate::settings::held::{same, same_properties};
 use crate::settings::instance::after_their_parents;
 use crate::snapshot::export::{is_store_of, is_store_path};
@@ -804,17 +806,18 @@ impl<'a> Store<'a> {
     }
 
     /// The instances that Studio has here and the last sync has not, and whether
-    /// each is new code or stands below some, where scripts are told apart.
+    /// each comes as far as this store tells. Where scripts are told apart, that
+    /// is new code and what stands below it.
     fn new_rows(&self) -> Vec<(usize, bool)> {
         let was = rows_by_id(&self.was);
         let code = &self.code[1];
-        let mut with_code = vec![false; self.now.instances.len()];
+        let mut comes = vec![false; self.now.instances.len()];
         let mut new = Vec::new();
         for (at, row) in self.now.instances.iter().enumerate() {
             if !was.contains_key(&*row.settings_id) {
-                let below = row.parent_index.is_some_and(|parent| with_code[parent]);
-                with_code[at] = below || code.get(at) == Some(&true);
-                new.push((at, with_code[at]));
+                let below = row.parent_index.is_some_and(|parent| comes[parent]);
+                comes[at] = below || code.get(at) != Some(&false);
+                new.push((at, comes[at]));
             }
         }
         new
@@ -927,13 +930,13 @@ fn from_other_services<'a>(
     beside_code: bool,
 ) -> Result<Elsewhere<'a>> {
     let mut found = Elsewhere::default();
-    let (mut came, mut with_code) = (Came::new(), Came::new());
+    let (mut came, mut left) = (Came::new(), Came::new());
     for store in stores {
-        for (at, is_with_code) in store.new_rows() {
+        for (at, comes) in store.new_rows() {
             let told = told_by(&store.now.instances[at]);
             came.entry(told).or_default().push((store, at));
-            if is_with_code {
-                with_code.entry(told).or_default().push((store, at));
+            if comes {
+                left.entry(told).or_default().push((store, at));
             }
         }
     }
@@ -970,14 +973,14 @@ fn from_other_services<'a>(
             found.new.insert((to.path, id), before);
         }
     }
-    with_code.retain(|_, rows| {
+    left.retain(|_, rows| {
         rows.retain(|(store, at)| {
             let id = &*store.now.instances[*at].settings_id;
             !found.new.contains_key(&(store.path, id))
         });
         !rows.is_empty()
     });
-    if with_code.is_empty() {
+    if left.is_empty() {
         return Ok(found);
     }
     let stored = last.files.hashes.keys();
@@ -985,17 +988,37 @@ fn from_other_services<'a>(
         let Some(bytes) = last.kept(path) else {
             continue;
         };
-        let was = SettingsBytecode::decode_cached(&bytes)?;
-        let code = has_code(&was.instances);
-        let mut comes = vec![false; was.instances.len()];
-        for (at, row) in was.instances.iter().enumerate() {
-            let Some((to, there)) = came_from(&with_code, path, row) else {
+        let store = match reads_in_blocks(&bytes) {
+            true => bytes,
+            false => encode_settings_bytecode(&*SettingsBytecode::decode_cached(&bytes)?)?.into(),
+        };
+        let store = RowBatches::open_holding(&store)?;
+        let (unique_ids, structure) = (store.unique_ids()?, store.structure());
+        let is_left = |at: &usize| {
+            let id = unique_ids[*at].as_deref();
+            let told = match id.and_then(persistent_identity_text) {
+                Some(id) => (id, ""),
+                None => (&*structure[*at].settings_id, &*structure[*at].name),
+            };
+            left.contains_key(&told)
+        };
+        let rows = (0..structure.len()).filter(is_left).collect::<Vec<_>>();
+        if rows.is_empty() {
+            continue;
+        }
+        let code = match beside_code {
+            true => has_code(structure),
+            false => vec![true; structure.len()],
+        };
+        let mut comes = vec![false; structure.len()];
+        for (at, row) in rows.iter().zip(store.read(&rows)?) {
+            let Some((to, there)) = came_from(&left, path, &row) else {
                 continue;
             };
-            let code = code[at] || is_code(to, 1, there);
-            comes[at] = code || row.parent_index.is_some_and(|parent| comes[parent]);
-            let before = match comes[at] {
-                true => Before::Comes(row.clone(), code),
+            let code = code[*at] || is_code(to, 1, there);
+            comes[*at] = code || row.parent_index.is_some_and(|parent| comes[parent]);
+            let before = match comes[*at] {
+                true => Before::Comes(row, code),
                 false => Before::Stays,
             };
             let id = &*to.now.instances[there].settings_id;
