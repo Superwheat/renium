@@ -83,6 +83,7 @@
 - **Copied script in a folder renamed on disk, then an older save:** when the script it was copied from had moved too and Studio opened a save from before the copy, the next `rbx ps` or `rbx lon` could take the copy's file for the other script's and delete it. Each keeps its own file now.
 - **Reference in an older `instances` file that Git brought back:** when Studio had renamed the target since and the files had something new under the old name, `rbx lon` left the reference in the files on the new instance. It gets the target's new name now.
 - **Script copied on a Git branch that lacks a service:** when that service has a script with the same text in Studio, `rbx ps` and `rbx lon` took it out of there and into the copy's place. The copy is a new script now, and the service keeps its own.
+- **Something added in Studio to a folder that the files had moved to another service, then an older save:** when Studio reopens that save and it is deleted there, `rbx lon` no longer puts it back.
 
 ## 0.8.1 - 2026-12-31
 

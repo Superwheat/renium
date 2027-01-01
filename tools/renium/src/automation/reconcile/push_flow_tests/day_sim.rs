@@ -2466,8 +2466,9 @@ impl<'a> Day<'a> {
                 if exports == EXPORTS.with(Cell::get) {
                     let unsent = answer["keptFiles"].is_array();
                     let wrote = answer["changedPaths"].is_array();
-                    // A capture of this model brings no sourcemap.
-                    if anew && captures == capture_requests() {
+                    // A capture of this model brings no sourcemap, and one that
+                    // Studio's side was merged under is the daemon's to follow.
+                    if anew && captures == capture_requests() && !(unsent && wrote) {
                         let left = fs::read(&sourcemap)?;
                         let made = crate::project::sourcemap::follow_the_files(&self.root)?;
                         let made = made.context("the files make no sourcemap")?;
@@ -9655,5 +9656,43 @@ fn an_edit_taken_back_stays_gone_where_its_script_moved_before_the_save() -> Res
         assert_eq!(fs::read_to_string(&file)?, "return 'code'\n", "{command}");
         assert_eq!(text(&day).as_deref(), Some("return 'code'\n"), "{command}");
     }
+    Ok(())
+}
+
+/// Studio saved something new in a folder that the files had moved to another
+/// service, and it is deleted after Studio opened that save again.
+#[test]
+fn what_studio_made_in_a_folder_that_left_its_service_can_be_deleted_after_a_reopen() -> Result<()>
+{
+    let fixture = day_fixture()?;
+    let below = [
+        ("top", "Top", "Folder", "root"),
+        ("code", "Code", "ModuleScript", "top"),
+    ];
+    let mut day = day_of(&fixture, &below)?;
+    day.pull(&[])?;
+    let new = Node {
+        name: "New".into(),
+        class: "Folder".into(),
+        parent: Some("top".into()),
+        value: None,
+        attributes: BTreeMap::new(),
+        source: None,
+    };
+    day.studio.borrow_mut().nodes.insert("new".into(), new);
+    day.save()?;
+    let src = day.root.join("src");
+    fs::create_dir_all(src.join("ServerStorage"))?;
+    fs::rename(
+        src.join("ReplicatedStorage/Top"),
+        src.join("ServerStorage/Top"),
+    )?;
+    day.run_next("lon")?;
+    assert!(day.stand()?[0].contains("ServerStorage/Top/New"));
+    day.reopen()?;
+    day.studio.borrow_mut().nodes.remove("new");
+    day.run_next("lon")?;
+    let left = ["ServerStorage/Top", "ServerStorage/Top/Code"].map(String::from);
+    assert_eq!(day.stand()?, [left.clone().into(), left.into()]);
     Ok(())
 }
