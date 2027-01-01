@@ -5937,14 +5937,23 @@ pub(crate) fn services_for_snapshot_paths(
     context: &BoundContext,
     paths: &HashSet<PathBuf>,
 ) -> Vec<String> {
+    services_with_places(context, paths, &std::cell::OnceCell::new(), &mut None)
+}
+
+/// `services_for_snapshot_paths` with what it `loaded` of the project and the
+/// `places` of its files, for one that asks for many paths in turn.
+fn services_with_places<'a>(
+    context: &BoundContext,
+    paths: &HashSet<PathBuf>,
+    loaded: &'a std::cell::OnceCell<Option<config::LoadedProject>>,
+    places: &mut Option<config::StagedPlaces<'a>>,
+) -> Vec<String> {
     let root = Path::new(&context.root);
     let source = Path::new(&context.source);
     let Some(source) = source.strip_prefix(root).ok() else {
         return sync_services();
     };
     let mut services = HashSet::new();
-    let loaded = std::cell::OnceCell::new();
-    let mut places = None;
     for path in paths {
         if let Some(service) = config::project_part(path)
             .map(|(_, service)| service.to_string())
@@ -5976,7 +5985,7 @@ pub(crate) fn services_for_snapshot_paths(
                 return sync_services();
             };
             if places.is_none() {
-                places = config::StagedPlaces::of(project).ok();
+                *places = config::StagedPlaces::of(project).ok();
             }
             let mapped = (places.as_mut()).and_then(|it| it.of_source(&root.join(path)).ok());
             let Some(mapped) = mapped else {
@@ -6026,9 +6035,10 @@ pub(crate) fn services_to_make_ready<'a>(
         folder.0 = HashSet::from([file.clone()]);
         folder.1 += 1;
     }
+    let (loaded, mut places) = (std::cell::OnceCell::new(), None);
     let mut counts = BTreeMap::<String, usize>::new();
     for (file, count) in folders.values() {
-        for service in services_for_snapshot_paths(context, file) {
+        for service in services_with_places(context, file, &loaded, &mut places) {
             *counts.entry(service).or_default() += count;
         }
     }
