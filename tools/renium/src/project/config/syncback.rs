@@ -50,8 +50,8 @@ use super::projection::{
     copy_directory_tree, filter_allows_candidate_pair, find_document_target,
     find_document_target_optional, find_document_target_optional_with_ordinals,
     folder_projects_below, fresh_projection_stage, owned_filter_candidate, path_is_ignored,
-    projection_field_owners, projection_source_owner_paths, refresh_stage_service_settings,
-    stage_adapter, stage_mount, stage_project, target_segments,
+    projection_field_owners, projection_source_owner_paths, put_in_order_of_store,
+    refresh_stage_service_settings, stage_adapter, stage_mount, stage_project, target_segments,
 };
 use super::projection_references::{canonicalize_projection_references, id_in_file, way_to};
 use super::validation::{validate_nested_project, validate_project};
@@ -1730,6 +1730,7 @@ fn with_rows_of_projects(
         .map(|instance| instance.settings_id.clone())
         .collect::<AHashSet<_>>();
     let mut whole = None;
+    let mut places = HashMap::new();
     for (owner, folder, below) in projects {
         // A script beside the folder has a row of this name too, after its own.
         let stands = |row: &usize| {
@@ -1747,10 +1748,10 @@ fn with_rows_of_projects(
         };
         let made = find_document_target_optional(studio, &owner.target)?;
         let above = named(document, &there, below.parent().unwrap_or(below));
-        let (Some(made), Some(&above)) = (made, above.first()) else {
+        let (Some(made_at), Some(&above)) = (made, above.first()) else {
             continue;
         };
-        let made = &studio.instances[made];
+        let made = &studio.instances[made_at];
         let row = &held.instances[project];
         let given = match files {
             Some(files) => find_document_target_optional(files, &owner.target)?
@@ -1784,6 +1785,7 @@ fn with_rows_of_projects(
             }
             instance.parent_index = Some(above);
             if row == project {
+                places.insert(made_at, whole.instances.len());
                 for (own, made) in [
                     (&mut instance.properties, &made.properties),
                     (&mut instance.attributes, &made.attributes),
@@ -1801,6 +1803,16 @@ fn with_rows_of_projects(
             whole.instances.push(instance);
             left.extend(children[row].iter().map(|child| (*child, place)));
         }
+    }
+    if let Some(whole) = &mut whole {
+        // The rows of one name have the order of Studio.
+        let own = document.instances.iter().enumerate();
+        let own = own.map(|(row, instance)| (instance.settings_id.as_str(), row));
+        let own = own.collect::<HashMap<_, _>>();
+        let there = studio.instances.iter().enumerate();
+        let there = there.filter_map(|(at, row)| Some((at, *own.get(row.settings_id.as_str())?)));
+        places.extend(there);
+        put_in_order_of_store(whole, &places);
     }
     Ok(whole)
 }

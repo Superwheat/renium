@@ -3158,7 +3158,10 @@ fn merge_settings_document_at_target(
 /// Gives the instances of one name in `document` the order they have in a store, as
 /// an edit of it counts them, and has those that it lacks follow. `places` has the
 /// row here of each row there.
-fn put_in_order_of_store(document: &mut SettingsBytecode, places: &HashMap<usize, usize>) {
+pub(super) fn put_in_order_of_store(
+    document: &mut SettingsBytecode,
+    places: &HashMap<usize, usize>,
+) {
     let mut ranks = vec![usize::MAX; document.instances.len()];
     for (rank, row) in places {
         ranks[*row] = *rank;

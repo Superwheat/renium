@@ -7273,6 +7273,7 @@ mod tests {
             ("lib/A.luau", "A"),
             ("lib/N/default.project.json", own),
             ("lib/N/main.luau", "N"),
+            ("lib/N.luau", "Beside"),
         ] {
             fs::write(root.join(file), text)?;
         }
@@ -7282,6 +7283,7 @@ mod tests {
             settings_instance("a", "A", "ModuleScript", Some(0)),
             settings_instance("n", "N", "Folder", Some(0)),
             settings_instance("m", "main", "ModuleScript", Some(2)),
+            settings_instance("b", "N", "ModuleScript", Some(0)),
         ]);
         for name in ["Stays", "Changes", "Goes"] {
             (held.instances[2].attributes).insert(name.to_string(), json!(1));
@@ -7311,7 +7313,10 @@ mod tests {
         assert_eq!(row("N")?.class_name, "Folder");
         let above = row("main")?.parent_index.context("No parent")?;
         assert_eq!(held[above].name, "N");
-        assert_eq!(held.len(), 4);
+        // The script beside it stays the second of the name, as in Studio.
+        let beside = held.iter().filter(|row| row.name == "N").nth(1);
+        assert_eq!(beside.context("No other N")?.settings_id, "b");
+        assert_eq!(held.len(), 5);
         assert_eq!(fs::read_to_string(root.join("lib/N/main.luau"))?, "N");
         fs::remove_dir_all(root)?;
         Ok(())
