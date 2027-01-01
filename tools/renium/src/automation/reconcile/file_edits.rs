@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
 use super::common_state::{ChosenPart, part_of_change, scripts_placed_by, studio_store_after};
+use super::kept_out::{KeptOut, rules_of_instances};
 use super::kept_scripts::with_kept_scripts;
 use super::lost_stores::with_stores_never_had;
 use super::merge::{
@@ -590,7 +591,8 @@ pub(super) fn edits_over_studio(
         .chain(lost)
         .cloned()
         .collect::<Vec<_>>();
-    if replace && kept.is_empty() && told.is_empty() {
+    let rules = rules_of_instances(Path::new(&context.root))?;
+    if replace && kept.is_empty() && told.is_empty() && rules.is_none() {
         return Ok(None);
     }
     kept.extend(gone_with_stores(lost, files.hashes.keys(), &has_file).cloned());
@@ -641,6 +643,12 @@ pub(super) fn edits_over_studio(
             settled.insert(path.clone(), part);
         }
     }
+    let mut out = KeptOut::default();
+    if let Some(rules) = &rules {
+        let sides = [&baseline, project, aligned];
+        out = KeptOut::of(context, rules, sides, (&settled, differences))?;
+        settled.append(&mut out.stores);
+    }
     let mut both = Cow::Borrowed(project);
     let mut scripts = SettledFiles::new();
     if !settled.is_empty() {
@@ -649,7 +657,7 @@ pub(super) fn edits_over_studio(
             project,
             studio,
             changed: args.merged_from.as_deref(),
-            sends: &|path| !only_named || names(path),
+            sends: &|path| !out.scripts.contains(path) && (!only_named || names(path)),
         };
         scripts = beside.settle(&settled, [both.to_mut(), &mut baseline])?;
     }
@@ -659,7 +667,20 @@ pub(super) fn edits_over_studio(
         let store = SnapshotEntry::file(store.clone());
         both.to_mut().entries.insert(path.clone(), store);
     }
-    for path in differences.iter().filter(|path| is_source_path(path)) {
+    for path in out
+        .scripts
+        .iter()
+        .filter(|path| !scripts.contains_key(*path))
+    {
+        match baseline.entries.get(path) {
+            Some(last) => both.to_mut().entries.insert(path.clone(), last.clone()),
+            None => both.to_mut().entries.remove(path),
+        };
+        kept.push(path.clone());
+        stayed.push(path.clone());
+    }
+    let sent = (differences.iter()).filter(|path| !out.scripts.contains(*path));
+    for path in sent.filter(|path| is_source_path(path)) {
         // The removal of a script is no part of the push.
         let is_settled = scripts.contains_key(path);
         let stays = args.upsert_instances_only || args.merged_from.is_some() && !names(path);
@@ -731,7 +752,7 @@ pub(super) fn edits_over_studio(
         _ => None,
     };
     let is_named = !only_named || differences.iter().all(|path| names(path));
-    let is_plain = own.is_none() && settled.is_empty();
+    let is_plain = own.is_none() && settled.is_empty() && out.scripts.is_empty();
     let is_all = is_all && is_named && is_plain;
     // The files' edits of a store go beside what `left` says of it.
     let left_unsent = left.changed.iter().filter(|path| !is_store_path(path));

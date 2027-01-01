@@ -83,6 +83,7 @@ mod guards;
 mod held_back;
 mod identity;
 pub(crate) mod import_settle;
+mod kept_out;
 mod kept_scripts;
 mod left_stores;
 mod lost_files;

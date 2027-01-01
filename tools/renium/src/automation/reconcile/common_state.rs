@@ -2035,6 +2035,34 @@ pub(super) fn part_of_change(
     Ok(rest.iter().any(|rows| !rows.is_empty()).then_some(part))
 }
 
+/// The store `last` with what makes `now` of it, but for the instances `ids`.
+/// What stands below one of them that is new goes with it, and what holds one
+/// of them stays. `None` where these are as they were.
+pub(super) fn without_changes_of(
+    [last, now]: [&FileBytes; 2],
+    ids: &HashSet<String>,
+) -> Result<Option<FileBytes>> {
+    if ids.is_empty() || last == now {
+        return Ok(None);
+    }
+    let sides = store_sides([last, now]);
+    let mut unsent = edited_between(sides.each_ref())?;
+    unsent.retain(|id| ids.contains(id));
+    if unsent.is_empty() {
+        return Ok(None);
+    }
+    let [then, now] = [sides[0].rows()?, sides[1].rows()?];
+    let is_new = |id: &String| unsent.contains(id) && then.get(id).is_none();
+    let below = (now.at.keys())
+        .filter(|id| std::iter::successors(now.parent(id), |id| now.parent(id)).any(is_new));
+    let above = (unsent.iter())
+        .flat_map(|id| std::iter::successors(then.parent(id), |id| then.parent(id)))
+        .filter(|id| now.get(id).is_none());
+    let beside = below.chain(above).cloned().collect::<Vec<_>>();
+    unsent.extend(beside);
+    store_after(&sides[0], sides.each_ref(), &unsent, None).map(|both| Some(both.into()))
+}
+
 /// The rows of the store `document` that the push `args` chose by their ids, with
 /// what they hold where all of it goes, and those of them and of what holds them.
 pub(super) fn chosen_rows(

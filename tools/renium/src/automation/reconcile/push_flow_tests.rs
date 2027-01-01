@@ -3,6 +3,7 @@
 use super::*;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::thread;
 use tungstenite::{Message, WebSocket, protocol::Role};
 
@@ -1800,6 +1801,142 @@ fn files_remove_and_rename_an_instance_with_a_value_studio_did_not_take() -> Res
         let named = |name: &str| note.as_ref().is_some_and(|note| note.contains(name));
         assert!(!named("Storage.Part"), "renames {renames}: {note:?}");
         assert_eq!(named("Storage.Other"), renames, "{note:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn what_filters_keep_out_of_a_push_stays_the_files_work() -> Result<()> {
+    for replaces in [false, true] {
+        let mut fixture = Fixture::new()?;
+        fixture.context.experience.clone_from(&fixture.context.root);
+        let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+        let root = Path::new(&context.root);
+        let filter = |action: &str, key: &str, value: &str| json!({"action": action, "direction": "files-to-studio", key: value});
+        let project = json!({"schemaVersion": 1, "filters": [
+            filter("ignore", "name", "Guarded"), filter("ignore", "class", "ModuleScript"),
+            filter("include", "name", "Shared"),
+        ]});
+        fs::write(root.join("renium.project.jsonc"), project.to_string())?;
+        let store = PathBuf::from("instances/ReplicatedStorage.renium");
+        let empty = decode_settings_bytecode(&fs::read(root.join(&store))?)?;
+        // (id, name, class, what holds it, Reflectance)
+        let holding = |rows: &[(&str, &str, &str, usize, f64)]| {
+            let mut document = empty.clone();
+            for (id, name, class, parent, value) in rows {
+                let [id, name, class] = [id, name, class].map(|text| (*text).to_string());
+                let mut row = SettingsBytecodeInstance::new(id, name, class.clone(), Some(*parent));
+                if class == "Part" {
+                    row.properties.insert("Reflectance".into(), json!(value));
+                }
+                document.instances.push(row);
+            }
+            encode_settings_bytecode(&document)
+        };
+        let script = |name: &str| PathBuf::from(format!("src/ReplicatedStorage/{name}.luau"));
+        let write = |name: &str, text: &str| fs::write(root.join(script(name)), text);
+        let modules = [
+            ("code", "Code", "ModuleScript", 0, 0.0),
+            ("shared", "Shared", "ModuleScript", 0, 0.0),
+        ];
+        let parts = [
+            ("guarded", "Guarded", "Part", 0, 0.0),
+            ("open", "Open", "Part", 0, 0.0),
+            ("other", "Other", "Part", 0, 0.0),
+        ];
+        fs::write(
+            root.join(&store),
+            holding(&[&modules[..], &parts].concat())?,
+        )?;
+        write("Code", "return 1\n")?;
+        write("Shared", "return 1\n")?;
+        let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
+        let mut studio = capture_snapshot(root, &scopes)?;
+        remember_pushed(context, bridge, &scopes, &studio)?;
+        let edited = [
+            ("open", "Open", "Part", 0, 0.25),
+            ("new", "Guarded", "Folder", 1, 0.0),
+            ("below", "Below", "Part", 5, 0.25),
+        ];
+        let files = holding(&[&modules[..], &edited].concat())?;
+        fs::write(root.join(&store), &files)?;
+        write("Code", "return 2\n")?;
+        write("Shared", "return 2\n")?;
+        write("New", "return 2\n")?;
+        let held = Rc::new(RefCell::new(None));
+        for is_first in [true, false] {
+            replace_capture(studio.clone());
+            let told = Rc::clone(&held);
+            CAPTURES.with(|slot| {
+                let read = move |_: &BoundContext| Ok(told.borrow().clone().unwrap());
+                slot.borrow_mut().push_back(Box::new(read));
+            });
+            let sent = Rc::clone(&held);
+            MUTATION.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |_, input| {
+                    *sent.borrow_mut() = input.merged.map(|merged| merged.clone());
+                    Ok(StagedPushResult {
+                        read: HashSet::new(),
+                        generated: ProjectSnapshot::default(),
+                        summary: summary(false),
+                    })
+                }))
+            });
+            let mut args = fixture.push_args();
+            args.replace_studio = replaces;
+            let services = std::slice::from_ref(&fixture.service);
+            let answer = push_project_replacement(context, bridge, services, args)?;
+            let went = MUTATION.with(|slot| slot.borrow_mut().take().is_none());
+            assert_eq!(went, is_first, "replaces {replaces}: {answer:?}");
+            assert_eq!(answer["ok"], true, "replaces {replaces}: {answer:?}");
+            assert_eq!(answer.get("unsupportedProperties"), None, "{answer:?}");
+            assert_eq!(fs::read(root.join(&store))?, files);
+            studio = held.borrow().clone().context("the push says what goes")?;
+            let text = |name: &str| match studio.entries.get(&script(name)) {
+                Some(SnapshotEntry::File(text)) => Some(text.to_vec()),
+                _ => None,
+            };
+            assert_eq!(text("Code").unwrap(), b"return 1\n");
+            assert_eq!(text("Shared").unwrap(), b"return 2\n");
+            assert_eq!(text("New"), None);
+            let there = settings_document(studio.entries.get(&store))?;
+            let mut there = (there.instances.iter().skip(2))
+                .map(|row| {
+                    (
+                        &*row.settings_id,
+                        row.properties.get("Reflectance").cloned(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            there.sort_by_key(|(id, _)| *id);
+            let [none, some] = [0.0, 0.25].map(|value| Some(json!(value)));
+            let wanted = [
+                ("code", None),
+                ("guarded", none),
+                ("open", some),
+                ("shared", None),
+            ];
+            assert_eq!(there, wanted, "replaces {replaces}");
+            let synced = synced_files(context, bridge)?;
+            let last = decode_settings_bytecode(&synced.kept(&store).unwrap())?;
+            assert!(
+                last.instances
+                    .iter()
+                    .any(|row| row.settings_id == "guarded")
+            );
+            assert!(last.instances.iter().all(|row| row.settings_id != "new"));
+            assert!(super::file_edits::held_at_last_sync(
+                &synced,
+                &script("New"),
+                None
+            ));
+            let code = Some(&SnapshotEntry::file(b"return 1\n"));
+            assert!(super::file_edits::held_at_last_sync(
+                &synced,
+                &script("Code"),
+                code
+            ));
+        }
     }
     Ok(())
 }

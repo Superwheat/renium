@@ -7,6 +7,7 @@
 - **Film of a moment in which Studio stood still:** it is as long as what it shows. The pictures drawn right after it were spread out, so the film could come out a second too long.
 - **Time of day beside new instances in one push:** `rbx ps` no longer sends a new time of day and then says that nothing was sent because Studio changed it. It takes Lighting's two names of the time for one value again.
 - **Removing what Studio did not take whole:** when Studio had not taken a value of an instance, for example one that the project's `filters` hold back, removing or renaming that instance in the files no longer ends in "Studio changed it and the files removed it".
+- **`filters` that keep whole instances from Studio:** `rbx ps` failed with "was not deleted from Studio" or its like when the files removed, added or changed what such a filter names. It now leaves that in Studio as it is and in the files as they have it, and sends the rest.
 
 ## 0.8.2 - 2027-01-01
 
