@@ -1228,6 +1228,7 @@ fn main() {
         }
         if matches!(target_os.as_str(), "windows" | "macos") {
             tests.push(("weak", Path::new("native/tests/weak.cpp")));
+            tests.push(("film", Path::new("native/tests/film.cpp")));
             tests.push((
                 "terrain-transaction",
                 Path::new("native/tests/terrain_transaction.cpp"),

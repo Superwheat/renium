@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 
 use super::recording_audio::{AudioSource, FilmSound, OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE};
 use super::recording_event::Event;
+use super::recording_jerks::Jerks;
 use super::recording_jumps::Jumps;
 use super::recording_notes::{Notes, level_said};
 #[cfg(not(target_os = "macos"))]
@@ -215,6 +216,7 @@ struct FinishedRecording {
     filmed: bool,
     /// How often a second the picture changed while it moved.
     changes: Option<f64>,
+    uneven: Option<[f64; 2]>,
     audio: bool,
     heard: Option<sound::Recorded>,
     audio_error: Option<String>,
@@ -240,7 +242,7 @@ pub(super) type Stop = OnceLock<Instant>;
 /// Where the pictures of a recording come from.
 enum Source {
     /// The engine of a Studio without a window, which draws them for it.
-    Film(Film),
+    Film(Box<Film>),
     /// Studio's graphics card, at the size the engine draws them in.
     Tap(Box<Tap>),
     /// The window as the desktop has it, and why it is not the graphics card.
@@ -326,6 +328,34 @@ impl Changes {
 
     fn per_second(&self) -> Option<f64> {
         (self.moved >= STILL).then(|| f64::from(self.seen) / self.moved.as_secs_f64())
+    }
+}
+
+/// How far apart in the game the pictures are that the film shows at even times.
+#[derive(Default)]
+struct Spacing {
+    apart: Vec<Duration>,
+    off: usize,
+}
+
+impl Spacing {
+    fn see(&mut self, apart: Duration, shown: Duration, interval: Duration) {
+        if apart <= STILL {
+            self.apart.push(apart);
+            self.off += usize::from(apart.abs_diff(shown) > interval / 4);
+        }
+    }
+
+    /// From how many to how many milliseconds, where what moves evenly in the
+    /// game does not do so in the film.
+    fn uneven(mut self) -> Option<[f64; 2]> {
+        let count = self.apart.len();
+        if count < 30 || self.off * 10 < count {
+            return None;
+        }
+        self.apart.sort_unstable();
+        let most = count - 1;
+        Some([count / 20, most - count / 20].map(|at| self.apart[at].as_secs_f64() * 1000.0))
     }
 }
 
@@ -1280,9 +1310,11 @@ fn drive_recording(
     };
     let mut room = Vec::new();
     let mut jumps = Jumps::default();
+    let mut jerks = Jerks::start();
     let planes = picture.planes(size, &mut room);
     video.add(planes, Duration::ZERO)?;
     jumps.see(planes, size, 0);
+    jerks.see(planes, size, 0);
     let began = now_ms() as f64 / 1000.0 - started.elapsed().as_secs_f64();
     if let Some(event) = &options.event {
         event.begins(began);
@@ -1298,7 +1330,8 @@ fn drive_recording(
     // evenly. Of those that come at once after a pause, the film has as many
     // as it has time for.
     let shown = |step: u64| Duration::from_secs_f64(step as f64 / options.fps);
-    let mut last_step = 0;
+    let (mut last_step, mut last_at) = (0, Duration::ZERO);
+    let mut spacing = Spacing::default();
     let mut frames = 1usize;
     let mut resized_frames = 0usize;
     let mut ended = None;
@@ -1351,9 +1384,15 @@ fn drive_recording(
         video.add(planes, shown(step))?;
         encoding += encode_started.elapsed();
         jumps.see(planes, size, step);
+        jerks.see(planes, size, step);
         changes.see(picture, at);
         audio_track.poll(millis_u64(at), video.as_mut());
-        last_step = step;
+        spacing.see(
+            at.saturating_sub(last_at),
+            interval * (step - last_step) as u32,
+            interval,
+        );
+        (last_step, last_at) = (step, at);
         frames += 1;
         next_frame += interval;
     }
@@ -1369,7 +1408,7 @@ fn drive_recording(
     let notes = Notes {
         server_time: options.ahead.map_or(0.0, |ahead| began + ahead),
         level: options.level,
-        jumps: jumps.end(),
+        jumps: [jumps.end(), jerks.end()].concat(),
     };
     (notes.add_to(temp_path))
         .with_context(|| format!("Failed to write {}", temp_path.display()))?;
@@ -1388,6 +1427,7 @@ fn drive_recording(
         encoder,
         filmed: options.filmed,
         changes: changes.per_second(),
+        uneven: spacing.uneven(),
         heard,
         audio,
         audio_error,
@@ -1419,7 +1459,7 @@ fn record_shown(
 ) -> Result<FinishedRecording> {
     match source {
         Source::Film(film) => {
-            let film = Arc::new(Mutex::new(film));
+            let film = Arc::new(Mutex::new(*film));
             if options.audio {
                 let (ready, sound) = mpsc::sync_channel(1);
                 let _ = ready.send(Ok(Box::new(FilmSound {
@@ -1496,7 +1536,10 @@ fn first_picture(
         if !fits(pixels.0 as usize, pixels.1 as usize) {
             refuse(format!("Studio drew {}x{}", pixels.0, pixels.1))?;
         }
-        return Ok((Source::Film(film), (Picture::new(pixels, false)?, at)));
+        return Ok((
+            Source::Film(Box::new(film)),
+            (Picture::new(pixels, false)?, at),
+        ));
     }
     let tapped = Tap::start(window, fps, LIMIT).and_then(|(mut tap, mut first)| {
         let since = Instant::now();
@@ -2303,6 +2346,12 @@ fn video(active: &ActiveRecording, finished: FinishedRecording) -> Value {
             "The picture changed {changes} times a second while it moved, so the recording repeats pictures: Studio drew no more, or what moved changes no more often."
         ));
     }
+    if let Some([least, most]) = finished.uneven.map(|of| of.map(tenths)) {
+        result["uneven"] = json!(format!(
+            "The pictures are {least} to {most} ms of the game apart, and the film shows one each {} ms: what moves evenly in the game does not look so here. Studio could not draw in step with the film; a smaller --size or --fps 30 helps",
+            tenths(1000.0 / active.fps)
+        ));
+    }
     if let Some(reason) = finished.ended_early {
         result["endedEarly"] = json!(format!(
             "The recording ended after {} s: {reason}",
@@ -2574,6 +2623,7 @@ mod tests {
             encoder: "openh264",
             filmed: true,
             changes: None,
+            uneven: None,
             audio: false,
             heard: None,
             audio_error: None,
@@ -2693,6 +2743,42 @@ mod tests {
         }
         fs::remove_file(&output)?;
         Ok(())
+    }
+
+    #[test]
+    fn a_film_tells_when_its_pictures_are_not_equally_far_apart_in_the_game() {
+        let interval = Duration::from_secs_f64(1.0 / 60.0);
+        let told = |apart: &dyn Fn(u64) -> u64| {
+            let (mut spacing, mut at, mut last) = (Spacing::default(), 0, 0);
+            for picture in 0..200 {
+                let apart = apart(picture);
+                at += apart;
+                let step = (at as f64 * 60.0 / 1000.0).round() as u32;
+                let shown = interval * (step - last);
+                spacing.see(Duration::from_millis(apart), shown, interval);
+                last = step;
+            }
+            spacing.uneven()
+        };
+        assert_eq!(told(&|picture| 16 + u64::from(picture % 3 != 0)), None);
+        assert_eq!(told(&|picture| 33 + u64::from(picture % 3 == 0)), None);
+        assert_eq!(told(&|picture| if picture == 90 { 300 } else { 17 }), None);
+        assert_eq!(
+            told(&|picture| if picture % 2 == 0 { 10 } else { 23 }),
+            Some([10.0, 23.0])
+        );
+        assert_eq!(told(&|_| 22), Some([22.0, 22.0]));
+    }
+
+    #[test]
+    fn the_game_draws_in_step_with_a_film() {
+        #[cfg(any(windows, target_os = "macos"))]
+        assert!(
+            crate::tests::support::native_test("renium-film-test")
+                .status()
+                .unwrap()
+                .success()
+        );
     }
 
     #[test]
