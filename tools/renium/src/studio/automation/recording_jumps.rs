@@ -30,6 +30,8 @@ const SHORT: u64 = 6;
 /// How many blocks a glitch covers at least, or where it is strong.
 const SMALLEST: usize = 8;
 const STRONG: (usize, f32) = (4, 25.0);
+/// And how many where it is no matter what changes beside it.
+const LARGE: usize = BLOCKS / 10;
 /// How much changes beside something that moves, as a share of what it does.
 const PASSES: f32 = 0.2;
 /// How many blocks a side the areas have that are seen as a whole.
@@ -58,6 +60,13 @@ pub(super) enum Kind {
     /// At once like what is around it, or no longer so.
     Goes,
     Comes,
+    /// Goes back for a moment and on again, turns round at once, or stands and
+    /// goes by turns, until this one.
+    Back(u32),
+    Round(u32),
+    Steps(u32),
+    /// Many things that stood go off together.
+    Starts,
 }
 
 /// How bright a part is, its two colors, and how much it has of edges.
@@ -753,11 +762,6 @@ impl Jumps {
             return None;
         }
 
-        let moves = |pictures| moves(this, (before, after), (&blocks, strength), pictures);
-        if moves(1) {
-            return None;
-        }
-
         let motion = if is_thick(&blocks) {
             0.5 * mean(&blocks, usual)
         } else {
@@ -770,8 +774,13 @@ impl Jumps {
         let (_, back) = (after.iter().enumerate())
             .take_while(|(_, next)| next.step - this.step <= SHORT)
             .find(|(index, next)| alike(next, last, index + 2))?;
-        // A view that turns may stand still in every second picture.
-        (!moves(2)).then(|| (blocks, weight, Kind::Shows(back.frame - this.frame)))
+        // What goes back at once over so much of the picture is nothing that
+        // moves past, though its edges change with it then. And a view that
+        // turns may stand still in every second picture.
+        let flashes = blocks.len() >= LARGE && is_thick(&blocks) && back.frame == after[0].frame;
+        let moves = |pictures| moves(this, (before, after), (&blocks, strength), pictures);
+        let passes = !flashes && (moves(1) || moves(2));
+        (!passes).then(|| (blocks, weight, Kind::Shows(back.frame - this.frame)))
     }
 
     fn add(&mut self, at: usize, blocks: &[usize], weight: f32, kind: Kind, elsewhere: u32) {
@@ -826,6 +835,19 @@ pub(super) fn worst(jumps: &[Jump], page: usize) -> (Vec<&Jump>, usize) {
 }
 
 impl Jump {
+    pub(super) fn new(frame: u32, kind: Kind, area: [f32; 4], weight: f32) -> Self {
+        Self {
+            frame,
+            kind,
+            area,
+            weight,
+            elsewhere: 0,
+            again: 0,
+            last: frame,
+            back: 0,
+        }
+    }
+
     /// Its area in a picture of this size, as `--crop` takes it.
     pub(super) fn region(&self, (width, height): (usize, usize)) -> [usize; 4] {
         let [left, top, wide, high] = self.area;
@@ -873,6 +895,18 @@ impl Jump {
             Kind::Stays => "changes all at once and stays so".to_string(),
             Kind::Goes => "something is gone all at once".to_string(),
             Kind::Comes => "something is there all at once".to_string(),
+            Kind::Back(until) => format!(
+                "what moves jerks back and goes on, until {:.2} s",
+                at(until)
+            ),
+            Kind::Round(until) => {
+                format!("what moves turns round at once, until {:.2} s", at(until))
+            }
+            Kind::Steps(until) => format!(
+                "what moves stands and goes by turns until {:.2} s",
+                at(until)
+            ),
+            Kind::Starts => "many things that stood start in the same frame".to_string(),
         };
         let elsewhere = match self.elsewhere {
             0 => String::new(),
@@ -994,6 +1028,21 @@ mod tests {
             all
         });
         assert_eq!(sparks, [(20, Kind::Shows(1))]);
+    }
+
+    #[test]
+    fn a_large_flash_is_found_also_amid_smoke_that_never_rests() {
+        let found = film(40, 0, |picture| {
+            let smoke = 100 + 11 * (picture % 8).abs_diff(4) as u8;
+            let flash = if picture == 20 { 150 } else { 130 };
+            let rolls = 20 * picture.saturating_sub(20) as usize;
+            vec![
+                ([100, 60, 500, 290], smoke),
+                ([190, 130, 300, 160], flash),
+                ([100, 350 - rolls.min(290), 500, rolls.min(290)], 70),
+            ]
+        });
+        assert!(found.contains(&(20, Kind::Shows(1))), "{found:?}");
     }
 
     #[test]

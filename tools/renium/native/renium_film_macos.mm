@@ -63,6 +63,7 @@ struct Film : std::enable_shared_from_this<Film> {
     std::size_t bytes = 0;
     pid_t host = 0;
     std::int64_t interval = 0, next = 0;
+    FilmPace pace;
     std::uint64_t sent = 0;
     bool busy[kFilmSlots]{};
     CAMetalLayer* layer = nil;
@@ -73,6 +74,7 @@ struct Film : std::enable_shared_from_this<Film> {
     // What Studio draws the view into and has not handed over yet.
     id<CAMetalDrawable> drawn = nil;
 
+    explicit Film(double fps) : interval(static_cast<std::int64_t>(1e9 / fps)), pace(1e9, fps) {}
     ~Film() {
         [drawn release];
         [memory release];
@@ -214,8 +216,24 @@ void Keep(CAMetalLayer* layer, id<CAMetalDrawable> room) {
     }
 }
 
+void WaitUntil(std::int64_t due) {
+    // The system may wake it a little late.
+    constexpr std::int64_t kEarly = 1'000'000;
+    for (std::int64_t left; (left = due - Now()) > 0;) {
+        const timespec sleep{0, static_cast<long>(left - kEarly)};
+        if (left > kEarly) nanosleep(&sleep, nullptr);
+    }
+}
+
 // The commands that draw the view and hand it over, before they start.
 void See(id<MTLCommandBuffer> commands) {
+    std::int64_t due = 0;
+    {
+        std::lock_guard lock(filmMutex);
+        for (const auto& film : films)
+            if (film->drawn && !film->whole && film->Running()) due = film->pace.Due(Now());
+    }
+    WaitUntil(due);
     std::lock_guard lock(filmMutex);
     for (const auto& film : films) {
         const auto shown = std::exchange(film->drawn, nil);
@@ -308,12 +326,11 @@ void ReniumFilm(const std::string& name, double fps, int host, bool whole) {
             wanted = opened != nil || !films.empty();
             return;
         }
-        auto next = std::make_shared<Film>();
+        auto next = std::make_shared<Film>(fps);
         next->name = name;
         next->whole = whole;
         next->header = Room(name, next->bytes);
         next->host = host;
-        next->interval = static_cast<std::int64_t>(1e9 / fps);
         if (next->header->version != kFilmVersion || next->header->slots > kFilmSlots
             || kFilmPictures + next->header->slots * next->header->slot_bytes > next->bytes)
             throw std::runtime_error("This Studio still runs the recorder of another Renium: restart Studio");
