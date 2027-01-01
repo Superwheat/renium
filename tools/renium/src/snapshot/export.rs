@@ -1199,14 +1199,15 @@ impl ExportProjectStage {
 
     /// Has the stores that say what the files did name what Studio moved, or
     /// gives back with a lost store, by its place in the stores `pulled`.
-    /// Answers those that changes, and which of those that are not pulled have
-    /// work that Studio does not.
+    /// Answers those that changes, which of those that are not pulled have
+    /// work that Studio does not, and what Studio holds of the pulled ones.
     fn stage_moved_reference_updates(
         &mut self,
         project_root: &Path,
         pulled: &PulledStores<'_>,
-    ) -> Result<[Vec<PathBuf>; 2]> {
+    ) -> Result<([Vec<PathBuf>; 2], StudioOverrides)> {
         let mut updated = BTreeSet::new();
+        let mut studio = StudioOverrides::default();
         let mut unsynced = Vec::new();
         let mut seen_store_sets = HashSet::new();
         for current_source_root in self.source_roots(project_root)? {
@@ -1285,6 +1286,10 @@ impl ExportProjectStage {
                 if let Some(parent) = staged_path.parent() {
                     fs::create_dir_all(parent)?;
                 }
+                if staged_path.is_file() {
+                    let held = SnapshotEntry::file(fs::read(&staged_path)?);
+                    studio.insert(relative.clone(), Some(held));
+                }
                 write_bytes_if_changed(&staged_path, &encode_settings_bytecode(&document)?)?;
                 updated.insert(relative.clone());
                 if !synced && !from_studio && !pulled.kept.contains(&relative) {
@@ -1294,7 +1299,7 @@ impl ExportProjectStage {
             }
         }
         normalize_owned_paths(&mut self.publish_paths);
-        Ok([updated.into_iter().collect(), unsynced])
+        Ok(([updated.into_iter().collect(), unsynced], studio))
     }
 
     /// The stores the pull writes or leaves alike that the files had otherwise,
@@ -1599,7 +1604,7 @@ impl ExportProjectStage {
             mut gone,
             own,
             both,
-            held,
+            mut held,
             back,
             merged,
             unlike,
@@ -1641,8 +1646,10 @@ impl ExportProjectStage {
                 merged: &merged,
                 beside,
             };
-            let [repaired, mut unsynced] =
+            let ([repaired, mut unsynced], mut studio) =
                 self.stage_moved_reference_updates(project_root, &stores)?;
+            studio.retain(|path, _| !held.contains_key(path));
+            held.extend(studio);
             refresh_publish_hashes(project_root, &mut current, &repaired)?;
             refresh_publish_hashes(&self.project_root, &mut staged, &repaired)?;
             left.retain(|path| !repaired.contains(path));

@@ -9786,6 +9786,9 @@ fn a_reference_of_the_files_alone_follows_a_rename_in_studio() -> Result<()> {
                 "refer",
                 json!({"_type": "Ref", "pathSegments": path, "pathOrdinals": [1, 1, 1]}),
             )?;
+            day.edit_row(json!({
+                "op": "set", "service": "ServerStorage", "path": "side", "attrs": {"K": "k"},
+            }))?;
         } else {
             let store = day.root.join(&day.scopes["ServerStorage"][0]);
             let with = fs::read(&store)?;
@@ -9810,6 +9813,12 @@ fn a_reference_of_the_files_alone_follows_a_rename_in_studio() -> Result<()> {
             ["ReplicatedStorage", "Named", "Thing"],
             "{set}, {command}"
         );
+        if set {
+            day.run_next("ps")?;
+            let nodes = &day.studio.borrow().nodes;
+            assert_eq!(nodes["refer"].value.as_deref(), Some("thing"), "{command}");
+            assert_eq!(nodes["side"].attributes.len(), 1, "{command}");
+        }
     }
     Ok(())
 }
