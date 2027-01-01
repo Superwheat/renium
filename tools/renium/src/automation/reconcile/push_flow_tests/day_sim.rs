@@ -22,6 +22,8 @@ use super::*;
 use crate::editor::types::{BulkColumnKind, BulkPropertyValues, EditorBulkPropertyPatch};
 use crate::tests::support::{SimRng as Rng, run_seeds_and, told};
 
+mod panel_switches;
+
 type Marks = BTreeMap<String, usize>;
 
 thread_local! {
@@ -504,6 +506,8 @@ fn sent_node(document: &SettingsBytecode, row: usize, service: &str, told: Optio
         let shape = crate::settings::held::resolve(shape);
         String::from_utf8(base64::decode(shape.get("base64")?.as_str()?).ok()?).ok()
     });
+    let context = instance.properties.get("RunContext");
+    let context = context.and_then(|value| value.get("name")?.as_str());
     let value = instance.properties.get("Value").and_then(|value| {
         let leads_out = |value: &&Value| {
             let path = value.get("pathSegments");
@@ -528,7 +532,7 @@ fn sent_node(document: &SettingsBytecode, row: usize, service: &str, told: Optio
         name: instance.name.clone(),
         class: instance.class_name.clone(),
         parent: None,
-        value: shape.or(value),
+        value: shape.or(value).or(context.map(str::to_string)),
         attributes: (instance.attributes.iter())
             .map(|(key, value)| (key.clone(), text(value).unwrap_or("?").to_string()))
             .collect(),
@@ -573,6 +577,9 @@ fn take_patches(studio: &mut Tree, patches: &[EditorBulkPropertyPatch]) -> Resul
                 match column.kind {
                     BulkColumnKind::Property if name == "Value" => {
                         node.value = text(value).map(str::to_string);
+                    }
+                    BulkColumnKind::Property if name == "RunContext" => {
+                        node.value = value["name"].as_str().map(str::to_string);
                     }
                     BulkColumnKind::Attribute => match text(value) {
                         Some(value) => drop(node.attributes.insert(name, value.into())),

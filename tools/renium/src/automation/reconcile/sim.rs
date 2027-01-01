@@ -36,6 +36,10 @@ pub(super) fn valued(class: &str, value: &str) -> (&'static str, Value) {
             "MeshData2",
             json!({"_type": "SharedString", "base64": base64::encode(value)}),
         ),
+        "Script" => (
+            "RunContext",
+            crate::editor::paths::editor_run_context_value(value),
+        ),
         _ => ("Value", json!(value)),
     }
 }
@@ -312,7 +316,7 @@ impl Tree {
     /// Reads a snapshot back into the model, refusing one that is not a
     /// well-formed project: an identity twice, a script without its file, a
     /// script file no script owns.
-    fn read(snapshot: &ProjectSnapshot) -> Result<Tree, String> {
+    pub(super) fn read(snapshot: &ProjectSnapshot) -> Result<Tree, String> {
         let mut tree = Tree::default();
         let mut owned = HashSet::new();
         let stores = snapshot.entries.keys().filter(|path| {

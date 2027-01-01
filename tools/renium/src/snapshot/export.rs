@@ -1954,7 +1954,7 @@ impl ExportProjectStage {
             (staged.iter())
                 .filter(|(path, state)| publish_digest(Some(state)) != last.digest(path))
                 .map(|(path, _)| path),
-            &last,
+            (&last).into(),
             [&files, &studio],
         )?;
         let sourcemap = Path::new("sourcemap.json");

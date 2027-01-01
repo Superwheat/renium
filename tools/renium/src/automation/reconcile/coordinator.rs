@@ -1,4 +1,5 @@
 use super::common_state::PlacesTaken;
+use super::held_back::{LastHeld, Sides};
 use super::lost_stores::with_stores_never_had;
 use super::unlike_rows::{ids_under, with_ids};
 use super::*;
@@ -121,9 +122,55 @@ type ComparedCapture = (
 struct HeldAtStart {
     switches: HeldBack,
     last: SyncedFiles,
+    /// What that had at the paths of a push, whose record removes the copies.
+    sent: PathMap<FileBytes>,
     there: ProjectSnapshot,
     /// The same as the stores tell it, where they alone do.
     in_stores: Option<HeldAtPull>,
+}
+
+impl HeldAtStart {
+    fn last(&self) -> LastHeld<'_> {
+        LastHeld::beside(&self.last, &self.sent)
+    }
+
+    /// Takes what the last sync had at `paths` before a push of these.
+    fn take_before_push(&mut self, paths: &HashSet<PathBuf>) {
+        for path in paths {
+            if let Some(bytes) = self.last.kept(path) {
+                self.sent.insert(path.clone(), bytes);
+            }
+        }
+    }
+
+    /// What the files get of the store at `path` that a push wrote as it `is`
+    /// in Studio now: what that made beside what was `sent` goes into what the
+    /// `files` have, which are without what the switches hold back.
+    fn without_it(
+        &self,
+        root: &Path,
+        path: &PathBuf,
+        [sent, files]: [&ProjectSnapshot; 2],
+        is: &SnapshotEntry,
+    ) -> Result<SnapshotEntry> {
+        let [sent, files] = [sent, files].map(|side| side.entries.get(path));
+        if !is_store_path(path) || sent == files {
+            return Ok(is.clone());
+        }
+        if let Some(files) = edited_in_studio([sent, Some(is), files])? {
+            return Ok(files);
+        }
+        let bytes = |entry: Option<&SnapshotEntry>| match entry {
+            Some(SnapshotEntry::File(bytes)) => Some(bytes.clone()),
+            _ => None,
+        };
+        let sides: Sides<'_> = [&|_| Ok(bytes(files)), &|_| Ok(bytes(Some(is)))];
+        let paths = std::iter::once(path);
+        let stood = (self.switches).stand_in(root, paths, self.last(), sides)?;
+        Ok(stood
+            .at(path)
+            .map_or_else(|| is.clone(), SnapshotEntry::File))
+    }
 }
 
 impl ReconcileCapture {
@@ -725,12 +772,14 @@ fn compared_capture(
             let mut there = capture.studio.clone();
             let staged = (&*capture.stage.project_root, capture.stage.publish_paths());
             let sides = (&capture.editor, &mut capture.studio);
-            let (is_held, in_stores) = switches.stand_in_capture((root, staged), &last, sides)?;
+            let (is_held, in_stores) =
+                switches.stand_in_capture((root, staged), (&last).into(), sides)?;
             if is_held {
                 in_another_order(root, &setup.key, (&capture.editor, &mut there))?;
                 capture.held_back = Some(HeldAtStart {
                     switches,
                     last,
+                    sent: PathMap::new(),
                     there,
                     in_stores,
                 });
@@ -2438,7 +2487,7 @@ impl Coordinator {
             loaded_baseline,
             link_enforcement,
             publish_paths,
-            held_back,
+            mut held_back,
         } = capture;
         let keep_known = |known: Option<(Value, HeldAtPull)>,
                           sent: &HeldEntries,
@@ -2603,6 +2652,9 @@ impl Coordinator {
         let keeps_ids = |path: &Path, merged: &ProjectSnapshot| {
             super::unlike_rows::keeps_ids(editor.entries.get(path), merged.entries.get(path))
         };
+        if let Some(held) = &mut held_back {
+            held.take_before_push(&changes.studio);
+        }
         // An instance is sent with all its values: those Studio's switches hold
         // back go there as Studio has them.
         let mut whole = None;
@@ -2727,7 +2779,15 @@ impl Coordinator {
             if !generated_paths.is_empty() {
                 apply_snapshot_paths(&stage.project_root, &generated_paths, &generated)?;
                 for (path, entry) in generated.entries {
-                    merged.entries.insert(path.clone(), entry);
+                    let for_files = match (&held_back, &mut whole) {
+                        (Some(held), Some((sent, _))) => {
+                            let files = held.without_it(root, &path, [&*sent, &merged], &entry)?;
+                            sent.entries.insert(path.clone(), entry);
+                            files
+                        }
+                        _ => entry,
+                    };
+                    merged.entries.insert(path.clone(), for_files);
                     changes.studio.insert(path);
                 }
             }
@@ -2790,7 +2850,7 @@ impl Coordinator {
                         captured_stage.publish_paths(),
                     );
                     let sides = (&merged, &mut captured);
-                    (held.switches).stand_in_capture((root, staged), &held.last, sides)?;
+                    (held.switches).stand_in_capture((root, staged), held.last(), sides)?;
                 }
                 overlay_snapshot_paths(&mut readback, &merged, &synced);
                 let read = within(&synced);
