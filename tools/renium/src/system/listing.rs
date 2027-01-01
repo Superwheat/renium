@@ -253,7 +253,7 @@ impl ListedOnce {
 impl Drop for ListedOnce {
     fn drop(&mut self) {
         match self.around {
-            Around::Nothing => stop_holding(),
+            Around::Nothing => HELD.set(None),
             Around::Over => stop_listing(),
             Around::Another => {}
         }
@@ -261,13 +261,8 @@ impl Drop for ListedOnce {
 }
 
 /// Each listing reads the folders again from here on: this thread is about to
-/// change files, or looks for what others changed.
-pub(crate) fn stop_holding() {
-    HELD.set(None);
-}
-
-/// `stop_holding` for a push, which changes none of the files that `said_once`
-/// is about.
+/// change files, or looks for what others changed. What `said_once` read
+/// stays until `list_again`, which changing a project file takes.
 pub(crate) fn stop_listing() {
     HELD.with_borrow_mut(|held| {
         if let Some(held) = held {
