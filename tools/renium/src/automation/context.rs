@@ -1643,6 +1643,12 @@ mod tests {
     fn a_studio_in_wine_is_found_by_the_name_its_plugin_tells() {
         use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
 
+        // What it says of this process, the Studios of other tests would show.
+        let name =
+            "automation::context::tests::a_studio_in_wine_is_found_by_the_name_its_plugin_tells";
+        if !crate::tests::support::runs_in_its_own_process(name) {
+            return;
+        }
         let bridge = fixture();
         let _studios = [("one", 555), ("two", 556)]
             .map(|(runtime, place)| connect(&bridge, 0, edit_info(runtime, place)));
