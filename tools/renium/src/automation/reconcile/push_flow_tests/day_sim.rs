@@ -1404,6 +1404,7 @@ impl<'a> Day<'a> {
         let (sent, tracker) = (self.sent.clone(), self.tracker.clone());
         let proved = !self.counter.is_multiple_of(4);
         let receipts = self.counter.is_multiple_of(2);
+        let releases = !self.counter.is_multiple_of(3);
         MUTATION.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move |_, mut input| {
                 sent.set(true);
@@ -1427,6 +1428,7 @@ impl<'a> Day<'a> {
                     }
                 }
                 let mut summary = summary(false);
+                let ends = releases && not_taken.is_empty();
                 summary.insert("protectedWrites".into(), not_taken.into());
                 crate::editor::sync::take_unretained_writes(&mut summary, true)?;
                 summary.remove("protectedWrites");
@@ -1437,6 +1439,13 @@ impl<'a> Day<'a> {
                 if proves {
                     let version = tracker.lock_recover().studio.len();
                     summary.insert("verifiedPushProof".into(), json!({"version": version}));
+                }
+                let release = input.args.inline_release_tracking.as_ref();
+                if let Some(mut release) = release.filter(|_| ends).cloned() {
+                    let proof = summary.get("verifiedPushProof").cloned();
+                    release["retainPushProof"] = proof.unwrap_or_default();
+                    let told = tracker_reply(&tracker.lock_recover(), &release, "push-fixture");
+                    summary.insert("_inlineReleaseResult".into(), told);
                 }
                 if receipts {
                     let studio = studio.borrow();

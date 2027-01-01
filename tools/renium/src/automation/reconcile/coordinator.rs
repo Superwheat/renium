@@ -2163,9 +2163,10 @@ pub(super) fn build_reconcile_push_plan(
         &ProjectSnapshot,
     ),
     changes: &mut MergeChanges,
-    (link_enforcement, bulk_stores): (
+    (link_enforcement, bulk_stores, takes_as_held): (
         Option<&crate::project::package_links::LinkEnforcement>,
         &super::push_flow::BulkStores,
+        bool,
     ),
     side_prepared: &mut HashMap<PathBuf, PreparedEditorSettingsChange>,
     args: &mut PushEditorChangesArgs,
@@ -2179,7 +2180,7 @@ pub(super) fn build_reconcile_push_plan(
     let stores_read =
         match super::push_flow::stores_read_of(ro_untouched, &changes.studio, merged, studio) {
             StoresRead::ChangedOfBoth
-                if crate::editor::sync::project_pushes_stores_as_held(args)? =>
+                if takes_as_held || crate::editor::sync::project_pushes_stores_as_held(args)? =>
             {
                 StoresRead::ChangedOfBoth
             }
@@ -3025,7 +3026,7 @@ impl Coordinator {
                 whole.as_ref().map_or(&merged, |(sent, _)| sent),
             ),
             &mut changes,
-            (link_enforcement.as_ref(), &bulk_stores),
+            (link_enforcement.as_ref(), &bulk_stores, false),
             &mut side_prepared,
             &mut args,
             Some(&studio_guard),

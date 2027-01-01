@@ -202,6 +202,11 @@ impl Drop for StudioTrackingGuardRelease<'_> {
     }
 }
 
+/// What tells Studio that the files have its changes of `services` up to `guard`.
+pub(crate) fn acknowledgment(services: &[String], guard: &StudioChangeGuard) -> Value {
+    json!({"services": services, "ackSeq": guard.change_seq, "runtimeId": guard.runtime_id})
+}
+
 pub(crate) fn acknowledge_verified_push(
     bridge: &BridgeServer,
     services: &[String],
@@ -212,7 +217,7 @@ pub(crate) fn acknowledge_verified_push(
         bridge,
         guard,
         tracking_release,
-        json!({"services": services, "ackSeq": guard.change_seq, "runtimeId": guard.runtime_id}),
+        acknowledgment(services, guard),
     )
 }
 
