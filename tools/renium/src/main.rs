@@ -1627,6 +1627,10 @@ fn is_agent_launcher() -> bool {
 }
 
 fn checks_agent_instructions(command: &Commands) -> bool {
+    // It runs in throwaway copies of a project too, whose guides nobody reads.
+    if matches!(command, Commands::Test(test) if test.offline.is_some()) {
+        return false;
+    }
     !matches!(
         command,
         Commands::Init(_)
