@@ -3381,6 +3381,7 @@ fn explain_filter_candidate(
             ("glob", rule.glob.as_ref()),
             ("name", rule.name.as_ref()),
             ("class", rule.class.as_ref()),
+            ("isA", rule.is_a.as_ref()),
             ("tag", rule.tag.as_ref()),
             ("attribute", rule.attribute.as_ref()),
             ("property", rule.property.as_ref()),
@@ -5125,6 +5126,7 @@ fn filter_matches(
     Ok(rule.glob.is_some()
         || rule.name.is_some()
         || rule.class.is_some()
+        || rule.is_a.is_some()
         || rule.tag.is_some()
         || rule.attribute.is_some()
         || rule.property.is_some()
@@ -7865,6 +7867,63 @@ mod tests {
             )
             .unwrap()
         );
+    }
+
+    #[test]
+    fn a_filter_can_name_a_class_with_all_that_inherit_from_it() {
+        let (tags, names) = (BTreeSet::new(), BTreeSet::new());
+        let rule: FilterRule =
+            serde_json::from_value(json!({"action": "ignore", "isA": "BasePart"})).unwrap();
+        for (class, left_out) in [("Part", true), ("MeshPart", true), ("Model", false)] {
+            let candidate = FilterCandidate {
+                id: "editor:1",
+                path: "Workspace/It",
+                name: "It",
+                class,
+                tags: &tags,
+                attributes: &names,
+                properties: &names,
+            };
+            let rules = std::slice::from_ref(&rule);
+            for direction in [FilterDirection::FilesToStudio, FilterDirection::StudioToFiles] {
+                let goes = filter_allows_scope(rules, direction, &candidate, FilterScope::Any);
+                assert_eq!(goes.unwrap(), !left_out, "{class}");
+            }
+        }
+        let root = crate::tests::support::temp_dir("filter-is-a");
+        fs::write(
+            root.join("renium.project.jsonc"),
+            r#"{"schemaVersion": 1, "filters": [{"action": "ignore", "isA": "BasePart"}]}"#,
+        )
+        .unwrap();
+        let loaded = load_project(Some(&root), None).unwrap();
+        validation::validate_project(&loaded).unwrap();
+    }
+
+    /// Each kind of project file can say which published places it is for, and
+    /// what the one of Renium says goes before the Rojo project it goes by.
+    #[test]
+    fn a_project_goes_only_into_the_places_it_names() -> Result<()> {
+        let root = crate::tests::support::temp_dir("places-named");
+        let tree = json!({"$className": "DataModel"});
+        let rojo = json!({"name": "a", "tree": tree, "servePlaceIds": [1, 2], "blockedPlaceIds": [2]});
+        fs::write(root.join("default.project.json"), rojo.to_string())?;
+        let refused = |own: Value| {
+            fs::write(root.join("renium.project.jsonc"), own.to_string())?;
+            let project = load_project(Some(&root), None)?.project;
+            Ok::<_, anyhow::Error>([0, 1, 2, 3].map(|id| project.refuses_place(id).is_some()))
+        };
+        let goes_by = |more: Value| {
+            let mut own = json!({"schemaVersion": 1, "rojoProject": "default.project.json"});
+            own.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            own
+        };
+        assert_eq!(refused(goes_by(json!({})))?, [false, false, true, true]);
+        let own = json!({"servePlaceIds": [3], "blockedPlaceIds": [1]});
+        assert_eq!(refused(goes_by(own))?, [false, true, true, false]);
+        let alone = json!({"schemaVersion": 1, "blockedPlaceIds": [3]});
+        assert_eq!(refused(alone)?, [false, false, false, true]);
+        Ok(())
     }
 
     #[test]

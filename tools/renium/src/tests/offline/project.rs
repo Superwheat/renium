@@ -1715,6 +1715,48 @@ fn a_package_comes_with_its_models_texts_and_tags() {
     assert_eq!(told("plain", "Source")["props"]["Source"], "return 2\n");
 }
 
+/// Packages go over nothing that Wally did not put there, and its install
+/// empties no folder that holds something else.
+#[test]
+fn packages_replace_nothing_of_the_project() {
+    let fx = empty_folder("wally-own");
+    fx.json(&["init", &fx.path("")]).ok();
+    let manifest = "[package]\nname = \"a/b\"\nversion = \"0.1.0\"\nregistry = \"r\"\nrealm = \"shared\"\n";
+    let own = "src/ReplicatedStorage/Packages/Mine.luau";
+    write_files(
+        &fx,
+        &[
+            ("wally.toml", manifest),
+            ("Packages/_Index/a_kit@1.0.0/kit/init.luau", "return 1\n"),
+            (own, "return 'mine'\n"),
+        ],
+    );
+    let root = fx.path("");
+    let import = ["wally", "--project-root", &root, "--skip-install"];
+    let refused = fx.json(&import).err();
+    assert!(refused.contains("Mine"), "{refused}");
+    assert!(refused.contains("--target-name"), "{refused}");
+    assert_eq!(fs::read_to_string(fx.path(own)).unwrap(), "return 'mine'\n");
+    fs::remove_file(fx.path(own)).unwrap();
+    fx.json(&import).ok();
+
+    write_files(
+        &fx,
+        &[
+            ("Packages/Notes.luau", "return 'mine'\n"),
+            (
+                "renium.project.jsonc",
+                r#"{"schemaVersion": 1, "mounts": [{"source": "Packages", "target": "ReplicatedStorage.Packages"}]}"#,
+            ),
+        ],
+    );
+    let refused = fx
+        .json(&["wally", "--project-root", &root, "--wally-path", "no-such-wally"])
+        .err();
+    assert!(refused.contains("Notes"), "{refused}");
+    assert!(fx.exists("Packages/Notes.luau"));
+}
+
 /// The sourcemap of every project in the repository stays out of Git.
 #[test]
 fn vci_leaves_the_sourcemaps_of_all_projects_out_of_git() {

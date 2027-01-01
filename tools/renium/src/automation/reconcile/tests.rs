@@ -1151,6 +1151,7 @@ fn retention_checks_distinguish_editor_state_and_authored_attributes() {
         ("GuiObject", "AbsoluteSize"),
         ("Sound", "TimeLength"),
         ("ScrollingFrame", "CanvasPosition"),
+        ("Part", "CollisionGroupId"),
     ] {
         let instance = SettingsBytecodeInstance::new("id".into(), class.into(), class.into(), None);
         let values = |value| Map::from_iter([(name.to_string(), json!(value))]);

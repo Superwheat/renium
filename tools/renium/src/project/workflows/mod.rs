@@ -4909,6 +4909,24 @@ mod tests {
         assert!(docs("readme").starts_with("# Renium CLI"));
         assert!(docs("RENIUM.md").contains("# Renium for agents"));
         assert!(docs("sync").starts_with("# Sync"));
+        let rojo = docs("rojo");
+        for told in [
+            "| `rojo serve",
+            "| `rojo build",
+            "| `rojo sourcemap",
+            "| `rojo syncback",
+            "| `rojo upload",
+            "| `rojo init",
+            "| `rojo fmt-project",
+            "| `rojo plugin install",
+            "rokit.toml",
+            "aftman.toml",
+            "wally install",
+            "GitHub Actions",
+            "VS Code",
+        ] {
+            assert!(rojo.contains(told), "{told}");
+        }
         let mut wrong = Vec::new();
         for (topic, command, section) in [
             ("live sync", "rbx lon: ", "## Live Sync"),
