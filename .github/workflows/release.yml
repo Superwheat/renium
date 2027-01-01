@@ -223,6 +223,10 @@ jobs:
           }
           $binaryDir = "tools/renium/target/$target/release"
           "RENIUM_BINARY_DIR=$binaryDir" >> $env:GITHUB_ENV
+          switch -Wildcard ($target) {
+            "*-windows-msvc" { & tools/renium/tests/program-needs.ps1 -Program "$binaryDir/renium.exe" }
+            "*-linux-gnu" { & tools/renium/tests/program-needs.ps1 -Program "$binaryDir/renium" }
+          }
 
       - name: Package CLI
         shell: pwsh
