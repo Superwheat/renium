@@ -813,7 +813,7 @@ pub(crate) fn lost_stores_moved_in(
     followed: &[Followed],
 ) -> Vec<PathBuf> {
     let (root, source) = (Path::new(&context.root), Path::new(&context.source));
-    if (followed.iter()).any(|moved| moved.stores[0] != moved.stores[1]) {
+    if followed.is_empty() || (followed.iter()).any(|moved| moved.stores[0] != moved.stores[1]) {
         return Vec::new();
     }
     let had = |store: &Path| synced.hashes.contains_key(store);
