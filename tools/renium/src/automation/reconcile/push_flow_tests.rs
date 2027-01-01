@@ -5480,43 +5480,34 @@ fn a_push_sends_that_files_went_after_the_folder_of_their_name() -> Result<()> {
     ];
     let script = ("A", "ModuleScript", None);
     let of = |class, attribute| ("T.x", class, attribute);
-    let inits = [
-        ("init.luau", "ModuleScript"),
-        ("init.server.luau", "Script"),
-    ];
     let left = [
         script,
         of("ModuleScript", Some(1)),
         of("LocalScript", Some(1)),
         of("StringValue", Some(1)),
     ];
-    for (shape, (init, class)) in RojoPair::SHAPES
-        .iter()
-        .flat_map(|it| inits.map(|init| (*it, init)))
-    {
-        let all = [&[script, ("T.x/init", class, None)], &left[1..]].concat();
+    let all = [&[script, ("T.x/init", "ModuleScript", None)], &left[1..]].concat();
+    for shape in RojoPair::SHAPES {
         let pair = RojoPair::new(shape)?;
         fs::write(pair.file("A.luau"), text)?;
+        fs::write(pair.file("A.meta.json"), "{}")?;
         let (sent, answer) = pair.push([&[script]; 2], false)?;
-        assert_eq!(sent, [""; 0], "{shape:?} {init} {answer:?}");
+        assert_eq!(sent, [""; 0], "{shape:?} {answer:?}");
         for (file, text) in beside {
             fs::write(pair.file(file), text)?;
         }
         fs::create_dir(pair.file("T.x"))?;
-        fs::write(pair.file("T.x").join(init), text)?;
+        fs::write(pair.file("T.x").join("init.luau"), text)?;
         let (sent, answer) = pair.push([&[script], &all], false)?;
-        assert_eq!(sent.len(), 4, "{shape:?} {init} {answer:?}");
+        assert_eq!(sent.len(), 4, "{shape:?} {answer:?}");
         fs::remove_dir_all(pair.file("T.x"))?;
         let (sent, answer) = pair.push([&all, &left], false)?;
-        assert_eq!(sent, ["deleteInstances T.x"], "{shape:?} {init} {answer:?}");
+        assert_eq!(sent, ["deleteInstances T.x"], "{shape:?} {answer:?}");
         for (file, _) in beside {
             fs::remove_file(pair.file(file))?;
         }
         let (sent, answer) = pair.push([&left, &[script]], false)?;
-        assert_eq!(
-            sent, ["deleteInstances T.x"; 3],
-            "{shape:?} {init} {answer:?}"
-        );
+        assert_eq!(sent, ["deleteInstances T.x"; 3], "{shape:?} {answer:?}");
     }
     Ok(())
 }

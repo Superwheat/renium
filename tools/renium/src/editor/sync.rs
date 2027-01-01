@@ -1164,6 +1164,75 @@ pub(super) mod transaction_recovery_tests {
         }
     }
 
+    /// A script whose file makes it another kind than it was is replaced in
+    /// Studio, and in the store. One that is not sent stays there as it was.
+    #[test]
+    fn a_script_of_another_file_is_replaced_by_one_of_its_kind() {
+        use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs};
+        use crate::tests::support::{settings_document, settings_instance};
+        let inits = ["T/init.luau", "T/init.server.luau"];
+        for (files, gone, was, is) in [
+            (&inits[1..], Some(inits[0]), "ModuleScript", "Script"),
+            (&inits[..], None, "Script", "ModuleScript"),
+            (
+                &["T.client.luau"],
+                Some("T.luau"),
+                "ModuleScript",
+                "LocalScript",
+            ),
+        ] {
+            let root = crate::tests::support::temp_dir("script-of-another-file");
+            let shared = root.join("src/shared");
+            fs::create_dir_all(&shared).unwrap();
+            fs::write(
+                root.join("default.project.json"),
+                r#"{"name": "x", "tree": {"$className": "DataModel", "ReplicatedStorage": {"Shared": {"$path": "src/shared"}}}}"#,
+            )
+            .unwrap();
+            for file in files.iter().chain(&["Left.server.luau"]) {
+                let file = shared.join(file);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, "return 1").unwrap();
+            }
+            settings_document(vec![
+                settings_instance("root", "Shared", "Folder", None),
+                settings_instance("t", "T", was, Some(0)),
+                settings_instance("left", "Left", "ModuleScript", Some(0)),
+            ])
+            .write_file(&root.join("instances/ReplicatedStorage/Shared.renium"))
+            .unwrap();
+            let mut args = PushEditorChangesArgs::new(
+                ProjectSourceArgs {
+                    project_root: root.clone(),
+                    src_root: "src".into(),
+                },
+                BridgeConnectionArgs::local(0.1),
+            );
+            let paths = gone.iter().chain(files).map(|file| shared.join(file));
+            args.changed_paths = paths.collect();
+            let (mut changes, stage) = collect_project_editor_changes(&args).unwrap();
+            let replaced = (changes.instance_changes.iter())
+                .filter(|change| change.mode == "replaceInstances")
+                .flat_map(|change| &change.instances)
+                .map(|row| {
+                    (
+                        &*row.settings_id,
+                        &*row.class_name,
+                        row.previous_class_name.as_deref(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(replaced, [("t", is, Some(was))], "{files:?}");
+            write_pushed_services(&mut changes, stage.as_ref(), &[]).unwrap();
+            let kinds = (changes.settings_writes.iter())
+                .flat_map(|write| &write.document.instances[1..])
+                .map(|row| (&*row.settings_id, &*row.class_name))
+                .collect::<Vec<_>>();
+            assert_eq!(kinds, [("left", "ModuleScript"), ("t", is)], "{files:?}");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     #[test]
     fn a_window_sent_alone_is_told_from_one_sent_with_all_below_it() {
         use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs};
@@ -4869,6 +4938,7 @@ fn collect_project_editor_changes_with_documents(
                 .map(|path| path_key(&canonical_editor_changed_path(&project_root, path)))
                 .collect(),
             adopted: projection.adopted(),
+            turned: projection.turned(),
             documents,
             created,
             ..PreparedEditorDocuments::default()
@@ -10881,6 +10951,55 @@ fn collect_directory_target_change(
     true
 }
 
+/// The `target`, unless it is one of the `turned` scripts of its service. That one
+/// is what Studio has then, so that one of its file's kind replaces it.
+fn not_turned(
+    (target, turned): (
+        Option<EditorSourceTarget>,
+        Option<&mut crate::project::config::ScriptKinds>,
+    ),
+    (documents, indexes): (
+        &mut ServiceDocumentMap,
+        &HashMap<String, EditorDocumentIndex>,
+    ),
+    (read, src_root): (&mut bulk::DocumentsRead, &Path),
+) -> Result<Option<EditorSourceTarget>> {
+    let id = target
+        .as_ref()
+        .and_then(|target| target.settings_id.as_deref());
+    let was = turned
+        .zip(id)
+        .and_then(|(turned, id)| turned.remove_entry(id));
+    let Some((target, was)) = target.as_ref().zip(was) else {
+        return Ok(target);
+    };
+    let service = target.service.as_str();
+    read.for_edit(documents, src_root, service)?;
+    let document = documents.get_mut(service).and_then(Option::as_mut);
+    let document = Arc::make_mut(document.context("The script's store is not loaded")?);
+    let row = document_instance_index_by_settings_id(document, &was.0);
+    crate::project::config::turn_back(document, &HashMap::from([was]));
+    if let Some((index, row)) = indexes.get(service).zip(row) {
+        index.class_changed(document, row);
+    }
+    Ok(None)
+}
+
+/// Has the edited stores keep the kind of the `turned` scripts that do not go to
+/// Studio.
+fn keep_kinds(
+    turned: &HashMap<String, crate::project::config::ScriptKinds>,
+    documents: &mut ServiceDocumentMap,
+    read: &bulk::DocumentsRead,
+) {
+    for (service, kinds) in turned.iter().filter(|(_, kinds)| !kinds.is_empty()) {
+        let document = documents.get_mut(service).and_then(Option::as_mut);
+        if let Some(document) = document.filter(|_| read.is_for_edit(service)) {
+            crate::project::config::turn_back(Arc::make_mut(document), kinds);
+        }
+    }
+}
+
 /// The files that go to Studio together with the one `spec` names. None for one
 /// that is gone, with the changed files `standing` then, where its instance goes
 /// on with one of these.
@@ -11115,6 +11234,13 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
             continue;
         }
         changed_services.record_scope(full_reconcile, &service, protected_path);
+        let is_sent = exists_as_file && inferred_spec.is_some();
+        let turned = (prepared_documents.turned.get_mut(&service)).filter(|_| is_sent);
+        mapped_target = not_turned(
+            (mapped_target, turned),
+            (&mut documents, &source_children),
+            (&mut read, src_root),
+        )?;
         if mapped_target.is_none()
             && exists_as_file
             && let Some(spec) = inferred_spec.as_ref()
@@ -11388,6 +11514,7 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
         });
     }
 
+    keep_kinds(&prepared_documents.turned, &mut documents, &read);
     for (service, ids) in gone_folders {
         let document = documents.get_mut(&service).and_then(Option::as_mut);
         let document = Arc::make_mut(document.context("The deleted folders' store is not loaded")?);

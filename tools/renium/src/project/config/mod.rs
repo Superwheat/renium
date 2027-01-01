@@ -1301,6 +1301,27 @@ pub struct ProjectionStage {
     kept: Option<ProjectionCacheEntry>,
 }
 
+/// Scripts by their ids, each with a class and a RunContext.
+pub(crate) type ScriptKinds = HashMap<String, (String, Option<Value>)>;
+
+/// Gives the instances of `document` that are in `kinds` the kinds they have
+/// there.
+pub(crate) fn turn_back(document: &mut SettingsBytecode, kinds: &ScriptKinds) {
+    if kinds.is_empty() {
+        return;
+    }
+    for instance in &mut document.instances {
+        if let Some((class, context)) = kinds.get(&instance.settings_id) {
+            instance.class_name.clone_from(class);
+            instance.properties.remove("RunContext");
+            let context = context
+                .clone()
+                .map(|context| ("RunContext".into(), context));
+            instance.properties.extend(context);
+        }
+    }
+}
+
 /// What staging a service found, beside what it wrote into the copy.
 #[derive(Default, Serialize, Deserialize)]
 struct StageRecord {
@@ -1315,6 +1336,10 @@ struct StageRecord {
     /// Instances no store of the project holds yet, such as those of new
     /// script files.
     adopted: HashSet<String>,
+    /// Scripts whose file makes them another kind than their store has, each with
+    /// its class and RunContext there.
+    #[serde(default)]
+    turned: ScriptKinds,
     /// Instances whose RunContext the project or a metadata file gives.
     #[serde(skip)]
     contexts: HashSet<String>,
@@ -1557,6 +1582,15 @@ impl ProjectionStage {
     pub(crate) fn adopted(&self) -> HashSet<String> {
         (self.services.values())
             .flat_map(|record| record.adopted.iter().cloned())
+            .collect()
+    }
+
+    /// The scripts that are of another kind in the staged copy than in the stores
+    /// of the project, each as it is there, by service.
+    pub(crate) fn turned(&self) -> HashMap<String, ScriptKinds> {
+        (self.services.iter())
+            .filter(|(_, record)| !record.turned.is_empty())
+            .map(|(service, record)| (service.clone(), record.turned.clone()))
             .collect()
     }
 
@@ -6967,7 +7001,7 @@ mod tests {
         let meta = r#"{"attributes":{"N":1}}"#;
         fs::write(source.join("V.x.meta.json"), meta)?;
         let services = ["ReplicatedStorage".to_string()];
-        let rows = || Ok::<_, anyhow::Error>(services_to_send((&root, &root), &services, &[])?);
+        let rows = || services_to_send((&root, &root), &services, &[]);
         let own = |document: &SettingsBytecode| {
             let mut rows = document.instances.iter();
             let own =

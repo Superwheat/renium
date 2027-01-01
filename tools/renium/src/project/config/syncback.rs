@@ -1279,7 +1279,8 @@ pub(crate) fn projected_settings_writes(
     let mut documents = HashMap::new();
     let mut staged = HashMap::new();
     for (service, held, document) in services {
-        let held = decode_settings_bytecode(&held)?;
+        let mut held = decode_settings_bytecode(&held)?;
+        super::turn_back(&mut held, &stage.services[&service].turned);
         let document = document.map_or_else(|| held.clone(), Arc::unwrap_or_clone);
         documents.insert(service.clone(), document);
         staged.insert(service, held);

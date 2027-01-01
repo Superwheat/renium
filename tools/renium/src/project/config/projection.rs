@@ -6048,8 +6048,10 @@ fn merge_source_only_document(
                     }
                     let is_other = is_of_another_kind(held, made);
                     if is_other {
+                        let was = held.class_name.clone();
                         change_class(held, &made.class_name);
-                        held.properties.remove("RunContext");
+                        let was = (was, held.properties.remove("RunContext"));
+                        note_stage(|record| record.turned.insert(held.settings_id.clone(), was));
                     }
                     let is_folder =
                         held.class_name == "Folder" && is_lua_source_class(&made.class_name);

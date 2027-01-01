@@ -285,6 +285,10 @@ impl DocumentsRead {
         Ok(())
     }
 
+    pub(super) fn is_for_edit(&self, service: &str) -> bool {
+        self.for_edit.contains(service)
+    }
+
     /// Reads a service's document whole the first time the collection edits
     /// it; the document stays whole after.
     pub(super) fn for_edit(
