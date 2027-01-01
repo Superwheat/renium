@@ -1,0 +1,276 @@
+data stores | GET /cloud/v2/universes/{universe}/data-stores
+data delete-store STORE | DELETE /cloud/v2/universes/{universe}/data-stores/{data_store_id} pathParams={"data_store_id":"STORE"}
+data entries STORE | GET /cloud/v2/universes/{universe}/data-stores/{data_store_id}/entries pathParams={"data_store_id":"STORE"}
+data create STORE KEY VALUE | POST /cloud/v2/universes/{universe}/data-stores/{data_store_id}/entries body={"more":{"field":[1]},"value":{"typed":1}} pathParams={"data_store_id":"STORE"} query={"id":"KEY"}
+data get STORE KEY | GET /cloud/v2/universes/{universe}/data-stores/{data_store_id}/entries/{entry_id} pathParams={"data_store_id":"STORE","entry_id":"KEY"}
+data update STORE KEY VALUE | PATCH /cloud/v2/universes/{universe}/data-stores/{data_store_id}/entries/{entry_id} body={"more":{"field":[1]},"value":{"typed":1}} pathParams={"data_store_id":"STORE","entry_id":"KEY"}
+data upsert STORE KEY VALUE | PATCH /cloud/v2/universes/{universe}/data-stores/{data_store_id}/entries/{entry_id} body={"more":{"field":[1]},"value":{"typed":1}} pathParams={"data_store_id":"STORE","entry_id":"KEY"} query={"allowMissing":"true"}
+data delete STORE KEY | DELETE /cloud/v2/universes/{universe}/data-stores/{data_store_id}/entries/{entry_id} pathParams={"data_store_id":"STORE","entry_id":"KEY"}
+data increment STORE KEY AMOUNT | POST /cloud/v2/universes/{universe}/data-stores/{data_store_id}/entries/{entry_id}:increment body={"amount":{"typed":1},"more":{"field":[1]}} pathParams={"data_store_id":"STORE","entry_id":"KEY"}
+data revisions STORE KEY | GET /cloud/v2/universes/{universe}/data-stores/{data_store_id}/entries/{entry_id}:listRevisions pathParams={"data_store_id":"STORE","entry_id":"KEY"}
+data undelete STORE | POST /cloud/v2/universes/{universe}/data-stores/{data_store_id}:undelete body={"more":{"field":[1]}} pathParams={"data_store_id":"STORE"}
+data snapshot | POST /cloud/v2/universes/{universe}/data-stores:snapshot body={"more":{"field":[1]}}
+ordered list STORE | GET /cloud/v2/universes/{universe}/ordered-data-stores/{ordered_data_store_id}/scopes/{scope_id}/entries pathParams={"ordered_data_store_id":"STORE","scope_id":"global"}
+ordered create STORE KEY VALUE | POST /cloud/v2/universes/{universe}/ordered-data-stores/{ordered_data_store_id}/scopes/{scope_id}/entries body={"more":{"field":[1]},"value":{"typed":1}} pathParams={"ordered_data_store_id":"STORE","scope_id":"global"} query={"id":"KEY"}
+ordered get STORE KEY | GET /cloud/v2/universes/{universe}/ordered-data-stores/{ordered_data_store_id}/scopes/{scope_id}/entries/{entry_id} pathParams={"entry_id":"KEY","ordered_data_store_id":"STORE","scope_id":"global"}
+ordered update STORE KEY VALUE | PATCH /cloud/v2/universes/{universe}/ordered-data-stores/{ordered_data_store_id}/scopes/{scope_id}/entries/{entry_id} body={"more":{"field":[1]},"value":{"typed":1}} pathParams={"entry_id":"KEY","ordered_data_store_id":"STORE","scope_id":"global"}
+ordered upsert STORE KEY VALUE | PATCH /cloud/v2/universes/{universe}/ordered-data-stores/{ordered_data_store_id}/scopes/{scope_id}/entries/{entry_id} body={"more":{"field":[1]},"value":{"typed":1}} pathParams={"entry_id":"KEY","ordered_data_store_id":"STORE","scope_id":"global"} query={"allowMissing":"true"}
+ordered delete STORE KEY | DELETE /cloud/v2/universes/{universe}/ordered-data-stores/{ordered_data_store_id}/scopes/{scope_id}/entries/{entry_id} pathParams={"entry_id":"KEY","ordered_data_store_id":"STORE","scope_id":"global"}
+ordered increment STORE KEY AMOUNT | POST /cloud/v2/universes/{universe}/ordered-data-stores/{ordered_data_store_id}/scopes/{scope_id}/entries/{entry_id}:increment body={"amount":{"typed":1},"more":{"field":[1]}} pathParams={"entry_id":"KEY","ordered_data_store_id":"STORE","scope_id":"global"}
+memory operation OPERATION | GET /cloud/v2/universes/{universe}/memory-store/operations/{operation_id} pathParams={"operation_id":"OPERATION"}
+memory queue-add QUEUE VALUE | POST /cloud/v2/universes/{universe}/memory-store/queues/{queue_id}/items body={"data":{"typed":1},"more":{"field":[1]}} pathParams={"queue_id":"QUEUE"}
+memory queue-read QUEUE | GET /cloud/v2/universes/{universe}/memory-store/queues/{queue_id}/items:read pathParams={"queue_id":"QUEUE"}
+memory queue-discard QUEUE READ_ID | POST /cloud/v2/universes/{universe}/memory-store/queues/{queue_id}/items:discard body={"more":{"field":[1]},"readId":"READ_ID"} pathParams={"queue_id":"QUEUE"}
+memory sorted-list MAP | GET /cloud/v2/universes/{universe}/memory-store/sorted-maps/{sorted_map_id}/items pathParams={"sorted_map_id":"MAP"}
+memory sorted-create MAP KEY VALUE | POST /cloud/v2/universes/{universe}/memory-store/sorted-maps/{sorted_map_id}/items body={"more":{"field":[1]},"value":{"typed":1}} pathParams={"sorted_map_id":"MAP"} query={"id":"KEY"}
+memory sorted-get MAP KEY | GET /cloud/v2/universes/{universe}/memory-store/sorted-maps/{sorted_map_id}/items/{item_id} pathParams={"item_id":"KEY","sorted_map_id":"MAP"}
+memory sorted-update MAP KEY VALUE | PATCH /cloud/v2/universes/{universe}/memory-store/sorted-maps/{sorted_map_id}/items/{item_id} body={"more":{"field":[1]},"value":{"typed":1}} pathParams={"item_id":"KEY","sorted_map_id":"MAP"}
+memory sorted-upsert MAP KEY VALUE | PATCH /cloud/v2/universes/{universe}/memory-store/sorted-maps/{sorted_map_id}/items/{item_id} body={"more":{"field":[1]},"value":{"typed":1}} pathParams={"item_id":"KEY","sorted_map_id":"MAP"} query={"allowMissing":"true"}
+memory sorted-delete MAP KEY | DELETE /cloud/v2/universes/{universe}/memory-store/sorted-maps/{sorted_map_id}/items/{item_id} pathParams={"item_id":"KEY","sorted_map_id":"MAP"}
+memory flush | POST /cloud/v2/universes/{universe}/memory-store:flush body={"more":{"field":[1]}}
+universe get | GET /cloud/v2/universes/{universe}
+universe update | PATCH /cloud/v2/universes/{universe} body={"more":{"field":[1]}}
+universe message TOPIC MESSAGE | POST /cloud/v2/universes/{universe}:publishMessage body={"message":"MESSAGE","more":{"field":[1]},"topic":"TOPIC"}
+universe restart | POST /cloud/v2/universes/{universe}:restartServers body={"more":{"field":[1]}}
+universe activate | POST /legacy-develop/v1/universes/{universe}/activate body={"more":{"field":[1]}}
+universe deactivate | POST /legacy-develop/v1/universes/{universe}/deactivate body={"more":{"field":[1]}}
+universe permissions | GET /legacy-develop/v1/universes/{universe}/permissions
+universe permissions-many UNIVERSES | GET /legacy-develop/v1/universes/multiget/permissions query={"ids":"UNIVERSES"}
+place list | GET https://develop.roblox.com/v1/universes/{universe}/places
+place get | GET /cloud/v2/universes/{universe}/places/{place}
+place update | PATCH /cloud/v2/universes/{universe}/places/{place} body={"more":{"field":[1]}}
+place publish FILE | POST /universes/v1/{universe}/places/{place}/versions query={"versionType":"Published"} rawFile=FILE
+place contributors | GET /place-version-history-api/v1/{place}/contributors
+place history | GET /place-version-history-api/v1/{place}/history
+place version-note VERSION | POST /place-version-history-api/v1/{place}/version/{version}/notes body={"more":{"field":[1]}} pathParams={"version":"VERSION"}
+place instance-get INSTANCE | GET /cloud/v2/universes/{universe}/places/{place}/instances/{instance_id} pathParams={"instance_id":"INSTANCE"}
+place instance-update INSTANCE | PATCH /cloud/v2/universes/{universe}/places/{place}/instances/{instance_id} body={"more":{"field":[1]}} pathParams={"instance_id":"INSTANCE"}
+place instance-operation INSTANCE OPERATION | GET /cloud/v2/universes/{universe}/places/{place}/instances/{instance_id}/operations/{operation_id} pathParams={"instance_id":"INSTANCE","operation_id":"OPERATION"}
+place instance-children INSTANCE | GET /cloud/v2/universes/{universe}/places/{place}/instances/{instance_id}:listChildren pathParams={"instance_id":"INSTANCE"}
+restriction list | GET /cloud/v2/universes/{universe}/user-restrictions
+restriction get USER | GET /cloud/v2/universes/{universe}/user-restrictions/{user_restriction_id} pathParams={"user_restriction_id":"USER"}
+restriction ban USER REASON | PATCH /cloud/v2/universes/{universe}/user-restrictions/{user_restriction_id} body={"gameJoinRestriction":{"active":true,"displayReason":"REASON"},"more":{"field":[1]},"user":"users/USER"} pathParams={"user_restriction_id":"USER"}
+restriction unban USER | PATCH /cloud/v2/universes/{universe}/user-restrictions/{user_restriction_id} body={"gameJoinRestriction":{"active":false},"more":{"field":[1]},"user":"users/USER"} pathParams={"user_restriction_id":"USER"}
+restriction logs [USER] | GET /cloud/v2/universes/{universe}/user-restrictions:listLogs query={"filter":"user == 'users/[USER]'"}
+restriction place-list | GET /cloud/v2/universes/{universe}/places/{place}/user-restrictions
+restriction place-get USER | GET /cloud/v2/universes/{universe}/places/{place}/user-restrictions/{user_restriction_id} pathParams={"user_restriction_id":"USER"}
+restriction place-ban USER REASON | PATCH /cloud/v2/universes/{universe}/places/{place}/user-restrictions/{user_restriction_id} body={"gameJoinRestriction":{"active":true,"displayReason":"REASON"},"more":{"field":[1]},"user":"users/USER"} pathParams={"user_restriction_id":"USER"}
+restriction place-unban USER | PATCH /cloud/v2/universes/{universe}/places/{place}/user-restrictions/{user_restriction_id} body={"gameJoinRestriction":{"active":false},"more":{"field":[1]},"user":"users/USER"} pathParams={"user_restriction_id":"USER"}
+secret list | GET /cloud/v2/universes/{universe}/secrets
+secret public-key | GET /cloud/v2/universes/{universe}/secrets/public-key
+secret create ID ENCRYPTED KEY_ID DOMAIN | POST /cloud/v2/universes/{universe}/secrets body={"domain":"DOMAIN","id":"ID","key_id":"KEY_ID","more":{"field":[1]},"secret":"ENCRYPTED"}
+secret update ID ENCRYPTED KEY_ID DOMAIN | PATCH /cloud/v2/universes/{universe}/secrets/{secretId} body={"domain":"DOMAIN","key_id":"KEY_ID","more":{"field":[1]},"secret":"ENCRYPTED"} pathParams={"secretId":"ID"}
+secret delete ID | DELETE /cloud/v2/universes/{universe}/secrets/{secretId} pathParams={"secretId":"ID"}
+notification send USER MESSAGE_ID | POST /cloud/v2/users/{user_id}/notifications body={"more":{"field":[1]},"payload":{"messageId":"MESSAGE_ID"},"source":{"universe":"universes/10"}} pathParams={"user_id":"USER"}
+advertising universes | GET /ads-management/v1/advertisable-universes
+advertising billing | GET /ads-management/v1/billing-accounts
+advertising billing-get ACCOUNT | GET /ads-management/v1/billing-accounts/{id} pathParams={"id":"ACCOUNT"}
+advertising options | GET /ads-management/v1/campaign-options
+advertising campaigns | GET /ads-management/v1/campaigns
+advertising campaign-create | POST /ads-management/v1/campaigns body={"more":{"field":[1]}}
+advertising campaign-get CAMPAIGN | GET /ads-management/v1/campaigns/{id} pathParams={"id":"CAMPAIGN"}
+advertising campaign-update CAMPAIGN | PATCH /ads-management/v1/campaigns/{id} body={"more":{"field":[1]}} pathParams={"id":"CAMPAIGN"}
+advertising campaign-status | POST /ads-management/v1/campaigns:batchGetStatus body={"more":{"field":[1]}}
+advertising creatives | GET /ads-management/v1/creatives
+analytics dimensions | POST /analytics-query-api/v1/universes/{universe}/dimension-values body={"more":{"field":[1]}}
+analytics metrics | POST /analytics-query-api/v1/universes/{universe}/metrics body={"more":{"field":[1]}}
+analytics dimension-operation OPERATION | GET /analytics-query-api/v1/universes/{universe}/operations/dimension-values/{operationId} pathParams={"operationId":"OPERATION"}
+analytics metrics-operation OPERATION | GET /analytics-query-api/v1/universes/{universe}/operations/metrics/{operationId} pathParams={"operationId":"OPERATION"}
+avatar thumbnail USER | GET /cloud/v2/users/{user_id}:generateThumbnail pathParams={"user_id":"USER"}
+avatar avatar-3d USER | GET https://thumbnails.roblox.com/v1/users/avatar-3d query={"userId":"USER"}
+avatar outfit-3d OUTFIT | GET https://thumbnails.roblox.com/v1/users/outfit-3d query={"outfitId":"OUTFIT"}
+badge list | GET https://badges.roblox.com/v1/universes/{universe}/badges
+badge get BADGE | GET https://badges.roblox.com/v1/badges/{badgeId} pathParams={"badgeId":"BADGE"}
+badge create | POST /legacy-badges/v1/universes/{universe}/badges
+badge update BADGE | PATCH /legacy-badges/v1/badges/{badgeId} body={"more":{"field":[1]}} pathParams={"badgeId":"BADGE"}
+badge icon BADGE FILE | POST /legacy-publish/v1/badges/{badgeId}/icon files={"Files":FILE} pathParams={"badgeId":"BADGE"}
+experiment list | GET /creator-configs-public-api/v1/experimentation/universes/{universe}/experiments
+experiment create | POST /creator-configs-public-api/v1/experimentation/universes/{universe}/experiments body={"more":{"field":[1]}}
+experiment get EXPERIMENT | GET /creator-configs-public-api/v1/experimentation/universes/{universe}/experiments/{experimentId} pathParams={"experimentId":"EXPERIMENT"}
+experiment update EXPERIMENT | PATCH /creator-configs-public-api/v1/experimentation/universes/{universe}/experiments/{experimentId} body={"more":{"field":[1]}} pathParams={"experimentId":"EXPERIMENT"}
+experiment delete EXPERIMENT | DELETE /creator-configs-public-api/v1/experimentation/universes/{universe}/experiments/{experimentId} pathParams={"experimentId":"EXPERIMENT"}
+experiment stats EXPERIMENT | GET /creator-configs-public-api/v1/experimentation/universes/{universe}/experiments/{experimentId}/stats pathParams={"experimentId":"EXPERIMENT"}
+experiment complete EXPERIMENT | POST /creator-configs-public-api/v1/experimentation/universes/{universe}/experiments/{experimentId}:complete body={"more":{"field":[1]}} pathParams={"experimentId":"EXPERIMENT"}
+experiment schedule EXPERIMENT | POST /creator-configs-public-api/v1/experimentation/universes/{universe}/experiments/{experimentId}:schedule body={"more":{"field":[1]}} pathParams={"experimentId":"EXPERIMENT"}
+experiment start EXPERIMENT | POST /creator-configs-public-api/v1/experimentation/universes/{universe}/experiments/{experimentId}:start pathParams={"experimentId":"EXPERIMENT"}
+experiment calculate-mde | POST /creator-configs-public-api/v1/experimentation/universes/{universe}/experiments:calculateMde body={"more":{"field":[1]}}
+experiment operation OPERATION | GET /creator-configs-public-api/v1/experimentation/universes/{universe}/operations/{operationId} pathParams={"operationId":"OPERATION"}
+event list | GET /virtual-events/v3/universes/{universe}/game-events
+event create | POST /virtual-events/v3/universes/{universe}/game-events body={"more":{"field":[1]}}
+event get EVENT | GET /virtual-events/v3/game-events/{eventId} pathParams={"eventId":"EVENT"}
+event update EVENT | PATCH /virtual-events/v3/game-events/{eventId} body={"more":{"field":[1]}} pathParams={"eventId":"EVENT"}
+event delete EVENT | DELETE /virtual-events/v3/game-events/{eventId} pathParams={"eventId":"EVENT"}
+ai translate TEXT LANGUAGES | POST /cloud/v2/universes/{universe}:translateText body={"more":{"field":[1]},"targetLanguageCodes":["one","two"],"text":"TEXT"}
+ai speech TEXT | POST /cloud/v2/universes/{universe}:generateSpeechAsset body={"more":{"field":[1]},"text":"TEXT"}
+matchmaking status | GET /matchmaking-api/v1/client-status
+matchmaking status-update | POST /matchmaking-api/v1/client-status body={"more":{"field":[1]}}
+matchmaking forecast | POST /matchmaking-api/v1/game-instances/forecast-update body={"more":{"field":[1]}}
+matchmaking update-status | GET /matchmaking-api/v1/game-instances/get-update-status
+matchmaking launch-update | POST /matchmaking-api/v1/game-instances/launch-update body={"more":{"field":[1]}}
+matchmaking shutdown | POST /matchmaking-api/v1/game-instances/shutdown body={"more":{"field":[1]}}
+matchmaking player-attribute-create | POST /matchmaking-api/v1/matchmaking/player-attribute body={"more":{"field":[1]}}
+matchmaking player-attribute-update ATTRIBUTE | PATCH /matchmaking-api/v1/matchmaking/player-attribute/{attributeId} body={"more":{"field":[1]}} pathParams={"attributeId":"ATTRIBUTE"}
+matchmaking player-attribute-delete ATTRIBUTE | DELETE /matchmaking-api/v1/matchmaking/player-attribute/{attributeId} pathParams={"attributeId":"ATTRIBUTE"}
+matchmaking player-attributes | GET /matchmaking-api/v1/matchmaking/player-attributes/{universe}
+matchmaking scoring-create | POST /matchmaking-api/v1/matchmaking/scoring-configuration body={"more":{"field":[1]}}
+matchmaking scoring-defaults | GET /matchmaking-api/v1/matchmaking/scoring-configuration/default-weights
+matchmaking scoring-mock | GET /matchmaking-api/v1/matchmaking/scoring-configuration/generate-mock-servers
+matchmaking scoring-place | POST /matchmaking-api/v1/matchmaking/scoring-configuration/place body={"more":{"field":[1]}}
+matchmaking scoring-place-delete | DELETE /matchmaking-api/v1/matchmaking/scoring-configuration/place/{place}
+matchmaking scoring-get CONFIG | GET /matchmaking-api/v1/matchmaking/scoring-configuration/{scoringConfigurationId} pathParams={"scoringConfigurationId":"CONFIG"}
+matchmaking scoring-update CONFIG | PATCH /matchmaking-api/v1/matchmaking/scoring-configuration/{scoringConfigurationId} body={"more":{"field":[1]}} pathParams={"scoringConfigurationId":"CONFIG"}
+matchmaking scoring-delete CONFIG | DELETE /matchmaking-api/v1/matchmaking/scoring-configuration/{scoringConfigurationId} pathParams={"scoringConfigurationId":"CONFIG"}
+matchmaking signal-create CONFIG | POST /matchmaking-api/v1/matchmaking/scoring-configuration/{scoringConfigurationId}/signals body={"more":{"field":[1]}} pathParams={"scoringConfigurationId":"CONFIG"}
+matchmaking signal-update CONFIG SIGNAL | PATCH /matchmaking-api/v1/matchmaking/scoring-configuration/{scoringConfigurationId}/signals/{signalName} body={"more":{"field":[1]}} pathParams={"scoringConfigurationId":"CONFIG","signalName":"SIGNAL"}
+matchmaking signal-delete CONFIG SIGNAL | DELETE /matchmaking-api/v1/matchmaking/scoring-configuration/{scoringConfigurationId}/signals/{signalName} pathParams={"scoringConfigurationId":"CONFIG","signalName":"SIGNAL"}
+matchmaking scoring-list | GET /matchmaking-api/v1/matchmaking/scoring-configurations/{universe}
+matchmaking scoring-places | GET /matchmaking-api/v1/matchmaking/scoring-configurations/{universe}/places
+matchmaking server-attribute-create | POST /matchmaking-api/v1/matchmaking/server-attribute body={"more":{"field":[1]}}
+matchmaking server-attribute-update ATTRIBUTE | PATCH /matchmaking-api/v1/matchmaking/server-attribute/{attributeId} body={"more":{"field":[1]}} pathParams={"attributeId":"ATTRIBUTE"}
+matchmaking server-attribute-delete ATTRIBUTE | DELETE /matchmaking-api/v1/matchmaking/server-attribute/{attributeId} pathParams={"attributeId":"ATTRIBUTE"}
+matchmaking server-attributes | GET /matchmaking-api/v1/matchmaking/server-attributes/{universe}
+matchmaking flags | GET /matchmaking-api/v1/matchmaking/universe/{universe}/feature-flags
+thumbnail personalization | GET /thumbnail-personalization-api/v1/universes/{universe}/personalization
+thumbnail personalization-create | POST /thumbnail-personalization-api/v1/universes/{universe}/personalization/create body={"more":{"field":[1]}}
+thumbnail personalization-update | POST /thumbnail-personalization-api/v1/universes/{universe}/personalization/update body={"more":{"field":[1]}}
+thumbnail list | GET /thumbnail-personalization-api/v1/universes/{universe}/thumbnails
+thumbnail delete | DELETE /thumbnail-personalization-api/v1/universes/{universe}/thumbnails
+thumbnail upload FILE | POST /thumbnail-personalization-api/v1/universes/{universe}/thumbnails/uploads files={"files":FILE}
+thumbnail upload-status | GET /thumbnail-personalization-api/v1/universes/{universe}/thumbnails/uploads/status
+user get USER | GET /cloud/v2/users/{user_id} pathParams={"user_id":"USER"}
+user operation USER OPERATION | GET /cloud/v2/users/{user_id}/operations/{operation_id} pathParams={"operation_id":"OPERATION","user_id":"USER"}
+user inventory USER | GET /cloud/v2/users/{user_id}/inventory-items pathParams={"user_id":"USER"}
+user asset-quotas USER | GET /cloud/v2/users/{user_id}/asset-quotas pathParams={"user_id":"USER"}
+user subscription PRODUCT SUBSCRIPTION | GET /cloud/v2/universes/{universe}/subscription-products/{subscription_product_id}/subscriptions/{subscription_id} pathParams={"subscription_id":"SUBSCRIPTION","subscription_product_id":"PRODUCT"}
+group get GROUP | GET /cloud/v2/groups/{group_id} pathParams={"group_id":"GROUP"}
+group join-requests GROUP | GET /cloud/v2/groups/{group_id}/join-requests pathParams={"group_id":"GROUP"}
+group join-accept GROUP REQUEST | POST /cloud/v2/groups/{group_id}/join-requests/{join_request_id}:accept body={"more":{"field":[1]}} pathParams={"group_id":"GROUP","join_request_id":"REQUEST"}
+group join-decline GROUP REQUEST | POST /cloud/v2/groups/{group_id}/join-requests/{join_request_id}:decline body={"more":{"field":[1]}} pathParams={"group_id":"GROUP","join_request_id":"REQUEST"}
+group members GROUP | GET /cloud/v2/groups/{group_id}/memberships pathParams={"group_id":"GROUP"}
+group member-update GROUP MEMBERSHIP | PATCH /cloud/v2/groups/{group_id}/memberships/{membership_id} body={"more":{"field":[1]}} pathParams={"group_id":"GROUP","membership_id":"MEMBERSHIP"}
+group role-assign GROUP MEMBERSHIP ROLE | POST /cloud/v2/groups/{group_id}/memberships/{membership_id}:assignRole body={"more":{"field":[1]},"role":"ROLE"} pathParams={"group_id":"GROUP","membership_id":"MEMBERSHIP"}
+group role-unassign GROUP MEMBERSHIP ROLE | POST /cloud/v2/groups/{group_id}/memberships/{membership_id}:unassignRole body={"more":{"field":[1]},"role":"ROLE"} pathParams={"group_id":"GROUP","membership_id":"MEMBERSHIP"}
+group roles GROUP | GET /cloud/v2/groups/{group_id}/roles pathParams={"group_id":"GROUP"}
+group role GROUP ROLE | GET /cloud/v2/groups/{group_id}/roles/{role_id} pathParams={"group_id":"GROUP","role_id":"ROLE"}
+group forum-categories GROUP | GET /cloud/v2/groups/{group_id}/forum-categories pathParams={"group_id":"GROUP"}
+group forum-posts GROUP CATEGORY | GET /cloud/v2/groups/{group_id}/forum-categories/{forum_category_id}/posts pathParams={"forum_category_id":"CATEGORY","group_id":"GROUP"}
+group forum-comments GROUP CATEGORY POST | GET /cloud/v2/groups/{group_id}/forum-categories/{forum_category_id}/posts/{post_id}/comments pathParams={"forum_category_id":"CATEGORY","group_id":"GROUP","post_id":"POST"}
+group can-manage | GET /legacy-develop/v1/user/groups/canmanage
+group policies | POST /legacy-groups/v1/groups/policies body={"more":{"field":[1]}}
+group audit GROUP | GET /legacy-groups/v1/groups/{group_id}/audit-log pathParams={"group_id":"GROUP"}
+group description GROUP DESCRIPTION | PATCH /legacy-groups/v1/groups/{group_id}/description body={"description":"DESCRIPTION","more":{"field":[1]}} pathParams={"group_id":"GROUP"}
+group notification-preference GROUP | PATCH /legacy-groups/v1/groups/{group_id}/notification-preference body={"more":{"field":[1]}} pathParams={"group_id":"GROUP"}
+group settings GROUP | GET /legacy-groups/v1/groups/{group_id}/settings pathParams={"group_id":"GROUP"}
+group settings-update GROUP | PATCH /legacy-groups/v1/groups/{group_id}/settings body={"more":{"field":[1]}} pathParams={"group_id":"GROUP"}
+group pending | GET /legacy-groups/v1/user/groups/pending
+interaction following USER | GET /legacy-followings/v2/users/{user_id}/universes pathParams={"user_id":"USER"}
+interaction following-v1 USER | GET /legacy-followings/v1/users/{user_id}/universes pathParams={"user_id":"USER"}
+interaction follow USER UNIVERSE | POST /legacy-followings/v1/users/{user_id}/universes/{universe_id} body={"more":{"field":[1]}} pathParams={"universe_id":"UNIVERSE","user_id":"USER"}
+interaction unfollow USER UNIVERSE | DELETE /legacy-followings/v1/users/{user_id}/universes/{universe_id} pathParams={"universe_id":"UNIVERSE","user_id":"USER"}
+interaction status USER UNIVERSE | GET /legacy-followings/v1/users/{user_id}/universes/{universe_id}/status pathParams={"universe_id":"UNIVERSE","user_id":"USER"}
+team list UNIVERSES | GET /legacy-develop/v1/universes/multiget/teamcreate query={"ids":"UNIVERSES"}
+team get | GET /legacy-develop/v1/universes/{universe}/teamcreate
+team update | PATCH /legacy-develop/v1/universes/{universe}/teamcreate body={"more":{"field":[1]}}
+team remove-members | DELETE /legacy-develop/v1/universes/{universe}/teamcreate/memberships
+team members | GET /legacy-develop/v1/places/{place}/teamcreate/active_session/members
+team stop-test | DELETE /legacy-develop/v2/teamtest/{place} query={"gameId":10}
+localization badge-description BADGE LANGUAGE DESCRIPTION | PATCH /legacy-game-internationalization/v1/badges/{badge_id}/description/language-codes/{language} body={"description":"DESCRIPTION","more":{"field":[1]}} pathParams={"badge_id":"BADGE","language":"LANGUAGE"}
+localization badge-icons BADGE | GET /legacy-game-internationalization/v1/badges/{badge_id}/icons pathParams={"badge_id":"BADGE"}
+localization badge-icon-set BADGE LANGUAGE FILE | POST /legacy-game-internationalization/v1/badges/{badge_id}/icons/language-codes/{language} files={"Files":FILE} pathParams={"badge_id":"BADGE","language":"LANGUAGE"}
+localization badge-icon-delete BADGE LANGUAGE | DELETE /legacy-game-internationalization/v1/badges/{badge_id}/icons/language-codes/{language} pathParams={"badge_id":"BADGE","language":"LANGUAGE"}
+localization badge-info BADGE | GET /legacy-game-internationalization/v1/badges/{badge_id}/name-description pathParams={"badge_id":"BADGE"}
+localization badge-info-set BADGE LANGUAGE NAME DESCRIPTION | PATCH /legacy-game-internationalization/v1/badges/{badge_id}/name-description/language-codes/{language} body={"description":"DESCRIPTION","more":{"field":[1]},"name":"NAME"} pathParams={"badge_id":"BADGE","language":"LANGUAGE"}
+localization badge-info-delete BADGE LANGUAGE | DELETE /legacy-game-internationalization/v1/badges/{badge_id}/name-description/language-codes/{language} pathParams={"badge_id":"BADGE","language":"LANGUAGE"}
+localization badge-name BADGE LANGUAGE NAME | PATCH /legacy-game-internationalization/v1/badges/{badge_id}/name/language-codes/{language} body={"more":{"field":[1]},"name":"NAME"} pathParams={"badge_id":"BADGE","language":"LANGUAGE"}
+localization product-description PRODUCT LANGUAGE DESCRIPTION | PATCH /legacy-game-internationalization/v1/developer-products/{product_id}/description/language-codes/{language} body={"description":"DESCRIPTION","more":{"field":[1]}} pathParams={"language":"LANGUAGE","product_id":"PRODUCT"}
+localization product-icons PRODUCT | GET /legacy-game-internationalization/v1/developer-products/{product_id}/icons pathParams={"product_id":"PRODUCT"}
+localization product-icon-set PRODUCT LANGUAGE FILE | POST /legacy-game-internationalization/v1/developer-products/{product_id}/icons/language-codes/{language} files={"Files":FILE} pathParams={"language":"LANGUAGE","product_id":"PRODUCT"}
+localization product-icon-delete PRODUCT LANGUAGE | DELETE /legacy-game-internationalization/v1/developer-products/{product_id}/icons/language-codes/{language} pathParams={"language":"LANGUAGE","product_id":"PRODUCT"}
+localization product-info PRODUCT | GET /legacy-game-internationalization/v1/developer-products/{product_id}/name-description pathParams={"product_id":"PRODUCT"}
+localization product-info-set PRODUCT LANGUAGE NAME DESCRIPTION | PATCH /legacy-game-internationalization/v1/developer-products/{product_id}/name-description/language-codes/{language} body={"description":"DESCRIPTION","more":{"field":[1]},"name":"NAME"} pathParams={"language":"LANGUAGE","product_id":"PRODUCT"}
+localization product-info-delete PRODUCT LANGUAGE | DELETE /legacy-game-internationalization/v1/developer-products/{product_id}/name-description/language-codes/{language} pathParams={"language":"LANGUAGE","product_id":"PRODUCT"}
+localization product-name PRODUCT LANGUAGE NAME | PATCH /legacy-game-internationalization/v1/developer-products/{product_id}/name/language-codes/{language} body={"more":{"field":[1]},"name":"NAME"} pathParams={"language":"LANGUAGE","product_id":"PRODUCT"}
+localization pass-description PASS LANGUAGE DESCRIPTION | PATCH /legacy-game-internationalization/v1/game-passes/{pass_id}/description/language-codes/{language} body={"description":"DESCRIPTION","more":{"field":[1]}} pathParams={"language":"LANGUAGE","pass_id":"PASS"}
+localization pass-icons PASS | GET /legacy-game-internationalization/v1/game-passes/{pass_id}/icons pathParams={"pass_id":"PASS"}
+localization pass-icon-set PASS LANGUAGE FILE | POST /legacy-game-internationalization/v1/game-passes/{pass_id}/icons/language-codes/{language} files={"Files":FILE} pathParams={"language":"LANGUAGE","pass_id":"PASS"}
+localization pass-icon-delete PASS LANGUAGE | DELETE /legacy-game-internationalization/v1/game-passes/{pass_id}/icons/language-codes/{language} pathParams={"language":"LANGUAGE","pass_id":"PASS"}
+localization pass-info PASS | GET /legacy-game-internationalization/v1/game-passes/{pass_id}/name-description pathParams={"pass_id":"PASS"}
+localization pass-info-set PASS LANGUAGE NAME DESCRIPTION | PATCH /legacy-game-internationalization/v1/game-passes/{pass_id}/name-description/language-codes/{language} body={"description":"DESCRIPTION","more":{"field":[1]},"name":"NAME"} pathParams={"language":"LANGUAGE","pass_id":"PASS"}
+localization pass-info-delete PASS LANGUAGE | DELETE /legacy-game-internationalization/v1/game-passes/{pass_id}/name-description/language-codes/{language} pathParams={"language":"LANGUAGE","pass_id":"PASS"}
+localization pass-name PASS LANGUAGE NAME | PATCH /legacy-game-internationalization/v1/game-passes/{pass_id}/name/language-codes/{language} body={"more":{"field":[1]},"name":"NAME"} pathParams={"language":"LANGUAGE","pass_id":"PASS"}
+localization game-icon | GET /legacy-game-internationalization/v1/game-icon/games/{universe}
+localization game-icon-set LANGUAGE FILE | POST /legacy-game-internationalization/v1/game-icon/games/{universe}/language-codes/{language} files={"Files":FILE} pathParams={"language":"LANGUAGE"}
+localization game-icon-delete LANGUAGE | DELETE /legacy-game-internationalization/v1/game-icon/games/{universe}/language-codes/{language} pathParams={"language":"LANGUAGE"}
+localization thumbnail-alt LANGUAGE THUMBNAIL TEXT | POST /legacy-game-internationalization/v1/game-thumbnails/games/{universe}/language-codes/{language}/alt-text body={"altText":"TEXT","more":{"field":[1]},"thumbnailId":{"typed":1}} pathParams={"language":"LANGUAGE"}
+localization thumbnail-image LANGUAGE FILE | POST /legacy-game-internationalization/v1/game-thumbnails/games/{universe}/language-codes/{language}/image files={"Files":FILE} pathParams={"language":"LANGUAGE"}
+localization thumbnail-order LANGUAGE | POST /legacy-game-internationalization/v1/game-thumbnails/games/{universe}/language-codes/{language}/images/order body={"more":{"field":[1]}} pathParams={"language":"LANGUAGE"}
+localization thumbnail-delete LANGUAGE IMAGE | DELETE /legacy-game-internationalization/v1/game-thumbnails/games/{universe}/language-codes/{language}/images/{image_id} pathParams={"image_id":"IMAGE","language":"LANGUAGE"}
+localization game-history | POST /legacy-game-internationalization/v1/name-description/games/translation-history body={"more":{"field":[1]}}
+localization game-info | PATCH /legacy-game-internationalization/v1/name-description/games/{universe} body={"more":{"field":[1]}}
+localization source-language LANGUAGE | PATCH /legacy-game-internationalization/v1/source-language/games/{universe} body={"more":{"field":[1]}} query={"languageCode":"LANGUAGE"}
+localization languages LANGUAGES | PATCH /legacy-game-internationalization/v1/supported-languages/games/{universe} body={"typed":1}
+localization automatic-status | GET /legacy-game-internationalization/v1/supported-languages/games/{universe}/automatic-translation-status
+localization automatic-set LANGUAGE ENABLED | PATCH /legacy-game-internationalization/v1/supported-languages/games/{universe}/languages/{language}/automatic-translation-status body={"typed":1} pathParams={"language":"LANGUAGE"}
+localization image-translation-set LANGUAGE ENABLED | PATCH /legacy-game-internationalization/v1/supported-languages/games/{universe}/languages/{language}/image-translation-status body={"typed":1} pathParams={"language":"LANGUAGE"}
+localization display-translation-set LANGUAGE ENABLED | PATCH /legacy-game-internationalization/v1/supported-languages/games/{universe}/languages/{language}/universe-display-info-automatic-translation-settings body={"typed":1} pathParams={"language":"LANGUAGE"}
+localization display-translation | GET /legacy-game-internationalization/v1/supported-languages/games/{universe}/universe-display-info-automatic-translation-settings
+localization auto-table | POST /legacy-localization-tables/v1/autolocalization/games/{universe}/autolocalizationtable body={"more":{"field":[1]}}
+localization auto-settings | PATCH /legacy-localization-tables/v1/autolocalization/games/{universe}/settings body={"more":{"field":[1]}}
+localization metadata | GET /legacy-localization-tables/v1/autolocalization/metadata
+localization limits | GET /legacy-localization-tables/v1/localization-table/limits
+localization table TABLE | GET /legacy-localization-tables/v1/localization-table/tables/{table_id} pathParams={"table_id":"TABLE"}
+localization table-update TABLE | PATCH /legacy-localization-tables/v1/localization-table/tables/{table_id} body={"more":{"field":[1]}} pathParams={"table_id":"TABLE"}
+localization entries TABLE | GET /legacy-localization-tables/v1/localization-table/tables/{table_id}/entries pathParams={"table_id":"TABLE"}
+localization entry-history TABLE | POST /legacy-localization-tables/v1/localization-table/tables/{table_id}/entries/translation-history body={"more":{"field":[1]}} pathParams={"table_id":"TABLE"}
+localization entry-count TABLE | GET /legacy-localization-tables/v1/localization-table/tables/{table_id}/entry-count pathParams={"table_id":"TABLE"}
+asset deliver ASSET | GET /asset-delivery-api/v1/assetId/{assetId} pathParams={"assetId":"ASSET"}
+asset deliver-version ASSET VERSION | GET /asset-delivery-api/v1/assetId/{assetId}/version/{versionNumber} pathParams={"assetId":"ASSET","versionNumber":"VERSION"}
+asset permissions | PATCH /asset-permissions-api/v1/assets/permissions body={"more":{"field":[1]}} contentType="application/json-patch+json"
+asset create TYPE NAME DESCRIPTION FILE | POST /assets/v1/assets files={"fileContent":FILE} jsonParts={"request":{"assetType":"TYPE","description":"DESCRIPTION","displayName":"NAME","more":{"field":[1]}}}
+asset get ASSET | GET /assets/v1/assets/{assetId} pathParams={"assetId":"ASSET"}
+asset update ASSET | PATCH /assets/v1/assets/{assetId} jsonParts={"request":{"assetId":"ASSET","more":{"field":[1]}}} pathParams={"assetId":"ASSET"}
+asset versions ASSET | GET /assets/v1/assets/{assetId}/versions pathParams={"assetId":"ASSET"}
+asset version ASSET VERSION | GET /assets/v1/assets/{assetId}/versions/{versionNumber} pathParams={"assetId":"ASSET","versionNumber":"VERSION"}
+asset rollback ASSET VERSION | POST /assets/v1/assets/{assetId}/versions:rollback form={"assetVersion":"assets/ASSET/versions/VERSION"} pathParams={"assetId":"ASSET"}
+asset archive ASSET | POST /assets/v1/assets/{assetId}:archive body={"more":{"field":[1]}} pathParams={"assetId":"ASSET"}
+asset restore ASSET | POST /assets/v1/assets/{assetId}:restore body={"more":{"field":[1]}} pathParams={"assetId":"ASSET"}
+asset operation OPERATION | GET /assets/v1/operations/{operationId} pathParams={"operationId":"OPERATION"}
+asset search | GET /toolbox-service/v2/assets:search
+asset toolbox-get ASSET | GET /toolbox-service/v2/assets/{id} pathParams={"id":"ASSET"}
+asset thumbnail-3d ASSET | GET https://thumbnails.roblox.com/v1/assets-thumbnail-3d query={"assetId":"ASSET"}
+creator-store get PRODUCT | GET /cloud/v2/creator-store-products/{creator_store_product_id} pathParams={"creator_store_product_id":"PRODUCT"}
+creator-store create | POST /cloud/v2/creator-store-products body={"more":{"field":[1]}}
+creator-store update PRODUCT | PATCH /cloud/v2/creator-store-products/{creator_store_product_id} body={"more":{"field":[1]}} pathParams={"creator_store_product_id":"PRODUCT"}
+creator-store saves | GET /toolbox-service/v1/saves
+creator-store save-create | POST /toolbox-service/v1/saves body={"more":{"field":[1]}}
+creator-store save-delete | DELETE /toolbox-service/v1/saves
+creator-store save-delete-batch | POST /toolbox-service/v1/saves:bulkDelete body={"more":{"field":[1]}}
+creator-store search | POST /toolbox-service/v2/assets:search body={"more":{"field":[1]}}
+pass list | GET /game-passes/v1/universes/{universe}/game-passes/creator
+pass get PASS | GET /game-passes/v1/universes/{universe}/game-passes/{gamePassId}/creator pathParams={"gamePassId":"PASS"}
+pass create NAME | POST /game-passes/v1/universes/{universe}/game-passes form={"name":"NAME"}
+pass update PASS | PATCH /game-passes/v1/universes/{universe}/game-passes/{gamePassId} pathParams={"gamePassId":"PASS"}
+product list | GET /developer-products/v2/universes/{universe}/developer-products/creator
+product get PRODUCT | GET /developer-products/v2/universes/{universe}/developer-products/{productId}/creator pathParams={"productId":"PRODUCT"}
+product create NAME | POST /developer-products/v2/universes/{universe}/developer-products form={"name":"NAME"}
+product update PRODUCT | PATCH /developer-products/v2/universes/{universe}/developer-products/{productId} pathParams={"productId":"PRODUCT"}
+config get REPOSITORY | GET /creator-configs-public-api/v1/configs/universes/{universe}/repositories/{repository} pathParams={"repository":"REPOSITORY"}
+config full REPOSITORY | GET /creator-configs-public-api/v1/configs/universes/{universe}/repositories/{repository}/full pathParams={"repository":"REPOSITORY"}
+config draft REPOSITORY | GET /creator-configs-public-api/v1/configs/universes/{universe}/repositories/{repository}/draft pathParams={"repository":"REPOSITORY"}
+config draft-update REPOSITORY | PATCH /creator-configs-public-api/v1/configs/universes/{universe}/repositories/{repository}/draft body={"more":{"field":[1]}} pathParams={"repository":"REPOSITORY"}
+config draft-overwrite REPOSITORY | PUT /creator-configs-public-api/v1/configs/universes/{universe}/repositories/{repository}/draft:overwrite body={"more":{"field":[1]}} pathParams={"repository":"REPOSITORY"}
+config draft-delete REPOSITORY | DELETE /creator-configs-public-api/v1/configs/universes/{universe}/repositories/{repository}/draft pathParams={"repository":"REPOSITORY"}
+config publish REPOSITORY | POST /creator-configs-public-api/v1/configs/universes/{universe}/repositories/{repository}/publish body={"more":{"field":[1]}} pathParams={"repository":"REPOSITORY"}
+config revisions REPOSITORY | GET /creator-configs-public-api/v1/configs/universes/{universe}/repositories/{repository}/revisions pathParams={"repository":"REPOSITORY"}
+config restore REPOSITORY REVISION | POST /creator-configs-public-api/v1/configs/universes/{universe}/repositories/{repository}/revisions/{revisionId}/restore body={"more":{"field":[1]}} pathParams={"repository":"REPOSITORY","revisionId":"REVISION"}
+luau input | POST /cloud/v2/universes/{universe}/luau-execution-session-task-binary-inputs body={"more":{"field":[1]}}
+luau run [LUAU] | POST /cloud/v2/universes/{universe}/places/{place}/luau-execution-session-tasks body={"more":{"field":[1]},"script":"[LUAU]"}
+luau run-version VERSION [LUAU] | POST /cloud/v2/universes/{universe}/places/{place}/versions/{version_id}/luau-execution-session-tasks body={"more":{"field":[1]},"script":"[LUAU]"} pathParams={"version_id":"VERSION"}
+luau task VERSION SESSION TASK | GET /cloud/v2/universes/{universe}/places/{place}/versions/{version_id}/luau-execution-sessions/{session_id}/tasks/{task_id} pathParams={"session_id":"SESSION","task_id":"TASK","version_id":"VERSION"}
+luau logs VERSION SESSION TASK | GET /cloud/v2/universes/{universe}/places/{place}/versions/{version_id}/luau-execution-sessions/{session_id}/tasks/{task_id}/logs pathParams={"session_id":"SESSION","task_id":"TASK","version_id":"VERSION"}
+server restarts | GET /server-management/v1/universes/{universe}/restarts
+server restart | POST /server-management/v1/universes/{universe}/restarts body={"more":{"field":[1]}}
+server forecast | GET /server-management/v1/universes/{universe}/restarts:forecast
+server filter-options | GET /server-management/v1/universes/{universe}/places/{place}/game-servers:filter-options
+server list [VERSION] | GET /server-management/v1/universes/{universe}/places/{place}/versions/{version}/game-servers pathParams={"version":"[VERSION]"}
+server logs VERSION JOB | GET /server-management/v1/universes/{universe}/places/{place}/versions/{version}/game-servers/{job}/logs pathParams={"job":"JOB","version":"VERSION"}

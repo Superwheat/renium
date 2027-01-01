@@ -2,6 +2,7 @@ use super::*;
 
 mod offline;
 pub(crate) mod support;
+pub(crate) mod web;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter};
