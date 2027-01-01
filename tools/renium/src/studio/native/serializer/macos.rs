@@ -548,11 +548,24 @@ enum LaunchGuard {
     FindPanels = 3,
     HoldPanels = 4,
     FindPlayerInput = 5,
+    TestStarts = 6,
+    TestRuns = 7,
 }
 
 /// Protect an existing Edit process before it starts or closes Play children.
 pub(crate) fn protect_studio_launch(pid: u32) -> Result<()> {
     launch_guard(pid, LaunchGuard::Arm).map(drop)
+}
+
+/// While the result lives, the game of a test in Studio `pid` gets the user's
+/// mouse only once they click into it. Each test that starts begins anew.
+pub(crate) fn hold_mouse(pid: u32, starts: bool) -> Result<crate::studio::game_mouse::Held> {
+    let action = match starts {
+        true => LaunchGuard::TestStarts,
+        false => LaunchGuard::TestRuns,
+    };
+    let _by = Box::new(launch_guard(pid, action)?);
+    Ok(crate::studio::game_mouse::Held { told: true, _by })
 }
 
 fn launch_guard(pid: u32, action: LaunchGuard) -> Result<UnixStream> {
@@ -582,6 +595,7 @@ fn launch_guard(pid: u32, action: LaunchGuard) -> Result<UnixStream> {
                 LaunchGuard::FindPanels | LaunchGuard::HoldPanels =>
                     "leave out of a test what it can do without",
                 LaunchGuard::FindPlayerInput => "keep a simulated device to its own input",
+                LaunchGuard::TestStarts | LaunchGuard::TestRuns => "keep the mouse from a test",
             }
         );
     }
