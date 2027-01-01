@@ -195,7 +195,7 @@ pub(crate) fn push_staged_project(
         .filter(|(service, _)| plan.initial_native_services.contains(*service))
         .map(|(service, document)| (service.clone(), Arc::clone(document)))
         .collect::<HashMap<_, _>>();
-    stop_holding();
+    stop_listing();
     #[cfg(test)]
     if let Some(result) = super::push_flow_tests::mutation(
         context,
@@ -322,11 +322,12 @@ fn scripts_gone(stage: &ExportProjectStage, paths: &[PathBuf]) -> Result<HashMap
     };
     let source = loaded.root.join(&loaded.project.source_root);
     let files = paths.iter().filter(|path| is_source_path(path));
+    let mut places = config::StagedPlaces::of(loaded)?;
     for file in files.map(|path| stage.project_root.join(path)) {
         if file.exists() {
             continue;
         }
-        for staged in config::project_source_to_staged_relatives(loaded, &file)? {
+        for staged in places.of_source(&file)? {
             let place = script_place(&source, &source.join(staged)).unwrap_or_default();
             let class = place.last().and_then(|part| {
                 class_in_place(part).or_else(|| kind_in_place(part).map(|(class, _)| class))
@@ -728,13 +729,12 @@ pub(crate) fn redirect_staged_settings_writes(
     (kept_stores, mut merged): (&HashSet<PathBuf>, Option<&mut ProjectSnapshot>),
 ) -> Result<(ProjectSnapshot, HashSet<PathBuf>)> {
     let (mut generated, mut read) = (ProjectSnapshot::default(), HashSet::new());
-    let mut left = expected_project.map_or_else(
-        || Ok(HashMap::new()),
-        |project| {
-            let is_written = |path: &PathBuf| !kept_stores.contains(path) || merged.is_some();
-            stores_without_gone_scripts(project, sent, is_written)
-        },
-    )?;
+    let gone = expected_project.map_or_else(HashSet::new, |project| gone_scripts(project, sent));
+    let without_gone = |path: &Path| match expected_project {
+        Some(project) if !gone.is_empty() => store_without_gone(project, path, &gone),
+        _ => Ok(None),
+    };
+    let mut seen = HashSet::new();
     for mut write in std::mem::take(&mut changes.settings_writes) {
         let relative = write
             .path
@@ -764,8 +764,9 @@ pub(crate) fn redirect_staged_settings_writes(
         let mut store = write.store_bytes()?.to_vec();
         let is_kept = kept_stores.contains(&relative);
         let files = expected_project.and_then(|project| project.entries.get(&relative));
-        let left = left.remove(&relative).map(|(_, store)| store);
+        seen.insert(relative.clone());
         if let Some(merged) = merged.as_deref_mut().filter(|_| is_kept) {
+            let left = without_gone(&relative)?.map(|(_, store)| store);
             let (Some(SnapshotEntry::File(files)), Some(SnapshotEntry::File(staged))) =
                 (left.as_ref().or(files), merged.entries.get(&relative))
             else {
@@ -793,45 +794,54 @@ pub(crate) fn redirect_staged_settings_writes(
         }
         generated.entries.insert(relative, store);
     }
-    for (path, (document, store)) in left {
-        let files = expected_project.and_then(|project| project.entries.get(&path));
+    // A store that the push does not write itself may have them still.
+    for (path, files) in expected_project
+        .iter()
+        .flat_map(|files| files.entries.iter())
+    {
+        let is_written = !kept_stores.contains(path) || merged.is_some();
+        if !is_store_path(path) || !is_written || seen.contains(path) {
+            continue;
+        }
+        let Some((document, store)) = without_gone(path)? else {
+            continue;
+        };
         let hash = match files {
-            Some(SnapshotEntry::File(bytes)) => Some(bytes.digest()),
+            SnapshotEntry::File(bytes) => Some(bytes.digest()),
             _ => None,
         };
-        let write = EditorSettingsWrite::whole(project_root.join(&path), hash, Arc::new(document));
+        let write = EditorSettingsWrite::whole(project_root.join(path), hash, Arc::new(document));
         changes.settings_writes.push(write);
-        generated.entries.insert(path, store);
+        generated.entries.insert(path.clone(), store);
     }
     Ok((generated, read))
 }
 
-/// The stores of the `project` that still have scripts whose files are gone among
-/// those `sent`, without these, where `is_written` lets the push write them.
-fn stores_without_gone_scripts(
-    project: &ProjectSnapshot,
-    sent: &[PathBuf],
-    is_written: impl Fn(&PathBuf) -> bool,
-) -> Result<HashMap<PathBuf, (SettingsBytecode, SnapshotEntry)>> {
+/// The scripts among those `sent` whose files the `project` has no more.
+fn gone_scripts<'a>(project: &ProjectSnapshot, sent: &'a [PathBuf]) -> HashSet<&'a PathBuf> {
     let stands = |path: &Path| project.entries.contains_key(path);
-    let gone = (sent.iter())
+    (sent.iter())
         .filter(|path| is_source_path(path) && !stands(path))
         .filter(|path| !other_file_form(path).is_some_and(|other| stands(&other)))
-        .collect::<HashSet<_>>();
-    let mut left = HashMap::new();
-    if gone.is_empty() {
-        return Ok(left);
-    }
-    for (path, store) in project.entries.iter() {
-        if !is_store_path(path) || !is_written(path) {
-            continue;
-        }
-        if let Some(document) = super::merge::store_without_scripts(path, store, (&gone, None))? {
-            let store = SnapshotEntry::file(encode_settings_bytecode(&document)?);
-            left.insert(path.clone(), (document, store));
-        }
-    }
-    Ok(left)
+        .collect()
+}
+
+/// The store of the `project` at `path` without the scripts that are `gone`,
+/// where it still has some.
+fn store_without_gone(
+    project: &ProjectSnapshot,
+    path: &Path,
+    gone: &HashSet<&PathBuf>,
+) -> Result<Option<(SettingsBytecode, SnapshotEntry)>> {
+    let Some(store) = project.entries.get(path) else {
+        return Ok(None);
+    };
+    let document = super::merge::store_without_scripts(path, store, (gone, None))?;
+    (document.map(|document| {
+        let store = SnapshotEntry::file(encode_settings_bytecode(&document)?);
+        Ok((document, store))
+    }))
+    .transpose()
 }
 
 pub(crate) fn amend_reconciled_changes(

@@ -526,6 +526,7 @@ pub(super) fn store_without_scripts(
     if !gone.iter().any(|file| file.starts_with(&folder)) {
         return Ok(None);
     }
+    let _span = crate::app::profile::span("scripts without files taken out of a store");
     let scripts = scripts_document(Some(store))?;
     let instances = &scripts.instances;
     let files = source_paths_by_settings_index(&scripts, path)?;

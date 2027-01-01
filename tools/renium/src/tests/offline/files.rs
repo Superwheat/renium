@@ -1660,6 +1660,8 @@ fn place_of_every_class() -> rbx_dom_weak::WeakDom {
     let mut rows = vec![(workspace, "Workspace")];
     for class in classes {
         let service = crate::rbx::model::is_service_class(class.name);
+        let is_tagged = class.tags.contains(&rbx_reflection::ClassTag::Service);
+        assert_eq!(service, is_tagged, "{}", class.name);
         let parent = if service { dom.root_ref() } else { workspace };
         rows.push((
             dom.insert(parent, InstanceBuilder::new(class.name)),

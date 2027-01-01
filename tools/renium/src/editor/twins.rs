@@ -510,11 +510,24 @@ pub(crate) fn child_files(
     files.collect()
 }
 
-/// The rows of a store below one that share a name, each with its stem.
-pub(crate) type Namesakes = HashMap<String, Vec<(usize, String)>>;
+/// The rows of a store below one.
+#[derive(Default)]
+pub(crate) struct Namesakes {
+    /// Those that share a name, each with its stem.
+    named: AHashMap<String, Vec<(usize, String)>>,
+    /// Those whose stem is not their name, by it.
+    pub(crate) numbered: AHashMap<String, Vec<usize>>,
+}
+
+impl Namesakes {
+    /// Those with the name that `key` is the key of.
+    pub(crate) fn named(&self, key: &str) -> &[(usize, String)] {
+        self.named.get(key).map_or(&[], Vec::as_slice)
+    }
+}
 
 pub(crate) fn namesakes_of(document: &SettingsBytecode, children: &[usize]) -> Namesakes {
-    let mut namesakes = Namesakes::new();
+    let mut namesakes = Namesakes::default();
     for (row, stem, _) in editor_child_stems(document, children) {
         add_namesake(&mut namesakes, document, row, &stem);
     }
@@ -528,7 +541,11 @@ pub(crate) fn add_namesake(
     stem: &str,
 ) {
     let name = normalized_child_stem_key(&sanitize_name(&document.instances[row].name));
-    let rows = namesakes.entry(name).or_default();
+    let key = normalized_child_stem_key(stem);
+    if key != name {
+        namesakes.numbered.entry(key).or_default().push(row);
+    }
+    let rows = namesakes.named.entry(name).or_default();
     rows.push((row, stem.to_string()));
 }
 
@@ -561,10 +578,10 @@ pub(crate) fn row_of<'a>(
     let key = normalized_child_stem_key(stem);
     let is_numbered = |(row, own): &(usize, String)| {
         let own_key = normalized_child_stem_key(own);
-        !namesakes.contains_key(&own_key)
+        namesakes.named(&own_key).is_empty()
             && stands_numbered(naming, folder, own, &sibling(*row, false), disk)
     };
-    let named = namesakes.get(&key).map_or(&[][..], Vec::as_slice);
+    let named = namesakes.named(&key);
     let rows = match named {
         [(row, own)] if normalized_child_stem_key(own) == key => vec![*row],
         _ => (named.iter())
@@ -640,7 +657,7 @@ pub(crate) fn heir_of<'a>(
     if files.iter().all(|file| file.form == Form::Folder) {
         return None;
     }
-    let rows = namesakes.get(&normalized_child_stem_key(stem))?;
+    let rows = namesakes.named(&normalized_child_stem_key(stem));
     let own = rows.iter().position(|(named, _)| *named == row)?;
     let siblings = rows.iter().map(|(row, _)| sibling(*row, true));
     let found = pair(&siblings.collect::<Vec<_>>(), &files, true);

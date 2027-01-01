@@ -75,12 +75,14 @@ use crate::system::text::few;
 
 /// Service roots are addressed by class, even when their saved Name differs.
 pub(crate) fn is_service_class(class_name: &str) -> bool {
-    // The usual ones are known before the database is read.
+    // The usual ones are known before the database is read, and so is a name
+    // without the capital that each class begins with.
     DEFAULT_SYNC_SERVICES.contains(&class_name)
-        || rbx_reflection_database::get().is_ok_and(|database| {
-            let class = database.classes.get(class_name);
-            class.is_some_and(|class| class.tags.contains(&rbx_reflection::ClassTag::Service))
-        })
+        || class_name.starts_with(|first: char| first.is_ascii_uppercase())
+            && rbx_reflection_database::get().is_ok_and(|database| {
+                let class = database.classes.get(class_name);
+                class.is_some_and(|class| class.tags.contains(&rbx_reflection::ClassTag::Service))
+            })
 }
 
 pub(crate) fn rbx_dom_instance_by_path_unique(

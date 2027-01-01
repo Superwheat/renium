@@ -3094,7 +3094,7 @@ impl ScopedPull {
         };
         drop(releasing);
         // What is written over is looked at anew.
-        stop_holding();
+        stop_listing();
         if taken.whole.is_empty() {
             let stores = (&taken.stores[..], &edited(&taken.stores));
             match pull_instance_stores(args, &self.held.project, stores, bridge)? {
