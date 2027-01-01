@@ -51,14 +51,20 @@ local function read(instance: any): Values
 	return values
 end
 
--- The bytes of a model with one instance, which has the one value.
+-- The bytes of a model with one instance, which has the one value. A
+-- HapticEffect tells its keys only as one of type Custom, and loses them when
+-- its type is set later.
 local function model(className: string, name: string, bytes: string): string
 	local function chunk(kind: string, data: string): string
 		return kind .. string.pack("<I4I4I4", 0, #data, 0) .. data
 	end
+	local custom = if className == "HapticEffect"
+		then chunk("PROP", string.pack("<I4s4B>I4", 0, "Type", 0x12, Enum.HapticEffectType.Custom.Value))
+		else ""
 	return "<roblox!\x89\xff\r\n\x1a\n\0\0"
 		.. string.pack("<I4I4I8", 1, 1, 0)
 		.. chunk("INST", string.pack("<I4s4BI4I4", 0, className, 0, 1, 0))
+		.. custom
 		.. chunk("PROP", string.pack("<I4s4Bs4", 0, name, 1, bytes))
 		.. chunk("PRNT", string.pack("<BI4I4", 0, 1, 0) .. "\0\0\0\1")
 		.. chunk("END\0", "</roblox>")
@@ -77,22 +83,24 @@ end
 
 -- The value that `bytes` stand for: that of an instance loaded with them.
 function BridgeQuietValues.unpack(instance: Instance, name: string, bytes: string): any
-	local className = instance.ClassName
-	local saved = buffer.fromstring(model(className, name, bytes))
-	local copy: any = game:GetService("SerializationService"):DeserializeInstancesAsync(saved)[1]
-	if className == "HapticEffect" then
-		copy.Type = Enum.HapticEffectType.Custom -- no other type tells its keys
-	end
+	local saved = buffer.fromstring(model(instance.ClassName, name, bytes))
+	local copy = game:GetService("SerializationService"):DeserializeInstancesAsync(saved)[1]
 	return BridgeQuietValues.get(copy, name)
 end
 
 function BridgeQuietValues.set(instance: any, name: string, value: any)
-	if instance.ClassName == "MarkerCurve" then
+	local isMarkers = instance.ClassName == "MarkerCurve"
+	-- SetKeys of a RotationCurve refuses the keys that its GetKeys gives.
+	if isMarkers or instance.ClassName == "RotationCurve" then
 		if instance.Length > 0 then
-			instance:RemoveMarkerAtIndex(1, instance.Length)
+			instance[if isMarkers then "RemoveMarkerAtIndex" else "RemoveKeyAtIndex"](instance, 1, instance.Length)
 		end
-		for _, marker in value do
-			instance:InsertMarkerAtTime(marker.Time, marker.Value)
+		for _, one in value do
+			if isMarkers then
+				instance:InsertMarkerAtTime(one.Time, one.Value)
+			else
+				instance:InsertKey(one)
+			end
 		end
 		return
 	end

@@ -38,7 +38,7 @@ end }
 local loads
 local module = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeQuietValues.module.luau"), { environment = {
 	script = { Parent = {} },
-	Enum = { HapticEffectType = { Custom = "Custom" } },
+	Enum = { HapticEffectType = { Custom = { Value = 5 } } },
 	game = { GetService = function() return { DeserializeInstancesAsync = function(_, saved) return { loads(buffer.tostring(saved)) } end } end },
 	require = function() return { service = service, overrides = function() return table.clone(overrides) end } end,
 	os = { clock = function() return clock end },
@@ -192,8 +192,9 @@ for className, name in {
 		notes(`Set{what}`)
 	end
 	notes("GetMarkers", { "held" })
-	notes("InsertMarkerAtTime")
-	notes("RemoveMarkerAtIndex")
+	for _, call in { "InsertMarkerAtTime", "RemoveMarkerAtIndex", "InsertKey", "RemoveKeyAtIndex" } do
+		notes(call)
+	end
 	assert(module.isPacked(one, name) and not module.isPacked(one, "Name"), className)
 	assert(module.get(one, name)[1] == "held", className)
 	local reader = one.calls[1][1]
@@ -203,12 +204,14 @@ for className, name in {
 	loads = function(saved)
 		local loaded = roblox.deserializeModel(saved)
 		assert(#loaded == 1 and loaded[1].ClassName == className, `{className} is not what is loaded`)
-		local copy = { ClassName = className }
-		copy[reader] = function(self)
-			assert(className ~= "HapticEffect" or self.Type == "Custom", "no other type tells its keys")
+		local custom = string.find(saved, string.pack("<s4B>I4", "Type", 0x12, 5), 1, true)
+		assert((custom ~= nil) == (className == "HapticEffect"), "no other type tells its keys")
+		assert(custom == nil or custom < string.find(saved, name, 1, true), "a type set later takes the keys")
+		local copy = setmetatable({ ClassName = className }, { __newindex = function() error("the copy is changed") end })
+		rawset(copy, reader, function()
 			brought = string.match(saved, `PROP.*{name}\1(.*)PRNT`)
 			return { { Time = 1, Value = "a" }, { Time = 2, Value = "b" } }
-		end
+		end)
 		return copy
 	end
 	local saved = if className == "HumanoidDescription" then "\0text " else "\0bytes\255"
@@ -219,13 +222,18 @@ for className, name in {
 		one.Length = length
 		table.clear(one.calls)
 		module.set(one, name, value)
-		if className ~= "MarkerCurve" then
+		if className ~= "MarkerCurve" and className ~= "RotationCurve" then
 			assert(#one.calls == 1 and one.calls[1][1] == "S" .. string.sub(reader, 2) and one.calls[1][2] == value, className)
 			continue
 		end
 		if length > 0 then
 			local gone = table.remove(one.calls, 1)
-			assert(gone[1] == "RemoveMarkerAtIndex" and gone[2] == 1 and gone[3] == length, "the markers before")
+			assert(gone[1] == (if className == "MarkerCurve" then "RemoveMarkerAtIndex" else "RemoveKeyAtIndex"), "what was there before")
+			assert(gone[2] == 1 and gone[3] == length, "what was there before")
+		end
+		if className == "RotationCurve" then
+			assert(#one.calls == 2 and one.calls[1][1] == "InsertKey" and one.calls[1][2] == value[1] and one.calls[2][2] == value[2], "the keys")
+			continue
 		end
 		assert(#one.calls == 2 and one.calls[2][1] == "InsertMarkerAtTime", "the markers")
 		assert(one.calls[1][2] == 1 and one.calls[1][3] == "a" and one.calls[2][2] == 2 and one.calls[2][3] == "b", "the markers")
