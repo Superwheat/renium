@@ -6429,6 +6429,33 @@ fn a_pull_takes_back_what_was_sent_beside_what_a_switch_of_the_panel_holds_back(
 }
 
 #[test]
+fn a_pull_knows_when_studio_has_no_longer_what_a_switch_of_the_panel_held_back() -> Result<()> {
+    for switches in [[true, false], [false, true], [true, true]] {
+        let what = format!("{switches:?}");
+        let fixture = day_fixture()?;
+        let mut day = day_held_back(&fixture, switches, |_| ())?;
+        day.run(KNOWN)?;
+        day.run("pl")?;
+        let set = |day: &Day<'_>, value: Option<String>| {
+            let mut studio = day.studio.borrow_mut();
+            std::mem::replace(&mut studio.nodes.get_mut("mark").unwrap().value, value)
+        };
+        let was = set(&day, Some("studio".into()));
+        day.run("pl")?;
+        set(&day, was);
+        day.run("pl")?;
+        day.edit_row(json!({
+            "op": "set", "service": "ReplicatedStorage", "path": "mark",
+            "properties": {"Value": "files"},
+        }))?;
+        let told = day.run("ps")?;
+        let there = day.studio.borrow().nodes["mark"].value.clone();
+        assert_eq!(there.as_deref(), Some("files"), "{what}: {told}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_pull_after_a_push_knows_what_a_switch_of_the_panel_holds_back() -> Result<()> {
     for switches in [[false; 2], [true, false], [false, true], [true, true]] {
         for edited in ["store", "script"] {

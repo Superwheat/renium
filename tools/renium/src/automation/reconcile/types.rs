@@ -3135,10 +3135,17 @@ impl ScopedPull {
         let mut taken = self.touched_stores((bridge, runtime), args, (studio, &sent))?;
         let read = taken.stores.iter().map(|store| store.path.clone());
         let mut read = read.collect::<Vec<_>>();
-        // A push may have sent all of what Studio touched.
-        let files = &self.held.project.entries;
+        // A push may have sent all of what Studio touched, or Studio has nothing
+        // left there of what its switches held back.
+        let (files, left) = (&self.held.project.entries, &mut self.held.left);
         (taken.stores).retain(|store| match files.get(&store.path) {
-            Some(SnapshotEntry::File(held)) => *held != store.now,
+            Some(SnapshotEntry::File(held)) if *held == store.now => {
+                left.told.remove(&store.path);
+                if let Some(there) = left.files.get_mut(&store.path) {
+                    *there = Some(SnapshotEntry::File(store.now.clone()));
+                }
+                false
+            }
             _ => true,
         });
         if let Some(known) = known {
