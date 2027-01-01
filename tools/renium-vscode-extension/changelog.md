@@ -38,6 +38,11 @@
 - **`rbx lkm` for a target that still stands at its old path:** the next `rbx lk` moves the script there. It went back to the old path, and the command did nothing.
 - **New reference in Studio to an instance that `filters` or `syncbackRules` leave there:** `rbx pl` and Live Sync keep it, and it leads to that instance again. The pull failed with "no safe baseline value exists", or `rbx build` and `rbx cmp` failed after it with "Reference selectors do not identify the same instance".
 - **Filter with `isA` alone:** `renium.project.jsonc` refused it with "has no matching condition". It matches the class and every class that inherits from it.
+- **Time of day beside new instances in one push:** `rbx ps` no longer sends a new time of day and then says that nothing was sent because Studio changed it. It takes Lighting's two names of the time for one value again.
+- **Removing what Studio did not take whole:** when Studio had not taken a value of an instance, for example one that the project's `filters` hold back, removing or renaming that instance in the files no longer ends in "Studio changed it and the files removed it".
+- **`filters` that keep whole instances from Studio:** `rbx ps` failed with "was not deleted from Studio" or its like when the files removed, added or changed what such a filter names. It now leaves that in Studio as it is and in the files as they have it, and sends the rest.
+- **Live Sync beside such `filters`:** Live Sync took what a filter keeps from Studio for sent. After the next change in Studio it could bring an instance back into the files that they had removed. The files now keep their version, also over a restart of Live Sync.
+- **A class that Roblox does not have:** `rbx ps` said "Native reader class is absent from reflection metadata". It now names the instance and its class, and the class too where Studio knows it but cannot make one.
 
 ## 0.8.2 - 2027-01-01
 

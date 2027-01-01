@@ -1798,3 +1798,169 @@ fn a_place_of_every_class_comes_back_whole_from_the_files_of_its_project() {
         let _ = fs::remove_dir_all(fx.root.join("game/.renium"));
     }
 }
+
+#[test]
+fn an_import_leaves_what_changed_since_the_last_one_unless_told_to_replace_it() {
+    let fx = Fixture::new("import-guard");
+    let (saved, fresh) = (fx.root.join("saved.rbxl"), fx.path("fresh"));
+    write_place_file(&saved, &sample_place_dom());
+    let saved = saved.to_string_lossy().into_owned();
+    fx.text(&["pi", &saved, "-r", &fresh]).ok();
+    let script = fx.root.join("fresh/src/Workspace/Spawner.server.luau");
+    let (imported, mine) = (fs::read_to_string(&script).unwrap(), "print('mine')\n");
+    fx.text(&["pi", &saved, "-r", &fresh]).ok();
+    fs::write(&script, mine).unwrap();
+    let store = fx.path("fresh/instances/Workspace.renium");
+    fx.text(&["bs", "-f", &store, "-p", "Gravity", "--num", "12"])
+        .ok();
+    let refused = fx.text(&["pi", &saved, "-r", &fresh]).err();
+    for word in [
+        "would overwrite or delete files that changed since the last import",
+        "src/Workspace/Spawner.server.luau",
+        "instances/Workspace.renium",
+        "--replace-local",
+    ] {
+        assert!(refused.contains(word), "{refused}");
+    }
+    assert_eq!(fs::read_to_string(&script).unwrap(), mine);
+    assert_eq!(fx.both(&["bg", "-f", &store, "-p", "Gravity"]), json!(12.0));
+    fx.text(&["pi", &saved, "-r", &fresh, "--replace-local"])
+        .ok();
+    assert_eq!(fs::read_to_string(&script).unwrap(), imported);
+    assert_eq!(
+        fx.both(&["bg", "-f", &store, "-p", "Gravity"]),
+        json!(150.0)
+    );
+}
+
+#[test]
+fn a_module_named_like_a_script_kind_has_a_file_of_its_own() {
+    let fx = Fixture::new("kind-names");
+    let service = "ServerScriptService";
+    for (name, class) in [
+        ("Shop", "Script"),
+        ("Shop.server", "ModuleScript"),
+        ("Shop", "LocalScript"),
+        ("Shop.client", "ModuleScript"),
+    ] {
+        fx.text(&[
+            "ba",
+            "-f",
+            &fx.store_arg(service),
+            "-n",
+            name,
+            "-c",
+            class,
+            "--no-parent",
+        ])
+        .ok();
+    }
+    let names = fx.names(service);
+    let mut files = (0..names.len())
+        .filter(|row| names[*row].starts_with("Shop"))
+        .map(|row| {
+            let file = fx.source_path(service, row);
+            assert!(file.is_file(), "{}", file.display());
+            file.file_name().unwrap().to_string_lossy().into_owned()
+        })
+        .collect::<Vec<_>>();
+    files.sort();
+    assert_eq!(
+        files,
+        [
+            "Shop.client_2.luau",
+            "Shop.server.luau",
+            "Shop.server_2.luau",
+            "Shop_2.client.luau"
+        ]
+    );
+}
+
+#[test]
+fn chosen_scripts_are_compared_and_copied_between_two_projects() {
+    let (fx, other) = (Fixture::new("chosen-a"), Fixture::new("chosen-b"));
+    let chosen = [
+        "src/Workspace/Spawner.server.luau",
+        "src/ReplicatedStorage/Shared/Config.luau",
+    ];
+    let mine = ["print('mine')\n", "return 'mine'\n"];
+    for (file, text) in chosen.iter().zip(mine) {
+        assert!(fx.exists(file), "{file}");
+        fs::write(fx.root.join(file), text).unwrap();
+    }
+    let sides = [&fx, &other].map(|side| side.root.to_string_lossy().into_owned());
+    let compare = |more: &[&str]| {
+        let args = ["cmp", &sides[0], &sides[1], "--scripts", chosen[0]];
+        fx.json(&[&args[..], more].concat()).ok()
+    };
+    let told = compare(&[]).to_string();
+    assert!(told.contains("Spawner"), "{told}");
+    assert!(!told.contains("Config"), "{told}");
+    let held = || chosen.map(|file| fs::read_to_string(other.root.join(file)).unwrap());
+    let before = held();
+    assert_ne!(before[0], mine[0]);
+    compare(&["--copy"]);
+    assert_eq!(held(), [mine[0].to_owned(), before[1].clone()]);
+    assert!(!compare(&[]).to_string().contains("mine"));
+}
+
+#[test]
+fn a_file_whose_name_is_no_instance_name_is_no_store() {
+    let fx = Fixture::new("dots-store");
+    let store = fx.store("Workspace");
+    let before = fx.both(&["tr", "Workspace", "--depth", "3", "-r", &fx.path("")]);
+    for name in ["...renium", "..renium"] {
+        fs::copy(&store, store.with_file_name(name)).unwrap();
+    }
+    let stores = crate::project::storage::store_files(&fx.root).unwrap();
+    assert_eq!(stores.len(), 3, "{stores:?}");
+    let out = fx.path("out.rbxl");
+    fx.text(&[
+        "build",
+        "--project",
+        &fx.path("renium.project.jsonc"),
+        "-o",
+        &out,
+    ])
+    .ok();
+    assert_eq!(
+        fx.both(&["tr", "Workspace", "--depth", "3", "-r", &fx.path("")]),
+        before
+    );
+}
+
+#[test]
+fn a_comparison_names_the_changed_values_alone_and_cuts_long_ones() {
+    let (fx, other) = (Fixture::new("values-a"), Fixture::new("values-b"));
+    for side in [&fx, &other] {
+        let store = side.store_arg("Workspace");
+        let add = ["ba", "-f", &store, "-n", "Long", "-c", "StringValue"];
+        side.text(&[&add[..], &["--no-parent"]].concat()).ok();
+    }
+    let compare = |more: &[&str]| {
+        let sides = [&fx, &other].map(|side| side.root.to_string_lossy().into_owned());
+        fx.text(&[&["cmp", &sides[0], &sides[1]], more].concat())
+    };
+    assert_eq!(compare(&["--full"]).ok()["matches"], json!(true));
+    let store = other.store_arg("Workspace");
+    let long = "long text ".repeat(20_000);
+    for set in [
+        ["Door", "-p", "Transparency", "--num", "0.25"],
+        ["Long", "-p", "Value", "--str", &long],
+    ] {
+        other.text(&[&["bs", "-f", &store], &set[..]].concat()).ok();
+    }
+    let told = compare(&["--full"]).ok().to_string();
+    for (word, is_told) in [
+        ("Transparency", true),
+        ("Long", true),
+        ("Anchored", false),
+        ("Gravity", false),
+        ("Spawner", false),
+    ] {
+        assert_eq!(told.contains(word), is_told, "{word}: {told}");
+    }
+    let told = compare(&["--full", "--values"]);
+    assert!(told.error.is_none());
+    assert!(told.stdout.len() < 2_000 && told.value.to_string().len() < 5_000);
+}

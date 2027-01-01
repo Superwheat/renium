@@ -2663,6 +2663,42 @@ fn store_edits_refuse_changes_inside_a_read_only_link() {
 }
 
 #[test]
+fn a_model_with_a_linked_package_comes_in_whole_without_the_link() {
+    use rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+    let fx = Fixture::new("model-package-link");
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let named = |class: &str, name: &str| InstanceBuilder::new(class).with_name(name);
+    let gear = named("Model", "Gear")
+        .with_child(named("PackageLink", "PackageLink"))
+        .with_child(named("Part", "Handle"));
+    dom.insert(
+        dom.root_ref(),
+        named("Model", "Kit")
+            .with_child(named("Part", "Base"))
+            .with_child(gear),
+    );
+    let file = fx.root.join("kit.rbxm");
+    write_model_file(&file, &dom);
+    let file = file.to_string_lossy();
+    let told = fx.json(&["mip", "Workspace", "-m", &file, "-r", &fx.path("")]);
+    let told = told.ok().to_string();
+    assert!(told.to_lowercase().contains("link"), "{told}");
+    let document = fx.read_store("Workspace");
+    let parent = |name: &str| {
+        let mut held = document.instances.iter();
+        let held = held.find(|instance| instance.name == name).unwrap();
+        document.instances[held.parent_index.unwrap()].name.as_str()
+    };
+    assert_eq!(
+        ["Base", "Gear", "Handle"].map(parent),
+        ["Kit", "Kit", "Gear"]
+    );
+    let classes = document.instances.iter().map(|held| &*held.class_name);
+    assert!(classes.into_iter().all(|class| class != "PackageLink"));
+}
+
+#[test]
 fn an_imported_model_is_edited_under_one_name_per_value() {
     use rbx_dom_weak::types::{CFrame, Color3uint8, Matrix3, Variant, Vector3};
     use rbx_dom_weak::{InstanceBuilder, WeakDom};

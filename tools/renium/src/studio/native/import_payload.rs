@@ -657,6 +657,29 @@ struct PayloadEncodeState {
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
+fn unknown_class(dom: &RbxWeakDom, members: &[RbxRef], class: rbx_dom_weak::Ustr) -> String {
+    let is_it = |it: &&RbxRef| dom.get_by_ref(**it).is_some_and(|it| it.class == class);
+    let mut paths = crate::rbx::model::RbxDomPaths::new(dom);
+    let named = members.iter().find(is_it).map(|it| paths.parts(*it).0);
+    let named = named.map_or_else(String::new, |path| path.join("."));
+    format!("Studio cannot create {named}: Roblox has no class {class}")
+}
+
+#[test]
+fn an_instance_of_an_unknown_class_is_named() {
+    let mut dom = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
+    let storage = dom.insert(dom.root_ref(), RbxInstanceBuilder::new("ServerStorage"));
+    let gate = dom.insert(storage, RbxInstanceBuilder::new("Model").with_name("Gate"));
+    let odd = dom.insert(
+        gate,
+        RbxInstanceBuilder::new("NoSuchClass").with_name("Odd"),
+    );
+    assert_eq!(
+        unknown_class(&dom, &[storage, gate, odd], "NoSuchClass".into()),
+        "Studio cannot create ServerStorage.Gate.Odd: Roblox has no class NoSuchClass"
+    );
+}
+
 fn encode_services_payload(
     state: PayloadEncodeState,
 ) -> Result<(Vec<u8>, EditorNativeReplacement, usize)> {
@@ -787,7 +810,7 @@ fn encode_services_payload(
                 let class = database
                     .classes
                     .get(class_ustr.as_str())
-                    .context("Native reader class is absent from reflection metadata")?;
+                    .with_context(|| unknown_class(dom, members, class_ustr))?;
                 if !class.tags.contains(&rbx_reflection::ClassTag::Service) {
                     classes.push(EditorNativeClass {
                         name: class_ustr.to_string(),

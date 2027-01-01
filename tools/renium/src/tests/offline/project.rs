@@ -4248,6 +4248,31 @@ fn an_edit_changes_the_one_script_its_target_names() {
     assert_eq!(fs::read_to_string(&copy).unwrap(), "return 1\n");
 }
 
+#[test]
+fn links_that_are_up_to_date_are_neither_named_nor_written() {
+    let fx = Fixture::new("links-up-to-date");
+    let root = fx.path("");
+    let run = |args: &[&str]| fx.json(&[args, &["-r", &root]].concat()).ok();
+    let shared = "ReplicatedStorage.Shared";
+    let folder = ["--link-folder", "links", "--id", "shared", "--path", shared];
+    run(&[&["lkp", "--service", "ReplicatedStorage"], &folder[..]].concat());
+    let copy = ["--id", "shared", "--path", "ReplicatedStorage.Copy"];
+    run(&[&["lka", "--service", "ReplicatedStorage"], &copy[..]].concat());
+    let first = run(&["lk"]);
+    assert_ne!(first["changedPaths"], json!([]), "{first}");
+    let store = fx.store("ReplicatedStorage");
+    let held = || {
+        let written = fs::metadata(&store).unwrap().modified().unwrap();
+        (fs::read(&store).unwrap(), written)
+    };
+    let before = held();
+    let again = run(&["lk"]);
+    assert_eq!(again["processedTargets"], json!(2), "{again}");
+    let changed = again["changedPaths"].as_array().map_or(0, Vec::len);
+    assert_eq!(changed, 0, "{again}");
+    assert!(held() == before);
+}
+
 /// A metadata file describes its instance by name, so it has to go where that
 /// goes. Of two instances with the name it describes the first.
 #[test]

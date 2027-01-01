@@ -174,3 +174,38 @@ pub(crate) fn keep_aside(
     }
     aside.write(&last.path)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_edited_since_a_sync_went_past_them_are_named() -> Result<()> {
+        let root = crate::tests::support::temp_dir("edited-aside");
+        let folder = root.join("src/Workspace/Kit");
+        fs::create_dir_all(&folder)?;
+        for name in ["Stays", "Edited", "Removed"] {
+            fs::write(folder.join(name).with_extension("luau"), "return 1\n")?;
+        }
+        let kit = PathBuf::from("src/Workspace/Kit");
+        let kept = Kept {
+            service: "Workspace".into(),
+            files: digests(&root, &kit)?.into_iter().collect(),
+            said: false,
+            told: None,
+        };
+        assert_eq!(edited_aside(&root, "pair")?, BTreeSet::new());
+        let state = pull_state_path(&root, "pair");
+        fs::create_dir_all(state.parent().unwrap())?;
+        Aside(BTreeMap::from([(kit.clone(), kept)])).write(&state)?;
+        assert_eq!(edited_aside(&root, "pair")?, BTreeSet::new());
+        fs::write(folder.join("Edited.luau"), "return 2\n")?;
+        fs::write(folder.join("New.luau"), "return 3\n")?;
+        fs::remove_file(folder.join("Removed.luau"))?;
+        let edited = ["Edited", "New", "Removed"].map(|name| kit.join(name).with_extension("luau"));
+        assert_eq!(edited_aside(&root, "pair")?, BTreeSet::from(edited));
+        settle_aside(&root, "pair", &[kit], true)?;
+        assert_eq!(edited_aside(&root, "pair")?, BTreeSet::new());
+        Ok(())
+    }
+}
