@@ -22,6 +22,8 @@ use super::*;
 use crate::editor::types::{BulkColumnKind, BulkPropertyValues, EditorBulkPropertyPatch};
 use crate::tests::support::{SimRng as Rng, run_seeds_and, told};
 
+mod panel_switches;
+
 type Marks = BTreeMap<String, usize>;
 
 thread_local! {
@@ -282,6 +284,11 @@ fn captured(
     Ok((captured, staged))
 }
 
+thread_local! {
+    /// The UniqueId of the instance that each id of a read of the day names.
+    static READ_AS: std::cell::RefCell<Vec<(String, Option<Value>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Gives the instances of a capture ids that no other read of Studio gave them.
 fn renumber(captured: &mut ProjectSnapshot) -> Result<()> {
     let mut stores = Vec::new();
@@ -292,12 +299,22 @@ fn renumber(captured: &mut ProjectSnapshot) -> Result<()> {
             stores.push((path.clone(), decode_settings_bytecode(bytes)?));
         }
     }
-    let ids = stores.iter().flat_map(|(_, store)| &store.instances);
-    let ids = ids.map(|row| row.settings_id.clone()).collect::<Vec<_>>();
+    let rows = stores.iter().flat_map(|(_, store)| &store.instances);
+    let own = |row: &SettingsBytecodeInstance| {
+        let own = row.properties.get("UniqueId").cloned();
+        (row.settings_id.clone(), own)
+    };
+    let (ids, own): (Vec<_>, Vec<_>) = rows.map(own).unzip();
+    let first = 1000 + READ_AS.with_borrow(Vec::len);
     let anew = |id: &str| {
         let at = ids.iter().position(|known| known == id)?;
-        Some(format!("debug:7_{}", 1000 + at))
+        Some(format!("debug:7_{}", first + at))
     };
+    let named = ids
+        .iter()
+        .zip(own)
+        .filter_map(|(id, own)| Some((anew(id)?, own)));
+    READ_AS.with_borrow_mut(|read| read.extend(named.collect::<Vec<_>>()));
     for (path, mut store) in stores {
         for row in store
             .instances
@@ -496,6 +513,21 @@ fn held_in(studio: &Tree, service: &str, id: &str) -> Option<String> {
         .find(|id| studio.nodes.contains_key(id) && studio.service_of(id) == Some(service))
 }
 
+/// `held_in` for an id of a read of Studio too, by which the plugin finds the
+/// instance as long as the session lasts.
+fn instance_of(studio: &Tree, service: &str, id: &str) -> Option<String> {
+    held_in(studio, service, id).or_else(|| {
+        READ_AS.with_borrow(|read| {
+            let (_, own) = read.iter().find(|(named, _)| named == id)?;
+            let is_it = |id: &&String| {
+                Some(super::super::sim::unique_id(id)) == *own
+                    && studio.service_of(id) == Some(service)
+            };
+            studio.nodes.keys().find(is_it).cloned()
+        })
+    })
+}
+
 /// The instance at `row` as a push describes it, with the reference into
 /// another service that it `told`.
 fn sent_node(document: &SettingsBytecode, row: usize, service: &str, told: Option<&Value>) -> Node {
@@ -504,6 +536,8 @@ fn sent_node(document: &SettingsBytecode, row: usize, service: &str, told: Optio
         let shape = crate::settings::held::resolve(shape);
         String::from_utf8(base64::decode(shape.get("base64")?.as_str()?).ok()?).ok()
     });
+    let context = instance.properties.get("RunContext");
+    let context = context.and_then(|value| value.get("name")?.as_str());
     let value = instance.properties.get("Value").and_then(|value| {
         let leads_out = |value: &&Value| {
             let path = value.get("pathSegments");
@@ -528,7 +562,7 @@ fn sent_node(document: &SettingsBytecode, row: usize, service: &str, told: Optio
         name: instance.name.clone(),
         class: instance.class_name.clone(),
         parent: None,
-        value: shape.or(value),
+        value: shape.or(value).or(context.map(str::to_string)),
         attributes: (instance.attributes.iter())
             .map(|(key, value)| (key.clone(), text(value).unwrap_or("?").to_string()))
             .collect(),
@@ -573,6 +607,9 @@ fn take_patches(studio: &mut Tree, patches: &[EditorBulkPropertyPatch]) -> Resul
                 match column.kind {
                     BulkColumnKind::Property if name == "Value" => {
                         node.value = text(value).map(str::to_string);
+                    }
+                    BulkColumnKind::Property if name == "RunContext" => {
+                        node.value = value["name"].as_str().map(str::to_string);
                     }
                     BulkColumnKind::Attribute => match text(value) {
                         Some(value) => drop(node.attributes.insert(name, value.into())),
@@ -700,7 +737,7 @@ fn take_push(
             let instance = &document.instances[row];
             let id = &instance.settings_id;
             let is_made = input.plan.recreates(service, id);
-            let went = held_in(&before, service, id).filter(|id| gone.contains(id));
+            let went = instance_of(&before, service, id).filter(|id| gone.contains(id));
             let above = (instance.parent_index).is_some_and(|above| lost.contains(&above));
             let is_named = named.contains(&format!("{service}/{id}"));
             if let Some(went) = went.filter(|_| is_made || above && !is_named) {
@@ -715,11 +752,12 @@ fn take_push(
             node.parent = (instance.parent_index)
                 .map(|parent| &document.instances[parent].settings_id)
                 .map(|parent| {
-                    held_in(studio, service, &id_there(parent)).unwrap_or_else(|| parent.clone())
+                    instance_of(studio, service, &id_there(parent))
+                        .unwrap_or_else(|| parent.clone())
                 });
             if node.source.is_some() {
                 let path = names_down_to(&document, row);
-                let held = held_in(&before, service, id);
+                let held = instance_of(&before, service, id);
                 let sent = sources.get(&(service.clone(), id.clone()));
                 node.source = (sent.map(|(source, _)| source.clone()))
                     .or_else(|| lost.contains(&row).then(String::new))
@@ -729,10 +767,11 @@ fn take_push(
                     .or(node.source);
             }
             let there = id_there(id);
-            let known = held_in(studio, service, &there).or_else(|| {
-                held_in(&before, service, &there).filter(|id| !studio.nodes.contains_key(id))
+            let known = instance_of(studio, service, &there).or_else(|| {
+                instance_of(&before, service, &there).filter(|id| !studio.nodes.contains_key(id))
             });
-            if let Some(known) = known.as_ref().filter(|_| there != *id) {
+            let is_other = |known: &&String| ![id, &twin(id, service)].contains(known);
+            if let Some(known) = known.as_ref().filter(is_other) {
                 found_by_place.insert(id.clone(), known.clone());
             }
             // The plugin knows an instance by its place too, unless the push
@@ -777,7 +816,7 @@ fn take_push(
         for change in (changes.instance_changes.iter()).filter(|change| change.service == *service)
         {
             for instance in &change.instances {
-                let held = held_in(&before, service, &instance.settings_id).is_some();
+                let held = instance_of(&before, service, &instance.settings_id).is_some();
                 let is_made = input.plan.recreates(service, &instance.settings_id);
                 if let Some(row) = rows.get(&instance.settings_id)
                     && (!held || is_made || change.mode == "replaceInstances")
@@ -3117,6 +3156,7 @@ pub(super) fn no_record(identity: &PairIdentity) -> PairRecord {
 }
 
 fn day_fixture() -> Result<Fixture> {
+    READ_AS.take();
     let mut fixture = Fixture::new()?;
     fixture.context.experience.clone_from(&fixture.context.root);
     (fixture.context.place_id, fixture.context.game_id) = (None, None);

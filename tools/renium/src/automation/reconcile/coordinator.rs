@@ -1,4 +1,5 @@
 use super::common_state::PlacesTaken;
+use super::held_back::{LastHeld, Sides};
 use super::lost_stores::with_stores_never_had;
 use super::unlike_rows::{ids_under, with_ids};
 use super::*;
@@ -122,9 +123,118 @@ type ComparedCapture = (
 struct HeldAtStart {
     switches: HeldBack,
     last: SyncedFiles,
+    /// What that had at the paths of a push, whose record removes the copies.
+    sent: PathMap<FileBytes>,
     there: ProjectSnapshot,
     /// The same as the stores tell it, where they alone do.
     in_stores: Option<HeldAtPull>,
+}
+
+impl HeldAtStart {
+    fn last(&self) -> LastHeld<'_> {
+        LastHeld::beside(&self.last, &self.sent)
+    }
+
+    /// Takes what the last sync had at `paths` before a push of these.
+    fn take_before_push(&mut self, paths: &HashSet<PathBuf>) {
+        for path in paths {
+            if let Some(bytes) = self.last.kept(path) {
+                self.sent.insert(path.clone(), bytes);
+            }
+        }
+    }
+
+    /// What a push sends for Studio to have the `merged` files beside what is
+    /// held back of it, which `studio` is without, and what takes a decision.
+    /// The `changes` of Studio are then those to all it holds.
+    fn sent_beside(
+        &self,
+        [merged, studio]: [&ProjectSnapshot; 2],
+        decisions: ConflictDecisions,
+        changes: &mut MergeChanges,
+    ) -> Result<(ProjectSnapshot, Vec<Conflict>)> {
+        let held = studio.unlike(&self.there).cloned();
+        let held = held.collect::<HashSet<_>>();
+        // A merge names all instances as its last sync does, and what was read
+        // of Studio has ids of that read.
+        let files = |path: &Path| match merged.entries.get(path) {
+            Some(SnapshotEntry::File(bytes)) => Some(bytes.clone()),
+            _ => None,
+        };
+        let last = super::unlike_rows::with_the_files_ids(merged, studio, (|_: &Path| None, files));
+        let sides = SnapshotSides {
+            baseline: Some(&last),
+            editor: merged,
+            studio: &self.there,
+            paired: None,
+            aligned: None,
+            lost: &[],
+            beside: None,
+        };
+        let (sent, conflicts, now) = merge_snapshot_sides(&sides, decisions, Some(&held))?;
+        changes.studio.retain(|path| !held.contains(path));
+        changes.studio.extend(now.studio);
+        (changes.aligned_studio).retain(|path, _| !held.contains(path));
+        changes.aligned_studio.extend(now.aligned_studio);
+        Ok((sent, conflicts))
+    }
+
+    /// What the files get of the store at `path` that a push wrote as it `is`
+    /// in Studio now: what that made beside what was `sent` goes into what the
+    /// `files` have, which are without what the switches hold back.
+    fn without_it(
+        &self,
+        root: &Path,
+        path: &PathBuf,
+        [sent, files]: [&ProjectSnapshot; 2],
+        is: &SnapshotEntry,
+    ) -> Result<SnapshotEntry> {
+        let all_files = files;
+        let [sent, files] = [sent, files].map(|side| side.entries.get(path));
+        if !is_store_path(path) || sent == files {
+            return Ok(is.clone());
+        }
+        if let Some(files) = edited_in_studio([sent, Some(is), files])? {
+            return Ok(files);
+        }
+        let bytes = |entry: Option<&SnapshotEntry>| match entry {
+            Some(SnapshotEntry::File(bytes)) => Some(bytes.clone()),
+            _ => None,
+        };
+        let sides: Sides<'_> = [&|path| Ok(bytes(all_files.entries.get(path))), &|_| {
+            Ok(bytes(Some(is)))
+        }];
+        let paths = std::iter::once(path);
+        let scope = ScopeSet::new(std::iter::once(path));
+        let stood = (self.switches).stand_in(root, paths, (self.last(), &scope), sides)?;
+        Ok(stood
+            .at(path)
+            .map_or_else(|| is.clone(), SnapshotEntry::File))
+    }
+}
+
+/// Takes the files a push made into the `merged` ones, and into what was sent
+/// where that is `beside` what Studio's switches hold back. Answers their paths.
+fn written_by_push(
+    root: &Path,
+    generated: ProjectSnapshot,
+    mut beside: Option<(&HeldAtStart, &mut ProjectSnapshot)>,
+    merged: &mut ProjectSnapshot,
+) -> Result<Vec<PathBuf>> {
+    let mut written = Vec::new();
+    for (path, entry) in generated.entries {
+        let for_files = match &mut beside {
+            Some((held, sent)) => {
+                let files = held.without_it(root, &path, [&**sent, &*merged], &entry)?;
+                sent.entries.insert(path.clone(), entry);
+                files
+            }
+            None => entry,
+        };
+        merged.entries.insert(path.clone(), for_files);
+        written.push(path);
+    }
+    Ok(written)
 }
 
 impl ReconcileCapture {
@@ -726,12 +836,14 @@ fn compared_capture(
             let mut there = capture.studio.clone();
             let staged = (&*capture.stage.project_root, capture.stage.publish_paths());
             let sides = (&capture.editor, &mut capture.studio);
-            let (is_held, in_stores) = switches.stand_in_capture((root, staged), &last, sides)?;
+            let (is_held, in_stores) =
+                switches.stand_in_capture((root, staged), (&last).into(), sides)?;
             if is_held {
                 in_another_order(root, &setup.key, (&capture.editor, &mut there))?;
                 capture.held_back = Some(HeldAtStart {
                     switches,
                     last,
+                    sent: PathMap::new(),
                     there,
                     in_stores,
                 });
@@ -2439,7 +2551,7 @@ impl Coordinator {
             loaded_baseline,
             link_enforcement,
             publish_paths,
-            held_back,
+            mut held_back,
         } = capture;
         let keep_known = |known: Option<(Value, HeldAtPull)>,
                           sent: &HeldEntries,
@@ -2604,25 +2716,22 @@ impl Coordinator {
         let keeps_ids = |path: &Path, merged: &ProjectSnapshot| {
             super::unlike_rows::keeps_ids(editor.entries.get(path), merged.entries.get(path))
         };
+        if let Some(held) = &mut held_back {
+            held.take_before_push(&changes.studio);
+        }
         // An instance is sent with all its values: those Studio's switches hold
-        // back go there as Studio has them.
+        // back go there as Studio has them. A script can have another file there
+        // than in the project then.
         let mut whole = None;
+        let mut in_files = HashSet::new();
         if let Some(held) = held_back.as_ref().filter(|_| !changes.studio.is_empty()) {
-            let sides = SnapshotSides {
-                baseline: Some(&studio),
-                editor: &merged,
-                studio: &held.there,
-                paired: None,
-                aligned: None,
-                lost: &[],
-                beside: None,
-            };
-            let (sent, conflicts, now) =
-                merge_snapshot_sides(&sides, comparison_decisions(setup, &record), None)?;
+            let decisions = comparison_decisions(setup, &record);
+            in_files.clone_from(&changes.studio);
+            let (sent, conflicts) =
+                held.sent_beside([&merged, &studio], decisions, &mut changes)?;
             if !conflicts.is_empty() {
                 return hold_for_conflicts(context, setup, &mut record, &studio_state, conflicts);
             }
-            (changes.studio, changes.aligned_studio) = (now.studio, now.aligned_studio);
             whole = Some((sent, &held.there));
         }
         let there = whole.as_ref().map_or(&studio, |(_, there)| there);
@@ -2715,6 +2824,7 @@ impl Coordinator {
             );
             let pending = deferred_fields(&pushed.summary)?;
             let generated = pushed.generated;
+            changes.studio.extend(in_files);
             // Studio now holds the project's content for these paths. Record
             // that before anything else can fail, or the next reconcile would
             // mistake Renium's own push for a Studio edit and report a conflict.
@@ -2727,10 +2837,10 @@ impl Coordinator {
             let generated_paths = generated.entries.keys().cloned().collect::<HashSet<_>>();
             if !generated_paths.is_empty() {
                 apply_snapshot_paths(&stage.project_root, &generated_paths, &generated)?;
-                for (path, entry) in generated.entries {
-                    merged.entries.insert(path.clone(), entry);
-                    changes.studio.insert(path);
-                }
+                let whole = whole.as_mut().map(|(sent, _)| sent);
+                let beside = held_back.as_ref().zip(whole);
+                let written = written_by_push(root, generated, beside, &mut merged)?;
+                changes.studio.extend(written);
             }
             log_reconcile_timing("Studio push", phase);
             let phase = Instant::now();
@@ -2759,7 +2869,13 @@ impl Coordinator {
             // had, with what was sent. Only what Studio did not verify of that
             // is read back.
             let synced = changes.studio.union(&changes.editor).cloned().collect();
-            apply_snapshot_paths(&stage.project_root, &changes.editor, &merged)?;
+            // A folder that is published has to hold the files, not what was
+            // sent beside what is held back.
+            let for_files = match whole {
+                Some(_) => &synced,
+                None => &changes.editor,
+            };
+            apply_snapshot_paths(&stage.project_root, for_files, &merged)?;
             let mut readback = studio;
             let mut captured_again = HashSet::new();
             if services.is_empty() {
@@ -2791,7 +2907,7 @@ impl Coordinator {
                         captured_stage.publish_paths(),
                     );
                     let sides = (&merged, &mut captured);
-                    (held.switches).stand_in_capture((root, staged), &held.last, sides)?;
+                    (held.switches).stand_in_capture((root, staged), held.last(), sides)?;
                 }
                 overlay_snapshot_paths(&mut readback, &merged, &synced);
                 let read = within(&synced);
