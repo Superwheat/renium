@@ -1305,6 +1305,51 @@ fn a_file_beside_a_linked_copy_is_named_and_stays() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// However many copies a package has, a push reads it once.
+#[test]
+fn a_push_reads_a_package_with_many_copies_once() {
+    let root = temp_dir("link-package-reads");
+    crate::tests::support::write_packed_link_project(&root);
+    let store = root.join("instances").join("ReplicatedStorage.renium");
+    let mut document = SettingsBytecode::read_file(&store).unwrap();
+    let mut targets = vec![json!(["ReplicatedStorage", "Shared"])];
+    for copy in 0..12 {
+        let name = format!("Shared{copy}");
+        targets.push(json!(["ReplicatedStorage", &name]));
+        let at = document.instances.len();
+        document.instances.push(settings_instance(
+            format!("copy:{copy}"),
+            name,
+            "Folder",
+            Some(0),
+        ));
+        let mut util = document.instances[2].clone();
+        util.settings_id = format!("util:{copy}");
+        util.parent_index = Some(at);
+        document.instances.push(util);
+    }
+    document.write_file(&store).unwrap();
+    let targets = (targets.iter())
+        .map(|path| json!({"service": "ReplicatedStorage", "path": path}))
+        .collect::<Vec<_>>();
+    let link = json!({"version": 1, "broken": [], "links": [{
+        "id": "shared", "readOnly": true, "targets": targets,
+        "source": {"type": "local", "path": "links/shared.renium"},
+    }]});
+    fs::write(root.join("renium-link.json"), link.to_string()).unwrap();
+    READ_ONLY_PACKAGE_READS.set(0);
+    collect_editor_changes(&PushEditorChangesArgs {
+        changed_paths: vec![store],
+        ..PushEditorChangesArgs::new(
+            ProjectSourceArgs::at(&root),
+            BridgeConnectionArgs::local(0.0),
+        )
+    })
+    .unwrap();
+    assert_eq!(READ_ONLY_PACKAGE_READS.get(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// A link whose copy was edited in the files stands in the way of what would
 /// push it, and of nothing else.
 #[test]

@@ -1798,6 +1798,27 @@ pub(crate) fn resolve_link_project_root(raw: &Path) -> Result<PathBuf> {
 mod reach_tests {
     use super::*;
 
+    /// The short form of a folder, also above something that is not there
+    /// yet, is the folder that projects are known by.
+    #[cfg(windows)]
+    #[test]
+    fn a_short_windows_name_is_the_folder_it_stands_for() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+        let long = PathBuf::from(std::env::var_os("ProgramFiles").unwrap());
+        let wide = long.as_os_str().encode_wide().chain([0]);
+        let wide = wide.collect::<Vec<_>>();
+        let mut short = vec![0u16; 260];
+        let length = unsafe { GetShortPathNameW(wide.as_ptr(), short.as_mut_ptr(), 260) };
+        short.truncate(length as usize);
+        let short = PathBuf::from(std::ffi::OsString::from_wide(&short));
+        assert!(short.to_string_lossy().contains('~'), "{}", short.display());
+        let store = Path::new("Later").join("Workspace.renium");
+        assert_eq!(expand_short_names(short.join(&store)), long.join(&store));
+        assert_eq!(place_file_path(&short), long);
+    }
+
     /// What another program reads is moved aside and replaced once it is done.
     #[test]
     fn a_file_that_is_read_for_a_moment_is_moved_and_replaced() {

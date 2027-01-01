@@ -7542,6 +7542,18 @@ fn merge_editor_summary(summary: &mut Map<String, Value>, result: &Value) {
 /// that path: class, ordinals, previous path and the match values the plugin
 /// compared, so a refused twin push can be read without the plugin's state.
 fn log_rejected_entries<T: serde::Serialize>(error: &anyhow::Error, entries: &[T]) {
+    for (level, line) in rejected_entries(error, entries) {
+        crate::app::output::log_global(level, format_args!("{line}"));
+    }
+}
+
+/// What the log says of them, each with its level: most of a long list only
+/// where everything is logged.
+fn rejected_entries<T: serde::Serialize>(
+    error: &anyhow::Error,
+    entries: &[T],
+) -> Vec<(u8, String)> {
+    let mut lines = Vec::new();
     let text = format!("{error:#}");
     let Some(path) = text
         .split_once("Could not uniquely identify ")
@@ -7564,7 +7576,7 @@ fn log_rejected_entries<T: serde::Serialize>(error: &anyhow::Error, entries: &[T
                 })
         })
     else {
-        return;
+        return lines;
     };
     let mut shown = 0;
     for entry in entries {
@@ -7600,9 +7612,9 @@ fn log_rejected_entries<T: serde::Serialize>(error: &anyhow::Error, entries: &[T
                 .map(|map| map.keys().cloned().collect::<Vec<_>>())
                 .unwrap_or_default()
         };
-        crate::app::output::log_global(
+        lines.push((
             level,
-            format_args!(
+            format!(
                 "[renium] rejected push entry {segments} class={} ordinals={} previous={}/{} identity={} id={} anchor={} recreate={} match={:?} properties={:?} attributes={:?}",
                 entry
                     .get("className")
@@ -7643,7 +7655,7 @@ fn log_rejected_entries<T: serde::Serialize>(error: &anyhow::Error, entries: &[T
                 keys("properties"),
                 keys("attributes"),
             ),
-        );
+        ));
     }
     if shown == 0 {
         let sample = entries
@@ -7657,14 +7669,15 @@ fn log_rejected_entries<T: serde::Serialize>(error: &anyhow::Error, entries: &[T
                     .unwrap_or_default()
             })
             .collect::<Vec<_>>();
-        crate::app::output::log_global(
+        lines.push((
             3,
-            format_args!(
+            format!(
                 "[renium] rejected push batch of {} entries had none at {path}; first paths {sample:?}",
                 entries.len()
             ),
-        );
+        ));
     }
+    lines
 }
 
 fn merge_editor_summary_checked(summary: &mut Map<String, Value>, result: &Value) -> Result<()> {
@@ -7825,6 +7838,35 @@ mod source_change_tests {
             let batches = batches.iter().map(|(batch, _)| batch.len());
             assert_eq!(batches.collect::<Vec<_>>(), sizes);
         }
+    }
+
+    /// A refused push names the entries Studio could not tell apart: three
+    /// of them always, the others where everything is logged.
+    #[test]
+    fn a_refused_push_logs_three_entries_and_the_rest_on_request() {
+        let entry = |ordinal: usize| {
+            json!({
+                "pathSegments": ["Workspace", "Twin"], "pathOrdinals": [1, ordinal],
+                "className": "Part", "settingsId": format!("twin{ordinal}"),
+            })
+        };
+        let twins = (1..=5).map(entry).collect::<Vec<_>>();
+        let refused = |text: &str| rejected_entries(&anyhow::anyhow!("{text}"), &twins);
+        let lines = refused("Could not uniquely identify Workspace.Twin (5 candidates)");
+        let levels = lines.iter().map(|(level, _)| *level);
+        assert_eq!(levels.collect::<Vec<_>>(), [3, 3, 3, 5, 5]);
+        assert!(lines[4].1.contains("id=twin5"), "{}", lines[4].1);
+        let keyed =
+            refused("Ambiguous class replacement at Workspace\0Twin\0ord\x001\x002; pull first");
+        assert_eq!(keyed, lines);
+        let elsewhere = refused("Could not uniquely identify Workspace.Other (2 candidates)");
+        assert_eq!(elsewhere.len(), 1);
+        assert!(
+            elsewhere[0]
+                .1
+                .contains("of 5 entries had none at Workspace.Other")
+        );
+        assert!(refused("Studio closed").is_empty());
     }
 
     #[test]
