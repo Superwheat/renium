@@ -17,8 +17,11 @@ use crate::tests::support::{settings_document, settings_instance, temp_dir};
 
 mod edits;
 mod files;
+mod options;
 mod project;
+mod project_options;
 mod references;
+mod requests;
 mod row_edits_sim;
 mod row_reads_sim;
 mod stores;

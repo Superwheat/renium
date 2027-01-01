@@ -2899,7 +2899,7 @@ pub(crate) fn apply_snapshot_paths(
         }),
     )?;
     paths.sort();
-    let mut file_writes: Vec<(PathBuf, &[u8])> = Vec::new();
+    let mut file_writes: Vec<(PathBuf, &FileBytes)> = Vec::new();
     let mut parents_created = HashSet::<PathBuf>::new();
     for relative in paths {
         if derived_project_path(relative) {
@@ -2923,7 +2923,7 @@ pub(crate) fn apply_snapshot_paths(
                 {
                     fs::create_dir_all(parent)?;
                 }
-                file_writes.push((path, bytes.as_slice()));
+                file_writes.push((path, bytes));
             }
             Some(SnapshotEntry::Symlink { target, directory }) => {
                 remove_path(&path)?;
@@ -2939,9 +2939,7 @@ pub(crate) fn apply_snapshot_paths(
         .try_for_each(|(path, bytes)| -> Result<()> {
             match fs::symlink_metadata(&path) {
                 Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
-                    if meta.len() == bytes.len() as u64
-                        && fs::read(&path).ok().as_deref() == Some(bytes)
-                    {
+                    if contents::holds(&path, bytes).unwrap_or(false) {
                         return Ok(());
                     }
                     fs::write(&path, bytes)

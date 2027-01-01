@@ -1157,7 +1157,7 @@ def console_filters_fold_and_follow(ctx: Context):
         newer = _poll(ctx, lambda: (lambda r: r if r.get("entries") else None)(ctx.rbx("co", "--server", "--since-seq", str(mark), timeout=60)))
         ctx.expect(newer and [e.get("message") for e in newer.get("entries")] == ["again"], f"since-seq: {newer and newer.json}")
         ctx.rbx("l", "--server", "--detach", "ticker", "local L = require(game.ReplicatedStorage.Log) task.wait(1.5) for i = 1, 3 do L.p('follow tick') task.wait(0.3) end", timeout=60)
-        streamed = _stream(ctx, 5, "co", "--server", "-f", "--grep", "follow tick")
+        streamed = _stream(ctx, 5, "co", "--server", "-f", "--interval-ms", "100", "--grep", "follow tick")
         ticks = re.findall(r"follow tick(?: \(x(\d+)\))?\r?$", streamed, re.MULTILINE)
         ctx.expect(sum(int(times or 1) for times in ticks) == 3, f"co -f: {streamed[:600]!r}")
     finally:
@@ -1521,6 +1521,7 @@ def screenshots_studio_and_client(ctx: Context):
     shot = ctx.rbx("sc", "--studio", "-o", str(ctx.root / "s.png"), timeout=120)
     ctx.expect(shot.get("target") == "studio" and shot.get("width", 0) > 100 and shot.get("height", 0) > 100 and shot.get("path"), f"sc --studio: {shot.json}")
     ctx.expect((ctx.root / "s.png").stat().st_size > 10_000, "s.png written")
+    ctx.expect(shot.seconds < 20, f"the first picture took {shot.seconds:.0f} s")
     _play(ctx)
     try:
         solo = ctx.rbx("sc", "-o", str(ctx.root / "a.png"), timeout=120)
@@ -1567,6 +1568,7 @@ def recording_round_trip(ctx: Context):
     time.sleep(5)
     ended = ctx.rbx("re", timeout=120)
     frames = ended.get("frames") or 0
+    ctx.expect("captureFallback" not in ended.json, f"the usual way to record: {ended.json}")
     ctx.expect(10 <= frames <= 35 and 2500 <= (ended.get("durationMs") or 0) <= 3500 and "achievedFps" in ended.json, f"re: {ended.json}")
     ctx.expect((ctx.root / "r.mp4").stat().st_size > 10_000, "r.mp4 written")
     ctx.expect(Path(str(ended.pointer("/review/path"))).is_file() and ended.pointer("/review/totalFrames") == frames, f"review: {ended.get('review')}")
@@ -2129,6 +2131,8 @@ def audio_mute_and_unmute(ctx: Context):
         if "without a window" in str(status.json):
             raise ScenarioSkip("a Studio without a window is never heard")
         ctx.expect(all(k in status.json for k in ("mode", "focused", "sessions", "mutedSessions")), f"audio status: {status.json}")
+        for one in [_bg(ctx, "audio", "auto", timeout=60) for _ in range(3)]:
+            ctx.expect(one.result(timeout=90).get("mode") == "auto", "three commands right behind one another")
         muted = ctx.rbx("audio", "mute", timeout=60)
         ctx.expect(muted.get("mode") == "mute" and (muted.get("mutedSessions") or 0) >= 1 and muted.get("mutedSessions") == muted.get("sessions"), f"audio mute: {muted.json}")
         unmuted = ctx.rbx("audio", "unmute", timeout=60)

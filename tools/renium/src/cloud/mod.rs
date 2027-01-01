@@ -10,6 +10,8 @@ pub(crate) mod products;
 mod routes;
 mod servers;
 mod studio;
+#[cfg(test)]
+mod tests;
 pub(crate) mod transport;
 
 pub(crate) use discovery::{

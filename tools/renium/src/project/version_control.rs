@@ -228,6 +228,21 @@ pub(crate) fn vc_init(args: VcInitArgs) -> Result<()> {
 pub(crate) fn set_up_git(args: &VcInitArgs) -> Result<Value> {
     let project_root = resolve_link_project_root(&args.project_root)?;
 
+    // Before any file is written, as Git may refuse.
+    let mut git_initialized = false;
+    if !args.skip_git {
+        let inside = vc_run_git(
+            &args.git_path,
+            &["rev-parse", "--is-inside-work-tree"],
+            &project_root,
+        )
+        .is_ok_and(|out| out.trim() == "true");
+        if !inside {
+            vc_run_git(&args.git_path, &["init"], &project_root)?;
+            git_initialized = true;
+        }
+    }
+
     // Stores that Git LFS keeps stay there.
     let other_filter = git_filter::other_filter(&args.git_path, &project_root);
     let attributes = (VC_GITATTRIBUTES_TEMPLATE.lines())
@@ -254,23 +269,12 @@ pub(crate) fn set_up_git(args: &VcInitArgs) -> Result<Value> {
         .then(|| tell_changes_on_github(&args.git_path, &project_root))
         .transpose()?;
 
-    let mut git_initialized = false;
     let mut git_configured = false;
     let mut turned_to_text = 0;
     let mut kept_binary = Vec::new();
     let mut git_root = Value::Null;
     let mut remote = Value::Null;
     if !args.skip_git {
-        let inside = vc_run_git(
-            &args.git_path,
-            &["rev-parse", "--is-inside-work-tree"],
-            &project_root,
-        )
-        .is_ok_and(|out| out.trim() == "true");
-        if !inside {
-            vc_run_git(&args.git_path, &["init"], &project_root)?;
-            git_initialized = true;
-        }
         if let Ok(top) = vc_run_git(
             &args.git_path,
             &["rev-parse", "--show-toplevel"],
@@ -1819,6 +1823,48 @@ fn reattach_orphans(
     }
 }
 
+/// What the other side removed along with an instance that a decision kept
+/// stays below that one, which would be empty without it.
+fn keep_what_it_holds(
+    merged: &mut Vec<VcMergedInstance>,
+    sides: &MergeSides<'_>,
+    removals: &Removals,
+    placement: &mut Placement,
+) {
+    for ours in [true, false] {
+        let is_kept = |(id, removal): (&String, &Removal)| {
+            removal.side == Some(ours) && sides.index(!ours, id).is_none()
+        };
+        if !removals.iter().any(is_kept) {
+            continue;
+        }
+        let document = sides.document(ours);
+        for (index, instance) in document.instances.iter().enumerate() {
+            let id = &instance.settings_id;
+            let went =
+                |id: &str| sides.index(!ours, id).is_none() && sides.ids[BASE].contains_key(id);
+            if !went(id) || removals.contains_key(id) {
+                continue;
+            }
+            let mut above = settings_parent_id(document, index);
+            while let Some(parent) = above.filter(|parent| went(parent)) {
+                if let Some(removal) = removals.get(&parent) {
+                    if removal.side == Some(ours) {
+                        placement.follows.insert(id.clone(), ours);
+                        placement.kept.insert(id.clone());
+                        placement.restored.push(id.clone());
+                        (placement.origins).insert(id.clone(), removal.conflict.clone());
+                        merged.push(merged_instance_from(document, index));
+                    }
+                    break;
+                }
+                let at = sides.index(ours, &parent);
+                above = at.and_then(|at| settings_parent_id(document, at));
+            }
+        }
+    }
+}
+
 /// Tells the resolver which instances decisions brought back, and by
 /// which conflict, since it last heard.
 fn report_restores(placement: &mut Placement, resolver: &mut dyn VcResolve) {
@@ -2148,8 +2194,21 @@ struct ReferenceSettlement<'a> {
 }
 
 impl ReferenceSettlement<'_> {
+    /// Whether an instance only side `ours` has is present by a decision for it.
+    fn kept_by(&self, ours: bool, id: &str) -> bool {
+        let removal = || self.removals.get(id)?.side;
+        self.placement.kept.contains(id)
+            && self.sides.index(!ours, id).is_none()
+            && self.placement.follows.get(id).copied().or_else(removal) == Some(ours)
+    }
+
     /// The side a reference's conflict takes, asked once per reference.
+    /// Between two instances kept for one side it is that side's.
     fn side(&mut self, referring: &str, field: &str, target: &str) -> Option<bool> {
+        let both = |ours: &bool| self.kept_by(*ours, referring) && self.kept_by(*ours, target);
+        if let Some(ours) = [true, false].into_iter().find(both) {
+            return Some(ours);
+        }
         let key = (referring.to_string(), field.to_string(), target.to_string());
         if let Some(side) = self.decided.get(&key) {
             return *side;
@@ -2310,13 +2369,7 @@ fn refer_to_what_a_decision_kept(
     settlement: &ReferenceSettlement<'_>,
     service: &str,
 ) {
-    let (sides, placement) = (settlement.sides, &*settlement.placement);
-    let kept_by = |ours: bool, id: &str| {
-        let removal = || settlement.removals.get(id)?.side;
-        placement.kept.contains(id)
-            && sides.index(!ours, id).is_none()
-            && placement.follows.get(id).copied().or_else(removal) == Some(ours)
-    };
+    let sides = settlement.sides;
     for record in merged {
         for ours in [true, false] {
             let rows = [ours, !ours].map(|side| {
@@ -2334,7 +2387,7 @@ fn refer_to_what_a_decision_kept(
                     let mut kept = false;
                     for_each_reference(value, &mut |object| {
                         let target = same_store_reference_id(object, service);
-                        kept |= target.is_some_and(|id| kept_by(ours, id));
+                        kept |= target.is_some_and(|id| settlement.kept_by(ours, id));
                     });
                     if kept && names_nothing(lacks.get(field)) && names_nothing(now.get(field)) {
                         now.insert(field.clone(), value.clone());
@@ -2820,6 +2873,7 @@ fn merge_prepared_settings_documents(
             .collect(),
         ..Placement::default()
     };
+    keep_what_it_holds(&mut merged, &sides, &removals, &mut placement);
     reattach_orphans(&mut merged, &sides, &mut placement, |record| {
         orphan_side(&mut *resolver, &sides, &removals, record)
     });

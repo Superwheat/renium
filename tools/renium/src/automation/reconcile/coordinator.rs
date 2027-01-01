@@ -1257,7 +1257,7 @@ pub(super) fn read_back_changed(
         return Ok(None);
     }
     let mut stores = (taken.stores.into_iter())
-        .map(|store| (store.path, Some(SnapshotEntry::file(store.now))))
+        .map(|store| (store.path, store.now.map(SnapshotEntry::File)))
         .collect::<HeldEntries>();
     studio.exchange(&mut stores);
     Ok(Some(studio))
@@ -1713,7 +1713,7 @@ fn stores_moved_since_of(
         .map(|(path, then)| (path.clone(), Some(then.clone())))
         .collect::<HeldEntries>();
     let now = (taken.stores.into_iter()).filter(|store| is_store_path(&store.path));
-    stores.extend(now.map(|store| (store.path, Some(SnapshotEntry::File(store.now)))));
+    stores.extend(now.map(|store| (store.path, store.now.map(SnapshotEntry::File))));
     Ok(Ok(stores))
 }
 
@@ -2117,7 +2117,7 @@ fn capture_moved_services_of(
     let mut now = HeldEntries::new();
     for store in stores {
         restructured.extend((store.restructured).map(|document| (store.path.clone(), document)));
-        now.insert(store.path, Some(SnapshotEntry::File(store.now)));
+        now.insert(store.path, store.now.map(SnapshotEntry::File));
     }
     studio.exchange(&mut now);
     let captured = if whole.is_empty() {

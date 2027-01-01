@@ -107,13 +107,24 @@ thread_local! {
 }
 
 pub(crate) fn temp_dir(tag: &str) -> PathBuf {
+    new_dir_in(&std::env::temp_dir(), tag)
+}
+
+/// `temp_dir` for a program that the test starts: nothing may be started from
+/// some temporary folders.
+#[cfg(unix)]
+pub(crate) fn program_dir(tag: &str) -> PathBuf {
+    new_dir_in(std::env::current_exe().unwrap().parent().unwrap(), tag)
+}
+
+fn new_dir_in(folder: &Path, tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let path = std::env::temp_dir().join(format!("renium-test-{tag}-{timestamp}-{sequence}"));
+    let path = folder.join(format!("renium-test-{tag}-{timestamp}-{sequence}"));
     fs::create_dir_all(&path).unwrap();
     MADE.with(|made| made.0.borrow_mut().push(path.clone()));
     crate::system::files::canonical_path(&path)
@@ -396,15 +407,65 @@ pub(crate) fn is_wine() -> bool {
     false
 }
 
+/// A new folder that programs can be run from, which the temporary one is not
+/// everywhere, and what removes it at the end.
+#[cfg(unix)]
+pub(crate) fn folder_for_programs(tag: &str) -> (PathBuf, impl Drop) {
+    struct Removed(PathBuf);
+    impl Drop for Removed {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let folder = crate::system::files::create_unique_directory(&built(""), tag).unwrap();
+    (folder.clone(), Removed(folder))
+}
+
 /// Whether this is the process that runs only `test`, the full name of the
 /// calling test. If not, starts it, and the test passed there.
 pub(crate) fn runs_in_its_own_process(test: &str) -> bool {
+    runs_alone_with(test, &[])
+}
+
+/// `runs_in_its_own_process` for somebody who has only now begun with Renium:
+/// their folders are empty, `KEY_ENV` holds the key `the-key`, and releases
+/// and Studio patches are signed with `signing_key`.
+pub(crate) fn runs_for_a_new_user(test: &str) -> bool {
+    let home = temp_dir("user");
+    let home = home.to_str().unwrap();
+    let folders = [
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+    ];
+    let state = format!("{home}/state");
+    let mut user = folders.map(|folder| (folder, home)).to_vec();
+    let signs = base64::encode(signing_key().verifying_key().to_bytes());
+    user.extend([
+        ("XDG_STATE_HOME", state.as_str()),
+        (KEY_ENV, "the-key"),
+        ("RENIUM_UPDATE_PUBLIC_KEY", &signs),
+    ]);
+    runs_alone_with(test, &user)
+}
+
+pub(crate) const KEY_ENV: &str = "RENIUM_TEST_KEY";
+
+pub(crate) fn signing_key() -> ed25519_dalek::SigningKey {
+    ed25519_dalek::SigningKey::from_bytes(&[7; 32])
+}
+
+fn runs_alone_with(test: &str, environment: &[(&str, &str)]) -> bool {
     const MARK: &str = "RENIUM_TEST_ALONE";
     if std::env::var_os(MARK).is_some() {
         return true;
     }
     let ran = crate::system::tools::hidden_command(std::env::current_exe().unwrap())
         .args(["--exact", test])
+        .envs(environment.iter().copied())
         .env(MARK, "1")
         .output()
         .unwrap();

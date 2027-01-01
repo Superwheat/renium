@@ -1,0 +1,988 @@
+//! What only the program itself shows: what it prints where, how it ends, and
+//! what it keeps in the home of whoever runs it.
+
+use std::fs;
+use std::path::Path;
+
+use serde_json::Value;
+
+mod scratch;
+
+use scratch::{Scratch, Told};
+
+fn given(scratch: &Scratch, folder: &Path, args: &[&str], input: &str) -> Told {
+    scratch.run(folder, args, input)
+}
+
+fn run(scratch: &Scratch, folder: &Path, args: &[&str]) -> Told {
+    given(scratch, folder, args, "")
+}
+
+/// A home with a project that has a door and a script in Workspace.
+fn project(tag: &str) -> (Scratch, std::path::PathBuf) {
+    let scratch = Scratch::new(tag);
+    scratch.checked_for_updates();
+    let game = scratch.0.join("game");
+    fs::create_dir(&game).unwrap();
+    for args in [
+        &["init"][..],
+        &[
+            "ba",
+            "Workspace",
+            "-n",
+            "Door",
+            "-c",
+            "Part",
+            "-p",
+            "Transparency=0.5",
+        ],
+        &["cr", "Workspace", "--name", "Main", "--class", "Script"],
+    ] {
+        let told = run(&scratch, &game, args);
+        assert!(told.ok, "{args:?}: {}{}", told.out, told.err);
+    }
+    (scratch, game)
+}
+
+/// Every command that can print its answer over several lines.
+#[test]
+fn pretty_prints_the_same_answer_over_several_lines() {
+    let (scratch, game) = project("pretty");
+    for line in [
+        "bep -o built.rbxl",
+        "bem Workspace Door -o door.rbxm",
+        "f Workspace -n Door",
+        "tr Workspace",
+        "in Workspace Door",
+        "bg Workspace Door -p Transparency,Anchored",
+        "q built.rbxl Door",
+        "cmp built.rbxl",
+        "xp Workspace.Door",
+        "v door.rbxm --json",
+        "v instances/Workspace.renium --json",
+        "lks",
+        "lk",
+        "bs Workspace Door -p Transparency=0.5",
+        "bpack Workspace",
+        "bb Workspace -j [{\"type\":\"search\",\"query\":\"Door\"}]",
+        "ba Workspace -n New -c Folder",
+        "br Workspace New[3]",
+    ] {
+        let args = line.split(' ').collect::<Vec<_>>();
+        let json = [&["--output-mode", "json"], &args[..]].concat();
+        let plain = run(&scratch, &game, &json);
+        let one = plain.json();
+        assert_eq!(
+            plain.out.trim_end().lines().count(),
+            1,
+            "{line}: {}",
+            plain.out
+        );
+        if args[0] == "br" {
+            continue;
+        }
+        let pretty = run(&scratch, &game, &[&json[..], &["--pretty"]].concat());
+        assert!(
+            pretty.out.trim_end().lines().count() > 1,
+            "{line}: {}",
+            pretty.out
+        );
+        if args[0] != "ba" {
+            // A model file has no ids; each read gives its instances new ones.
+            let same = |one: Value| match args[0] {
+                "v" => one["roots"][0]["properties"].clone(),
+                _ => one,
+            };
+            assert_eq!(same(pretty.json()), same(one), "{line}");
+        }
+        let mode = run(
+            &scratch,
+            &game,
+            &[&["--output-mode", "pretty"], &args[..]].concat(),
+        );
+        assert!(
+            mode.out.trim_end().lines().count() > 1,
+            "{line}: {}",
+            mode.out
+        );
+    }
+}
+
+#[test]
+fn a_failed_command_says_so_once_where_it_belongs() {
+    let (scratch, game) = project("errors");
+    for args in [
+        &["in", "Workspace", "Nope"][..],
+        &["bg", "Workspace", "Nope", "-p", "Size"],
+        &["sr", "Nope"],
+        &["cfg", "set", "nope", "1"],
+        &["--place", "nowhere", "f", "Door"],
+    ] {
+        let told = run(&scratch, &game, args);
+        assert!(!told.ok && told.out.is_empty(), "{args:?}: {}", told.out);
+        // Whoever reads the last line of a pipe gets the failure as JSON.
+        let last: Value = serde_json::from_str(told.err.trim_end().lines().last().unwrap())
+            .unwrap_or_else(|_| panic!("{args:?}: {}", told.err));
+        assert_eq!(last["ok"], false, "{args:?}");
+        let message = last["error"].as_str().unwrap().lines().next().unwrap();
+        assert_eq!(
+            told.err.matches(message).count(),
+            1,
+            "{args:?}: {}",
+            told.err
+        );
+    }
+    let unknown = run(&scratch, &game, &["statsu"]);
+    assert!(
+        !unknown.ok && unknown.err.contains("status"),
+        "{}",
+        unknown.err
+    );
+}
+
+#[test]
+fn only_init_makes_a_project_of_a_folder() {
+    let (scratch, game) = project("no-project");
+    let new = scratch.0.join("new");
+    let at = new.to_str().unwrap();
+    for args in [
+        &["-r", at, "f", "Door"][..],
+        &["--daemon", "program-other", "-r", at, "f", "Door"],
+        &["--root", at, "--place", "x", "tr", "Workspace"],
+    ] {
+        let told = run(&scratch, &game, args);
+        assert!(
+            !told.ok && ["new", "'x'"].iter().any(|why| told.err.contains(why)),
+            "{args:?}: {}",
+            told.err
+        );
+        assert!(!new.exists(), "{args:?} made the folder");
+    }
+    let bare = scratch.0.join("bare");
+    fs::create_dir(&bare).unwrap();
+    let told = run(&scratch, &bare, &["f", "Door"]);
+    assert!(!told.ok && told.err.contains("rbx init"), "{}", told.err);
+    assert_eq!(fs::read_dir(&bare).unwrap().count(), 0);
+    assert!(run(&scratch, &game, &["-r", at, "init"]).ok);
+    assert!(new.join("renium.project.jsonc").is_file());
+}
+
+#[test]
+fn settings_are_kept_per_place_workspace_and_user() {
+    let (scratch, game) = project("settings");
+    let other = scratch.0.join("other");
+    let at = game.to_str().unwrap();
+    fs::create_dir(&other).unwrap();
+    let cfg = |args: &[&str]| {
+        let told = run(
+            &scratch,
+            &other,
+            &[&["cfg"], args, &["--root", at]].concat(),
+        );
+        assert!(told.ok, "{args:?}: {}", told.err);
+        told.out.trim_end().to_owned()
+    };
+    let before = cfg(&["get", "liveSync.changesThreshold"]);
+    for (scope, value) in [("user", "7"), ("workspace", "8"), ("place", "9")] {
+        let of = ["--scope", scope];
+        let key = "liveSync.changesThreshold";
+        cfg(&[&["set", key, value], &of[..]].concat());
+        let path = cfg(&[&["path"], &of[..]].concat());
+        assert!(
+            fs::read_to_string(&path).unwrap().contains(value),
+            "{scope}: {path}"
+        );
+        assert_eq!(
+            Path::new(&path).starts_with(&game),
+            scope != "user",
+            "{path}"
+        );
+        assert_eq!(cfg(&[&["get", key], &of[..]].concat()), value);
+        assert_eq!(cfg(&["get", key]), value, "the nearer one counts: {scope}");
+        let listed = cfg(&["list", "--origins"]);
+        assert!(
+            listed
+                .lines()
+                .any(|line| line.contains(key) && line.contains(&path)),
+            "{listed}"
+        );
+    }
+    let export = other.join("all.json");
+    cfg(&["export", "--output", export.to_str().unwrap()]);
+    assert!(
+        fs::read_to_string(&export)
+            .unwrap()
+            .contains("\"changesThreshold\": 9")
+    );
+    let of_place = cfg(&["path", "--scope", "place"]);
+    cfg(&["unset", "liveSync.changesThreshold", "--scope", "place"]);
+    assert!(!Path::new(&of_place).exists(), "an empty file stayed");
+    assert_eq!(cfg(&["get", "liveSync.changesThreshold"]), "8");
+    cfg(&["reset", "--scope", "workspace"]);
+    assert_eq!(cfg(&["get", "liveSync.changesThreshold"]), "7");
+    cfg(&["reset", "--scope", "user"]);
+    assert_eq!(cfg(&["get", "liveSync.changesThreshold"]), before);
+    assert!(!game.join("renium.config.json").exists());
+}
+
+#[test]
+fn each_conflict_of_a_merge_is_settled_by_its_id() {
+    let (scratch, game) = project("resolve");
+    let store = game.join("instances/Workspace.renium");
+    for (name, transparency, owner) in [
+        ("base", "0.5", "Ada"),
+        ("ours", "0.3", "Cy"),
+        ("theirs", "0.1", "Bob"),
+    ] {
+        let set = [
+            "bs",
+            "Workspace",
+            "Door",
+            "-p",
+            &format!("Transparency={transparency}"),
+            "-p",
+            &format!("@Owner=\"{owner}\""),
+        ];
+        let told = run(&scratch, &game, &set);
+        assert!(told.ok, "{}", told.err);
+        fs::copy(&store, game.join(format!("{name}.renium"))).unwrap();
+    }
+    let merge = [
+        "vcm",
+        "base.renium",
+        "ours.renium",
+        "theirs.renium",
+        "-o",
+        "merged.renium",
+    ];
+    let told = run(&scratch, &game, &merge);
+    assert!(
+        !told.ok && told.err.contains("2 merge conflict(s)"),
+        "{}",
+        told.err
+    );
+    let ids = (told.err.lines())
+        .filter(|line| line.contains("conflict in "))
+        .flat_map(|line| line.split('[').skip(2))
+        .filter_map(|from| Some(from.split_once(']')?.0.to_owned()))
+        .collect::<Vec<_>>();
+    assert_eq!(ids.len(), 2, "{}", told.err);
+    let (first, second) = (format!("{}=ours", ids[0]), format!("{}=theirs", ids[1]));
+    let one = run(
+        &scratch,
+        &game,
+        &[&merge[..], &["--resolve", &first]].concat(),
+    );
+    assert!(
+        !one.ok && !game.join("merged.renium").exists(),
+        "{}",
+        one.out
+    );
+    let both = run(
+        &scratch,
+        &game,
+        &[&merge[..], &["--resolve", &first, "--resolve", &second]].concat(),
+    );
+    assert!(both.ok, "{}", both.err);
+    let values = run(
+        &scratch,
+        &game,
+        &[
+            "bg",
+            "-f",
+            "merged.renium",
+            "Door",
+            "-p",
+            "Transparency,Owner",
+        ],
+    )
+    .out;
+    assert!(
+        values.contains("0.3") && values.contains("Bob")
+            || values.contains("0.1") && values.contains("Cy"),
+        "{values}"
+    );
+}
+
+#[test]
+fn cloud_keys_are_kept_by_name_without_showing_them() {
+    let scratch = Scratch::new("keys");
+    scratch.checked_for_updates();
+    let home = scratch.0.clone();
+    for (name, secret) in [
+        ("first", "secret-one-0123456789"),
+        ("second", "secret-two-0123456789"),
+    ] {
+        let told = given(
+            &scratch,
+            &home,
+            &["oc", "key", "add", name],
+            &format!("{secret}\n"),
+        );
+        assert!(
+            told.ok && !told.out.contains(secret),
+            "{}{}",
+            told.out,
+            told.err
+        );
+    }
+    let listed = run(&scratch, &home, &["oc", "key", "list"]);
+    for name in ["first", "second"] {
+        assert!(listed.out.contains(name), "{}", listed.out);
+    }
+    assert!(!listed.out.contains("secret-"), "{}", listed.out);
+    assert!(run(&scratch, &home, &["oc", "key", "use", "second"]).ok);
+    let after = run(&scratch, &home, &["oc", "key", "list"]).out;
+    assert_ne!(after, listed.out, "the default did not change");
+    assert!(run(&scratch, &home, &["oc", "key", "remove", "first"]).ok);
+    let left = run(&scratch, &home, &["oc", "key", "list"]).out;
+    assert!(!left.contains("first") && left.contains("second"), "{left}");
+    assert!(!run(&scratch, &home, &["oc", "key", "remove", "first"]).ok);
+}
+
+#[test]
+fn automatic_updates_are_switched_off_and_on() {
+    let scratch = Scratch::new("auto-update");
+    scratch.checked_for_updates();
+    let home = scratch.0.clone();
+    let auto = |args: &[&str]| {
+        let line = [&["--output-mode", "json", "upd", "auto"], args].concat();
+        run(&scratch, &home, &line).json()["automaticUpdates"].clone()
+    };
+    assert_eq!(auto(&[]), true);
+    assert_eq!(auto(&["off"]), false);
+    assert_eq!(auto(&[]), false);
+    assert_eq!(auto(&["on"]), true);
+}
+
+#[test]
+fn the_plugin_of_a_folder_is_taken_out_alone() {
+    let scratch = Scratch::new("plugin-out");
+    scratch.checked_for_updates();
+    let home = scratch.0.clone();
+    let plugins = home.join("Plugins");
+    fs::create_dir(&plugins).unwrap();
+    let plugin = "<roblox version=\"4\"><Item class=\"ModuleScript\"><Properties>\
+        <string name=\"Name\">BridgePluginRuntime</string>\
+        <ProtectedString name=\"Source\">local BRIDGE_VERSION = \"0.1.0\"</ProtectedString>\
+        </Properties></Item></roblox>";
+    fs::write(plugins.join("Renium.rbxm"), "x").unwrap();
+    fs::write(plugins.join("Other.rbxm"), plugin).unwrap();
+    let told = run(&scratch, &home, &["plugin", "uninstall"]);
+    assert!(
+        told.ok || told.err.contains("Studio"),
+        "{}{}",
+        told.out,
+        told.err
+    );
+    assert!(
+        plugins.join("Renium.rbxm").exists(),
+        "a folder of somebody else's was taken"
+    );
+    let dir = plugins.to_str().unwrap();
+    let uninstall = ["setup", "--uninstall", "--plugin-only", "--dir", dir];
+    let told = run(&scratch, &home, &uninstall);
+    assert!(
+        !told.ok && plugins.join("Renium.rbxm").exists(),
+        "one that is not Renium's stays: {}",
+        told.out
+    );
+    fs::write(plugins.join("Renium.rbxm"), plugin).unwrap();
+    let note = home.join(".claude/CLAUDE.md");
+    fs::create_dir_all(note.parent().unwrap()).unwrap();
+    fs::write(&note, "<!-- renium:start -->\nnote\n<!-- renium:end -->\n").unwrap();
+    let told = run(&scratch, &home, &uninstall);
+    assert!(told.ok && note.exists(), "{}{}", told.out, told.err);
+    assert!(!plugins.join("Renium.rbxm").exists() && plugins.join("Other.rbxm").exists());
+}
+
+/// What `rbx ck` finds by itself, with types, and in the older code around it.
+#[test]
+fn a_check_goes_as_far_as_its_options_say() {
+    let (scratch, game) = project("check-options");
+    let script = "src/Workspace/Main.server.luau";
+    let nilable = "local name = workspace:FindFirstChild(\"Door\").Name\nprint(name)\n";
+    fs::write(game.join(script), nilable).unwrap();
+    assert!(run(&scratch, &game, &["ck", script]).ok);
+    fs::write(
+        game.join("turn.sh"),
+        "rbx l \"return 5\"\nrbx l \"return 6\"\n",
+    )
+    .unwrap();
+    if cfg!(unix) {
+        let line = ["ck", "--say", "return 5=seven", "--", "bash", "turn.sh"];
+        let told = run(&scratch, &game, &line);
+        told.success();
+        assert!(told.out.contains("seven"), "{}", told.out);
+        assert!(told.out.contains("\"commands\":2"), "{}", told.out);
+    }
+}
+
+/// Commands that stay or go by a file, by the clock or by a name.
+#[test]
+fn options_about_files_and_times_are_followed() {
+    let (scratch, game) = project("file-options");
+    let of = |args: &[&str]| run(&scratch, &game, args);
+    let fails = |args: &[&str], why: &str| {
+        let told = of(args);
+        let said = format!("{}{}", told.out, told.err);
+        assert!(!told.ok && said.contains(why), "{args:?}: {said}");
+    };
+
+    let plain = [
+        "build",
+        "-o",
+        "a.rbxl",
+        "--sourcemap",
+        "--wally",
+        "never",
+        "--ts",
+        "never",
+    ];
+    of(&plain).success();
+    assert!(game.join("a.rbxl").is_file() && game.join("sourcemap.json").is_file());
+    fails(
+        &["build", "-o", "a.rbxl", "--wally", "always"],
+        "wally.toml",
+    );
+    fails(&["build", "-o", "a.rbxl", "--ts", "always"], "package.json");
+    fails(
+        &["init", "other", "--with", "nothing"],
+        "takes baseplate, git",
+    );
+    of(&["init", "other", "--with", "wally"]).success();
+    assert!(game.join("other/wally.toml").is_file());
+
+    let doctor = run(&scratch, &scratch.0, &["dr", "--root", "game", "--json"]);
+    assert!(
+        doctor
+            .out
+            .contains("\"name\":\"project\",\"status\":\"ok\""),
+        "{}",
+        doctor.out
+    );
+    let empty = run(&scratch, &scratch.0, &["dr", "--json"]);
+    assert!(empty.out.contains("No Renium project"), "{}", empty.out);
+
+    let report = [
+        "report",
+        "-m",
+        "it broke",
+        "--since",
+        "1",
+        "--no-transcript",
+        "-o",
+        "kept",
+    ];
+    of(&report).success();
+    let written = fs::read_dir(game.join("kept")).unwrap().count();
+    assert!(written >= 1, "{written} files of a report");
+
+    of(&["ad", "validate"]).success();
+    let threshold = "liveSync.changesThreshold";
+    let none = of(&["cfg", "get", threshold, "--scope", "place", "--root", "."]);
+    none.success();
+    assert!(!none.out.contains(threshold), "{}", none.out);
+    fails(&["native-probe", "--studio", "gone.exe"], "gone.exe");
+    let probe = ["native-probe", "--file", "a.rbxl", "--title", "x"];
+    fails(&probe, "--launch");
+    if !cfg!(windows) {
+        fails(&["pf", "cal"], "on Windows only");
+    }
+    let none = of(&["do", "gone", "--with", "Shop=x.luau"]);
+    assert!(none.out.contains("No check is kept here"), "{}", none.out);
+    fails(&["ad", "syncback", "--check"], "stale");
+    fails(&["re", "--jumps", "3", "abc"], "no recording is active");
+    fails(
+        &["rev", "--settings-id", "nobody"],
+        "No push kept the instance nobody",
+    );
+    fails(&["sc", "--states", "a,b"], "--states takes a name");
+    fails(&["wally", "--update"], "wally.toml");
+    let trace = [
+        "perf",
+        "analyze",
+        "gone.gprx",
+        "--thread",
+        "main",
+        "--counter",
+        "mem",
+    ];
+    fails(&trace, "Cannot open gone.gprx");
+    let shared = ["lkp", "--share", "--all-places", "--path", "Workspace.Door"];
+    fails(&shared, "needs a multi-place experience");
+
+    of(&["iu", "--clean"]).success();
+    if !cfg!(windows) {
+        fs::write(game.join("icon.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        fails(&["iu", "--stage", "icon.png"], "Windows Studio content");
+    }
+
+    assert!(of(&["collab", "relay", "show"]).json()["relay"].is_null());
+    of(&["collab", "relay", "set", "ws://127.0.0.1:1"]).success();
+    let relay = of(&["collab", "relay", "show"]).json().to_string();
+    assert!(relay.contains("127.0.0.1:1"), "{relay}");
+    let nothing_to_run = scratch.0.join("no-programs");
+    let deployed = scratch
+        .command(&["collab", "relay", "deploy"])
+        .current_dir(&game)
+        .env("PATH", nothing_to_run)
+        .output()
+        .unwrap();
+    assert!(!deployed.status.success());
+    assert!(String::from_utf8_lossy(&deployed.stderr).contains("npm"));
+    of(&["collab", "relay", "clear"]).success();
+    assert!(of(&["collab", "relay", "show"]).json()["relay"].is_null());
+    fails(
+        &["oc", "routes", "nothing"],
+        "Unknown Open Cloud category 'nothing'",
+    );
+
+    assert!(of(&["native-patch", "status"]).json()["installedPatches"].is_array());
+    let cleared = of(&["native-patch", "clear", "--studio", "0.1.0.1"]).json();
+    assert_eq!(cleared["removed"], serde_json::json!([]));
+    fs::write(game.join("patches.json"), "{}").unwrap();
+    let list = ["native-patch", "list", "--manifest", "patches.json"];
+    fails(&list, "patches.json");
+    let update = [
+        "native-patch",
+        "update",
+        "--studio",
+        "0.1.0.1",
+        "--manifest",
+        "patches.json",
+    ];
+    fails(&update, "patches.json");
+
+    of(&["pa", "1", "Race", "--alias", "race"]).success();
+    assert!(game.join("places/race/renium.project.jsonc").is_file());
+}
+
+/// The manifest of a release with these components, signed.
+fn signed_release(key: &ed25519_dalek::SigningKey, version: &str, components: &str) -> String {
+    use ed25519_dalek::Signer;
+
+    let payload =
+        format!(r#"{{"schemaVersion":1,"version":"{version}","components":{components}}}"#);
+    let signature = base64::encode(key.sign(payload.as_bytes()).to_bytes());
+    format!(r#"{{"payload":{payload},"signature":"{signature}"}}"#)
+}
+
+/// A whole update of an installed Renium, with releases that lie in a folder:
+/// the `curl` that fetches them takes them from there.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_update_replaces_the_installed_renium_or_leaves_it_as_it_was() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    use ed25519_dalek::SigningKey;
+    use sha2::{Digest, Sha256};
+
+    let (scratch, game) = project("whole-update");
+    let script = |path: &Path, text: &str| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, format!("#!/bin/sh\n{text}")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let (home, released) = (scratch.0.clone(), scratch.0.join("released"));
+    fs::create_dir(&released).unwrap();
+    let programs = home.join("programs");
+    script(
+        &programs.join("curl"),
+        &format!(
+            "while [ $# -gt 1 ]; do [ \"$1\" = -o ] && out=$2; shift; done\ncp \"{}/${{1##*/}}\" \"$out\"\n",
+            released.display()
+        ),
+    );
+    let editor = programs.join("code");
+    script(
+        &editor,
+        &format!(
+            "echo \"$@\" >> {}/asked\nprintf '1.90.0\\nabc\\nx64\\n'\n",
+            home.display()
+        ),
+    );
+    let extensions = home.join("extensions");
+    fs::create_dir_all(extensions.join("local.renium-0.0.1")).unwrap();
+    let root = home.join(".local/share/renium");
+    fs::create_dir_all(root.join("renium-guides")).unwrap();
+    fs::copy(scratch::renium(), root.join("renium")).unwrap();
+    script(&root.join("rbx"), "# RENIUM_CLI of before\n");
+    fs::write(root.join("renium-guides/gone.md"), "before").unwrap();
+    fs::write(root.join("own.txt"), "mine").unwrap();
+
+    let key = SigningKey::from_bytes(&[7; 32]);
+    let public = base64::encode(key.verifying_key().to_bytes());
+    let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    let artifact = |file: &str, bytes: &[u8]| {
+        fs::write(released.join(file), bytes).unwrap();
+        let sum = Sha256::digest(bytes);
+        let sum = sum
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        format!(r#"{{"url":"https://example.invalid/{file}","sha256":"{sum}"}}"#)
+    };
+    let core = |says: &str| {
+        let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        let program = format!("#!/bin/sh\necho renium {says}\n");
+        for (name, text) in [
+            ("core/renium", program.as_str()),
+            ("core/rbx", "#!/bin/sh\n# new\n"),
+            ("core/renium-guides/new.md", "after"),
+        ] {
+            archive.start_file(name, options).unwrap();
+            archive.write_all(text.as_bytes()).unwrap();
+        }
+        archive.finish().unwrap().into_inner()
+    };
+    let release = |name: &str, core: &str| {
+        let extension = artifact("renium.vsix", b"extension");
+        let components =
+            format!(r#"{{"{platform}":{{"cli":{core},"plugin":null,"extension":{extension}}}}}"#);
+        fs::write(game.join(name), signed_release(&key, "99.0.0", &components)).unwrap();
+    };
+    let update = |manifest: &str, more: &[&str]| {
+        let args = ["upd", "apply", "--component", "cli", "--manifest", manifest];
+        let path = std::env::var("PATH").unwrap();
+        let mut command = scratch.command(&[&args, more].concat());
+        let mut installed = std::process::Command::new(root.join("renium"));
+        installed.args(command.get_args()).current_dir(&game);
+        for (name, value) in command.get_envs() {
+            match value {
+                Some(value) => installed.env(name, value),
+                None => installed.env_remove(name),
+            };
+        }
+        command = installed;
+        let done = command
+            .env("PATH", format!("{}:{path}", programs.display()))
+            .env("RENIUM_UPDATE_PUBLIC_KEY", &public)
+            .env("RENIUM_DAEMON_NAME", "program-test")
+            .output()
+            .unwrap();
+        let said = [done.stdout, done.stderr].concat();
+        (
+            done.status.success(),
+            String::from_utf8_lossy(&said).into_owned(),
+        )
+    };
+
+    let good = artifact("core.zip", &core("99.0.0"));
+    release("good.json", &good);
+    release("other.json", &artifact("other.zip", &core("98.0.0")));
+    release("empty.json", &artifact("empty.zip", b"no archive"));
+    let damaged = artifact("damaged.zip", &core("99.0.0"));
+    fs::write(released.join("damaged.zip"), b"half of it").unwrap();
+    release("damaged.json", &damaged);
+    let before = fs::read(root.join("renium")).unwrap();
+    for (manifest, why) in [
+        ("damaged.json", "expected"),
+        ("other.json", "says that it is 98.0.0"),
+        ("empty.json", "Invalid core archive"),
+    ] {
+        let (ok, said) = update(manifest, &[]);
+        assert!(!ok && said.contains(why), "{manifest}: {said}");
+        assert!(
+            fs::read(root.join("renium")).unwrap() == before,
+            "{manifest}"
+        );
+        assert!(root.join("renium-guides/gone.md").exists(), "{manifest}");
+    }
+
+    // One that installs by itself waits for every other Renium here.
+    let mut works = scratch
+        .command(&["mcp"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let (ok, said) = update("good.json", &["--unattended"]);
+    works.kill().unwrap();
+    works.wait().unwrap();
+    assert!(!ok && said.contains("Renium is in use by"), "{said}");
+
+    let of_editor = [
+        "--component",
+        "extension",
+        "--extension-root",
+        extensions.to_str().unwrap(),
+        "--editor-cli",
+        editor.to_str().unwrap(),
+    ];
+    let (ok, said) = update("good.json", &of_editor);
+    assert!(
+        ok && said.contains("Updated 2 component(s) to 99.0.0"),
+        "{said}"
+    );
+    let now = |file: &str| fs::read_to_string(root.join(file)).unwrap();
+    assert_eq!(now("renium"), "#!/bin/sh\necho renium 99.0.0\n");
+    assert_eq!(now("rbx"), "#!/bin/sh\n# new\n");
+    assert_eq!(now("renium-guides/new.md"), "after");
+    assert!(!root.join("renium-guides/gone.md").exists());
+    let asked = fs::read_to_string(home.join("asked")).unwrap();
+    assert!(
+        asked
+            .lines()
+            .any(|line| line.contains("--install-extension") && line.contains(".vsix")),
+        "{asked}"
+    );
+    let stages = scratch.state().join("update-stages");
+    assert_eq!(
+        fs::read_dir(stages).unwrap().count(),
+        0,
+        "the download stays"
+    );
+}
+
+/// An edit that asks for what is there already leaves every file alone.
+#[test]
+fn an_edit_that_changes_nothing_writes_nothing() {
+    let (scratch, game) = project("same-again");
+    let main = "src/Workspace/Main.server.luau";
+    fs::write(game.join(main), "print(1)\n").unwrap();
+    let files = || {
+        ["instances/Workspace.renium", main, "renium.project.jsonc"].map(|file| {
+            let file = game.join(file);
+            let changed = fs::metadata(&file).unwrap().modified().unwrap();
+            (fs::read(&file).unwrap(), changed)
+        })
+    };
+    let before = files();
+    for line in [
+        "bs Workspace Door -p Transparency=0.5",
+        "mv Workspace.Door Workspace",
+        "rn Workspace.Door Door",
+        "fmt",
+        "se src/Workspace/Main.server.luau print print",
+    ] {
+        let told = run(&scratch, &game, &line.split(' ').collect::<Vec<_>>());
+        assert!(told.ok, "{line}: {}{}", told.out, told.err);
+        assert!(files() == before, "{line} wrote: {}", told.out);
+    }
+}
+
+/// A report goes to the store only when it is sent, and then as it was left.
+#[test]
+fn a_report_holds_what_its_reader_left_in_it_and_no_key() {
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    let (scratch, game) = project("reported");
+    let sessions = scratch.0.join(".claude/projects/game");
+    fs::create_dir_all(&sessions).unwrap();
+    let time = "2099-01-01T00:00:00.000Z";
+    let secret = "0123456789abcdef0123";
+    let lines = [
+        serde_json::json!({ "type": "assistant", "cwd": game, "timestamp": time, "message": { "content": [
+            { "type": "tool_use", "id": "t1", "name": "Bash", "input": { "command": format!("rbx status --token={secret}") } },
+        ] } }),
+        serde_json::json!({ "type": "user", "cwd": game, "timestamp": time, "message": { "content": [
+            { "type": "tool_result", "tool_use_id": "t1", "content": [{ "type": "text", "text": "No Studio" }] },
+        ] } }),
+    ];
+    fs::write(
+        sessions.join("a.jsonl"),
+        lines.map(|line| format!("{line}\n")).concat(),
+    )
+    .unwrap();
+    let args = [
+        "--output-mode",
+        "json",
+        "report",
+        "-m",
+        "the door is stuck",
+        "-o",
+        "kept",
+    ];
+    let written = run(&scratch, &game, &args).json();
+    let id = written["id"].as_str().unwrap();
+    let folder = game.join("kept").join(id);
+    let all = fs::read_dir(&folder)
+        .unwrap()
+        .filter_map(|file| fs::read_to_string(file.unwrap().path()).ok())
+        .collect::<String>();
+    for wanted in ["the door is stuck", "rbx status", "No Studio"] {
+        assert!(all.contains(wanted), "{wanted}: {all}");
+    }
+    assert!(!all.contains(secret), "{all}");
+    fs::remove_file(folder.join("transcript.md")).unwrap();
+    fs::write(folder.join("private.txt"), "not a part").unwrap();
+
+    let store = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", store.local_addr().unwrap());
+    let answers = [
+        ("500 Oops", r#"{"error":"the store is full"}"#.to_string()),
+        (
+            "200 OK",
+            format!(r#"{{"ok":true,"id":"{id}","key":"k","bytes":1}}"#),
+        ),
+    ];
+    let serves = std::thread::spawn(move || {
+        answers.map(|(status, body)| {
+            let (mut stream, _) = store.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let (mut head, mut line) = (String::new(), String::new());
+            while reader.read_line(&mut line).unwrap() > 2 {
+                head += &std::mem::take(&mut line).to_lowercase();
+            }
+            let length = head
+                .split_once("content-length: ")
+                .unwrap()
+                .1
+                .lines()
+                .next();
+            let mut sent = vec![0; length.unwrap().parse().unwrap()];
+            reader.read_exact(&mut sent).unwrap();
+            let length = body.len();
+            let answer = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+            );
+            stream.write_all(answer.as_bytes()).unwrap();
+            sent
+        })
+    });
+    let send = || {
+        let done = scratch
+            .command(&["report", "--upload", id, "-o", "kept"])
+            .current_dir(&game)
+            .env("RENIUM_REPORT_ENDPOINT", &address)
+            .output()
+            .unwrap();
+        let said = [done.stdout, done.stderr].concat();
+        (
+            done.status.success(),
+            String::from_utf8_lossy(&said).into_owned(),
+        )
+    };
+    let (ok, said) = send();
+    assert!(!ok && said.contains("the store is full"), "{said}");
+    assert!(said.contains(&format!("{id}.zip")), "{said}");
+    let (ok, said) = send();
+    assert!(ok && said.contains(&format!("{id} uploaded")), "{said}");
+    assert!(said.contains("private.txt"), "{said}");
+    let [_, sent] = serves.join().unwrap();
+    let archive = zip::ZipArchive::new(std::io::Cursor::new(sent)).unwrap();
+    let names = archive.file_names().collect::<Vec<_>>();
+    assert!(names.contains(&"report.md"), "{names:?}");
+    assert!(
+        !names
+            .iter()
+            .any(|name| ["transcript.md", "private.txt"].contains(name)),
+        "{names:?}"
+    );
+}
+
+/// A release signed with a key of this test, which the program is told.
+#[test]
+fn an_update_says_what_it_would_install_from_a_signed_release_alone() {
+    use ed25519_dalek::SigningKey;
+
+    let (scratch, game) = project("signed-release");
+    let key = SigningKey::from_bytes(&[7; 32]);
+    let public = base64::encode(key.verifying_key().to_bytes());
+    let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    let artifact = r#"{"url":"https://example.invalid/a","sha256":"00"}"#;
+    let release = |version: &str| {
+        let components = format!(
+            r#"{{"{platform}":{{"cli":{artifact},"plugin":{artifact},"extension":{artifact}}}}}"#
+        );
+        let file = format!("release-{version}.json");
+        fs::write(game.join(&file), signed_release(&key, version, &components)).unwrap();
+        file
+    };
+    let update = |key: &str, args: &[&str]| {
+        let mut command = scratch.command(&[&["--output-mode", "json"], args].concat());
+        let done = command
+            .current_dir(&game)
+            .env("RENIUM_UPDATE_PUBLIC_KEY", key)
+            .env("RENIUM_DAEMON_NAME", "program-test")
+            .output()
+            .unwrap();
+        Told {
+            ok: done.status.success(),
+            out: String::from_utf8(done.stdout).unwrap(),
+            err: String::from_utf8(done.stderr).unwrap(),
+        }
+    };
+    let (newer, older) = (release("99.0.0"), release("0.0.1"));
+
+    let told = update(&public, &["upd", "check", "--json", "--manifest", &newer]).json();
+    assert_eq!(told["updateAvailable"], true, "{told}");
+    let foreign = base64::encode(SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes());
+    let refused = update(&foreign, &["upd", "check", "--json", "--manifest", &newer]);
+    assert!(
+        !refused.ok && refused.err.contains("signature"),
+        "{}",
+        refused.err
+    );
+
+    let dry = [
+        "upd",
+        "apply",
+        "--dry-run",
+        "--component",
+        "cli",
+        "--local-places",
+        "leave-open",
+    ];
+    let told = update(&public, &[&dry[..], &["--manifest", &newer]].concat()).json();
+    assert!(told["components"].to_string().contains("cli"), "{told}");
+    assert_eq!(
+        (&told["dryRun"], &told["version"]),
+        (&true.into(), &"99.0.0".into())
+    );
+    let back = update(&public, &[&dry[..], &["--manifest", &older]].concat());
+    assert!(!back.ok && back.err.contains("--force"), "{}", back.err);
+    let back = ["upd", "apply", "--dry-run", "--force", "--manifest", &older];
+    assert_eq!(update(&public, &back).json()["version"], "0.0.1");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let editor = scratch.0.join("code");
+        fs::write(&editor, "#!/bin/sh\necho 1.90.0\necho abc\necho x64\n").unwrap();
+        fs::set_permissions(&editor, fs::Permissions::from_mode(0o755)).unwrap();
+        let editor = editor.to_string_lossy().into_owned();
+        let folder = scratch.0.join("extensions");
+        fs::create_dir_all(folder.join("local.renium-0.0.1")).unwrap();
+        let folder = folder.to_string_lossy().into_owned();
+        let of_editor = [
+            "upd",
+            "apply",
+            "--dry-run",
+            "--component",
+            "extension",
+            "--extension-root",
+            &folder,
+            "--editor-cli",
+            &editor,
+            "--manifest",
+            &newer,
+        ];
+        let told = update(&public, &of_editor);
+        let said = format!("{}{}", told.out, told.err);
+        assert!(said.contains("x86_64") || said.contains("99.0.0"), "{said}");
+    }
+}
+
+/// The copy of a turn, which needs no Studio as long as it has no minutes.
+#[test]
+fn a_copy_of_the_project_is_made_for_a_name_and_brought_back() {
+    let (scratch, game) = project("turn-copy");
+    let made = run(&scratch, &game, &["turn", "doors", "--copy"]).json();
+    let copy = Path::new(made["copy"].as_str().unwrap()).to_path_buf();
+    let script = "src/Workspace/Main.server.luau";
+    fs::write(copy.join(script), "print(\"from the copy\")\n").unwrap();
+    let kept = run(&scratch, &game, &["turn", "doors", "--keep"]).json();
+    assert!(
+        kept["kept"].to_string().contains("Main.server.luau"),
+        "{kept}"
+    );
+    let text = fs::read_to_string(game.join(script)).unwrap();
+    assert!(text.contains("from the copy"), "{text}");
+    run(&scratch, &game, &["dm", "stop"]);
+    let all = run(&scratch, &game, &["dm", "status", "--all"]);
+    assert!(!all.out.contains("alive=true"), "{}", all.out);
+}

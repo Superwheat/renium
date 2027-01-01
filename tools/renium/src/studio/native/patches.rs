@@ -907,6 +907,88 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn a_patch_is_taken_only_as_it_was_signed_and_once() {
+        use crate::tests::support::{runs_for_a_new_user, signing_key};
+        use crate::tests::web::{Answer, Web};
+        use clap::Parser as _;
+        use std::sync::{Arc, Mutex};
+
+        if !runs_for_a_new_user(
+            "studio::native::patches::tests::a_patch_is_taken_only_as_it_was_signed_and_once",
+        ) {
+            return;
+        }
+        let helper = b"the helper";
+        let entry = |version: &str| StudioPatchEntry {
+            studio_version: version.to_string(),
+            patch_revision: 1,
+            release_tag: format!("studio-patch-{version}"),
+            published_at: "2026-12-02".to_string(),
+            notes: String::new(),
+            windows_x64: Some(WindowsPatchPayload {
+                helpers: StudioHelperArtifacts {
+                    studio_helper: Some(PatchArtifact {
+                        url: format!("https://github.com/{version}.dll"),
+                        sha256: sha256_hex(helper),
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        };
+        let signed = |key: SigningKey| {
+            let versions = ["0.749.0.1", "0.750.0.2"];
+            let patches = versions.map(|version| (version.to_string(), entry(version)));
+            serde_json::to_vec(&signed_fixture(&key, patches.into())).unwrap()
+        };
+        let served = Arc::new(Mutex::new((signed(signing_key()), helper.to_vec())));
+        let serves = Arc::clone(&served);
+        let web = Web::saying(move |asked| {
+            let (manifest, dll) = &*serves.lock().unwrap();
+            let is_manifest = asked.address.ends_with("/studio-patches/manifest.json");
+            Some(Answer::from(if is_manifest { &manifest[..] } else { dll }))
+        });
+        let run = |words: &[&str]| {
+            let typed = [&["rbx", "native-patch"][..], words].concat();
+            let typed = crate::cli::Cli::try_parse_from(typed).unwrap().command;
+            let crate::cli::Commands::NativePatch(args) = typed else {
+                unreachable!()
+            };
+            command(args).map_err(|error| format!("{error:#}"))
+        };
+        let update = || run(&["update", "--studio", "0.749.0.1"]);
+        let held = |version: &str| {
+            let root = patches_root().unwrap();
+            read_helper_bytes_in(&root, version, HelperKind::StudioHelper)
+        };
+
+        served.lock().unwrap().0 = signed(SigningKey::from_bytes(&[8; 32]));
+        let told = update().unwrap_err();
+        assert!(told.contains("signature verification failed"), "{told}");
+        *served.lock().unwrap() = (signed(signing_key()), b"another helper".to_vec());
+        let told = update().unwrap_err();
+        assert!(told.contains("SHA-256 mismatch"), "{told}");
+        assert_eq!(held("0.749.0.1"), None);
+
+        served.lock().unwrap().1 = helper.to_vec();
+        update().unwrap();
+        assert_eq!(held("0.749.0.1").as_deref(), Some(&helper[..]));
+        assert_eq!(held("0.750.0.2"), None, "one nobody asked for");
+        web.asked();
+        update().unwrap();
+        assert_eq!(web.asked().len(), 1, "what is there is not fetched again");
+        let told = run(&["update", "--studio", "0.1.0.0"]).unwrap_err();
+        assert!(told.contains("No signed Studio patch found"), "{told}");
+
+        run(&["update", "--studio", "0.750.0.2"]).unwrap();
+        run(&["clear", "--studio", "0.750.0.2"]).unwrap();
+        assert_eq!(held("0.750.0.2"), None);
+        assert!(held("0.749.0.1").is_some(), "a clear took the other patch");
+        run(&["clear"]).unwrap();
+        assert!(!patches_root().unwrap().exists());
+    }
+
     fn signed_fixture(
         key: &SigningKey,
         patches: BTreeMap<String, StudioPatchEntry>,

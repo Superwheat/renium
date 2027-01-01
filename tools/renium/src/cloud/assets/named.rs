@@ -106,8 +106,11 @@ pub(super) fn public(url: &str) -> Result<Value> {
     public_within(url, ANSWER_WITHIN)
 }
 
-#[cfg(not(test))]
 fn public_within(url: &str, limit: Duration) -> Result<Value> {
+    #[cfg(test)]
+    if !url.contains("//127.") {
+        return tests::public_within(url, limit);
+    }
     let asked = std::time::Instant::now();
     let response = match crate::cloud::agent().get(url).timeout(limit).call() {
         Ok(response) | Err(ureq::Error::Status(_, response)) => response,
@@ -117,9 +120,6 @@ fn public_within(url: &str, limit: Duration) -> Result<Value> {
     let response = crate::cloud::read_response(response).map_err(anyhow::Error::msg)?;
     Ok(response.body)
 }
-
-#[cfg(test)]
-use tests::public_within;
 
 /// What is said of sounds and videos of `owner` that other games may not play.
 pub(crate) fn not_public(names: &[String], owner: &str) -> String {
@@ -519,9 +519,11 @@ mod tests {
     use super::*;
 
     /// Answers in the form of Roblox's own, for a few ids.
-    pub(super) fn public_within(url: &str, _limit: Duration) -> Result<Value> {
+    pub(super) fn public_within(url: &str, limit: Duration) -> Result<Value> {
         let mut ids = url.split('/').filter_map(|part| part.parse::<u64>().ok());
-        let id = ids.next_back().unwrap();
+        let Some(id) = ids.next_back() else {
+            bail!("no answer")
+        };
         if url.contains("/toolbox-service/") {
             return Ok(match id {
                 901 => json!({"asset": {"textureId": 911}}),
@@ -540,6 +542,8 @@ mod tests {
             905 => (4, "Rock"),
             906 => (61, "Wave"),
             907 => (11, "Hoodie"),
+            // Told after nine seconds.
+            910 if limit > Duration::from_secs(9) => (13, "Late"),
             908 | 909 => (3, "Theme"),
             911 => (1, "Coin"),
             999 => return Ok(json!({"errors": [{"code": 20}]})),
@@ -549,6 +553,19 @@ mod tests {
             "AssetId": id, "AssetTypeId": number, "Name": name,
             "IsPublicDomain": !matches!(id, 908 | 909), "Creator": {"Name": "Studio X"},
         }))
+    }
+
+    #[test]
+    fn an_insert_waits_longer_for_a_slow_answer_and_says_when_none_came() {
+        assert!(Asset::of(910).is_err());
+        assert_eq!(inserted_kind(910, None).unwrap(), "Decal");
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://{}/v2/assets/1/details",
+            silent.local_addr().unwrap()
+        );
+        let error = super::public_within(&url, Duration::from_secs(1)).unwrap_err();
+        assert_eq!(error.to_string(), "no answer within 1 s");
     }
 
     #[test]

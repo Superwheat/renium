@@ -3005,6 +3005,51 @@ mod result_tests {
     use super::*;
 
     #[test]
+    fn an_editor_that_has_to_restart_first_is_told_from_one_that_fails() {
+        let restart = "Error: Please restart VS Code before reinstalling Renium.";
+        assert!(editor_requires_restart(restart));
+        assert!(!editor_requires_restart(
+            "Error: EACCES, restart as administrator"
+        ));
+        assert!(!editor_requires_restart(
+            "Extension 'renium.vsix' was installed."
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn what_plays_sounds_and_counts_frames_ends_before_its_folder_is_replaced() {
+        use std::os::windows::process::CommandExt;
+
+        let root = crate::tests::support::temp_dir("workers-under");
+        let program = root.join("rbx.exe");
+        fs::copy(r"C:\Windows\System32\cmd.exe", &program).unwrap();
+        let start = |command: &str| {
+            std::process::Command::new(&program)
+                .arg(command)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(0x0800_0000)
+                .spawn()
+                .unwrap()
+        };
+        let mut workers = ["fps-worker", "audio-global-worker"].map(start);
+        let mut server = start("mcp");
+        stop_audio_and_fps_workers_under(&root.join("other"));
+        for worker in &mut workers {
+            assert!(worker.try_wait().unwrap().is_none());
+        }
+        stop_audio_and_fps_workers_under(&root);
+        for worker in &mut workers {
+            worker.wait().unwrap();
+        }
+        assert!(server.try_wait().unwrap().is_none());
+        server.kill().unwrap();
+        server.wait().unwrap();
+    }
+
+    #[test]
     fn a_tool_managers_program_is_known_wherever_its_folder_lies() {
         let root = crate::tests::support::temp_dir("tool-managers");
         let program = |home: &str, folder: &str| root.join(home).join(folder).join("renium");
@@ -3228,6 +3273,50 @@ mod result_tests {
         assert!(plan.unattended && plan.components.len() == 3);
     }
 
+    /// A script stands in for `curl`, which downloads whatever is asked for as
+    /// the address itself.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_of_a_release_is_taken_only_with_the_hash_the_release_signed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if !crate::tests::support::runs_for_a_new_user(concat!(
+            "app::update::result_tests::",
+            "a_file_of_a_release_is_taken_only_with_the_hash_the_release_signed"
+        )) {
+            return;
+        }
+        let stage = crate::tests::support::temp_dir("artifact");
+        let programs = crate::tests::support::program_dir("artifact");
+        let curl = programs.join("curl");
+        let script = "#!/bin/sh\nwhile [ $# -gt 2 ]; do shift; done\nprintf %s \"$2\" > \"$1\"\n";
+        fs::write(&curl, script).unwrap();
+        fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", programs.display(), env::var("PATH").unwrap());
+        // SAFETY: this process runs this test alone, and nothing else of it
+        // reads its environment now.
+        unsafe { env::set_var("PATH", path) };
+        let url = "https://github.com/Superwheat/renium/releases/download/v9.9.9/Renium.rbxm";
+        let artifact = |url: &str, sha256: String| UpdateArtifact {
+            url: url.into(),
+            sha256,
+        };
+        let signed = artifact(url, sha256_hex(url.as_bytes()).to_uppercase());
+        let bytes = fetch_artifact(&signed, &stage, "Renium.rbxm").unwrap();
+        assert_eq!(bytes, url.as_bytes());
+        assert_eq!(fs::read(stage.join("Renium.rbxm")).unwrap(), bytes);
+
+        let other = artifact(url, sha256_hex(b"what was signed"));
+        let told = fetch_artifact(&other, &stage, "other").unwrap_err();
+        let told = format!("{told:#}");
+        for part in [&signed.sha256.to_lowercase(), &other.sha256] {
+            assert!(told.contains(part.as_str()), "{told}");
+        }
+        let open = artifact("http://github.com/x", sha256_hex(b"http://github.com/x"));
+        let told = fetch_artifact(&open, &stage, "other").unwrap_err();
+        assert!(told.to_string().contains("HTTPS"), "{told}");
+        assert!(!stage.join("other").exists());
+    }
+
     #[test]
     fn a_helper_reads_its_reservation_while_the_update_writes_it() {
         let root = crate::tests::support::temp_dir("update-reservation");
@@ -3411,6 +3500,84 @@ mod minimum_version_tests {
         assert_eq!(
             serde_json::to_string(&with.payload).unwrap(),
             serde_json::to_string(&manifest.payload).unwrap()
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod extension_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn an_editor_that_takes_no_extension_is_named_with_the_way_to_try_again() {
+        let (folder, _removed) = crate::tests::support::folder_for_programs("editors");
+        let editor = |name: &str, script: &str| {
+            let cli = folder.join(name);
+            fs::write(&cli, format!("#!/bin/sh\n{script}\n")).unwrap();
+            fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+            let root = folder.join(format!("{name} extensions"));
+            EditorExtensionInstall { cli, root }
+        };
+        let asked = folder.join("asked");
+        let editors = vec![
+            editor("codium", &format!("echo \"$@\" > '{}'", asked.display())),
+            editor(
+                "cursor",
+                "echo 'Error: no room left' >&2; echo '    at x.js:1' >&2; exit 1",
+            ),
+            editor(
+                "code",
+                "echo 'Please restart VS Code before reinstalling Renium.'; exit 1",
+            ),
+            EditorExtensionInstall {
+                cli: folder.join("gone"),
+                root: folder.clone(),
+            },
+        ];
+        let plan = UpdatePlan {
+            version: "9.8.7".to_string(),
+            target: PathBuf::new(),
+            stage: PathBuf::new(),
+            core_stage: None,
+            managed_studio_core_stage: None,
+            plugin: None,
+            extension_installs: vec![DeferredExtensionInstall {
+                source: folder.join("renium.vsix"),
+                editors,
+            }],
+            components: Vec::new(),
+            studio_reopen_targets: Vec::new(),
+            unattended: false,
+        };
+        let told = install_extensions(&plan);
+        let asked = fs::read_to_string(asked).unwrap();
+        let wanted = format!(
+            "--extensions-dir {0}/codium extensions --install-extension {0}/renium.vsix --force\n",
+            folder.display()
+        );
+        assert_eq!(asked, wanted);
+        let retry = "`rbx upd apply --component extension`";
+        let [notice] = &told.notices[..] else {
+            panic!("{:?}", told.notices);
+        };
+        assert!(notice.starts_with("VS Code must be restarted"), "{notice}");
+        assert!(
+            notice.contains("9.8.7") && notice.contains(retry),
+            "{notice}"
+        );
+        let [cursor, gone] = &told.failed[..] else {
+            panic!("{:?}", told.failed);
+        };
+        assert!(cursor.contains("extension of Cursor was not updated to 9.8.7"));
+        assert!(
+            cursor.contains("Error: no room left") && cursor.contains(retry),
+            "{cursor}"
+        );
+        assert!(
+            gone.contains("Failed to start") && gone.contains(retry),
+            "{gone}"
         );
     }
 }

@@ -7870,6 +7870,20 @@ mod tests {
         );
     }
 
+    /// The editor reads the same files and refuses a key it does not know.
+    #[test]
+    fn the_editor_extension_knows_every_setting() {
+        let extension = crate::tests::support::source_dir().join("../renium-vscode-extension");
+        let source = fs::read_to_string(extension.join("src/sharedConfig.ts")).unwrap();
+        let keys = CONFIG_SETTING_SPECS.iter().map(|setting| setting.key);
+        let unknown = keys.filter(|key| !source.contains(&format!("\"{key}\"")));
+        assert_eq!(unknown.collect::<Vec<_>>(), Vec::<&str>::new());
+        let of_user = (source.lines()).find(|line| line.starts_with("const USER_CONFIG_KEYS"));
+        let missing =
+            (USER_SETTINGS.iter()).filter(|key| !of_user.unwrap().contains(&format!("\"{key}\"")));
+        assert_eq!(missing.collect::<Vec<_>>(), Vec::<&&str>::new());
+    }
+
     #[test]
     fn a_filter_can_name_a_class_with_all_that_inherit_from_it() {
         let (tags, names) = (BTreeSet::new(), BTreeSet::new());

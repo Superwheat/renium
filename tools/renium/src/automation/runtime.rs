@@ -7556,6 +7556,125 @@ mod tests {
         }
     }
 
+    /// Two Studios, one with a place on Roblox, which has every edit or not, and
+    /// one with a place nobody has saved.
+    #[test]
+    fn an_update_asks_about_places_of_this_computer_and_closes_what_it_may() {
+        use crate::studio::bridge::routing_tests::{connect_from, edit_info, fixture, respond};
+        use tungstenite::{WebSocket, protocol::Role};
+        for (action, changed_at, refused, closes, left_open) in [
+            ("ask", 0, Some("1 "), [false, false], 0),
+            (
+                "saveAndClose",
+                0,
+                Some("no saved file path"),
+                [false, false],
+                0,
+            ),
+            ("leaveOpen", 0, None, [true, false], 1),
+            ("leaveOpen", 1, None, [false, false], 2),
+            ("terminate", 1, None, [true, true], 0),
+        ] {
+            let bridge = fixture();
+            let mut processes = [("published", Some(10)), ("unsaved", None)].map(|(name, game)| {
+                let process = crate::tests::support::sleeper();
+                let mut info = edit_info(name, 20);
+                info.game_id = game;
+                let peer = connect_from(process.id(), &bridge, 0, info);
+                respond(
+                    WebSocket::from_raw_socket(peer, Role::Client, None),
+                    json!({ "changedAt": changed_at }),
+                );
+                bridge.remember_team_create(name, false);
+                process
+            });
+            let told = prepare_studios_for_update(&json!({ "localAction": action }), &bridge);
+            for (process, closes) in processes.iter_mut().zip(closes) {
+                let began = Instant::now();
+                while closes && process.try_wait().unwrap().is_none() {
+                    assert!(
+                        began.elapsed() < Duration::from_secs(10),
+                        "{action}: {told:?}"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let closed = process.try_wait().unwrap().is_some();
+                let _ = process.kill();
+                process.wait().unwrap();
+                assert_eq!(closed, closes, "{action}: {told:?}");
+            }
+            match (told, refused) {
+                (Err(error), Some(refused)) => {
+                    assert!(
+                        format!("{error:#}").contains(refused),
+                        "{action}: {error:#}"
+                    );
+                }
+                (Ok(told), None) => {
+                    assert_eq!(told["localPlaces"], 1);
+                    assert_eq!(told["leftOpen"], left_open);
+                    let opens = told["reopenTargets"].as_array().unwrap();
+                    let opens = opens.iter().map(|open| [&open["gameId"], &open["placeId"]]);
+                    let opens = opens.collect::<Vec<_>>();
+                    let again = if closes[0] { &[[10, 20]][..] } else { &[] };
+                    assert_eq!(opens, again, "{told}");
+                }
+                (told, _) => panic!("{action}: {told:?}"),
+            }
+        }
+    }
+
+    /// Studio's own tool saves a place that is open from Roblox; the notes it
+    /// gets are the title in the version history.
+    #[test]
+    fn a_place_from_roblox_is_saved_there_under_the_title_it_was_given() {
+        use crate::studio::automation::roblox_tools::tests::studio_with_tools;
+        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture, respond};
+        use tungstenite::{WebSocket, protocol::Role};
+        let root = reopen_project("save-title", Some("published:10:5"));
+        let state = automation::State::default();
+        let mut processes = [(); 2].map(|()| crate::tests::support::sleeper());
+        let [first, second] = processes.each_ref().map(std::process::Child::id);
+        let alone = studio_with_tools(first, false);
+        let context = bind_as_command(&state, &alone, &root, op::STUDIO_SAVE, &json!({}));
+        let save = |bridge: &BridgeServer, pid: u32, note: Option<&str>| {
+            let parameters = json!({ "pid": pid, "note": note });
+            save_studio(&context, &parameters, &state, bridge, 5.)
+        };
+        let saved = save(&alone, first, Some("New shop")).unwrap();
+        let took = json!({ "studio_id": "mine", "notes": "New shop" });
+        assert_eq!(
+            saved,
+            json!({ "ok": true, "status": "Saved", "took": took })
+        );
+        let saved = save(&alone, first, None).unwrap();
+        assert_eq!(saved["took"], json!({ "studio_id": "mine" }));
+        let busy = save(&alone, first, Some("busy")).unwrap();
+        assert_eq!(busy["ok"], false, "{busy}");
+
+        let shared = studio_with_tools(second, true);
+        let saved = save(&shared, second, None).unwrap();
+        assert_eq!(saved["persistence"], "teamCreate", "{saved}");
+        let saved = save(&shared, second, Some("New shop")).unwrap();
+        assert_eq!(saved["took"], took);
+        for process in &mut processes {
+            process.kill().unwrap();
+            process.wait().unwrap();
+        }
+
+        let local = fixture();
+        let mut info = edit_info("file", 0);
+        info.game_id = None;
+        let peer = connect(&local, 0, info);
+        respond(
+            WebSocket::from_raw_socket(peer, Role::Client, None),
+            json!({}),
+        );
+        let told = save(&local, std::process::id(), Some("New shop"));
+        let told = told.unwrap_err().to_string();
+        assert!(told.contains("This place is a file"), "{told}");
+    }
+
     #[test]
     fn a_place_file_counts_as_written_once_its_end_is_there() {
         let file =
@@ -8130,7 +8249,10 @@ mod tests {
             parameters["root"] = json!(root);
             parameters["resourceLease"] = json!(claim);
             bound_context::bind(&state, &bridge, &parameters)
-                .map(|bound| state.context(bound["id"].as_u64().unwrap()).unwrap())
+                .map(|bound| {
+                    crate::plugins::verify_lease_ack(claim.is_some(), &bound).unwrap();
+                    state.context(bound["id"].as_u64().unwrap()).unwrap()
+                })
                 .map_err(|failure| failure.0.c)
         };
         for root in [synced.as_path(), placeless.as_path()] {
@@ -9369,12 +9491,16 @@ mod tests {
         let (began, asked) = std::sync::mpsc::channel();
         let (release, others_answered) = std::sync::mpsc::channel::<()>();
         let mut slow_side = Some((began, others_answered));
-        for (window, place) in [("slow-a", 31), ("fast-b", 32)] {
-            let peer = connect(&bridge, 0, edit_info(window, place));
-            let slow_side = slow_side.take();
+        type Slow = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+        let serve = |peer, window: &'static str, slow_side: Option<Slow>| {
             std::thread::spawn(move || {
                 let mut peer =
                     WebSocket::from_raw_socket(peer, tungstenite::protocol::Role::Client, None);
+                let answer = |request: &Value| {
+                    let answer = json!({ "id": request["id"], "ok": true,
+                        "result": { "ok": true, "window": window, "output": [], "messages": [] } });
+                    Message::Text(answer.to_string().into())
+                };
                 while let Ok(message) = peer.read() {
                     let Message::Text(text) = message else {
                         continue;
@@ -9383,16 +9509,19 @@ mod tests {
                     if let Some((began, others_answered)) = &slow_side
                         && request["method"] == "multiEdit"
                     {
+                        let limit = Duration::from_secs(20);
                         began.send(()).unwrap();
-                        let _ = others_answered.recv_timeout(Duration::from_secs(20));
+                        let _ = others_answered.recv_timeout(limit);
                     }
-                    let answer = json!({ "id": request["id"], "ok": true,
-                        "result": { "ok": true, "window": window, "output": [], "messages": [] } });
-                    if peer.send(Message::Text(answer.to_string().into())).is_err() {
+                    if peer.send(answer(&request)).is_err() {
                         break;
                     }
                 }
             });
+        };
+        for (window, place) in [("slow-a", 31), ("fast-b", 32)] {
+            let peer = connect(&bridge, 0, edit_info(window, place));
+            serve(peer, window, slow_side.take());
             let bound = automation_parse_response_with_lease(
                 &signed_fixture_request(
                     &state,
@@ -9451,15 +9580,18 @@ mod tests {
             })
         };
         asked.recv_timeout(Duration::from_secs(20)).unwrap();
-        for (id, operation) in [
-            (941, op::STUDIO_STATUS),
-            (942, op::CONSOLE),
-            (943, op::JOB_STATUS),
+        // The slow request holds one of the connections that a Studio has.
+        serve(connect(&bridge, 1, edit_info("slow-a", 31)), "slow-a", None);
+        for (id, operation, studio) in [
+            (941, op::STUDIO_STATUS, b),
+            (942, op::CONSOLE, b),
+            (943, op::JOB_STATUS, b),
+            (944, op::JOB_STATUS, a),
         ] {
             let reply = automation_parse_response_with_lease(
                 &signed_fixture_request(
                     &state,
-                    json!({ "v": 1, "id": id, "op": operation, "cx": b, "p": {} }),
+                    json!({ "v": 1, "id": id, "op": operation, "cx": studio, "p": {} }),
                 ),
                 &state,
                 &bridge,
@@ -9467,11 +9599,13 @@ mod tests {
                 None,
             );
             if operation == op::JOB_STATUS {
-                assert_eq!(reply.r.unwrap()["window"], "fast-b");
+                let window = if id == 943 { "fast-b" } else { "slow-a" };
+                let told = serde_json::to_value(&reply).unwrap();
+                assert_eq!(told["r"]["window"], window, "{told}");
             }
             assert!(
                 !slow.is_finished(),
-                "op {operation} on the other Studio waited behind Studio A's request"
+                "op {operation} ({id}) waited behind Studio A's request"
             );
         }
         release.send(()).unwrap();

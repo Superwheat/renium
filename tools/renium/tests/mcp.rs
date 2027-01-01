@@ -1,66 +1,16 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
+mod scratch;
+
+use scratch::{Scratch, renium};
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-/// The program under test, which cargo names here too when it was compiled on
-/// another machine.
-fn renium() -> PathBuf {
-    std::env::var_os("CARGO_BIN_EXE_renium")
-        .map_or_else(|| env!("CARGO_BIN_EXE_renium").into(), PathBuf::from)
-}
-
-/// A scratch folder that is also the home of every process started in it,
-/// so the agent configs of the real home are never touched, the user's
-/// Renium settings are not read, and no Studio audio helper starts.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(tag: &str) -> Self {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("renium-mcp-{tag}-{}-{stamp}", std::process::id()));
-        fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-
-    fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(renium());
-        #[cfg(windows)]
-        std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
-        command
-            .args(args)
-            .current_dir(&self.0)
-            .env("HOME", &self.0)
-            .env("USERPROFILE", &self.0)
-            .env("LOCALAPPDATA", &self.0)
-            .env("APPDATA", &self.0)
-            .env_remove("XDG_DATA_HOME")
-            .env_remove("XDG_CONFIG_HOME")
-            .env_remove("CLAUDE_CONFIG_DIR")
-            .env_remove("CODEX_HOME")
-            .env("RENIUM_NO_AUDIO_HELPERS", "1")
-            .env_remove("RENIUM_AGENT_CLI");
-        command
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 struct Server {
     child: Child,
@@ -71,8 +21,11 @@ struct Server {
 
 impl Server {
     fn start(scratch: &Scratch) -> Self {
-        let mut child = scratch
-            .command(&["mcp"])
+        Self::of(&mut scratch.command(&["mcp"]))
+    }
+
+    fn of(command: &mut Command) -> Self {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -166,6 +119,13 @@ fn a_client_initializes_lists_the_tool_and_runs_rbx() {
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0]["name"], "rbx");
     assert_eq!(tools[0]["_meta"]["anthropic/alwaysLoad"], true);
+    // Every conversation pays for this text, which says what goes into one call.
+    let costs = listed.to_string().len();
+    assert!(costs < 4000, "{costs} bytes");
+    for shortcut in ["sg TEXT --fn", "sr A B:20-45", "all in one call"] {
+        let description = tools[0]["description"].as_str().unwrap();
+        assert!(description.contains(shortcut), "{shortcut}");
+    }
     #[cfg(any(windows, target_os = "linux"))]
     {
         let (kilobytes, threads, workers) = cost(server.child.id());
@@ -189,6 +149,15 @@ fn a_client_initializes_lists_the_tool_and_runs_rbx() {
         server.request("resources/list", json!({}))["error"]["code"],
         -32601
     );
+    let name = |name: &str| json!({"name": name, "arguments": {}});
+    let of_roblox = server.request("tools/call", name("generate_mesh"));
+    let told = of_roblox["error"]["message"].as_str().unwrap();
+    assert!(
+        told.starts_with("Unknown tool: generate_mesh; ") && told.contains("`gm"),
+        "{told}"
+    );
+    let unknown = server.request("tools/call", name("nobodys_tool"));
+    assert_eq!(unknown["error"]["message"], "Unknown tool: nobodys_tool");
     let older = server.request(
         "initialize",
         json!({"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": client}),
@@ -360,18 +329,7 @@ fn wait_until(what: &str, mut holds: impl FnMut() -> bool) {
 #[test]
 fn a_running_command_ends_when_the_server_is_killed() {
     let scratch = Scratch::new("killed");
-    // A fresh update check on record keeps the command from starting one.
-    let checked = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
-    fs::create_dir_all(scratch.0.join("Renium")).unwrap();
-    fs::write(
-        scratch.0.join("Renium").join("update-check.json"),
-        json!({"schemaVersion": 2, "checkedAtUnixMs": checked, "error": "not checked in tests"})
-            .to_string(),
-    )
-    .unwrap();
+    scratch.checked_for_updates();
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -397,6 +355,37 @@ fn a_running_command_ends_when_the_server_is_killed() {
 }
 
 #[test]
+fn an_agent_is_told_once_an_hour_of_a_newer_renium() {
+    let scratch = Scratch::new("newer");
+    scratch.checked_for_updates();
+    let record = scratch.state().join("update-check.json");
+    let mut checked: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    checked.as_object_mut().unwrap().remove("error");
+    checked["latestVersion"] = json!("99.0.0");
+    fs::write(&record, checked.to_string()).unwrap();
+    let told_with = |silent: &str| {
+        let mut command = scratch.command(&["mcp"]);
+        let answer =
+            Server::of(command.env("RENIUM_NO_ADVICE", silent)).call(json!({"run": "help ck"}));
+        texts(&answer).concat()
+    };
+    let told = || told_with("0");
+    let notice = format!("99.0.0 is available (installed {VERSION}): ");
+    assert!(!told_with("1").contains(&notice));
+    let first = told();
+    assert!(
+        first.contains(&notice) && first.contains("rbx upd"),
+        "{first}"
+    );
+    assert!(!told().contains(&notice));
+    // Nothing is said of one that is no newer.
+    fs::remove_file(scratch.state().join("update-notice.stamp")).unwrap();
+    checked["latestVersion"] = json!("0.1.0");
+    fs::write(&record, checked.to_string()).unwrap();
+    assert!(!told().contains("is available"));
+}
+
+#[test]
 fn a_daemon_that_cannot_start_says_why() {
     let scratch = Scratch::new("no-start");
     let project = scratch.command(&["init"]).output().unwrap();
@@ -406,6 +395,7 @@ fn a_daemon_that_cannot_start_says_why() {
     let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = free.local_addr().unwrap().port();
     drop(free);
+    let began = std::time::Instant::now();
     let status = scratch
         .command(&["status"])
         .env("HOME", &home)
@@ -413,6 +403,8 @@ fn a_daemon_that_cannot_start_says_why() {
         .env("RENIUM_DAEMON_CONTROL_PORT", port.to_string())
         .output()
         .unwrap();
+    let took = began.elapsed().as_secs();
+    assert!(took < 10, "waited {took} s for a daemon that had ended");
     let error = String::from_utf8_lossy(&status.stderr);
     let folder = serde_json::to_string(&home).unwrap();
     let why = format!("Could not create {}", folder.trim_matches('"'));
@@ -784,6 +776,82 @@ fn edits_of_one_script_from_several_processes_all_land() {
         assert!(edit.wait().unwrap().success());
     }
     assert_eq!(fs::read_to_string(&script).unwrap(), source(" * 2"));
+}
+
+/// The notes of Codex are kept by something else here, so nobody writes them.
+#[test]
+#[cfg(target_os = "linux")]
+fn setup_reaches_the_agents_before_studio_has_run() {
+    let home = Scratch::new("setup");
+    for folder in [".claude", ".codex", ".renium/bin"] {
+        fs::create_dir_all(home.0.join(folder)).unwrap();
+    }
+    let link = |to: std::path::PathBuf, name: &str| {
+        std::os::unix::fs::symlink(to, home.0.join(name)).unwrap();
+    };
+    link(renium(), ".renium/bin/rbx");
+    link("/proc/version".into(), ".codex/AGENTS.md");
+    let setup = |more: &[&str]| -> Value {
+        let words = [&["--output-mode", "json", "setup"], more].concat();
+        let ran = home.command(&words).output().unwrap();
+        serde_json::from_slice(&ran.stdout).unwrap_or_else(|_| panic!("{ran:?}"))
+    };
+    let told = |said: &Value, key: &str| {
+        let agents = said[key].as_array().unwrap().iter();
+        let agents = agents.map(|agent| agent["present"] == true);
+        agents.collect::<Vec<_>>()
+    };
+    let before = setup(&["--status"]);
+    assert_eq!(before["installed"], false, "{before}");
+    assert_eq!(told(&before, "agentHints"), [false, false], "{before}");
+    assert_eq!(told(&before, "mcp"), [false, false], "{before}");
+
+    let done = setup(&[]);
+    assert_eq!(done["ok"], true, "{done}");
+    assert_eq!(done["installedTo"], Value::Null, "{done}");
+    let notes = home.0.join(".claude/CLAUDE.md");
+    assert_eq!(done["agentHintsWritten"], json!([notes]), "{done}");
+    let notes = fs::read_to_string(notes).unwrap();
+    assert!(notes.contains(&format!("Renium {VERSION} is installed")));
+    let after = setup(&["--status"]);
+    assert_eq!(told(&after, "agentHints"), [true, false], "{after}");
+    assert_eq!(told(&after, "mcp"), [true, true], "{after}");
+
+    let text = home.command(&["setup", "--status"]).output().unwrap();
+    let text = String::from_utf8_lossy(&text.stdout).into_owned();
+    for said in [
+        "Studio has not run here yet",
+        "missing from",
+        ".codex/AGENTS.md",
+    ] {
+        assert!(text.contains(said), "{text}");
+    }
+}
+
+#[test]
+fn an_agent_connects_whatever_is_wrong_in_the_settings() {
+    for (broken, named) in [
+        ("renium.project.jsonc", "renium.project.jsonc"),
+        (".renium/config.json", "config.json"),
+    ] {
+        let scratch = Scratch::new("broken");
+        fs::create_dir(scratch.0.join(".renium")).unwrap();
+        fs::write(
+            scratch.0.join("renium.project.jsonc"),
+            "{\"schemaVersion\": 1}",
+        )
+        .unwrap();
+        fs::write(scratch.0.join(broken), "{ \"schemaVersion\": ").unwrap();
+        let mut server = Server::start(&scratch);
+        let params = json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}});
+        let first = server.request("initialize", params);
+        assert_eq!(first["result"]["serverInfo"]["version"], VERSION, "{first}");
+        let tools = server.request("tools/list", json!({}));
+        assert_eq!(tools["result"]["tools"][0]["name"], "rbx", "{tools}");
+        let answer = server.call(json!({"args": ["tr", "Workspace"]}));
+        assert_eq!(answer["isError"], true, "{answer}");
+        assert!(texts(&answer)[0].contains(named), "{broken}: {answer}");
+    }
 }
 
 #[test]

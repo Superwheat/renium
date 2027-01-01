@@ -1279,6 +1279,43 @@ mod tests {
         assert!(client_selector(&json!({"gameId":0, "placeId":0})).is_none());
     }
 
+    /// On a Mac Studio names its document below `/System/Volumes/Data`.
+    #[cfg(unix)]
+    #[test]
+    fn a_project_reached_over_another_path_has_its_own_studio() {
+        let base = crate::tests::support::temp_dir("project-over-link");
+        let [own, other, beside] = ["own", "other", "beside"].map(|name| base.join(name));
+        for root in [&own, &other, &beside] {
+            fs::create_dir(root).unwrap();
+            fs::write(root.join("renium.project.jsonc"), "{}").unwrap();
+            fs::write(root.join("Place.rbxl"), "").unwrap();
+        }
+        // A second worktree of the same repository.
+        let second = own.join(".git/worktrees/beside");
+        fs::create_dir_all(&second).unwrap();
+        fs::write(second.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            beside.join(".git"),
+            format!("gitdir: {}\n", second.display()),
+        )
+        .unwrap();
+        let linked = base.join("linked");
+        std::os::unix::fs::symlink(&own, &linked).unwrap();
+        for root in [&own, &linked] {
+            let kept = prefer_project_local_file(
+                vec![
+                    json!({"at": other}),
+                    json!({"at": beside}),
+                    json!({"at": own}),
+                ],
+                root,
+                true,
+                |entry| Some(Path::new(entry["at"].as_str()?).join("Place.rbxl")),
+            );
+            assert_eq!(kept, [json!({"at": own})], "{}", root.display());
+        }
+    }
+
     #[test]
     fn studio_window_lookup_excludes_runtimes_closed_during_the_query() {
         let clients = vec![

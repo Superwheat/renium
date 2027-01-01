@@ -4422,6 +4422,104 @@ mod daemon_record_tests {
 
     use super::*;
 
+    /// A process with the record of a daemon, whose port gives `answers` one
+    /// after the other, each after `delay`. It ends with the one that says so.
+    fn stand_in(
+        answers: Vec<Value>,
+        delay: Duration,
+    ) -> (DaemonDiscovery, thread::JoinHandle<usize>) {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut process = crate::tests::support::sleeper();
+        let daemon = DaemonDiscovery {
+            name: "stand-in".to_string(),
+            host: "127.0.0.1".to_string(),
+            control_port: listener.local_addr().unwrap().port(),
+            bridge_ports: Vec::new(),
+            pid: process.id(),
+            process_start_identity: crate::app::update::process_start_identity(process.id()),
+        };
+        let serves = thread::spawn(move || {
+            let mut asked = 0;
+            for answer in answers {
+                let mut line = String::new();
+                let stream = loop {
+                    if let Ok((stream, _)) = listener.accept() {
+                        stream.set_nonblocking(false).unwrap();
+                        BufReader::new(&stream).read_line(&mut line).unwrap();
+                        // Whether it listens is asked without a word.
+                        if !line.is_empty() {
+                            break stream;
+                        }
+                        continue;
+                    }
+                    if process.try_wait().unwrap().is_some() {
+                        return asked;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                };
+                let id = serde_json::from_str::<Value>(&line).unwrap()["id"].as_u64();
+                let id = id.unwrap();
+                thread::sleep(delay);
+                asked += 1;
+                let ends = answer["ends"] == true;
+                let told = crate::automation::Response::success(id, Instant::now(), answer);
+                let line = serde_json::to_string(&told).unwrap() + "\n";
+                (&stream).write_all(line.as_bytes()).unwrap();
+                if ends {
+                    process.kill().unwrap();
+                }
+            }
+            process.wait().unwrap();
+            asked
+        });
+        (daemon, serves)
+    }
+
+    #[test]
+    fn an_update_lets_commands_finish_and_names_what_it_cuts_off() {
+        if !crate::tests::support::runs_in_its_own_process(
+            "project::workflows::daemon_record_tests::an_update_lets_commands_finish_and_names_what_it_cuts_off",
+        ) {
+            return;
+        }
+        // The stand-ins get keys as daemons do, in a folder of their own.
+        let home = crate::tests::support::temp_dir("update-keys");
+        for name in ["HOME", "XDG_DATA_HOME", "LOCALAPPDATA"] {
+            unsafe { std::env::set_var(name, &home) };
+        }
+        let authorize = |daemon: &DaemonDiscovery| {
+            crate::automation::authorization::Authority::initialize(daemon.control_port).unwrap();
+        };
+        let busy = json!({ "ends": false, "active": [{ "op": "luau", "seconds": 3 }] });
+        let answers = vec![busy.clone(), busy.clone(), json!({ "ends": true })];
+        let (daemon, serves) = stand_in(answers, Duration::ZERO);
+        authorize(&daemon);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        assert_eq!(let_finish(&daemon, deadline), None);
+        assert_eq!(serves.join().unwrap(), 3);
+
+        let (daemon, serves) = stand_in(vec![busy], Duration::ZERO);
+        authorize(&daemon);
+        let cut = let_finish(&daemon, Instant::now()).unwrap();
+        assert_eq!(cut, "`l` (3 s)");
+        terminate_recorded_daemon(daemon.pid).unwrap();
+        serves.join().unwrap();
+    }
+
+    #[test]
+    fn a_daemon_that_is_slow_to_answer_is_stopped_all_the_same() {
+        let (daemon, serves) = stand_in(vec![json!({ "active": [] })], Duration::from_millis(2500));
+        let record = crate::tests::support::temp_dir("slow-daemon").join("daemon-stand-in.json");
+        fs::write(&record, "{}").unwrap();
+        let told = stop_recorded_daemon("stand-in", &record, &daemon, false).unwrap();
+        assert_eq!(told, "Stopped daemon 'stand-in'");
+        assert!(!record.exists());
+        serves.join().unwrap();
+    }
+
     #[test]
     fn a_record_whose_pid_belongs_to_another_process_is_stale() {
         let mut other = crate::tests::support::sleeper();
@@ -4503,12 +4601,10 @@ fn stop_all_daemons(force: bool) -> Result<()> {
 /// begin meanwhile wait for the update, `update::INSTALL_ENDS_WITHIN` at most.
 const LETS_FINISH: Duration = Duration::from_secs(60);
 
-/// Has `daemon` end once it has done what it was asked, or says what the
+/// Has `daemon` end once it has done what it was asked, or gives what the
 /// update cuts off.
-fn let_finish(daemon: &DaemonDiscovery, deadline: Instant) {
-    let Ok(endpoint) = daemon_endpoint(daemon) else {
-        return;
-    };
+fn let_finish(daemon: &DaemonDiscovery, deadline: Instant) -> Option<String> {
+    let endpoint = daemon_endpoint(daemon).ok()?;
     let mut note = WaitNote::new();
     while let Some(answer) = crate::automation::client::end_when_served(endpoint) {
         if answer["ends"] == true {
@@ -4516,7 +4612,7 @@ fn let_finish(daemon: &DaemonDiscovery, deadline: Instant) {
             while daemon.is_running() && Instant::now() < ended {
                 thread::sleep(Duration::from_millis(5));
             }
-            return;
+            return None;
         }
         let active = answer["active"].as_array().map_or(&[][..], Vec::as_slice);
         let mut work = crate::automation::client::serving(active);
@@ -4524,12 +4620,12 @@ fn let_finish(daemon: &DaemonDiscovery, deadline: Instant) {
             work = "Live Sync".into();
         }
         if Instant::now() >= deadline {
-            eprintln!("[renium] warning: the update cut off {work}, which may be half done");
-            return;
+            return Some(work);
         }
         note.tell(|| format!("[renium] the update waits for {work} to finish"));
         thread::sleep(Duration::from_millis(20));
     }
+    None
 }
 
 pub(crate) fn stop_all_daemons_for_update() -> Result<()> {
@@ -4539,7 +4635,9 @@ pub(crate) fn stop_all_daemons_for_update() -> Result<()> {
         .collect::<Vec<_>>();
     let deadline = Instant::now() + LETS_FINISH;
     for daemon in discoveries.iter().filter(|daemon| daemon.is_running()) {
-        let_finish(daemon, deadline);
+        if let Some(work) = let_finish(daemon, deadline) {
+            eprintln!("[renium] warning: the update cut off {work}, which may be half done");
+        }
     }
     stop_all_daemons_internal(false)?;
     let deadline = Instant::now() + Duration::from_secs(1);

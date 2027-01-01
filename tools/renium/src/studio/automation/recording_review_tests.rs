@@ -18,6 +18,39 @@ fn review(
     super::review(&[video], &selection, Tell::Pictures)
 }
 
+#[test]
+fn a_film_goes_where_the_end_of_its_recording_says() {
+    let fixture = Fixture::new();
+    let film = fixture.video(5);
+    let bytes = fs::read(&film).unwrap();
+    let to = |path: PathBuf| ReviewSelection {
+        output: Some(path),
+        ..Default::default()
+    };
+    let place = fixture.0.join("a new folder").join("Film.MP4");
+    let mut selection = to(place.clone());
+    assert_eq!(
+        film_path(&mut selection, true).unwrap(),
+        Some(place.clone())
+    );
+    assert!(selection == ReviewSelection::default());
+    for place in [&place, &place, &film] {
+        let mut ended = json!({ "path": film });
+        put_film(&mut ended, place).unwrap();
+        assert_eq!(ended["path"], json!(place));
+        assert_eq!(fs::read(place).unwrap(), bytes);
+    }
+    assert!(put_film(&mut json!({ "path": film }), &film.join("below.mp4")).is_err());
+    assert!(put_film(&mut json!({ "video": false }), &place).is_err());
+    assert_eq!(film_path(&mut to("sheet.png".into()), false).unwrap(), None);
+    for (output, no_review) in [("sheet.png", true), ("film.mov", false), ("film", false)] {
+        assert!(
+            film_path(&mut to(output.into()), no_review).is_err(),
+            "{output}"
+        );
+    }
+}
+
 struct Fixture(PathBuf);
 
 impl Fixture {
@@ -255,6 +288,17 @@ fn recording_review_refuses_a_trimmed_video_and_rounds_frame_times() {
     fs::write(&video, include_bytes!("fixtures/trimmed.mp4")).unwrap();
     let error = review(&video, None, None, None).unwrap_err();
     assert!(format!("{error:#}").contains("edit list"), "{error:#}");
+    for (mark, at, value, cause) in [
+        (b"avc1", 3, b'3', "avc1"),
+        (b"stss", 15, 2, "starts with a keyframe"),
+    ] {
+        let mut film = include_bytes!("fixtures/keyframes-without-restart.mp4").to_vec();
+        let found = film.windows(4).rposition(|bytes| bytes == mark).unwrap();
+        film[found + at] = value;
+        fs::write(&video, film).unwrap();
+        let error = format!("{:#}", review(&video, None, None, None).unwrap_err());
+        assert!(error.contains(cause), "{error}");
+    }
     assert_eq!(milliseconds(1, 3), Some(333));
     assert_eq!(milliseconds(2, 3), Some(667));
     assert_eq!(milliseconds(989, 29_970), Some(33));

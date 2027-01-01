@@ -187,6 +187,7 @@ for _, failure in { "success-send", "error-send", "error-event", "closed-event" 
 	assert(not config.programConnected("one"), "a Renium without a connection is gone")
 	assert(not config.bridgeChannels[1].ready, "reconnect must not retain the previous registration")
 	local reconnect = assert(reconnectTimer(), `{failure} must schedule one reconnect`)
+	assert(reconnect.seconds == context.fastReconnectSeconds, `{failure} must try again fast`)
 	failSend = false
 	reconnect.callback()
 	sockets[#sockets].Opened:Fire()
@@ -487,3 +488,42 @@ assert(stores == 0, "a push that ends stores nothing")
 clear("snoozed")
 assert(stores == 1 and next(snoozed) == nil)
 print("Renium connection lifecycle tests passed")
+
+-- What is set in Studio without an editor waits for the next one, over a
+-- restart of Studio too. What nobody touched says nothing to it.
+do
+	local real = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeSettings.module.luau"))()
+	context.settingsModule.saveRuntimeSetting = real.saveRuntimeSetting
+	context.settingsModule.normalizeRuntimeSetting = real.normalizeRuntimeSetting
+	config.startedInPlayMode = false
+	assert(select(3, config.getPendingBridgeSettingChanges()) == 0 and not config.hasNewsForEditor())
+	assert(config.setBridgeSetting("noSuchSetting", 1) == nil)
+	assert(config.setBridgeSetting("changesThreshold", "7") == 7)
+	assert(config.setBridgeSetting("autoReconnect", false) == false)
+	assert(config.hasNewsForEditor(), "an editor that waits is told at once")
+	local later = { bridgeConnectSession = 0, bridgeConnectRequested = false }
+	context.config = later
+	context.ui.mount = noop
+	Connection.create(context)
+	for _, studio in { config, later } do
+		local changes, newest, count = studio.getPendingBridgeSettingChanges()
+		assert(count == 2 and changes.changesThreshold == 7 and changes.autoReconnect == false)
+		studio.ackPendingBridgeSettingChanges(newest - 1)
+		changes, newest, count = studio.getPendingBridgeSettingChanges()
+		assert(count == 1 and changes.autoReconnect == false, "what came after the answer is still to be told")
+		studio.ackPendingBridgeSettingChanges(newest)
+		assert(select(3, studio.getPendingBridgeSettingChanges()) == 0)
+	end
+	assert(pluginSettings.testpendingRuntimeSettingChanges == nil)
+	assert(pluginSettings.testchangesThreshold == 7, "the setting itself stays")
+end
+
+-- A Studio that connects by itself does so while it starts.
+do
+	settings.autoConnect = true
+	context.config = { bridgeConnectSession = 0, bridgeConnectRequested = false }
+	local before = #sockets
+	Connection.create(context)
+	assert(#sockets == before + 1 and context.config.bridgeConnectRequested)
+	assert(context.config.bridgeConnectionStatus == "Connecting...")
+end
