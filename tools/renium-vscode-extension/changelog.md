@@ -11,6 +11,9 @@
 - **Instance deleted in the files and moved elsewhere in Studio.** `rbx pl` and `rbx ps` now report it as one conflict and both decisions work. A pull could undo the deletion or lose the moved instance after the decision.
 - **`rbx init --with git` when Git refuses.** It no longer leaves a `.gitattributes` in the folder.
 - **VS Code warning about `studioHeadlessTurns`.** After `rbx cfg set studioHeadlessTurns true`, the extension no longer calls it an unknown setting.
+- **Settings of older versions in the editor.** The extension no longer refuses a settings file that still holds one that is gone, such as `playTeleportNative`.
+- **Commit & Push in the editor works in a project without an `instances` folder.** It ended with "pathspec 'instances' did not match any files".
+- **`rbx bb SERVICE --project-root FOLDER` is taken**, and a read with `--src` of a folder in another project finds that project.
 
 ## 0.8.2 - 2027-01-01
 

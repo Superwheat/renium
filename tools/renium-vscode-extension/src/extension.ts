@@ -328,7 +328,7 @@ async function executeCommandBestEffort(command: string, ...args: unknown[]): Pr
   }
 }
 
-class RobloxSyncController {
+export class RobloxSyncController {
   private readonly output: vscode.OutputChannel;
   private readonly statusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 200);
   public readonly collaboration: CollaborationController;
