@@ -1,6 +1,5 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -787,7 +786,7 @@ fn setup_reaches_the_agents_before_studio_has_run() {
     for folder in [".claude", ".codex", ".renium/bin"] {
         fs::create_dir_all(home.0.join(folder)).unwrap();
     }
-    let link = |to: PathBuf, name: &str| {
+    let link = |to: std::path::PathBuf, name: &str| {
         std::os::unix::fs::symlink(to, home.0.join(name)).unwrap();
     };
     link(renium(), ".renium/bin/rbx");
