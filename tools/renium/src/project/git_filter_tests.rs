@@ -3,10 +3,12 @@ use base64_fast::engine::general_purpose::STANDARD;
 use serde_json::json;
 
 use super::*;
+use crate::project::config::ReniumProject;
 use crate::settings::bytecode::{
     SettingsBytecode, decode_settings_bytecode, encode_settings_bytecode,
 };
 use crate::settings::text::as_store;
+use crate::snapshot::export::ExportProjectStage;
 use crate::system::files::fnv1a_hex;
 use crate::tests::support::{settings_document, settings_instance, temp_dir};
 
@@ -130,6 +132,98 @@ fn what_git_holds_stays_while_the_store_says_the_same() {
         assert!(index.file(&root, "b.renium").is_none());
     }
     drop(index);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn an_id_that_studio_gave_anew_is_no_change_to_git() {
+    let (root, git) = repository_at("git-filter-ids");
+    let with_id = |id: Option<&str>, value: f64, level: i32| {
+        let mut document = store();
+        let door = &mut document.instances[1];
+        door.attributes.insert("Level".into(), json!(level));
+        let door = &mut door.properties;
+        door.insert("Transparency".into(), json!(value));
+        if let Some(id) = id {
+            let unique = json!({"_type": "UniqueId", "value": id});
+            door.insert("UniqueId".into(), unique);
+            door.insert("ScriptGuid".into(), json!(id));
+        }
+        encode_settings_bytecode(&document).unwrap()
+    };
+    let [one, two] = [
+        "3a18acbf34fde4100b405f7c00000a1b",
+        "3a18acbf34fde4100b405f7c00000fff",
+    ];
+    let mut index = HeldFiles::default();
+    for before in [None, Some(one)] {
+        let file = with_id(before, 0.5, 1);
+        // Git holds a large store as the file.
+        for held in [stored(file.clone()), file] {
+            fs::write(root.join("a.renium"), &held).unwrap();
+            git(&["add", "a.renium"]);
+            let mut clean = |value, level| {
+                cleaned(
+                    with_id(Some(two), value, level),
+                    "a.renium",
+                    &root,
+                    &mut index,
+                )
+            };
+            assert_eq!(clean(0.5, 1), held);
+            for (value, level) in [(0.25, 1), (0.5, 2)] {
+                let text = String::from_utf8(clean(value, level)).unwrap();
+                assert!(text.contains(two), "{text}");
+            }
+        }
+    }
+    drop(index);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// Git goes by the size of a file alone once that is another one than it wrote.
+#[test]
+fn git_looks_again_at_a_store_that_a_pull_gave_other_ids_alone() {
+    let (root, git) = repository_at("git-filter-again");
+    let path = "game/instances/ReplicatedStorage.renium";
+    let (game, file) = (root.join("game"), root.join(path));
+    let held = encode_settings_bytecode(&store()).unwrap();
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, &held).unwrap();
+    let project = serde_json::to_vec(&ReniumProject::default()).unwrap();
+    fs::write(game.join("renium.project.jsonc"), project).unwrap();
+    fs::write(root.join(".gitattributes"), STORES).unwrap();
+    // A filter to which every store says the same.
+    let says = ["-c", "filter.renium.clean=echo held"];
+    git(&[&says[..], &["add", "-A"]].concat());
+    git(&["commit", "-qm", "store"]);
+    let changed = || {
+        let unset = ["config", "--unset-all", "filter.renium.process"].map(str::to_string);
+        let _ = run_git_checked("git", &unset, &root);
+        git(&[&says[..], &["status", "--porcelain", "-uno"]].concat())
+    };
+    let pulled = |id: &str, value: Option<f64>| {
+        let mut document = store();
+        let door = &mut document.instances[1].properties;
+        door.insert("ScriptGuid".into(), json!(id));
+        door.extend(value.map(|value| ("Transparency".into(), json!(value))));
+        let services = ["ReplicatedStorage".into()];
+        let mut stage = ExportProjectStage::create(&game, Path::new("src"), &services).unwrap();
+        stage.mark_settings_aligned();
+        let staged = stage
+            .project_root
+            .join("instances/ReplicatedStorage.renium");
+        let bytes = encode_settings_bytecode(&document).unwrap();
+        fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        fs::write(staged, &bytes).unwrap();
+        stage.publish(&game, false).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+    };
+    assert_eq!(changed(), "");
+    pulled("{1}", None);
+    assert_eq!(changed(), "");
+    pulled("{one of another length}", Some(0.5));
+    assert_eq!(changed(), format!("M {path}"));
     fs::remove_dir_all(&root).unwrap();
 }
 
