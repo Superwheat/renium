@@ -735,9 +735,34 @@ fn take_push(
             || (changes.instance_changes.iter())
                 .any(|change| change.service == service && change.mode == "reconcileService")
     };
+    // Of a store that changed, Studio takes what the push names, and the rest
+    // stays; of a service sent whole it keeps nothing else.
+    let by_rows = |service: &str| {
+        !input.plan.initial_native_services.contains(service)
+            && !(changes.instance_changes.iter())
+                .any(|change| change.service == service && change.mode == "reconcileService")
+    };
+    let made = (changes.instance_changes.iter())
+        .filter(|change| change.mode != "deleteInstances")
+        .flat_map(|change| {
+            let rows = change.instances.iter().filter(|row| !row.anchor_only);
+            rows.map(|row| format!("{}/{}", change.service, row.settings_id))
+        })
+        .collect::<HashSet<_>>();
+    let told = (named.iter().cloned())
+        .chain((changes.property_changes.iter()).filter_map(|change| {
+            Some(format!(
+                "{}/{}",
+                change.service,
+                change.settings_id.as_ref()?
+            ))
+        }))
+        .chain((sources.keys()).map(|(service, id)| format!("{service}/{id}")))
+        .collect::<HashSet<_>>();
     let replaced = |id: &String| {
         let service = before.service_of(id).unwrap_or_default();
-        (scopes.get(service)).is_some_and(|[store, _]| whole(service, store))
+        let is_whole = (scopes.get(service)).is_some_and(|[store, _]| whole(service, store));
+        is_whole && !by_rows(service)
     };
     studio.nodes.retain(|id, _| !replaced(id));
     let mut found_by_place = HashMap::new();
@@ -826,6 +851,12 @@ fn take_push(
             });
             if let Some(there) = there {
                 found_by_place.insert(there.clone(), id.clone());
+                if *there != id && studio.nodes.remove(there).is_some() {
+                    let below = studio.nodes.values_mut();
+                    for node in below.filter(|node| node.parent.as_ref() == Some(there)) {
+                        node.parent = Some(id.clone());
+                    }
+                }
             }
             let is_named = !is_whole
                 || input.plan.initial_native_services.contains(service)
@@ -837,7 +868,19 @@ fn take_push(
             studio.nodes.insert(id, node);
         };
         if is_whole {
-            (0..document.instances.len()).for_each(place);
+            let is_told = |row: &usize| {
+                let id = format!("{service}/{}", document.instances[*row].settings_id);
+                let is_there = || {
+                    let id = id_there(&document.instances[*row].settings_id);
+                    let at = names_down_to(&document, *row);
+                    instance_of(&before, service, &id).is_some()
+                        || instance_at(&before, &at).is_some()
+                };
+                !by_rows(service) || made.contains(&id) || told.contains(&id) && is_there()
+            };
+            (0..document.instances.len())
+                .filter(is_told)
+                .for_each(place);
             continue;
         }
         let within = ScopeSet::new([folder]);
