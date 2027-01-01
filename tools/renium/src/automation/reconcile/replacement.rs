@@ -1061,10 +1061,11 @@ pub(super) fn instances_read(
     }
     (0..count)
         .filter(|&index| {
-            holds_read[instances[index].parent_index.map_or(0, |at| at + 1)] && namesakes.contains(&(
-                instances[index].parent_index,
-                instances[index].name.as_str(),
-            ))
+            holds_read[instances[index].parent_index.map_or(0, |at| at + 1)]
+                && namesakes.contains(&(
+                    instances[index].parent_index,
+                    instances[index].name.as_str(),
+                ))
         })
         .collect()
 }
@@ -2410,7 +2411,10 @@ pub(crate) fn edited_store_alone(
         instances_read(&structure.instances, (&wanted, &[]), (true, true))
     };
     let (files_read, synced_read) = if Arc::ptr_eq(&files, &synced) {
-        let read = read_with(&files, files_apart.into_iter().chain(synced_apart).collect());
+        let read = read_with(
+            &files,
+            files_apart.into_iter().chain(synced_apart).collect(),
+        );
         (read.clone(), read)
     } else {
         let mut synced_read = read_with(&synced, synced_apart);

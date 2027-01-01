@@ -1505,11 +1505,9 @@ pub(crate) fn append_aligned_settings_push_plan(
         crate::editor::diff::expand_ambiguous_editor_siblings(desired, &mut selected);
         selected
             .iter()
-            .filter_map(|index| {
-                match replaced_geometry.contains_key(index) {
-                    true => None,
-                    false => in_observed[*index],
-                }
+            .filter_map(|index| match replaced_geometry.contains_key(index) {
+                true => None,
+                false => in_observed[*index],
             })
             .collect()
     };

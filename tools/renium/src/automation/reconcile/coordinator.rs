@@ -145,9 +145,8 @@ impl HeldAtStart {
             Some(SnapshotEntry::File(bytes)) => Some(bytes.clone()),
             _ => None,
         };
-        let under_ids = |side| {
-            super::unlike_rows::with_the_files_ids(merged, side, (|_: &Path| None, files))
-        };
+        let under_ids =
+            |side| super::unlike_rows::with_the_files_ids(merged, side, (|_: &Path| None, files));
         let (last, there) = rayon::join(|| under_ids(studio), || under_ids(&self.there));
         if let Some(values) = values_beside(&held, [&last, merged, &there])? {
             let (mut sent, mut named) = (merged.clone(), self.there.clone());
@@ -3343,9 +3342,10 @@ impl Coordinator {
             }
         }
         let mut services = changes.services.to_vec();
-        if let Some(switches) = switches {
+        if let Some(switches) = switches.filter(|_| changes.paths_moved) {
             let state = pull_state_path(Path::new(&context.root), key);
-            services.extend(switches.read_together(&state, &services));
+            let moved = services.iter().cloned().collect();
+            services.extend(switches.read_together(&state, &moved));
         }
         let changes = &LiveChanges {
             services: &services,

@@ -3016,6 +3016,13 @@ pub(crate) fn plan_scoped_pull(
                 moved.as_a_whole(service, live.paths_moved);
             }
         }
+    } else if let Some(switches) = HeldBack::told(&state).filter(|_| chosen.is_none())
+        && !moved.paths_moved.is_empty()
+    {
+        let last = pair_state(context, bridge)?.state;
+        for service in switches.read_together(&last, &moved.paths_moved) {
+            moved.as_a_whole(&service, true);
+        }
     }
     log_touched(&moved.touched);
     drop(laying);

@@ -2707,10 +2707,9 @@ pub(crate) fn a_pull_changes(service: &str, files: &[u8], studio: &[u8]) -> Resu
     values_a_pull_changes(
         service,
         &unlike,
-        [
-            &|rows| files.rows(&held_ids, rows),
-            &|rows| studio.rows(&ids, rows),
-        ],
+        [&|rows| files.rows(&held_ids, rows), &|rows| {
+            studio.rows(&ids, rows)
+        }],
     )
 }
 

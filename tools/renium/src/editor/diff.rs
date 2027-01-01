@@ -456,9 +456,12 @@ pub(crate) fn editor_target_indices(
     untold: &[bool],
 ) -> (HashSet<usize>, HashSet<usize>) {
     let scoped = filter.service_settings_ids.get(service);
-    let named = (filter.settings_ids.iter().chain(scoped.into_iter().flatten()))
-        .map(String::as_str)
-        .collect::<AHashSet<_>>();
+    let named = (filter
+        .settings_ids
+        .iter()
+        .chain(scoped.into_iter().flatten()))
+    .map(String::as_str)
+    .collect::<AHashSet<_>>();
     let all = !filter.has_target_ids();
     let target_indices = (document.instances.par_iter().enumerate())
         .filter(|(index, instance)| {
