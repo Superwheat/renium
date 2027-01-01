@@ -2827,7 +2827,15 @@ pub(crate) fn scripts_of_folder<T>(
         .collect::<Vec<_>>();
     let staged = match project.sync_rules.is_empty() {
         true => Vec::new(),
-        false => project_source_to_staged_relatives(loaded, folder)?,
+        false => {
+            // Looking for who else takes the folder in reads all that is mapped.
+            let (mut places, mut own) = (StagedPlaces::of(loaded)?, Vec::new());
+            places.below(&absolute_path(folder), Path::new(""), &mut own)?;
+            match own.is_empty() {
+                true => places.of_source(folder)?,
+                false => own,
+            }
+        }
     };
     let mut kept = Vec::with_capacity(files.len());
     for (path, file) in files.drain(..) {
