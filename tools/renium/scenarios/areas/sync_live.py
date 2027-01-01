@@ -623,6 +623,35 @@ def rapid_studio_edits_settle_once(ctx: Context):
     ctx.expect(ctx.rbx("bg", "Workspace", "Props.Sign", "Value").json == "rapid 9", "last value stored")
 
 
+def what_studio_deleted_is_out_of_the_files_once_lst_waited(ctx: Context):
+    """SYNC-601: the files read right after `lst --wait` lack what Studio deleted a moment before it,
+    destroyed or only taken out of the place, also where a tree holds scripts."""
+    _live(ctx)
+
+    def named(name: str):
+        return [row["n"] for row in ctx.rbx("f", "Workspace", "-n", name, "--all", timeout=60).json or []]
+
+    late = []
+    for turn in range(4):
+        name = f"Stand{turn}"
+        _studio_edit(ctx, f"""local stand = Instance.new("Folder"); stand.Name = "{name}"
+            for n = 1, 500 do local part = Instance.new("Part"); part.Name = "{name}"; part.Parent = stand end
+            for n = 1, 100 do local own = Instance.new("Script"); own.Name = "Own" .. n; own.Parent = stand end
+            stand.Parent = workspace""")
+        deadline = time.monotonic() + 60
+        while len(named(name)) < 501:
+            ctx.expect(time.monotonic() < deadline, f"{name} came into the files")
+            time.sleep(0.5)
+        _settled(ctx)
+        ends = f"workspace.{name}.Parent = nil" if turn % 2 else f"workspace.{name}:Destroy()"
+        _studio_edit(ctx, f'{ends} assert(not workspace:FindFirstChild("{name}"), "{name} is still in Studio")')
+        status = ctx.rbx("lst", "--wait", "60", timeout=120)
+        scripts = list((ctx.root / "src/Workspace").glob(f"{name}/**/Own*"))
+        if named(name) or scripts:
+            late.append((turn, status.pointer("/daemon/settled")))
+    ctx.expect(not late, f"still in the files after lst --wait: {late}")
+
+
 def pull_failure_on_a_corrupt_store_resumes(ctx: Context):
     """SYNC-127 (a38aa4a): a pull that fails on an undecodable store reports the failure and resumes
     once the file is repaired and Studio changes again."""
@@ -973,6 +1002,7 @@ SCENARIOS = [
     Scenario("SYNC-124", "rev --print shows the saved copy", "small", revert_print_shows_the_saved_copy),
     Scenario("SYNC-125", "rev --apply-studio without Live Sync", "small", revert_apply_studio_without_live_sync),
     Scenario("SYNC-126", "rapid Studio edits settle once", "small", rapid_studio_edits_settle_once),
+    Scenario("SYNC-601", "what Studio deleted is out of the files once lst waited", "small", what_studio_deleted_is_out_of_the_files_once_lst_waited),
     Scenario("SYNC-127", "pull failure on a corrupt store resumes", "small", pull_failure_on_a_corrupt_store_resumes),
     Scenario("SYNC-130", "daemon restart restores Live Sync", "small", daemon_restart_restores_live_sync, default_daemon=True),
     Scenario("SYNC-131", "files edited during a daemon outage are pushed", "small", files_edited_during_a_daemon_outage_are_pushed, default_daemon=True),
