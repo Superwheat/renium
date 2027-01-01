@@ -1,67 +1,17 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
+mod scratch;
+
+use scratch::Scratch;
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-/// The program under test, which cargo names here too when it was compiled on
-/// another machine.
-fn renium() -> PathBuf {
-    std::env::var_os("CARGO_BIN_EXE_renium")
-        .map_or_else(|| env!("CARGO_BIN_EXE_renium").into(), PathBuf::from)
-}
-
-/// A scratch folder that is also the home of every process started in it,
-/// so the agent configs of the real home are never touched, the user's
-/// Renium settings are not read, and no Studio audio helper starts.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(tag: &str) -> Self {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("renium-mcp-{tag}-{}-{stamp}", std::process::id()));
-        fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-
-    fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(renium());
-        #[cfg(windows)]
-        std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
-        command
-            .args(args)
-            .current_dir(&self.0)
-            .env("HOME", &self.0)
-            .env("USERPROFILE", &self.0)
-            .env("LOCALAPPDATA", &self.0)
-            .env("APPDATA", &self.0)
-            .env_remove("XDG_DATA_HOME")
-            .env_remove("XDG_CONFIG_HOME")
-            .env_remove("CLAUDE_CONFIG_DIR")
-            .env_remove("CODEX_HOME")
-            .env("RENIUM_NO_AUDIO_HELPERS", "1")
-            .env_remove("RENIUM_AGENT_CLI");
-        command
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 struct Server {
     child: Child,
     input: ChildStdin,
@@ -166,6 +116,13 @@ fn a_client_initializes_lists_the_tool_and_runs_rbx() {
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0]["name"], "rbx");
     assert_eq!(tools[0]["_meta"]["anthropic/alwaysLoad"], true);
+    // Every conversation pays for this text, which says what goes into one call.
+    let costs = listed.to_string().len();
+    assert!(costs < 4000, "{costs} bytes");
+    for shortcut in ["sg TEXT --fn", "sr A B:20-45", "all in one call"] {
+        let description = tools[0]["description"].as_str().unwrap();
+        assert!(description.contains(shortcut), "{shortcut}");
+    }
     #[cfg(any(windows, target_os = "linux"))]
     {
         let (kilobytes, threads, workers) = cost(server.child.id());
@@ -360,18 +317,7 @@ fn wait_until(what: &str, mut holds: impl FnMut() -> bool) {
 #[test]
 fn a_running_command_ends_when_the_server_is_killed() {
     let scratch = Scratch::new("killed");
-    // A fresh update check on record keeps the command from starting one.
-    let checked = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
-    fs::create_dir_all(scratch.0.join("Renium")).unwrap();
-    fs::write(
-        scratch.0.join("Renium").join("update-check.json"),
-        json!({"schemaVersion": 2, "checkedAtUnixMs": checked, "error": "not checked in tests"})
-            .to_string(),
-    )
-    .unwrap();
+    scratch.checked_for_updates();
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -397,6 +343,33 @@ fn a_running_command_ends_when_the_server_is_killed() {
 }
 
 #[test]
+fn an_agent_is_told_once_an_hour_of_a_newer_renium() {
+    let scratch = Scratch::new("newer");
+    scratch.checked_for_updates();
+    let record = scratch.state().join("update-check.json");
+    let mut checked: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    checked.as_object_mut().unwrap().remove("error");
+    checked["latestVersion"] = json!("99.0.0");
+    fs::write(&record, checked.to_string()).unwrap();
+    let told = || {
+        let answer = Server::start(&scratch).call(json!({"run": "help ck"}));
+        texts(&answer).concat()
+    };
+    let notice = format!("99.0.0 is available (installed {VERSION}): ");
+    let first = told();
+    assert!(
+        first.contains(&notice) && first.contains("rbx upd"),
+        "{first}"
+    );
+    assert!(!told().contains(&notice));
+    // Nothing is said of one that is no newer.
+    fs::remove_file(scratch.state().join("update-notice.stamp")).unwrap();
+    checked["latestVersion"] = json!("0.1.0");
+    fs::write(&record, checked.to_string()).unwrap();
+    assert!(!told().contains("is available"));
+}
+
+#[test]
 fn a_daemon_that_cannot_start_says_why() {
     let scratch = Scratch::new("no-start");
     let project = scratch.command(&["init"]).output().unwrap();
@@ -406,6 +379,7 @@ fn a_daemon_that_cannot_start_says_why() {
     let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = free.local_addr().unwrap().port();
     drop(free);
+    let began = std::time::Instant::now();
     let status = scratch
         .command(&["status"])
         .env("HOME", &home)
@@ -413,6 +387,8 @@ fn a_daemon_that_cannot_start_says_why() {
         .env("RENIUM_DAEMON_CONTROL_PORT", port.to_string())
         .output()
         .unwrap();
+    let took = began.elapsed().as_secs();
+    assert!(took < 10, "waited {took} s for a daemon that had ended");
     let error = String::from_utf8_lossy(&status.stderr);
     let folder = serde_json::to_string(&home).unwrap();
     let why = format!("Could not create {}", folder.trim_matches('"'));
@@ -454,7 +430,7 @@ fn install_registers_claude_code_and_codex_once_and_uninstall_restores_them() {
     let command = installed["command"].as_str().unwrap().to_string();
     assert_eq!(
         fs::canonicalize(&command).unwrap(),
-        fs::canonicalize(renium()).unwrap()
+        fs::canonicalize(scratch::renium()).unwrap()
     );
     let claude_after: Value =
         serde_json::from_str(&fs::read_to_string(&claude_path).unwrap()).unwrap();

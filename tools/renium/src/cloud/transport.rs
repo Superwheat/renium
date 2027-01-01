@@ -548,6 +548,17 @@ pub(crate) fn introspect_key(key_env: &str) -> Result<Value, Failure> {
     Ok(response.body)
 }
 
+/// Roblox's answer to a request: method, address and what goes with it.
+#[cfg(test)]
+pub(crate) type TestRoblox = fn(&str, &str, &Value) -> Result<Value, Failure>;
+
+#[cfg(test)]
+thread_local! {
+    /// Answers every request of this thread in Roblox's place.
+    pub(crate) static TEST_ROBLOX: std::cell::Cell<Option<TestRoblox>> =
+        const { std::cell::Cell::new(None) };
+}
+
 fn execute_request(
     identity: CloudIdentity,
     auth: &CloudAuth,
@@ -595,6 +606,16 @@ fn execute_request(
         return Err(bad_request(
             "The request has a contentType without a body or file".to_string(),
         ));
+    }
+    #[cfg(test)]
+    if let Some(answer) = TEST_ROBLOX.get() {
+        let parts = json!({
+            "body": request.body, "form": request.form, "jsonParts": request.json_parts,
+            "files": request.files, "urlEncoded": request.url_encoded, "rawFile": request.raw_file,
+            "contentType": request.content_type, "headers": request.headers,
+            "ifMatch": request.if_match, "ifNoneMatch": request.if_none_match,
+        });
+        return answer(&method, url.as_str(), &parts);
     }
     let multipart =
         if request.form.is_empty() && request.json_parts.is_empty() && request.files.is_empty() {

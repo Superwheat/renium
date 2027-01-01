@@ -114,6 +114,18 @@ fn stored_unless_explicit(
     stored.and_then(Value::as_str).map(str::to_string)
 }
 
+#[test]
+fn the_environment_goes_before_what_is_stored_and_a_flag_before_both() {
+    let stored = Value::from("stored");
+    let chosen = |flag, variable: Option<&str>| {
+        stored_unless_explicit(flag, variable.map(Into::into), Some(&stored))
+    };
+    assert_eq!(chosen(None, None).as_deref(), Some("stored"));
+    assert_eq!(chosen(None, Some("")).as_deref(), Some("stored"));
+    assert_eq!(chosen(None, Some("work")), None);
+    assert_eq!(chosen(Some("flag"), None), None);
+}
+
 /// The folder the command line names as the project.
 pub(crate) fn named_root(matches: &clap::ArgMatches) -> Option<PathBuf> {
     ["project_root", "root"]

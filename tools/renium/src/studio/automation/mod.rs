@@ -10913,6 +10913,37 @@ mod compact_result_tests {
     }
 
     #[test]
+    fn what_costs_a_caller_tokens_is_said_now_and_then() {
+        let mut advice = TokenAdvice::default();
+        let chunk = |name: &str, number: u32| {
+            format!(
+                "local door = workspace:FindFirstChild(\"{name}\")\nlocal near = {{}}\n\
+                 for _, part in workspace:GetDescendants() do if part:IsA(\"BasePart\") and \
+                 (part.Position - door.Position).Magnitude < {number} then table.insert(near, part.Name) end end\n\
+                 return near, #near, door:GetFullName(), door.Position, door.Size, door.Transparency"
+            )
+        };
+        let told = (1..=12)
+            .map(|run| advice.resent(&chunk(&format!("Door{run}"), run)))
+            .collect::<Vec<_>>();
+        let said = told.iter().flatten().copied().collect::<Vec<_>>();
+        assert_eq!(
+            said,
+            [3, 6, 12],
+            "the third time, then each time it doubles"
+        );
+        assert!(
+            (0..9).all(|_| advice.resent("return 1").is_none()),
+            "a short one costs nothing"
+        );
+        let digits = json!({"results": ["1.23456789 2.34567891 3.45678912 4.56789123"]});
+        let few = json!({"results": [1.234_567_89, "1.5 2.25"]});
+        assert!(!advice.long_floats(&digits) && !advice.long_floats(&few));
+        assert!(advice.long_floats(&digits), "the second run of its kind");
+        assert!(resent_chunk_hint(3, true).contains("rbx lc -f FILE"));
+    }
+
+    #[test]
     fn a_file_holds_what_was_returned_in_one_form() {
         let long = "a line that is long enough to be printed on its own, as text ".repeat(3);
         let returned = json!({ "times": { "1": 0.25 }, "said": [long, long] });

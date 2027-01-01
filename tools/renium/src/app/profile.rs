@@ -467,3 +467,38 @@ fn write_node(
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn the_steps_of_a_command_are_a_tree_with_their_times() {
+        let started = Instant::now();
+        let at = |ms: u64| started + Duration::from_millis(ms);
+        let step = |label: &str, from: u64, to: u64| Record {
+            label: label.to_string(),
+            thread: std::thread::current().id(),
+            started: at(from),
+            ended: at(to),
+        };
+        let taken = vec![
+            step("read store", 10, 40),
+            step("write files", 50, 90),
+            step("sync to disk", 60, 80),
+        ];
+        let text = render("bs", started, at(100), taken);
+        let steps = text.lines().collect::<Vec<_>>();
+        let depth = |name: &str| {
+            let line = steps.iter().find(|line| line.contains(name)).unwrap();
+            line.find(|letter: char| letter != ' ').unwrap()
+        };
+        assert!(depth("read store") == depth("write files"), "{text}");
+        assert!(depth("sync to disk") > depth("write files"), "{text}");
+        assert!(
+            text.contains("100") && text.contains("30") && text.contains("20"),
+            "{text}"
+        );
+    }
+}
