@@ -111,6 +111,10 @@ struct OpenPlace {
     /// what the place file has as these do is no change of Studio.
     #[serde(default)]
     saved: PathMap<String>,
+    /// The digests that the last sync had of files that were gone from there
+    /// when Studio opened without them.
+    #[serde(default)]
+    went: PathMap<String>,
 }
 
 /// What the files had of Studio after that sync.
@@ -1269,6 +1273,7 @@ pub(super) fn follow_studio(
         if last.as_ref().is_none_or(|last| last.hashes != held.hashes) {
             if let Some(last) = &last {
                 open.lost.extend(missing(context, last, &held)?);
+                open.went = went(context, last, &held);
             }
             last = Some(held.copy_to(&pull_state_path(Path::new(&context.root), &key))?);
         }
@@ -1321,6 +1326,16 @@ fn missing(
         (path, digest)
     };
     Ok(missing.into_iter().map(synced).collect())
+}
+
+/// The files of the last sync that `held` has not and the disk neither.
+fn went(context: &BoundContext, last: &SyncedFiles, held: &SyncedFiles) -> PathMap<String> {
+    let root = Path::new(&context.root);
+    (last.hashes.unlike(&held.hashes))
+        .filter(|path| !is_store_path(path) && !held.hashes.contains_key(path))
+        .filter(|path| !root.join(path).is_file())
+        .filter_map(|path| Some((path.clone(), last.hashes.get(path)?.clone())))
+        .collect()
 }
 
 fn file_digest(context: &BoundContext, path: &Path) -> Option<String> {
@@ -1862,12 +1877,16 @@ pub(crate) fn waits_alone(
 }
 
 /// The digests of the files that a Studio opened its place without, as the
-/// sync before had them.
-pub(super) fn lost_digests(root: &Path) -> PathMap<String> {
-    let files = open_places(&root.join(".renium").join(RECORD_DIR)).flat_map(|open| open.lost);
-    files
-        .filter_map(|(path, digest)| Some((path, digest?)))
-        .collect()
+/// sync before had them, but for those that went and are `synced` again.
+pub(super) fn lost_digests(root: &Path, synced: &SyncedFiles) -> PathMap<String> {
+    let mut digests = PathMap::new();
+    for open in open_places(&root.join(".renium").join(RECORD_DIR)) {
+        let went = open.went.into_iter();
+        digests.extend(went.filter(|(path, _)| !synced.hashes.contains_key(path)));
+        let lost = open.lost.into_iter();
+        digests.extend(lost.filter_map(|(path, digest)| Some((path, digest?))));
+    }
+    digests
 }
 
 /// The digests of the stores that the state of a place in `states` names

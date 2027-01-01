@@ -1717,7 +1717,7 @@ impl Stores<'_> {
             .filter(|(script, _)| script.digest.is_empty())
             .peekable();
         if unknown.peek().is_some() {
-            let mut lost = super::open_place::lost_digests(self.root);
+            let mut lost = super::open_place::lost_digests(self.root, self.synced);
             for (script, file) in unknown {
                 let file = file.strip_prefix(self.root).ok();
                 if let Some(digest) = file.and_then(|file| lost.remove(file)) {
@@ -1806,6 +1806,17 @@ impl Stores<'_> {
         let mut known = HashSet::new();
         let mut unknown = Vec::new();
         let mut respelled = BTreeMap::new();
+        // A Studio that opened an older save left the last sync older texts.
+        let lost = if left.is_empty() {
+            HashMap::new()
+        } else {
+            let lost = super::open_place::lost_digests(self.root, self.synced).into_iter();
+            let placed = lost.filter_map(|(path, digest)| {
+                let at = self.folders.place(&self.root.join(path))?;
+                Some((place_key(&at), digest))
+            });
+            placed.collect::<HashMap<_, _>>()
+        };
         for (at, digest, now, found) in left {
             let Some((row, id)) = found else {
                 // It has a new file to itself all the same.
@@ -1847,6 +1858,7 @@ impl Stores<'_> {
                     self.note(at, now, path);
                 }
                 None => {
+                    let digest = lost.get(&place_key(&now)).cloned().unwrap_or(digest);
                     let store = self.store(&now[0])?;
                     let holds = store
                         .at(&now)
