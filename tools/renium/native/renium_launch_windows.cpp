@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cwchar>
 
+#include "renium_game_mouse_qt.h"
 #include "renium_layout_windows.h"
 #include "renium_mesh_wait_windows.h"
 #include "renium_panels_windows.h"
@@ -590,6 +591,64 @@ static UINT backgroundCommand(UINT command)
     }
 }
 
+namespace renium_game_mouse
+{
+// Stands while Renium runs a test in this process, and is set once somebody has
+// clicked into its game.
+static HANDLE openTest(DWORD access)
+{
+    wchar_t name[64]{};
+    std::swprintf(name, ARRAYSIZE(name), L"Local\\renium-test-%lu", GetCurrentProcessId());
+    return OpenEventW(access, FALSE, name);
+}
+
+static bool connected = false;
+
+static bool isWithheld()
+{
+    const HANDLE test = connected ? openTest(SYNCHRONIZE) : nullptr;
+    if (!test)
+        return false;
+    const bool clicked = WaitForSingleObject(test, 0) == WAIT_OBJECT_0;
+    CloseHandle(test);
+    return !clicked;
+}
+
+static void give()
+{
+    if (const HANDLE test = openTest(EVENT_MODIFY_STATE))
+    {
+        SetEvent(test);
+        CloseHandle(test);
+    }
+}
+
+static double seconds() { return GetTickCount64() / 1000.0; }
+
+static LRESULT CALLBACK watchClicks(int code, WPARAM removed, LPARAM parameter)
+{
+    const auto& message = *reinterpret_cast<const MSG*>(parameter);
+    if (code == HC_ACTION && removed == PM_REMOVE)
+        switch (message.message)
+        {
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONDBLCLK:
+        case WM_RBUTTONDOWN:
+        case WM_RBUTTONDBLCLK:
+        case WM_MBUTTONDOWN:
+        case WM_MBUTTONDBLCLK:
+        case WM_POINTERDOWN:
+            attempt([&] { onPress(seconds() - (GetTickCount() - message.time) / 1000.0); });
+        }
+    return CallNextHookEx(nullptr, code, removed, parameter);
+}
+
+static bool install()
+{
+    return connected = connected || (connect() && SetWindowsHookExW(WH_GETMESSAGE, watchClicks, nullptr, GetCurrentThreadId()));
+}
+}
+
 // The calls by which a module of Studio takes the user's focus or mouse.
 // WH_CBT can refuse an activation only after Windows has taken the focus from
 // the user's window, and lets Studio's next one pass as an Explorer handoff,
@@ -653,12 +712,12 @@ struct OwnCalls
 
     static BOOL WINAPI onHold(const RECT* area)
     {
-        return !holdsForeground() || hold(area);
+        return !holdsForeground() || (area && renium_game_mouse::isWithheld()) || hold(area);
     }
 
     static BOOL WINAPI onPoint(int x, int y)
     {
-        return !holdsForeground() || point(x, y);
+        return !holdsForeground() || renium_game_mouse::isWithheld() || point(x, y);
     }
 
     // A running game hides the pointer over its view.
@@ -990,6 +1049,24 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumFindPanels(
         renium_player_input::install();
     }
 #endif
+    return CallNextHookEx(nullptr, code, wparam, lparam);
+}
+
+// Renium starts a test here, or one that it started runs here now.
+constexpr WPARAM kTestStarts = 1;
+
+extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumKeepMouse(
+    int code,
+    WPARAM wparam,
+    LPARAM lparam)
+{
+    const auto* message = reinterpret_cast<const CWPSTRUCT*>(lparam);
+    if (code >= 0 && message->message == WM_NULL && message->wParam && pinModule())
+    {
+        guardOwnCalls();
+        if (renium_game_mouse::install())
+            renium_game_mouse::attempt(message->wParam == kTestStarts ? renium_game_mouse::onStart : renium_game_mouse::onJoin);
+    }
     return CallNextHookEx(nullptr, code, wparam, lparam);
 }
 

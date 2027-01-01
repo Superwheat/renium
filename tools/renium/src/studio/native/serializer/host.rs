@@ -327,6 +327,7 @@ enum Kept {
     Audio(Box<audio::platform::Backend>),
     Tap(Box<AudioTap>),
     Heard(#[allow(dead_code)] Heard),
+    Mouse(#[allow(dead_code)] crate::studio::game_mouse::Held),
     Film(#[allow(dead_code)] Box<(FilmHook, film::Opened)>),
 }
 
@@ -416,6 +417,13 @@ impl Desk {
             "batch" => self.answer_batch(name, arguments),
             "guard" | "publish" => self.answer_studio(name, arguments),
             "fps" | "audio" | "tap" | "heard" => self.answer_control(name, arguments),
+            "mouse" => {
+                let (id, starts) = wire::decode(arguments)?;
+                let held = windows_launch::hold_mouse(self.pid, starts)?;
+                let answer = said(&held.told);
+                self.kept.insert(id, Kept::Mouse(held));
+                answer
+            }
             "film" => self.answer_film(arguments),
             _ => answer_bytes(self.pid, name, arguments, &blobs)
                 .unwrap_or_else(|| plainly(self.pid, name, arguments)),

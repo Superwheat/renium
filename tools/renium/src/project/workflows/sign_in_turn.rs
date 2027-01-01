@@ -149,6 +149,13 @@ fn renewals(registry: &str) -> Vec<i64> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use super::{LASTS, RENEWED_AT, START, start_players, take, take_for_test};
+
     #[test]
     fn the_library_a_studio_has_loaded_says_that_it_takes_its_own_turns() {
         use std::os::fd::AsRawFd;
@@ -169,6 +176,77 @@ mod tests {
         };
         assert!(!takes("Edge's own"));
         assert!(takes("one of RENIUM_TEST_SIGN_IN_TURN, 1"));
+    }
+
+    /// Stores a sign-in that was renewed so many seconds ago.
+    fn renewed(seconds_ago: i64) {
+        let prefix = super::vinegar::renium_prefix().unwrap();
+        std::fs::create_dir_all(&prefix).unwrap();
+        let now = UNIX_EPOCH.elapsed().unwrap().as_secs() as i64;
+        let time = (now - seconds_ago + 11_644_473_600) * 10_000_000;
+        let stored = format!("[RobloxStudioAuthexpiresAtSecSinceEpoch7] 1\n#time={time:x}\n");
+        std::fs::write(prefix.join("user.reg"), stored).unwrap();
+    }
+
+    #[test]
+    fn studios_start_one_after_the_other_only_while_one_may_renew_the_sign_in() {
+        let test = "project::workflows::sign_in_turn::tests::studios_start_one_after_the_other_only_while_one_may_renew_the_sign_in";
+        if !crate::tests::support::runs_for_a_new_user(test) {
+            return;
+        }
+        let (renews, looks) = (Cell::new(false), Cell::new(0));
+        // While somebody waits the sign-in is renewed in the end. Stand-ins of
+        // other tests may log in meanwhile, and waiting for them renews nothing.
+        let wait = |_| {
+            looks.set(looks.get() + 1);
+            if renews.get() && looks.get() >= 5 {
+                renewed(0);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let edit = std::process::id();
+        renewed(0);
+        assert!(take(&wait).unwrap().is_none());
+        assert!(take_for_test(edit, &wait).unwrap().is_none());
+        assert_eq!(looks.get(), 0, "nobody waits while the sign-in lasts");
+
+        renewed(LASTS - 30);
+        let turn = take(&wait).unwrap();
+        assert!(turn.is_some());
+        renews.set(true);
+        looks.set(0);
+        assert!(take(&wait).unwrap().is_none());
+        assert!(looks.get() >= 5, "another one waits for the renewal");
+        drop(turn);
+
+        // The server of a test would be too early to renew it, and its players not.
+        renewed(LASTS - RENEWED_AT - START / 2);
+        looks.set(0);
+        assert!(take_for_test(edit, &wait).unwrap().is_none());
+        assert!(looks.get() >= 5, "a test waits until its server renews it");
+
+        let started = RefCell::new(Vec::new());
+        let start = |count: u32| {
+            renews.set(true);
+            looks.set(0);
+            // A Studio has several threads. This one ends with its input.
+            let waits = "import sys, threading; threading.Thread(target=sys.stdin.read).start()";
+            let mut studio = Command::new("python3");
+            studio.arg0("RobloxStudioBeta.exe").args(["-c", waits]);
+            let studio = studio.stdin(Stdio::piped()).spawn()?;
+            started.borrow_mut().push((count, studio));
+            Ok(())
+        };
+        renews.set(false);
+        renewed(LASTS - 30);
+        start_players(edit, 3, &wait, start).unwrap();
+        start_players(edit, 3, &wait, start).unwrap();
+        let counts = started.take().into_iter().map(|(count, mut studio)| {
+            drop(studio.stdin.take());
+            studio.wait().unwrap();
+            count
+        });
+        assert_eq!(counts.collect::<Vec<_>>(), [1, 2, 3]);
     }
 
     #[test]

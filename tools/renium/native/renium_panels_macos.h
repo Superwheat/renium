@@ -353,17 +353,4 @@ static void start(const std::string& task)
     else
         unsetenv(kHeld);
 }
-
-static void releaseAfter(int connection)
-{
-    std::thread([connection] {
-        char none;
-        ssize_t got;
-        do
-            got = ::read(connection, &none, 1);
-        while (got > 0 || (got < 0 && (errno == EAGAIN || errno == EINTR)));
-        close(connection);
-        release();
-    }).detach();
-}
 }

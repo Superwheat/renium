@@ -1463,6 +1463,30 @@ impl Session {
     }
 }
 
+#[cfg(test)]
+mod program_tests {
+    use super::*;
+
+    #[test]
+    fn rodium_is_found_under_the_name_it_had_before_too() {
+        if !crate::tests::support::runs_for_a_new_user(
+            "studio::headless::program_tests::rodium_is_found_under_the_name_it_had_before_too",
+        ) {
+            return;
+        }
+        let places = installed().unwrap();
+        let places = places
+            .iter()
+            .flat_map(|folder| PROGRAMS.map(|name| folder.join(name)));
+        // Whatever comes later in the search is there already.
+        for place in places.collect::<Vec<_>>().into_iter().rev() {
+            fs::create_dir_all(place.parent().unwrap()).unwrap();
+            fs::write(&place, "").unwrap();
+            assert_eq!(program().unwrap(), place);
+        }
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::collections::HashSet;

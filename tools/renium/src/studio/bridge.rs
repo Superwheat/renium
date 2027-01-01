@@ -743,6 +743,16 @@ impl BridgeConnection {
     /// Whether it still stands, found without a word to Studio, which would
     /// wake it.
     fn is_open(&self) -> bool {
+        Self::stands(&self.io, self.studio_pid)
+    }
+
+    /// Tells so for as long as somebody asks, without keeping it open.
+    fn watched(&self) -> impl Fn() -> bool + use<> {
+        let (io, studio) = (Arc::downgrade(&self.io), self.studio_pid);
+        move || io.upgrade().is_some_and(|io| Self::stands(&io, studio))
+    }
+
+    fn stands(io: &Mutex<BridgeSocket>, studio: Option<u32>) -> bool {
         let check = |socket: &BridgeSocket| {
             let stream = socket.socket.get_ref();
             if stream.set_nonblocking(true).is_err() {
@@ -755,8 +765,8 @@ impl BridgeConnection {
                 Err(error) => error.kind() == io::ErrorKind::WouldBlock,
             }
         };
-        BridgeServer::studio_runs(self.studio_pid)
-            && match self.io.try_lock() {
+        BridgeServer::studio_runs(studio)
+            && match io.try_lock() {
                 Ok(socket) => check(&socket),
                 Err(TryLockError::Poisoned(poisoned)) => check(&poisoned.into_inner()),
                 Err(TryLockError::WouldBlock) => true,
@@ -952,10 +962,15 @@ impl NativeConnectionPreparation {
         });
     }
 
-    fn run(&self, connection: &BridgeConnection, alive: &AtomicBool) {
+    /// `tests` is whether Renium started the test that connects here.
+    fn run(&self, connection: &BridgeConnection, tests: bool, alive: &Arc<AtomicBool>) {
         let Some(pid) = connection.studio_pid else {
             return;
         };
+        if tests && connection.role == BRIDGE_ROLE_PLAY_CLIENT {
+            let (stands, alive) = (connection.watched(), Arc::clone(alive));
+            super::game_mouse::watch(pid, move || alive.load(Ordering::Relaxed) && stands());
+        }
         #[cfg(not(target_os = "macos"))]
         thread::spawn(move || {
             let _ = crate::studio::native::serializer::keep_layout(pid);
@@ -2498,6 +2513,7 @@ impl BridgeServer {
                                         launch_forward::send_on(&mut socket, &ports);
                                         return;
                                     }
+                                    let tests = !socket.bridge_info.launch_nonce.is_empty();
                                     if let Some(edit) =
                                         Self::launching_window(&socket, &all_channels)
                                     {
@@ -2633,7 +2649,7 @@ impl BridgeServer {
                                     // Registration is visible and acknowledged; warm the exact
                                     // connection before housekeeping, without holding bridge locks.
                                     if let Some(preparation) = native_preparation {
-                                        preparation.run(&connection, &alive);
+                                        preparation.run(&connection, tests, &alive);
                                     }
                                     if role == BRIDGE_ROLE_EDIT
                                         && let (Some(manager), Some(pid)) =
