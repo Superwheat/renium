@@ -1721,7 +1721,8 @@ fn a_package_comes_with_its_models_texts_and_tags() {
 fn packages_replace_nothing_of_the_project() {
     let fx = empty_folder("wally-own");
     fx.json(&["init", &fx.path("")]).ok();
-    let manifest = "[package]\nname = \"a/b\"\nversion = \"0.1.0\"\nregistry = \"r\"\nrealm = \"shared\"\n";
+    let manifest =
+        "[package]\nname = \"a/b\"\nversion = \"0.1.0\"\nregistry = \"r\"\nrealm = \"shared\"\n";
     let own = "src/ReplicatedStorage/Packages/Mine.luau";
     write_files(
         &fx,
@@ -1751,7 +1752,13 @@ fn packages_replace_nothing_of_the_project() {
         ],
     );
     let refused = fx
-        .json(&["wally", "--project-root", &root, "--wally-path", "no-such-wally"])
+        .json(&[
+            "wally",
+            "--project-root",
+            &root,
+            "--wally-path",
+            "no-such-wally",
+        ])
         .err();
     assert!(refused.contains("Notes"), "{refused}");
     assert!(fx.exists("Packages/Notes.luau"));
@@ -4269,4 +4276,37 @@ fn a_new_script_goes_under_the_parent_that_only_studio_has() {
         "ServerScriptService.Systems.Queue already exists in the store as a ModuleScript; remove it with `rbx br` or choose another name"
     );
     assert_eq!(unpushed, []);
+}
+
+/// Only the files that took a value of the store count as written back.
+#[test]
+fn adapters_write_back_only_what_was_changed() {
+    let fx = empty_folder("adapter-syncback");
+    let adapters = ["one", "two"].map(|name| {
+        json!({
+            "source": format!("data/{name}.txt"),
+            "target": format!("ReplicatedStorage.{name}"),
+            "format": "txt",
+            "direction": "two-way",
+        })
+    });
+    let project = json!({"schemaVersion": 1, "adapters": adapters}).to_string();
+    write_files(
+        &fx,
+        &[
+            ("renium.project.jsonc", project.as_str()),
+            ("data/one.txt", "one"),
+            ("data/two.txt", "two"),
+        ],
+    );
+    let root = fx.path("");
+    let run = |args: &[&str]| fx.json(&[args, &["--project", &root]].concat()).ok();
+    run(&["ad", "build"]);
+    let changed = || run(&["ad", "syncback"])["changed"].clone();
+    assert_eq!(changed(), 0);
+    let value = ["-p", "Value", "--str", "zwei"];
+    run(&[&["bs", "ReplicatedStorage", "two"][..], &value].concat());
+    assert_eq!([changed(), changed()], [1, 0]);
+    let text = |name: &str| fs::read_to_string(fx.path(&format!("data/{name}.txt"))).unwrap();
+    assert_eq!([text("one"), text("two")], ["one", "zwei"]);
 }

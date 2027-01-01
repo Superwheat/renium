@@ -7885,7 +7885,10 @@ mod tests {
                 properties: &names,
             };
             let rules = std::slice::from_ref(&rule);
-            for direction in [FilterDirection::FilesToStudio, FilterDirection::StudioToFiles] {
+            for direction in [
+                FilterDirection::FilesToStudio,
+                FilterDirection::StudioToFiles,
+            ] {
                 let goes = filter_allows_scope(rules, direction, &candidate, FilterScope::Any);
                 assert_eq!(goes.unwrap(), !left_out, "{class}");
             }
@@ -7906,7 +7909,8 @@ mod tests {
     fn a_project_goes_only_into_the_places_it_names() -> Result<()> {
         let root = crate::tests::support::temp_dir("places-named");
         let tree = json!({"$className": "DataModel"});
-        let rojo = json!({"name": "a", "tree": tree, "servePlaceIds": [1, 2], "blockedPlaceIds": [2]});
+        let rojo =
+            json!({"name": "a", "tree": tree, "servePlaceIds": [1, 2], "blockedPlaceIds": [2]});
         fs::write(root.join("default.project.json"), rojo.to_string())?;
         let refused = |own: Value| {
             fs::write(root.join("renium.project.jsonc"), own.to_string())?;
@@ -7915,7 +7919,9 @@ mod tests {
         };
         let goes_by = |more: Value| {
             let mut own = json!({"schemaVersion": 1, "rojoProject": "default.project.json"});
-            own.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            own.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
             own
         };
         assert_eq!(refused(goes_by(json!({})))?, [false, false, true, true]);

@@ -5140,6 +5140,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn packages_that_a_push_marked_changed_stay_named() {
+        let mut status = Status::default();
+        let summary = json!({ "autoDesyncedPackages": ["ReplicatedStorage.Shop"] });
+        let packages = auto_desynced_packages(summary.as_object().unwrap());
+        record_successful_push(&mut status, packages);
+        // A later push that marks none leaves them, as they still wait to be published.
+        record_successful_push(&mut status, auto_desynced_packages(&serde_json::Map::new()));
+        let told = json!(status);
+        assert_eq!(
+            [
+                &told["autoDesyncedPackages"],
+                &told["autoDesyncedAtPush"],
+                &told["pushes"]
+            ],
+            [&json!(["ReplicatedStorage.Shop"]), &json!(1), &json!(2)]
+        );
+    }
+
+    #[test]
     fn live_sync_of_two_projects_starts_at_the_same_time() {
         let live = Manager::default();
         let start = |root: &str| live.transition_lock(Path::new(root));
