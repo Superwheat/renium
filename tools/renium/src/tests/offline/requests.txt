@@ -152,12 +152,12 @@ pf use 4x -p 2
   network-simulation {"action":"set","player":"2","values":{"slower":4.0}}
 pf off -p 2
   network-simulation {"action":"set","player":"2","values":{"slower":1.0}}
-audio status --pid 4242
-  ! PID 4242 is not Roblox Studio
+audio status --pid SELF
+  ! PID SELF is not Roblox Studio
 audio mute -p 1
   studio-audio {"action":"mute","player":"1"}
-fps status --pid 4242
-  ! PID 4242 is not Roblox Studio
+fps status --pid SELF
+  ! PID SELF is not Roblox Studio
 fps unlock --server
   studio-fps {"action":"unlock","server":true}
 as sword --type Decal -l 3 --creator Roblox --cursor abc --details
