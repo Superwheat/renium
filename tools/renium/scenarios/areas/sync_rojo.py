@@ -654,7 +654,14 @@ def small_edits_in_a_big_place_stay_quick(ctx: Context, project: Project):
 
 def _until(ctx: Context, what: str, holds, seconds: float = 60):
     deadline = time.monotonic() + seconds
-    while not holds():
+
+    def found() -> bool:
+        try:
+            return holds()
+        except PermissionError:  # Windows, at the moment in which the file is replaced
+            return False
+
+    while not found():
         if time.monotonic() > deadline:
             raise AssertionError(f"{what}: {ctx.rbx('lst', ok=None, timeout=60).stdout[:600]}")
         time.sleep(0.1)
