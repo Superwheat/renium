@@ -3764,6 +3764,7 @@ fn automation_dispatch_managed(
     bridge_wait_seconds: f64,
     reviewed: bool,
 ) -> std::result::Result<Value, automation::Failure> {
+    let _listed = ListedOnce::of_request();
     if !names_studio_pid(operation, parameters)
         && let Some(result) = automation::reconcile::import_settle::before_request(
             context, bridge, operation, parameters,

@@ -191,16 +191,18 @@ pub fn project_requires_temporary_stage(loaded: &LoadedProject) -> Result<bool> 
     }
     let listing = Listing::of(&source_root);
     let of_all = (source_root.as_path(), &*listing);
+    let to_told = (source_root.as_path(), Some(&*listing));
     let mut files = listing.all_under(&source_root)?.iter();
     Ok(files.any(|file| is_metadata_sidecar(file))
         || source_files_require_stage(loaded, of_all)?
-        || !services_told_by_the_copy(loaded, of_all, &BTreeSet::new())?.is_empty())
+        || !services_told_by_the_copy(loaded, to_told, &BTreeSet::new())?.is_empty())
 }
 
-/// The services but `others` in `source_root` that `is_told_by_the_copy`.
+/// The services but `others` in `source_root` that `is_told_by_the_copy`, with
+/// the `listing` of that where there is one.
 fn services_told_by_the_copy(
     loaded: &LoadedProject,
-    (source_root, listing): (&Path, &Listing),
+    (source_root, listing): (&Path, Option<&Listing>),
     others: &BTreeSet<String>,
 ) -> Result<Vec<String>> {
     if !loaded.shares_with_rojo() {
@@ -208,12 +210,23 @@ fn services_told_by_the_copy(
     }
     let look = || {
         let mut told = Vec::new();
-        let folders = listing.folders_under(source_root).iter();
+        let level = match listing {
+            Some(_) => None,
+            None => Some(Listing::level(source_root)?),
+        };
+        let folders = listing.or(level.as_ref()).into_iter();
+        let folders = folders.flat_map(|listing| listing.folders_under(source_root));
         for folder in folders.filter(|folder| folder.parent() == Some(source_root)) {
-            // Whether a name is a service's can take the whole class database.
-            if let Some(service) = folder.file_name().and_then(OsStr::to_str)
-                && is_told_by_the_copy(loaded, (folder, listing))?
-                && crate::project::storage::holds_service(folder)
+            let Some(service) = folder.file_name().and_then(OsStr::to_str) else {
+                continue;
+            };
+            // To know a class can take the whole database of them, and a look
+            // into a folder that is not listed all of its files.
+            let holds_service = || crate::project::storage::holds_service(folder);
+            let by_name = listing.is_none() || !service.starts_with(char::is_uppercase);
+            if (!by_name || holds_service())
+                && is_told_by_the_copy(loaded, folder, listing)?
+                && (by_name || holds_service())
             {
                 told.push(service.to_string());
             }
@@ -237,10 +250,7 @@ struct AskedTold(PathBuf);
 pub(crate) fn note_how_read(root: &Path, loaded: &LoadedProject) -> Result<()> {
     let source_root = loaded.root.join(&loaded.project.source_root);
     let told = match source_root.is_dir() {
-        true => {
-            let of_all = (source_root.as_path(), &*Listing::of(&source_root));
-            services_told_by_the_copy(loaded, of_all, &BTreeSet::new())?
-        }
+        true => services_told_by_the_copy(loaded, (&source_root, None), &BTreeSet::new())?,
         false => Vec::new(),
     };
     note_told_services(root, &told)
@@ -251,7 +261,8 @@ pub(crate) fn note_how_read(root: &Path, loaded: &LoadedProject) -> Result<()> {
 /// them too, and so is a folder with nothing in it.
 fn is_told_by_the_copy(
     loaded: &LoadedProject,
-    (folder, listing): (&Path, &Listing),
+    folder: &Path,
+    listing: Option<&Listing>,
 ) -> Result<bool> {
     static TOLD: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
     if !loaded.shares_with_rojo() {
@@ -264,6 +275,8 @@ fn is_told_by_the_copy(
     if TOLD.lock_recover().contains(folder) {
         return Ok(true);
     }
+    let own = listing.is_none().then(|| Listing::of(folder));
+    let listing = listing.or(own.as_deref()).context("No listing")?;
     let _span = crate::app::profile::span("files of one name looked for");
     let naming = super::project_script_naming(&loaded.project);
     let (mut names, mut filled) = (ahash::AHashSet::new(), ahash::AHashSet::new());
@@ -384,7 +397,8 @@ impl OwnFiles {
             };
             own.mapped.extend(elsewhere);
         }
-        let told = services_told_by_the_copy(loaded, (&own.source_root, &listing), &own.mapped)?;
+        let told =
+            services_told_by_the_copy(loaded, (&own.source_root, Some(&listing)), &own.mapped)?;
         own.mapped.extend(told);
         Ok(own)
     }
@@ -1052,7 +1066,7 @@ fn stage_service(
             merge_settings_document_at_target(stage, &target, &store, None)?;
         }
         root.stage(loaded, stage, service)?;
-        if is_told_by_the_copy(loaded, (&folder, &Listing::of(&folder)))? {
+        if is_told_by_the_copy(loaded, &folder, None)? {
             note_stage(|record| record.composed = true);
         }
         for mount in &loaded.project.mounts {
@@ -6179,27 +6193,23 @@ fn rows_apart(
     };
     // Those that a number in the name of the file tells from others.
     let mut numbered = HashSet::new();
-    for (name, rows) in &namesakes {
-        for (row, stem) in rows {
-            let stem = normalized_child_stem_key(stem);
-            if stem == *name || namesakes.contains_key(&stem) {
-                continue;
-            }
+    for (stem, rows) in &namesakes.numbered {
+        let rows = rows.iter().filter(|_| namesakes.named(stem).is_empty());
+        for row in rows {
             let class = &document.instances[*row].class_name;
             let is_script = is_lua_source_class(class);
             let is_own = |at: &&usize| {
                 let made = &generated.instances[made[**at]].class_name;
                 found[**at].is_none() && (made == class || !is_script && !is_lua_source_class(made))
             };
-            if let Some(at) = named.get(&stem).and_then(|files| files.iter().find(is_own)) {
+            if let Some(at) = named.get(stem).and_then(|files| files.iter().find(is_own)) {
                 found[*at] = Some(FileRow::Held(*row));
                 numbered.insert(*row);
             }
         }
     }
     for (name, files) in &named {
-        let rows = namesakes.get(name).into_iter().flatten();
-        let rows = rows.map(|(row, _)| *row);
+        let rows = namesakes.named(name).iter().map(|(row, _)| *row);
         let of_project = note_stage(|record| {
             let is_one =
                 |row: &usize| (record.of_projects).contains(&document.instances[*row].settings_id);

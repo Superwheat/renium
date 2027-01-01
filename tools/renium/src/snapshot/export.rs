@@ -67,7 +67,7 @@ use crate::system::files::{
     is_service_settings_file_name, read_file_if_present, resolve_existing_project_root,
     retry_denied, sanitize_name, sha256_hex, unless_gone, write_bytes_if_changed, written_place,
 };
-use crate::system::listing::{Kind, Listing, standing_at};
+use crate::system::listing::{Kind, Listing, list_again, standing_at};
 use crate::system::path_map::{PathMap, in_order};
 
 pub(crate) const BRIDGE_PROTOCOL_VERSION: &str = "compact-v5";
@@ -1757,6 +1757,11 @@ impl ExportProjectStage {
             (write_paths.iter()).map(|relative| (relative.clone(), destination_of(relative))),
         );
         let begun = history::begin_swaps(project_root, begun)?;
+        // A folder may take project files along.
+        let moves_projects = write_paths.iter().any(|path| {
+            let mut entries = [&current, &staged].into_iter().flat_map(|at| at.get(path));
+            config::is_nested_project_path(path) || entries.any(|entry| entry.kind() != Kind::File)
+        });
         let publish_result = (|| -> Result<()> {
             for relative in &write_paths {
                 let staged = self.project_root.join(relative);
@@ -1840,6 +1845,9 @@ impl ExportProjectStage {
             publication_step(PublicationStep::Swapped);
             Ok(())
         })();
+        if moves_projects {
+            list_again();
+        }
         if let Err(error) = publish_result {
             let failures = self.roll_back(project_root, &swaps, &staged);
             if !failures.is_empty() {
@@ -6968,6 +6976,38 @@ mod publication_tests {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
         }
+    }
+
+    #[test]
+    fn a_request_looks_for_project_files_again_once_a_pull_moved_some() -> Result<()> {
+        for (scope, is_asked_again) in
+            [("configured/Lib", true), ("configured/Lib/Mod.luau", false)]
+        {
+            let mut fixture = Fixture::new();
+            let mut stage = fixture.stage.take().unwrap();
+            let library = fixture.root.join("configured/Lib/default.project.json");
+            let script = Path::new("configured/Lib/Mod.luau");
+            for (root, text) in [
+                (&fixture.root, "original"),
+                (&stage.project_root, "captured"),
+            ] {
+                crate::system::files::atomic_write_file(&root.join(script), text.as_bytes())?;
+            }
+            fs::write(&library, "{}")?;
+            stage.publish_paths = vec![scope.into()];
+            stage.capture_publish_baseline(&fixture.root)?;
+            let _request = crate::system::listing::ListedOnce::of_request();
+            let projects = || Listing::projects_under(&fixture.root.join("configured"));
+            assert_eq!(projects(), std::slice::from_ref(&library));
+            stage.publish(&fixture.root, false)?;
+            assert_eq!(fs::read(fixture.root.join(script))?, b"captured");
+            assert_eq!(library.exists(), !is_asked_again);
+            if !is_asked_again {
+                fs::remove_file(&library)?;
+            }
+            assert_eq!(projects().is_empty(), is_asked_again);
+        }
+        Ok(())
     }
 
     #[test]

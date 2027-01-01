@@ -6275,7 +6275,9 @@ fn write_file_mutations(
         Ok(())
     })();
     match in_place {
-        true => read_again(),
+        true => read_again(
+            (writes.keys().chain(removals)).any(|path| config::is_nested_project_path(path)),
+        ),
         false => list_again(),
     }
     let Err(error) = apply else {

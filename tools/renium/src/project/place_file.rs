@@ -1657,6 +1657,7 @@ fn compare_places(
         }
     }
     not_in_git.retain(|_, missing| *missing && copies.len() == 2);
+    let _listed = crate::system::listing::ListedOnce::begin();
     let database = rbx_reflection_database::get()?;
     for name in &mut args.props {
         let known = super::place_diff::property_names(database);

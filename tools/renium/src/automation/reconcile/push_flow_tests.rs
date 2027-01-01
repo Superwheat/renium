@@ -5417,6 +5417,8 @@ impl RojoPair {
         let mut args = self.fixture.push_args();
         args.replace_studio = false;
         let (context, bridge) = (&self.fixture.context, self.fixture.bridge.as_ref().unwrap());
+        // As every command that pushes does.
+        let _listed = crate::system::listing::ListedOnce::begin();
         let answer = push_project_replacement(context, bridge, &sync_services(), args)?;
         let mut sent = std::mem::take(&mut *sent.lock().unwrap());
         // What is new names the folder it goes into, too.

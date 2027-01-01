@@ -62,13 +62,13 @@ use super::{
     AdapterBaseline, AdapterBaselineEntry, AdapterDirection, AdapterSpec, DEFAULT_PROJECTS,
     DescribedFiles, FilterDirection, FilterRule, FilterScope, LoadedProject, MountOwnership,
     OwnedFilterCandidate, ProjectScriptNaming, ProjectTarget, ProjectionFieldOwner,
-    ProjectionStage, ReverseOwner, ReverseSource, StageRoot, Unheld, UnheldKind, absolute_path,
-    active_target_ordinals, cache_script_naming, cached_script_naming, filter_allows_scope,
-    filter_path_segments, folder_project, load_nested_project, load_project, maps_folder_projects,
-    may_change, name_and_row, names_of, parse_jsonc_value, path_slash, project_part,
-    project_script_naming, project_source_roots, project_source_to_staged_relatives,
-    project_tree_nodes, recording_stage, scripts_of_folder, target_is_within, targets_are_equal,
-    with_project_target, with_target_parts, write_project_parts,
+    ProjectionStage, ReverseOwner, ReverseSource, StageRoot, StagedPlaces, Unheld, UnheldKind,
+    absolute_path, active_target_ordinals, cache_script_naming, cached_script_naming,
+    filter_allows_scope, filter_path_segments, folder_project, load_nested_project, load_project,
+    maps_folder_projects, may_change, name_and_row, names_of, parse_jsonc_value, path_slash,
+    project_part, project_script_naming, project_source_roots, project_tree_nodes, recording_stage,
+    scripts_of_folder, target_is_within, targets_are_equal, with_project_target, with_target_parts,
+    write_project_parts,
 };
 
 fn adapter_key(adapter: &AdapterSpec) -> String {
@@ -1134,12 +1134,14 @@ pub(crate) fn mirrored_store(
 fn described_then(loaded: &LoadedProject, last_sync: &SyncedFiles) -> BTreeSet<String> {
     let described = DescribedFiles::of_project(Some(loaded.clone()));
     let mut services = BTreeSet::new();
+    let mut places = StagedPlaces::of(loaded).ok();
     for path in last_sync.hashes.keys() {
         let file = loaded.root.join(path);
         if project_part(path).is_some() || !described.holds(path) || file.exists() {
             continue;
         }
-        let staged = project_source_to_staged_relatives(loaded, &file).unwrap_or_default();
+        let staged = places.as_mut().and_then(|it| it.of_source(&file).ok());
+        let staged = staged.unwrap_or_default();
         let names = staged
             .iter()
             .filter_map(|staged| staged.iter().next()?.to_str());
@@ -1679,12 +1681,17 @@ fn plan_composed_services(
     Ok(project_parts)
 }
 
-pub(super) fn is_nested_project_path(path: &Path) -> bool {
+pub(crate) fn is_nested_project_path(path: &Path) -> bool {
     path.file_name()
         .and_then(OsStr::to_str)
         .is_some_and(|name| {
-            let name = name.to_ascii_lowercase();
-            name.ends_with(".project.json") || name.ends_with(".project.jsonc")
+            let name = name.as_bytes();
+            [&b".project.json"[..], b".project.jsonc"]
+                .iter()
+                .any(|end| {
+                    let from = name.len().checked_sub(end.len());
+                    from.is_some_and(|from| name[from..].eq_ignore_ascii_case(end))
+                })
         })
 }
 

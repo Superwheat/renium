@@ -67,7 +67,7 @@ use crate::system::files::{
     is_service_settings_file_name, is_spelled_otherwise, is_within_reach, retry_denied,
     service_settings_path, still_gone, unless_gone,
 };
-use crate::system::listing::{Kind, link_refusal, list_again, standing_at, stop_holding};
+use crate::system::listing::{Kind, link_refusal, list_again, standing_at, stop_listing};
 
 mod aside;
 pub(crate) mod history;

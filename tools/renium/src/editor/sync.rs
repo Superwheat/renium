@@ -6705,7 +6705,7 @@ fn push_editor_changes_with_collected(
     changes: EditorChangeSet,
     options: CollectedPushOptions<'_>,
 ) -> Result<Map<String, Value>> {
-    crate::system::listing::stop_holding();
+    crate::system::listing::stop_listing();
     push_with_root_availability(
         args,
         bridge,

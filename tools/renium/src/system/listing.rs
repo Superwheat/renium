@@ -148,7 +148,45 @@ struct Held {
     number: u64,
     listings: Vec<Arc<Listing>>,
     /// What `held_once` read, each with what was asked for.
-    answers: Vec<Box<dyn Any>>,
+    answers: Answers,
+    /// The same of `said_once`.
+    said: Answers,
+    /// The project files in the folders that were listed so far.
+    projects: Vec<ListedProjects>,
+    /// Whether this thread changes files by now (`stop_listing`).
+    is_over: bool,
+}
+
+type Answers = Vec<Box<dyn Any>>;
+
+struct ListedProjects {
+    folders: Vec<PathBuf>,
+    /// The links in them that were not followed.
+    links: Vec<PathBuf>,
+    files: Vec<PathBuf>,
+}
+
+impl ListedProjects {
+    fn under(&self, source: &Path) -> Option<Vec<PathBuf>> {
+        let is_within = |folders: &[PathBuf]| folders.iter().any(|at| source.starts_with(at));
+        let is_listed = is_within(&self.folders) && !is_within(&self.links);
+        is_listed.then(|| below(&self.files, source).to_vec())
+    }
+}
+
+impl Held {
+    fn answers(&mut self) -> Option<&mut Answers> {
+        (!self.is_over).then_some(&mut self.answers)
+    }
+
+    fn said(&mut self) -> Option<&mut Answers> {
+        Some(&mut self.said)
+    }
+
+    fn ask_again(&mut self) {
+        self.said.clear();
+        self.projects.clear();
+    }
 }
 
 thread_local! {
@@ -160,46 +198,79 @@ thread_local! {
 /// of them. The private copies it makes of them, which it does change, are not
 /// among them.
 pub(crate) struct ListedOnce {
-    outermost: bool,
+    around: Around,
     of_this_thread: PhantomData<*const ()>,
+}
+
+/// What a `ListedOnce` began in.
+enum Around {
+    Nothing,
+    /// One that `stop_listing` ended.
+    Over,
+    Another,
 }
 
 static BEGUN: AtomicU64 = AtomicU64::new(1);
 
 /// The number of the `ListedOnce` that this thread has.
 pub(crate) fn holding() -> Option<u64> {
-    HELD.with_borrow(|held| held.as_ref().map(|held| held.number))
+    HELD.with_borrow(|held| {
+        let held = held.as_ref().filter(|held| !held.is_over);
+        held.map(|held| held.number)
+    })
 }
 
 impl ListedOnce {
     pub(crate) fn begin() -> Self {
-        let outermost = HELD.with_borrow_mut(|held| {
-            let first = held.is_none();
-            held.get_or_insert_with(|| Held {
-                number: BEGUN.fetch_add(1, Ordering::Relaxed),
-                ..Held::default()
-            });
-            first
+        let around = HELD.with_borrow_mut(|held| {
+            let around = match held {
+                None => Around::Nothing,
+                Some(held) if held.is_over => Around::Over,
+                Some(_) => return Around::Another,
+            };
+            let held = held.get_or_insert_default();
+            held.number = BEGUN.fetch_add(1, Ordering::Relaxed);
+            held.is_over = false;
+            around
         });
         Self {
-            outermost,
+            around,
             of_this_thread: PhantomData,
         }
+    }
+
+    /// Of a whole request, which may change files: holds what `said_once`
+    /// reads, and the listings only of each `begin` in it.
+    pub(crate) fn of_request() -> Self {
+        let held = Self::begin();
+        if matches!(held.around, Around::Nothing) {
+            stop_listing();
+        }
+        held
     }
 }
 
 impl Drop for ListedOnce {
     fn drop(&mut self) {
-        if self.outermost {
-            HELD.set(None);
+        match self.around {
+            Around::Nothing => HELD.set(None),
+            Around::Over => stop_listing(),
+            Around::Another => {}
         }
     }
 }
 
 /// Each listing reads the folders again from here on: this thread is about to
-/// change files, or looks for what others changed.
-pub(crate) fn stop_holding() {
-    HELD.set(None);
+/// change files, or looks for what others changed. What `said_once` read
+/// stays until `list_again`, which changing a project file takes.
+pub(crate) fn stop_listing() {
+    HELD.with_borrow_mut(|held| {
+        if let Some(held) = held {
+            held.is_over = true;
+            held.listings.clear();
+            held.answers.clear();
+        }
+    });
 }
 
 /// The folders are listed anew from here on: this thread changed files.
@@ -208,14 +279,23 @@ pub(crate) fn list_again() {
         if let Some(held) = held {
             held.listings.clear();
             held.answers.clear();
+            held.ask_again();
         }
     });
 }
 
-/// What `held_once` gave is read again from here on: this thread wrote files
-/// that were there before. The listings stand.
-pub(crate) fn read_again() {
-    HELD.with_borrow_mut(|held| held.iter_mut().for_each(|held| held.answers.clear()));
+/// What `held_once` gave is read again from here on, and what `said_once` did
+/// where a project file is among the files that this thread wrote, all of them
+/// there before. The listings stand.
+pub(crate) fn read_again(with_projects: bool) {
+    HELD.with_borrow_mut(|held| {
+        if let Some(held) = held {
+            held.answers.clear();
+            if with_projects {
+                held.ask_again();
+            }
+        }
+    });
 }
 
 /// What `read` gives for `asked`, read once while `ListedOnce` lives, unless
@@ -225,8 +305,27 @@ pub(crate) fn held_once<K: PartialEq + 'static, T: Clone + 'static>(
     stands: impl Fn(&T) -> bool,
     read: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
-    let found = HELD.with_borrow(|held| {
-        let answers = held.iter().flat_map(|held| held.answers.iter().rev());
+    once(Held::answers, asked, stands, read)
+}
+
+/// `held_once` for what the project files in the folders of a project say,
+/// which a whole request goes by, beyond `stop_listing` too.
+pub(crate) fn said_once<K: PartialEq + 'static, T: Clone + 'static>(
+    asked: K,
+    stands: impl Fn(&T) -> bool,
+    read: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    once(Held::said, asked, stands, read)
+}
+
+fn once<K: PartialEq + 'static, T: Clone + 'static>(
+    answers: fn(&mut Held) -> Option<&mut Answers>,
+    asked: K,
+    stands: impl Fn(&T) -> bool,
+    read: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let found = HELD.with_borrow_mut(|held| {
+        let answers = held.as_mut().and_then(answers)?.iter().rev();
         let mut answers = answers.filter_map(|held| held.downcast_ref::<(K, T)>());
         answers.find_map(|(known, answer)| (*known == asked).then(|| answer.clone()))
     });
@@ -235,8 +334,8 @@ pub(crate) fn held_once<K: PartialEq + 'static, T: Clone + 'static>(
     }
     let answer = read()?;
     HELD.with_borrow_mut(|held| {
-        if let Some(held) = held {
-            held.answers.push(Box::new((asked, answer.clone())));
+        if let Some(answers) = held.as_mut().and_then(answers) {
+            answers.push(Box::new((asked, answer.clone())));
         }
     });
     Ok(answer)
@@ -362,7 +461,18 @@ impl Listing {
             if let Some(held) = held
                 && !(folders.iter()).any(|folder| is_private(folder) || is_kept_stage(folder))
             {
-                held.listings.push(Arc::clone(&read));
+                let files = read
+                    .files
+                    .iter()
+                    .filter(|file| config::is_nested_project_path(file));
+                held.projects.push(ListedProjects {
+                    files: files.cloned().collect(),
+                    links: read.links.clone(),
+                    folders,
+                });
+                if !held.is_over {
+                    held.listings.push(Arc::clone(&read));
+                }
             }
         });
         read
@@ -404,6 +514,19 @@ impl Listing {
             let lists = |listing: &&Arc<Self>| folders.iter().all(|at| listing.lists(at.as_ref()));
             held.find(lists).cloned()
         })
+    }
+
+    /// The project files that `source` is or holds, by what was listed since
+    /// the outermost `ListedOnce` began where that was there.
+    pub(crate) fn projects_under(source: &Path) -> Vec<PathBuf> {
+        let listed = HELD.with_borrow(|held| {
+            let mut listed = held.iter().flat_map(|held| held.projects.iter().rev());
+            listed.find_map(|projects| projects.under(source))
+        });
+        let listed = listed.or_else(|| source.is_file().then(|| vec![source.to_path_buf()]));
+        let mut files = listed.unwrap_or_else(|| Self::of(source).under(source).to_vec());
+        files.retain(|file| config::is_nested_project_path(file));
+        files
     }
 
     /// The files below `folder`, where this thread holds a listing of it.
@@ -709,6 +832,34 @@ mod tests {
         assert!(Listing::of(&root).has(&root.join("last.luau")));
         assert!(Listing::of(&root.join("gone")).files.is_empty());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn what_project_files_say_is_asked_once_in_a_request() {
+        let said = |now: u8| said_once("said", |_| true, || Ok(now)).unwrap();
+        let held = |now: u8| held_once("held", |_| true, || Ok(now)).unwrap();
+        let outer = ListedOnce::begin();
+        assert_eq!((said(1), held(1)), (1, 1));
+        stop_listing();
+        assert_eq!((said(2), held(2), holding()), (1, 2, None));
+        let inner = ListedOnce::begin();
+        assert_eq!((said(3), held(3), held(4)), (1, 3, 3));
+        drop(inner);
+        assert_eq!((said(4), held(4)), (1, 4));
+        for (again, first) in [
+            ((|| read_again(false)) as fn(), 1),
+            (|| read_again(true), 5),
+            (list_again, 6),
+        ] {
+            again();
+            assert_eq!(said(if first == 1 { 4 } else { first }), first);
+        }
+        drop(outer);
+        assert_eq!(said(7), 7);
+        let request = ListedOnce::of_request();
+        assert_eq!((said(8), said(9), held(8), held(9)), (8, 8, 8, 9));
+        drop(request);
+        assert_eq!(said(9), 9);
     }
 
     #[test]

@@ -50,7 +50,7 @@ mod write_back;
 
 use crate::system::LockRecover;
 use crate::system::contents::Looks;
-use crate::system::listing::{Kind, Listing, held_once, is_private};
+use crate::system::listing::{Kind, Listing, held_once, is_private, said_once};
 use crate::system::tools::child_command;
 use adapter_format::{AdapterFormat, adapter_format, adapter_output_path, format_of_file};
 pub(crate) use adapter_format::{
@@ -91,10 +91,11 @@ pub use projection::{
 #[cfg(test)]
 pub(crate) use syncback::parts_of_mapped;
 pub(crate) use syncback::{
-    PushedServices, mirrored_store, projected_settings_writes, syncback_project_projection,
+    PushedServices, is_nested_project_path, mirrored_store, projected_settings_writes,
+    syncback_project_projection,
 };
 use syncback::{
-    build_adapters, is_nested_project_path, plan_adapter_syncback, projection_instance_paths,
+    build_adapters, plan_adapter_syncback, projection_instance_paths,
     stage_adapter_syncback_projection, watch_adapters,
 };
 pub use syncback::{syncback_project_adapters, syncback_project_adapters_from_root};
@@ -2137,27 +2138,23 @@ fn maps_folder_projects(loaded: &LoadedProject) -> Result<bool> {
 /// What the projects in the mapped folders take in from other places.
 pub(crate) fn sources_elsewhere(loaded: &LoadedProject) -> Result<Vec<PathBuf>> {
     let own = mapped_sources(loaded);
-    let taken = taken_elsewhere(loaded)?
-        .into_iter()
-        .map(|(source, _)| source);
-    let is_new = |source: &PathBuf| !own.iter().any(|own| source.starts_with(own));
-    Ok(taken
-        .filter(is_new)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect())
+    let taken = taken_elsewhere(loaded)?;
+    let taken = taken.iter().map(|(source, _)| source);
+    let is_new = |source: &&PathBuf| !own.iter().any(|own| source.starts_with(own));
+    let taken = taken.filter(is_new).collect::<BTreeSet<_>>().into_iter();
+    Ok(taken.cloned().collect())
 }
 
 /// These sources, each with the project file that names it.
-fn taken_elsewhere(loaded: &LoadedProject) -> Result<Vec<(PathBuf, PathBuf)>> {
+type TakenElsewhere = Arc<[(PathBuf, PathBuf)]>;
+
+fn taken_elsewhere(loaded: &LoadedProject) -> Result<TakenElsewhere> {
     if !maps_folder_projects(loaded)? {
-        return Ok(Vec::new());
+        return Ok(Arc::default());
     }
-    #[derive(PartialEq)]
-    struct Asked(PathBuf, Vec<PathBuf>);
     let mut searched = mapped_sources(loaded);
     searched.reverse();
-    let asked = Asked(loaded.path.clone(), searched.clone());
+    let asked = (loaded.path.clone(), searched.clone());
     let search = || {
         let (mut next, mut taken) = (0, Vec::new());
         while let Some(source) = searched.get(next).cloned() {
@@ -2168,20 +2165,14 @@ fn taken_elsewhere(loaded: &LoadedProject) -> Result<Vec<(PathBuf, PathBuf)>> {
             if is_known {
                 continue;
             }
-            let listing = Listing::of(&source);
-            let files = match source.is_file() {
-                true => std::slice::from_ref(&source),
-                false => listing.under(&source),
-            };
-            let files = files.iter().filter(|file| is_nested_project_path(file));
-            let files = files.collect::<Vec<_>>().into_par_iter();
-            let leads_out = |file: &&PathBuf| {
+            let files = Listing::projects_under(&source).into_par_iter();
+            let leads_out = |file: &PathBuf| {
                 !file.file_name().is_some_and(is_default_project)
                     || fs::read(file).is_ok_and(|text| memchr::memmem::find(&text, b"..").is_some())
             };
             for file in files.filter(leads_out).collect::<Vec<_>>() {
                 // What is wrong with it is told where the project is put together.
-                let Ok((project, root)) = load_instance_project(file) else {
+                let Ok((project, root)) = load_instance_project(&file) else {
                     continue;
                 };
                 let nested = LoadedProject::new(file.clone(), root, project);
@@ -2191,9 +2182,10 @@ fn taken_elsewhere(loaded: &LoadedProject) -> Result<Vec<(PathBuf, PathBuf)>> {
                 }
             }
         }
-        Ok(taken)
+        Ok(TakenElsewhere::from(taken))
     };
-    held_once(asked, |_| true, search)
+    let stands = |taken: &TakenElsewhere| taken.iter().all(|(_, file)| file.is_file());
+    said_once(asked, stands, search)
 }
 
 /// The name of the instance a project file in a mapped folder describes.
@@ -2683,7 +2675,7 @@ pub(crate) struct StagedPlaces<'a> {
     seen: FoldersSeen,
     nested: HashMap<PathBuf, StagedPlaces<'static>>,
     /// What projects in mapped folders take in from other places.
-    elsewhere: Option<Arc<[(PathBuf, PathBuf)]>>,
+    elsewhere: Option<TakenElsewhere>,
     /// Where each of those projects stands.
     others: HashMap<PathBuf, (Vec<PathBuf>, StagedPlaces<'static>)>,
 }
@@ -2736,7 +2728,7 @@ impl<'a> StagedPlaces<'a> {
         self.below(source, Path::new(""), mapped)?;
         let elsewhere = match &self.elsewhere {
             Some(elsewhere) => Arc::clone(elsewhere),
-            None => taken_elsewhere(&self.loaded)?.into(),
+            None => taken_elsewhere(&self.loaded)?,
         };
         self.elsewhere = Some(Arc::clone(&elsewhere));
         for (taken, file) in &*elsewhere {
@@ -2819,6 +2811,10 @@ pub(crate) fn scripts_of_folder<T>(
     folder: &Path,
     mut files: Vec<(PathBuf, T)>,
 ) -> Result<Vec<(PathBuf, T)>> {
+    // Which folders are sources can take a listing of them all.
+    if files.is_empty() {
+        return Ok(files);
+    }
     let project = &loaded.project;
     let owners = projection::source_owners(loaded);
     let at = projection_path_key(folder);
@@ -6575,6 +6571,40 @@ mod tests {
             fs::create_dir_all(file.parent().unwrap())?;
             fs::write(file, "return 1")?;
             assert!(!stage_pushed(&loaded, &root, None)?.is_temporary());
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn what_projects_take_from_elsewhere_follows_their_files() -> Result<()> {
+        let root = crate::tests::support::temp_dir("taken-elsewhere");
+        fs::create_dir_all(root.join("src/shared/In"))?;
+        fs::write(
+            root.join("default.project.json"),
+            r#"{ "name": "x", "tree": { "$className": "DataModel", "ReplicatedStorage": { "Shared": { "$path": "src/shared" } } } }"#,
+        )?;
+        let loaded = load_project(None, Some(&root))?;
+        let lib = |path: &str| {
+            let text = format!(r#"{{ "name": "Lib", "tree": {{ "$path": "{path}" }} }}"#);
+            fs::write(root.join("src/shared/In/Lib.project.json"), text)
+        };
+        let taken = || sources_elsewhere(&loaded);
+        let one = [absolute_path(&root.join("one"))];
+        assert!(taken()?.is_empty());
+        lib("../../../one")?;
+        assert_eq!(taken()?, one);
+        {
+            let _request = crate::system::listing::ListedOnce::of_request();
+            Listing::of(&root.join("src"));
+            fs::write(root.join("src/shared/Later.project.json"), "{}")?;
+            assert_eq!(taken()?, one);
+            lib("../../../two")?;
+            assert_eq!(taken()?, one);
+            crate::system::listing::list_again();
+            assert_eq!(taken()?, [absolute_path(&root.join("two"))]);
+            fs::remove_file(root.join("src/shared/In/Lib.project.json"))?;
+            assert!(taken()?.is_empty());
         }
         fs::remove_dir_all(root)?;
         Ok(())

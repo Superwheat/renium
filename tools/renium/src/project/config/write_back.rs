@@ -1,7 +1,7 @@
 //! What the files that describe instances say of the instances Studio holds:
 //! the tree of a project file, metadata files and the files of sync rules.
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs;
@@ -39,9 +39,9 @@ use super::syncback::{
 };
 use super::{
     LoadedProject, ProjectTarget, ProjectionFieldOwner, ProjectionStage, ProjectionTransform,
-    jsonc_holding, load_project, mapped_places, name_and_row, names_of, parse_jsonc_value,
-    project_script_naming, project_source_to_staged_relatives, stage_pushed,
-    staged_path_to_project_source, take_attributes_among, with_row,
+    StagedPlaces, jsonc_holding, load_project, mapped_places, name_and_row, names_of,
+    parse_jsonc_value, project_script_naming, stage_pushed, staged_path_to_project_source,
+    take_attributes_among, with_row,
 };
 
 /// A change of Studio that the file which gives the instance cannot say.
@@ -732,11 +732,12 @@ fn before_edits(
     let source_root = loaded.root.join(&loaded.project.source_root);
     let project_file = loaded.tree_file();
     let project_file = project_file.strip_prefix(&loaded.root)?;
+    let staged = RefCell::new(StagedPlaces::of(loaded)?);
     let services_of = |path: &Path| -> Result<Vec<String>> {
         if let Some((_, service)) = project_part(path) {
             return Ok(vec![service.to_string()]);
         }
-        let staged = project_source_to_staged_relatives(loaded, &loaded.root.join(path))?;
+        let staged = staged.borrow_mut().of_source(&loaded.root.join(path))?;
         let names = (staged.iter()).filter_map(|staged| staged.iter().next()?.to_str());
         Ok(names.map(|name| metadata_stem(name).to_string()).collect())
     };
@@ -768,7 +769,7 @@ fn before_edits(
         }
         let file = loaded.root.join(path);
         if is_metadata_sidecar(path) && !own.contains_key(&*file) {
-            for staged in project_source_to_staged_relatives(loaded, &file)? {
+            for staged in staged.borrow_mut().of_source(&file)? {
                 let mut target = metadata_sidecar_target(loaded, &staged)?;
                 if places.contains_key(&*target[0]) {
                     described_by_gone.insert((path.parent(), target.pop()));
