@@ -2243,8 +2243,9 @@ fn pull_of_chosen<'a>(
         &Vec::from_iter(chosen.iter().cloned()),
     )?);
     let edited = services_of(context, &unsent);
-    let told = (unsent.into_iter())
+    let told = (unsent.iter())
         .filter(|path| files.contains(path))
+        .cloned()
         .collect::<BTreeSet<_>>();
     if args.replace_local && !told.is_empty() {
         return Ok(None);
@@ -2280,10 +2281,17 @@ fn pull_of_chosen<'a>(
         return Ok(None);
     }
     let scoped = plan_scoped_pull(context, bridge, held, (None, Some(chosen)), None)?;
-    Ok(scoped.map(|mut scoped| {
-        (scoped.unsent, scoped.edited) = (told, edited);
-        PullBaseline::Scoped(Box::new(scoped))
-    }))
+    let Some(mut scoped) = scoped else {
+        return Ok(None);
+    };
+    let services = scoped.moved.services.len();
+    (scoped.moved).referred_in_unsent(&args.project_root, &unsent)?;
+    if scoped.moved.services.len() > services {
+        *held = Some(scoped.into_held());
+        return Ok(None);
+    }
+    (scoped.unsent, scoped.edited) = (told, edited);
+    Ok(Some(PullBaseline::Scoped(Box::new(scoped))))
 }
 
 impl PullLease<'_> {

@@ -1890,7 +1890,7 @@ pub(crate) fn waits_alone(
 
 /// The digests of the files that a Studio opened its place without, as the
 /// sync before had them, but for those that went and are `synced` again.
-pub(super) fn lost_digests(root: &Path, synced: &SyncedFiles) -> PathMap<String> {
+pub(crate) fn lost_digests(root: &Path, synced: &SyncedFiles) -> PathMap<String> {
     let mut digests = PathMap::new();
     for open in open_places(&root.join(".renium").join(RECORD_DIR)) {
         let went = open.went.into_iter();
