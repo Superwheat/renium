@@ -8155,6 +8155,15 @@ fn apply_direct_saved_field(
     summary.insert("ok".to_string(), Value::Bool(true));
     summary.insert("propertyUpdated".to_string(), json!(u64::from(written)));
     if written {
+        let noted = bridge.call_for_runtime_with_timeout(
+            "sampleStudioProperty",
+            json!({ "pathSegments": change.path_segments, "pathOrdinals": change.path_ordinals,
+                "className": change.class_name, "property": name, "closed": true }),
+            BridgeTarget::Edit,
+            &runtime,
+            Some(Duration::from_secs(2)),
+        )?;
+        crate::app::output::ensure_plugin_api_ok(&noted)?;
         summary.insert("savedFieldsApplied".to_string(), json!(1));
     }
     Ok(Some(summary))
