@@ -1603,6 +1603,56 @@ pub(super) mod transaction_recovery_tests {
     }
 
     #[test]
+    fn every_script_of_a_push_is_read_back_however_many_there_are() {
+        use crate::tests::support::{settings_document, settings_instance};
+        const SCRIPTS: usize = 40;
+        let root = crate::tests::support::temp_dir("many-scripts-read-back");
+        fs::create_dir_all(root.join("src/ReplicatedStorage")).unwrap();
+        fs::write(root.join("renium.project.jsonc"), r#"{"schemaVersion":1}"#).unwrap();
+        let service = "ReplicatedStorage";
+        let mut instances = vec![settings_instance("root", service, service, None)];
+        let mut scripts = Vec::new();
+        for at in 0..SCRIPTS {
+            let name = format!("Script{at}");
+            let file = root.join(format!("src/ReplicatedStorage/{name}.luau"));
+            fs::write(&file, "return 2\n").unwrap();
+            instances.push(settings_instance(&name, &name, "ModuleScript", Some(0)));
+            scripts.push(file);
+        }
+        settings_document(instances)
+            .write_file(&root.join("instances/ReplicatedStorage.renium"))
+            .unwrap();
+        let answer = |result: Value| json!({"ok": true, "result": result});
+        let holds = |source: &str| {
+            let row = |at| json!({"index": at, "source": source, "className": "ModuleScript"});
+            answer(json!({"rows": (0..SCRIPTS).map(row).collect::<Vec<_>>()}))
+        };
+        let mut began = state_response("open");
+        began["result"]["first"] = json!({"answer": {"ok": true, "sourceUpdated": SCRIPTS}});
+        let committed = json!({"ok": true, "state": "committed", "verifiedPushProof": 7});
+        let (bridge, peer) = scripted_bridge(vec![
+            ("getLiveSourceBatch", holds("return 1\n")),
+            ("beginEditorTransaction", began),
+            ("getLiveSourceBatch", holds("return 2\n")),
+            ("commitEditorTransaction", answer(committed)),
+        ]);
+        let project = crate::cli::ProjectSourceArgs {
+            project_root: root.clone(),
+            src_root: "src".into(),
+        };
+        let mut args =
+            PushEditorChangesArgs::new(project, crate::cli::BridgeConnectionArgs::local(0.1));
+        args.changed_paths = scripts;
+        args.yes = true;
+        args.inline_release_tracking = Some(json!({"releaseTrackingGuardId": "push"}));
+        crate::editor::native_roots::RECORDED_WRITES.set(Some(Vec::new()));
+        let summary = push_editor_changes_with_warm_bridge(args, &bridge);
+        crate::editor::native_roots::RECORDED_WRITES.set(None);
+        let (summary, _) = (summary.unwrap(), peer.join().unwrap());
+        assert_eq!(summary["sourceVerified"], json!(SCRIPTS));
+    }
+
+    #[test]
     fn what_a_new_model_holds_is_looked_up_only_where_studio_has_the_model() {
         use crate::tests::support::{settings_document, settings_instance};
         let root = crate::tests::support::temp_dir("new-model-looked-up");

@@ -1,6 +1,29 @@
 use super::*;
 
 #[test]
+fn a_service_field_the_push_never_sends_is_not_demanded_from_studio() {
+    let root = |class: &str| {
+        SettingsBytecodeInstance::new("root".into(), class.into(), class.into(), None)
+    };
+    let one = |name: &str, value: Value| Map::from_iter([(name.to_string(), value)]);
+    let none = Map::new();
+    for (service, name, value) in [
+        ("Lighting", "Outlines", json!(false)),
+        ("StarterGui", "ResetPlayerGuiOnSpawn", json!(false)),
+        ("Workspace", "Wind", json!(3.0)),
+    ] {
+        let (root, files) = (root(service), one(name, value));
+        assert!(expected_map_mismatch(&files, &none, true, &root).is_none());
+        assert!(changed_map_mismatch(&none, &files, &none, true, &root).is_none());
+    }
+    let lighting = root("Lighting");
+    let [off, on] = [false, true].map(|value| one("Outlines", json!(value)));
+    assert!(changed_map_mismatch(&none, &off, &on, true, &lighting).is_some());
+    let brightness = one("Brightness", json!(3.0));
+    assert!(changed_map_mismatch(&none, &brightness, &none, true, &lighting).is_some());
+}
+
+#[test]
 fn a_scope_set_holds_its_scopes_and_what_is_below_them() {
     let mut rng = crate::tests::support::SimRng(7);
     let mut path = || -> PathBuf {
@@ -7387,4 +7410,28 @@ fn a_store_may_have_scripts_at_the_files_of_its_scripts_alone() -> Result<()> {
         assert!(!may_have(&folder.join(other))?, "{other}");
     }
     Ok(())
+}
+
+#[test]
+fn work_that_studio_changed_under_goes_once_more_and_no_other() {
+    let changed = "Studio changed Workspace during native export; retry the sync";
+    for (answers, tells, runs) in [
+        (vec![Some(changed), None], None, 2),
+        (vec![Some(changed), Some(changed), None], Some(changed), 2),
+        (
+            vec![Some("Studio is not open"), None],
+            Some("Studio is not open"),
+            1,
+        ),
+        (vec![None, None], None, 1),
+    ] {
+        let mut answers = answers.into_iter();
+        let count = answers.len();
+        let told = retry_where_studio_changed(|| match answers.next().unwrap() {
+            Some(error) => Err(anyhow::anyhow!(error).context("Failed to read the place")),
+            None => Ok(()),
+        });
+        let told = told.err().map(|error| error.root_cause().to_string());
+        assert_eq!((told.as_deref(), count - answers.len()), (tells, runs));
+    }
 }

@@ -40,6 +40,7 @@ RBX = os.environ.get("RENIUM_SPEED_RBX") or os.environ.get("RENIUM_SCENARIO_RBX"
 DAEMON = os.environ.get("RENIUM_SPEED_DAEMON") or "speed"
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 PARTS = 500
+MODEL_PARTS = 20_000
 SCRIPTS = 200
 SLOWER_RATIO = 1.5
 SLOWER_SECONDS = 1.0
@@ -140,6 +141,11 @@ def differences(data, studio_saved: bool = False) -> int:
     return sum(1 for entry in found if not (studio_saved and cook_state_only(entry)))
 
 
+def model_of_parts(count: int) -> str:
+    part = '<Item class="Part" referent="P{0}"><Properties><string name="Name">P{0}</string><bool name="Anchored">true</bool></Properties></Item>'
+    return '<roblox version="4">' + "".join(part.format(at) for at in range(count)) + "</roblox>"
+
+
 def offline(run: Run, source: Path, root: Path) -> None:
     for index in range(1, run.rounds + 1):
         folder = fresh(root / f"offline-{index}")
@@ -158,6 +164,8 @@ def offline(run: Run, source: Path, root: Path) -> None:
         expect(bool(stores), "the import wrote no store")
         run.timed("render the biggest store as text", ["vct", f"instances/{stores[-1].name}"], folder, json_mode=False, timeout=600)
         run.timed("write the sourcemap", ["sm", "-o", "sourcemap.json"], folder, timeout=600)
+        (folder / "parts.rbxmx").write_text(model_of_parts(MODEL_PARTS), encoding="utf-8")
+        run.timed(f"import a model, {MODEL_PARTS:,} parts at its top", ["mip", "ServerStorage", "-m", "parts.rbxmx"], folder, timeout=600)
         shutil.rmtree(folder, ignore_errors=True)
 
 

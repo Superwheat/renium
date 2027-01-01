@@ -6687,6 +6687,28 @@ mod tests {
     }
 
     #[test]
+    fn a_store_holds_as_many_instances_as_a_service_has() -> Result<()> {
+        const COUNT: usize = 700_000;
+        let instances = (0..COUNT)
+            .map(|row| {
+                let (name, class) = [("Pose", "Pose"), ("Key", "Keyframe")][row % 2];
+                let parent = (row > 0).then(|| row.saturating_sub(1) / 1000);
+                SettingsBytecodeInstance::new(row.to_string(), name.into(), class.into(), parent)
+            })
+            .collect::<Vec<_>>();
+        let version = SETTINGS_BINARY_VERSION;
+        let bytes = encode_settings_bytecode(&SettingsBytecode { version, instances })?;
+        let read = decode_settings_bytecode(&bytes)?;
+        assert_eq!(read.instances.len(), COUNT);
+        let last = read.instances.last().unwrap();
+        assert_eq!(
+            (last.settings_id.as_str(), last.parent_index),
+            ("699999", Some(699))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_store_decodes_into_no_more_memory_than_its_budget() {
         let mut body = Vec::new();
         write_var_u64(&mut body, 0).unwrap();
