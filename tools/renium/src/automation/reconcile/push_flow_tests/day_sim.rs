@@ -2001,6 +2001,12 @@ impl<'a> Day<'a> {
                             return Ok("files: something refers to the row".into());
                         }
                         let parent = document.instances[row].parent_index.unwrap_or_default();
+                        // Only a command gives the folder of the other its name back.
+                        let name = &document.instances[row].name;
+                        let named = |other: &&usize| document.instances[**other].name == *name;
+                        if children[parent].iter().filter(named).count() > 1 {
+                            return Ok("files: another has its name".into());
+                        }
                         if children[parent].len() == 1
                             && let Some(file) =
                                 &source_paths_by_settings_index(&document, &store)?[parent]
@@ -8620,12 +8626,12 @@ fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
 /// place, so nothing but where they stand tells them apart.
 #[test]
 fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
-    const FAILED: [u64; 29] = [
+    const FAILED: [u64; 30] = [
         1910000418, 1900000536, 1680000480, 1670000253, 1660000451, 1660000052, 1660000181,
         1660000207, 1660000426, 1650000294, 1630000179, 1620000059, 1620000062, 1610000203,
         8600000457, 8600002152, 1540000567, 1540000163, 1550000351, 1560000067, 1560000534,
         1560000671, 1550001706, 1800070056, 1800090007, 1800130321, 1800150323, 1800150431,
-        1800140155,
+        1800140155, 1800160291,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, true, false], log).map_err(|error| told(&error))
