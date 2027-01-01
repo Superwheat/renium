@@ -5,6 +5,7 @@
 ### Fixes
 
 - **Film of a moment in which Studio stood still:** it is as long as what it shows. The pictures drawn right after it were spread out, so the film could come out a second too long.
+- **Reference to a script whose `init.luau` is deleted while its folder stays:** when the folder holds a new script, `rbx ps` and `rbx lon` keep the reference on the folder. They emptied it in the files and in Studio without a word.
 
 ## 0.8.2 - 2027-01-01
 
