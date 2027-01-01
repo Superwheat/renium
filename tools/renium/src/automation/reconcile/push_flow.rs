@@ -5797,6 +5797,10 @@ pub(crate) fn import_studio_services_into_stage(
         false,
         crate::snapshot::export::ExportPurpose::Readback,
     )?;
+    for service in services {
+        let staged = stage.import_project_root.join(&stage.import_src_dir);
+        config::lent::name_scripts_of_rows(&staged.join(service), Default::default());
+    }
     let regenerate_sourcemap = generate_sourcemap && stage.capture_sourcemap_needs_regeneration();
     stage.finish_projection(regenerate_sourcemap)?;
     Ok(stage)

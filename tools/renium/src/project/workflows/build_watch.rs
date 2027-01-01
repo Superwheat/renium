@@ -702,6 +702,9 @@ fn project_watch_inputs(loaded: &LoadedProject, args: &BuildArgs) -> Result<Proj
     let mut inputs = ProjectWatchInputs::default();
     let mut visited = BTreeSet::new();
     project_watch_inputs_into(loaded, args, &mut inputs, &mut visited)?;
+    for source in config::sources_elsewhere(loaded)? {
+        record_watch_input(&mut inputs, &mut Vec::new(), source);
+    }
     Ok(inputs)
 }
 

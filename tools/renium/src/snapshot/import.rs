@@ -22,6 +22,7 @@ use crate::editor::paths::{
     project_script_file_names_in_layout, run_context_name, script_file_names, source_context,
 };
 use crate::editor::twins::{Disk, Named, Sibling, name_children};
+use crate::project::config::lent::name_scripts_of_rows;
 use crate::project::sourcemap::{
     SourcemapNode, build_service_sourcemap_from_state, finalize_project_sourcemap_temp,
     load_existing_sourcemap_root, sourcemap_root_is_current,
@@ -1553,6 +1554,7 @@ fn import_service_tree_owned_with_store_gate(
             |root| root.join(sanitize_name(service)),
         );
         let cleanup_required = ensure_import_service_dir(&service_dir)?;
+        name_scripts_of_rows(&service_dir, BTreeMap::new());
         let fresh_service_dir = !cleanup_required;
         let expected_paths = Arc::new(ImportPathSets::default());
         track_expected_dir(&expected_paths, &service_dir);
@@ -1665,6 +1667,8 @@ fn import_service_tree_with_store_gate(
         |root| root.join(sanitize_name(service)),
     );
     let cleanup_required = ensure_import_service_dir(&service_dir)?;
+    // Each script stands where the name of its instance leads now.
+    name_scripts_of_rows(&service_dir, BTreeMap::new());
     let fresh_service_dir = !cleanup_required;
     let expected_paths = Arc::new(ImportPathSets::default());
     track_expected_dir(&expected_paths, &service_dir);
