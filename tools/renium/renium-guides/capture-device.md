@@ -194,7 +194,7 @@ rbx dev off
 - With several clients it changes all of them, `-p N` one.
 - A picture or recording has the device's whole screen, also when Studio's window has no room for all of it.
 - `--orientation portrait` works only where `StarterGui.ScreenOrientation` allows it. `--resolution 1280x720` sets a size of your own, and the game lays its interface out for it. `sc --size` only cuts the finished picture. To compare two Studios, give both the same size first: `dev set "Average Windows" --resolution 1280x720 --scaling fit`.
-- `--device` does not make Studio slower: see `rbx pf use NAME -p 1` in [performance-profiler](performance-profiler.md).
+- `--device` does not make Studio slower: see `rbx play -s --pf NAME` in [performance-profiler](performance-profiler.md).
 - For a preroll ad use Show Preroll Ad in Studio's Player Emulator (`rbx dev status --details` tells its state) and join again. That the game loaded does not prove that the ad played.
 
 ## Render quality: `rbx gfx`
@@ -205,7 +205,7 @@ rbx sc -p 1
 rbx gfx restore -p 1
 ```
 
-For one picture or film take `--level` instead, which puts the level back by itself. Raise it when pictures are blurred or have no shadows. `rbx gfx 1` shows what a weak device draws, levels go from 1 to 21, and `rbx gfx` alone reads them. With `-p` the level ends with the test. Any other stays in Studio's settings after it closes, so always restore it. A restore runs in a batch even after a failed step.
+For one picture or film take `--level` instead, which puts the level back by itself. Raise it when pictures are blurred or have no shadows. `rbx gfx 1` shows what a weak device draws, levels go from 1 to 21, and `rbx gfx` alone reads them. A level set while a test runs ends with it. A player with a window of its own (`play -s -p 2`, `--mode play`) has its own level: give `-p`. The game itself reads Studio's level, not this one. Any other stays in Studio's settings after it closes, so always restore it; `rbx status` tells of one under `graphics`. A restore runs in a batch even after a failed step.
 
 ## Linux
 

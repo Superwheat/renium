@@ -8,7 +8,7 @@ import re
 import subprocess
 import time
 
-from run import RBX, Context, Scenario
+from run import HEADLESS, RBX, Context, Scenario
 
 from areas.looks import _played, _stop
 
@@ -185,6 +185,103 @@ def choices_of_a_measurement(ctx: Context):
         _stop(ctx)
 
 
+def level_of_a_player_with_its_own_process(ctx: Context):
+    """MEAS-108: a level given to a player with a process of its own stays with it while Edit is asked and given
+    another, and ends with the test; perf says of an ordinary Play alone that its FPS are lower than a player's."""
+    _played(ctx, "-p", "1", "--mode", "play")
+    level = lambda *player: ctx.rbx("gfx", *player, timeout=60).pointer("/settings/play")
+    try:
+        before = level()
+        ctx.rbx("gfx", "set", "--play", "21", "-p", "1", timeout=60)
+        ctx.rbx("l", "--server", (
+            "for x = 1, 8 do local p = Instance.new('Part') p.Anchored = true p.Size = Vector3.new(2, 4, 2) p.Position = Vector3.new(x * 6 - 27, 2, -20) p.Parent = workspace "
+            "local l = Instance.new('PointLight') l.Shadows = true l.Range = 20 l.Parent = p end "
+            "local fan = workspace.Part:Clone() fan.Name = 'Fan' fan.Position = Vector3.new(0, 8, -18) fan.Parent = workspace return true"
+        ), timeout=60)
+        _client(ctx, "local c = workspace.CurrentCamera c.CameraType = Enum.CameraType.Scriptable c.CFrame = CFrame.lookAt(Vector3.new(0, 20, 20), Vector3.new(0, 0, -20)) return true")
+        ctx.rbx("lc", "--detach", "spin", "while true do task.wait() workspace.Fan.CFrame *= CFrame.Angles(0, 0.1, 0) end", "1", timeout=60)
+        shadows = lambda: _client(ctx, "task.wait(1) local most = 0 for _ = 1, 30 do task.wait() most = math.max(most, game:GetService('Stats').ShadowsDrawcallCount) end return most")
+        drawn = shadows() > 0
+        ctx.expect(drawn or HEADLESS, "lamps draw shadows at level 21")
+        ctx.rbx("gfx", "set", "--play", "3", "-p", "1", timeout=60)
+        for asked in (("play",), ("gfx",), ("gfx", "set", "--play", "15")):
+            ctx.rbx(*asked, timeout=60)
+            ctx.expect((level("-p", "1"), shadows()) == (3, 0), f"level 3 and no shadows after rbx {' '.join(asked)}: {level('-p', '1')}, {shadows()}")
+        ctx.expect("process of its own" in str(ctx.rbx("gfx", "set", "--play", "15", timeout=60).get("note")), "whose level that is")
+        own = ctx.rbx("perf", "-p", "1", "--seconds", "1", timeout=120)
+        ctx.expect(own.get("ordinaryPlay") is None, f"no note for a player of its own: {own.get('ordinaryPlay')}")
+        _stop(ctx)
+        time.sleep(3)
+        ctx.expect(level() == before, f"the level from before the test, {before}: {level()}")
+        _played(ctx)
+        shared = ctx.rbx("perf", "-p", "1", "--seconds", "1", timeout=120)
+        ctx.expect("more FPS than these" in str(shared.get("ordinaryPlay")), f"the note of an ordinary Play: {str(shared.json)[:600]}")
+    finally:
+        _stop(ctx)
+        ctx.rbx("gfx", "restore", ok=None, timeout=60)
+
+
+def no_more_frames_than_asked(ctx: Context):
+    """MEAS-109: rbx fps 30 -p 1 draws 30 frames a second for that player alone, the server keeps its rate, and it
+    ends with the test."""
+    _played(ctx, "-p", "1", "--mode", "play")
+    beats = "local n, began = 0, os.clock() local c = game:GetService('RunService').Heartbeat:Connect(function() n += 1 end) task.wait(3) c:Disconnect() return n / (os.clock() - began)"
+    try:
+        if HEADLESS:
+            ctx.expect_in("without a window", ctx.rbx("fps", "30", "-p", "1", ok=False, timeout=60).error, "a Studio that draws for nobody")
+            return
+        ctx.rbx("fps", "30", "-p", "1", timeout=60)
+        ctx.expect(28 < _client(ctx, beats) < 31, f"30 frames a second: {_client(ctx, beats)}")
+        server = ctx.rbx("l", "--server", beats, timeout=60).get("results")[0]
+        ctx.expect(server > 45, f"the server: {server}")
+        _stop(ctx)
+        _played(ctx)
+        ctx.rbx("fps", "30", "-p", "1", timeout=60)
+        ctx.expect(28 < _client(ctx, beats) < 31, f"in an ordinary Play: {_client(ctx, beats)}")
+        _stop(ctx)
+        time.sleep(3)
+        ctx.expect(ctx.rbx("fps", timeout=60).get("mode") != "cap", "after the test")
+    finally:
+        _stop(ctx)
+
+
+def slow_from_the_join_on(ctx: Context):
+    """MEAS-110: play -s --pf 6x has the player slow from the first line of its first script, play -r again, and
+    also one that joins later."""
+    ctx.open_studio()
+    sums = "local t = os.clock() local x = 1 for i = 1, 2000000 do x = math.sin(x) end "
+    ctx.luau(f"local s = Instance.new('LocalScript') s.Name = 'First' s.Source = [[{sums} game.Players.LocalPlayer:SetAttribute('First', os.clock() - t)]] s.Parent = game.ReplicatedFirst return true")
+    first = lambda player="1": ctx.rbx("lc", "local p = game.Players.LocalPlayer while not p:GetAttribute('First') do task.wait() end return p:GetAttribute('First')", player, timeout=120).get("results")[0]
+    try:
+        begun = ctx.rbx("play", "-s", "--pf", "6x", timeout=300)
+        ctx.expect(begun.get("slower") == 6 and "6 times slower" in str(begun.get("network")), f"what it says: {begun.json}")
+        slow = [first()]
+        ctx.rbx("play", "--add-players", "1", timeout=300)
+        slow.append(first("2"))
+        ctx.rbx("play", "-r", timeout=300)
+        slow.append(first())
+        ctx.rbx("pf", "off", "-p", "1", timeout=60)
+        fast = _client(ctx, f"{sums} return os.clock() - t")
+        ctx.expect(min(slow) > 3 * fast, f"the first work of each join against {fast}: {slow}")
+    finally:
+        _stop(ctx)
+
+
+def variants_over_an_event(ctx: Context):
+    """MEAS-111: perf --since with two variants runs the event with each in turns, finds the one that costs more,
+    and says of two that are the same that no difference is shown."""
+    _played(ctx)
+    event = "task.spawn(function() local t = os.clock() while os.clock() - t < 1 do local f = os.clock() while os.clock() - f < _G.cost / 1000 do end task.wait() end end)"
+    compare = lambda a, b: ctx.rbx("perf", "-p", "1", "--seconds", "6", "--every", "1", "--since", event, "--a", f"_G.cost = {a}", "--b", f"_G.cost = {b}", timeout=300)
+    try:
+        other = compare(1, 15)
+        ctx.expect(10 < other.pointer("/cpuMs/difference") < 18, f"14 ms more with B: {str(other.json)[:1200]}")
+        same = compare(3, 3)
+        ctx.expect("no difference shown" in str(same.json) and abs(same.pointer("/cpuMs/difference")) < 3, f"the same twice: {str(same.json)[:1200]}")
+    finally:
+        _stop(ctx)
+
+
 SCENARIOS = [
     Scenario("MEAS-101", "one scope over time", "small", one_scope_over_time),
     Scenario("MEAS-102", "cost after an event", "small", cost_after_an_event),
@@ -193,4 +290,8 @@ SCENARIOS = [
     Scenario("MEAS-105", "a slow player and errors", "small", a_slow_player_and_errors, exclusive=True),
     Scenario("MEAS-106", "what a join waits for", "small", what_a_join_waits_for),
     Scenario("MEAS-107", "choices of a measurement", "small", choices_of_a_measurement),
+    Scenario("MEAS-108", "level of a player with its own process", "small", level_of_a_player_with_its_own_process, exclusive=True),
+    Scenario("MEAS-109", "no more frames than asked", "small", no_more_frames_than_asked, exclusive=True),
+    Scenario("MEAS-110", "slow from the join on", "small", slow_from_the_join_on, exclusive=True),
+    Scenario("MEAS-111", "variants over an event", "small", variants_over_an_event),
 ]

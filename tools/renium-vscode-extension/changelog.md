@@ -2,8 +2,21 @@
 
 ## Unreleased
 
+### New
+
+- **A phone that is slow from its join on.** `rbx play -s --pf galaxy-a14` (or `--pf 4x`) starts a test whose players work that slowly from the first packet of their join, so loading screens and the first scripts of the game run as slowly too. `play -r` and `play --add-players` keep it, and `rbx test` takes it as well.
+- **A fixed frame rate.** `rbx fps 30 -p 1` draws no more frames a second than that (5 to 500), as on a slower display or device, on Windows, Mac and Linux. The server of a player with a process of its own keeps its rate. It ends with the test.
+- **Compare two versions of an event.** `rbx perf -p 1 --since LUAU --a LUAU --b LUAU` (or `--variant`) compares them over something that comes once in a while, such as a wave every 20 s: each run of it belongs to one of them, in turns. The answer tells the FPS of both with the noise of their difference, or says `no difference shown`.
+
 ### Fixes
 
+- **The graphics level of a player with a window of its own.** After `rbx gfx set --play 3 -p 1` the level was gone as soon as anything asked the Edit window or another Studio on the same computer, for example `rbx play`, while `rbx gfx -p 1` still said 3. Lamps then drew their shadows again, and measurements of a weak phone were wrong. It now stays until the test ends.
+- **`rbx gfx auto` in Edit holds.** Studio went back to the level it had saved within two seconds.
+- **A graphics level set in Edit while a test runs** ends with the test. It stayed in Studio's settings for good. `rbx status` now tells of a level that `rbx gfx` set and nobody put back.
+- **`rbx gfx` without `-p`, or Luau in Edit that sets a graphics level,** now says when the running player has a process of its own and keeps its level.
+- **`rbx perf` says when the FPS are not those of a player.** In an ordinary Play the server and the editor work in the same frames; `ordinaryPlay` names the command that gives the player a process of its own.
+- **Renium's own share of a measurement with many sounds.** It looked at every playing sound ten times a second, also while it measured and in players slowed by `rbx pf`, where that took a part of almost every frame.
+- **A player slowed by `rbx pf` stays on one group of processors** on computers whose processors fall into groups with a cache each. The system moved it between them, and the same scene measured differently.
 - **Film of a moment in which Studio stood still:** it is as long as what it shows. The pictures drawn right after it were spread out, so the film could come out a second too long.
 - **`rbx rs --quality` of 6 or less on an NVIDIA card:** it makes the smallest file. The card took the number for none at all, and the film came out larger than one at 95.
 - **`jumps` of a film:** the edge of something that moves slowly is no longer named as a change all at once. At low graphics levels Studio draws it in steps of two pixels.

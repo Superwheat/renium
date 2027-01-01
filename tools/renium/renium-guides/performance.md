@@ -15,6 +15,7 @@ These commands answer by name and path, let variants take turns so that noise fa
 | What does it cost at the size of a player's screen | `rbx perf -p 1 --seconds 5 --size 1440p` |
 | Which of these things costs most, is it faster without them | `rbx perf -p 1 --variant all '' --variant 'no rain' LUAU` |
 | What does an explosion or an opened menu cost | `rbx perf -p 1 --seconds 20 --since LUAU --every 5` |
+| Is the new explosion faster than the old one | `rbx perf -p 1 --since LUAU --a LUAU --b LUAU` |
 | Which textures, meshes and sounds fill the memory | `rbx perf assets -p 1` |
 | What leaks | `rbx perf -p 1 --repeat 300 LUAU`, `rbx perf heap --server`, `rbx sg --unkept` |
 | What fills the connection | `rbx perf network -p 1` |
@@ -46,15 +47,16 @@ rbx perf stop -p 1                     # the same answer
 
 Compare two runs only at the same picture size and render quality (`viewport`), and change the quality only when the task names one. The window of a test is smaller than a player's screen, so the graphics card has less to do in it: `--size 1440p` (1080p, 4k, `1920x1200`) has the view drawn in that size while it is measured, also with `start`, `scene` and `changing`. On a Mac with a Retina screen `viewport` tells Studio's size and the pixels: `1280x720 drawn in 2560x1440 pixels`. To look around at that size, `rbx dev set 1440p` keeps it until `dev set off`; on a Retina screen that draws two pixels for each point, four times as many as the player has, so take `gpuMs` with `--size` there. On a Mac compare `gpuMs` only at the same frame rate, since its GPU slows down when it has little to do.
 
-Ordinary Play runs server, client and Edit in one process. For the server alone use `rbx play -r -p 1 --mode play`, with `crowd(39)` ([live Luau](runtime.md)) for the work of 40 players. A recording holds about half a minute of a large game; `note` says when it was longer.
+Ordinary Play runs server, client and Edit in one process, and all three work in each frame of the player. So its FPS are lower than a player's (`ordinaryPlay` says so): good for comparing one change with another, not for telling how fast the game is. For that, and for the server alone, use `rbx play -r -p 1 --mode play`, with `crowd(39)` ([live Luau](runtime.md)) for the work of 40 players on the server. A recording holds about half a minute of a large game; `note` says when it was longer.
 
-How the game plays on a weak phone: `rbx play -s -p 1 --mode play`, then `rbx pf use galaxy-a14 -p 1` ([slow computers](performance-profiler.md)).
+How the game plays on a weak phone, its join included: `rbx play -s --pf galaxy-a14` ([slow computers](performance-profiler.md)).
 
 ## Unfocused windows: `held` and `rbx fps`
 
 Studio draws one frame in four in a window nobody focuses. `perf`, recordings, `inp --profile` and chunks that time `RenderStepped` or `Heartbeat` lift that while they measure. A reply with `held` measured such a window all the same: do what it says and take none of its numbers.
 
 - `rbx fps unlock` keeps the full rate also while nothing measures (`-p 1`, `--server`, `--global` for every window now and later). The window must not be minimized. Leave it on when you are done: `rbx fps default` puts Studio's behavior back for everyone who works with it, so only the user asks for that.
+- `rbx fps 60 -p 1` draws no more frames a second than that, as a 60 Hz display or a slow device does, and the scripts that run each frame run as rarely. Any number from 5 to 500. In an ordinary Play the server shares it. It ends with the test, or with `rbx fps default -p 1`.
 
 ## Studio without a window
 
@@ -84,6 +86,7 @@ rbx perf stop -p 1
 ```
 
 - `since` has a line for the frames before, and one for each half second after it (`--step`, `--top` of them): the middle, slow and longest frame, CPU, GPU, draw calls and triangles, with what took longer than before below it. An average over the whole time hides a peak of 0.2 s.
+- With `--a` and `--b`, or `--variant`, it compares them over the event, such as a wave that comes once in 20 s: each run of it belongs to one of them, in turns, and has a recording of its own. Six runs with each are the default, `--every` says how many seconds of each are measured (5). The answer has the FPS of both and their difference, with its noise, or says `no difference shown`.
 - The time begins when the Luau is done, or each time the event fires that it returns. Several times are put together, which tells a peak of the effect from a chance one. `sinceEvent` in `slowestFrames` is the time of each.
 
 ## MicroProfiler captures from a phone or a live server
