@@ -5228,6 +5228,107 @@ mod tests {
         Ok(())
     }
 
+    /// A project gets the guides where an agent reads them or its user wants
+    /// them, and no command adds them to a project that is Rojo's alone.
+    #[test]
+    fn a_project_gets_the_guides_only_where_somebody_reads_them() -> Result<()> {
+        for (guides, adds) in [
+            (Guides::Auto, [false, true]),
+            (Guides::Always, [true, true]),
+            (Guides::Never, [false, false]),
+        ] {
+            assert_eq!([false, true].map(|agent| guides.adds(agent)), adds);
+        }
+        let has_guides = |root: &Path| {
+            let files = ["AGENTS.md", "CLAUDE.md", PROJECT_INSTRUCTIONS_FILE];
+            let places = files.into_iter().chain([PROJECT_GUIDES_DIRECTORY]);
+            places.filter(|name| root.join(name).exists()).count()
+        };
+        for (guides, count) in [(Guides::Always, 4), (Guides::Never, 0)] {
+            let root = crate::tests::support::temp_dir("init-guides");
+            run_init(InitArgs {
+                kind: None,
+                skip_git: false,
+                path: root.clone(),
+                with: Vec::new(),
+                rojo: None,
+                guides,
+                preview: false,
+            })?;
+            assert_eq!(has_guides(&root), count, "{guides:?}");
+            guide_new_project(&root)?;
+            refresh_outdated_agent_instructions(Some(&root.join(PROJECT_FILE_NAME)), false)?;
+            assert_eq!(has_guides(&root), count, "{guides:?} later");
+        }
+        let root = crate::tests::support::temp_dir("rojo-guides");
+        let project = root.join("default.project.json");
+        fs::write(
+            &project,
+            r#"{"name": "a", "tree": {"$className": "DataModel"}}"#,
+        )?;
+        for at in [&project, &root] {
+            refresh_outdated_agent_instructions(Some(at), false)?;
+        }
+        assert_eq!(has_guides(&root), 0);
+        Ok(())
+    }
+
+    /// roblox-ts refuses to compile without these options and without a Rojo
+    /// project that maps its output, Wally without a registry.
+    #[test]
+    fn a_new_project_has_what_roblox_ts_and_wally_ask_for() -> Result<()> {
+        let root = crate::tests::support::temp_dir("init-roblox-ts");
+        let args = InitArgs {
+            kind: None,
+            skip_git: true,
+            path: root.clone(),
+            with: vec![InitFeature::RobloxTs, InitFeature::Wally],
+            rojo: None,
+            guides: Guides::Never,
+            preview: false,
+        };
+        let rojo = new_roblox_ts_project(&args, &root, None)?;
+        let files = init_files(&root, Path::new("src"), &args, rojo.as_deref())?;
+        let files = BTreeMap::from_iter(files);
+        let read = |name: &str| {
+            let text = files.get(&root.join(name));
+            let text = text.with_context(|| format!("{name} is not written"))?;
+            Ok::<_, anyhow::Error>(String::from_utf8(text.clone())?)
+        };
+        let config: Value = serde_json::from_str(&read("tsconfig.json")?)?;
+        let asked = json!({
+            "allowSyntheticDefaultImports": true,
+            "module": "commonjs",
+            "moduleDetection": "force",
+            "moduleResolution": "Node",
+            "noLib": true,
+            "outDir": "out",
+            "rootDir": "src",
+            "strict": true,
+            "target": "ESNext",
+            "typeRoots": ["node_modules/@rbxts"],
+        });
+        for (name, value) in asked.as_object().unwrap() {
+            assert_eq!(&config["compilerOptions"][name], value, "{name}");
+        }
+        let package: Value = serde_json::from_str(&read("package.json")?)?;
+        assert_eq!(package["scripts"]["build"], "rbxtsc");
+        for name in ["@rbxts/compiler-types", "@rbxts/types", "roblox-ts"] {
+            assert!(package["devDependencies"][name].is_string(), "{name}");
+        }
+        assert!(read("default.project.json")?.contains("\"out/"));
+        for name in ["server/main.server", "client/main.client", "shared/module"] {
+            assert!(
+                files.contains_key(&root.join(format!("src/{name}.ts"))),
+                "{name}"
+            );
+        }
+        let wally = read("wally.toml")?;
+        let registry = "registry = \"https://github.com/UpliftGames/wally-index\"";
+        assert!(wally.contains(registry), "{wally}");
+        Ok(())
+    }
+
     #[test]
     fn a_game_made_from_nothing_starts_as_a_new_place() {
         let root = crate::tests::support::temp_dir("new-place");
@@ -5516,6 +5617,14 @@ mod tests {
             )
         );
         assert_eq!(fs::read_to_string(root.join(".gitattributes"))?, own);
+        let ignored = project.join(".gitignore");
+        assert_eq!(fs::read_to_string(&ignored)?, "sourcemap.json\n");
+        // A Rojo project has its own say about its sourcemap.
+        fs::remove_file(&ignored)?;
+        let rojo = r#"{"name": "a", "tree": {"$className": "DataModel"}}"#;
+        fs::write(project.join("default.project.json"), rojo)?;
+        begin()?;
+        assert!(!ignored.exists());
         let config = fs::read_to_string(root.join(".git/config"))?;
         assert!(config.contains("[filter \"renium\"]"), "{config}");
         // What a team says of its stores already stays.

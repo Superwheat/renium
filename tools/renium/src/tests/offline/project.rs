@@ -1671,6 +1671,66 @@ fn a_package_keeps_the_run_context_of_its_scripts() {
     assert!(stands("init.luau") && stands("Work.run-client.luau") && !stands("In"));
 }
 
+/// What a package's own project file maps comes along whole: a model, a text,
+/// data, and the tags and properties it gives.
+#[test]
+fn a_package_comes_with_its_models_texts_and_tags() {
+    let fx = empty_folder("wally-whole");
+    fx.json(&["init", &fx.path("")]).ok();
+    let folder = "Packages/_Index/a_kit@1.0.0/kit";
+    let project = r#"{"name": "kit", "tree": {
+  "$path": "src",
+  "$properties": {"Tags": ["Kit"]},
+  "Model": {"$path": "Kit.rbxm", "$properties": {"Tags": ["Made", "Whole"]}},
+  "License": {"$path": "LICENSE.txt"}
+}}"#;
+    let file = |name: &str| format!("{folder}/{name}");
+    let plain = |name: &str| format!("Packages/_Index/b_plain@1.0.0/plain/{name}");
+    write_files(
+        &fx,
+        &[
+            (
+                "wally.toml",
+                "[package]\nname = \"a/b\"\nversion = \"0.1.0\"\nregistry = \"r\"\nrealm = \"shared\"\n",
+            ),
+            (&file("default.project.json"), project),
+            (&file("LICENSE.txt"), "Free for all\n"),
+            (&file("src/init.luau"), "return 1\n"),
+            (&file("src/Data.json"), r#"{"rounds": 3}"#),
+            (&plain("init.luau"), "return 2\n"),
+        ],
+    );
+    write_model_file(&fx.root.join(file("Kit.rbxm")), &sample_model_dom());
+    fx.json(&["wally", "--project-root", &fx.path(""), "--skip-install"])
+        .ok();
+    let told = |name: &str, props: &str| built_instance(&fx, name, props);
+    assert_eq!(told("License", "Value")["props"]["Value"], "Free for all\n");
+    let data = told("Data", "Source");
+    assert!(data["props"]["Source"].as_str().unwrap().contains("rounds"));
+    assert_eq!(told("kit", "Tags")["props"]["Tags"], json!(["Kit"]));
+    let model = told("Model", "Tags");
+    assert_eq!(model["className"], "Model");
+    assert_eq!(model["props"]["Tags"], json!(["Made", "Whole"]));
+    assert_eq!(told("Base", "Transparency")["props"]["Transparency"], 0.5);
+    assert_eq!(told("plain", "Source")["props"]["Source"], "return 2\n");
+}
+
+/// The sourcemap of every project in the repository stays out of Git.
+#[test]
+fn vci_leaves_the_sourcemaps_of_all_projects_out_of_git() {
+    let fx = Fixture::new("vci-sourcemaps");
+    fx.json(&["vci", "-r", &fx.path("")]).ok();
+    let maps = [
+        "sourcemap.json",
+        "places/lobby/sourcemap.json",
+        "tools/kit/sourcemap.json",
+    ];
+    let args = ["check-ignore"].iter().chain(&maps);
+    let args = args.map(ToString::to_string).collect::<Vec<_>>();
+    let ignored = crate::system::tools::run_git_checked("git", &args, &fx.root).unwrap();
+    assert_eq!(ignored.lines().collect::<Vec<_>>(), maps);
+}
+
 /// Copies of one file give the same id, and Rojo takes both.
 const SAME_IDS: &str = r#"{"className": "Folder", "children": [
   {"name": "Twin", "className": "Part", "id": "twin"},

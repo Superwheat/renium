@@ -6692,6 +6692,37 @@ mod publication_tests {
         assert_eq!(told, [true, false]);
     }
 
+    /// An editor that shows a file is told of its new text, also where the
+    /// whole folder changed places with another one.
+    #[test]
+    fn who_watches_a_file_is_told_when_its_folder_is_replaced() {
+        use notify::Watcher;
+        let mut fixture = Fixture::new();
+        let stage = fixture.stage.take().unwrap();
+        fs::write(stage.project_root.join(SOURCE), "return 'new'\n").unwrap();
+        let root = crate::system::files::canonical_path(&fixture.root).unwrap();
+        let (send, events) = std::sync::mpsc::channel();
+        let mut watcher = notify::recommended_watcher(move |event| drop(send.send(event))).unwrap();
+        let all = notify::RecursiveMode::Recursive;
+        watcher.watch(&root.join("src"), all).unwrap();
+        let swapped = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = swapped.clone();
+        let _hook = hook_publication_steps(move |step| {
+            let folder = Path::new(SOURCE).parent().unwrap();
+            seen.set(seen.get() || *step == PublicationStep::PublishedIn(folder.into()));
+        });
+        stage.publish(&fixture.root, false).unwrap();
+        assert!(swapped.get(), "the folder went as one");
+        let source = root.join(SOURCE);
+        loop {
+            let event = events.recv_timeout(std::time::Duration::from_secs(10));
+            let event = event.expect("the file is told").unwrap();
+            if event.kind.is_modify() && event.paths.contains(&source) {
+                break;
+            }
+        }
+    }
+
     /// What the project maps since and Studio never had is not taken as synced by a
     /// pull that merges what both sides changed.
     #[test]

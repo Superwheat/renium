@@ -98,6 +98,15 @@ test("fresh and already-running Live Sync share startup without repeating pause 
   }
 });
 
+test("Live Sync started by hand asks again in a folder where a project was declined", async () => {
+  for (const silent of [true, false]) {
+    const { flow } = fixture();
+    flow.declinedInitRoots = new Set(["fixture"]);
+    await flow.startLiveSync({ silent });
+    assert.equal(flow.declinedInitRoots.has("fixture"), silent);
+  }
+});
+
 test("Live Sync that found no Studio starts once Studio is open, and asks about a conflict once", async () => {
   const { flow } = fixture();
   let studio = false;

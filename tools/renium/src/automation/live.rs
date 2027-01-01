@@ -6214,6 +6214,39 @@ mod tests {
         assert!(live.control(7).is_none());
     }
 
+    /// A pull beside Live Sync that finds nothing new names the files the
+    /// session wrote just before it.
+    #[test]
+    fn a_pull_after_live_sync_hears_what_that_wrote() {
+        let live = Manager::default();
+        let control = Control::new("root".into(), true, false, PairMode::Reconcile, false);
+        let alias = SessionAlias {
+            key: "place".into(),
+            session_id: 1,
+        };
+        let session = Session {
+            id: 1,
+            control: Arc::new(control),
+            runtime_id: None,
+        };
+        live.sessions.lock_recover().insert("place".into(), session);
+        live.aliases.lock_recover().insert(7, alias);
+        let control = live.control(7).unwrap();
+        let wrote = |ago: u64| {
+            let at = Instant::now().checked_sub(Duration::from_secs(ago));
+            let files = vec![PathBuf::from("src/Workspace/Door.server.luau")];
+            control.status.lock_recover().wrote = at.map(|at| (at, files));
+            live.wrote_lately(7)
+        };
+        assert_eq!(live.wrote_lately(7), None);
+        let told = wrote(3).unwrap();
+        assert!(
+            told.contains("src/Workspace/Door.server.luau 3 s ago"),
+            "{told}"
+        );
+        assert_eq!(wrote(3600), None);
+    }
+
     /// What a push took out of Studio while its file was away is sent again,
     /// also with the text it had before.
     #[test]

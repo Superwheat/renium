@@ -3656,6 +3656,12 @@ fn stage_nested_project(
                 nested.project.root.tags.as_deref(),
             )?;
         }
+        // The tree says more of what a mapped file makes, which is there first.
+        for mount in &nested.project.mounts {
+            let mut mounted = mount.clone();
+            mounted.target = mount.target.with_prefix(target);
+            stage_mount(nested, stage, &mounted)?;
+        }
         for (name, node) in &nested.project.tree {
             let mut child_target = target.to_vec();
             child_target.push(name.clone());
@@ -3668,11 +3674,6 @@ fn stage_nested_project(
                 continue;
             }
             stage_tree_node(nested, stage, &child_target, node)?;
-        }
-        for mount in &nested.project.mounts {
-            let mut mounted = mount.clone();
-            mounted.target = mount.target.with_prefix(target);
-            stage_mount(nested, stage, &mounted)?;
         }
         for adapter in &nested.project.adapters {
             if adapter.direction == AdapterDirection::FromProject {
