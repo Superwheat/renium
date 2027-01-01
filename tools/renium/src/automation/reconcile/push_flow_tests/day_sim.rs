@@ -3277,7 +3277,8 @@ impl Day<'_> {
     /// may stand.
     fn run(&mut self, command: &str) -> Result<String> {
         if command == KNOWN {
-            self.tracker.lock_recover().proves = true;
+            let mut tracker = self.tracker.lock_recover();
+            (tracker.proves, tracker.checkpoint) = (true, true);
             return Ok(String::new());
         }
         if !self.tracker.lock_recover().proves {
@@ -6749,6 +6750,81 @@ fn live_sync_knows_what_the_start_that_sent_edits_read() -> Result<()> {
         let known = usize::from(way == "made anew");
         let compared = super::COMPARED.get();
         assert_eq!(compared, known, "{switches:?}, {way}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_start_that_takes_changes_of_studio_knows_what_it_leaves_there() -> Result<()> {
+    let ways = [false, true].map(|known| [false, true].map(|sends| (known, sends)));
+    for switches in [[true, false], [false, true], [true, true]] {
+        for (known, sends) in ways.into_iter().flatten() {
+            let what = format!("{switches:?}, known {known}, sends {sends}");
+            let fixture = day_fixture()?;
+            let mut day = day_of(
+                &fixture,
+                &[
+                    ("kit", "Kit", "Folder", "root"),
+                    ("code", "Code", "ModuleScript", "kit"),
+                    ("mark", "Mark", "StringValue", "root"),
+                    ("other", "Other", "ModuleScript", "root2"),
+                ],
+            )?;
+            day.run("lon")?;
+            day.run(KNOWN)?;
+            day.tracker.lock_recover().switches = switches;
+            let edit = |day: &Day<'_>, value: &str| {
+                let mut studio = day.studio.borrow_mut();
+                studio.nodes.get_mut("mark").unwrap().value = Some(format!("own {value}"));
+                studio.nodes.get_mut("code").unwrap().source = Some(format!("return '{value}'\n"));
+            };
+            edit(&day, "one");
+            let kit =
+                |tree: &mut Tree| tree.nodes.get_mut("kit").unwrap().parent = Some("root2".into());
+            kit(&mut day.studio.borrow_mut());
+            if sends {
+                for (service, path) in [("ServerStorage", "other"), ("ReplicatedStorage", "mark")] {
+                    day.edit_row(json!({
+                        "op": "set", "service": service, "path": path,
+                        "attributes": {"Mine": "files"},
+                    }))?;
+                }
+            }
+            if !known {
+                day.bridge.verified_full_pushes.lock_recover().clear();
+            }
+            day.run("lon")?;
+            for value in ["one", "two"] {
+                edit(&day, value);
+                // Studio tells what it touched by the instances.
+                day.counter = 1;
+                EXPORTS.set(0);
+                day.run("pl")?;
+                assert_eq!(EXPORTS.get(), 0, "{what}, {value}: read whole services");
+                let text = format!("return '{value}'\n");
+                let has_text = |path: &PathBuf| {
+                    fs::read_to_string(day.root.join(path)).ok() == Some(text.clone())
+                };
+                assert!(day.scripts()?.iter().any(has_text), "{what}, {value}");
+                let (held, mine, _) = row_in_files(&day, "ReplicatedStorage", "Mark")?.unwrap();
+                assert_ne!(held, json!(format!("own {value}")), "{what}, {value}");
+                assert_eq!(
+                    mine,
+                    if sends {
+                        json!({"Mine": "files"})
+                    } else {
+                        json!({})
+                    },
+                    "{what}"
+                );
+                let [files, studio] = day.stand()?;
+                assert_eq!(files, studio, "{what}, {value}");
+            }
+            let studio = day.studio.borrow();
+            let mark = &studio.nodes["mark"];
+            assert_eq!(mark.value.as_deref(), Some("own two"), "{what}");
+            assert_eq!(mark.attributes.contains_key("Mine"), sends, "{what}");
+        }
     }
     Ok(())
 }

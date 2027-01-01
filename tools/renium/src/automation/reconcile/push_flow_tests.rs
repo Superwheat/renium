@@ -464,7 +464,12 @@ fn tracker_reply(tracker: &Tracker, params: &Value, runtime: &str) -> Value {
         reply["keptForPull"] = json!(true);
     }
     if tracker.checkpoint {
-        let generations = unmoved();
+        let mut generations = unmoved();
+        for (at, sides) in tracker.studio.windows(2).enumerate() {
+            for service in sides[0].services_unlike(&sides[1]) {
+                generations.insert(service.to_string(), json!(at + 1));
+            }
+        }
         reply["trackedServices"] = json!(generations.len());
         reply["dirtyServices"] = json!(tracker.dirty);
         reply["fullSyncServices"] = json!([]);
