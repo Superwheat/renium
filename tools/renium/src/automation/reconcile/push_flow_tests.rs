@@ -9375,3 +9375,27 @@ fn a_pull_leaves_new_scripts_where_studio_has_folders() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn a_deleted_library_is_not_made_again() -> Result<()> {
+    let held = ["One/init", "One/Data", "Two/init", "Two/Data"];
+    let held = held.map(|script| (script, "ModuleScript", None));
+    for edited in [false, true] {
+        let pair = RojoPair::new(RojoPair::SHAPES[0])?;
+        for name in ["One", "Two"] {
+            let library = pair.file(name);
+            fs::create_dir_all(library.join("lib"))?;
+            let project = json!({ "name": name, "tree": { "$path": "lib" } });
+            fs::write(library.join("default.project.json"), project.to_string())?;
+            fs::write(library.join("lib/init.luau"), "return 1")?;
+            fs::write(library.join("lib/Data.json"), "1")?;
+        }
+        pair.push([&[], &held], false)?;
+        for name in ["One", "Two"] {
+            fs::remove_dir_all(pair.file(name))?;
+        }
+        let (sent, _) = pair.push([&held, &held], edited)?;
+        assert_eq!(sent, ["deleteInstances Data"; 2], "{edited}");
+    }
+    Ok(())
+}
