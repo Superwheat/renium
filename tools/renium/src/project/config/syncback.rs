@@ -941,6 +941,13 @@ fn files_alike(path: &Path, one: &[u8], other: &[u8]) -> Result<bool> {
 }
 
 impl ReversePlan {
+    /// Whether the last sync had no file at `path`.
+    fn is_new(&self, path: &Path) -> bool {
+        (self.synced.as_ref()).is_some_and(|(root, hashes)| {
+            (path.strip_prefix(root)).is_ok_and(|path| !hashes.contains_key(path))
+        })
+    }
+
     /// Whether the script at `path` was there at the last sync and is gone,
     /// without another one that took its name with another ending.
     fn is_gone(&self, path: &Path) -> bool {
@@ -3272,8 +3279,13 @@ fn plan_reverse_owner(
     }
     if destination.is_file() || path_extension_is(destination, &["lua", "luau"]) {
         let source = (document.instances.first())
-            .and_then(|instance| projected_sources.get(&instance.settings_id))
-            .context("Projected script owner has no source")?;
+            .and_then(|instance| projected_sources.get(&instance.settings_id));
+        if source.is_none() && plan.is_new(destination) {
+            // Studio has no script yet where this one goes.
+            plan.removals.insert(destination.clone());
+            return Ok(());
+        }
+        let source = source.context("Projected script owner has no source")?;
         return plan.write(destination.clone(), source.text.as_bytes().to_vec());
     }
     let naming = Arc::new(ProjectScriptNaming {

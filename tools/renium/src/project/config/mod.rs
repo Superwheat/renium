@@ -2123,7 +2123,7 @@ pub(crate) fn is_default_project(name: &OsStr) -> bool {
     DEFAULT_PROJECTS.iter().any(|project| name == *project)
 }
 
-fn default_projects_of(folder: &Path) -> impl Iterator<Item = PathBuf> {
+pub(crate) fn default_projects_of(folder: &Path) -> impl Iterator<Item = PathBuf> {
     DEFAULT_PROJECTS.iter().map(|name| folder.join(name))
 }
 
