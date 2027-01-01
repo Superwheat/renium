@@ -113,7 +113,7 @@ impl Drop for Lock {
 
 /// The answer to a request, which follows no more than `redirects` redirects.
 fn answer(url: &str, redirects: u32) -> Result<ureq::Response> {
-    let agent = ureq::AgentBuilder::new()
+    let agent = crate::system::tools::web()
         .redirects(redirects)
         .timeout_connect(Duration::from_secs(5))
         .timeout_read(Duration::from_secs(10))
@@ -367,6 +367,7 @@ fn latest(held: &mut Option<SignedUpdateManifest>, with_manifest: bool) -> Resul
 #[cfg(test)]
 mod reservation_tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn latest_release_is_read_from_the_redirect_to_its_tag() {
@@ -374,6 +375,97 @@ mod reservation_tests {
         assert_eq!(tagged_version(page).as_deref(), Some("0.6.15"));
         assert_eq!(tagged_version("https://github.com/login"), None);
         assert_eq!(tagged_version("https://x/releases/tag/vnext"), None);
+    }
+
+    #[test]
+    fn a_check_tells_the_newest_release_and_never_an_old_answer() {
+        use crate::tests::support::{runs_for_a_new_user, signing_key};
+        use crate::tests::web::{Answer, Web};
+        use ed25519_dalek::Signer as _;
+        use std::sync::{Arc, Mutex};
+        if !runs_for_a_new_user(concat!(
+            "app::update::check::reservation_tests::",
+            "a_check_tells_the_newest_release_and_never_an_old_answer"
+        )) {
+            return;
+        }
+        let running = crate::app::build::VERSION;
+        let manifest = |version: &str| {
+            let payload = super::super::UpdatePayload {
+                schema_version: 1,
+                version: version.into(),
+                components: Default::default(),
+            };
+            let signature = signing_key().sign(&serde_json::to_vec(&payload).unwrap());
+            json!({ "payload": payload, "signature": base64::encode(signature.to_bytes()) })
+        };
+        // The release GitHub names, and the version and signature of its file.
+        let github = Arc::new(Mutex::new((running, manifest(running))));
+        let says = Arc::clone(&github);
+        let web = Web::saying(move |asked| {
+            let (latest, manifest) = &*says.lock().unwrap();
+            if asked.address == "github.com/Superwheat/renium/releases/latest" {
+                let tag = format!("https://github.com/Superwheat/renium/releases/tag/v{latest}");
+                let status = if latest.is_empty() { 503 } else { 302 };
+                return Some(Answer::from((status, json!({}))).with("Location", &tag));
+            }
+            let file = format!(
+                "github.com/Superwheat/renium/releases/download/v{latest}/update-manifest.json"
+            );
+            (asked.address == file).then(|| manifest.clone().into())
+        });
+        // As if the last look were so long ago.
+        let age = || {
+            let mut cache = read_cache().unwrap();
+            cache.checked_at_unix_ms -= CACHE_INTERVAL_MS;
+            write_cache(&cache).unwrap();
+        };
+        let told = || {
+            (
+                crate::app::update::cached_available_update(),
+                crate::app::update::take_mcp_update_notice(),
+            )
+        };
+
+        assert_eq!(latest_version().unwrap(), running);
+        assert_eq!(told(), (None, None), "nobody is told of what they have");
+        assert_eq!(latest_version().unwrap(), running);
+        assert_eq!(web.lines().len(), 1, "one look for five minutes");
+
+        *github.lock().unwrap() = ("99.0.0", manifest("99.0.0"));
+        age();
+        assert_eq!(cached_latest_version(), (Some(running.into()), false));
+        assert_eq!(latest_version().unwrap(), "99.0.0");
+        assert_eq!(web.asked().len(), 2, "a newer one comes with its manifest");
+        let (newer, notice) = told();
+        assert_eq!(newer.as_deref(), Some("99.0.0"));
+        let notice = notice.unwrap();
+        for part in ["99.0.0 is available", running, "no Play session"] {
+            assert!(notice.contains(part), "{notice}");
+        }
+        assert_eq!(told().1, None, "one notice an hour");
+
+        age();
+        assert_eq!(told(), (None, None), "an old answer is not told");
+        *github.lock().unwrap() = ("", json!({}));
+        assert!(latest_version().is_err());
+        assert_eq!(cached_latest_version(), (None, true));
+        let again = latest_version().unwrap_err().to_string();
+        assert!(again.contains("HTTP 503"), "{again}");
+
+        // Neither another release's manifest nor one that somebody changed.
+        let mut changed = manifest("99.0.1");
+        changed["payload"]["version"] = json!("99.0.2");
+        for (wrong, said) in [
+            (manifest("99.0.0"), "names version 99.0.0"),
+            (changed, "signature verification failed"),
+        ] {
+            age();
+            *github.lock().unwrap() = ("99.0.2", wrong);
+            let error = latest_version().unwrap_err().to_string();
+            assert!(error.contains(said), "{error}");
+        }
+        assert_eq!(told(), (None, None));
     }
 
     #[test]

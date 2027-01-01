@@ -225,6 +225,51 @@ mod tests {
         assert!(place_matches(&place("Race 1/4 Mile"), "race"));
     }
 
+    #[test]
+    fn a_path_is_the_same_place_however_it_is_written() {
+        let folder = crate::tests::support::temp_dir("place written");
+        std::fs::create_dir(folder.join("another folder")).unwrap();
+        let place = folder.join("A place of ours.rbxl");
+        std::fs::write(&place, "").unwrap();
+        let here = std::env::current_dir().unwrap().join("Nowhere.rbxl");
+        let cases = [
+            (
+                folder.join("./another folder/../A place of ours.rbxl"),
+                &place,
+            ),
+            (PathBuf::from("./Nowhere.rbxl"), &here),
+            (PathBuf::from("src/../Nowhere.rbxl"), &here),
+            #[cfg(windows)]
+            (short_form(&folder).join("A place of ours.rbxl"), &place),
+        ];
+        for (written, meant) in cases {
+            let open = StudioReopenTarget {
+                file: Some(meant.clone()),
+                game_id: None,
+                place_id: None,
+            };
+            let written = written.to_str().unwrap();
+            assert_eq!(Path::new(&resolved_place_selector(written)), meant);
+            assert!(names(written, &open), "{written}");
+        }
+        for stays in ["A place of ours.rbxl", "Race 1/4 Mile", "10:20"] {
+            assert_eq!(resolved_place_selector(stays), stays);
+        }
+    }
+
+    #[cfg(windows)]
+    fn short_form(path: &Path) -> PathBuf {
+        use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+        let wide = path.as_os_str().encode_wide().chain([0]);
+        let wide = wide.collect::<Vec<_>>();
+        let mut short = vec![0; 1024];
+        // SAFETY: both buffers are open for the lengths that go with them.
+        let length =
+            unsafe { GetShortPathNameW(wide.as_ptr(), short.as_mut_ptr(), short.len() as u32) };
+        std::ffi::OsString::from_wide(&short[..length as usize]).into()
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn a_link_names_the_place_it_leads_to() {

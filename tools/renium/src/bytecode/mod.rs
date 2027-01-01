@@ -65,7 +65,7 @@ use crate::cloud::assets::named::{Assets, note_settled};
 use crate::editor::document::is_protected_engine_container;
 use crate::editor::paths::{
     FileMove, ServiceScripts, StorePaths, StoreScripts, build_editor_instance_paths,
-    build_editor_source_paths_by_index, infer_source_script, name_without_file_ending,
+    build_editor_source_paths_by_index, in_other_form, is_folder_form, name_without_file_ending,
     script_file_names,
 };
 use crate::editor::sync::is_lua_source_class;
@@ -5451,6 +5451,8 @@ pub(crate) fn preserve_source_path_extension(from: &Path, to: &mut PathBuf) {
 pub(crate) struct SourcePathsBefore {
     pub(super) files: HashMap<String, PathBuf>,
     pub(super) folders: HashMap<String, PathBuf>,
+    /// Those that held others.
+    holders: HashSet<String>,
     described: described::DescribedMoves,
 }
 
@@ -5470,6 +5472,12 @@ impl SourcePathsBefore {
                     let id = document.instances[index].settings_id.clone();
                     (id, folder.to_path_buf())
                 })
+                .collect(),
+            holders: (document.instances.iter())
+                .zip(holding(document))
+                .zip(paths)
+                .filter(|((_, holds), path)| *holds && path.is_some())
+                .map(|((instance, _), _)| instance.settings_id.clone())
                 .collect(),
             described: described::DescribedMoves::default(),
         }
@@ -5568,6 +5576,15 @@ impl SourcePathsBefore {
     }
 }
 
+/// Which instances have children.
+fn holding(document: &SettingsBytecode) -> Vec<bool> {
+    let mut holds = vec![false; document.instances.len()];
+    for parent in (document.instances.iter()).filter_map(|instance| instance.parent_index) {
+        holds[parent] = true;
+    }
+    holds
+}
+
 /// The folder of each instance below the service that holds scripts, by the
 /// `paths` of those.
 pub(crate) fn source_folders_by_index<'a>(
@@ -5575,27 +5592,11 @@ pub(crate) fn source_folders_by_index<'a>(
     paths: &'a [Option<PathBuf>],
 ) -> HashMap<usize, &'a Path> {
     let instances = &document.instances;
-    let mut holds = vec![false; instances.len()];
-    for parent in instances
-        .iter()
-        .filter_map(|instance| instance.parent_index)
-    {
-        holds[parent] = true;
-    }
-    // A script that holds nothing may have a folder too.
-    let has_folder = |path: &Path| {
-        let file = path.file_name().and_then(|file| file.to_str());
-        file.filter(|file| file.starts_with("init"))
-            .zip(path.parent())
-            .is_some_and(|(file, folder)| {
-                let naming = config::cached_script_naming(folder);
-                infer_source_script(file, &naming).is_some_and(|(_, name, _)| name.is_none())
-            })
-    };
+    let holds = holding(document);
     let mut folders = HashMap::new();
     for (index, path) in paths.iter().enumerate() {
         let mut folder = path.as_deref().and_then(Path::parent);
-        let mut at = if holds[index] || path.as_deref().is_some_and(has_folder) {
+        let mut at = if holds[index] || path.as_deref().is_some_and(is_folder_form) {
             Some(index)
         } else {
             instances[index].parent_index
@@ -5664,11 +5665,31 @@ pub(super) fn collect_source_path_updates(
     let _span = crate::app::profile::span("script moves planned");
     let mut after = build_editor_source_paths_by_index(after_document, service, service_dir);
     keep_files_of_twins(before, after_document, &mut after);
-    for (instance, to) in after_document.instances.iter().zip(&mut after) {
+    let holds = holding(after_document);
+    for (index, (instance, to)) in after_document.instances.iter().zip(&mut after).enumerate() {
         if let Some(to) = to
             && let Some(from) = before.files.get(&instance.settings_id)
         {
             preserve_source_path_extension(from, to);
+            // One that held nothing before either keeps the folder it has, and
+            // one that no longer holds anything gives up its own.
+            let held = before.holders.contains(&instance.settings_id);
+            if holds[index] || from == to && !held {
+                continue;
+            }
+            let keeps = || {
+                to.parent()
+                    .is_some_and(|folder| config::cached_script_naming(folder).keeps_folders)
+            };
+            let in_folder = match held {
+                true => is_folder_form(to) && keeps(),
+                false => is_folder_form(from) && !to.is_file(),
+            };
+            if in_folder != is_folder_form(to)
+                && let Some(other) = in_other_form(to, &instance.class_name, &instance.properties)
+            {
+                *to = other;
+            }
         }
     }
     collect_source_path_move_pairs(
@@ -6672,6 +6693,31 @@ pub(super) fn acquire_settings_file_lock(settings_file: &Path) -> Result<Setting
 #[cfg(test)]
 mod case_move_tests {
     use super::*;
+
+    #[test]
+    fn a_store_waits_for_whoever_holds_it_and_not_for_a_lock_left_behind() {
+        let root = crate::tests::support::project_dir("left-lock");
+        for store in [
+            root.join("instances/Workspace.renium"),
+            root.join("x.renium"),
+        ] {
+            let left = settings_lock_path(&store);
+            fs::create_dir_all(left.parent().unwrap()).unwrap();
+            fs::write(&left, "4242\n").unwrap();
+            let held = acquire_settings_file_lock(&store).unwrap();
+            let (got, next) = std::sync::mpsc::channel();
+            let waits = std::thread::spawn(move || {
+                let lock = acquire_settings_file_lock(&store).unwrap();
+                got.send(()).unwrap();
+                drop(lock);
+            });
+            let early = next.recv_timeout(std::time::Duration::from_millis(200));
+            assert!(early.is_err(), "two held {}", left.display());
+            drop(held);
+            waits.join().unwrap();
+            next.recv().unwrap();
+        }
+    }
 
     /// A case-only move put back gives its file the bytes it held even where
     /// the rename back fails, and says that it failed. Only Windows lets a

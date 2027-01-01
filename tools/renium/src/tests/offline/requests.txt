@@ -143,6 +143,7 @@ perf assets -p 1
   performance-monitor {"action":"assets","player":"1","server":false,"top":10}
 perf network -p 1
   luau {"code":"local TOP = 10 local SECONDS = 5 -- Which remotes and which changes replicate, c","player":"1","timeout":15.0}
+  luau {"code":"local TOP = 10 local SECONDS = 5 -- Which remotes and which changes replicate, c","server":true,"timeout":15.0}
 pf ls
   performance-profile {"action":"list"}
 pf show
@@ -151,16 +152,17 @@ pf use 4x -p 2
   network-simulation {"action":"set","player":"2","values":{"slower":4.0}}
 pf off -p 2
   network-simulation {"action":"set","player":"2","values":{"slower":1.0}}
-audio status --pid 4242
-  ! PID 4242 is not Roblox Studio
+audio status --pid SELF
+  ! PID SELF is not Roblox Studio
 audio mute -p 1
   studio-audio {"action":"mute","player":"1"}
-fps status --pid 4242
-  ! PID 4242 is not Roblox Studio
+fps status --pid SELF
+  ! PID SELF is not Roblox Studio
 fps unlock --server
   studio-fps {"action":"unlock","server":true}
 as sword --type Decal -l 3 --creator Roblox --cursor abc --details
-  roblox ["GET","https://apis.roblox.com/toolbox-service/v2/assets:search?searchCategoryType=Decal&query=sword&maxPageSize=3&pageToken=abc&userId=1",{}]
+  web ["POST","users.roblox.com/v1/usernames/users",{"body":{"excludeBannedUsers":false,"usernames":["Roblox"]}}]
+  web ["GET","apis.roblox.com/toolbox-service/v2/assets:search?searchCategoryType=Decal&query=sword&maxPageSize=3&pageToken=abc&userId=1",{}]
 ai 903 --parent Workspace.Trees --name Palm --type Model
   asset-insert {"assetId":903,"assetType":"Model","name":"Palm","parentPath":"Workspace.Trees"}
 gm 'a cabin' --size 24,16,20 --name Cabin --parent Workspace --max-triangles 4000 --generate-textures false --unanchored
@@ -380,9 +382,9 @@ publish --dry-run
   live-status {"compact":true,"filesOnly":true,"manageFiles":true}
   place-publish {"allowPending":false,"dryRun":true}
 oc analytics metrics --field metric=DailyActiveUsers --field granularity=OneDay --compact --nonzero --summary --anonymous --universe 1 --place-id 2
-  roblox ["POST","https://apis.roblox.com/analytics-query-api/v1/universes/1/metrics",{"body":{"granularity":"OneDay","metric":"DailyActiveUsers"}}]
+  web ["POST","apis.roblox.com/analytics-query-api/v1/universes/1/metrics",{"body":{"granularity":"OneDay","metric":"DailyActiveUsers"}}]
 oc universe migrate 2 --preview --anonymous --universe 1 --place-id 2
-  roblox ["GET","https://apis.roblox.com/server-management/v1/universes/1/restarts:forecast",{}]
+  web ["GET","apis.roblox.com/server-management/v1/universes/1/restarts:forecast",{}]
 ip ROOT/add --destination src/ReplicatedStorage/Shared --push
   push (approved) {"allowProtectedWrites":true,"changedPaths":["<root>/src/ReplicatedStorage/Shared/Added.luau"],"deferToLiveSync":false,"destructive":false,"disableServiceReader":false,"exactTargetIds":false,"overridePackages":false,"replaceStudio":false,"reviewReport":true,"slowImport":false,"srcDir":"src","upsertInstancesOnly":false,"verify":false,"verifySources":false,"yes":true}
 publish --open-cloud --dry-run --wait-live 3
@@ -398,89 +400,94 @@ mv Workspace.Spawner ServerScriptService --push
 rn Workspace.Cafe Bar --push
   ! Workspace.Cafe is not in Workspace. `rbx pl -s Workspace` pulls what only Studio has
 oc data entries Coins -l 30 --filter 'id.startsWith("g")' --scope vip --cursor abc --all --anonymous --universe 1 --place-id 2
-  roblox ["GET","https://apis.roblox.com/cloud/v2/universes/1/data-stores/Coins/scopes/vip/entries?filter=id.startsWith%28%22g%22%29&maxPageSize=30&pageToken=abc",{}]
+  web ["GET","apis.roblox.com/cloud/v2/universes/1/data-stores/Coins/scopes/vip/entries?filter=id.startsWith%28%22g%22%29&maxPageSize=30&pageToken=abc",{}]
 oc data stores --pages 2 --anonymous --universe 1 --place-id 2
-  roblox ["GET","https://apis.roblox.com/cloud/v2/universes/1/data-stores?maxPageSize=100",{}]
+  web ["GET","apis.roblox.com/cloud/v2/universes/1/data-stores?maxPageSize=100",{}]
 oc data get Coins 5 --select a.b --raw --anonymous --universe 1 --place-id 2
+  web ["GET","apis.roblox.com/cloud/v2/universes/1/data-stores/Coins/entries/5",{}]
 oc data get Coins 5 6 --sum '*' --group-by 1,2 --anonymous --universe 1 --place-id 2
+  web ["GET","apis.roblox.com/cloud/v2/universes/1/data-stores/Coins/entries/5",{}]
+  web ["GET","apis.roblox.com/cloud/v2/universes/1/data-stores/Coins/entries/6",{}]
 oc data update Coins 5 {"a":1} --if-match e1 --query validateOnly=true --anonymous --universe 1 --place-id 2
-  roblox ["PATCH","https://apis.roblox.com/cloud/v2/universes/1/data-stores/Coins/entries/5?validateOnly=true",{"body":{"value":{"a":1}},"ifMatch":"e1"}]
+  web ["PATCH","apis.roblox.com/cloud/v2/universes/1/data-stores/Coins/entries/5?validateOnly=true",{"If-Match":"e1","body":{"value":{"a":1}}}]
 oc data create Coins 5 7 -o ROOT/answer.json --anonymous --universe 1 --place-id 2
-  roblox ["POST","https://apis.roblox.com/cloud/v2/universes/1/data-stores/Coins/entries?id=5",{"body":{"value":7}}]
+  web ["POST","apis.roblox.com/cloud/v2/universes/1/data-stores/Coins/entries?id=5",{"body":{"value":7}}]
 oc ordered create Top 5 10 --anonymous --universe 1 --place-id 2
-  roblox ["POST","https://apis.roblox.com/cloud/v2/universes/1/ordered-data-stores/Top/scopes/global/entries?id=5",{"body":{"value":10}}]
+  web ["POST","apis.roblox.com/cloud/v2/universes/1/ordered-data-stores/Top/scopes/global/entries?id=5",{"body":{"value":10}}]
 oc memory queue-add Jobs {"a":1} --anonymous --universe 1 --place-id 2
-  roblox ["POST","https://apis.roblox.com/cloud/v2/universes/1/memory-store/queues/Jobs/items",{"body":{"data":{"a":1}}}]
+  web ["POST","apis.roblox.com/cloud/v2/universes/1/memory-store/queues/Jobs/items",{"body":{"data":{"a":1}}}]
 oc secret list --anonymous --universe 1 --place-id 2
-  roblox ["GET","https://apis.roblox.com/cloud/v2/universes/1/secrets?limit=100",{}]
+  web ["GET","apis.roblox.com/cloud/v2/universes/1/secrets?limit=100",{}]
 oc notification send 156 msg-1 --anonymous --universe 1 --place-id 2
-  roblox ["POST","https://apis.roblox.com/cloud/v2/users/156/notifications",{"body":{"payload":{"messageId":"msg-1"},"source":{"universe":"universes/1"}}}]
+  web ["POST","apis.roblox.com/cloud/v2/users/156/notifications",{"body":{"payload":{"messageId":"msg-1"},"source":{"universe":"universes/1"}}}]
 oc advertising universes --anonymous --universe 1 --place-id 2
-  roblox ["GET","https://apis.roblox.com/ads-management/v1/advertisable-universes",{}]
+  web ["GET","apis.roblox.com/ads-management/v1/advertisable-universes",{}]
 oc avatar thumbnail 156 --wait --wait-timeout 1 --anonymous --universe 1 --place-id 2
-  roblox ["GET","https://apis.roblox.com/cloud/v2/users/156:generateThumbnail",{}]
+  web ["GET","apis.roblox.com/cloud/v2/users/156:generateThumbnail",{}]
 oc badge create --form name=Won --file files=ROOT/icon.png --content-type image/png --anonymous --universe 1 --place-id 2
-  roblox ["POST","https://apis.roblox.com/legacy-badges/v1/universes/1/badges",{"contentType":"image/png","files":{"files":"<root>/icon.png"},"form":{"name":"Won"}}]
+  web ["POST","apis.roblox.com/legacy-badges/v1/universes/1/badges",{"form":[["name","","Won"],["files","image/png","icon.png"]]}]
 oc experiment get exp-1 --anonymous --universe 1 --place-id 2
-  roblox ["GET","https://apis.roblox.com/creator-configs-public-api/v1/experimentation/universes/1/experiments/exp-1",{}]
+  web ["GET","apis.roblox.com/creator-configs-public-api/v1/experimentation/universes/1/experiments/exp-1",{}]
 oc event list --anonymous --universe 1 --place-id 2
-  roblox ["GET","https://apis.roblox.com/virtual-events/v3/universes/1/game-events",{}]
+  web ["GET","apis.roblox.com/virtual-events/v3/universes/1/game-events",{}]
 oc ai speech Hello --anonymous --universe 1 --place-id 2
-  roblox ["POST","https://apis.roblox.com/cloud/v2/universes/1:generateSpeechAsset",{"body":{"text":"Hello"}}]
+  web ["POST","apis.roblox.com/cloud/v2/universes/1:generateSpeechAsset",{"body":{"text":"Hello"}}]
 oc matchmaking status --anonymous --universe 1 --place-id 2
-  roblox ["GET","https://apis.roblox.com/matchmaking-api/v1/client-status",{}]
+  web ["GET","apis.roblox.com/matchmaking-api/v1/client-status",{}]
 oc thumbnail list --anonymous --universe 1 --place-id 2
-  roblox ["GET","https://apis.roblox.com/thumbnail-personalization-api/v1/universes/1/thumbnails?limit=100",{}]
+  web ["GET","apis.roblox.com/thumbnail-personalization-api/v1/universes/1/thumbnails?limit=100",{}]
 oc user get 156 --anonymous --universe 1 --place-id 2
-  roblox ["GET","https://apis.roblox.com/cloud/v2/users/156",{}]
+  web ["GET","apis.roblox.com/cloud/v2/users/156",{}]
 oc group get 7 --anonymous --universe 1 --place-id 2
-  roblox ["GET","https://apis.roblox.com/cloud/v2/groups/7",{}]
+  web ["GET","apis.roblox.com/cloud/v2/groups/7",{}]
 oc localization badge-icons 9 --anonymous --universe 1 --place-id 2
-  roblox ["GET","https://apis.roblox.com/legacy-game-internationalization/v1/badges/9/icons",{}]
+  web ["GET","apis.roblox.com/legacy-game-internationalization/v1/badges/9/icons",{}]
 oc interaction follow 156 1 --anonymous --universe 1 --place-id 2
-  roblox ["POST","https://apis.roblox.com/legacy-followings/v1/users/156/universes/1",{}]
+  web ["POST","apis.roblox.com/legacy-followings/v1/users/156/universes/1",{"body":{}}]
 oc team list 1 --anonymous --universe 1 --place-id 2
-  roblox ["GET","https://apis.roblox.com/legacy-develop/v1/universes/multiget/teamcreate?ids=1",{}]
+  web ["GET","apis.roblox.com/legacy-develop/v1/universes/multiget/teamcreate?ids=1",{}]
 oc asset deliver 42 --anonymous --universe 1 --place-id 2
-  roblox ["GET","https://apis.roblox.com/asset-delivery-api/v1/assetId/42",{}]
+  web ["GET","apis.roblox.com/asset-delivery-api/v1/assetId/42",{}]
 oc creator-store get 42 --anonymous --universe 1 --place-id 2
-  roblox ["GET","https://apis.roblox.com/cloud/v2/creator-store-products/42",{}]
+  web ["GET","apis.roblox.com/cloud/v2/creator-store-products/42",{}]
 oc config get InExperienceConfig --anonymous --universe 1 --place-id 2
-  roblox ["GET","https://apis.roblox.com/creator-configs-public-api/v1/configs/universes/1/repositories/InExperienceConfig",{}]
+  web ["GET","apis.roblox.com/creator-configs-public-api/v1/configs/universes/1/repositories/InExperienceConfig",{}]
 oc luau run 'return 1' --anonymous --universe 1 --place-id 2
-  roblox ["POST","https://apis.roblox.com/cloud/v2/universes/1/places/2/luau-execution-session-tasks",{"body":{"script":"return 1"}}]
+  web ["POST","apis.roblox.com/cloud/v2/universes/1/places/2/luau-execution-session-tasks",{"body":{"script":"return 1"}}]
 oc pass list --anonymous --universe 1 --place-id 2
-  roblox ["GET","https://apis.roblox.com/game-passes/v1/universes/1/game-passes/creator",{}]
+  web ["GET","apis.roblox.com/game-passes/v1/universes/1/game-passes/creator",{}]
 oc universe --anonymous --universe 1 --place-id 2
-  roblox ["GET","https://apis.roblox.com/cloud/v2/universes/1",{}]
+  web ["GET","apis.roblox.com/cloud/v2/universes/1",{}]
+  web ["GET","games.roblox.com/v1/games?universeIds=1",{}]
+  web ["GET","games.roblox.com/v1/games/votes?universeIds=1",{}]
 oc place --anonymous --universe 1 --place-id 2
-  roblox ["GET","https://apis.roblox.com/cloud/v2/universes/1/places/2",{}]
+  web ["GET","apis.roblox.com/cloud/v2/universes/1/places/2",{}]
 oc restriction list --anonymous --universe 1 --place-id 2
-  roblox ["GET","https://apis.roblox.com/cloud/v2/universes/1/user-restrictions",{}]
+  web ["GET","apis.roblox.com/cloud/v2/universes/1/user-restrictions",{}]
 oc product create Sword --price 10 --description Sharp --image ROOT/icon.png --for-sale --regional-pricing --managed-pricing --anonymous --universe 1 --place-id 2
-  roblox ["POST","https://apis.roblox.com/developer-products/v2/universes/1/developer-products",{"files":{"imageFile":"<root>/icon.png"},"form":{"description":"Sharp","isForSale":true,"isManagedPricingEnabled":true,"isRegionalPricingEnabled":true,"name":"Sword","price":10}}]
+  web ["POST","apis.roblox.com/developer-products/v2/universes/1/developer-products",{"form":[["description","","Sharp"],["isForSale","","true"],["isManagedPricingEnabled","","true"],["isRegionalPricingEnabled","","true"],["name","","Sword"],["price","","10"],["imageFile","image/png","icon.png"]]}]
 oc product update 8 --name Blade --store-page=false --for-sale=false --anonymous --universe 1 --place-id 2
-  roblox ["PATCH","https://apis.roblox.com/developer-products/v2/universes/1/developer-products/8",{"form":{"isForSale":false,"name":"Blade","storePageEnabled":false}}]
-  roblox ["GET","https://apis.roblox.com/developer-products/v2/universes/1/developer-products/8/creator",{}]
+  web ["PATCH","apis.roblox.com/developer-products/v2/universes/1/developer-products/8",{"form":[["isForSale","","false"],["name","","Blade"],["storePageEnabled","","false"]]}]
+  web ["GET","apis.roblox.com/developer-products/v2/universes/1/developer-products/8/creator",{}]
 oc server list --active --anonymous --universe 1 --place-id 2
-  roblox ["GET","https://apis.roblox.com/server-management/v1/universes/1/places/2/versions/-/game-servers?MaxPageSize=100",{}]
+  web ["GET","apis.roblox.com/server-management/v1/universes/1/places/2/versions/-/game-servers?MaxPageSize=100",{}]
 oc server logs 3 --active --grep boom --severity error,warning --anonymous --universe 1 --place-id 2
-  roblox ["GET","https://apis.roblox.com/server-management/v1/universes/1/places/2/versions/3/game-servers?Filter=status+%3D%3D+%22active%22&MaxPageSize=100",{}]
+  web ["GET","apis.roblox.com/server-management/v1/universes/1/places/2/versions/3/game-servers?Filter=status+%3D%3D+%22active%22&MaxPageSize=100",{}]
 oc server forecast --anonymous --universe 1 --place-id 2
-  roblox ["GET","https://apis.roblox.com/server-management/v1/universes/1/restarts:forecast",{}]
+  web ["GET","apis.roblox.com/server-management/v1/universes/1/restarts:forecast",{}]
 oc request post /cloud/v2/users/{id}/x --param id=5 --query a=b --field c.d=1 --header x-a=b --if-none-match e2 --anonymous --universe 1 --place-id 2
-  roblox ["POST","https://apis.roblox.com/cloud/v2/users/5/x?a=b",{"body":{"c.d":1},"headers":{"x-a":"b"},"ifNoneMatch":"e2"}]
+  web ["POST","apis.roblox.com/cloud/v2/users/5/x?a=b",{"If-None-Match":"e2","body":{"c.d":1},"x-a":"b"}]
 oc request post /x --json-part j={"a":1} --form f=g --file h=ROOT/icon.png --anonymous --universe 1 --place-id 2
-  roblox ["POST","https://apis.roblox.com/x",{"files":{"h":"<root>/icon.png"},"form":{"f":"g"},"jsonParts":{"j":{"a":1}}}]
+  web ["POST","apis.roblox.com/x",{"form":[["f","","g"],["j","application/json","{\"a\":1}"],["h","image/png","icon.png"]]}]
 oc request post /x --url-field u=v --anonymous --universe 1 --place-id 2
-  roblox ["POST","https://apis.roblox.com/x",{"urlEncoded":{"u":"v"}}]
+  web ["POST","apis.roblox.com/x",{"application/x-www-form-urlencoded":"u=v"}]
 oc request post /x --body-file ROOT/icon.png --content-type image/png --anonymous --universe 1 --place-id 2
-  roblox ["POST","https://apis.roblox.com/x",{"contentType":"image/png","rawFile":"<root>/icon.png"}]
+  web ["POST","apis.roblox.com/x",{"image/png":"8 bytes"}]
 oc request post /x --json ROOT/body.json --anonymous --universe 1 --place-id 2
-  roblox ["POST","https://apis.roblox.com/x",{"body":{"a":1}}]
+  web ["POST","apis.roblox.com/x",{"body":{"a":1}}]
 oc batch --json ROOT/batch.json --anonymous --universe 1 --place-id 2
-  roblox ["GET","https://apis.roblox.com/cloud/v2/users/1",{}]
-  roblox ["DELETE","https://apis.roblox.com/y",{}]
+  web ["GET","apis.roblox.com/cloud/v2/users/1",{}]
+  web ["DELETE","apis.roblox.com/y",{}]
 oc image-upload ROOT/icon.png --user 5 --name Icon --description Nice --wait-seconds 1 --anonymous --universe 1 --place-id 2
   ! Image upload requires API key or OAuth authentication
 oc image-upload ROOT/icon.png --group 7 --anonymous --universe 1 --place-id 2
@@ -494,7 +501,7 @@ oc secret list --key-env RENIUM_TEST_UNSET --universe 1
 oc secret list --oauth-env RENIUM_TEST_UNSET --universe 1
   ! RENIUM_TEST_UNSET is not set in this process environment
 as --shot ROOT/found.png "sword"
-  roblox ["GET","https://apis.roblox.com/toolbox-service/v2/assets:search?searchCategoryType=Model&query=%22sword%22&maxPageSize=5",{}]
+  web ["GET","apis.roblox.com/toolbox-service/v2/assets:search?searchCategoryType=Model&query=%22sword%22&maxPageSize=5",{}]
 tool generate_mesh --about
   studio-tool {}
 gm --image-asset-id 5 'a box'

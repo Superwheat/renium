@@ -815,6 +815,24 @@ fn before_edits(
     Ok(before)
 }
 
+/// What the project made of `services` with the described files as they were at
+/// the last sync, where one of these changed since.
+pub(super) fn as_last_synced(
+    loaded: &LoadedProject,
+    services: &BTreeSet<String>,
+    now: &Composed,
+    last_sync: &SyncedFiles,
+) -> Result<Option<Composed>> {
+    let (own, places) = (now.files(), lookups(&now.services));
+    let before = before_edits(loaded, services, (&own, &places), last_sync)?;
+    if before.is_empty() {
+        return Ok(None);
+    }
+    with_files(loaded, &before, |loaded| {
+        Composed::of(loaded, services, Some(now.stage.root())).map(Some)
+    })
+}
+
 /// Those of the `sent` files that the project has otherwise.
 fn sent_otherwise(loaded: &LoadedProject, sent: &Files) -> Result<Files> {
     let mut files = Files::new();

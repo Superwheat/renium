@@ -1840,6 +1840,65 @@ mod tests {
         );
     }
 
+    /// The engine of a Studio without a window brings its plugin along. What a
+    /// Studio of another project lacks is nothing to this one.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_place_that_opens_without_a_window_asks_for_no_plugin() {
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+        static OWN: AtomicU32 = AtomicU32::new(0);
+        fn window(pid: u32, file: &str) -> (u32, String, Option<u64>) {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            let line = format!("RobloxStudioBeta.exe \"{file}\"");
+            (pid, line, Some(now.unwrap().as_secs() - 5))
+        }
+        if !crate::tests::support::runs_for_a_new_user(
+            "studio::diagnosis::tests::a_place_that_opens_without_a_window_asks_for_no_plugin",
+        ) {
+            return;
+        }
+        let data = crate::studio::renium::data().unwrap();
+        let user = data.join("prefix/drive_c/users/user/AppData/Local/Roblox");
+        std::fs::create_dir_all(user).unwrap();
+        crate::project::workflows::TEST_STUDIO_WINDOWS.set(Some(|| {
+            vec![
+                window(11, "/other/Other.rbxl"),
+                window(OWN.load(Relaxed), "/own/Game.rbxl"),
+            ]
+        }));
+        let own = crate::automation::StudioReopenTarget {
+            file: Some("/own/Game.rbxl".into()),
+            game_id: None,
+            place_id: None,
+        };
+        let session = data.join("1-1.json");
+        std::fs::write(
+            session.with_extension("place"),
+            serde_json::to_vec(&own).unwrap(),
+        )
+        .unwrap();
+        let verdict = |pid: u32| {
+            OWN.store(pid, Relaxed);
+            super::diagnose(&[], Some(&own), std::path::Path::new("/own"), "")
+        };
+        let mut engine = std::process::Command::new("sleep")
+            .arg("60")
+            .env(crate::studio::headless::SESSION_VARIABLE, &session)
+            .spawn()
+            .unwrap();
+        let [windowless, usual] = [engine.id(), 14].map(verdict);
+        engine.kill().unwrap();
+        engine.wait().unwrap();
+        let asks =
+            |found: &serde_json::Value| found["verdict"].as_str().unwrap().contains("`rbx setup`");
+        assert!(asks(&usual) && usual["plugin"].is_object(), "{usual}");
+        assert!(
+            !asks(&windowless) && windowless["plugin"].is_null(),
+            "{windowless}"
+        );
+    }
+
     #[test]
     fn only_a_studio_that_may_have_the_place_is_waited_for() {
         use crate::project::workflows::{TEST_SERVED_BY_OTHERS, TEST_STUDIO_WINDOWS};

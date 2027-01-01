@@ -580,6 +580,31 @@ pub(crate) fn lookup_universe_for_place(place_id: i64) -> Result<i64> {
     parse_universe_lookup(place_id, &body)
 }
 
+#[cfg(test)]
+#[test]
+fn the_universe_of_a_place_is_what_roblox_says_or_why_it_says_none() {
+    let _web = crate::tests::web::Web::saying(|asked| {
+        let id = asked
+            .address
+            .strip_prefix("apis.roblox.com/universes/v1/places/")?;
+        Some(match id {
+            "20/universe" => json!({ "universeId": 10 }).into(),
+            "21/universe" => json!({ "universeId": null }).into(),
+            _ => (400, json!({ "message": "Invalid place" })).into(),
+        })
+    });
+    assert_eq!(lookup_universe_for_place(20).unwrap(), 10);
+    for (place, why) in [(21, "no universe for place 21"), (22, "Invalid place")] {
+        let error = lookup_universe_for_place(place).unwrap_err();
+        let told = format!("{:#}", unknown_universe_error(place, "--place ", &error));
+        assert!(told.contains(why), "{told}");
+        assert!(
+            told.contains(&format!("pass --place UNIVERSE_ID:{place}")),
+            "{told}"
+        );
+    }
+}
+
 pub(crate) fn unknown_universe_error(
     place_id: i64,
     pass: &str,

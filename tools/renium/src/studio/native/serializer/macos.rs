@@ -548,11 +548,24 @@ enum LaunchGuard {
     FindPanels = 3,
     HoldPanels = 4,
     FindPlayerInput = 5,
+    TestStarts = 6,
+    TestRuns = 7,
 }
 
 /// Protect an existing Edit process before it starts or closes Play children.
 pub(crate) fn protect_studio_launch(pid: u32) -> Result<()> {
     launch_guard(pid, LaunchGuard::Arm).map(drop)
+}
+
+/// While the result lives, the game of a test in Studio `pid` gets the user's
+/// mouse only once they click into it. Each test that starts begins anew.
+pub(crate) fn hold_mouse(pid: u32, starts: bool) -> Result<crate::studio::game_mouse::Held> {
+    let action = match starts {
+        true => LaunchGuard::TestStarts,
+        false => LaunchGuard::TestRuns,
+    };
+    let _by = Box::new(launch_guard(pid, action)?);
+    Ok(crate::studio::game_mouse::Held { told: true, _by })
 }
 
 fn launch_guard(pid: u32, action: LaunchGuard) -> Result<UnixStream> {
@@ -582,6 +595,7 @@ fn launch_guard(pid: u32, action: LaunchGuard) -> Result<UnixStream> {
                 LaunchGuard::FindPanels | LaunchGuard::HoldPanels =>
                     "leave out of a test what it can do without",
                 LaunchGuard::FindPlayerInput => "keep a simulated device to its own input",
+                LaunchGuard::TestStarts | LaunchGuard::TestRuns => "keep the mouse from a test",
             }
         );
     }
@@ -1501,21 +1515,7 @@ fn install_studio_patch(studio: &Path, state: &StudioPatchState) -> Result<()> {
                 .arg(studio_patched_engine(studio)),
             "Roblox Studio executable signing",
         )?;
-        run_command(
-            Command::new("codesign")
-                .args([
-                    "--force",
-                    "--sign",
-                    "-",
-                    "--options",
-                    "runtime",
-                    STUDIO_REQUIREMENT,
-                    "--entitlements",
-                ])
-                .arg(&entitlements)
-                .arg(studio),
-            "Roblox Studio app signing",
-        )?;
+        sign_studio_app(studio, &entitlements)?;
         run_command(
             Command::new("codesign")
                 .args(["--verify", "--deep", "--strict"])
@@ -1658,6 +1658,24 @@ fn name_missing_permission(error: anyhow::Error) -> anyhow::Error {
     )
 }
 
+fn sign_studio_app(studio: &Path, entitlements: &Path) -> Result<()> {
+    run_command(
+        Command::new("codesign")
+            .args([
+                "--force",
+                "--sign",
+                "-",
+                "--options",
+                "runtime",
+                STUDIO_REQUIREMENT,
+                "--entitlements",
+            ])
+            .arg(entitlements)
+            .arg(studio),
+        "Roblox Studio app signing",
+    )
+}
+
 pub fn setup_studio_patch(dry_run: bool) -> Result<PathBuf> {
     install_current_patch(dry_run).map_err(name_missing_permission)
 }
@@ -1731,6 +1749,17 @@ mod patch_tests {
     }
 
     #[test]
+    fn a_studio_macos_keeps_from_being_changed_names_the_permission() {
+        let told = |code: i32| {
+            let refused = std::io::Error::from_raw_os_error(code);
+            let error = anyhow::Error::new(refused).context("Could not replace the launcher");
+            format!("{:#}", name_missing_permission(error))
+        };
+        assert!(told(libc::EPERM).contains("Privacy & Security > App Management"));
+        assert!(!told(libc::EACCES).contains("App Management"));
+    }
+
+    #[test]
     fn a_patch_of_another_home_is_no_leftover_of_an_update() -> Result<()> {
         let root = crate::tests::support::temp_dir("studio-patch");
         let studio = root.join("RobloxStudio.app");
@@ -1770,14 +1799,28 @@ mod patch_tests {
         fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755))?;
         let marker = studio_patch_marker(&studio);
         fs::write(&marker, expected_patch_signature(&other_home))?;
-        for code in [&engine, &studio] {
-            run_command(
-                Command::new("codesign")
-                    .args(["--force", "--sign", "-"])
-                    .arg(code),
-                "test signing",
-            )?;
-        }
+        run_command(
+            Command::new("codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(&engine),
+            "test signing",
+        )?;
+        let entitlements = root.join("entitlements.plist");
+        fs::write(
+            &entitlements,
+            r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict/></plist>"#,
+        )?;
+        sign_studio_app(&studio, &entitlements)?;
+        let signed = Command::new("codesign")
+            .args(["--display", "-r-"])
+            .arg(&studio)
+            .output()?;
+        let signed = String::from_utf8_lossy(&signed.stdout);
+        // The same for every version, so macOS keeps what the user allowed it.
+        assert!(
+            signed.contains("designated => identifier \"com.Roblox.RobloxStudio\"\n"),
+            "{signed}"
+        );
 
         assert!(!starts_with_signed_original(&studio)?);
         assert!(!remove_stale_patch_from_updated_studio(&before_update)?);

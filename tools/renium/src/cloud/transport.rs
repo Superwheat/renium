@@ -204,7 +204,7 @@ fn default_key_env() -> String {
 }
 
 fn agent_builder() -> ureq::AgentBuilder {
-    ureq::AgentBuilder::new()
+    crate::system::tools::web()
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(30))
         .timeout_write(Duration::from_secs(30))
@@ -548,17 +548,6 @@ pub(crate) fn introspect_key(key_env: &str) -> Result<Value, Failure> {
     Ok(response.body)
 }
 
-/// Roblox's answer to a request: method, address and what goes with it.
-#[cfg(test)]
-pub(crate) type TestRoblox = fn(&str, &str, &Value) -> Result<Value, Failure>;
-
-#[cfg(test)]
-thread_local! {
-    /// Answers every request of this thread in Roblox's place.
-    pub(crate) static TEST_ROBLOX: std::cell::Cell<Option<TestRoblox>> =
-        const { std::cell::Cell::new(None) };
-}
-
 fn execute_request(
     identity: CloudIdentity,
     auth: &CloudAuth,
@@ -572,10 +561,9 @@ fn execute_request(
         return Err(bad_request(format!("Unsupported method {method}")));
     }
     let (host, path) = address(identity, request)?;
-    // Only Open Cloud itself is sent the credential.
-    let auth = match host {
-        API_ROOT => auth,
-        _ => &CloudAuth::Anonymous,
+    let auth = match takes_credential(host, &path) {
+        true => auth,
+        false => &CloudAuth::Anonymous,
     };
     let mut url = url::Url::parse(&format!("{host}{path}"))
         .map_err(|error| bad_request(format!("Invalid path: {error}")))?;
@@ -606,16 +594,6 @@ fn execute_request(
         return Err(bad_request(
             "The request has a contentType without a body or file".to_string(),
         ));
-    }
-    #[cfg(test)]
-    if let Some(answer) = TEST_ROBLOX.get() {
-        let parts = json!({
-            "body": request.body, "form": request.form, "jsonParts": request.json_parts,
-            "files": request.files, "urlEncoded": request.url_encoded, "rawFile": request.raw_file,
-            "contentType": request.content_type, "headers": request.headers,
-            "ifMatch": request.if_match, "ifNoneMatch": request.if_none_match,
-        });
-        return answer(&method, url.as_str(), &parts);
     }
     let multipart =
         if request.form.is_empty() && request.json_parts.is_empty() && request.files.is_empty() {
@@ -1321,6 +1299,19 @@ fn split_host(address: &str) -> (&str, &str) {
         plain.then_some("https://".len() + name.len() + DOMAIN.len())
     });
     host.map_or((API_ROOT, address), |end| address.split_at(end))
+}
+
+/// Whether Roblox reads the credential there: Open Cloud does, and so do the
+/// 3D thumbnails, which only their own host has.
+fn takes_credential(host: &str, path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or(path);
+    host == API_ROOT || host == "https://thumbnails.roblox.com" && path.ends_with("-3d")
+}
+
+/// Whether anybody is answered there, without a credential.
+pub(super) fn is_public(address: &str) -> bool {
+    let (host, path) = split_host(address.trim());
+    !takes_credential(host, path)
 }
 
 /// The host that a request goes to and the path on it.

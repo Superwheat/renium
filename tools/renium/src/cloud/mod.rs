@@ -10,6 +10,8 @@ pub(crate) mod products;
 mod routes;
 mod servers;
 mod studio;
+#[cfg(test)]
+mod tests;
 pub(crate) mod transport;
 
 pub(crate) use discovery::{
@@ -28,19 +30,11 @@ pub(crate) fn read_many<T: Sync, R: Send>(
     items: &[T],
     read: impl Fn(&T) -> anyhow::Result<R> + Sync,
 ) -> impl Iterator<Item = (&T, anyhow::Result<R>)> {
-    #[cfg(test)]
-    let roblox = transport::TEST_ROBLOX.get();
     items.chunks(at_once).flat_map(move |chunk| {
         std::thread::scope(|scope| {
             let workers = chunk
                 .iter()
-                .map(|item| {
-                    scope.spawn(|| {
-                        #[cfg(test)]
-                        transport::TEST_ROBLOX.set(roblox);
-                        read(item)
-                    })
-                })
+                .map(|item| scope.spawn(|| read(item)))
                 .collect::<Vec<_>>();
             chunk
                 .iter()

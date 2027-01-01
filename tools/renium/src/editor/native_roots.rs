@@ -902,7 +902,7 @@ mod tests {
             reset_properties: vec![],
             attributes: Map::new(),
             deleted_attributes: vec![],
-            attributes_complete: false,
+            ..Default::default()
         };
         assert_eq!(NativeRootVerification::default().verified_fields(&row), 0);
         let mut verified = NativeRootVerification::default();
@@ -1305,7 +1305,7 @@ mod tests {
                         .into(),
                     attributes: Map::new(),
                     deleted_attributes: vec![],
-                    attributes_complete: false,
+                    ..Default::default()
                 },
                 super::super::types::EditorPropertyChange {
                     service: "Workspace".into(),
@@ -1317,7 +1317,7 @@ mod tests {
                     reset_properties: vec!["Gravity".into()],
                     attributes: Map::new(),
                     deleted_attributes: vec![],
-                    attributes_complete: false,
+                    ..Default::default()
                 },
                 super::super::types::EditorPropertyChange {
                     service: "Workspace".into(),
@@ -1329,7 +1329,7 @@ mod tests {
                     reset_properties: vec!["Transparency".into()],
                     attributes: Map::new(),
                     deleted_attributes: vec![],
-                    attributes_complete: false,
+                    ..Default::default()
                 },
                 super::super::types::EditorPropertyChange {
                     service: "Workspace".into(),

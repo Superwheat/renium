@@ -2032,6 +2032,20 @@ pub(crate) fn patch_place_protected_writes(path: &Path, rows: &[Value]) -> Resul
     Ok(applied)
 }
 
+/// How long a Studio that opens its place again gets to connect, for a command
+/// that waits `asked` for an open one: a busy computer needs over 20 s.
+fn reopen_seconds(asked: f64) -> f64 {
+    asked.max(90.0)
+}
+
+#[cfg(test)]
+#[test]
+fn a_studio_that_opens_again_gets_longer_than_an_open_one() {
+    for (asked, seconds) in [(0.0, 90.0), (20.0, 90.0), (300.0, 300.0)] {
+        assert_eq!(reopen_seconds(asked), seconds);
+    }
+}
+
 fn wait_for_reopened_local_studio(
     bridge: &BridgeServer,
     place: &Path,
@@ -2168,7 +2182,7 @@ pub(crate) fn apply_protected_writes_offline(
             bridge,
             &original_path,
             &previous_runtime_id,
-            args.bridge.wait_seconds.max(90.0),
+            reopen_seconds(args.bridge.wait_seconds),
         )?);
         if let Err(error) = fs::remove_file(&backup) {
             receipt["cleanupWarning"] =

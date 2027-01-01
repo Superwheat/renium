@@ -3010,8 +3010,8 @@ pub(super) struct TestPlayArgs {
         long,
         num_args = 0..,
         value_name = "PATH",
-        conflicts_with_all = ["push", "restart", "keep_open", "players", "mode", "saves", "until", "client_until", "result", "client_result", "shot", "device"],
-        help = "Run scripts on the project's files without Studio, as CI does: these files or folders, in `src` or not, `-` for one on stdin, or every NAME.spec.luau and NAME.test.luau of the project. They have describe, it and expect (TestEZ or Jest style), require the project's modules, read, make and move instances, cast rays, hear events and wait in no time; scripts asked for by name also tell what they print and return. Physics, animations and Roblox's web services need Studio, or a stand-in with fake(instance, {Member = value})"
+        conflicts_with_all = ["fixture", "setup", "teardown", "push", "restart", "keep_open", "plain", "players", "mode", "saves", "seed", "random", "block_http", "net", "at", "until", "client_until", "until_console", "until_timeout", "result", "client_result", "rejoin", "shot", "read", "no_settle", "console", "device", "orientation", "scaling_mode", "wait_seconds", "ports"],
+        help = "Run scripts on the project's files without Studio, as CI does: these files or folders, in `src` or not, `-` for one on stdin, or every NAME.spec.luau and NAME.test.luau of the project. --with has other scripts in place of the project's. They have describe, it and expect (TestEZ or Jest style), require the project's modules, read, make and move instances, cast rays, hear events and wait in no time; scripts asked for by name also tell what they print and return. Physics, animations and Roblox's web services need Studio, or a stand-in with fake(instance, {Member = value})"
     )]
     pub(super) offline: Option<Vec<PathBuf>>,
     #[command(flatten)]

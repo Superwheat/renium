@@ -333,7 +333,7 @@ fn errors_in(window: &str, servers: &[String]) -> Option<String> {
         item.kind == Kind::Error
             && item.sender("").is_none()
             && !NOT_OF_THE_GAME.iter().any(says)
-            && !console::is_robloxs(&item.message)
+            && !console::is_of_roblox(&item.message)
     });
     let first = errors.next()?.short();
     // Studio logs what one side raised on the other too.
