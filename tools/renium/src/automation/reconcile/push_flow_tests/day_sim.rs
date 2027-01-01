@@ -794,6 +794,11 @@ fn take_push(
             let there = (input.plan.previous_identities).get(&(service.clone(), id.clone()));
             there.unwrap_or(id).clone()
         };
+        // It finds one by the place the push says it had before too.
+        let was_at = |id: &String| {
+            let was = (input.plan.previous_paths).get(&(service.clone(), id.clone()))?;
+            instance_at(&before, &was.path_segments).filter(|id| !gone.contains(*id))
+        };
         // What stood in one that is made anew went with the one before.
         let mut lost = HashSet::new();
         let mut place = |row: usize| {
@@ -840,7 +845,8 @@ fn take_push(
             // The plugin knows an instance by its place too, unless the push
             // says that Studio has none there.
             let is_found = known.is_none() && is_whole && !input.plan.recreates(service, id);
-            let there = (is_found.then(|| instance_at(&before, &names_down_to(&document, row))))
+            let at = || instance_at(&before, &names_down_to(&document, row));
+            let there = (is_found.then(|| was_at(id).or_else(at)))
                 .flatten()
                 .filter(|at| before.nodes[*at].class == instance.class_name)
                 .filter(|at| document.instances.iter().all(|row| row.settings_id != **at));
@@ -871,6 +877,7 @@ fn take_push(
                 let is_known = || {
                     instance_of(&before, service, &id_there(&instance.settings_id)).is_some()
                         || instance_at(&before, &names_down_to(&document, row)).is_some()
+                        || was_at(&instance.settings_id).is_some()
                 };
                 let above = (instance.parent_index).is_some_and(|above| left_out.contains(&above));
                 let is_named = made.contains(&(service.as_str(), instance.settings_id.as_str()))
@@ -10105,7 +10112,7 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
             1006000935, 1006003489, 1006005375, 1006006869, 6000094, 6000321, 6000384, 6000408,
             6000581, 6000912, 7100113, 7200064, 7200509, 7200587, 7300117, 7300303, 7500062,
             7900198, 8000053, 8000261, 8000347, 8100589, 8200529, 1006014453, 8311181, 8311968,
-            8312343, 1800040172, 1800090328, 2300000001,
+            8312343, 1800040172, 1800090328, 2300000001, 2500000037,
         ],
         |seed, log| run_day(seed, [true, false, false, false], log).map_err(|error| told(&error)),
     );
@@ -10126,12 +10133,12 @@ fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
 /// place, so nothing but where they stand tells them apart.
 #[test]
 fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
-    const FAILED: [u64; 32] = [
+    const FAILED: [u64; 33] = [
         1910000418, 1900000536, 1680000480, 1670000253, 1660000451, 1660000052, 1660000181,
         1660000207, 1660000426, 1650000294, 1630000179, 1620000059, 1620000062, 1610000203,
         8600000457, 8600002152, 1540000567, 1540000163, 1550000351, 1560000067, 1560000534,
         1560000671, 1550001706, 1800070056, 1800090007, 1800130321, 1800150323, 1800150431,
-        1800140155, 1800160291, 1800170430, 1800170398,
+        1800140155, 1800160291, 1800170430, 1800170398, 2500000386,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, true, false], log).map_err(|error| told(&error))
