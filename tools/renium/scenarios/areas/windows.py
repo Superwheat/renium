@@ -270,8 +270,11 @@ def _visit(ctx: Context, work: OwnWork, pid: int):
         time.sleep(0.5)
 
     def holds() -> bool:
+        """A game takes the pointer only once it moves over its view."""
         before = work.held
-        time.sleep(1)
+        for step in range(20):
+            _hand(user, 0, game[0] + step % 2 * 10, game[1])
+            time.sleep(0.05)
         return work.held > before
 
     come(studio)
