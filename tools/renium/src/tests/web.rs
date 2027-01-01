@@ -44,6 +44,44 @@ impl Asked {
         String::from_utf8_lossy(&self.body).into_owned()
     }
 
+    /// Each part of a form: its name, file name, type and content.
+    pub(crate) fn parts(&self) -> Vec<[String; 4]> {
+        let kind = self.header("content-type").unwrap_or("");
+        let Some((_, boundary)) = kind.split_once("multipart/form-data; boundary=") else {
+            return Vec::new();
+        };
+        let text = self.text();
+        let boundary = format!("--{boundary}");
+        let parts = text.split(boundary.as_str());
+        let parts = parts.filter_map(|part| part.strip_prefix("\r\n")?.split_once("\r\n\r\n"));
+        parts
+            .map(|(head, content)| {
+                let after = |begin: &str, end: char| {
+                    let found = head.split_once(begin);
+                    found.map_or("", |(_, rest)| rest.split(end).next().unwrap())
+                };
+                [
+                    after(" name=\"", '"'),
+                    after("filename=\"", '"'),
+                    after("Content-Type: ", '\r'),
+                    content.strip_suffix("\r\n").unwrap(),
+                ]
+                .map(str::to_string)
+            })
+            .collect()
+    }
+
+    /// The headers that do not come with every request.
+    pub(crate) fn own_headers(&self) -> impl Iterator<Item = (&str, &str)> {
+        let headers = self.headers.iter();
+        let headers = headers.map(|(name, value)| (name.as_str(), value.as_str()));
+        headers.filter(|(name, _)| {
+            let name = name.to_ascii_lowercase();
+            !["host", "user-agent", "accept", "accept-encoding"].contains(&name.as_str())
+                && !["content-length", "content-type"].contains(&name.as_str())
+        })
+    }
+
     fn read(stream: &TcpStream) -> io::Result<Self> {
         let mut reader = BufReader::new(stream);
         let mut first = String::new();
