@@ -270,6 +270,43 @@ fn structure_edits_take_the_files_as_other_tools_left_them() {
 
 /// The files of ReplicatedStorage and ServerScriptService, and the folders of
 /// theirs that hold none.
+#[test]
+fn a_script_in_a_folder_of_its_own_stays_there() {
+    let fx = Fixture::new("own-folder");
+    let store = fx.store_arg("Workspace");
+    let dir = fx.service_dir("Workspace");
+    let write = |file: &str| {
+        let file = dir.join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "return 1\n").unwrap();
+    };
+    write("Touch/init.luau");
+    write("Tap/init.server.luau");
+    let add = |name: &str, parent: &[&str]| {
+        let words = ["ba", "-f", &store, "-n", name, "-c", "ModuleScript"];
+        fx.text(&[&words, parent].concat()).ok()
+    };
+    let stands = |file: &str| dir.join(file).is_file();
+    for name in ["New", "Newer"] {
+        add(name, &[]);
+        assert!(stands("Touch/init.luau") && !stands("Touch.luau"), "{name}");
+        assert!(stands("Tap/init.server.luau") && !stands("Tap.server.luau"));
+    }
+    fx.text(&["bs", "-f", &store, "New", "-p", "Name=Old"]).ok();
+    assert!(stands("Old.luau") && stands("Touch/init.luau") && !stands("Touch.luau"));
+    // A new name gets a folder of that name.
+    fx.text(&["bs", "-f", &store, "Touch", "-p", "Name=Hold"])
+        .ok();
+    assert!(stands("Hold/init.luau") && !stands("Hold.luau") && !dir.join("Touch").exists());
+    // Its folder goes with what was in it.
+    add("Part", &["-I", "Hold"]);
+    assert!(stands("Hold/init.luau") && stands("Hold/Part.luau"));
+    add("Inner", &["-I", "Old"]);
+    assert!(stands("Old/init.luau") && !stands("Old.luau"));
+    fx.text(&["br", "-f", &store, "Old.Inner"]).ok();
+    assert!(stands("Old.luau") && !dir.join("Old").exists());
+}
+
 fn source_tree(fx: &Fixture) -> Vec<String> {
     let source = fx.root.join("src");
     let within = ["ReplicatedStorage", "ServerScriptService"]

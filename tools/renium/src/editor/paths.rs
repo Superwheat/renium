@@ -128,8 +128,8 @@ pub(crate) fn default_script_extension(policy: config::ScriptExtensionPolicy) ->
     }
 }
 
-/// The file of a script whose form (`stem/init` with children, a leaf file
-/// without) follows the document, or the disk where the project keeps folders.
+/// The file of a script: `stem/init` with children, a leaf file without, or
+/// `stem/init` without too where that is the file it has.
 fn named_script_path(
     naming: &config::ProjectScriptNaming,
     parent_dir: &Path,
@@ -148,26 +148,48 @@ fn named_script_path(
         }
         false => parent_dir.join(format!("{fs_stem}{suffix}.{extension}")),
     };
-    let stands = |in_folder: bool| match naming.extension {
-        config::ScriptExtensionPolicy::Preserve => {
-            is_file(&in_form(in_folder, "luau")) || is_file(&in_form(in_folder, "lua"))
-        }
-        policy => is_file(&in_form(in_folder, default_script_extension(policy))),
+    let extensions: &[&str] = match naming.extension {
+        config::ScriptExtensionPolicy::Lua => &["lua"],
+        config::ScriptExtensionPolicy::Luau => &["luau"],
+        config::ScriptExtensionPolicy::Preserve => &["luau", "lua"],
     };
-    let in_folder = has_children || naming.keeps_folders && !stands(false) && stands(true);
-    let path = |extension: &str| in_form(in_folder, extension);
-    if naming.extension != config::ScriptExtensionPolicy::Preserve {
-        return Some(path(default_script_extension(naming.extension)));
-    }
-    let first = path("luau");
-    if is_file(&first) {
-        return Some(first);
-    }
-    Some(
-        Some(path("lua"))
-            .filter(|path| is_file(path))
-            .unwrap_or(first),
-    )
+    let standing = |in_folder: bool| {
+        let mut files = (extensions.iter()).map(|extension| in_form(in_folder, extension));
+        files.find(|file| is_file(file))
+    };
+    let leaf = if has_children { None } else { standing(false) };
+    let standing = leaf.or_else(|| standing(true));
+    Some(standing.unwrap_or_else(|| in_form(has_children, extensions[0])))
+}
+
+/// The file of a script in the other form than `path`: a leaf file of
+/// `stem/init` and the other way around.
+pub(crate) fn in_other_form(
+    path: &Path,
+    class_name: &str,
+    properties: &Map<String, Value>,
+) -> Option<PathBuf> {
+    let folder = path.parent()?;
+    let naming = config::cached_script_naming(folder);
+    let suffix = project_script_suffix(&naming, class_name, properties)?;
+    let ending = format!("{suffix}.{}", path.extension()?.to_str()?);
+    let stem = path.file_name()?.to_str()?.strip_suffix(&ending)?;
+    Some(if stem == "init" {
+        folder.with_file_name(format!("{}{ending}", folder.file_name()?.to_str()?))
+    } else {
+        folder.join(stem).join(format!("init{ending}"))
+    })
+}
+
+/// Whether a script's file is the `init` of a folder.
+pub(crate) fn is_folder_form(path: &Path) -> bool {
+    let file = path.file_name().and_then(|file| file.to_str());
+    file.filter(|file| file.starts_with("init"))
+        .zip(path.parent())
+        .is_some_and(|(file, folder)| {
+            let naming = config::cached_script_naming(folder);
+            infer_source_script(file, &naming).is_some_and(|(_, name, _)| name.is_none())
+        })
 }
 
 /// The names and form a captured script takes in the project: an existing
