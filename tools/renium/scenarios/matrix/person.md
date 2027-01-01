@@ -1,0 +1,12 @@
+# Somebody works in Studio while agents do: situation matrix
+
+Enumerated 2027-01-01. What a person at Studio has selected, sees, drags and writes stays theirs. Size small = baseplate fixture.
+
+| id | feature | precondition | action | must-hold | size |
+|---|---|---|---|---|---|
+| PERS-001 | pushes | a script open with the cursor in a line, two instances selected, a step to undo | `ps` of that script with lines above, then on both sides of the cursor; of a new script | the cursor is in its line, the selection had no event, view and step to undo are the same | small |
+| PERS-002 | pictures of something else | the same without an open script | `sc --look-at`, `--around`, `--levels --fov` | between the frames the camera is theirs, selection and steps are the same | small |
+| PERS-003 | a test | a script in front with the cursor in a line | `play -s`, `-r`, `-x`; a test the game ends; one without a script in front | the script is in front again with its cursor, and no other comes | small |
+| PERS-004 | the user's own Play | a test that Renium did not start | an agent's `play -x`, `-r`, `-s`, `test --push`, then `play -x --users-play` | the same Play runs on, each answer says whose it is, reading works; the last one ends it | small |
+| PERS-005 | pictures, in the window | Windows, Studio in front | `sc --look-at`, `--around`, `--size` of a red block far away | no frame of the window shows the red block | small |
+| PERS-006 | the panels in a test | Windows, a test started behind another window, `RENIUM_SCENARIO_POINTER=1` | somebody comes to Studio and moves the mouse | the Explorer is there within 3 s | small |
