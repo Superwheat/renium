@@ -32,7 +32,7 @@
 //! `crate::tests::support::run_seeds` names the variables that run more
 //! seeds or replay one.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::property_edit::{decode_for_property_edit, decode_for_row_chunks};
 use super::*;
@@ -642,6 +642,11 @@ fn step(
     told_apart((file, whole), (&fresh, &got)).map_err(|row| {
         format!("law 4: step {kind} of rows {rows:?}: row {row} is told wrong by `rows_apart`")
     })?;
+    if !unlike_as_all_values_say(file, &fresh) {
+        return Err(format!(
+            "law 4: step {kind} of rows {rows:?}: `values_unlike` names other values"
+        ));
+    }
     if over(&changed).ok().as_ref() != Some(&fresh) {
         return Err(format!(
             "law 4: step {kind} of rows {rows:?} written whole over the file is another file"
@@ -768,6 +773,27 @@ fn told_apart(
     let differing = (0..count).filter(differs).collect::<Vec<_>>();
     let wrong = |row: &usize| apart.contains(row) != differing.contains(row);
     (0..count).find(wrong).map_or(Ok(()), Err)
+}
+
+/// Whether `values_unlike` names what a look at every value of two stores of
+/// one tree does.
+fn unlike_as_all_values_say(before: &[u8], after: &[u8]) -> bool {
+    let Some(unlike) = values_unlike(before, after).unwrap() else {
+        return true;
+    };
+    let [was, now] = [before, after].map(|file| {
+        let store = BlockStore::open(file).unwrap();
+        let rows = (0..store.rows).collect::<Vec<_>>();
+        store.rows(&rows).unwrap()
+    });
+    let named = (was.iter().zip(&now)).filter_map(|((row, was), (_, now))| {
+        let names = (was.properties.keys().chain(now.properties.keys()))
+            .filter(|name| was.properties.get(*name) != now.properties.get(*name))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        (!names.is_empty() || was.attributes != now.attributes).then_some((*row, names))
+    });
+    unlike == named.collect()
 }
 
 /// How often two stores of other instances held a block alike.
