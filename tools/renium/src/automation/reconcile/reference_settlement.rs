@@ -1197,14 +1197,15 @@ fn store_of<'a>(service: &str, merged: &'a PathMap<SnapshotEntry>) -> Option<&'a
     })
 }
 
-/// Says of each reference in `changes` whose target `files`, those of the
-/// project at `root`, have nowhere that it is lost: Studio, which keeps a
+/// Says of each reference in `changes` whose target neither the `sent` project
+/// nor the files at `root` have that it is lost: Studio, which keeps a
 /// reference while a target is still to come, empties it.
 pub(super) fn mark_lost_references(
     changes: &mut EditorChangeSet,
-    (root, files): (&Path, &ProjectSnapshot),
+    (root, sent): (&Path, &ProjectSnapshot),
 ) -> Result<()> {
     let mut trees = HashMap::new();
+    let mut unsent = HashMap::new();
     let properties = (changes.property_changes.iter_mut()).map(|change| &mut change.properties);
     for value in properties.flat_map(|properties| properties.values_mut()) {
         let Some(path) = value["pathSegments"].as_array() else {
@@ -1214,10 +1215,24 @@ pub(super) fn mark_lost_references(
         let [Some(service), Some(name)] = names else {
             continue;
         };
-        if standing_at(value, &files.entries, &mut trees)?.is_some() {
+        if standing_at(value, &sent.entries, &mut trees)?.is_some() {
             continue;
         }
-        let Some(Some((store, _))) = trees.get(service) else {
+        // A push of some files leaves out what the others have.
+        let mut stores = sent.entries.keys();
+        let Some(store) = stores.find(|path| is_store_of(path, service)) else {
+            continue;
+        };
+        if !unsent.contains_key(service) {
+            let Ok(bytes) = fs::read(root.join(store)) else {
+                continue;
+            };
+            unsent.insert(service.to_string(), Some(store_tree(&bytes.into())?));
+        }
+        if standing_at(value, &PathMap::new(), &mut unsent)?.is_some() {
+            continue;
+        }
+        let Some(Some((store, _))) = unsent.get(service) else {
             continue;
         };
         let id = value.as_object().and_then(reference_id);
@@ -1231,7 +1246,7 @@ pub(super) fn mark_lost_references(
                     || rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('.')))
         };
         if !(store.instances.iter()).any(|row| Some(row.settings_id.as_str()) == id)
-            && !files.entries.keys().any(is_file_of_it)
+            && !sent.entries.keys().any(is_file_of_it)
         {
             if push_flow::requires_temporary_stage(root)? {
                 return Ok(());
