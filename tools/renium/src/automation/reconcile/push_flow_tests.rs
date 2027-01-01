@@ -1,7 +1,7 @@
 //! Drive the real push coordinator, replacing only the engine capture/mutation
 //! boundary. Planning, history, proof eligibility, verification and journals run.
 use super::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::thread;
 use tungstenite::{Message, WebSocket, protocol::Role};
@@ -128,14 +128,33 @@ thread_local! {
     static REQUESTED: RefCell<Vec<(Vec<String>, PathBuf)>> = const { RefCell::new(Vec::new()) };
     static EXPORT: RefCell<Option<Export>> = const { RefCell::new(None) };
     static TOUCHED: RefCell<Option<Touched>> = const { RefCell::new(None) };
+    /// How often a start compared both sides.
+    pub(super) static COMPARED: Cell<usize> = const { Cell::new(0) };
+    /// How often instances that Studio touched were captured.
+    pub(super) static CAPTURED_TOUCHED: Cell<usize> = const { Cell::new(0) };
+    /// The instances of Studio that pulls took pushes to have changed.
+    static SENT_TO: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
 }
 
-/// Answers what Studio `moved` since the files were `held`.
+/// Answers what Studio `moved` for a pull into `files`, where it was `held` as
+/// pushes `sent` since.
 pub(super) fn touched(
-    held: &ProjectSnapshot,
+    files: &ProjectSnapshot,
+    (held, sent): (
+        &ProjectSnapshot,
+        &crate::automation::reconcile::types::instance_pull::Sent,
+    ),
     moved: &StudioMoved,
 ) -> Option<Result<TouchedStores>> {
-    TOUCHED.with(|slot| slot.borrow().as_ref().map(|answer| answer(held, moved)))
+    for (path, rows) in &sent.values {
+        if let Some(SnapshotEntry::File(store)) = held.entries.get(path) {
+            let store = SettingsBytecode::held_structure(store).unwrap();
+            let names = rows.keys().map(|row| store.instances[*row].name.clone());
+            SENT_TO.with(|slot| slot.borrow_mut().extend(names));
+        }
+    }
+    CAPTURED_TOUCHED.set(CAPTURED_TOUCHED.get() + 1);
+    TOUCHED.with(|slot| slot.borrow().as_ref().map(|answer| answer(files, moved)))
 }
 
 /// Answers the capture and publish of a scoped pull's services, which runs
@@ -236,6 +255,8 @@ struct Tracker {
     /// Studio tracks every service with nothing pending, so its state is a
     /// checkpoint a clean restart continues from.
     checkpoint: bool,
+    /// Whether a comparison's capture gives the instances ids of its own.
+    renumbers: bool,
     /// The services Studio changed that no pull took yet.
     dirty: Vec<&'static str>,
     /// Where Studio says it differs from a proof it no longer holds, in
@@ -245,6 +266,16 @@ struct Tracker {
     fail_requests: Option<&'static str>,
     /// When Studio changed last since it opened its place, 0 for never.
     changed_at: Option<u64>,
+    /// Whether the panel's "Syncback properties" is off and "Only code mode"
+    /// is on.
+    switches: [bool; 2],
+    /// Whether Studio gives proofs while one of them holds something back.
+    proves: bool,
+    /// The last version whose proof a push retired, and the ones kept for a
+    /// pull and for what follows a push.
+    retired: usize,
+    kept: Option<usize>,
+    settled: Option<usize>,
     /// What Studio held each time it changed, for one whose proofs tell the
     /// last of these; empty for the proofs above.
     studio: Vec<sim::Tree>,
@@ -271,10 +302,16 @@ impl Default for Tracker {
             edit_on_release: false,
             edit_on_verify: None,
             checkpoint: false,
+            renumbers: false,
             dirty: Vec::new(),
             answer: None,
             fail_requests: None,
             changed_at: None,
+            switches: [false; 2],
+            proves: false,
+            retired: 0,
+            settled: None,
+            kept: None,
             studio: Vec::new(),
             script: None,
             asked: Vec::new(),
@@ -313,11 +350,39 @@ fn step_reply(tracker: &mut Tracker, (method, params): (&str, &Value), runtime: 
     reply
 }
 
+impl Tracker {
+    /// Whether Studio still has the proof of this `version`.
+    fn knows(&self, version: usize) -> bool {
+        version > self.retired || [self.kept, self.settled].contains(&Some(version))
+    }
+
+    /// A lease or a pull names the proof that Studio has to keep.
+    fn keep(&mut self, params: &Value) {
+        let named = params["pulledPushProof"]["version"].as_u64();
+        if let Some(named) = named.map(|named| named as usize) {
+            self.kept = Some(named).filter(|named| self.knows(*named));
+        }
+        if params["keepForPull"] == true {
+            self.kept = Some(self.studio.len());
+        }
+        if params["keepForSettlement"] == true {
+            self.settled = Some(self.studio.len());
+        }
+    }
+}
+
 /// Studio's reply to `params`: a proof holds unless it expired or Studio
 /// changed since, and one it keeps holds the same way.
 fn tracker_reply(tracker: &Tracker, params: &Value, runtime: &str) -> Value {
-    let version = |proof: &Value| proof["version"].as_u64().map(|version| version as usize);
+    let version = |proof: &Value| {
+        let version = proof["version"].as_u64().map(|version| version as usize);
+        version.filter(|it| tracker.knows(*it))
+    };
+    let holds_back = tracker.switches != [false; 2] && !tracker.proves;
     let differs = |proof: &Value| {
+        if holds_back {
+            return true;
+        }
         if !tracker.studio.is_empty() {
             return version(proof) != Some(tracker.studio.len());
         }
@@ -327,8 +392,8 @@ fn tracker_reply(tracker: &Tracker, params: &Value, runtime: &str) -> Value {
     };
     let verify = &params["verifyPushProof"];
     let matches = verify.is_object() && !differs(verify);
-    let scoped = params["scopePushProof"] == true || !params["scopeFrom"].is_null();
-    let scope = (!matches && scoped).then(|| {
+    let scoped = !matches && params["scopePushProof"] == true || !params["scopeFrom"].is_null();
+    let scope = scoped.then(|| {
         if params["scopeFrom"]["retired"] == true {
             return json!({"unknown": "proof retired"});
         }
@@ -341,9 +406,13 @@ fn tracker_reply(tracker: &Tracker, params: &Value, runtime: &str) -> Value {
                     let values_only = (services.iter())
                         .map(|service| (*service, since.places_as(now, service)))
                         .collect::<BTreeMap<_, _>>();
-                    json!({"services": services, "touched": {}, "valuesOnly": values_only})
+                    let around = verify.is_object() && params["scopeFrom"].is_object();
+                    let touched = (values_only.iter().filter(|(_, only)| around && **only))
+                        .map(|(service, _)| (*service, since.values_unlike(now, service)))
+                        .collect::<BTreeMap<_, _>>();
+                    json!({"services": services, "touched": touched, "valuesOnly": values_only})
                 }
-                None => json!({"unknown": "no such proof"}),
+                None => json!({"unknown": "proof retired"}),
             };
         }
         tracker.answer.clone().unwrap_or_else(|| {
@@ -354,6 +423,7 @@ fn tracker_reply(tracker: &Tracker, params: &Value, runtime: &str) -> Value {
         })
     });
     let proof = match tracker.studio.len() {
+        _ if holds_back => Value::Null,
         0 => json!({"test": true}),
         version => json!({"version": version}),
     };
@@ -379,8 +449,13 @@ fn tracker_reply(tracker: &Tracker, params: &Value, runtime: &str) -> Value {
             true => tracker.edits.clone(),
             false => unmoved(),
         },
-        "changedAt": tracker.changed_at
+        "changedAt": tracker.changed_at,
+        "syncbackProperties": !tracker.switches[0],
+        "onlyCodeMode": tracker.switches[1],
     });
+    if tracker.proves && params["keepForPull"] == true {
+        reply["keptForPull"] = json!(true);
+    }
     if tracker.checkpoint {
         let generations = unmoved();
         reply["trackedServices"] = json!(generations.len());
@@ -429,6 +504,7 @@ fn fixture_runtime(
                 let beside = params["next"]["method"].as_str();
                 let steps = std::iter::once(method).chain(beside).collect::<Vec<_>>();
                 state.asked.push(steps.join("+"));
+                state.keep(params);
                 if let Some(error) = state.fail_requests {
                     (Some(error), Value::Null)
                 } else {
@@ -661,6 +737,7 @@ fn pull_protection_tracks_the_latest_sync_of_each_path() -> Result<()> {
             sourcemap: None,
             pulled: None,
             left: LeftAlone::default(),
+            held_back: None,
             relay: None,
         },
     );
@@ -780,6 +857,7 @@ fn a_push_of_unchanged_files_writes_a_lost_record_again() -> Result<()> {
                 sourcemap: None,
                 pulled: None,
                 left: LeftAlone::default(),
+                held_back: None,
                 relay: None,
             },
         );
@@ -1656,6 +1734,7 @@ fn a_held_push_goes_where_a_value_studio_did_not_take_is_in_no_store() -> Result
                 sourcemap: None,
                 pulled: None,
                 left: LeftAlone::default(),
+                held_back: None,
                 relay: None,
             },
         );
@@ -1784,7 +1863,7 @@ fn both_live_coordinator_paths_remove_undo_on_an_uncommitted_refusal() -> Result
                     &setup.key,
                     bridge,
                     std::slice::from_ref(path),
-                    None,
+                    (None, None),
                 )
                 .err()
         } else {
@@ -2222,6 +2301,7 @@ fn start_over_seeded_edits(seed: u64, hold: bool) -> Result<(Started, Sent, Vec<
                 sourcemap: Some(Box::default()),
                 pulled: None,
                 left: LeftAlone::default(),
+                held_back: None,
                 relay: None,
             },
         );
@@ -2647,6 +2727,8 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: Hold) -> 
             sourcemap: Box::default(),
             files: HeldEntries::new(),
             captured: false,
+            held_back: None,
+            exact: false,
         };
         bridge.verified_full_pushes.lock_recover().insert(
             "push-fixture".into(),
@@ -2660,6 +2742,7 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: Hold) -> 
                 sourcemap,
                 pulled: Some(before.follow(&older, &pulled)),
                 left: LeftAlone::default(),
+                held_back: None,
                 relay: None,
             },
         );
@@ -2849,7 +2932,7 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: Hold) -> 
                 None,
             )
         };
-        coordinator.hold_last_sync(context, &setup.key, bridge, Some(&mut stop))?;
+        coordinator.hold_last_sync(context, &setup.key, bridge, (Some(&mut stop), true, None))?;
         let kept = (bridge.verified_full_pushes.lock_recover())
             .get("push-fixture")
             .is_some_and(|kept| kept.project == started.files);
@@ -3088,6 +3171,7 @@ fn a_start_begins_again_from_the_baseline_its_own_pull_keeps() -> Result<()> {
             sourcemap: Some(Box::default()),
             pulled: None,
             left: LeftAlone::default(),
+            held_back: None,
             relay: None,
         },
     );
@@ -3570,6 +3654,7 @@ fn settle_import(
             sourcemap: (elsewhere != Elsewhere::Respelled).then(|| Box::new(held_sourcemap)),
             pulled: None,
             left: LeftAlone::default(),
+            held_back: None,
             relay: None,
         };
         if elsewhere == Elsewhere::PushedScript {
@@ -4768,7 +4853,7 @@ fn live_sync_sends_a_script_whose_file_changed_its_form_with_a_lost_store() -> R
             }));
         });
         let paths = paths.iter().copied().cloned().collect::<Vec<_>>();
-        coordinator.push_editor_changes(context, &setup.key, bridge, &paths, None)?;
+        coordinator.push_editor_changes(context, &setup.key, bridge, &paths, (None, None))?;
         assert!(
             MUTATION.with(|slot| slot.borrow_mut().take()).is_none(),
             "nothing was sent"
@@ -4844,7 +4929,8 @@ fn live_sync_sends_a_script_whose_file_changed_its_form_with_a_lost_store() -> R
     push(&[&init], "return 2", 1)?;
     write(&store, &bytes)?;
     let paths = [plain, init, below, store];
-    let pushed = coordinator.push_editor_changes(context, &setup.key, bridge, &paths, None)?;
+    let pushed =
+        coordinator.push_editor_changes(context, &setup.key, bridge, &paths, (None, None))?;
     assert_eq!(pushed.summary["unchanged"], true);
 
     // An editor that has the file open from before saves it there again.
@@ -4857,7 +4943,8 @@ fn live_sync_sends_a_script_whose_file_changed_its_form_with_a_lost_store() -> R
     assert_eq!(fs::read(root.join(init))?, b"return 4");
     write(plain, b"return 5")?;
     write(init, b"return 6")?;
-    let refused = coordinator.push_editor_changes(context, &setup.key, bridge, &paths[..2], None);
+    let refused =
+        coordinator.push_editor_changes(context, &setup.key, bridge, &paths[..2], (None, None));
     let refused = refused.err().map(|error| error.to_string());
     assert!(refused.is_some_and(|error| error.contains("both were edited")));
     Ok(())
@@ -4930,7 +5017,7 @@ fn live_sync_sends_that_an_empty_folder_is_gone() -> Result<()> {
             })
         }));
     });
-    coordinator.push_editor_changes(context, &setup.key, bridge, &folders, None)?;
+    coordinator.push_editor_changes(context, &setup.key, bridge, &folders, (None, None))?;
     assert!(
         MUTATION.with(|slot| slot.borrow_mut().take()).is_none(),
         "nothing was sent"
@@ -5021,7 +5108,7 @@ fn live_sync_sends_that_a_folder_with_scripts_is_gone() -> Result<()> {
             })
         }));
     });
-    coordinator.push_editor_changes(context, &setup.key, bridge, &files[..1], None)?;
+    coordinator.push_editor_changes(context, &setup.key, bridge, &files[..1], (None, None))?;
     fs::remove_file(root.join("src/shared/Lone.luau"))?;
     for folder in ["Plain", "Kit", "Holder", "Lone"] {
         fs::remove_dir_all(root.join("src/shared").join(folder))?;
@@ -5045,7 +5132,7 @@ fn live_sync_sends_that_a_folder_with_scripts_is_gone() -> Result<()> {
             })
         }));
     });
-    coordinator.push_editor_changes(context, &setup.key, bridge, &files, None)?;
+    coordinator.push_editor_changes(context, &setup.key, bridge, &files, (None, None))?;
     assert!(
         MUTATION.with(|slot| slot.borrow_mut().take()).is_none(),
         "nothing was sent"
@@ -5558,7 +5645,8 @@ fn live_sync_sends_the_values_of_a_project_file_alone() -> Result<()> {
             })
         }));
     });
-    let push = || coordinator.push_editor_changes(context, &setup.key, bridge, &parts, None);
+    let push =
+        || coordinator.push_editor_changes(context, &setup.key, bridge, &parts, (None, None));
     push()?;
     assert!(MUTATION.with(|slot| slot.borrow_mut().take()).is_none());
     assert_eq!(push()?.summary["unchanged"], true);
@@ -5596,7 +5684,8 @@ fn live_sync_sends_nothing_again_that_a_command_sent() -> Result<()> {
     crate::system::files::atomic_write_file(&root.join(&new), b"return 1")?;
     remember_pushed(context, bridge, &scopes, &capture_snapshot(root, &scopes)?)?;
     let paths = [new.clone(), store];
-    let pushed = coordinator.push_editor_changes(context, &setup.key, bridge, &paths, None)?;
+    let pushed =
+        coordinator.push_editor_changes(context, &setup.key, bridge, &paths, (None, None))?;
     assert_eq!(pushed.summary["unchanged"], true);
 
     // Live Sync knows of the script from then on.
@@ -5611,7 +5700,7 @@ fn live_sync_sends_nothing_again_that_a_command_sent() -> Result<()> {
             })
         }));
     });
-    coordinator.push_editor_changes(context, &setup.key, bridge, &paths[..1], None)?;
+    coordinator.push_editor_changes(context, &setup.key, bridge, &paths[..1], (None, None))?;
     assert!(MUTATION.with(|slot| slot.borrow_mut().take()).is_none());
     Ok(())
 }
@@ -5782,7 +5871,7 @@ fn live_sync_sends_a_file_that_a_moved_script_left() -> Result<()> {
             })
         }));
     });
-    coordinator.push_editor_changes(context, &setup.key, bridge, &[store, new], None)?;
+    coordinator.push_editor_changes(context, &setup.key, bridge, &[store, new], (None, None))?;
     assert!(MUTATION.with(|slot| slot.borrow_mut().take()).is_none());
     Ok(())
 }
@@ -5826,7 +5915,8 @@ fn live_sync_sends_a_rename_in_case_alone_there_and_back() -> Result<()> {
             }));
         });
         let paths = [old.clone(), new.clone()];
-        let sent = coordinator.push_editor_changes(context, &setup.key, bridge, &paths, None)?;
+        let sent =
+            coordinator.push_editor_changes(context, &setup.key, bridge, &paths, (None, None))?;
         assert!(MUTATION.with(|slot| slot.borrow_mut().take()).is_none());
         let held = SettingsBytecode::read_file(&store)?;
         assert_eq!(held.instances.last().unwrap().name, name);
@@ -5887,7 +5977,7 @@ fn live_sync_goes_by_the_files_of_the_scripts_a_store_lost() -> Result<()> {
             }));
         });
         let paths = paths.iter().copied().cloned().collect::<Vec<_>>();
-        coordinator.push_editor_changes(context, &setup.key, bridge, &paths, None)?;
+        coordinator.push_editor_changes(context, &setup.key, bridge, &paths, (None, None))?;
         Ok(MUTATION.with(|slot| slot.borrow_mut().take()).is_none())
     };
     let write = |path: &Path, bytes: &[u8]| {
@@ -6025,6 +6115,7 @@ fn a_push_by_id_follows_the_order_studio_is_known_to_have() -> Result<()> {
                 sourcemap: None,
                 pulled: None,
                 left,
+                held_back: None,
                 relay: None,
             },
         );
@@ -6108,7 +6199,7 @@ fn a_live_push_names_same_named_siblings_by_studios_order() -> Result<()> {
             }));
         });
         let paths = std::slice::from_ref(&store);
-        coordinator.push_editor_changes(context, &setup.key, bridge, paths, None)?;
+        coordinator.push_editor_changes(context, &setup.key, bridge, paths, (None, None))?;
         Ok(std::mem::take(&mut sent.lock().unwrap()))
     };
     let kept = || anyhow::Ok(kept_order(&state)?.remove(&store).map(|apart| apart.ids));
@@ -6171,7 +6262,7 @@ fn a_push_of_one_renamed_script_takes_the_others_of_its_store_along() -> Result<
         }));
     });
     let paths = ["One", "One2"].map(file);
-    coordinator.push_editor_changes(context, &setup.key, bridge, &paths, None)?;
+    coordinator.push_editor_changes(context, &setup.key, bridge, &paths, (None, None))?;
     let record = load_record(context, &setup.key)?.unwrap();
     let last = record.baseline.unwrap();
     assert_eq!(
@@ -6556,6 +6647,7 @@ fn pushes_after_a_pull_keep_what_it_left() -> Result<()> {
             sourcemap: Some(Box::default()),
             pulled: None,
             left: LeftAlone::default(),
+            held_back: None,
             relay: None,
         },
     );
@@ -6691,8 +6783,11 @@ fn pushes_by_name_beside(gains: bool) -> Result<()> {
             sourcemap: Box::default(),
             files: HeldEntries::new(),
             captured: false,
+            held_back: None,
+            exact: false,
         }),
         left: LeftAlone::default(),
+        held_back: None,
         relay: None,
     };
     (bridge.verified_full_pushes.lock_recover()).insert("push-fixture".into(), known);
@@ -6765,6 +6860,7 @@ fn a_push_of_what_studio_holds_keeps_the_place_known() -> Result<()> {
             sourcemap: None,
             pulled: None,
             left: LeftAlone::default(),
+            held_back: None,
             relay: None,
         };
         (bridge.verified_full_pushes.lock_recover()).insert("push-fixture".into(), known);
@@ -6887,6 +6983,7 @@ fn the_lease_of_a_push_goes_with_its_first_question() -> Result<()> {
             sourcemap: None,
             pulled: None,
             left: LeftAlone::default(),
+            held_back: None,
             relay: None,
         };
         (bridge.verified_full_pushes.lock_recover()).insert("push-fixture".into(), known);
@@ -6979,6 +7076,7 @@ fn a_whole_push_of_a_mapped_script_asks_studio_for_no_more() -> Result<()> {
             sourcemap: None,
             pulled: None,
             left: LeftAlone::default(),
+            held_back: None,
             relay: None,
         };
         (bridge.verified_full_pushes.lock_recover()).insert("push-fixture".into(), known);
@@ -7766,6 +7864,7 @@ fn a_merged_edit_tells_the_last_sync_of_nothing_else() -> Result<()> {
                 sourcemap: Some(Box::default()),
                 pulled: None,
                 left: LeftAlone::default(),
+                held_back: None,
                 relay: None,
             };
             let mut held = bridge.verified_full_pushes.lock_recover();

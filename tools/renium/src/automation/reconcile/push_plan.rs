@@ -50,6 +50,33 @@ pub(crate) struct AppliedEditorChanges {
     /// The last sync holds them as Studio does, and no file of them is
     /// accepted.
     pub(crate) deferred: Vec<PathBuf>,
+    pub(crate) left: Option<LeftByPush>,
+}
+
+/// What a push left in Studio: the proof its commit took, and the stores it
+/// changed there, each as it was and as it is.
+pub(crate) struct LeftByPush {
+    pub(super) proof: Value,
+    pub(super) stores: Vec<(PathBuf, [SnapshotEntry; 2])>,
+}
+
+impl LeftByPush {
+    /// Of the stores at `paths` in Studio's files `before` and `after`; `None`
+    /// where the `summary` names no proof or one of them is not in both.
+    pub(super) fn of<'p>(
+        summary: &Map<String, Value>,
+        paths: impl Iterator<Item = &'p PathBuf>,
+        before: &ProjectSnapshot,
+        after: impl Fn(&Path) -> Option<SnapshotEntry>,
+    ) -> Option<Self> {
+        let proof = summary.get("verifiedPushProof")?.clone();
+        let stores = paths.filter(|path| is_store_path(path)).map(|path| {
+            let sides = [before.entries.get(path)?.clone(), after(path)?];
+            Some((path.clone(), sides))
+        });
+        let stores = stores.collect::<Option<Vec<_>>>()?;
+        (!proof.is_null()).then_some(Self { proof, stores })
+    }
 }
 
 pub(crate) fn accepted_editor_entries(

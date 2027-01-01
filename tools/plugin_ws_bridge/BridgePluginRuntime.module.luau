@@ -5086,6 +5086,8 @@ function BridgePluginRuntime.start(context)
 				propertyChangeCount = 0,
 				changeCount = 0,
 				twoWaySyncEnabled = false,
+				syncbackProperties = guardState.syncbackProperties,
+				onlyCodeMode = guardState.onlyCodeMode,
 				runtimeId = Config.bridgeRuntimeId,
 				seq = guardState.seq,
 				snapshotSeq = guardState.snapshotSeq,

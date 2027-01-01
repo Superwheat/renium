@@ -1,0 +1,94 @@
+//! Seeded stores that the files and Studio both edited since the last sync:
+//! what a switch of Studio's panel gives the files is the same read by the
+//! instances that differ and from the whole stores.
+
+use super::live_store_edits::edit;
+use super::*;
+use crate::settings::bytecode::blocks::sim::in_blocks;
+use crate::settings::equivalence::canonicalize_instances;
+use crate::tests::support::{SimRng, run_seeds, told};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const BLOCK_ROWS: [usize; 4] = [1, 3, 8, 4096];
+
+fn simulate(seed: u64, [read, held]: [&AtomicUsize; 2]) -> Result<(), String> {
+    let mut rng = SimRng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let blocks = BLOCK_ROWS[(seed >> 4) as usize % 4];
+    let (base, synced) = loop {
+        let mut store = changed_instances_store(&mut rng);
+        for instance in store.instances.iter_mut().skip(1) {
+            if rng.below(6) == 0 && instance.class_name == "Folder" {
+                instance.class_name = "ModuleScript".into();
+            }
+        }
+        if let Ok(bytes) = in_blocks(&store, blocks) {
+            break (store, bytes);
+        }
+    };
+    let edited = |rng: &mut SimRng, edits: usize| {
+        let mut store = base.clone();
+        for _ in 0..edits {
+            edit(rng.below(8) as u64, rng, &mut store);
+        }
+        in_blocks(&store, blocks).ok()
+    };
+    let edits = rng.below(3);
+    let (files, studio) = (edited(&mut rng, edits), edited(&mut rng, 1 + edits));
+    let (Some(files), Some(studio)) = (files, studio) else {
+        return Ok(());
+    };
+    for switches in [(true, false), (false, true), (true, true)] {
+        let sides = [&synced, &files, &studio].map(|side| side.clone().into());
+        let given = super::super::held_back::given_both_ways(switches, sides);
+        let Some(given) = given.map_err(|error| told(&error))? else {
+            continue;
+        };
+        read.fetch_add(1, Ordering::Relaxed);
+        held.fetch_add(usize::from(given[0].1), Ordering::Relaxed);
+        // One value may be told under two names.
+        let stores = given.map(|(store, _)| -> Result<_> {
+            let mut store = decode_settings_bytecode(&store)?;
+            canonicalize_instances(&mut store.instances)?;
+            Ok(store)
+        });
+        let [by_rows, whole] = stores.map(|store| store.map_err(|error| told(&error)));
+        let (by_rows, whole) = (by_rows?, whole?);
+        let place = |row: &SettingsBytecodeInstance| {
+            let row = row.bare();
+            (row.settings_id, row.name, row.class_name, row.parent_index)
+        };
+        let is_same = by_rows.instances.len() == whole.instances.len()
+            && (0..whole.instances.len()).all(|at| {
+                place(&by_rows.instances[at]) == place(&whole.instances[at])
+                    && settings_instances_equal(&by_rows, at, &whole, at)
+            });
+        if !is_same {
+            let [base, files, studio] = [&synced, &files, &studio]
+                .map(|side| decode_settings_bytecode(side).unwrap_or_default());
+            let sides = [
+                ("read by rows", &by_rows),
+                ("whole", &whole),
+                ("last sync", &base),
+                ("files", &files),
+                ("Studio", &studio),
+            ];
+            let sides = sides.map(|(how, side)| {
+                let rows = side.instances.iter().map(|row| format!("\n    {row:?}"));
+                format!("\n  {how}:{}", rows.collect::<String>())
+            });
+            return Err(format!("{switches:?}: {}", sides.concat()));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn seeded_stores_are_held_back_by_rows_as_from_whole_stores() {
+    let (read, held) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    run_seeds(4_000, |seed, _| simulate(seed, [&read, &held]));
+    let (read, held) = (read.into_inner(), held.into_inner());
+    assert!(
+        read > 6_000 && held > 3_000,
+        "{read} read, {held} held back"
+    );
+}

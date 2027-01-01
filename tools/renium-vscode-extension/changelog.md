@@ -50,11 +50,13 @@
 - **New `Shop.lua` beside `Shop.luau`:** `Shop.luau` keeps its attributes. They went to the new file.
 - `rbx play -s` and `rbx test` no longer give up on a start while the computer is overloaded and Studio still loads the test. They wait up to 4 minutes then, instead of 60 to 90 seconds.
 - **A Studio without a window title no longer blocks other projects.** While one was open, for example Roblox's own Studio without a window, every `rbx` command in every other project with a local place failed with "Could not read Studio's window name". Such a Studio now only counts where it can have the project's place open.
+- `rbx status` no longer advises `rbx setup` for a place that is just opening without a window while Studio has another project open.
 - When a folder with an `init` file was deleted or moved away as a whole, an empty Folder of its name stayed in Studio. It goes with its scripts now, unless it holds something in Studio that is in no file.
 - **Folder with only an `init` file moved into another folder:** Live Sync moved the file on into a new folder of the same name again and again (`Kept/Shop/Shop/Shop/init.luau`) and Studio never got the move. The file stays where you put it now, and Studio follows.
 - When Renium was killed in the middle of a push, `rbx lon` and each push failed for two minutes with "Another editor transaction is already active". The next command now takes that push back at once.
 - **A push review names each change once.** Where a push changed several values of Workspace or Terrain, some of them were listed and counted twice, so it could ask for approval too early.
 - An enum value that an earlier Renium did not know and stored as a number is written to properties closed to scripts again. Studio refused it in a push.
+- **"Syncback properties" and "Only code mode" hold back everywhere.** With one of these switches of Studio's Renium panel set, an edit it held back still came into the files with the next script edit in Live Sync, at its start or with `rbx pl`. It stays in Studio now until the switch is changed, and then comes at once. `rbx pl` says where something was held back, `--replace-local` takes all, and where the files changed the same thing you are asked.
 - The message about a daemon that does not answer named the waiting command itself as what keeps it busy.
 - When Studio stands still for over a second, the background process's log names only commands that were at work then (`open=`). It named the one that waits for changes nearly every time, also when the game itself or the start of a test held Studio up.
 - **`rbx perf` no longer measures Studio on a sleeping half of the processor.** On a processor with two halves Windows can let one of them sleep, also the one with more cache. `perf` and timed chunks in 0.8.0 and 0.8.1 held Studio on the half with more cache either way. Where that slept, rounds of work as in a frame took four times as long, so the FPS were too low. They now hold it on a half that is awake, and the answer says when that fell asleep meanwhile.
@@ -91,6 +93,10 @@
 - **Reference to something Studio renamed while its `instances` file was missing:** `rbx pl -s` of its service now gives the reference in another service the new path. It kept the old one, which led to the wrong instance when Studio had put another one there.
 - **Reference to a script that moved to a service whose `instances` file is missing:** after Studio opened an older save without the script, `rbx pl` no longer leaves the reference without its target. The next `rbx pl` took Studio's old one over it.
 - **Copied script in a folder renamed on disk, then an older save:** when the script it was copied from had moved too and Studio opened a save from before the copy, the next `rbx ps` or `rbx lon` could take the copy's file for the other script's and delete it. Each keeps its own file now.
+- **Reference in an older `instances` file that Git brought back:** when Studio had renamed the target since and the files had something new under the old name, `rbx lon` left the reference in the files on the new instance. It gets the target's new name now.
+- **Script copied on a Git branch that lacks a service:** when that service has a script with the same text in Studio, `rbx ps` and `rbx lon` took it out of there and into the copy's place. The copy is a new script now, and the service keeps its own.
+- **Something added in Studio to a folder that the files had moved to another service, then an older save:** when Studio reopens that save and it is deleted there, `rbx lon` no longer puts it back.
+- **Scripts with one text, moved on disk before Studio opens an older save:** the next `rbx ps` or `rbx lon` could take the file of a script sent after that save for another's, and its attributes were lost. Renium goes by the text each script had last now.
 
 ## 0.8.1 - 2026-12-31
 

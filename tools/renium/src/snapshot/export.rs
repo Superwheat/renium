@@ -20,11 +20,11 @@ use crate::app::timing::{
 };
 use crate::automation::reconcile::history;
 use crate::automation::reconcile::{
-    KeptOrder, KnownUnkept, LastSync, LeftStores, PlacesTaken, ProjectSnapshot, PulledEdits,
-    ScopeSet, SnapshotEntry, StoresApart, Unkept, UnkeptValues, apply_snapshot_paths,
-    capture_snapshot, entry_publish_state, keep_order, kept_order, last_synced_store,
-    name_moved_as_last, places_in_files, pulled_edits, script_folders, stores_beside_put_back,
-    sync_services,
+    HeldAtPull, HeldBack, KeptOrder, KnownUnkept, LastSync, LeftStores, PlacesTaken,
+    ProjectSnapshot, PulledEdits, ScopeSet, SnapshotEntry, StoresApart, Unkept, UnkeptValues,
+    apply_snapshot_paths, capture_snapshot, entry_publish_state, keep_order, kept_order,
+    last_synced_files, last_synced_store, name_moved_as_last, places_in_files, pulled_edits,
+    script_folders, stores_beside_put_back, sync_services,
 };
 use crate::automation::{op, presence::OPENS_STUDIO};
 use crate::bytecode::acquire_settings_file_locks;
@@ -1575,7 +1575,10 @@ impl ExportProjectStage {
         let guard = self.pull_guard.take();
         // A store that Studio left alone is no part of the pull.
         let beside = repair_reference_paths || guard.as_ref().is_some_and(|it| it.beside_moves);
+        let (mut held_back, mut held_at_pull) = (Vec::new(), None);
         if let Some(guard) = &guard {
+            (held_back, held_at_pull) =
+                self.hold_back(guard, project_root, (&current, &mut staged))?;
             guard.leave_unkept(project_root, &self.project_root, (&current, &mut staged))?;
         }
         if self.stops_at_local_work
@@ -1861,6 +1864,8 @@ impl ExportProjectStage {
             conflicts,
             synced: false,
             unheld: Vec::new(),
+            held_back,
+            held_at_pull,
             history_id: None,
             previous: Some(PublishBackups {
                 root: backup_root,
@@ -1933,6 +1938,62 @@ impl ExportProjectStage {
         let written = written.collect::<Vec<_>>();
         staged.extend(collect_publish_hashes(&self.project_root, &written)?);
         Ok(operations)
+    }
+
+    /// Has what Studio's switches hold back stand as at the last sync, and
+    /// tells the files that differ by it.
+    fn hold_back(
+        &self,
+        guard: &PullGuard,
+        project_root: &Path,
+        (current, staged): (&PathMap<PublishEntryState>, &mut PathMap<PublishEntryState>),
+    ) -> Result<(Vec<PathBuf>, Option<HeldAtPull>)> {
+        let told = guard.held_back.as_ref();
+        let told = told.and_then(|(switches, state)| Some(((*switches.get()?)?, state)));
+        let Some((held, state)) = told else {
+            return Ok(Default::default());
+        };
+        let last = guard.last_sync.clone();
+        let Some(last) = last.or_else(|| last_synced_files(state)) else {
+            return Ok(Default::default());
+        };
+        let read = |root: &Path, path: &Path| -> Result<Option<FileBytes>> {
+            let mut held = capture_snapshot(root, &[path.to_path_buf()])?;
+            Ok(match held.entries.remove(path) {
+                Some(SnapshotEntry::File(bytes)) => Some(bytes),
+                _ => None,
+            })
+        };
+        let files = |path: &Path| read(project_root, path);
+        let studio = |path: &Path| match read(&self.project_root, path)? {
+            None if current.get(path) == staged.get(path) => read(project_root, path),
+            staged => Ok(staged),
+        };
+        let mut stood = held.stand_in(
+            project_root,
+            (staged.iter())
+                .filter(|(path, state)| publish_digest(Some(state)) != last.digest(path))
+                .map(|(path, _)| path),
+            &last,
+            [&files, &studio],
+        )?;
+        let sourcemap = Path::new("sourcemap.json");
+        if stood.restructured
+            && let Some(state) = current.get(sourcemap)
+        {
+            fs::copy(
+                project_root.join(sourcemap),
+                self.project_root.join(sourcemap),
+            )?;
+            staged.insert(sourcemap.to_path_buf(), state.clone());
+        }
+        let scope = ScopeSet::new(&self.publish_paths);
+        let states = (PublishEntryState::Directory, |bytes: &FileBytes| {
+            file_publish_state(bytes)
+        });
+        let there = stood.held_at_pull(held);
+        let held_back = stood.place((&self.project_root, &scope), staged, states)?;
+        Ok((held_back, there))
     }
 
     /// Merges what the files and Studio changed since the last sync, and what
@@ -3142,6 +3203,10 @@ pub(crate) struct PublishedProjectChanges {
     pub(crate) synced: bool,
     /// What Studio changed that no file of the project can say.
     pub(crate) unheld: Vec<config::Unheld>,
+    /// The files that stand without what Studio's switches hold back.
+    pub(crate) held_back: Vec<PathBuf>,
+    /// What Studio has at these, where they are stores alone.
+    pub(crate) held_at_pull: Option<HeldAtPull>,
     pub(crate) previous: Option<PublishBackups>,
     /// The sync history entry a pull recorded for its replaced files.
     pub(crate) history_id: Option<String>,
@@ -3180,6 +3245,7 @@ impl PublishedProjectChanges {
         (unsent.chain(self.studio_overrides.keys())).all(told)
             && self.read_only_links_restored.is_empty()
             && self.unheld.is_empty()
+            && (self.held_back.is_empty() || self.held_at_pull.is_some())
     }
 
     /// `files`, those under its paths since, with what Studio holds where the
@@ -3302,7 +3368,12 @@ pub(crate) struct PullGuard {
     /// What `waiting_for_a_store` has.
     waiting: Vec<[PathBuf; 2]>,
     unkept: Option<PathBuf>,
+    /// What Studio's switches hold back, once Studio told, and where the state
+    /// of the last sync is.
+    held_back: Option<(ToldSwitches, PathBuf)>,
 }
+
+pub(crate) type ToldSwitches = Arc<OnceLock<Option<HeldBack>>>;
 
 /// Studio moved scripts too that the files moved in these stores, which are
 /// gone. Nothing was written.
@@ -3391,6 +3462,7 @@ impl PullGuard {
             moved_in: Vec::new(),
             waiting: Vec::new(),
             unkept: None,
+            held_back: None,
         }
     }
 
@@ -3416,6 +3488,15 @@ impl PullGuard {
     pub(crate) fn beside_moves(self, beside_moves: bool) -> Self {
         Self {
             beside_moves,
+            ..self
+        }
+    }
+
+    /// Has the pull leave out what the switches hold back of the changes since
+    /// the last sync, whose state is at `state`.
+    pub(crate) fn holding_back(self, switches: ToldSwitches, state: PathBuf) -> Self {
+        Self {
+            held_back: Some((switches, state)),
             ..self
         }
     }
@@ -3704,6 +3785,7 @@ impl SyncedFiles {
             moved_in: Vec::new(),
             waiting: Vec::new(),
             unkept: Some(self.unkept_path()),
+            held_back: None,
         }
     }
 

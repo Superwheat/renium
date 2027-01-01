@@ -722,10 +722,14 @@ pub(crate) fn selective_studio_services(
     context: &BoundContext,
     checkpoint: &StudioCheckpoint,
     state: &Value,
+    edited: Vec<String>,
 ) -> Result<Option<Vec<String>>> {
-    let Some(services) = checkpoint.changed_services(context, state) else {
+    let Some(mut services) = checkpoint.changed_services(context, state) else {
         return Ok(None);
     };
+    services.extend(edited);
+    services.sort();
+    services.dedup();
     if services.is_empty() || services.len() == sync_services().len() {
         return Ok(None);
     }
