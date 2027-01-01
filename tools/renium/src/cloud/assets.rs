@@ -965,6 +965,56 @@ fn an_option_nobody_gave_is_not_asked_for() {
     assert_eq!(url.query(), Some("userId=7&tags=a&tags=b"));
 }
 
+#[cfg(test)]
+#[test]
+fn every_limit_of_an_asset_search_reaches_roblox() {
+    use crate::tests::support::{KEY_ENV, runs_for_a_new_user};
+
+    if !runs_for_a_new_user("cloud::assets::every_limit_of_an_asset_search_reaches_roblox") {
+        return;
+    }
+    let web = crate::tests::web::Web::saying(|asked| {
+        let page = match asked.address.contains("/inventory-items") {
+            true => {
+                json!({ "inventoryItems": [{ "name": "Tree" }, { "name": "Car" }], "nextPageToken": "b" })
+            }
+            false => json!({ "creatorStoreAssets": [{ "id": 1 }], "nextPageCursor": "b" }),
+        };
+        Some(page.into())
+    });
+    let found = |request: Value| {
+        let found = search(&request, None).unwrap_or_else(|failure| panic!("{}", failure.0.m));
+        let [asked] = &web.asked()[..] else {
+            panic!("{request}")
+        };
+        let key = asked.header("x-api-key").map(str::to_string);
+        (asked.line(), key, found)
+    };
+    let (line, key, page) = found(json!({
+        "query": "tree", "assetType": "Audio", "maxResults": 500, "cursor": "a",
+        "facets": ["f1", "f2"], "tags": ["t1"], "verifiedCreatorsOnly": true,
+        "minPriceCents": 1, "maxPriceCents": 2, "audioMinDuration": 3, "audioMaxDuration": 4,
+    }));
+    assert_eq!(
+        line,
+        "GET apis.roblox.com/toolbox-service/v2/assets:search?searchCategoryType=Audio&query=tree&maxPageSize=100&pageToken=a&facets=f1&facets=f2&tags=t1&includeOnlyVerifiedCreators=true&minPriceCents=1&maxPriceCents=2&audioMinDurationSeconds=3&audioMaxDurationSeconds=4"
+    );
+    assert_eq!(key, None);
+    assert_eq!(page["results"], json!([{ "id": 1 }]));
+    assert_eq!(page["nextPageCursor"], "b");
+
+    let (line, key, page) = found(json!({
+        "scope": "inventory", "userId": 42, "query": "TREE", "assetType": "Model", "cursor": "a", "keyEnv": KEY_ENV,
+    }));
+    assert_eq!(
+        line,
+        "GET apis.roblox.com/cloud/v2/users/42/inventory-items?maxPageSize=25&pageToken=a&filter=inventoryItemAssetTypes%3DModel"
+    );
+    assert_eq!(key.as_deref(), Some("the-key"));
+    assert_eq!(page["results"], json!([{ "name": "Tree" }]));
+    assert_eq!(page["nextPageCursor"], "b");
+}
+
 #[test]
 fn only_a_request_that_names_no_credential_may_use_the_studio_login() {
     let request = |options: Value| {
