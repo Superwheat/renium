@@ -574,31 +574,6 @@ fn a_wait_that_runs_out_gives_what_there_is_and_how_to_go_on() {
 /// The smallest picture there is.
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89\0\0\0\rIDATx\x9cc\xf8\xcf\xc0\xf0\x1f\0\x05\0\x01\xff\x89\x99=\x1d\0\0\0\0IEND\xaeB`\x82";
 
-/// The parts of a form as it arrived: name, file name, type and content.
-fn parts(asked: &Asked) -> Vec<[String; 3]> {
-    let kind = asked.header("content-type").unwrap();
-    let (_, boundary) = kind.split_once("multipart/form-data; boundary=").unwrap();
-    let text = asked.text();
-    let between = format!("--{boundary}");
-    let parts = text.split(&between);
-    let parts = parts.filter_map(|part| part.strip_prefix("\r\n")?.split_once("\r\n\r\n"));
-    parts
-        .map(|(head, content)| {
-            let named = |name: &str| {
-                let found = head.split(&format!("{name}=\"")).nth(1);
-                found.map_or("", |rest| rest.split('"').next().unwrap())
-            };
-            let name = head.split(" name=\"").nth(1).unwrap().split('"').next();
-            let content = content.strip_suffix("\r\n").unwrap();
-            [
-                name.unwrap().to_string(),
-                named("filename").to_string(),
-                content.to_string(),
-            ]
-        })
-        .collect()
-}
-
 #[test]
 fn forms_files_and_raw_bodies_arrive_as_they_were_given() {
     if !alone("forms_files_and_raw_bodies_arrive_as_they_were_given") {
@@ -629,15 +604,15 @@ fn forms_files_and_raw_bodies_arrive_as_they_were_given() {
     );
     let files = format!("files=[{},{}]", json!(one), json!(two));
     let asked = sent(&["post", "/v1/a", "--form", "name=Example", "--file", &files]);
-    let arrived = parts(&asked);
-    assert_eq!(arrived[0], ["name", "", "Example"].map(str::to_string));
+    let arrived = asked.parts();
+    assert_eq!(arrived[0], ["name", "", "", "Example"].map(str::to_string));
     assert_eq!(
         arrived[1],
-        ["files", "one.txt", "one.txt"].map(str::to_string)
+        ["files", "one.txt", "application/octet-stream", "one.txt"].map(str::to_string)
     );
     assert_eq!(
         arrived[2],
-        ["files", "two.txt", "two.txt"].map(str::to_string)
+        ["files", "two.txt", "application/octet-stream", "two.txt"].map(str::to_string)
     );
     let asked = sent(&[
         "put",
@@ -669,8 +644,8 @@ fn an_asset_goes_back_to_a_version_by_its_form() {
         asked.line(),
         "POST apis.roblox.com/assets/v1/assets/99/versions:rollback"
     );
-    let expected = ["assetVersion", "", "assets/99/versions/3"].map(str::to_string);
-    assert_eq!(parts(&asked), [expected]);
+    let expected = ["assetVersion", "", "", "assets/99/versions/3"].map(str::to_string);
+    assert_eq!(asked.parts(), [expected]);
 }
 
 #[test]
@@ -700,8 +675,8 @@ fn every_picture_of_an_upload_is_tried_and_told() {
     }
     let asked = web.asked();
     assert_eq!(asked.len(), 3);
-    let sent = parts(&asked[0]);
-    let request: Value = serde_json::from_str(&sent[0][2]).unwrap();
+    let sent = asked[0].parts();
+    let request: Value = serde_json::from_str(&sent[0][3]).unwrap();
     assert_eq!(request["displayName"], "Art 1");
     assert_eq!(
         request["creationContext"]["creator"],
@@ -973,7 +948,7 @@ fn a_product_is_made_and_changed_by_options_and_shown_as_it_stands_then() {
         Some(if asked.method == "GET" { shown } else { made }.into())
     });
     let form = |asked: &Asked| {
-        let fields = parts(asked).into_iter().map(|[name, file, content]| {
+        let fields = asked.parts().into_iter().map(|[name, file, _, content]| {
             let value = if file.is_empty() { content } else { file };
             format!("{name}={value}")
         });
