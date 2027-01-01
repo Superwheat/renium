@@ -3702,6 +3702,9 @@ local function queueNativeRootWrite(instance, propertyName, rawValue, change, ct
 		value = decoded
 	end
 	local okRead, current = readProperty(instance, propertyName)
+	if typeof(current) == "EnumItem" and type(value) == "string" then
+		value = current.EnumType:FromName(value) -- so that its event is known as this write's
+	end
 	-- What plugins cannot read is in an instance that was loaded with it. The
 	-- host reads it back.
 	local held = if okRead
@@ -3744,7 +3747,7 @@ local function queueNativeRootWrite(instance, propertyName, rawValue, change, ct
 	stats.nativeRootWrites = stats.nativeRootWrites or {}
 	table.insert(stats.nativeRootWrites, {
 		index = index, className = instance.ClassName, pathSegments = change.pathSegments,
-		pathOrdinals = change.pathOrdinals, name = propertyName, value = rawValue,
+		pathOrdinals = change.pathOrdinals or table.create(#change.pathSegments, 1), name = propertyName, value = rawValue,
 	})
 	markLiveMutation(ctx, instance)
 	stats.propertyUpdated += 1
