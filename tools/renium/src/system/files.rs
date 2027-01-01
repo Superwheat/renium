@@ -1826,6 +1826,21 @@ mod reach_tests {
     }
 
     #[test]
+    fn a_wait_for_deletions_ends_when_nothing_of_them_is_left() {
+        let folder = crate::tests::support::temp_dir("discards");
+        for wait in [wait_for_discards, wait_for_discards_in_projects] {
+            let staged = folder.join("staged");
+            fs::create_dir(&staged).unwrap();
+            for number in 0..2000 {
+                fs::write(staged.join(number.to_string()), "").unwrap();
+            }
+            discard_directory(&staged);
+            wait();
+            assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
     fn a_state_folder_that_went_is_not_used_again() {
         let project = crate::tests::support::temp_dir("state-went");
         let state = project.join(".renium");

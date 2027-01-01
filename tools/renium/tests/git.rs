@@ -374,12 +374,17 @@ fn a_command_has_deleted_what_it_replaced_when_it_ends() {
         repository.write(&file, "return 1\n");
     }
     repository.rbx(&["bep", "-o", "../place.rbxl"]);
-    repository.rbx(&["pi", "../place.rbxl"]);
-    repository.rbx(&["rev", "--sync", "latest"]);
-    for folder in [".", "..", ".renium", "src", "instances"] {
-        let left = fs::read_dir(repository.root.join(folder)).unwrap();
-        let mut left = left.map(|entry| entry.unwrap().file_name());
-        let left = left.find(|name| name.to_string_lossy().starts_with(".renium-trash-"));
-        assert_eq!(left, None, "in {folder}");
+    // A later command deletes what an earlier one left.
+    for command in [
+        ["pi", "../place.rbxl"].as_slice(),
+        &["rev", "--sync", "latest"],
+    ] {
+        repository.rbx(command);
+        for folder in [".", "..", ".renium", "src", "instances"] {
+            let left = fs::read_dir(repository.root.join(folder)).unwrap();
+            let mut left = left.map(|entry| entry.unwrap().file_name());
+            let left = left.find(|name| name.to_string_lossy().starts_with(".renium-trash-"));
+            assert_eq!(left, None, "in {folder} after {command:?}");
+        }
     }
 }

@@ -3397,4 +3397,34 @@ mod heavy_delta_tests {
             "swapped twin reference must reject by-order pairing and fall back"
         );
     }
+
+    /// A service of which Studio lost or got most is sent as that, and not
+    /// imported anew: each instance that is still there stays the one it is.
+    #[test]
+    fn a_large_removal_or_addition_is_sent_as_such() {
+        let store = |parts: usize| {
+            let root = ("root", "Workspace", "Workspace", None);
+            let mut instances = vec![SettingsBytecodeInstance::new(
+                root.0.into(),
+                root.1.into(),
+                root.2.into(),
+                root.3,
+            )];
+            instances.extend((0..parts).map(|part| {
+                let (id, name) = (format!("part-{part}"), format!("Part{part}"));
+                SettingsBytecodeInstance::new(id, name, "Part".into(), Some(0))
+            }));
+            let version = SETTINGS_BINARY_VERSION;
+            let store = SettingsBytecode { version, instances };
+            let bytes = crate::settings::bytecode::encode_settings_bytecode(&store).unwrap();
+            SnapshotEntry::file(bytes)
+        };
+        let [few, many] = [10_000, 10_001 + MAX_CHANGED_INSTANCES].map(store);
+        let path = Path::new("instances/Workspace.renium");
+        for (files, studio) in [(&few, &many), (&many, &few)] {
+            let sides = (Some(files), Some(studio));
+            let sent = changed_instances_alone(path, sides.0, sides.1, true, true, true).unwrap();
+            assert!(!matches!(sent, ChangedInstances::Imported(_)));
+        }
+    }
 }
