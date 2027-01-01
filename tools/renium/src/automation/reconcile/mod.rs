@@ -114,7 +114,7 @@ mod text_merge;
 mod types;
 mod unkept;
 mod unlike_rows;
-pub(crate) use types::NativeRelay;
+pub(crate) use types::{LiveRelay, NativeRelay};
 pub(crate) mod verify;
 
 pub(crate) use aside::{Aside, edited_aside, keep_aside, sent_aside, settle_aside, told_aside};

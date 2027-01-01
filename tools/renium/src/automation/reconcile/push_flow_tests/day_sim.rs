@@ -393,7 +393,7 @@ fn touched(
                     restructured,
                     refers_out,
                     path,
-                    now,
+                    now: Some(now),
                 });
             }
         }

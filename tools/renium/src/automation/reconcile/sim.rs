@@ -1872,7 +1872,7 @@ fn instance_outcome(index: usize) {
     INSTANCE_COUNTS[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-const STRUCTURE_OUTCOMES: [&str; 17] = [
+const STRUCTURE_OUTCOMES: [&str; 18] = [
     "a pull of what came, left or moved wrote",
     "a pull of what came, left or moved wrote in several services",
     "a pull wrote instances that came",
@@ -1890,10 +1890,11 @@ const STRUCTURE_OUTCOMES: [&str; 17] = [
     "a pull of what came, left or moved wrote two stores of a service",
     "a pull wrote the store of a mapped folder that a push changed the instances of",
     "a pull wrote a store of a mapped service over a pushed value",
+    "a pull of what came, left or moved made or removed the file of a script",
 ];
 
-static STRUCTURE_COUNTS: [std::sync::atomic::AtomicUsize; 17] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 17];
+static STRUCTURE_COUNTS: [std::sync::atomic::AtomicUsize; 18] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 18];
 
 fn structure_outcome(index: usize) {
     STRUCTURE_COUNTS[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2656,8 +2657,10 @@ fn scoped_pull_step(
     let in_parts = |taken: TouchedStores, held: &ProjectSnapshot, whole: &ProjectSnapshot| {
         let mut project = held.clone();
         for store in taken.stores {
-            let now = SnapshotEntry::File(store.now);
-            project.entries.insert(store.path, now);
+            match store.now {
+                Some(now) => _ = project.entries.insert(store.path, SnapshotEntry::File(now)),
+                None => _ = project.entries.remove(&store.path),
+            }
         }
         let paths = (taken
             .whole
@@ -3053,6 +3056,9 @@ fn structure_pull(
     if files.iter().any(|file| is_source_path(&file.path)) {
         reached.insert(10);
     }
+    if (files.iter()).any(|file| file.now.is_none() || !held.entries.contains_key(&file.path)) {
+        reached.insert(17);
+    }
     let mut written = BTreeMap::<_, usize>::new();
     for (store, plan) in &plans {
         let Some(file) = files.iter().find(|file| file.path == *store) else {
@@ -3086,7 +3092,11 @@ fn structure_pull(
             reached.insert(12);
         }
         if let Some(files) = sent.stores.get(*store) {
-            reached.insert(if *files == file.now { 9 } else { 8 });
+            reached.insert(if Some(files) == file.now.as_ref() {
+                9
+            } else {
+                8
+            });
             if is_mapped {
                 reached.insert(15);
             }
@@ -3233,7 +3243,10 @@ fn mapped_pull(
     let wrote = !taken.stores.is_empty();
     let mut project = held;
     for store in taken.stores {
-        (project.entries).insert(store.path, SnapshotEntry::File(store.now));
+        match store.now {
+            Some(now) => _ = project.entries.insert(store.path, SnapshotEntry::File(now)),
+            None => _ = project.entries.remove(&store.path),
+        }
     }
     let is_whole = |path: &Path| {
         let service = service_of_store(path).or_else(|| service_of(path));
