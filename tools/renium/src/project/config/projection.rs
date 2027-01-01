@@ -1513,6 +1513,10 @@ impl CachedProjection {
             *spellings.entry(in_any_case(source)).or_default() += 1;
         }
         let mut places = StagedPlaces::of(loaded)?;
+        let mut elsewhere = self.services.values().flat_map(|record| &record.elsewhere);
+        if !elsewhere.any(|taken| changed.iter().any(|source| source.starts_with(taken))) {
+            places.elsewhere = Some(Arc::default());
+        }
         for source in changed {
             let has_twin = spellings[&in_any_case(&source)] > 1;
             let stands = |root: &Path, at: &Path| {
