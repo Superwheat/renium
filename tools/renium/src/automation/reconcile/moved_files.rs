@@ -998,7 +998,7 @@ pub(crate) fn other_file_form(path: &Path) -> Option<PathBuf> {
 }
 
 /// Whether each file of one name is an instance in the folder of `file`.
-fn is_apart(file: &Path) -> bool {
+pub(super) fn is_apart(file: &Path) -> bool {
     let folder = file.parent().unwrap_or(file);
     config::cached_script_naming(folder).apart
 }
