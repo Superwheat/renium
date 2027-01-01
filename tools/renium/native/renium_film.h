@@ -11,10 +11,13 @@ constexpr std::uint32_t kFilmSlots = 120;
 constexpr std::size_t kFilmPictures = 8192;
 
 // What is asked for: a recording, one picture with all its colors, or that the
-// window goes on showing its picture while others are drawn and taken.
+// window goes on showing its picture while others are drawn, which are taken
+// whenever one is asked for.
 enum FilmKind : std::uint32_t { kFilm, kWhole, kStill };
 // For so many seconds at most.
 constexpr int kStillSeconds = 10;
+// What Renium writes for the number of a picture to ask for the next one.
+constexpr std::uint64_t kFilmAsked = ~std::uint64_t{0};
 
 struct FilmSlot {
     // The how manieth picture it holds, and 0 while it is free.
@@ -30,7 +33,8 @@ struct FilmHeader {
     // The view, which gets another window when Play starts or stops.
     std::atomic<std::uint64_t> window;
     std::atomic<std::uint32_t> active;
-    // Pictures nobody made room for in time.
+    // Pictures nobody made room for in time, or how often a window that keeps
+    // its picture showed it.
     std::atomic<std::uint32_t> lost;
     // What a picture takes that has become too big for its place.
     std::atomic<std::uint64_t> wanted;

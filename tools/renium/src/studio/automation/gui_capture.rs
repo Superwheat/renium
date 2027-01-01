@@ -54,9 +54,10 @@ impl Source {
         preview: &Value,
     ) -> Result<(u32, u32, Vec<u8>)> {
         match self {
-            Self::Window(window) => input_inject::capture_window_rgba(window, &|| {
-                drawn_viewport_size(bridge, target, player)
-            }),
+            Self::Window(window) => {
+                let drawn_size = || drawn_viewport_size(bridge, target, player);
+                input_inject::capture_window_rgba(window, &drawn_size, !preview.is_null())
+            }
             Self::View => drawn_view(bridge, target, player, preview),
         }
     }

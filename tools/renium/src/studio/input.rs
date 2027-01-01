@@ -239,7 +239,7 @@ impl StudioWindow {
         if matches!(self.shown, Shown::Window(_))
             && let Some(place) = self.place()?
         {
-            self.still = super::film::Still::start(self.pid()?, place.view)?;
+            self.still = super::film::Still::start(self.pid()?, &place)?;
         }
         Ok(())
     }
@@ -656,13 +656,20 @@ pub fn post_text(window: &StudioWindow, text: &str) -> Result<()> {
 /// all had, or None while the size changes.
 pub type DrawnSize<'a> = &'a dyn Fn() -> Option<(i32, i32)>;
 
-pub fn capture_window_rgba(window: &StudioWindow, drawn_size: DrawnSize<'_>) -> Result<Pixels> {
+/// The view of the window, or the one drawn instead of it, and whether an
+/// interface was `opened` in that since it was first drawn.
+pub fn capture_window_rgba(
+    window: &StudioWindow,
+    drawn_size: DrawnSize<'_>,
+    opened: bool,
+) -> Result<Pixels> {
     match &window.shown {
         Shown::Engine(view) => view.picture(view.size.or_else(drawn_size)),
         Shown::Window(handle) => {
             #[cfg(windows)]
             platform::ensure_drawn_desktop()?;
-            let mut taken = view::picture(&handle.view, drawn_size, window.still.is_some())?;
+            let mut taken =
+                view::picture(&handle.view, drawn_size, (window.still.as_ref(), opened))?;
             swap_red_and_blue(&mut taken.2);
             Ok(taken)
         }

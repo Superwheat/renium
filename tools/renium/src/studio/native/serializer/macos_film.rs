@@ -49,3 +49,14 @@ pub(super) fn probe(pid: u32) -> Result<serde_json::Value> {
     ask_helper(pid, FILM_REQUEST, PROBE, [0; 2], &[0; 16], &[])?;
     Ok(serde_json::json!({"contract": "drawables of Metal; no engine offsets"}))
 }
+
+#[cfg(test)]
+#[test]
+fn a_window_keeps_its_picture_while_others_are_drawn_and_taken() {
+    assert!(
+        crate::tests::support::native_test("renium-film-test")
+            .status()
+            .expect("run macOS picture regression")
+            .success()
+    );
+}

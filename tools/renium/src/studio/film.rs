@@ -11,13 +11,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 
-use super::input::{COVERED, StudioWindow};
+use super::input::{COVERED, Pixels, Place, StudioWindow};
 use super::native::serializer::FilmHook;
 
 pub(crate) const VERSION: u32 = 1;
 
 /// What Studio is asked for: a recording, one picture with all its colors, or
-/// that its window goes on showing the picture it has.
+/// that its window goes on showing the picture it has while others are taken.
 #[derive(Clone, Copy, Debug, serde::Deserialize, PartialEq, serde::Serialize)]
 pub(crate) enum Kind {
     Film,
@@ -27,6 +27,8 @@ pub(crate) enum Kind {
 
 const SLOTS: usize = 120;
 const PICTURES: usize = 8192;
+/// The number of a picture that is asked for.
+const ASKED: u64 = u64::MAX;
 /// What waits here while the encoder is behind.
 const WAITING_BYTES: usize = 256 << 20;
 /// How long nothing is drawn before the view is looked for again.
@@ -90,6 +92,41 @@ impl Shared {
     fn header(&self) -> &Header {
         // SAFETY: it was written in `new` and stays as long as the memory.
         unsafe { &*self.memory.start.cast::<Header>() }
+    }
+
+    fn is_active(&self) -> bool {
+        self.header().active.load(Ordering::Acquire) != 0
+    }
+
+    /// The single picture, once its number is not `before` any more. None where
+    /// it has no room, or Studio has ended this.
+    fn single(&self, before: u64, asked: Instant) -> Result<Option<Pixels>> {
+        let header = self.header();
+        let slot = &header.slot[0];
+        while slot.number.load(Ordering::Acquire) == before {
+            if !self.is_active() || header.wanted.load(Ordering::Acquire) > header.slot_bytes {
+                return Ok(None);
+            }
+            ensure!(asked.elapsed() < LIMIT, "Studio drew nothing");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let size = slot.width as usize * slot.height as usize * 4;
+        ensure!(
+            size <= header.slot_bytes as usize,
+            "Studio handed over a picture that does not fit its place"
+        );
+        // SAFETY: the memory has this room behind the header, and Studio leaves
+        // the picture alone while it has a number.
+        let start = unsafe { self.memory.start.add(PICTURES) };
+        let pixels = unsafe { std::slice::from_raw_parts(start, size) }.to_vec();
+        Ok(Some((slot.width, slot.height, pixels)))
+    }
+
+    /// The next picture that Studio draws from now on.
+    fn ask(&self) -> Result<Option<Pixels>> {
+        let number = &self.header().slot[0].number;
+        number.store(ASKED, Ordering::Release);
+        self.single(ASKED, Instant::now())
     }
 
     fn error(&self) -> String {
@@ -182,10 +219,12 @@ impl Clock {
     }
 }
 
+/// How long Studio has for a single picture.
+const LIMIT: Duration = Duration::from_secs(5);
+
 /// The next picture that Studio draws of the view at `place`, with all its
 /// colors.
-pub(crate) fn whole(pid: u32, place: &super::input::Place) -> Result<super::input::Pixels> {
-    const LIMIT: Duration = Duration::from_secs(5);
+pub(crate) fn whole(pid: u32, place: &Place) -> Result<Pixels> {
     let asked = Instant::now();
     let (width, height) = place.size;
     let mut bytes = width.max(1) as usize * height.max(1) as usize * 4;
@@ -193,33 +232,16 @@ pub(crate) fn whole(pid: u32, place: &super::input::Place) -> Result<super::inpu
         let room = (1, bytes.next_multiple_of(4096));
         let shared = Shared::with(pid, place.view, room)?;
         let _hook = FilmHook::single(pid, shared.memory.name(), Kind::Whole)?;
-        let header = shared.header();
-        let slot = &header.slot[0];
-        while header.wanted.load(Ordering::Acquire) <= room.1 as u64 {
-            if slot.number.load(Ordering::Acquire) != 0 {
-                let size = slot.width as usize * slot.height as usize * 4;
-                ensure!(
-                    size <= room.1,
-                    "Studio handed over a picture that does not fit its place"
-                );
-                // SAFETY: the memory has this room behind the header, and
-                // Studio leaves the picture alone while it has a number.
-                let start = unsafe { shared.memory.start.add(PICTURES) };
-                let pixels = unsafe { std::slice::from_raw_parts(start, size) }.to_vec();
-                return Ok((slot.width, slot.height, pixels));
-            }
-            if header.active.load(Ordering::Acquire) == 0 {
-                bail!("{}", shared.error());
-            }
-            ensure!(asked.elapsed() < LIMIT, "Studio drew nothing");
-            std::thread::sleep(Duration::from_millis(1));
+        if let Some(pixels) = shared.single(0, asked)? {
+            return Ok(pixels);
         }
-        bytes = header.wanted.load(Ordering::Acquire) as usize;
+        ensure!(shared.is_active(), "{}", shared.error());
+        bytes = shared.header().wanted.load(Ordering::Acquire) as usize;
     }
 }
 
 /// As long as this lives the window goes on showing the picture it had, for who
-/// works in that Studio, while another view is drawn and taken.
+/// works in that Studio, while another view is drawn and its pictures are taken.
 pub(crate) struct Still {
     // Ends before its memory goes.
     _hook: FilmHook,
@@ -229,40 +251,50 @@ pub(crate) struct Still {
 impl Still {
     /// None where Studio draws nothing just now, as nobody sees a change then, or
     /// cannot do it.
-    pub(crate) fn start(pid: u32, view: i64) -> Result<Option<Self>> {
+    pub(crate) fn start(pid: u32, place: &Place) -> Result<Option<Self>> {
         const LIMIT: Duration = Duration::from_millis(500);
-        let shared = Shared::with(pid, view, (1, 4096))?;
+        let bytes = place.size.0.max(1) as usize * place.size.1.max(1) as usize * 4;
+        let shared = Shared::with(pid, place.view, (1, bytes.next_multiple_of(4096)))?;
         let hook = FilmHook::single(pid, shared.memory.name(), Kind::Still)?;
+        let still = Self {
+            _hook: hook,
+            shared,
+        };
         let asked = Instant::now();
-        while shared.header().slot[0].number.load(Ordering::Acquire) == 0 {
-            ensure!(
-                shared.header().active.load(Ordering::Acquire) != 0,
-                "{}",
-                shared.error()
-            );
-            // The helper of a Studio that was open before an update takes this for a
-            // picture, and asks for room.
-            let is_old = shared.header().wanted.load(Ordering::Acquire) != 0;
+        while still.shown() == 0 {
+            ensure!(still.shared.is_active(), "{}", still.shared.error());
+            // The helper of a Studio that was open before an update takes a
+            // picture without being asked.
+            let header = still.shared.header();
+            let is_old = header.slot[0].number.load(Ordering::Acquire) != 0
+                || header.wanted.load(Ordering::Acquire) != 0;
             if is_old || asked.elapsed() >= LIMIT {
                 return Ok(None);
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        Ok(Some(Self {
-            _hook: hook,
-            shared,
-        }))
+        Ok(Some(still))
+    }
+
+    /// How often the window showed the picture it keeps.
+    fn shown(&self) -> u32 {
+        self.shared.header().lost.load(Ordering::Acquire)
+    }
+
+    /// The next picture that Studio draws, with all its colors. None where the
+    /// window does not keep its own any more.
+    pub(crate) fn picture(&self) -> Result<Option<Pixels>> {
+        self.shared.ask()
     }
 
     /// Ends it once Studio has shown its window a few times more: a picture of
     /// the other view can still be on its way. Nobody has to wait for that.
     pub(crate) fn end_soon(self) {
-        const PICTURES_ON_THEIR_WAY: u64 = 3;
+        const PICTURES_ON_THEIR_WAY: u32 = 3;
         const LIMIT: Duration = Duration::from_millis(250);
         std::thread::spawn(move || {
-            let shown = || self.shared.header().slot[0].number.load(Ordering::Acquire);
-            let (last, asked) = (shown() + PICTURES_ON_THEIR_WAY, Instant::now());
-            while shown() < last && asked.elapsed() < LIMIT {
+            let (last, asked) = (self.shown() + PICTURES_ON_THEIR_WAY, Instant::now());
+            while self.shown() < last && asked.elapsed() < LIMIT {
                 std::thread::sleep(Duration::from_millis(2));
             }
         });
@@ -611,4 +643,44 @@ mod memory {
             }
         }
     }
+}
+
+#[test]
+fn a_picture_that_is_asked_for_is_drawn_after_that() {
+    // What stands for Studio draws the next number every millisecond.
+    let shared = Shared::with(std::process::id(), 0, (1, 4096)).unwrap();
+    let drawn = AtomicU32::new(0);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let (header, slot) = (shared.header(), &shared.header().slot[0]);
+            let start = unsafe { shared.memory.start.add(PICTURES) };
+            while shared.is_active() {
+                let now = drawn.fetch_add(1, Ordering::SeqCst) + 1;
+                if slot.number.load(Ordering::Acquire) == ASKED {
+                    unsafe {
+                        start.cast::<u32>().write(now);
+                        let slot = std::ptr::from_ref(slot).cast_mut();
+                        (&raw mut (*slot).width).write(1);
+                        (&raw mut (*slot).height).write(1);
+                    }
+                    slot.number.store(now.into(), Ordering::Release);
+                }
+                if now == 200 {
+                    header.active.store(0, Ordering::Release);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        for _ in 0..5 {
+            let before = drawn.load(Ordering::SeqCst);
+            let (width, height, pixels) = shared.ask().unwrap().unwrap();
+            let shown = u32::from_ne_bytes(pixels.try_into().unwrap());
+            assert!((width, height) == (1, 1) && shown > before);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        while shared.is_active() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(shared.ask().unwrap().is_none(), "Studio has ended it");
+    });
 }

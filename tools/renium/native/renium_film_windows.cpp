@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -70,10 +72,15 @@ struct Pending {
 struct Film {
     Shared shared;
     std::wstring name;
-    // Whether it takes all colors, or none and the window keeps its picture.
+    // Whether it takes all colors, and whether the window keeps its picture.
     bool whole = false, still = false;
     std::int64_t interval = 0;
     std::int64_t next = 0;
+    // The picture that the window keeps, and until when.
+    Com<ID3D11Texture2D> kept;
+    D3D11_TEXTURE2D_DESC like{};
+    ID3D11Device* keeper = nullptr;
+    std::int64_t until = 0;
 
     ID3D11Device* device = nullptr;
     D3D11_TEXTURE2D_DESC drawn{};
@@ -84,7 +91,8 @@ struct Film {
     Com<ID3D11Buffer> size, planes;
     Com<ID3D11UnorderedAccessView> written;
     Pending pending[kPending];
-    unsigned first = 0, count = 0;
+    // Single pictures come one after the other.
+    unsigned room = kPending, first = 0, count = 0;
 
     std::mutex mutex;
     std::condition_variable wake;
@@ -117,10 +125,10 @@ void Say(FilmHeader& header, const char* why) {
     header.active.store(0, std::memory_order_release);
 }
 
-FilmSlot* FreeSlot(FilmHeader& header, std::uint32_t bytes) {
+FilmSlot* FreeSlot(FilmHeader& header, std::uint32_t bytes, std::uint64_t free) {
     if (bytes > header.slot_bytes) return nullptr;
     for (std::uint32_t i = 0; i < header.slots; ++i)
-        if (!header.slot[i].number.load(std::memory_order_acquire)) return &header.slot[i];
+        if (header.slot[i].number.load(std::memory_order_acquire) == free) return &header.slot[i];
     return nullptr;
 }
 
@@ -137,7 +145,7 @@ void Film::Copy() {
         auto& next = pending[at];
         if (next.stage.load(std::memory_order_acquire) != Pending::kMapped) continue;
         lock.unlock();
-        if (auto* slot = FreeSlot(header, Bytes())) {
+        if (auto* slot = FreeSlot(header, Bytes(), still ? kFilmAsked : 0)) {
             const auto index = static_cast<std::size_t>(slot - header.slot);
             std::memcpy(FilmPicture(&header, index), next.bytes, Bytes());
             slot->ticks = next.ticks;
@@ -151,7 +159,7 @@ void Film::Copy() {
             header.lost.fetch_add(1, std::memory_order_relaxed);
         }
         next.stage.store(Pending::kCopied, std::memory_order_release);
-        at = (at + 1) % kPending;
+        at = (at + 1) % room;
     }
 }
 
@@ -191,13 +199,13 @@ void Film::Fit(ID3D11Device* on, const D3D11_TEXTURE2D_DESC& back) {
     view.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
     Check(on->CreateUnorderedAccessView(planes.it, &view, written.Put()), "The turned picture cannot be written");
     const D3D11_BUFFER_DESC read{Bytes(), D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
-    for (auto& one : pending) Check(on->CreateBuffer(&read, nullptr, one.buffer.Put()), "No room for the way out");
+    for (unsigned i = 0; i < room; ++i) Check(on->CreateBuffer(&read, nullptr, pending[i].buffer.Put()), "No room for the way out");
     device = on;
 }
 
 void Film::Collect(ID3D11DeviceContext* context, bool wait) {
     for (unsigned i = 0; i < count; ++i) {
-        auto& one = pending[(first + i) % kPending];
+        auto& one = pending[(first + i) % room];
         if (one.stage.load(std::memory_order_acquire) != Pending::kDrawn) continue;
         D3D11_MAPPED_SUBRESOURCE mapped{};
         const HRESULT result = context->Map(one.buffer.it, 0, D3D11_MAP_READ, wait ? 0 : D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
@@ -210,7 +218,7 @@ void Film::Collect(ID3D11DeviceContext* context, bool wait) {
     while (count && pending[first].stage.load(std::memory_order_acquire) == Pending::kCopied) {
         context->Unmap(pending[first].buffer.it, 0);
         pending[first].stage.store(Pending::kFree, std::memory_order_relaxed);
-        first = (first + 1) % kPending;
+        first = (first + 1) % room;
         --count;
     }
 }
@@ -241,7 +249,7 @@ void Film::Draw(ID3D11DeviceContext* context, ID3D11Texture2D* back, std::int64_
     context->CSSetConstantBuffers(0, 1, &old_size.it);
     for (UINT i = 0; i < class_count; ++i) if (classes[i]) classes[i]->Release();
 
-    auto& one = pending[(first + count++) % kPending];
+    auto& one = pending[(first + count++) % room];
     context->CopyResource(one.buffer.it, planes.it);
     one.ticks = now;
     one.stage.store(Pending::kDrawn, std::memory_order_release);
@@ -273,11 +281,12 @@ void Film::Present(IDXGISwapChain* chain) {
 
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
-    if (next && now.QuadPart < next - interval / 4) return;
+    if (still ? count || shared.header->slot[0].number.load(std::memory_order_acquire) != kFilmAsked
+              : next && now.QuadPart < next - interval / 4) return;
     Fit(on.it, size_of);
     if (size_of.Width != drawn.Width || size_of.Height != drawn.Height || size_of.Format != drawn.Format) return;
     next = next && now.QuadPart < next + interval ? next + interval : now.QuadPart + interval;
-    if (count == kPending) shared.header->lost.fetch_add(1, std::memory_order_relaxed);
+    if (count == room) shared.header->lost.fetch_add(1, std::memory_order_relaxed);
     else Draw(context.it, back.it, now.QuadPart);
     if (whole) Collect(context.it, true);
 }
@@ -297,37 +306,105 @@ void Film::Stay(IDXGISwapChain* chain) {
     back->GetDesc(&now);
     LARGE_INTEGER time;
     QueryPerformanceCounter(&time);
-    if (!picture) {
-        drawn = now;
-        device = on.it;
-        next = time.QuadPart + interval;
+    if (!kept) {
+        like = now;
+        keeper = on.it;
+        until = time.QuadPart + interval;
         now.Usage = D3D11_USAGE_DEFAULT;
         now.CPUAccessFlags = now.MiscFlags = 0;
-        Check(on->CreateTexture2D(&now, nullptr, picture.Put()), "No room for a picture");
-        context->CopyResource(picture.it, back.it);
-    } else if (time.QuadPart > next || on.it != device || now.Width != drawn.Width || now.Height != drawn.Height || now.Format != drawn.Format) {
+        Check(on->CreateTexture2D(&now, nullptr, kept.Put()), "No room for a picture");
+        context->CopyResource(kept.it, back.it);
+    } else if (time.QuadPart > until || on.it != keeper || now.Width != like.Width || now.Height != like.Height || now.Format != like.Format) {
         throw std::runtime_error("The view changed or stood still for too long");
     } else {
-        context->CopyResource(back.it, picture.it);
+        context->CopyResource(back.it, kept.it);
     }
-    shared.header->slot[0].number.fetch_add(1, std::memory_order_release);
+    shared.header->lost.fetch_add(1, std::memory_order_release);
 }
 
 HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* chain, UINT interval, UINT flags) {
     if (!(flags & DXGI_PRESENT_TEST)) {
         std::unique_lock lock(g_mutex, std::try_to_lock);
-        if (lock) for (const bool still : {false, true}) for (const auto& film : g_films) {
-            if (film->still != still || !film->Running()) continue;
-            try { still ? film->Stay(chain) : film->Present(chain); }
+        // All take their picture before a window gets its own back.
+        if (lock) for (const bool stays : {false, true}) for (const auto& film : g_films) {
+            if ((stays && !film->still) || !film->Running()) continue;
+            try { stays ? film->Stay(chain) : film->Present(chain); }
             catch (const std::exception& error) { Say(*film->shared.header, error.what()); }
         }
     }
     return g_present.load(std::memory_order_acquire)(chain, interval, flags);
 }
 
+// Where a library of the system holds the function that shows a picture. The
+// function's first bytes tell whether that is still so.
+struct Known {
+    wchar_t library[32];
+    DWORD stamp, size, slot, function;
+    std::uint8_t code[32];
+};
+
+// The library `at` lies in, with how large it is, or null.
+const std::uint8_t* LibraryOf(const void* at, Known& known) {
+    HMODULE library = nullptr;
+    wchar_t path[MAX_PATH]{};
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(at), &library)
+        || !GetModuleFileNameW(library, path, MAX_PATH - 1)) return nullptr;
+    const auto base = reinterpret_cast<const std::uint8_t*>(library);
+    const auto& image = *reinterpret_cast<const IMAGE_NT_HEADERS*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    const wchar_t* name = std::wcsrchr(path, L'\\');
+    name = name ? name + 1 : path;
+    if (std::wcslen(name) >= std::size(known.library)) return nullptr;
+    std::wcscpy(known.library, name);
+    known.stamp = image.FileHeader.TimeDateStamp;
+    known.size = image.OptionalHeader.SizeOfImage;
+    return base;
+}
+
+// What is known of this slot, unless its function is another program's.
+bool Describe(void** slot, Known& known) {
+    const auto base = LibraryOf(slot, known);
+    if (!base) return false;
+    const auto code = static_cast<const std::uint8_t*>(*slot);
+    if (code < base || code + sizeof(known.code) > base + known.size) return false;
+    known.slot = static_cast<DWORD>(reinterpret_cast<const std::uint8_t*>(slot) - base);
+    known.function = static_cast<DWORD>(code - base);
+    std::memcpy(known.code, code, sizeof(known.code));
+    return true;
+}
+
+// A file beside this library, for every Studio that opens later: making a
+// graphics device to find the slot takes up to half a second.
+struct Note {
+    HANDLE file = INVALID_HANDLE_VALUE;
+    explicit Note(bool writes) {
+        HMODULE self = nullptr;
+        wchar_t path[MAX_PATH]{};
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&LibraryOf), &self);
+        GetModuleFileNameW(self, path, MAX_PATH - 1);
+        wchar_t* const name = std::wcsrchr(path, L'\\');
+        if (!name || name + 20 > path + MAX_PATH) return;
+        std::wcscpy(name + 1, L"renium-film.note");
+        file = CreateFileW(path, writes ? GENERIC_WRITE : GENERIC_READ, writes ? 0 : FILE_SHARE_READ, nullptr, writes ? CREATE_ALWAYS : OPEN_EXISTING, 0, nullptr);
+    }
+    ~Note() { if (file != INVALID_HANDLE_VALUE) CloseHandle(file); }
+};
+
+void** FromNote() {
+    Known noted{}, now{};
+    DWORD read = 0;
+    Note note(false);
+    if (!ReadFile(note.file, &noted, sizeof(noted), &read, nullptr) || read != sizeof(noted)) return nullptr;
+    noted.library[std::size(noted.library) - 1] = 0;
+    const auto base = reinterpret_cast<std::uint8_t*>(GetModuleHandleW(noted.library));
+    if (!base || !LibraryOf(base, now) || now.stamp != noted.stamp || now.size != noted.size || noted.slot % sizeof(void*)
+        || noted.slot > now.size - sizeof(void*)) return nullptr;
+    const auto slot = reinterpret_cast<void**>(base + noted.slot);
+    return Describe(slot, now) && !std::memcmp(&now, &noted, sizeof(now)) ? slot : nullptr;
+}
+
 // Every swap chain of the process has the functions of this one.
 void FindPresent() {
-    if (g_slot) return;
+    if (g_slot || (g_slot = FromNote())) return;
     const auto library = GetModuleHandleW(L"d3d11.dll");
     const auto make = library ? reinterpret_cast<PFN_D3D11_CREATE_DEVICE_AND_SWAP_CHAIN>(
         GetProcAddress(library, "D3D11CreateDeviceAndSwapChain")) : nullptr;
@@ -352,6 +429,11 @@ void FindPresent() {
     }
     Check(result, "Direct3D 11 made no swap chain");
     g_slot = *reinterpret_cast<void***>(chain.it) + kPresentSlot;
+    if (Known known{}; Describe(g_slot, known)) {
+        Note note(true);
+        DWORD written = 0;
+        WriteFile(note.file, &known, sizeof(known), &written, nullptr);
+    }
 }
 
 void Hook() {
@@ -373,12 +455,13 @@ void Start(const FilmRequest& request) {
     FindPresent();
     std::lock_guard lock(g_mutex);
     End(request.name);
-    if (request.kind == kFilm && std::ranges::any_of(g_films, [](const auto& film) { return !film->whole && !film->still; }))
+    if (request.kind == kFilm && std::ranges::any_of(g_films, [](const auto& film) { return !film->whole; }))
         throw std::runtime_error("This Studio is being recorded already");
     auto film = std::make_unique<Film>();
     film->name = request.name;
-    film->whole = request.kind == kWhole;
+    film->whole = request.kind != kFilm;
     film->still = request.kind == kStill;
+    if (film->whole) film->room = 1;
     auto& shared = film->shared;
     shared.host = OpenProcess(SYNCHRONIZE, FALSE, request.host);
     shared.mapping = OpenFileMappingW(FILE_MAP_WRITE, FALSE, request.name);

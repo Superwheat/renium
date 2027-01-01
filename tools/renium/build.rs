@@ -1104,7 +1104,8 @@ fn build_native_test(out_dir: &Path, name: &str, source: &Path, native_digest: &
                 if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
                     command.args(macos_arch_flags());
                     command.args(["-ObjC++", "-framework", "AppKit"]);
-                    command.args(["-framework", "QuartzCore", "-Wl,-headerpad,0x200"]);
+                    command.args(["-framework", "QuartzCore", "-framework", "Metal"]);
+                    command.arg("-Wl,-headerpad,0x200");
                 }
                 command.arg(source).arg("-o").arg(&output);
             }
@@ -1187,6 +1188,7 @@ fn main() {
                     Path::new("native/tests/property_exception_windows.cpp"),
                 ),
                 ("layout", Path::new("native/tests/layout_windows.cpp")),
+                ("film", Path::new("native/tests/film_windows.cpp")),
                 ("panels", Path::new("native/tests/panels.cpp")),
             ]);
         }
@@ -1194,6 +1196,7 @@ fn main() {
             tests.push(("sign-in", Path::new("native/tests/sign_in_macos.mm")));
             tests.push(("players", Path::new("native/tests/players.cpp")));
             tests.push(("pace", Path::new("native/tests/pace_macos.mm")));
+            tests.push(("film", Path::new("native/tests/film_macos.mm")));
             tests.push(("code-patch", Path::new("native/tests/code_patch_macos.cpp")));
             tests.push(("panels", Path::new("native/tests/panels.cpp")));
             tests.push(("panels-studio", Path::new("native/tests/panels_macos.mm")));

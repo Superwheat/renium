@@ -108,3 +108,14 @@ pub(super) fn probe(loaded: &[ModuleEntry], from_file: bool) -> Result<serde_jso
     );
     Ok(serde_json::json!({"contract": "swap chains of Direct3D 11; no engine offsets"}))
 }
+
+#[cfg(test)]
+#[test]
+fn a_window_keeps_its_picture_while_others_are_drawn_and_taken() {
+    assert!(
+        crate::tests::support::native_test("renium-film-test")
+            .status()
+            .expect("run Windows picture regression")
+            .success()
+    );
+}
