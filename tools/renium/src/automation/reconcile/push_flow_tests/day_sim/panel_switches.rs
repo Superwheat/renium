@@ -730,6 +730,7 @@ fn only_code_mode_leaves_nothing_in_the_service_it_moved_from_once_both_are_read
 fn what_only_code_mode_left_behind_goes_once_a_script_comes_below_it() -> Result<()> {
     let below = [
         ("deco", "Deco", "Folder", "root2"),
+        ("box", "Box", "Folder", "root2"),
         ("kit", "Kit", "Folder", "root"),
         ("code", "Code", "ModuleScript", "root"),
     ];
@@ -749,22 +750,40 @@ fn what_only_code_mode_left_behind_goes_once_a_script_comes_below_it() -> Result
             "attributes": {"Mine": "files"},
         }))
     };
-    let steps: [&[Step<'_>]; 6] = [
+    let edits_there = |day: &mut Day<'_>| {
+        day.edit_row(json!({
+            "op": "set", "service": "ServerStorage", "path": "box",
+            "attributes": {"Mine": "files"},
+        }))
+    };
+    let adds_there = |day: &mut Day<'_>| {
+        day.edit_row(json!({
+            "op": "add", "service": "ServerStorage", "parent": "box",
+            "name": "Mine", "class": "Folder",
+        }))
+    };
+    let steps: [&[Step<'_>]; 12] = [
         &[("pl", &moves), ("pl", &comes)],
         &[("pl", &moves), ("ps", &edits), ("pl", &comes)],
         &[("pl", &moves), ("pl", &code_changes), ("pl", &comes)],
         &[("lon", &moves), ("pl", &comes)],
         &[("lon", &moves), (LIVE, &comes)],
         &[("lon", &moves), (LIVE, &code_changes), (LIVE, &comes)],
+        &[("lon", &moves), (LIVE, &edits_there), (LIVE, &comes)],
+        &[("lon", &moves), (LIVE, &adds_there), (LIVE, &comes)],
+        &[("pl", &moves), ("ps", &edits_there), ("pl", &comes)],
+        &[("pl", &moves), ("ps", &adds_there), ("pl", &comes)],
+        &[("pl", &moves), ("lon", &edits_there), (LIVE, &comes)],
+        &[("pl", &moves), ("lon", &adds_there), (LIVE, &comes)],
     ];
     let mut wrong = Vec::new();
     for known in [false, true] {
-        for steps in steps {
+        for (at, steps) in steps.iter().enumerate() {
             let commands = steps
                 .iter()
                 .map(|(command, _)| *command)
                 .collect::<Vec<_>>();
-            let what = format!("known {known}, {commands:?}");
+            let what = format!("known {known}, {at} {commands:?}");
             match in_only_code_mode(known, &below, steps) {
                 Ok([files, studio]) if files == studio => {}
                 Ok([files, studio]) => wrong.push(format!("{what}: {files:?}, Studio {studio:?}")),

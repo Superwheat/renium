@@ -1275,6 +1275,16 @@ impl StudioMoved {
         Ok(self)
     }
 
+    /// Those of the stores `apart` between which something may go: something
+    /// took another place in the service of one.
+    pub(super) fn went_between(&self, apart: BTreeSet<[PathBuf; 2]>) -> Vec<[PathBuf; 2]> {
+        let moved = |path: &PathBuf| {
+            service_of_store(path).is_some_and(|service| self.paths_moved.contains(&service))
+        };
+        let apart = apart.into_iter();
+        apart.filter(|stores| stores.iter().any(moved)).collect()
+    }
+
     /// Has `service` be captured whole.
     pub(super) fn as_a_whole(&mut self, service: &str, paths_moved: bool) {
         self.services.insert(service.to_string());
@@ -1391,6 +1401,44 @@ impl TouchedStores {
             kept: None,
             whole,
         }
+    }
+
+    /// With the service captured whole of a store that is not among these, where
+    /// only it and one of those `read`, as `apart` tells, say together what
+    /// stays.
+    pub(crate) fn together(
+        mut self,
+        (apart, read): (&[[PathBuf; 2]], &[PathBuf]),
+        (moved, held): (&StudioMoved, &ProjectSnapshot),
+    ) -> Result<Self> {
+        if self.stores.is_empty() && self.whole.is_empty() {
+            return Ok(self);
+        }
+        let is_here = |path: &PathBuf| {
+            self.is_whole(path) || self.stores.iter().any(|store| store.path == *path)
+        };
+        let beside = (apart.iter())
+            .filter(|stores| (stores.iter()).any(|path| read.contains(path) || is_here(path)))
+            .flatten()
+            .filter(|path| !is_here(path))
+            .filter_map(|path| service_of_store(path))
+            .filter(|service| moved.services.contains(service))
+            .collect::<Vec<_>>();
+        if beside.is_empty() {
+            return Ok(self);
+        }
+        if self.premise != ScopedPremise::Held {
+            return Ok(Self::none(moved.captured()));
+        }
+        self.whole.extend(beside);
+        self.whole = moved.with_referring(self.whole, held)?;
+        (self.stores).retain(|store| !self.whole.contains(&store.service));
+        Ok(self)
+    }
+
+    /// Whether the store at `path` is of a service captured whole.
+    pub(crate) fn is_whole(&self, path: &Path) -> bool {
+        service_of_store(path).is_some_and(|service| self.whole.contains(&service))
     }
 }
 

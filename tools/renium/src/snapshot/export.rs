@@ -3581,6 +3581,14 @@ impl PullGuard {
         *self.held_back.as_ref()?.0.get()?
     }
 
+    /// The stores that only together tell what these hold back: `HeldBack::apart`.
+    pub(crate) fn stores_apart(&self) -> BTreeSet<[PathBuf; 2]> {
+        let state = self.held_back.as_ref().map(|(_, state)| state);
+        let held = self.switches().zip(state);
+        held.map(|(switches, state)| switches.apart(state))
+            .unwrap_or_default()
+    }
+
     /// Has the pull leave out what the switches hold back of the changes since
     /// the last sync, whose state is at `state`.
     pub(crate) fn holding_back(self, switches: ToldSwitches, state: PathBuf) -> Self {

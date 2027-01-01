@@ -3151,6 +3151,10 @@ impl ScopedPull {
         if let Some(known) = known {
             (taken.stores).retain(|store| !known.is_there(&store.path, &store.now));
         }
+        let apart = args.guard.as_ref().map(PullGuard::stores_apart);
+        let apart = self.moved.went_between(apart.unwrap_or_default());
+        taken = taken.together((&apart, &read), (&self.moved, &self.held.project))?;
+        read.retain(|path| !taken.is_whole(path));
         let mut held_back = self.left_to_studio(args, &mut taken.stores)?;
         let with_edits = std::mem::take(&mut self.edited);
         let edited = |stores: &[TouchedStore]| {

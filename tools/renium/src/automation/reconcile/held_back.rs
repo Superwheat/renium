@@ -161,15 +161,21 @@ impl HeldBack {
         (held.values || held.beside_code).then_some(held)
     }
 
+    /// The stores that only together tell where something goes that Studio moved
+    /// from the first to the second of each pair, by what was found at `state`.
+    pub(crate) fn apart(self, state: &Path) -> BTreeSet<[PathBuf; 2]> {
+        match self.beside_code {
+            true => stores_apart(state),
+            false => BTreeSet::new(),
+        }
+    }
+
     /// The services to read beside these `services`, where more than values
     /// changed, by what was found at `state`: what Studio moved from one to
     /// another stays in the files where it was, as long as what it stood in does
     /// and it has no script, so one alone does not tell where it goes.
     pub(super) fn read_together(self, state: &Path, services: &BTreeSet<String>) -> Vec<String> {
-        if !self.beside_code {
-            return Vec::new();
-        }
-        let apart = stores_apart(state).into_iter();
+        let apart = self.apart(state).into_iter();
         let pairs = apart.filter_map(|[files, studio]| {
             Some([service_of_store(&files)?, service_of_store(&studio)?])
         });
