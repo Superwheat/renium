@@ -1265,8 +1265,11 @@ impl<'a> Day<'a> {
     /// Why the next pull or push of everything would still change something.
     fn unsettled(&self) -> Result<Option<String>> {
         let mut studio = laid_out(self.context, &self.studio.borrow().snapshot(None))?;
-        let mut files = without_dangling_references(self.found_by_session(&studio)?)?;
+        let files = self.found_by_session(&studio)?;
         self.stand_in(&files, &mut studio)?;
+        // One that Studio did not take for want of its target stands in there.
+        let mut files = without_dangling_references(files)?;
+        studio = without_dangling_references(studio)?;
         if self.switches {
             // Another branch has them of another session of Studio.
             without_session_ids(&mut files)?;
@@ -10102,7 +10105,7 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
             1006000935, 1006003489, 1006005375, 1006006869, 6000094, 6000321, 6000384, 6000408,
             6000581, 6000912, 7100113, 7200064, 7200509, 7200587, 7300117, 7300303, 7500062,
             7900198, 8000053, 8000261, 8000347, 8100589, 8200529, 1006014453, 8311181, 8311968,
-            8312343, 1800040172, 1800090328,
+            8312343, 1800040172, 1800090328, 2300000001,
         ],
         |seed, log| run_day(seed, [true, false, false, false], log).map_err(|error| told(&error)),
     );
@@ -10110,9 +10113,9 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
 
 #[test]
 fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
-    const FAILED: [u64; 12] = [
+    const FAILED: [u64; 13] = [
         1670000006, 1590000551, 1054000134, 1054000268, 1054000480, 1054000936, 1054000938,
-        1054000976, 1054000995, 1054001033, 8800000509, 1800120112,
+        1054000976, 1054000995, 1054001033, 8800000509, 1800120112, 2300000576,
     ];
     run_seeds_and(6, &FAILED, |seed, log| {
         run_day(seed, [false, true, false, false], log).map_err(|error| told(&error))
