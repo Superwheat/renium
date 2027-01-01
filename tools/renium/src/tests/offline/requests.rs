@@ -124,7 +124,8 @@ fn options_reach_studio() {
     while let Some(line) = lines.next() {
         let mut expected = Vec::new();
         while let Some(below) = lines.next_if(|line| line.starts_with("  ")) {
-            expected.push(below.to_owned());
+            let heard = !cfg!(target_os = "macos");
+            expected.push(below.replace("NOT_ON_A_MAC", &heard.to_string()));
         }
         let root = fx.path("");
         let args = words(line)

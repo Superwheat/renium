@@ -266,7 +266,7 @@ sc --look-at Workspace.Lobby.Door --from 1,2,3 --fov 40
 sc --look-at Workspace.Lobby.Door --around
   shot {"around":1,"client":false,"noSettle":false,"still":false,"studio":false,"view":{"clear":false,"fov":null,"from":null,"level":null,"lit":false,"lookAt":"Workspace.Lobby.Door","noUi":false,"play":[]}}
 sc -p 1 --run 'boom()' --frames-ms 0,100
-  record-start {"audio":true,"client":false,"maxSeconds":120,"play":false,"player":"1","studio":false,"view":{"clear":false,"fov":null,"from":null,"level":null,"lit":false,"lookAt":null,"noUi":false,"play":[]}}
+  record-start {"audio":NOT_ON_A_MAC,"client":false,"maxSeconds":120,"play":false,"player":"1","studio":false,"view":{"clear":false,"fov":null,"from":null,"level":null,"lit":false,"lookAt":null,"noUi":false,"play":[]}}
 sc -p 1 --levels 1,21
   shot {"client":false,"noSettle":false,"player":"1","still":false,"studio":false,"view":{"clear":false,"fov":null,"from":null,"level":1,"lit":false,"lookAt":null,"noUi":false,"play":[]}}
 rs -p 1 --size 1280x720 --fps 30 --max-seconds 5 --quality 60 --no-audio -o ROOT/a.mp4
