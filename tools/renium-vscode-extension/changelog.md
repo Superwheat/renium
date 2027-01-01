@@ -51,6 +51,8 @@
 - `rbx play -s` and `rbx test` no longer give up on a start while the computer is overloaded and Studio still loads the test. They wait up to 4 minutes then, instead of 60 to 90 seconds.
 - **A Studio without a window title no longer blocks other projects.** While one was open, for example Roblox's own Studio without a window, every `rbx` command in every other project with a local place failed with "Could not read Studio's window name". Such a Studio now only counts where it can have the project's place open.
 - `rbx status` no longer advises `rbx setup` for a place that is just opening without a window while Studio has another project open.
+- `rbx pl` now brings a property that plugins cannot read, such as `Workspace.PhysicsSteppingMethod` or `FluidForces`, into the files after `rbx prop` has set it. The files kept the old value until the place was opened again.
+- `rbx prop` sets `Lighting.LightingStyle`, `Workspace.ModelStreamingBehavior` and similar properties, also by the name of their value alone (`-j '"Realistic"'`). It answered "Invalid native root writes".
 - When a folder with an `init` file was deleted or moved away as a whole, an empty Folder of its name stayed in Studio. It goes with its scripts now, unless it holds something in Studio that is in no file.
 - **Folder with only an `init` file moved into another folder:** Live Sync moved the file on into a new folder of the same name again and again (`Kept/Shop/Shop/Shop/init.luau`) and Studio never got the move. The file stays where you put it now, and Studio follows.
 - When Renium was killed in the middle of a push, `rbx lon` and each push failed for two minutes with "Another editor transaction is already active". The next command now takes that push back at once.
