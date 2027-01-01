@@ -1727,6 +1727,84 @@ fn a_value_studio_did_not_take_is_sent_and_named_by_every_push_until_it_does() -
 }
 
 #[test]
+fn files_remove_and_rename_an_instance_with_a_value_studio_did_not_take() -> Result<()> {
+    for renames in [false, true] {
+        let mut fixture = Fixture::new()?;
+        fixture.context.experience.clone_from(&fixture.context.root);
+        let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+        let root = Path::new(&context.root);
+        let store = PathBuf::from("instances/ReplicatedStorage.renium");
+        let without = fs::read(root.join(&store))?;
+        let holding = |name: &str, transparency: f64| {
+            let mut document = decode_settings_bytecode(&without)?;
+            let mut part =
+                SettingsBytecodeInstance::new("part".into(), name.into(), "Part".into(), Some(0));
+            (part.properties).insert("Transparency".into(), json!(transparency));
+            document.instances.push(part);
+            encode_settings_bytecode(&document)
+        };
+        let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
+        fs::write(root.join(&store), holding("Part", 0.0)?)?;
+        remember_pushed(context, bridge, &scopes, &capture_snapshot(root, &scopes)?)?;
+        let held = capture_snapshot(root, &scopes)?;
+        let push = |files: &[u8], before: Vec<u8>, after: Vec<u8>| {
+            fs::write(root.join(&store), files)?;
+            let studio = |bytes: Vec<u8>| {
+                let mut studio = held.clone();
+                (studio.entries).insert(store.clone(), SnapshotEntry::file(bytes));
+                studio
+            };
+            replace_capture(studio(before));
+            let after = studio(after);
+            CAPTURES.with(|slot| slot.borrow_mut().push_back(Box::new(move |_| Ok(after))));
+            MUTATION.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(|_, _| {
+                    Ok(StagedPushResult {
+                        read: HashSet::new(),
+                        generated: ProjectSnapshot::default(),
+                        summary: summary(false),
+                    })
+                }))
+            });
+            let mut args = fixture.push_args();
+            args.replace_studio = false;
+            let services = std::slice::from_ref(&fixture.service);
+            let answer = push_project_replacement(context, bridge, services, args)?;
+            CAPTURES.with(|slot| slot.borrow_mut().clear());
+            let sent = MUTATION.with(|slot| slot.borrow_mut().take().is_none());
+            anyhow::Ok((sent, answer))
+        };
+        let (sent, answer) = push(
+            &holding("Part", 0.5)?,
+            holding("Part", 0.0)?,
+            holding("Part", 0.0)?,
+        )?;
+        let named = json!(["ReplicatedStorage.Part.Transparency (Studio holds 0.0)"]);
+        assert_eq!((sent, &answer["unsupportedProperties"]), (true, &named));
+        let (files, after) = match renames {
+            true => (holding("Other", 0.5)?, holding("Other", 0.0)?),
+            false => (without.clone(), without.clone()),
+        };
+        // A pull and Live Sync take nothing of that for a change of Studio's.
+        let mut known = KnownUnkept::read(synced_files(context, bridge)?.unkept_path())?;
+        let there = || holding("Part", 0.0);
+        let stood = known.stand_in(&store, || Ok(files.clone()), there)?;
+        let stood = decode_settings_bytecode(&stood.context("Studio's value stands")?)?;
+        assert_eq!(stood.instances[2].properties["Transparency"], json!(0.5));
+        let (sent, answer) = push(&files, holding("Part", 0.0)?, after)?;
+        assert!(sent, "renames {renames}: {answer:?}");
+        let note = unkept_note(
+            root,
+            &PairIdentity::from_context(context, bridge)?.pair_key(),
+        )?;
+        let named = |name: &str| note.as_ref().is_some_and(|note| note.contains(name));
+        assert!(!named("Storage.Part"), "renames {renames}: {note:?}");
+        assert_eq!(named("Storage.Other"), renames, "{note:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_held_push_goes_where_a_value_studio_did_not_take_is_in_no_store() -> Result<()> {
     let mut fixture = Fixture::new()?;
     fixture.context.experience.clone_from(&fixture.context.root);
