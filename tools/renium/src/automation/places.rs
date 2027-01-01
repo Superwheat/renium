@@ -769,7 +769,10 @@ mod tests {
             assert_eq!(fs::read_to_string(root.join(path)).unwrap(), text, "{path}");
         }
         assert_eq!(fs::read_dir(root.join("places")).unwrap().count(), 0);
-        fs::remove_dir_all(root.join("renium.experience.json")).unwrap();
+        crate::system::files::retry_denied(|| {
+            fs::remove_dir_all(root.join("renium.experience.json"))
+        })
+        .unwrap();
         let added = add(&context, &json!({"placeId": 7, "name": "lobby"})).unwrap();
         let place = root.join(added["moved"]["root"].as_str().unwrap());
         for (path, text) in files {

@@ -1,6 +1,8 @@
 //! Single cases of files that Git took away, brought back or changed while
 //! Studio went on, and of conflicts and undos around them.
 
+use crate::system::files::retry_denied;
+
 use super::*;
 
 const HERE: &str = "ReplicatedStorage";
@@ -64,7 +66,7 @@ fn a_push_beside_a_service_without_its_files_leaves_its_scripts_their_text() -> 
         let before = day.files()?;
         let [store, folder] = day.scopes[HERE].clone().map(|path| day.root.join(path));
         fs::remove_file(store)?;
-        fs::remove_dir_all(folder)?;
+        retry_denied(|| fs::remove_dir_all(&folder))?;
         day.set_in_files(THERE, "level", "files")?;
         let answer = day.told(command);
         assert_eq!(day.value_in_studio("level").as_deref(), Some("files"));
@@ -101,7 +103,7 @@ fn a_script_only_studio_has_gets_its_file_where_git_took_the_service_away() -> R
         let [store, folder] = day.scopes[HERE].clone().map(|path| day.root.join(path));
         fs::remove_file(store)?;
         if folder.exists() {
-            fs::remove_dir_all(folder)?;
+            retry_denied(|| fs::remove_dir_all(&folder))?;
         }
         let answer = day.run("pl")?;
         assert!(day.studio.borrow().nodes.contains_key("own"), "{answer}");
