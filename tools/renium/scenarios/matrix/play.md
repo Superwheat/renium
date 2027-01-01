@@ -212,7 +212,7 @@ Platform: any; rows that freeze or end processes of a test touch its own alone.
 | PLAY-167 | the cost of watching | 20,000 changed properties in Edit and in Play | Play takes less than half of Edit, whose watcher tells changes |
 | PLAY-168 | a script of commands | `ck -- PYTHON turn.py` | each mistake by name; reads answered; nothing changed |
 | PLAY-169 | a window that stands still | the window of a test stopped while it opens (not on Windows) | closed, and the test started again by itself |
-| PLAY-170 | nothing sent out of a test | `play -s --block-http` with a web server of this computer | reads arrive; what would be sent is stopped |
+| PLAY-170 | nothing sent out of a test | `play -s --saves copy` of a game that sends, without and with `--block-http` | refused without it; with it reads arrive and what would be sent is stopped |
 | PLAY-171 | a player who never comes | `play --add-players` with that window stopped (not on Windows; only when named) | ends in time and names the players who are there |
 | PLAY-172 | a test of other scripts | `test --with`, `--random` | the other Shop in this test alone; the same numbers each time; the project as before |
 | PLAY-173 | a test on a phone with lag | `test` with device, orientation, network, place, readings, picture | each of them held; all given back at the end |
@@ -220,6 +220,7 @@ Platform: any; rows that freeze or end processes of a test touch its own alone.
 | PLAY-175 | what Luau takes and writes | `lc -p`, `-a`, an answer into a file, several calls at once, `--lifetime` | that player; the values; the file; equal answers counted; the chunk over in time |
 | PLAY-176 | keys held and let go | `inp down W wait 400 up W --result`; a list with a button that is not there | read while the key is held; what ran and what did not; no key stays down |
 | PLAY-177 | two tests side by side | two Studios with `play -s -p 2` each, `play -x` in the second | the first goes on with server and players and ends with its own `play -x` |
+| PLAY-178 | everything on a controller | `play -s -p 2`, then `inp -p 2` with buttons, one held, the d-pad and `trigger R2 0.7` | each goes down and up in order, as long and as far as asked, for that player alone |
 
 ## Notes on rows without a located code path
 

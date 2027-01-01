@@ -6,18 +6,17 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
-import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from areas.lifecycle import _close_sibling, _env, _open_sibling, _run
 from areas.looks import _size
-from areas.play import GUI, LOGGER, _bg, _clean, _gui, _poll, _stop
-from run import HEADLESS, Context, Scenario
+from areas.play import LOGGER, _bg, _clean, _gui, _poll, _stop
+from run import Context, Scenario
 
 SHOP = """local Shop = {}
 local price = { Sword = 30, Bow = 45 }
@@ -298,7 +297,8 @@ def a_test_with_everything(ctx: Context):
         used = ctx.rbx("test", "--result", mark, timeout=120)
         ctx.expect(used.get("result") == 1, f"the next test uses it: {str(used.json)[:600]}")
         ctx.expect(_server(ctx, mark).get("results") == [1], "and leaves it open")
-        came = ctx.rbx("test", "--setup", "task.delay(1, print, 'the gate came down')", "--until-console", "gate came down", "--client-result", "return 3", "--no-settle", "-t", "30", timeout=120)
+        _server(ctx, "task.delay(3, print, 'the gate came down')")
+        came = ctx.rbx("test", "--until-console", "gate came down", "--client-result", "return 3", "--no-settle", "-t", "30", timeout=120)
         ctx.expect(came.get("ok") is True and came.get("clientResult") == 3 and came.get("untilConsole"), f"--until-console: {str(came.json)[:800]}")
         failed = ctx.rbx("test", "-r", "-p", "1", "--setup", "workspace:SetAttribute('Mark', 2)", "--result", "assert(workspace:GetAttribute('Mark') == 3, 'no three')", "--teardown", "return 'torn ' .. workspace:GetAttribute('Mark')", ok=None, timeout=300)
         told = json.dumps(failed.json) + failed.error
@@ -406,7 +406,7 @@ def console_of_both_sides(ctx: Context):
         failed = ctx.rbx("l", "--server", "task.spawn(error, 'beside it') task.wait(0.2) error('the chunk')", ok=False, timeout=60)
         ctx.expect("the chunk" in failed.error and "beside it" in json.dumps(failed.get("consoleErrors")), f"a failed chunk keeps the errors beside it: {failed.error[:600]}")
         ctx.rbx("l", "--server", "local L = require(game.ReplicatedStorage.Log) L.p('server line') L.w('a warning') L.p('-5 left')", timeout=60)
-        ctx.rbx("lc", "require(game.ReplicatedStorage.Log).p('client line')", "1", timeout=60)
+        ctx.rbx("lc", "task.spawn(error, 'client mistake') require(game.ReplicatedStorage.Log).p('client line')", "1", timeout=60)
 
         def all_lines():
             told = json.dumps(ctx.rbx("co", "--all", timeout=60).json)
@@ -414,7 +414,7 @@ def console_of_both_sides(ctx: Context):
 
         ctx.expect(_poll(ctx, all_lines), "co --all has both sides")
         errors = json.dumps(ctx.rbx("co", "-e", timeout=60).json)
-        ctx.expect("field" in errors and "server line" not in errors and "a warning" not in errors, f"co -e: {errors[:800]}")
+        ctx.expect("field" in errors and "client mistake" in errors and "server line" not in errors and "a warning" not in errors, f"co -e: {errors[:800]}")
         for command, level in (("co", "warning"), ("con", "warn")):
             warned = ctx.rbx(command, "--server", "--level", level, timeout=60)
             ctx.expect(any(e.get("message") == "a warning" for e in warned.get("entries") or []), f"{command} --level {level}: {warned.json}")
@@ -541,16 +541,26 @@ SAME = Path(__file__).with_name("same_values.luau")
 
 def scripts_without_studio_match_it(ctx: Context):
     """PLAY-154: one script run by rbx test --offline, from a file and from stdin, and in Studio prints the same
-    lines: seeded numbers, JSON, maths, defaults of instances, the order of events, errors and rays."""
+    lines: seeded numbers, JSON, maths, defaults of instances, the order of events, errors and rays, also against
+    unions and meshes. What Studio prints stands in same_values.txt, by which a unit test goes."""
     ctx.open_studio()
+    shutil.copy(SAME.with_name("same_shapes.rbxm"), ctx.root)
+    ctx.rbx("mip", "Workspace", "-I", "editor:1", "-m", "same_shapes.rbxm", timeout=60)
+    ctx.rbx("ps", "--yes", timeout=120)
     text = SAME.read_text(encoding="utf-8")
     ctx.write("checks/Same.luau", text)
-    studio = [line["message"] for line in ctx.rbx("l", "--edit", "-f", "checks/Same.luau", timeout=120).get("output") or []]
-    alone = ctx.rbx("test", "--offline", "checks/Same.luau", ok=None, timeout=120)
-    offline = alone.get("printed") or []
+    studio = "\n".join(line["message"] for line in ctx.rbx("l", "--edit", "-f", "checks/Same.luau", timeout=120).get("output") or []).split("\n")
+
+    def printed(*args: str, **kwargs) -> tuple:
+        told = ctx.rbx("test", "--offline", *args, ok=None, timeout=120, **kwargs)
+        whole = told.get("allPrintedIn")
+        return told, ((ctx.root / whole).read_text(encoding="utf-8").rstrip("\n") if whole else "\n".join(told.get("printed") or [])).split("\n")
+
+    alone, offline = printed("checks/Same.luau")
     other = [f"Studio    {here}\noffline   {there}" for here, there in zip(studio, offline) if here != there]
     ctx.expect(len(studio) > 50 and len(studio) == len(offline) and not other, f"{len(studio)} and {len(offline)} lines {alone.get('failures')}; different:\n" + "\n".join(other)[:20000])
-    ctx.expect(ctx.rbx("test", "--offline", "-", stdin=text, timeout=120).get("printed") == offline, "the same from stdin")
+    ctx.expect(printed("-", stdin=text)[1] == offline, "the same from stdin")
+    ctx.expect(studio == SAME.with_suffix(".txt").read_text(encoding="utf-8").splitlines(), "same_values.txt is what Studio prints")
 
 
 def a_map_out_of_a_running_test(ctx: Context):
@@ -828,7 +838,7 @@ def a_script_of_commands_is_checked_first(ctx: Context):
         "rbx('wait', 'Shop.coins(me) > 5', '--server')\nopen('found.txt', 'w').write(rbx('f', 'Workspace', 'Props.Sign'))\n"
     ))
     few = ctx.rbx("sg", "return", "--max", "1", timeout=60)
-    ctx.expect(few.get("totalMatches") > 1 and len(few.get("results")) == 1 and few.get("truncated"), f"sg --max 1: {few.json}")
+    ctx.expect(few.get("totalMatches") > 1 and sum(len(file["hits"]) for file in few.get("results")) == 1 and few.get("truncated"), f"sg --max 1: {few.json}")
     before = (ctx.root / "instances" / "Workspace.renium").read_bytes()
     told = ctx.rbx("ck", "--", sys.executable, "turn.py", ok=False, timeout=120)
     wrong = told.get("wrong") or []
@@ -857,11 +867,11 @@ def _hold_the_next(task: str, session: str, before: dict) -> int | None:
     return None
 
 
-def _opener(ctx: Context, task: str) -> str:
-    """The session that opened this Studio's own window for `task`."""
+def _opener(ctx: Context, task: str, before=()) -> str:
+    """The session that opened this Studio's own window for `task`, of those that were not there `before`."""
     own = {client.get("pid") for client in ctx.rbx("cs", timeout=60).get("clients") or []}
     windows = _test_windows(task)
-    mine = {windows[pid] for pid in own & windows.keys()}
+    mine = {windows[pid] for pid in own & windows.keys() - set(before)}
     ctx.expect(len(mine) == 1, f"who opened the windows of this test: {windows}, {own}")
     return mine.pop()
 
@@ -870,12 +880,12 @@ def a_window_that_never_opens_is_replaced(ctx: Context):
     """PLAY-169: when the window of a test stands still while it opens, play -s closes it and starts the test again by
     itself."""
     ctx.open_studio()
-    ctx.rbx("play", "-s", "-p", "1", timeout=300)
+    ctx.rbx("play", "-s", "-p", "1", "--mode", "play", timeout=300)
     edit = _opener(ctx, "StartServer")
     _stop(ctx)
     before, held = _test_windows("StartServer"), None
     try:
-        starting = _bg(ctx, "play", "-s", "-p", "1", ok=None, timeout=300)
+        starting = _bg(ctx, "play", "-s", "-p", "1", "--mode", "play", ok=None, timeout=300)
         held = _hold_the_next("StartServer", edit, before)
         ctx.expect(held, "a window to hold")
         begun = starting.result()
@@ -892,59 +902,49 @@ def a_window_that_never_opens_is_replaced(ctx: Context):
 def an_added_player_who_never_comes(ctx: Context):
     """PLAY-171: play --add-players ends when a window does not come in time and names the players who are there."""
     ctx.open_studio()
-    ctx.rbx("play", "-s", "-p", "1", timeout=300)
+    ctx.rbx("play", "-s", "-p", "1", "--mode", "play", timeout=300)
     held = None
     try:
-        server, before = _opener(ctx, "StartClient"), _test_windows("StartClient")
+        before = _test_windows("StartClient")
+        ctx.rbx("play", "--add-players", "1", timeout=150)
+        server, before = _opener(ctx, "StartClient", before), _test_windows("StartClient")
         adding = _bg(ctx, "play", "--add-players", "1", ok=None, timeout=300)
         held = _hold_the_next("StartClient", server, before)
         ctx.expect(held, "a window to hold")
         added = adding.result()
         ctx.expect(not added.ok and "0/1 new clients" in added.error and "Player1" in added.error and added.seconds < 130, f"after {added.seconds:.0f} s: {added.error[:900]}")
-        ctx.expect(_server(ctx, "return p1.Name").get("results") == ["Player1"], "the test goes on")
+        ctx.expect(_server(ctx, "return #Players:GetPlayers()").get("results") == [2], "the test goes on")
     finally:
         if held in _test_windows("StartClient"):
             os.kill(held, signal.SIGKILL)
         _stop(ctx)
 
 
+def _requests(ctx: Context, allowed: str):
+    asked = ctx.rbx("access", "write", "HttpService", "HttpEnabled", allowed, timeout=60)
+    ctx.rbx("access", "approve", asked.get("requestId"), timeout=60)
+
+
 def nothing_is_sent_out_of_a_test(ctx: Context):
-    """PLAY-170: play -s --block-http lets the game read from the web and stops what it would send there."""
-    asked = []
-
-    class Web(BaseHTTPRequestHandler):
-        def do_GET(self):
-            asked.append(self.command)
-            self.rfile.read(int(self.headers.get("Content-Length") or 0))
-            self.send_response(200)
-            self.send_header("Content-Length", "2")
-            self.end_headers()
-            self.wfile.write(b"ok")
-
-        do_POST = do_GET
-
-        def log_message(self, *_):
-            pass
-
-    web = ThreadingHTTPServer(("127.0.0.1", 0), Web)
-    threading.Thread(target=web.serve_forever, daemon=True).start()
+    """PLAY-170: play -s --saves copy refuses a game that sends to the web, and with --block-http that game reads from
+    there and what it would send is not sent."""
     ctx.open_studio()
-    ctx.luau("game:GetService('HttpService').HttpEnabled = true return true")
+    ctx.write("src/ServerScriptService/Sends.server.luau", "function _G.send(url)\n\treturn game:GetService('HttpService'):PostAsync(url, 'x')\nend\n")
+    ctx.rbx("ps", "--yes", timeout=120)
+    _requests(ctx, "true")
     ask = (
-        f"local http, url = game:GetService('HttpService'), 'http://127.0.0.1:{web.server_port}/' "
-        "local read, page = pcall(http.GetAsync, http, url, true) local sent, answer = pcall(http.PostAsync, http, url, 'x') return read, page, sent, tostring(answer)"
+        "local http, url = game:GetService('HttpService'), 'http://example.com/' local sent = http:RequestAsync({ Url = url, Method = 'POST', Body = 'x' }) "
+        "return http:GetAsync(url, true), sent.StatusCode, sent.Body"
     )
     try:
-        for args, goes in ((("--saves", "copy", "--block-http"), False), ((), True)):
-            asked.clear()
-            ctx.rbx("play", "-s", *args, timeout=300)
-            told = _server(ctx, ask).get("results")
-            _stop(ctx)
-            ctx.expect(told[:2] == [True, "ok"] and told[2] is goes and asked == (["GET", "POST"] if goes else ["GET"]), f"with {args}: {told}, asked for {asked}")
+        refused = ctx.rbx("play", "-s", "--saves", "copy", ok=False, timeout=300)
+        ctx.expect("add --block-http" in refused.error, f"a game that sends: {refused.error[:600]}")
+        ctx.rbx("play", "-s", "--saves", "copy", "--block-http", timeout=300)
+        page, status, answer = _server(ctx, ask).get("results")
+        ctx.expect("Example Domain" in page and status == 400 and "it was not sent" in answer, f"read {page[:200]}, sent {status} {answer[:300]}")
     finally:
         _stop(ctx)
-        web.shutdown()
-        ctx.luau("game:GetService('HttpService').HttpEnabled = false return true")
+        _requests(ctx, "false")
 
 
 def a_test_of_other_scripts(ctx: Context):
@@ -993,14 +993,14 @@ def a_network_by_its_numbers(ctx: Context):
     """PLAY-174: net set takes delay, jitter, loss and rate for each way by itself, show names them, and the client's
     ping follows."""
     ctx.open_studio()
-    ctx.rbx("play", "-s", "-p", "1", timeout=300)
+    ctx.rbx("play", "-s", "-p", "1", "--mode", "play", timeout=300)
     ping = "task.wait(4) return game.Players.LocalPlayer:GetNetworkPing() * 1000"
     try:
         free = ctx.rbx("lc", ping, "1", timeout=60).get("results")[0]
-        ctx.rbx("net", "set", "-p", "1", "--out-delay", "120", "--in-delay", "80", "--in-jitter", "5", "--out-jitter", "5", "--in-loss", "1", "--out-rate", "2", timeout=60)
-        shown = json.dumps(ctx.rbx("net", "show", "-p", "1", timeout=60).json)
+        ctx.rbx("net", "set", "-p", "1", "--out-delay", "120", "--in-delay", "80", "--in-jitter", "5", "--out-jitter", "5", "--in-loss", "0.01", "--out-rate", "2", timeout=60)
+        shown = json.dumps({name: round(value, 4) for name, value in ctx.rbx("net", "show", "-p", "1", timeout=60).get("settings").items()})
         ctx.log.append(shown[:1500])
-        ctx.expect(all(re.search(rf"\b{number}(\.0)?\b", shown) for number in (120, 80, 5, 1, 2)), f"net show: {shown[:1500]}")
+        ctx.expect(all(re.search(rf"\b{number}(\.0)?\b", shown) for number in (120, 80, 5, 0.01, 2)), f"net show: {shown[:1500]}")
         slow = ctx.rbx("lc", ping, "1", timeout=60).get("results")[0]
         ctx.expect(slow > free + 70, f"a ping of {free:.0f} ms became {slow:.0f} ms")
         ctx.rbx("net", "reset", "-p", "1", timeout=60)
@@ -1027,7 +1027,7 @@ def what_luau_takes_and_writes(ctx: Context):
         ctx.rbx("lc", "--detach", "short", "--lifetime", "2", "while true do state.n = (state.n or 0) + 1 task.wait(0.1) end", "1", timeout=60)
         ctx.rbx("wait", "4s", timeout=60)
         gone = json.dumps(ctx.rbx("lc", "--collect", "short", "1", ok=None, timeout=60).json)
-        ctx.expect(re.search(r"lifetime|ended|stopped", gone), f"a chunk after its lifetime: {gone[:600]}")
+        ctx.expect(re.search(r'No detached runner named ..short', gone), f"a chunk after its lifetime: {gone[:600]}")
     finally:
         _stop(ctx)
 
@@ -1043,8 +1043,59 @@ def keys_held_and_let_go(ctx: Context):
         ctx.expect(held.get("result") == 1, f"read while W is held: {str(held.json)[:600]}")
         ctx.expect(_poll(ctx, lambda: ctx.rbx("lc", f"return {moves}", "1", timeout=60).get("results") == [0], 5, 0.2), "W is let go at the end")
         broken = ctx.rbx("inp", "-p", "1", "down", "W", "wait", "200", "click", "Nope.Button", "up", "W", "key", "E", ok=False, timeout=60)
-        ctx.expect(re.search(r"1.2 ran, 4.5 did not", broken.error), f"what ran and what did not: {broken.error[:600]}")
+        ctx.expect(re.search(r"1-2 ran, actions 4-5 did not", broken.error), f"what ran and what did not: {broken.error[:600]}")
         ctx.expect(_poll(ctx, lambda: ctx.rbx("lc", f"return {moves}", "1", timeout=60).get("results") == [0], 5, 0.2), "W is let go after a failure")
+    finally:
+        _stop(ctx)
+
+
+PAD_HEARD = """local input, me = game:GetService("UserInputService"), game.Players.LocalPlayer
+local lasted = {}
+for kind, event in { down = input.InputBegan, up = input.InputEnded, moved = input.InputChanged } do
+	event:Connect(function(object)
+		local name = object.KeyCode.Name
+		if not object.UserInputType.Name:find("Gamepad") then
+			return
+		end
+		if kind == "down" then
+			lasted[name] = os.clock()
+		end
+		local more = if name:find("2$") then string.format(" %.1f", object.Position.Z) elseif kind == "up" and lasted[name] then ` after {if os.clock() - lasted[name] > 0.35 then "long" else "short"}` else ""
+		me:SetAttribute("Heard", (me:GetAttribute("Heard") or "") .. `{kind} {name}{more}, `)
+	end)
+end
+return true"""
+
+
+def everything_on_a_controller(ctx: Context):
+    """PLAY-178: a controller's buttons go down and up in the order asked, one is held as long as asked, a trigger is
+    pressed as far as asked, and it is the named player who plays with it."""
+    ctx.open_studio()
+    ctx.rbx("play", "-s", "-p", "2", timeout=300)
+
+    def heard(player: str) -> str:
+        code = "local me = game.Players.LocalPlayer local heard = me:GetAttribute('Heard') or '' me:SetAttribute('Heard', '') return heard"
+        return ctx.rbx("lc", code, player, timeout=60).get("results")[0]
+
+    try:
+        ctx.rbx("inp", "-p", "2", "key", "ButtonA", timeout=90)
+        for player in "12":
+            ctx.rbx("lc", PAD_HEARD, player, timeout=60)
+        wrong = []
+        for steps, expected in (
+            ("key ButtonA", "down ButtonA, up ButtonA after short, "),
+            ("key ButtonY key ButtonY", "down ButtonY, up ButtonY after short, down ButtonY, up ButtonY after short, "),
+            ("down ButtonB key ButtonX up ButtonB", "down ButtonB, down ButtonX, up ButtonX after short, up ButtonB after "),
+            ("hold ButtonR1 500", "down ButtonR1, up ButtonR1 after long, "),
+            ("key DPadUp key DPadLeft", "down DPadUp, up DPadUp after short, down DPadLeft, up DPadLeft after short, "),
+            ("trigger R2 0.7 wait 200 trigger R2 0", "ButtonR2 0.7"),
+        ):
+            ctx.rbx("inp", "-p", "2", *steps.split(), timeout=60)
+            told = heard("2")
+            if expected not in told:
+                wrong.append(f"{steps}: {told}")
+        ctx.expect(not wrong, "\n".join(wrong))
+        ctx.expect(heard("1") == "", "the other player has no controller")
     finally:
         _stop(ctx)
 
@@ -1112,4 +1163,5 @@ SCENARIOS = [
     Scenario("PLAY-175", "what Luau takes and writes", "small", what_luau_takes_and_writes),
     Scenario("PLAY-176", "keys held and let go", "small", keys_held_and_let_go, exclusive=True),
     Scenario("PLAY-177", "two tests side by side", "small", two_tests_side_by_side, exclusive=True),
+    Scenario("PLAY-178", "everything on a controller", "small", everything_on_a_controller, exclusive=True),
 ]

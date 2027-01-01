@@ -92,6 +92,17 @@ Size small = baseplate fixture. All rows run on Windows, macOS and Linux.
 | SESS-006 | cost | `perf scene`, `assets`, `network` | the busy remote by name |
 | SESS-007 | queries | classes, values, parts of values, parents, `or`; `--count-by` | exactly those instances |
 | SESS-008 | input of a device | a phone, a tablet and a console, a key and a picture on each | touch or a gamepad alone from the game's first line on; the key arrives; the picture has the whole screen |
-| SESS-009 | a place without a window | a second `ro`, an undo, `sp` and other commands for a window | one Studio; no history; never held back or heard; that there is no window |
-| SESS-010 | an engine that ends | the process ended after unsaved changes, a command, `ro` | the way on named; the changes there again |
+| SESS-009 | a place without a window | a second `so`, an undo, `fps`, `audio` | one Studio; no history; never held back or heard |
+| SESS-010 | an engine that ends | the process ended after unsaved changes, then a command; ended while one runs in a test | the place open again, the answer, that it ended and what became of its changes; the running one says so at once |
 | SESS-011 | many players without a window | `play -s -p 10`, `play -x` | each on a client of its own; all of them gone |
+| SESS-012 | a place nobody uses | a program asked for 20 s instead of 30 minutes, a wait, `so --headless` (not on Windows) | closed by itself; the unsaved change back, and told |
+| SESS-013 | a process of a test that ends | `play -s -p 2`, then a player and the server ended from outside | `play -x` ends the rest; the log names that process alone; the next test starts |
+| SESS-014 | a place closed during its test | `sx --terminate` with a game that works in `BindToClose`, and with one that stands still | the game gets its time; the other one holds nothing up |
+| SESS-015 | graphics levels that are lent | a picture, two films, a test and a phone beside Studio's own level | that level meanwhile, the own one after it |
+| SESS-016 | a place saved during its test | `save` in each kind of test | the changes of Edit in the file, nothing of the test, which goes on |
+| SESS-017 | a place another background process has | `--daemon NAME so` | it names the one that has it, and opens the place once that one is gone |
+| SESS-018 | an opening cut short | `so` ended after 0.2 to 1.3 s, then the next command | an answer soon, one Studio |
+| SESS-019 | trails of hundredths of a second | `rs` and `re` of such a game, twice | both films; the test lives on |
+| SESS-020 | the first moment of a test | a click into a box, text, a click in the last corner, pictures | each arrives once; the picture as large as the view or as asked for |
+| SESS-021 | an engine that ends at work | ended under Live Sync and in a push of 1,500 files | the files' changes of that time in Studio |
+| SESS-022 | a chat that ends | `so` in a session of its own that is ended (not on Windows) | the same Studio answers |

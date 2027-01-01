@@ -392,8 +392,8 @@ def _trial(ctx, started, mode):
 
 def a_trial_runs_in_one_test_alone(ctx: Context):
     """PLAY-136: --with runs other scripts, a new one and none in place of the project's in one ordinary Play
-    or test with a server of its own, while the files and the Edit window keep theirs; --random gives two
-    starts the same numbers; play -r runs the project's."""
+    or test with a server of its own, also of two players, while the files and the Edit window keep theirs; one
+    with a mistake starts nothing; --random gives two starts the same numbers; play -r runs the project's."""
     ctx.write(MAIN, 'print("own", math.random(1, 1e9))\n')
     ctx.rbx("ps", MAIN, "--yes", timeout=120)
     said = lambda text: ctx.rbx("co", "--server", "--grep", text, timeout=60)
@@ -401,8 +401,15 @@ def a_trial_runs_in_one_test_alone(ctx: Context):
         with tempfile.TemporaryDirectory() as other:
             tried = Path(other) / "src/ServerScriptService"
             tried.mkdir(parents=True)
-            (tried / "Main.server.luau").write_text('print("tried")\n', encoding="utf-8")
+            (tried / "Main.server.luau").write_text('print("tried"\n', encoding="utf-8")
             (tried / "Extra.server.luau").write_text('print("extra")\n', encoding="utf-8")
+            ctx.expect_in("Main.server.luau", ctx.rbx("play", "-s", "--with", other, ok=False, timeout=300).error, "a script with a mistake")
+            ctx.expect(ctx.rbx("status", timeout=60).get("availableDataModels") == ["Edit"], "a script with a mistake starts nothing")
+            (tried / "Main.server.luau").write_text('print("tried")\n', encoding="utf-8")
+            _trial(ctx, ctx.rbx("play", "-s", "-p", "2", "--with", other, timeout=300), "multi")
+            joined = ctx.rbx("l", "--server", "return #game:GetService('Players'):GetPlayers()", timeout=60)
+            ctx.expect(joined.get("results") == [2], f"two players with other scripts: {joined.json}")
+            _stop(ctx)
             started = ctx.rbx("play", "-s", "--with", other, timeout=300)
             _trial(ctx, started, "play")
             apart = ctx.rbx("play", "-r", "-p", "1", "--mode", "play", "--with", other, timeout=300)
