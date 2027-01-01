@@ -7,6 +7,10 @@
 - **Film of a moment in which Studio stood still:** it is as long as what it shows. The pictures drawn right after it were spread out, so the film could come out a second too long.
 - **`rbx rs --quality` of 6 or less on an NVIDIA card:** it makes the smallest file. The card took the number for none at all, and the film came out larger than one at 95.
 - **`jumps` of a film:** the edge of something that moves slowly is no longer named as a change all at once. At low graphics levels Studio draws it in steps of two pixels.
+- **Keeping an instance whose contents the other side deleted.** When a decision (`rbx lon --resolve`, `rbx vcm --prefer`) keeps an instance that the other side deleted, it now keeps everything inside it, and references between those instances no longer ask again. It could come back empty.
+- **Instance deleted in the files and moved elsewhere in Studio.** `rbx pl` and `rbx ps` now report it as one conflict and both decisions work. A pull could undo the deletion or lose the moved instance after the decision.
+- **`rbx init --with git` when Git refuses.** It no longer leaves a `.gitattributes` in the folder.
+- **VS Code warning about `studioHeadlessTurns`.** After `rbx cfg set studioHeadlessTurns true`, the extension no longer calls it an unknown setting.
 
 ## 0.8.2 - 2027-01-01
 

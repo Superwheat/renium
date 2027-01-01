@@ -185,6 +185,12 @@ jobs:
           node tools/renium/tests/launcher-smoke.mjs
           node --test tools/renium-reports/test/*.test.mjs
 
+      - name: Test the collaboration relay
+        if: matrix.parts == 'rest'
+        run: |
+          npm ci --prefix tools/renium-relay --no-audit --no-fund
+          npm test --prefix tools/renium-relay
+
   # Every run above takes the simulations through the same few seeds. The
   # nightly run takes seeds no run before it had, so the search goes on
   # between changes; a failure prints the seed that replays it.

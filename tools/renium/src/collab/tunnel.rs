@@ -1,7 +1,6 @@
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,12 +15,38 @@ const RELEASES: &str = "https://github.com/cloudflare/cloudflared/releases/lates
 pub(crate) struct Tunnel {
     child: Mutex<Option<Child>>,
     pub(crate) url: String,
-    /// Cloudflare knows the tunnel no more, as after a long sleep.
-    is_forgotten: Arc<AtomicBool>,
+    heard: Arc<Mutex<Heard>>,
     // Windows ends cloudflared with this Renium, however that ends. Elsewhere
     // it ends with its next line, which nobody reads.
     #[cfg(windows)]
     _job: Option<crate::app::mcp::CommandJob>,
+}
+
+/// What cloudflared said so far.
+#[derive(Default)]
+struct Heard {
+    url: Option<String>,
+    is_connected: bool,
+    /// Cloudflare knows the tunnel no more, as after a long sleep.
+    is_forgotten: bool,
+    trouble: String,
+}
+
+impl Heard {
+    fn take(&mut self, line: String) {
+        self.url = find_tunnel_url(&line).or(self.url.take());
+        self.is_connected |= line.contains("Registered tunnel connection");
+        self.is_forgotten |= line.contains("Tunnel not found");
+        if line.contains(" ERR ") || line.contains("failed") {
+            self.trouble = line;
+        }
+    }
+
+    /// The address is known seconds before it works, and whoever asks for it
+    /// that early is told for minutes that there is none.
+    fn usable_url(&self, is_late: bool) -> Option<String> {
+        (self.url.clone()).filter(|_| self.is_connected || is_late)
+    }
 }
 
 impl Tunnel {
@@ -35,7 +60,7 @@ impl Tunnel {
     /// Whether nobody can come in through it any more.
     pub(crate) fn is_over(&self) -> bool {
         let mut child = self.child.lock_recover();
-        self.is_forgotten.load(Ordering::Acquire)
+        self.heard.lock_recover().is_forgotten
             || (child.as_mut()).is_none_or(|child| !matches!(child.try_wait(), Ok(None)))
     }
 }
@@ -142,45 +167,25 @@ pub(crate) fn open(port: u16, timeout: Duration) -> Result<Arc<Tunnel>> {
         .inspect(|job| job.adopt(&child))
         .ok();
     let stderr = child.stderr.take().context("cloudflared has no stderr")?;
-    let found = Arc::new(Mutex::new(None::<String>));
-    let reader_found = found.clone();
-    let said = Arc::new(Mutex::new(String::new()));
-    let reader_said = said.clone();
-    let is_forgotten = Arc::new(AtomicBool::new(false));
-    let reader_forgotten = is_forgotten.clone();
-    let is_connected = Arc::new(AtomicBool::new(false));
-    let reader_connected = is_connected.clone();
+    let heard = Arc::new(Mutex::new(Heard::default()));
+    let reader_heard = heard.clone();
     thread::Builder::new()
         .name("renium-cloudflared".to_string())
         .spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if let Some(url) = find_tunnel_url(&line) {
-                    *reader_found.lock_recover() = Some(url);
-                }
-                if line.contains("Registered tunnel connection") {
-                    reader_connected.store(true, Ordering::Release);
-                }
-                if line.contains("Tunnel not found") {
-                    reader_forgotten.store(true, Ordering::Release);
-                }
-                if line.contains(" ERR ") || line.contains("failed") {
-                    *reader_said.lock_recover() = line;
-                }
+                reader_heard.lock_recover().take(line);
             }
         })
         .context("Could not read cloudflared output")?;
     let deadline = Instant::now() + timeout;
     loop {
-        // The address is known seconds before it works, and whoever asks for it
-        // that early is told for minutes that there is none.
-        let is_connected = is_connected.load(Ordering::Acquire) || Instant::now() >= deadline;
-        let url = found.lock_recover().clone().filter(|_| is_connected);
+        let url = (heard.lock_recover()).usable_url(Instant::now() >= deadline);
         if let Some(url) = url {
             wait_for_dns(&url, deadline);
             return Ok(Arc::new(Tunnel {
                 child: Mutex::new(Some(child)),
                 url,
-                is_forgotten,
+                heard,
                 #[cfg(windows)]
                 _job: job,
             }));
@@ -189,7 +194,7 @@ pub(crate) fn open(port: u16, timeout: Duration) -> Result<Arc<Tunnel>> {
             thread::sleep(Duration::from_millis(100));
             bail!(
                 "cloudflared ended without a tunnel ({status}): {}",
-                said.lock_recover()
+                heard.lock_recover().trouble
             );
         }
         if Instant::now() >= deadline {
@@ -198,7 +203,7 @@ pub(crate) fn open(port: u16, timeout: Duration) -> Result<Arc<Tunnel>> {
             bail!(
                 "cloudflared made no tunnel within {} seconds. {}",
                 timeout.as_secs(),
-                said.lock_recover()
+                heard.lock_recover().trouble
             );
         }
         thread::sleep(Duration::from_millis(100));
@@ -229,4 +234,87 @@ pub(crate) fn find_tunnel_url(line: &str) -> Option<String> {
         .unwrap_or(candidate.len());
     let url = &candidate[..end];
     url.ends_with(".trycloudflare.com").then(|| url.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_address_is_given_out_once_the_tunnel_stands() {
+        let mut heard = Heard::default();
+        let mut told = |line: &str| {
+            heard.take(line.to_string());
+            (heard.usable_url(false), heard.usable_url(true))
+        };
+        let url = Some("https://one-two.trycloudflare.com".to_string());
+        let other = "INF Thank you: https://developers.cloudflare.com/tunnel";
+        assert_eq!(told(other), (None, None));
+        let named = "INF |  https://one-two.trycloudflare.com  |";
+        assert_eq!(told(named), (None, url.clone()));
+        assert_eq!(told(other), (None, url.clone()));
+        let stands = "INF Registered tunnel connection connIndex=0";
+        assert_eq!(told(stands), (url.clone(), url));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tunnel_has_settings_of_its_own_and_tells_its_end() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let test = "collab::tunnel::tests::a_tunnel_has_settings_of_its_own_and_tells_its_end";
+        if !crate::tests::support::runs_in_its_own_process(test) {
+            return;
+        }
+        let (folder, _removed) = crate::tests::support::folder_for_programs("tunnel");
+        for name in ["HOME", "XDG_DATA_HOME", "PATH"] {
+            let value = match name {
+                "PATH" => format!("{}:/usr/bin:/bin", folder.display()),
+                _ => folder.display().to_string(),
+            };
+            // SAFETY: this test is alone in its process.
+            unsafe { std::env::set_var(name, value) };
+        }
+        let program = folder.join("cloudflared");
+        let says = |script: &str| {
+            std::fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let wait = Duration::from_secs(1);
+
+        says("echo '2027 ERR no such host' >&2; exit 3");
+        let told = open(1, wait).err().unwrap().to_string();
+        assert!(told.contains("ended without a tunnel"), "{told}");
+        assert!(told.contains("3): 2027 ERR no such host"), "{told}");
+
+        let ready = "echo 'https://a.trycloudflare.com Registered tunnel connection' >&2";
+        let asked = folder.join("asked");
+        let gone = folder.join("gone");
+        says(&format!(
+            "echo \"$@\" > '{}'; cat \"$2\" >> '{0}'; {ready}
+            while [ ! -e '{}' ]; do sleep 0.05; done; echo 'ERR Tunnel not found' >&2; sleep 60",
+            asked.display(),
+            gone.display()
+        ));
+        let tunnel = open(4321, wait).unwrap();
+        let asked = std::fs::read_to_string(&asked).unwrap();
+        assert!(asked.starts_with("--config "), "{asked}");
+        assert!(asked.contains("--url http://127.0.0.1:4321\nno-autoupdate: true\n"));
+        assert!(!tunnel.is_over());
+        std::fs::write(&gone, "").unwrap();
+        let started = Instant::now();
+        while !tunnel.is_over() {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            thread::sleep(Duration::from_millis(20));
+        }
+        tunnel.stop();
+
+        says(&format!("{ready}; sleep 0.1"));
+        let tunnel = open(1, wait).unwrap();
+        let started = Instant::now();
+        while !tunnel.is_over() {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
 }
