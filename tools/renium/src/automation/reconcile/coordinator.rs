@@ -188,6 +188,7 @@ impl HeldAtStart {
         [sent, files]: [&ProjectSnapshot; 2],
         is: &SnapshotEntry,
     ) -> Result<SnapshotEntry> {
+        let all_files = files;
         let [sent, files] = [sent, files].map(|side| side.entries.get(path));
         if !is_store_path(path) || sent == files {
             return Ok(is.clone());
@@ -199,7 +200,9 @@ impl HeldAtStart {
             Some(SnapshotEntry::File(bytes)) => Some(bytes.clone()),
             _ => None,
         };
-        let sides: Sides<'_> = [&|_| Ok(bytes(files)), &|_| Ok(bytes(Some(is)))];
+        let sides: Sides<'_> = [&|path| Ok(bytes(all_files.entries.get(path))), &|_| {
+            Ok(bytes(Some(is)))
+        }];
         let paths = std::iter::once(path);
         let scope = ScopeSet::new(std::iter::once(path));
         let stood = (self.switches).stand_in(root, paths, (self.last(), &scope), sides)?;
@@ -2716,10 +2719,13 @@ impl Coordinator {
             held.take_before_push(&changes.studio);
         }
         // An instance is sent with all its values: those Studio's switches hold
-        // back go there as Studio has them.
+        // back go there as Studio has them. A script can have another file there
+        // than in the project then.
         let mut whole = None;
+        let mut in_files = HashSet::new();
         if let Some(held) = held_back.as_ref().filter(|_| !changes.studio.is_empty()) {
             let decisions = comparison_decisions(setup, &record);
+            in_files.clone_from(&changes.studio);
             let (sent, conflicts) =
                 held.sent_beside([&merged, &studio], decisions, &mut changes)?;
             if !conflicts.is_empty() {
@@ -2817,6 +2823,7 @@ impl Coordinator {
             );
             let pending = deferred_fields(&pushed.summary)?;
             let generated = pushed.generated;
+            changes.studio.extend(in_files);
             // Studio now holds the project's content for these paths. Record
             // that before anything else can fail, or the next reconcile would
             // mistake Renium's own push for a Studio edit and report a conflict.
@@ -2861,7 +2868,13 @@ impl Coordinator {
             // had, with what was sent. Only what Studio did not verify of that
             // is read back.
             let synced = changes.studio.union(&changes.editor).cloned().collect();
-            apply_snapshot_paths(&stage.project_root, &changes.editor, &merged)?;
+            // A folder that is published has to hold the files, not what was
+            // sent beside what is held back.
+            let for_files = match whole {
+                Some(_) => &synced,
+                None => &changes.editor,
+            };
+            apply_snapshot_paths(&stage.project_root, for_files, &merged)?;
             let mut readback = studio;
             let mut captured_again = HashSet::new();
             if services.is_empty() {

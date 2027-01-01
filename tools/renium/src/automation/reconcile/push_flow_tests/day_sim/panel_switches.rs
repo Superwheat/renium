@@ -20,6 +20,10 @@ struct Work<'a> {
     /// Whether something moved to another service since both were synced: a
     /// pull or push of one service leaves it in two until the other follows.
     crossed: bool,
+    /// The same of the files.
+    files_crossed: bool,
+    /// The Live Sync that runs, with the files and Studio as it left them.
+    live: Option<(String, ProjectSnapshot, Tree)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -28,6 +32,9 @@ enum Held {
     BesideCode,
     Not,
 }
+
+/// A step of a Live Sync that runs.
+const LIVE: &str = "live";
 
 type FileRow = (String, SettingsBytecodeInstance);
 
@@ -188,7 +195,8 @@ impl Work<'_> {
             .filter(|(_, row)| row.parent_index.is_some())
             .filter_map(|(service, row)| Some((service, self.studio_id(&row)?, row)))
             .collect::<Vec<_>>();
-        if self.rng.below(5) == 0 {
+        let op = self.rng.below(12);
+        if op < 2 {
             let service = SERVICES[self.rng.below(2)];
             let mark = self.mark("F");
             let folder = self.day.root.join(&self.day.scopes[service][1]);
@@ -202,6 +210,64 @@ impl Work<'_> {
             return Ok("files: nothing".into());
         };
         let mark = self.mark("F");
+        let told = match op {
+            2 => {
+                let class = ["Folder", "StringValue"][self.rng.below(2)];
+                self.day.edit_row(json!({
+                    "op": "add", "service": service, "parent": row.settings_id,
+                    "name": mark, "class": class, "id": format!("made:{mark}"),
+                }))?;
+                self.files.insert(mark.clone(), String::new());
+                Some(format!("new {class} {mark} in {} ({id})", row.name))
+            }
+            3 => {
+                self.day.edit_row(json!({
+                    "op": "rename", "service": service, "path": row.settings_id, "name": mark,
+                }))?;
+                self.studio.remove(&row.name);
+                self.files.remove(&row.name);
+                self.files.insert(mark.clone(), id.clone());
+                Some(format!("{} ({id}) is named {mark}", row.name))
+            }
+            4 => {
+                let (to, into_id, into) = self.rng.pick(&rows).context("no row")?;
+                let is_below = {
+                    let store = self.day.root.join(&self.day.scopes[&to][0]);
+                    let held = SettingsBytecode::read_file(&store)?.instances;
+                    let at = held
+                        .iter()
+                        .position(|row| row.settings_id == into.settings_id);
+                    let above = |at: &usize| held[*at].parent_index;
+                    let mut above = std::iter::successors(at, above);
+                    to == service && above.any(|at| held[at].settings_id == row.settings_id)
+                };
+                if is_below {
+                    return Ok("files: nothing".into());
+                }
+                self.files_crossed |= to != service;
+                let from = [&*service, &*to];
+                self.day
+                    .move_row(&row.settings_id, from, &into.settings_id)?;
+                Some(format!(
+                    "{} ({id}) moves into {} ({into_id})",
+                    row.name, into.name
+                ))
+            }
+            5 => {
+                let [had, _] = self.day.marks()?;
+                self.day.edit_row(json!({
+                    "op": "remove", "service": service, "path": row.settings_id,
+                }))?;
+                let [left, _] = self.day.marks()?;
+                self.files.retain(|mark, _| left.contains_key(mark));
+                (self.studio).retain(|mark, _| left.contains_key(mark) || !had.contains_key(mark));
+                Some(format!("{} ({id}) goes", row.name))
+            }
+            _ => None,
+        };
+        if let Some(told) = told {
+            return Ok(format!("files: {told}"));
+        }
         let name = format!("Mine{}", self.made);
         self.day.edit_row(json!({
             "op": "set", "service": service, "path": row.settings_id,
@@ -215,6 +281,18 @@ impl Work<'_> {
     fn check(&mut self, before: &[FileRow], sent: bool) -> Result<()> {
         let [files, studio] = self.day.marks()?;
         let tree = self.day.studio.borrow().clone();
+        let known = before.iter().filter_map(|(_, row)| self.studio_id(row));
+        let known = known.collect::<BTreeSet<_>>();
+        // New code comes with what stands below it.
+        let comes_with_code = |id: &String| {
+            let above = |id: &String| tree.nodes[id].parent.clone();
+            let mut new = std::iter::successors(Some(id.clone()), above);
+            holds_code(&tree, id)
+                || new
+                    .by_ref()
+                    .take_while(|id| !known.contains(id))
+                    .any(|id| holds_code(&tree, &id))
+        };
         if let Err(error) = Tree::read(&self.day.files()?) {
             let is_new = (self.files.keys()).any(|mark| error.ends_with(&format!("/{mark}.luau")));
             anyhow::ensure!(is_new && !sent, "the files: {error}");
@@ -228,7 +306,7 @@ impl Work<'_> {
                         node.name == *mark || node.attributes.values().any(|held| held == mark)
                     });
                     // What came while a script stood below it stays there.
-                    if holder.is_some_and(|(id, _)| holds_code(&tree, id)) {
+                    if holder.is_some_and(|(id, _)| comes_with_code(id)) {
                         *held = Held::Not;
                     }
                     self.switches[1] && *held == Held::BesideCode
@@ -261,6 +339,10 @@ impl Work<'_> {
     /// Runs a command and says whether it sent all edits of the files; `None`
     /// where there is something to decide.
     fn attempt(&mut self, command: &str) -> Result<Option<bool>> {
+        if command == LIVE {
+            return self.step_live();
+        }
+        self.live = None;
         if command != "lon" {
             let answer = self.day.run(command)?;
             let waits = answer.contains("\"ok\":false") || answer.contains("conflict");
@@ -274,7 +356,100 @@ impl Work<'_> {
         ))?;
         self.day.arm();
         let setup = self.day.start(writing_pair())?;
-        Ok(setup.error.is_none().then_some(true))
+        if setup.error.is_some() {
+            return Ok(None);
+        }
+        self.leave_live(setup.key.clone())?;
+        Ok(Some(true))
+    }
+
+    fn leave_live(&mut self, key: String) -> Result<()> {
+        let studio = self.day.studio.borrow().clone();
+        self.live = Some((key, self.day.files()?, studio));
+        Ok(())
+    }
+
+    /// A step of the Live Sync that runs: it takes what Studio changed, sends
+    /// what the files did, and compares both where both did something.
+    fn step_live(&mut self) -> Result<Option<bool>> {
+        let (key, files, studio) = self.live.take().context("no Live Sync runs")?;
+        let now = self.day.files()?;
+        let changed = files.unlike(&now).filter(|path| {
+            let at = |side: &ProjectSnapshot| {
+                matches!(side.entries.get(*path), Some(SnapshotEntry::File(_)))
+            };
+            at(&files) || at(&now)
+        });
+        let changed = changed.map(|path| self.day.root.join(path));
+        let changed = changed.collect::<Vec<_>>();
+        let there = self.day.studio.borrow().clone();
+        let of = |tree: &Tree, service: &str| {
+            let nodes = tree.nodes.iter();
+            let nodes = nodes.filter(|(id, _)| tree.service_of(id) == Some(service));
+            nodes
+                .map(|(id, node)| (id.clone(), node.clone()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let services = SERVICES
+            .iter()
+            .filter(|service| of(&studio, service) != of(&there, service));
+        let services = services.map(|service| service.to_string());
+        let services = services.collect::<Vec<_>>();
+        let sent = match (services.is_empty(), changed.is_empty()) {
+            (true, true) => Some(false),
+            (true, false) => push_live(&self.day, &key, &changed)?
+                .is_none()
+                .then_some(true),
+            (false, true) => {
+                self.pull_live(&key, &services)?;
+                Some(false)
+            }
+            (false, false) => return self.attempt("lon"),
+        };
+        if sent.is_some() {
+            self.leave_live(key)?;
+        }
+        Ok(sent)
+    }
+
+    fn pull_live(&self, key: &str, services: &[String]) -> Result<()> {
+        let came_from = self.pull_live_once(key, services)?;
+        if came_from.is_empty() {
+            return Ok(());
+        }
+        let services = services_for_snapshot_paths(self.day.context, &came_from);
+        let more = self.pull_live_once(key, &services)?;
+        anyhow::ensure!(more.is_empty(), "a third pull for {more:?}");
+        Ok(())
+    }
+
+    /// Answers the stores of other services that hold what came.
+    fn pull_live_once(&self, key: &str, services: &[String]) -> Result<HashSet<PathBuf>> {
+        let day = &self.day;
+        day.arm();
+        let told = json!({
+            "syncbackProperties": !self.switches[0],
+            "onlyCodeMode": self.switches[1],
+        });
+        let mut args = automation_pull_args(day.context, &json!({}))?;
+        let last = pair_state(day.context, day.bridge)?;
+        let held = Arc::new(std::sync::OnceLock::from(HeldBack::told(&told)));
+        let guard = PullGuard::new(|_, _| true);
+        args.guard = Some(guard.holding_back(held, last.state.clone()));
+        args.pair_state = Some(last);
+        let info = day
+            .bridge
+            .cached_bridge_info_for_target(BridgeTarget::Edit)?;
+        let changes = LiveChanges {
+            services,
+            paths_moved: false,
+        };
+        let session = (day.context, key);
+        let mut published =
+            (day.coordinator).pull_live_changes(session, day.bridge, &info, &mut args, &changes)?;
+        let pulled = published.take_pulled();
+        (day.coordinator).advance_pulled_baseline(day.context, day.bridge, key, pulled)?;
+        Ok(published.came_from.drain(..).collect())
     }
 }
 
@@ -293,7 +468,8 @@ fn run(seed: u64, log: &mut Vec<String>) -> Result<bool> {
     let below = (names.iter()).map(|(id, name, class, parent)| (&**id, &**name, *class, &**parent));
     let day = day_of(&fixture, &below.collect::<Vec<_>>())?;
     log.push(format!("{names:?}"));
-    let switches = SWITCHES[rng.below(3)];
+    let sets = std::env::var_os("RENIUM_SIM_PLAIN").is_none();
+    let switches = SWITCHES[rng.below(3)].map(|set| set && sets);
     let mut work = Work {
         day,
         rng,
@@ -302,6 +478,8 @@ fn run(seed: u64, log: &mut Vec<String>) -> Result<bool> {
         files: BTreeMap::new(),
         made: 0,
         crossed: false,
+        files_crossed: false,
+        live: None,
     };
     work.day.tracker.lock_recover().renumbers = work.rng.below(2) == 0;
     work.day.run("lon")?;
@@ -332,10 +510,14 @@ fn run(seed: u64, log: &mut Vec<String>) -> Result<bool> {
             log.push(told);
         }
         let mut command = commands[work.rng.below(commands.len())];
-        if work.crossed {
+        if work.live.is_some() && work.rng.below(4) != 0 {
+            command = LIVE;
+        }
+        if work.crossed || work.files_crossed {
             command = command.split(' ').next().unwrap_or(command);
         }
-        work.crossed &= switches[1] || command.starts_with("ps");
+        work.crossed &= switches[1] || command.starts_with("ps") || command == LIVE;
+        work.files_crossed &= command == "pl";
         log.push(command.into());
         work.day.counter = work.rng.below(12) as u64;
         let before = work.rows()?;
@@ -443,6 +625,51 @@ fn only_code_mode_takes_what_moves_to_another_service_with_its_script() -> Resul
         let [files, studio] = day.stand()?;
         if files != studio {
             wrong.push(format!("{takes:?}: {files:?}, Studio {studio:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    Ok(())
+}
+
+#[test]
+fn only_code_mode_leaves_nothing_in_the_service_it_moved_from_once_both_are_read() -> Result<()> {
+    let mut wrong = Vec::new();
+    let takes: [&[&str]; 5] = [
+        &["pl ReplicatedStorage", "pl"],
+        &["pl ReplicatedStorage", "pl ServerStorage"],
+        &["pl ReplicatedStorage", "lon"],
+        &["pl ReplicatedStorage", "ps", "pl"],
+        &["pl ReplicatedStorage", "ps", "lon"],
+    ];
+    for first in ["pl", "lon"] {
+        for takes in takes {
+            let fixture = day_fixture()?;
+            let below = [
+                ("deco", "Deco", "Folder", "root2"),
+                ("leaf", "Leaf", "Folder", "deco"),
+                ("code", "Code", "ModuleScript", "root"),
+                ("other", "Other", "ModuleScript", "root2"),
+            ];
+            let mut day = day_of(&fixture, &below)?;
+            day.tracker.lock_recover().switches = [false, true];
+            (day.studio.borrow_mut().nodes.get_mut("deco").unwrap()).parent = Some("root".into());
+            day.run(first)?;
+            let code = Node {
+                parent: Some("deco".into()),
+                name: "New".into(),
+                ..day.studio.borrow().nodes["code"].clone()
+            };
+            day.studio.borrow_mut().nodes.insert("new".into(), code);
+            for command in takes {
+                if let Err(error) = day.run(command) {
+                    wrong.push(format!("{first} {takes:?} {command}: {error:#}"));
+                    break;
+                }
+            }
+            let [files, studio] = day.stand()?;
+            if files != studio {
+                wrong.push(format!("{first} {takes:?}: {files:?}, Studio {studio:?}"));
+            }
         }
     }
     assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
