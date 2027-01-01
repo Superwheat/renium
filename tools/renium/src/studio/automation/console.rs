@@ -459,7 +459,7 @@ pub(super) fn play_console_lines(entries: &[Value], names: usize) -> ConsoleLine
 /// How Studio refuses DataStoreService in a place that was never published.
 const NO_STORES: &str = "You must publish this place to the web to access DataStore";
 /// What the chat that Roblox adds to a game says where its start came first.
-const CHAT_START: &str = "SetCore: CoreGuiChatConnections has not been registered";
+pub(crate) const CHAT_START: &str = "SetCore: CoreGuiChatConnections has not been registered";
 /// Leaves out of the errors of a start what the chat that Roblox adds says,
 /// which no game can change.
 pub(super) fn drop_chat_start(errors: &mut Value) {
