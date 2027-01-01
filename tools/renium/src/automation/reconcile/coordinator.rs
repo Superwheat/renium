@@ -2916,10 +2916,12 @@ impl Coordinator {
     ) -> Result<()> {
         let pair_lock = self.pair_lock(&setup.key);
         let _pair = pair_lock.lock_recover();
+        let root = Path::new(&context.root);
+        let mapped = config::mapped_places(root)?;
         self.reconcile_sides(context, bridge, setup)?;
         if setup.error.is_none() && !setup.resolution_required {
-            let root = Path::new(&context.root);
-            remember_mapped(root, &pull_state_path(root, &setup.key), &sync_services())?;
+            let state = pull_state_path(root, &setup.key);
+            remember_mapped((root, mapped), &state, &sync_services())?;
         }
         let unkept = unkept_note(Path::new(&context.root), &setup.key)?;
         setup.note = joined([setup.note.take(), unkept]);

@@ -58,8 +58,9 @@ use super::projection::{
 use super::projection_references::{canonicalize_projection_references, id_in_file, way_to};
 use super::validation::{validate_nested_project, validate_project};
 use super::write_back::{
-    Composed, Lookup, Lookups, Studio, cannot_say, described_as_held, documents_alike, files_of,
-    lookups, metadata_stem, place_there, projected_parts_alike, studio_place,
+    Composed, Lookup, Lookups, Studio, as_last_synced, cannot_say, described_as_held,
+    documents_alike, files_of, lookups, metadata_stem, place_there, projected_parts_alike,
+    studio_place,
 };
 use super::{
     AdapterBaseline, AdapterBaselineEntry, AdapterDirection, AdapterSpec, DEFAULT_PROJECTS,
@@ -1740,9 +1741,19 @@ fn plan_composed_services(
         canonicalize_projection_references(document)?;
     }
     if let UnkeptValues::Known(known) = unkept {
+        let then = LazyCell::new(|| {
+            let last = last_sync?;
+            as_last_synced(loaded, &services, &made, last).ok()?
+        });
         for (service, document) in &mut documents {
-            if let Some(made) = made.services.documents.get(service) {
-                known.give(std::slice::from_ref(service), (made, None), document);
+            if let Some(files) = made.services.documents.get(service) {
+                let synced = || then.as_ref()?.services.documents.get(service);
+                known.give(
+                    std::slice::from_ref(service),
+                    (files, false),
+                    &synced,
+                    document,
+                );
             }
         }
         known.save()?;
