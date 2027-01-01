@@ -1601,17 +1601,23 @@ pub(crate) fn stores_before(
 /// Takes what a pull changed in the last sync, which was `last`, for what the
 /// place file holds. What Studio no longer had in the stores that were `before`
 /// may be in a service that the pull did not read, or where it did not take it:
-/// one that read `all` tells which.
+/// one that read `all` tells which. Of a service that is none of the `services`
+/// read it tells nothing, though it may have written a reference there anew.
 pub(crate) fn learn_pulled(
     context: &BoundContext,
     bridge: &BridgeServer,
     last: &SyncedFiles,
     pulled: &crate::snapshot::export::PublishedProjectChanges,
-    (all, before): (bool, Vec<(PathBuf, FileBytes)>),
+    (services, all, before): (&[String], bool, Vec<(PathBuf, FileBytes)>),
 ) -> Result<()> {
     let identity = PairIdentity::from_context(context, bridge)?;
     let now = last_synced(context, &identity.pair_key())?.unwrap_or_default();
-    let changed = changed_digests(&last.hashes, &now.hashes);
+    let read = |path: &Path| {
+        !is_store_path(path)
+            || storage::service_of_store(path).is_none_or(|service| services.contains(&service))
+    };
+    let mut changed = changed_digests(&last.hashes, &now.hashes);
+    changed.retain(|path, _| read(path));
     let mut gone = HashSet::new();
     for (path, was) in before {
         if let Some(now) = now.kept(&path) {
@@ -1648,10 +1654,11 @@ pub(crate) fn learn_pulled(
         }
     }
     let kept = [&pulled.preserved, &pulled.gone, &pulled.conflicts];
-    let compared = match kept.iter().all(|kept| kept.is_empty()) {
+    let mut compared = match kept.iter().all(|kept| kept.is_empty()) {
         true => pulled.publish_paths.clone(),
         false => Vec::new(),
     };
+    compared.retain(|path| read(path));
     let taken = (changed, compared, &pulled.conflicts[..]);
     learn_taken(context, bridge, &identity, taken)
 }
