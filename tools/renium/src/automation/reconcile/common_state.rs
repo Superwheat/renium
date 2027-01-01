@@ -3671,6 +3671,43 @@ pub(crate) fn stores_beside_put_back(
         .collect())
 }
 
+/// The stores `changed` by Studio, whose files are at `studio`, in which it has
+/// now what the files at `project` took out of others, `edited`, and those.
+pub(crate) fn stores_with_removed(
+    last_sync: &SyncedFiles,
+    [project, studio]: [&Path; 2],
+    edited: &[&PathBuf],
+    changed: &[&PathBuf],
+) -> Result<BTreeSet<PathBuf>> {
+    let differing = |root: &Path, paths: &[&PathBuf]| {
+        let sides = paths.iter().filter_map(|path| {
+            let [was, is] = [
+                last_sync.kept(path)?,
+                fs::read(root.join(path)).ok()?.into(),
+            ];
+            let differs = !same_structure_frame(&was, &is);
+            differs.then(|| ((*path).clone(), [was, is].map(Store::of)))
+        });
+        sides.collect::<Vec<_>>()
+    };
+    let mut found = BTreeSet::new();
+    let edited = differing(project, edited);
+    if edited.is_empty() {
+        return Ok(found);
+    }
+    for (path, [was, is]) in differing(studio, changed) {
+        let (was, is) = (&was.rows()?.at, &is.rows()?.at);
+        for (other, [stood, stands]) in edited.iter().filter(|(other, _)| *other != path) {
+            let (stood, stands) = (&stood.rows()?.at, &stands.rows()?.at);
+            let gone = |id: &String| stood.contains_key(id) && !stands.contains_key(id);
+            if is.keys().any(|id| !was.contains_key(id) && gone(id)) {
+                found.extend([path.clone(), other.clone()]);
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// Has the `last` sync of the project at `root` hold again what the files got
 /// back so, as that pull found it: for them it did not happen, and Studio moved
 /// the instance.
@@ -3984,7 +4021,17 @@ fn settled_beside(
         };
         let mut files = named(entries)?;
         let mut paths = files.iter().flat_map(HashMap::values).flatten();
-        let contested = conflicts.contains(store) || paths.any(|path| conflicts.contains(path));
+        // One to be decided may be in this store in Studio alone.
+        let taken_in = match entries[1] {
+            Some(SnapshotEntry::File(theirs)) if !removed.is_empty() => {
+                let theirs = Store::of(theirs.clone());
+                let rows = theirs.rows()?;
+                removed.iter().any(|id| rows.at.contains_key(id))
+            }
+            _ => false,
+        };
+        let contested =
+            taken_in || conflicts.contains(store) || paths.any(|path| conflicts.contains(path));
         let mut aligned = [const { None }; 4];
         if contested
             && let [Some(base), theirs, Some(merged), own] = entries.map(|entry| match entry {

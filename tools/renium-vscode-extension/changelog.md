@@ -5,6 +5,10 @@
 ### Fixes
 
 - **Film of a moment in which Studio stood still:** it is as long as what it shows. The pictures drawn right after it were spread out, so the film could come out a second too long.
+- **Keeping an instance whose contents the other side deleted.** When a decision (`rbx lon --resolve`, `rbx vcm --prefer`) keeps an instance that the other side deleted, it now keeps everything inside it, and references between those instances no longer ask again. It could come back empty.
+- **Instance deleted in the files and moved elsewhere in Studio.** `rbx pl` and `rbx ps` now report it as one conflict and both decisions work. A pull could undo the deletion or lose the moved instance after the decision.
+- **`rbx init --with git` when Git refuses.** It no longer leaves a `.gitattributes` in the folder.
+- **VS Code warning about `studioHeadlessTurns`.** After `rbx cfg set studioHeadlessTurns true`, the extension no longer calls it an unknown setting.
 
 ## 0.8.2 - 2027-01-01
 

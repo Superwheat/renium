@@ -24,7 +24,8 @@ use crate::automation::reconcile::{
     ProjectSnapshot, PulledEdits, ScopeSet, SnapshotEntry, Stood, StoresApart, Unkept,
     UnkeptValues, apply_snapshot_paths, capture_snapshot, entry_publish_state, keep_order,
     kept_order, last_synced_files, last_synced_store, lost_digests, name_moved_as_last,
-    places_in_files, pulled_edits, script_folders, stores_beside_put_back, sync_services,
+    places_in_files, pulled_edits, script_folders, stores_beside_put_back, stores_with_removed,
+    sync_services,
 };
 use crate::automation::{op, presence::OPENS_STUDIO};
 use crate::bytecode::acquire_settings_file_locks;
@@ -2103,19 +2104,22 @@ impl ExportProjectStage {
             merges = !moved.is_empty();
         }
         let mut elsewhere = BTreeSet::new();
-        if let Some(files) = &guard.last_sync
-            && kept.iter().any(|path| is_store_path(path))
-        {
+        // One both sides took out of a store says nothing there of where it went.
+        let edited = (current.iter())
+            .filter(|(path, state)| is_store_path(path) && !guard.synced(path, Some(state)));
+        let edited = edited.map(|(path, _)| path).collect::<Vec<_>>();
+        if let Some(files) = guard.last_sync.as_ref().filter(|_| !edited.is_empty()) {
             let changed = |(path, state): &(&PathBuf, &PublishEntryState)| {
                 is_store_path(path) && current.get(*path) != Some(*state)
             };
             let stores = staged.iter().filter(changed).map(|(path, _)| path);
             let stores = stores.collect::<Vec<_>>();
-            if stores.len() > 1 {
-                let sides = [project_root, &self.project_root];
+            let sides = [project_root, &self.project_root];
+            if stores.len() > 1 && kept.iter().any(|path| is_store_path(path)) {
                 elsewhere = stores_beside_put_back(files, sides, &stores)?;
-                merges |= !elsewhere.is_empty();
             }
+            elsewhere.extend(stores_with_removed(files, sides, &edited, &stores)?);
+            merges |= !elsewhere.is_empty();
         }
         let known = kept.len();
         let mut apart = StoresApart::new();
