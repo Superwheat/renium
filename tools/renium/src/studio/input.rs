@@ -1133,7 +1133,7 @@ mod platform {
         // Studio raises these while it starts or loads a place, before any
         // command is watching for them, and they block the plugin until answered.
         (owned && title == "Roblox Studio")
-            .then(|| generic_notice_button(hwnd))
+            .then(|| generic_notice_button(hwnd).ok().flatten())
             .flatten()
             .map(|button| (pid, button))
     }
@@ -1147,30 +1147,85 @@ mod platform {
         ("Low System Resources", "Continue"),
     ];
 
-    fn generic_notice_button(hwnd: HWND) -> Option<&'static str> {
-        (|| -> Result<Option<&'static str>> {
-            let _com = ComGuard::initialize()?;
-            let automation: IUIAutomation =
-                unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
-                    .context("Could not start Windows UI Automation")?;
-            let root = unsafe { automation.ElementFromHandle(AutomationHwnd(hwnd)) }
-                .context("Could not inspect a Studio dialog")?;
-            for (text, button) in GENERIC_NOTICES {
-                let condition = unsafe {
-                    automation.CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from(text))
-                }
-                .context("Could not create the Studio notice text query")?;
-                let Ok(message) = (unsafe { root.FindFirst(TreeScope_Descendants, &condition) })
-                else {
-                    continue;
-                };
-                if unsafe { message.CurrentName() }.is_ok_and(|name| name == text) {
-                    return Ok(Some(button));
-                }
+    fn generic_notice_button(hwnd: HWND) -> Result<Option<&'static str>> {
+        let _com = ComGuard::initialize()?;
+        let automation: IUIAutomation =
+            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
+                .context("Could not start Windows UI Automation")?;
+        let root = unsafe { automation.ElementFromHandle(AutomationHwnd(hwnd)) }
+            .context("Could not inspect a Studio dialog")?;
+        for (text, button) in GENERIC_NOTICES {
+            let condition = unsafe {
+                automation.CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from(text))
             }
-            Ok(None)
-        })()
-        .unwrap_or(None)
+            .context("Could not create the Studio notice text query")?;
+            let Ok(message) = (unsafe { root.FindFirst(TreeScope_Descendants, &condition) }) else {
+                continue;
+            };
+            if unsafe { message.CurrentName() }.is_ok_and(|name| name == text) {
+                return Ok(Some(button));
+            }
+        }
+        Ok(None)
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[ignore = "a_notice_under_studio_s_own_name_is_told_by_its_text runs it as the notice"]
+    fn a_notice_stands_open() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_OK, MessageBoxW};
+
+        let text = std::env::args().next_back().unwrap() + "\0";
+        let text = text.encode_utf16().collect::<Vec<_>>();
+        let title = windows_sys::w!("Roblox Studio");
+        // SAFETY: both texts end with a zero and outlive the call.
+        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title, MB_OK) };
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_notice_under_studio_s_own_name_is_told_by_its_text() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowExW;
+
+        let none = std::ptr::null_mut();
+        for (text, button) in [
+            ("Low System Resources", Some("Continue")),
+            (PACKAGE_CHANGES_MESSAGE, Some("OK")),
+            ("Do you want to save your changes?", None),
+        ] {
+            let program = std::env::current_exe().unwrap();
+            let mut studio = crate::system::tools::hidden_command(program)
+                .args(["studio::input::platform::a_notice_stands_open", "--exact"])
+                .args(["--ignored", text])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let started = std::time::Instant::now();
+            let notice = loop {
+                let mut window = none;
+                let mut pid = 0;
+                // SAFETY: the title ends with a zero, and `pid` outlives the call.
+                unsafe {
+                    while pid != studio.id() {
+                        let title = windows_sys::w!("Roblox Studio");
+                        window = FindWindowExW(none, window, std::ptr::null(), title);
+                        if window.is_null() {
+                            break;
+                        }
+                        GetWindowThreadProcessId(window, &mut pid);
+                    }
+                }
+                if !window.is_null() && unsafe { IsWindowVisible(window) } != 0 {
+                    break window;
+                }
+                assert!(started.elapsed() < std::time::Duration::from_secs(20));
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            let told = generic_notice_button(notice);
+            studio.kill().unwrap();
+            studio.wait().unwrap();
+            assert_eq!(told.unwrap(), button, "{text}");
+        }
     }
 
     const STARTUP_NOTICE_POLL_STEP: std::time::Duration = std::time::Duration::from_millis(25);
