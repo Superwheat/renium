@@ -49,6 +49,8 @@ use crate::system::files::{
     absolutize_under, resolve_project_root_if_present, service_settings_path,
 };
 
+#[path = "import_extremes.rs"]
+mod extremes;
 #[path = "import_payload.rs"]
 mod payload;
 
@@ -3628,6 +3630,12 @@ fn build_editor_binary_import_for_services(
     clear_import_engine_identities(&mut build.dom);
     drop(identities);
     crate::rbx::encode::finish_place_dom(&mut build.dom);
+    let new_roots = (pending_groups.iter()).flat_map(|group| group.roots.iter().copied());
+    let extremes = extremes::extremes(
+        &build.dom,
+        new_roots.filter(|root| !retained_refs.contains(root)),
+        &build.settings_ids_by_ref,
+    );
     let fallback_reason = service_import_fallback(&package_plans, fallback_reason);
     if fallback_reason.is_none() {
         let (groups, pending_encode) = payload::encode_services(
@@ -3657,6 +3665,7 @@ fn build_editor_binary_import_for_services(
             post_apply_properties_by_path,
             external_references_post_applied: true,
             viewport_references_post_applied,
+            extremes,
             imported: OnceLock::new(),
         }));
     }
@@ -3777,6 +3786,7 @@ fn build_editor_binary_import_for_services(
         post_apply_properties_by_path,
         external_references_post_applied: true,
         viewport_references_post_applied,
+        extremes,
         imported: OnceLock::new(),
     }))
 }

@@ -4164,14 +4164,14 @@ impl LiveLoop {
             format_args!("[renium] reconcile reason: concurrent editor and Studio changes"),
         );
         let generation = self.control.generation.load(Ordering::Acquire);
-        let Some(_gate) = self.bridge.try_acquire_edit_gate(
+        let Some(gate) = self.bridge.try_acquire_edit_gate(
             self.context.runtime_id.as_deref(),
             &self.context.root,
             "live-sync",
         ) else {
             return Ok(None);
         };
-        let Some(_activity) = self.control.begin_sync(generation) else {
+        let Some(activity) = self.control.begin_sync(generation) else {
             return Ok(None);
         };
         match self
@@ -4217,45 +4217,47 @@ impl LiveLoop {
                 self.concurrent_edit_retries = 0;
             }
             Err(error) if automation_failure_ref(&error).0.c == "no_studio" => return Err(error),
-            // Project files changed under a reconcile that was already
-            // running. That is ordinary activity, not a failure: try again
-            // shortly with the newer files and only report it if it persists.
-            Err(error)
-                if is_concurrent_edit_failure(&error)
-                    && self.concurrent_edit_retries < CONCURRENT_EDIT_RETRY_LIMIT =>
-            {
-                self.concurrent_edit_retries += 1;
-                log_global(
-                    3,
-                    format_args!(
-                        "[renium] reconcile retry {} after concurrent edits: {error:#}",
-                        self.concurrent_edit_retries
-                    ),
-                );
-                self.push_ready = false;
-                self.rescan_pending = true;
-                self.reconcile_retry = Some(Instant::now() + CONCURRENT_EDIT_RETRY_DELAY);
-            }
             Err(error) => {
-                self.concurrent_edit_retries = 0;
-                self.control.set_mode(PairMode::Verify);
-                self.control.fail(format!(
-                    "Live sync could not reconcile changes: {}",
-                    live_failure_message(&error)
-                ));
-                self.push_ready = false;
-                self.rescan_pending = true;
-                // Studio still holds its changes and the files may never change
-                // again, so nothing else would try again; retry with backoff.
-                self.reconcile_retry_delay = if self.reconcile_retry_delay.is_zero() {
-                    Duration::from_secs(1)
-                } else {
-                    (self.reconcile_retry_delay * 2).min(Duration::from_secs(30))
-                };
-                self.reconcile_retry = Some(Instant::now() + self.reconcile_retry_delay);
+                drop((activity, gate));
+                self.reconcile_failed("Live sync could not reconcile changes", &error);
             }
         }
         Ok(None)
+    }
+
+    /// Has a comparison that failed start over.
+    fn reconcile_failed(&mut self, what: &str, error: &anyhow::Error) {
+        self.push_ready = false;
+        self.rescan_pending = true;
+        // Project files changed under a reconcile that was already
+        // running. That is ordinary activity, not a failure: try again
+        // shortly with the newer files and only report it if it persists.
+        if is_concurrent_edit_failure(error)
+            && self.concurrent_edit_retries < CONCURRENT_EDIT_RETRY_LIMIT
+        {
+            self.concurrent_edit_retries += 1;
+            log_global(
+                3,
+                format_args!(
+                    "[renium] reconcile retry {} after concurrent edits: {error:#}",
+                    self.concurrent_edit_retries
+                ),
+            );
+            self.reconcile_retry = Some(Instant::now() + CONCURRENT_EDIT_RETRY_DELAY);
+            return;
+        }
+        self.concurrent_edit_retries = 0;
+        self.control.set_mode(PairMode::Verify);
+        self.control
+            .fail(format!("{what}: {}", live_failure_message(error)));
+        // Studio still holds its changes and the files may never change
+        // again, so nothing else would try again; retry with backoff.
+        self.reconcile_retry_delay = if self.reconcile_retry_delay.is_zero() {
+            Duration::from_secs(1)
+        } else {
+            (self.reconcile_retry_delay * 2).min(Duration::from_secs(30))
+        };
+        self.reconcile_retry = Some(Instant::now() + self.reconcile_retry_delay);
     }
 
     fn maybe_retry_reconcile(&mut self) -> Result<bool> {
@@ -4451,11 +4453,10 @@ impl LiveLoop {
             }
             Err(error) if automation_failure_ref(&error).0.c == "no_studio" => return Err(error),
             Err(error) => {
-                self.control.set_mode(PairMode::Verify);
-                self.control.fail(format!(
-                    "Live sync applied files in Studio but could not record the shared state: {error:#}"
-                ));
-                self.push_ready = false;
+                self.reconcile_failed(
+                    "Live sync applied files in Studio but could not record the shared state",
+                    &error,
+                );
                 return Ok(false);
             }
         }
@@ -5147,6 +5148,25 @@ fn is_concurrent_edit_message(message: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packages_that_a_push_marked_changed_stay_named() {
+        let mut status = Status::default();
+        let summary = json!({ "autoDesyncedPackages": ["ReplicatedStorage.Shop"] });
+        let packages = auto_desynced_packages(summary.as_object().unwrap());
+        record_successful_push(&mut status, packages);
+        // A later push that marks none leaves them, as they still wait to be published.
+        record_successful_push(&mut status, auto_desynced_packages(&serde_json::Map::new()));
+        let told = json!(status);
+        assert_eq!(
+            [
+                &told["autoDesyncedPackages"],
+                &told["autoDesyncedAtPush"],
+                &told["pushes"]
+            ],
+            [&json!(["ReplicatedStorage.Shop"]), &json!(1), &json!(2)]
+        );
+    }
 
     #[test]
     fn live_sync_of_two_projects_starts_at_the_same_time() {
@@ -6221,6 +6241,39 @@ mod tests {
         bridge.retire_runtime("closed");
         live.stop_ended(&root, &bridge);
         assert!(live.control(7).is_none());
+    }
+
+    /// A pull beside Live Sync that finds nothing new names the files the
+    /// session wrote just before it.
+    #[test]
+    fn a_pull_after_live_sync_hears_what_that_wrote() {
+        let live = Manager::default();
+        let control = Control::new("root".into(), true, false, PairMode::Reconcile, false);
+        let alias = SessionAlias {
+            key: "place".into(),
+            session_id: 1,
+        };
+        let session = Session {
+            id: 1,
+            control: Arc::new(control),
+            runtime_id: None,
+        };
+        live.sessions.lock_recover().insert("place".into(), session);
+        live.aliases.lock_recover().insert(7, alias);
+        let control = live.control(7).unwrap();
+        let wrote = |ago: u64| {
+            let at = Instant::now().checked_sub(Duration::from_secs(ago));
+            let files = vec![PathBuf::from("src/Workspace/Door.server.luau")];
+            control.status.lock_recover().wrote = at.map(|at| (at, files));
+            live.wrote_lately(7)
+        };
+        assert_eq!(live.wrote_lately(7), None);
+        let told = wrote(3).unwrap();
+        assert!(
+            told.contains("src/Workspace/Door.server.luau 3 s ago"),
+            "{told}"
+        );
+        assert_eq!(wrote(3600), None);
     }
 
     /// What a push took out of Studio while its file was away is sent again,

@@ -24,6 +24,19 @@
 - **`rbx ck -- rbx perf ...` finds options that do not go together.** It called them right, and the command was refused afterwards.
 - **A script in a folder of its own stays there.** Adding, renaming or removing something elsewhere turned `Touch/init.luau` into `Touch.luau` when nothing lay below it.
 - **`rbx bb SERVICE --project-root FOLDER` is taken**, and a read with `--src` of a folder in another project finds that project.
+- **Reference to a script whose `init.luau` is deleted while its folder stays:** when the folder holds a new script, `rbx ps` and `rbx lon` keep the reference on the folder. They emptied it in the files and in Studio without a word.
+- **Model file with properties in a nested Rojo project:** a `$path` to a `.rbxm` or `.rbxmx` file beside `$properties` or `$attributes` made an empty folder of that name too, and a reference inside the model failed `rbx build` and `rbx wally` ("Reference selectors do not identify the same instance"). It is one instance now, as in Rojo.
+- **New instances with a value that Studio clamps** (such as a new part 5,000 studs long): the push that brings them names the value, as a push of an edit does. It said nothing, and the next push or Live Sync start took it for a change of Studio and stopped with a conflict.
+- **Another value in a file for one that Studio clamps:** a push or Live Sync sends it when a project, model or metadata file gives the value, as when a store gives it. They stopped with a conflict between it and the clamped value.
+- **Project file edited twice in a row under Live Sync:** Live Sync compares again when the project changes while it notes what it sent. It stopped with "Project file ... changed while Studio changes were being applied" until the next start. A folder that one edit takes out and the next maps again comes back to Studio.
+- **Redo after an undo in Studio:** `rbx l` and other commands that only read no longer take away the steps you can redo. They did whenever one of Studio's own panels changed meanwhile, as Renium's does after each sync.
+- **"Open scripts externally" after no editor opened a script:** the script goes to the editor again once it was closed in Studio, also when no other script was open there.
+- **Pull filters in model, metadata, script and project files:** what `filters` or a Rojo project's `syncbackRules` leave in Studio no longer goes into a `.model.json`, `.meta.json` or project file, and a script among it keeps its file and text. They held for the stores alone.
+- **Markdown files mapped with an adapter:** a text that begins with a heading or a list no longer starts with an empty line, and a quote or a list item whose text is a paragraph stands behind its mark instead of on the line below.
+- **Ctrl+C on `rbx build --watch` in a roblox-ts project:** the compiler it started ends too. It stayed running and went on writing `out` until its next message.
+- **`rbx lkm` for a target that still stands at its old path:** the next `rbx lk` moves the script there. It went back to the old path, and the command did nothing.
+- **New reference in Studio to an instance that `filters` or `syncbackRules` leave there:** `rbx pl` and Live Sync keep it, and it leads to that instance again. The pull failed with "no safe baseline value exists", or `rbx build` and `rbx cmp` failed after it with "Reference selectors do not identify the same instance".
+- **Filter with `isA` alone:** `renium.project.jsonc` refused it with "has no matching condition". It matches the class and every class that inherits from it.
 
 ## 0.8.2 - 2027-01-01
 

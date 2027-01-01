@@ -7,7 +7,7 @@ import ts from "typescript";
 
 const source = fs.readFileSync(path.resolve(__dirname, "../../src/extension.ts"), "utf8");
 const tree = ts.createSourceFile("extension.ts", source, ts.ScriptTarget.Latest, true);
-const names = new Set(["startLiveSync", "startLiveSyncInternal", "stopLiveSync", "stopUnresolvedLiveSync", "setDaemonFileSync", "pollStudioActions", "resolveReconciliation"]);
+const names = new Set(["startLiveSync", "startLiveSyncInternal", "stopLiveSync", "stopUnresolvedLiveSync", "setDaemonFileSync", "pollStudioActions", "resolveReconciliation", "onDocumentSaved", "syncSavedPaths"]);
 const methods: string[] = [];
 function visit(node: ts.Node): void {
   if (ts.isMethodDeclaration(node) && names.has(node.name.getText(tree))) { methods.push(node.getText(tree)); }
@@ -32,6 +32,7 @@ function fixture(options: { running?: boolean; unresolved?: boolean; fail?: stri
   };
   const Flow = vm.runInNewContext(compiled, {
     ensureFileExists() {}, invalidateProjectSourceGraph() {}, loadProjectSourceGraph: () => ({ locations: ["src"] }),
+    path, setTimeout, clearTimeout,
     vscode: { window: { showInformationMessage() {}, showWarningMessage: () => new Promise(() => {}) } }, conflictQuestion: () => "",
   });
   const flow = new Flow();
@@ -98,6 +99,15 @@ test("fresh and already-running Live Sync share startup without repeating pause 
   }
 });
 
+test("Live Sync started by hand asks again in a folder where a project was declined", async () => {
+  for (const silent of [true, false]) {
+    const { flow } = fixture();
+    flow.declinedInitRoots = new Set(["fixture"]);
+    await flow.startLiveSync({ silent });
+    assert.equal(flow.declinedInitRoots.has("fixture"), silent);
+  }
+});
+
 test("Live Sync that found no Studio starts once Studio is open, and asks about a conflict once", async () => {
   const { flow } = fixture();
   let studio = false;
@@ -146,4 +156,26 @@ test("Stopping Live Sync ends its open question about a conflict", async () => {
   await Promise.all([start, flow.stopLiveSync({ silent: true })]);
   assert.equal(flow.endConflictQuestion, undefined);
   assert.equal(flow.editorLiveSyncRuntimeEnabled, false);
+});
+
+test("Sync on save sends the saved scripts while Live Sync is off, and Live Sync alone while it is on", async () => {
+  for (const [live, onSave] of [[false, true], [false, false], [true, true]]) {
+    const { flow, calls } = fixture({ running: live });
+    const pushed: string[][] = [];
+    let sent!: () => void;
+    const push = new Promise<void>(resolve => { sent = resolve; });
+    Object.assign(flow, {
+      pendingAutoPaths: new Set<string>(),
+      getConfig: () => ({ projectRoot: "fixture", editorLiveSyncEnabled: live, autoSyncOnSave: onSave, autoSyncDebounceMs: 1 }),
+      isProjectSourcePath: (file: string) => file.endsWith(".luau"),
+      canUseStudioPushPipeline: () => false,
+      serve: async () => { calls.push("serve"); },
+      pushEditorPathsNow: async (paths: string[]) => { pushed.push([...paths]); sent(); },
+    });
+    const save = (file: string) => flow.onDocumentSaved({ isUntitled: false, uri: { scheme: "file", fsPath: path.resolve(file) } });
+    for (const file of ["A.luau", "B.luau", "A.luau", "notes.md"]) { await save(file); }
+    if (!live && onSave) { await push; }
+    assert.deepEqual(pushed, !live && onSave ? [["A.luau", "B.luau"].map(file => path.resolve(file))] : []);
+    assert.deepEqual(calls.filter(call => call === "serve" || call === "notify"), live ? ["notify", "notify", "notify"] : onSave ? ["serve"] : []);
+  }
 });
