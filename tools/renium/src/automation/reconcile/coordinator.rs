@@ -2782,9 +2782,15 @@ impl Coordinator {
                 &changes.studio,
                 &mut args,
             )?);
-            let sent = changes.studio.union(&named).cloned().collect();
-            let sent = (sent, &*push_plan.changed_paths);
             let all_sent = whole.as_ref().map_or(&merged, |(sent, _)| sent);
+            // The stores here are without what is held back, and the push writes a
+            // new script into the one it finds.
+            let beside = match whole {
+                Some(_) => all_sent.unlike(&studio).cloned().collect::<HashSet<_>>(),
+                None => HashSet::new(),
+            };
+            let sent = (changes.studio.union(&named)).chain(&beside);
+            let sent = (sent.cloned().collect(), &*push_plan.changed_paths);
             let virtual_files =
                 super::push_flow::stage_sent_paths(&stage, sent, all_sent, composed)?;
             log_reconcile_timing("staged project write", phase);
@@ -2871,6 +2877,7 @@ impl Coordinator {
                 Some(_) => &synced,
                 None => &changes.editor,
             };
+            apply_snapshot_paths(&stage.project_root, &beside, &studio)?;
             apply_snapshot_paths(&stage.project_root, for_files, &merged)?;
             let mut readback = studio;
             let mut captured_again = HashSet::new();
