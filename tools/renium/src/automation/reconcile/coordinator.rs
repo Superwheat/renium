@@ -5,7 +5,10 @@ use super::*;
 use crate::automation::live::joined;
 use crate::editor::twins::init_files;
 use crate::editor::types::EditedValues;
-use crate::settings::bytecode::blocks::{instance_count, reads_in_blocks, same_structure_frame};
+use crate::settings::bytecode::blocks::{
+    instance_count, reads_in_blocks, same_structure_frame, values_unlike,
+};
+use crate::settings::bytecode::for_each_reference;
 use crate::snapshot::export::is_store_path;
 
 /// A failed push can leave the pair record holding its conflicts; the next
@@ -140,8 +143,9 @@ impl HeldAtStart {
         decisions: ConflictDecisions,
         changes: &mut MergeChanges,
     ) -> Result<(ProjectSnapshot, ProjectSnapshot, Vec<Conflict>)> {
+        let _span = crate::app::profile::span("what is held back beside what is sent");
         let held = studio.unlike(&self.there).cloned();
-        let held = held.collect::<HashSet<_>>();
+        let mut held = held.collect::<HashSet<_>>();
         // A merge names all instances as its last sync does, and what was read
         // of Studio has ids of that read.
         let files = |path: &Path| match merged.entries.get(path) {
@@ -150,35 +154,39 @@ impl HeldAtStart {
         };
         let under_ids =
             |side| super::unlike_rows::with_the_files_ids(merged, side, (|_: &Path| None, files));
-        let (last, there) = rayon::join(|| under_ids(studio), || under_ids(&self.there));
-        if let Some(values) = values_beside(&held, [&last, merged, &there])? {
-            let (mut sent, mut named) = (merged.clone(), self.there.clone());
-            for (path, [now, there]) in values {
-                changes.aligned_studio.remove(&path);
-                match now == there {
-                    true => changes.studio.remove(&path),
-                    false => changes.studio.insert(path.clone()),
-                };
-                sent.entries.insert(path.clone(), now);
-                named.entries.insert(path, there);
-            }
+        let (mut last, there) = rayon::join(|| under_ids(studio), || under_ids(&self.there));
+        let (mut sent, mut named) = (merged.clone(), self.there.clone());
+        for (path, [now, there]) in values_beside(&held, [&last, merged, &there])? {
+            changes.let_go_of(&path);
+            match now == there {
+                true => changes.studio.remove(&path),
+                false => changes.studio.insert(path.clone()),
+            };
+            held.remove(&path);
+            last.entries.insert(path.clone(), there.clone());
+            sent.entries.insert(path.clone(), now);
+            named.entries.insert(path, there);
+        }
+        if held.is_empty() {
             return Ok((sent, named, Vec::new()));
         }
         let sides = SnapshotSides {
             baseline: Some(&last),
-            editor: merged,
-            studio: &self.there,
+            editor: &sent,
+            studio: &named,
             paired: None,
             aligned: None,
             lost: &[],
             beside: None,
         };
         let (sent, conflicts, now) = merge_snapshot_sides(&sides, decisions, Some(&held))?;
-        changes.studio.retain(|path| !held.contains(path));
+        for path in &held {
+            changes.studio.remove(path);
+            changes.let_go_of(path);
+        }
         changes.studio.extend(now.studio);
-        (changes.aligned_studio).retain(|path, _| !held.contains(path));
         changes.aligned_studio.extend(now.aligned_studio);
-        Ok((sent, self.there.clone(), conflicts))
+        Ok((sent, named, conflicts))
     }
 
     /// What is held back once Studio has all that is `now`, under the ids of the
@@ -223,13 +231,14 @@ impl HeldAtStart {
 /// A store that took edits, and what Studio has there.
 type StoreBeside = (PathBuf, [SnapshotEntry; 2]);
 
-/// What Studio has at `paths` once it took the edits that made `now` of `was`,
-/// with what it has `there`, where all of them are stores of the same instances
-/// and the edits gave these other values alone.
+/// What Studio has at those of `paths` once it took the edits that made `now`
+/// of `was`, with what it has `there`, which are stores of the same instances
+/// whose edits gave these other values alone. Beside what takes a merge these
+/// are the ones where no such value leads to an instance, which may move in it.
 fn values_beside(
     paths: &HashSet<PathBuf>,
     sides: [&ProjectSnapshot; 3],
-) -> Result<Option<Vec<StoreBeside>>> {
+) -> Result<Vec<StoreBeside>> {
     let beside = |path: &PathBuf| {
         let stores = sides.map(|side| match side.entries.get(path) {
             Some(SnapshotEntry::File(bytes)) if is_store_path(path) => Some(bytes),
@@ -244,7 +253,55 @@ fn values_beside(
             (path.clone(), [SnapshotEntry::file(after), there])
         }))
     };
-    paths.par_iter().map(beside).collect()
+    let told = paths.par_iter().filter_map(|path| beside(path).transpose());
+    let told = told.collect::<Result<Vec<_>>>()?;
+    if told.len() == paths.len() {
+        return Ok(told);
+    }
+    let leads_nowhere = |store: StoreBeside| {
+        let [was, now, there] = sides.map(|side| side.entries.get(&store.0));
+        let leads = values_lead_on([was, now])? || values_lead_on([was, there])?;
+        Ok((!leads).then_some(store))
+    };
+    let alone = (told.into_iter()).filter_map(|store| leads_nowhere(store).transpose());
+    alone.collect()
+}
+
+/// Drops the documents of `prepared` on all cores.
+fn let_go_of_all(prepared: HashMap<PathBuf, PreparedEditorSettingsChange>) {
+    for change in prepared.into_values() {
+        drop_settings_documents(change.previous, change.current);
+    }
+}
+
+/// Whether a value that two stores of the same instances hold otherwise leads
+/// to an instance.
+fn values_lead_on(sides: [Option<&SnapshotEntry>; 2]) -> Result<bool> {
+    let [
+        Some(SnapshotEntry::File(was)),
+        Some(SnapshotEntry::File(is)),
+    ] = sides
+    else {
+        return Ok(true);
+    };
+    let Some(unlike) = values_unlike(was, is)? else {
+        return Ok(true);
+    };
+    let rows = unlike.into_keys().collect::<Vec<_>>();
+    let structure = SettingsBytecode::held_structure(was)?;
+    let read = |side| super::unlike_rows::instances_at(side, &structure.instances, &rows);
+    let (was, is) = (read(was)?, read(is)?);
+    let mut leads = false;
+    for [one, other] in (was.iter().zip(&is)).flat_map(|(was, is)| [[was, is], [is, was]]) {
+        let properties = (one.properties.iter())
+            .filter(|(name, value)| other.properties.get(*name) != Some(*value));
+        let attributes = (one.attributes.iter())
+            .filter(|(name, value)| other.attributes.get(*name) != Some(*value));
+        for (_, value) in properties.chain(attributes) {
+            for_each_reference(value, &mut |_| leads = true);
+        }
+    }
+    Ok(leads)
 }
 
 /// What the files get of what Studio holds `now` after a push: what that made
@@ -2974,7 +3031,7 @@ impl Coordinator {
             Some(&studio_guard),
         )?;
         (push_plan.changed_paths).extend(stage.lacked_folders(&studio, &merged)?);
-        drop(side_prepared);
+        let_go_of_all(side_prepared);
         let state = pull_state_path(root, &setup.key);
         let order = match push_plan.is_empty() {
             true => studios_order(&merged, &studio, &HashMap::new())?,

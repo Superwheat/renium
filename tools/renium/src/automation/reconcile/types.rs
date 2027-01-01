@@ -3495,6 +3495,15 @@ pub(crate) struct MergeChanges {
     pub(crate) preferred: Option<String>,
 }
 
+impl MergeChanges {
+    /// Forgets Studio's document of the store at `path`.
+    pub(super) fn let_go_of(&mut self, path: &Path) {
+        if let Some(document) = self.aligned_studio.remove(path) {
+            drop_settings_document(document);
+        }
+    }
+}
+
 pub(crate) struct MergedEntry {
     pub(crate) value: Option<SnapshotEntry>,
     pub(crate) editor_changed: bool,
