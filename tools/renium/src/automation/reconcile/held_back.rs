@@ -8,11 +8,12 @@
 //! back nowhere: that takes a decision.
 
 use super::replacement::rows_as_whole;
-use super::unlike_rows::{UnlikeRows, unlike_rows, with_values_at};
+use super::unlike_rows::{UnlikeRows, under_ids_of, unlike_rows, with_values_at};
 use super::*;
 use crate::editor::paths::SOURCE_PATH_CONTEXT_PROPERTY;
 use crate::settings::bytecode::blocks::{
-    RowBatches, decode_rows_with_structure, reads_in_blocks, same_structure_frame, values_unlike,
+    RowBatches, decode_rows_with_structure, instance_count, reads_in_blocks, same_structure_frame,
+    values_unlike,
 };
 use crate::settings::bytecode::{for_each_reference, reference_leads_out_of};
 use crate::settings::equivalence::{
@@ -248,10 +249,11 @@ impl HeldBack {
                 continue;
             }
             let files = files(path)?.unwrap_or_else(|| synced.clone());
-            let sides = [synced, files, held];
+            let mut sides = [synced, files, held];
+            let captured = take_ids_of_the_sync(&mut sides)?;
             match self.given_in_place(&sides)? {
                 Some(given) => in_place.push((path, sides, given)),
-                None => stores.push(Store::read(path, sides, self.beside_code)?),
+                None => stores.push(Store::read(path, sides, captured, self.beside_code)?),
             }
         }
         for (path, [_, _, held], (given, _)) in &in_place {
@@ -797,13 +799,17 @@ impl Stood {
 }
 
 impl<'a> Store<'a> {
+    /// Of a store that was `captured` of Studio under other ids than these, if
+    /// `take_ids_of_the_sync` told it so.
     fn read(
         path: &'a Path,
         [synced, files, held]: [FileBytes; 3],
+        captured: Option<FileBytes>,
         beside_code: bool,
     ) -> Result<Self> {
         let entry = |side: &FileBytes| SnapshotEntry::File(side.clone());
         let sides = [&synced, &files, &held].map(entry);
+        let held = captured.unwrap_or(held);
         let Some((documents, rows)) = unlike_rows(sides.each_ref().map(Some), None, None)? else {
             return Self::whole(path, [synced, files, held], beside_code);
         };
@@ -943,15 +949,19 @@ impl<'a> Store<'a> {
 #[cfg(test)]
 pub(super) fn given_both_ways(
     (values, beside_code): (bool, bool),
-    sides: [FileBytes; 3],
+    mut sides: [FileBytes; 3],
 ) -> Result<Option<[(FileBytes, bool); 2]>> {
     let switches = HeldBack {
         values,
         beside_code,
     };
     let path = Path::new("instances/Workspace.renium");
+    let captured = take_ids_of_the_sync(&mut sides)?;
     let in_place = switches.given_in_place(&sides)?;
-    let of_rows = Store::read(path, sides.clone(), beside_code)?;
+    let of_rows = Store::read(path, sides.clone(), captured.clone(), beside_code)?;
+    if let Some(captured) = captured {
+        sides[2] = captured;
+    }
     let whole = Store::whole(path, sides, beside_code)?;
     let is_told_alike = of_rows.rows.as_ref().is_some_and(|rows| {
         [(&rows.files, &whole.files), (&rows.studio, &whole.now)]
@@ -973,6 +983,23 @@ pub(super) fn given_both_ways(
         anyhow::Ok((given.unwrap_or_else(|| store.held.clone()), is_held))
     };
     Ok(Some([given(&of_rows, in_place)?, given(&whole, None)?]))
+}
+
+/// Puts Studio's store under the ids of the last sync where it, like the files,
+/// holds the instances of that in their order: a capture that knows none of
+/// them names them anew. Answers the store as it was captured.
+fn take_ids_of_the_sync([synced, files, held]: &mut [FileBytes; 3]) -> Result<Option<FileBytes>> {
+    let count = instance_count(synced);
+    if count.is_none()
+        || count != instance_count(held)
+        || !same_structure_frame(synced, files)
+        || same_structure_frame(synced, held)
+    {
+        return Ok(None);
+    }
+    let told = under_ids_of(synced, held)?.map(FileBytes::from);
+    let told = told.filter(|told| same_structure_frame(synced, told));
+    Ok(told.map(|told| std::mem::replace(held, told)))
 }
 
 /// Whether Studio only writes an instance another way than the last sync, as
