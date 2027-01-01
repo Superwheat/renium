@@ -1710,7 +1710,8 @@ end
 
 -- Studio moves all that a joint holds when one of its parts is placed, and when
 -- the joint gets a new offset, be the root anchored or not, and fits the joints
--- of one placed by its Position. What a joint let go of is a rounding off.
+-- of one placed by its Position. Which side of a joint comes over as it gets its
+-- part again is up to their masses. What a joint let go of is a rounding off.
 -- Whatever a push changes of a rig, its parts and joints end as the push gives
 -- them and the others stay; a rollback puts all of them back.
 do
@@ -1727,7 +1728,7 @@ do
 		return one:Inverse() * other
 	end
 	local function rig(route: string, id: string, begins: { any }?, hasRows: boolean)
-		local parts, joints = {}, {}
+		local parts, joints, fastened = {}, {}, 0
 		local function joined(from: any, without: any): { any }
 			local found, at = { from }, 1
 			while found[at] do
@@ -1796,7 +1797,8 @@ do
 				if not props.Enabled or one == nil or other == nil then return end
 				local from, to = other, one.CFrame * props.C0 * props.C1:Inverse()
 				local loose = joined(other, joints[name])
-				if table.find(loose, parts.Root) then
+				fastened += if key == "Part1" then 1 else 0
+				if table.find(loose, parts.Root) or key == "Part1" and fastened % 2 == 1 then
 					from, to = one, other.CFrame * props.C1 * props.C0:Inverse()
 					loose = joined(one, joints[name])
 				end
@@ -1830,10 +1832,12 @@ do
 			joints = { Shoulder = { Part1 = "Free", C0 = between(STARTS.Torso, STARTS.Free) } } },
 		{ name = "a motor turned off", ends = { Torso = back, Arm = back * place(0, 0, 3) }, joints = { Waist = { Enabled = false } } },
 	}
-	for _, route in { "rows", "columns", "columns, then rows" } do
-		for _, case in cases do
+	for _, route in { "rows", "columns", "columns, then rows", "rows, then columns", "columns in two requests" } do
+		for index = 1, 2 * #cases do
+			local case, isCommitted = cases[math.ceil(index / 2)], index % 2 == 0
 			local where = `{route}, {case.name}`
-			local placed, jointRows, columns = {}, {}, {}
+			local placed, jointRows, columns, told = {}, {}, {}, {}
+			local byColumns = route == "columns" or route == "columns in two requests"
 			case.ends.Hand = if case.ends.Arm then case.ends.Arm * between(STARTS.Arm, STARTS.Hand) else nil
 			for i, name in NAMES do
 				if case.ends[name] and not table.find(case.leaves or {}, name) then
@@ -1845,7 +1849,7 @@ do
 				table.insert(rows, one[1])
 				table.insert(values, { case.ends[one[2]]:GetComponents() })
 			end
-			if route == "columns" then
+			if byColumns then
 				table.insert(columns, column("CFrame", "cframe", rows, values))
 			end
 			for name, held in case.joints do
@@ -1853,18 +1857,27 @@ do
 				for property, value in held do properties[property] = if property == "Part1" then holds(value) else value end
 				if route == "rows" or held.Part1 then
 					table.insert(jointRows, change(name, "Motor6D", properties))
-				elseif held.C0 then
-					table.insert(columns, column("C0", "cframe", { table.find(NAMES, name) :: number }, { { held.C0:GetComponents() } }))
 				else
-					table.insert(columns, column("Enabled", "bool", { table.find(NAMES, name) :: number }, { held.Enabled }))
+					if held.C0 then
+						table.insert(columns, column("C0", "cframe", { table.find(NAMES, name) :: number }, { { held.C0:GetComponents() } }))
+					else
+						table.insert(columns, column("Enabled", "bool", { table.find(NAMES, name) :: number }, { held.Enabled }))
+					end
+					-- The push tells of these where something else places the parts.
+					if route ~= "columns" then
+						local joint: any = change(name, "Motor6D", {})
+						joint.resetProperties = { "Part1" }
+						table.insert(told, joint)
+					end
 				end
 			end
 			local changes = {}
-			if route ~= "columns" then
+			if not byColumns then
 				for _, one in placed do table.insert(changes, change(one[2], "Part", { CFrame = case.ends[one[2]] })) end
 			end
 			table.move(jointRows, 1, #jointRows, #changes + 1, changes)
-			local parts, joints, call = rig(route, case.name, changes, true)
+			table.move(changes, 1, #changes, #told + 1, told)
+			local parts, joints, call = rig(route, `{case.name}-{index}`, told, true)
 			local function off(): string
 				for name, start in STARTS do
 					local wanted = case.ends[name] or start
@@ -1883,17 +1896,30 @@ do
 				end
 				return ""
 			end
-			if #columns > 0 then
-				local result = bulk(call, tree(TREE, NODES), columns)
-				assert(result.ok, `{where}: {result.error}`)
+			local function send(isRows: boolean)
+				if isRows and #changes > 0 then
+					local result = call("applyChanges", { services = WS, propertyChanges = changes })
+					assert(result.ok, `{where}: {result.error}`)
+				end
+				local requests = if isRows or #columns == 0 then {} else { columns }
+				if route == "columns in two requests" and #requests > 0 then
+					requests = { { table.remove(columns, 1) }, columns }
+				end
+				for _, request in requests do
+					local result = if #request > 0 then bulk(call, tree(TREE, NODES), request) else { ok = true }
+					assert(result.ok, `{where}: {result.error}`)
+				end
 			end
-			if #changes > 0 then
-				local result = call("applyChanges", { services = WS, propertyChanges = changes })
-				assert(result.ok, `{where}: {result.error}`)
-			end
+			send(route == "rows, then columns")
+			send(route ~= "rows, then columns")
 			assert(off() == "", `{where}: {off()}`)
-			for name, held in case.joints do
-				assert(joints[name].Part1 == parts[held.Part1 or if name == "Waist" then "Torso" else "Arm"], `{where}: {name} holds {joints[name].Part1}`)
+			if isCommitted then
+				assert(call("commitTransaction").ok, where)
+				assert(off() == "", `{where}, committed: {off()}`)
+				for name, held in case.joints do
+					assert(joints[name].Part1 == parts[held.Part1 or if name == "Waist" then "Torso" else "Arm"], `{where}: {name} holds {joints[name].Part1}`)
+				end
+				continue
 			end
 			assert(call("rollbackTransaction").state == "rolledBack")
 			case = { ends = {}, joints = {} }
@@ -1911,6 +1937,67 @@ do
 	assert((parts.Arm.CFrame.Position - (back * place(0, 0, 3)).Position).Magnitude < 1e-4, "what the part itself holds goes along")
 	assert(call("commitTransaction").ok)
 	assert(joints.Waist.Part1 == parts.Torso)
+end
+
+-- A part joined to others is turned and then moved, and Studio tells of it after
+-- each. Neither is an edit of somebody else: the push goes through, and its
+-- rollback leaves the part where it was.
+for _, case in { { ending = "commitTransaction", push = { "Seat", "Back" } }, { ending = "rollbackTransaction", push = { "Seat" } } } do
+	local w = world({ fakes = WS, names = { "CFrame" }, dataType = "CFrame" })
+	local ws = w.roots.Workspace
+	local starts, ends, parts, isPushed = {}, {}, {}, true
+	for i, name in { "Seat", "Back" } do
+		starts[name] = roblox.CFrame.new(0, 0, i)
+		ends[name] = roblox.CFrame.new(3, 0, i) * roblox.CFrame.Angles(0, 1, 0)
+		local methods: any = tracked(`dbg-{name}`)
+		methods.Changed = nil
+		methods.GetConnectedParts = function() return { parts.Seat, parts.Back } end
+		parts[name] = fake({ Name = name, ClassName = "Part", Parent = ws, Archivable = true, CFrame = starts[name] }, methods, function(props, key, value)
+			if key == "moved" then
+				props.CFrame = value
+				return
+			elseif key == "Position" then
+				value = props.CFrame.Rotation + value
+			elseif key == "Orientation" then
+				value = roblox.CFrame.Angles(0, math.rad(value.Y), 0) + props.CFrame.Position
+			elseif isPushed then
+				local other = parts[if name == "Seat" then "Back" else "Seat"]
+				other.moved = value * props.CFrame:Inverse() * other.CFrame
+			end
+			props.CFrame = value
+			w.itemChanged.fire(parts[name], "CFrame")
+		end)
+		ws.children[i] = parts[name]
+	end
+	local tracker = track(w, { Workspace = true }, EDITING)
+	relayed(w, tracker, "placed-guard", WS, LAZY_RELAY, { "lazyTracking" })
+	local overrides: { [string]: any } = { studioChangeGeneration = tracker.editGeneration }
+	for name, of in {
+		beginStudioChangeJournal = "beginChangeJournal", drainStudioChangeJournal = "drainChangeJournal", finishStudioChangeJournal = "finishChangeJournal",
+		expectPropertyEvent = "expectPropertyEvent", cancelExpectedEvent = "cancelExpectedEvent", noteWriting = "noteWriting",
+		beginStudioChangeSuppression = "beginSuppress", endStudioChangeSuppression = "endSuppress",
+	} do
+		overrides[name] = tracker[of]
+	end
+	local later = {}
+	w.env.task.defer = function(fn) table.insert(later, fn) end
+	local changes = {}
+	for _, name in case.push do table.insert(changes, change(name, "Part", { CFrame = ends[name] })) end
+	local call = transaction(editorSync(w, overrides), `tx-placed-{case.ending}`, nil, true, changes)
+	local function send(method: string, payload: any?)
+		tracker.beginSuppress()
+		local result = call(method, payload)
+		tracker.endSuppress()
+		assert(result.ok or result.state == "rolledBack", result.error)
+	end
+	send("applyChanges", { services = WS, propertyChanges = changes })
+	isPushed = false
+	send(case.ending)
+	for name, part in parts do
+		local wanted = if case.ending == "commitTransaction" then ends[name] else starts[name]
+		assert((part.CFrame.Position - wanted.Position).Magnitude < 1e-4 and (part.CFrame.LookVector - wanted.LookVector).Magnitude < 1e-4,
+			`{case.ending}: {name} stands at {part.CFrame}, not {wanted}`)
+	end
 end
 
 -- Studio changes the MeshType with a MeshId. The push says so unless it gives

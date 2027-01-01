@@ -1303,20 +1303,7 @@ fn append_bulk_property_review_entries(
     rows: &mut Vec<Value>,
     row_index_by_key: &mut HashMap<String, usize>,
 ) {
-    let mut paths: Vec<Option<(Vec<String>, Vec<usize>)>> = vec![None; patch.nodes.len() + 1];
-    paths[0] = Some((vec![patch.service.clone()], vec![1]));
-    for (idx, node) in patch.nodes.iter().enumerate() {
-        let Some((mut segs, mut ords)) = paths.get(node.parent as usize).and_then(Option::clone)
-        else {
-            continue;
-        };
-        let Some(name) = patch.strings.get(node.name_idx as usize) else {
-            continue;
-        };
-        segs.push(name.clone());
-        ords.push(node.ordinal as usize);
-        paths[idx + 1] = Some((segs, ords));
-    }
+    let paths = patch.paths();
     for column in &patch.columns {
         let (kind, name) = match column.kind {
             BulkColumnKind::Property => ("property", column.property_name.as_str()),
@@ -1326,11 +1313,7 @@ fn append_bulk_property_review_entries(
             BulkColumnKind::AssertModelScale | BulkColumnKind::AssertModelPivot => continue,
         };
         for (row, &node_id) in column.rows.iter().enumerate() {
-            let Some((path_segments, path_ordinals)) =
-                paths.get(node_id as usize).and_then(Option::as_ref)
-            else {
-                continue;
-            };
+            let (path_segments, path_ordinals) = &paths[node_id as usize];
             // Node 0 is the service itself.
             let class_name = node_id
                 .checked_sub(1)

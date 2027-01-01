@@ -2365,7 +2365,7 @@ local function writePropertyForSync(
 	end
 	local ok, result
 	if alone then
-		ok, result = pcall(BridgeFollowers.place, instance, value)
+		ok, result = pcall(BridgeFollowers.place, instance, value, ctx.noteWriting)
 	else
 		ok, result = writeProperty(instance, propertyName, value)
 	end
@@ -5332,7 +5332,7 @@ function TransactionState.restoreFollowers(followers: any, replacements: { [Inst
 					local ok, err
 					if places then
 						ctx.expectPropertyEvent(instance, name, value)
-						ok, err = pcall(BridgeFollowers.place, instance, value)
+						ok, err = pcall(BridgeFollowers.place, instance, value, ctx.noteWriting)
 					else
 						ok, err = writePropertyForSync(instance, name, value, ctx)
 					end
@@ -12637,8 +12637,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					activeBulkWrite[2] = propName
 					activeBulkWrite[3] = desired
 					if alone then
-						ctx.noteWriting(instance)
-						BridgeFollowers.place(instance, desired)
+						BridgeFollowers.place(instance, desired, ctx.noteWriting)
 					else
 						setColumnValue(instance, propName, desired, followers, ctx)
 					end

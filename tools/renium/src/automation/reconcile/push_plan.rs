@@ -1433,10 +1433,8 @@ fn joints_among(
     service: &str,
     removed: &HashSet<usize>,
 ) -> Vec<EditorPropertyChange> {
-    let holds_parts = |index: &usize| {
-        let class = &observed.instances[*index].class_name;
-        class == "WeldConstraint" || crate::bytecode::inherits(class, "JointInstance")
-    };
+    let holds_parts =
+        |index: &usize| crate::editor::types::joins_parts(&observed.instances[*index].class_name);
     let joints = (removed.iter().copied())
         .filter(holds_parts)
         .collect::<Vec<_>>();

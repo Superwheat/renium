@@ -51,11 +51,11 @@ use crate::editor::review::{
     studio_pid_for_bridge,
 };
 use crate::editor::types::{
-    CreatedStore, EditedValues, EditorBinaryImport, EditorChangeSet, EditorHistoryEntry,
-    EditorInstanceChange, EditorInstanceDescriptor, EditorInstancePath, EditorPreserveDescriptor,
-    EditorPropertyChange, EditorPropertyFilter, EditorSettingsWrite, EditorSourceChange,
-    EditorSourceTarget, PreparedEditorDocuments, SentParts, ServiceReaderFallback, StoreWrite,
-    take_pre_routed_protected_writes,
+    CreatedStore, EditedValues, EditorBinaryImport, EditorBulkPropertyPatch, EditorChangeSet,
+    EditorHistoryEntry, EditorInstanceChange, EditorInstanceDescriptor, EditorInstancePath,
+    EditorPreserveDescriptor, EditorPropertyChange, EditorPropertyFilter, EditorSettingsWrite,
+    EditorSourceChange, EditorSourceTarget, PreparedEditorDocuments, SentParts,
+    ServiceReaderFallback, StoreWrite, take_pre_routed_protected_writes,
 };
 use crate::project::config;
 use crate::project::layout::{apply_configured_project_layout, configured_project_layout};
@@ -2651,7 +2651,7 @@ impl<'a> EditorTransaction<'a> {
             })
             .collect::<Vec<_>>();
         sort_post_commit_model_pivots(&mut post_commit_property_changes);
-        let property_changes = changes
+        let mut property_changes = changes
             .property_changes
             .iter()
             .filter(|change| {
@@ -2668,6 +2668,20 @@ impl<'a> EditorTransaction<'a> {
                 patches.any(|patch| patch.service == joint.service && patch.places_instances())
             }))
             .collect::<Vec<_>>();
+        // Studio unfastens the joints a patch writes to before one of its
+        // requests places parts. Rows and earlier requests do so before that.
+        let are_placed_before = |patch: &&EditorBulkPropertyPatch| {
+            let mut rows = property_changes.iter();
+            rows.any(|row| row.service == patch.service && row.places_part())
+                || patch.may_split() && patch.places_instances()
+        };
+        let joints = (changes
+            .bulk_property_patches
+            .iter()
+            .filter(are_placed_before))
+        .flat_map(EditorBulkPropertyPatch::joints)
+        .collect::<Vec<_>>();
+        property_changes.extend(&joints);
         json!({
             "transactionId": id,
             "services": services,
@@ -13695,6 +13709,173 @@ pub(crate) mod sync_tests {
             let told = told["propertyChanges"].as_array().unwrap();
             assert_eq!(told.len(), sent);
             assert!(told.iter().all(|row| row["className"] == "Weld"));
+        }
+    }
+
+    /// Studio has to know of the joints that a patch writes to before rows, or
+    /// an earlier request of a large patch, place the parts they hold.
+    #[test]
+    fn a_push_tells_of_the_joints_of_a_patch_before_it_places_their_parts() {
+        use crate::editor::types::{
+            BulkColumnKind, BulkPropertyColumn, BulkPropertyValues, BulkTreeNode,
+            EditorBulkPropertyPatch,
+        };
+        let node = |parent, ordinal, name_idx, class_idx| BulkTreeNode {
+            parent,
+            ordinal,
+            name_idx,
+            class_idx,
+        };
+        let column = |name: &str, rows: &[u32]| BulkPropertyColumn {
+            kind: BulkColumnKind::Property,
+            property_name: name.into(),
+            rows: rows.to_vec(),
+            values: BulkPropertyValues::BoolConst(true),
+        };
+        let words = [
+            "Rig",
+            "Model",
+            "Waist",
+            "Motor6D",
+            "Lamp",
+            "PointLight",
+            "WeldConstraint",
+        ];
+        let patch = EditorBulkPropertyPatch {
+            service: "Workspace".into(),
+            strings: words.map(String::from).to_vec(),
+            nodes: vec![
+                node(0, 2, 0, 1),
+                node(1, 1, 2, 3),
+                node(1, 1, 4, 5),
+                node(1, 3, 2, 6),
+            ],
+            columns: vec![
+                column("StreamingEnabled", &[0]),
+                column("C0", &[2]),
+                column("C1", &[2]),
+                column("Enabled", &[0, 3, 4]),
+                column("CFrame", &[1]),
+            ],
+            field_count: 7,
+            instance_count: 4,
+            expected_terrain_digest: None,
+            return_old_values: false,
+            package_targets: Vec::new(),
+        };
+        let large = EditorBulkPropertyPatch {
+            field_count: 200_000,
+            ..patch.clone()
+        };
+        let row = |service: &str, class: &str, name: &str| EditorPropertyChange {
+            service: service.into(),
+            class_name: class.into(),
+            properties: [(name.to_string(), json!(1))].into_iter().collect(),
+            ..Default::default()
+        };
+        let held = [
+            ("Motor6D", json!([1, 2, 1])),
+            ("WeldConstraint", json!([1, 2, 3])),
+        ];
+        for (patch, row, tells) in [
+            (&patch, row("Workspace", "Part", "CFrame"), true),
+            (&patch, row("Workspace", "Part", "Transparency"), false),
+            (&patch, row("Workspace", "Attachment", "CFrame"), false),
+            (&patch, row("ReplicatedStorage", "Part", "CFrame"), false),
+            (&large, row("Workspace", "Part", "Transparency"), true),
+        ] {
+            let changes = EditorChangeSet {
+                bulk_property_patches: vec![patch.clone()],
+                property_changes: vec![row],
+                ..Default::default()
+            };
+            let services = vec!["Workspace".to_string()];
+            let told = EditorTransaction::parameters(&changes, None, "id", services, None);
+            let told = told["propertyChanges"].as_array().unwrap()[1..].iter();
+            let told = told.map(|joint| {
+                assert_eq!(joint["pathSegments"], json!(["Workspace", "Rig", "Waist"]));
+                assert_eq!(joint["resetProperties"], json!(["Part1"]));
+                (
+                    joint["className"].as_str().unwrap(),
+                    joint["pathOrdinals"].clone(),
+                )
+            });
+            assert_eq!(
+                told.collect::<Vec<_>>(),
+                if tells { &held[..] } else { &[] }
+            );
+        }
+    }
+
+    /// The rows of joints go after the patch that places the parts they hold,
+    /// and every other row ahead of it.
+    #[test]
+    fn the_rows_of_joints_go_after_the_patch_that_places_their_parts() {
+        use crate::editor::types::{
+            BulkColumnKind, BulkPropertyColumn, BulkPropertyValues, BulkTreeNode,
+            EditorBulkPropertyPatch,
+        };
+        use crate::studio::native::editor::send_editor_change_batches_with_options;
+        let row = |name: &str, class: &str, property: &str| EditorPropertyChange {
+            service: "Workspace".into(),
+            path_segments: vec!["Workspace".into(), name.into()],
+            path_ordinals: vec![1, 1],
+            class_name: class.into(),
+            properties: [(property.to_string(), json!(0.5))].into_iter().collect(),
+            ..Default::default()
+        };
+        let rows = [
+            row("Waist", "Motor6D", "Part1"),
+            row("Torso", "Part", "CustomPhysicalProperties"),
+            row("Grip", "Weld", "C0"),
+            row("Lamp", "PointLight", "Enabled"),
+        ];
+        for (placed, order) in [
+            ("CFrame", "Torso Lamp | Waist Grip"),
+            ("Transparency", "Waist Torso Grip Lamp |"),
+        ] {
+            let changes = EditorChangeSet {
+                property_changes: rows.to_vec(),
+                bulk_property_patches: vec![EditorBulkPropertyPatch {
+                    service: "Workspace".into(),
+                    strings: vec!["Arm".into(), "Part".into()],
+                    nodes: vec![BulkTreeNode {
+                        parent: 0,
+                        ordinal: 1,
+                        name_idx: 0,
+                        class_idx: 1,
+                    }],
+                    columns: vec![BulkPropertyColumn {
+                        kind: BulkColumnKind::Property,
+                        property_name: placed.into(),
+                        rows: vec![1],
+                        values: BulkPropertyValues::F32(vec![0.5]),
+                    }],
+                    field_count: 1,
+                    instance_count: 1,
+                    expected_terrain_digest: None,
+                    return_old_values: false,
+                    package_targets: Vec::new(),
+                }],
+                ..Default::default()
+            };
+            let mut sent = Vec::new();
+            let mut send = |steps: Vec<(&'static str, Value)>| {
+                let answers = steps.into_iter().map(|(method, request)| {
+                    if method == "applyEditorBulkProperties" {
+                        sent.push("|".to_string());
+                    }
+                    for row in request["propertyChanges"].as_array().into_iter().flatten() {
+                        sent.push(row["pathSegments"][1].as_str().unwrap().into());
+                    }
+                    json!({"ok": true, "verified": 1, "exactRetained": true})
+                });
+                Ok(answers.collect())
+            };
+            let bridge = crate::studio::bridge::routing_tests::fixture();
+            let to = (&bridge, &mut send as &mut _);
+            send_editor_change_batches_with_options(to, &changes, None, Some("id"), None).unwrap();
+            assert_eq!(sent.join(" "), order);
         }
     }
 

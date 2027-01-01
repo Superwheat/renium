@@ -350,8 +350,10 @@ end
 
 -- Moves one part and leaves the parts joined to it where they are; Studio fits
 -- the joint to the new places. Orientation loses its precision near a quarter
--- turn about X and Rotation near one about Y, never both.
-function BridgeFollowers.place(part: any, target: CFrame)
+-- turn about X and Rotation near one about Y, never both. Studio tells of the
+-- place in between too, which `noteWriting` hears is no edit.
+function BridgeFollowers.place(part: any, target: CFrame, noteWriting: (Instance, string) -> ())
+	noteWriting(part, "CFrame")
 	local current = part.CFrame
 	if current.Rotation ~= target.Rotation then
 		local _, _, _, _, _, _, _, _, r12 = target:GetComponents()

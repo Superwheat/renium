@@ -6281,7 +6281,7 @@ pub(crate) fn send_editor_change_batches_with_options(
     let import = binary_import.as_deref();
     let instance_changes = instances_beside(changes, import);
     let source_changes = sources_beside(changes, import);
-    let property_changes = collect_post_import_property_changes(changes, import, native_import);
+    let mut property_changes = collect_post_import_property_changes(changes, import, native_import);
     let is_import_alone =
         instance_changes.is_empty() && source_changes.is_empty() && property_changes.is_empty();
     // Where the rest of the push is one request, the commit can go with it.
@@ -6346,6 +6346,17 @@ pub(crate) fn send_editor_change_batches_with_options(
         }
     }
 
+    // A joint holds its parts from its row on: the patch that places these goes
+    // ahead of that.
+    let after_patch = |row: &EditorPropertyChange| {
+        let mut patches = after_delta_patches.iter();
+        patches.any(|patch| patch.service == row.service && patch.places_instances())
+            && row.fits_joint()
+    };
+    property_changes.sort_by_key(&after_patch);
+    let (rows, joint_rows) =
+        property_changes.split_at(property_changes.partition_point(|row| !after_patch(row)));
+
     let mut committed;
     let mut read_back = None;
     if sends_all {
@@ -6376,7 +6387,7 @@ pub(crate) fn send_editor_change_batches_with_options(
             (transaction_id, ending),
             &mut summary,
         )?;
-        send_property_batches(send, &property_changes, transaction_id, &mut summary)?;
+        send_property_batches(send, rows, transaction_id, &mut summary)?;
         log_timing("native editor change batches in turn", started);
     }
     summary.insert("sourceSent".to_string(), json!(source_changes.len() as u64));
@@ -6421,11 +6432,11 @@ pub(crate) fn send_editor_change_batches_with_options(
         &format!("native editor geometry apply ({geometry_writes} writes)"),
         started,
     );
-    if mesh_writes && !property_changes.is_empty() {
+    if mesh_writes && !rows.is_empty() {
         let started = Instant::now();
         // The root writes above are already finished; a second pass must not
         // register new ones, so only the ordinary setters are applied again.
-        let ordinary_rows = property_changes
+        let ordinary_rows = rows
             .iter()
             .filter_map(|row| {
                 let mut row = row.clone();
@@ -6516,6 +6527,7 @@ pub(crate) fn send_editor_change_batches_with_options(
             ending,
             &mut summary,
         )?;
+        send_property_batches(send, joint_rows, transaction_id, &mut summary)?;
         log_timing("native editor bulk property patches", started);
         bulk_verified_services.extend(verified);
         committed = ended;
