@@ -7057,6 +7057,42 @@ mod tests {
         Ok(())
     }
 
+    /// A project that maps one file keeps its row where a script of its name comes
+    /// beside it or goes.
+    #[test]
+    fn a_project_of_one_file_is_the_same_with_and_without_a_twin() -> Result<()> {
+        let root = crate::tests::support::temp_dir("one-file-project");
+        let source = root.join("src/ReplicatedStorage");
+        fs::create_dir_all(source.join("L"))?;
+        fs::write(
+            root.join("default.project.json"),
+            r#"{ "name": "x", "tree": { "$className": "DataModel", "ReplicatedStorage": { "$path": "src/ReplicatedStorage" } } }"#,
+        )?;
+        fs::write(
+            source.join("L/default.project.json"),
+            r#"{ "name": "L", "tree": { "$path": "main.luau" } }"#,
+        )?;
+        fs::write(source.join("L/main.luau"), "return 1")?;
+        let rows = || -> Result<Vec<String>> {
+            let services = ["ReplicatedStorage".to_string()];
+            let sent = services_to_send((&root, &root), &services, &[])?;
+            let rows = sent["ReplicatedStorage"].instances.iter();
+            let rows = rows.filter(|row| row.name == "L" && row.class_name == "ModuleScript");
+            Ok(rows.map(|row| row.settings_id.clone()).collect())
+        };
+        let mut alone = rows()?;
+        fs::write(source.join("L.luau"), "return 2")?;
+        let mut both = rows()?;
+        fs::remove_dir_all(source.join("L"))?;
+        fs::create_dir_all(source.join("Other"))?;
+        fs::write(source.join("Other/init.server.luau"), "return 3")?;
+        alone.extend(rows()?);
+        (alone.sort(), both.sort());
+        assert_eq!(both, alone);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
     /// A copy of a project that lacks a script does not take its folder for an
     /// empty one.
     #[test]

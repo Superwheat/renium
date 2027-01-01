@@ -3552,8 +3552,13 @@ fn stage_nested_project_at_target(
             stage_adapter_format(nested, stage, target, &source, format)?;
         } else if source.is_file() {
             let mut place = target_fs_path(stage, target);
-            if is_beside_others {
-                // `Lib.luau` is another's, so this is the script of the folder.
+            if is_beside_others || apart {
+                // `Lib.luau` is another's or may become it, so this is the script
+                // of the folder, under the same id with and without that file.
+                if stage_target_class(stage, target)?.is_none() {
+                    make_folder(&place)?;
+                    refresh_stage_rows_below(stage, target)?;
+                }
                 place.push("init");
             }
             copy_file_to_target(nested, &source, &place)?;

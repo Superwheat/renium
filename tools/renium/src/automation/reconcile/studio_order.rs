@@ -377,9 +377,13 @@ const KINDS: [&str; 5] = [".server", ".client", ".plugin", ".run-client", ""];
 /// Refuses a folder `Shop` that is one script with nothing in it beside a script
 /// `Shop.luau` of its kind, where `studio` has only that one yet. Order alone tells
 /// the two, and Studio would have the new one behind the other, not before it as
-/// Rojo builds it. Where a project in the folder maps one file it is refused the
-/// other way round too: what Studio has goes by the id that is the other's then.
+/// Rojo builds it.
 fn refuse_alike(files: &ProjectSnapshot, studio: &ProjectSnapshot) -> Result<()> {
+    let is_held = |file: &PathBuf| {
+        [files, studio]
+            .iter()
+            .all(|it| it.entries.contains_key(file))
+    };
     for path in files.entries.keys() {
         let is_project = path.file_name().is_some_and(config::is_default_project);
         let is_new_init = || {
@@ -389,7 +393,7 @@ fn refuse_alike(files: &ProjectSnapshot, studio: &ProjectSnapshot) -> Result<()>
         let Some(folder) = path.parent().filter(|_| is_project || is_new_init()) else {
             continue;
         };
-        let beside = scripts_beside(folder).filter(|(_, file)| files.entries.contains_key(file));
+        let beside = scripts_beside(folder).filter(|(_, file)| is_held(file));
         let beside = beside.collect::<Vec<_>>();
         if beside.is_empty() {
             continue;
@@ -398,19 +402,14 @@ fn refuse_alike(files: &ProjectSnapshot, studio: &ProjectSnapshot) -> Result<()>
             true => source_of_project(files, path),
             false => Some(folder.to_path_buf()),
         };
-        let script = (source.as_ref()).and_then(|source| lone_script(files, source));
-        let Some((script, kind)) = script else {
+        let script = source.and_then(|source| lone_script(files, &source));
+        let Some((_, kind)) = script.filter(|(script, _)| !studio.entries.contains_key(script))
+        else {
             continue;
         };
-        let is_new = !studio.entries.contains_key(script);
-        let is_apart = |file: &Path| {
-            studio.entries.contains_key(file) == is_new
-                && (is_new || source.as_deref() == Some(script))
-        };
-        if let Some((_, beside)) = (beside.iter()).find(|(it, file)| *it == kind && is_apart(file))
-        {
+        if let Some((_, beside)) = beside.iter().find(|(it, _)| *it == kind) {
             bail!(
-                "{} and {} are alike in Studio, two scripts {} of one kind with nothing in them, and Studio has only one of them yet. Rename one or delete one; nothing was sent",
+                "{} and {} are alike in Studio, two scripts {} of one kind with nothing in them, and Studio has only the first yet. Rename one or delete one; nothing was sent",
                 beside.display(),
                 path.display(),
                 name_of(folder).unwrap_or_default(),
@@ -434,28 +433,19 @@ pub(super) fn refuse_alike_sent<'a>(
             continue;
         };
         let is_of_folder = is_project || name.starts_with("init.");
-        let own = name.rsplit_once('.').filter(|_| !is_of_folder);
-        let own = own.map(|(stem, _)| {
-            let kind = KINDS.into_iter().find(|kind| stem.ends_with(kind));
-            path.with_file_name(&stem[..stem.len() - kind.map_or(0, str::len)])
-        });
-        let above = path.ancestors().skip(1).take(2).map(Path::to_path_buf);
-        for (at, folder) in own.into_iter().map(|own| (0, own)).chain((1..).zip(above)) {
-            if !seen.insert(folder.clone()) {
+        for (at, folder) in path.ancestors().skip(1).take(2).enumerate() {
+            let is_it = || {
+                at == 0 && is_of_folder || config::default_project_in(&root.join(folder)).is_some()
+            };
+            if !seen.insert(folder.to_path_buf()) || !is_it() {
                 continue;
             }
-            let there = root.join(&folder);
-            let is_it = match at {
-                0 => there.is_dir(),
-                1 if is_of_folder => true,
-                _ => config::default_project_in(&there).is_some(),
-            };
-            let beside = scripts_beside(&folder).map(|(_, file)| file);
-            let beside = beside.filter(|file| is_it && root.join(file).is_file());
+            let beside = scripts_beside(folder).map(|(_, file)| file);
+            let beside = beside.filter(|file| root.join(file).is_file());
             let known = near.len();
             near.extend(beside);
             if near.len() > known {
-                near.push(folder);
+                near.push(folder.to_path_buf());
             }
         }
     }
@@ -502,10 +492,7 @@ fn source_of_project(files: &ProjectSnapshot, path: &Path) -> Option<PathBuf> {
 }
 
 /// The script that the file or folder at `source` is with nothing in it, and its kind.
-fn lone_script<'a>(
-    files: &'a ProjectSnapshot,
-    source: &'a Path,
-) -> Option<(&'a Path, &'static str)> {
+fn lone_script(files: &ProjectSnapshot, source: &Path) -> Option<(PathBuf, &'static str)> {
     let mut script = None;
     for (path, entry) in files.entries.at_and_below(source) {
         if *entry == SnapshotEntry::Directory {
@@ -517,7 +504,7 @@ fn lone_script<'a>(
         if is_source_path(path) {
             let stem = path.file_stem()?.to_str()?;
             let kind = KINDS.into_iter().find(|kind| stem.ends_with(kind))?;
-            script = Some((path.as_path(), kind));
+            script = Some((path.clone(), kind));
         }
     }
     script
@@ -1893,7 +1880,7 @@ fn a_script_that_studio_cannot_tell_from_the_one_beside_it_is_refused() {
         (&[alone, "src/T/init.server.luau"], &[alone], false),
         (&[own], &[alone], false),
         (&[alone, one, main], &[alone], true),
-        (&[alone, one, main], &[one, main], true),
+        (&[alone, one, main], &[one, main], false),
         (&[alone, one, main], &[alone, one], true),
         (&[alone, one, main], &[], false),
         (&[alone, one, main], &[alone, one, main], false),
