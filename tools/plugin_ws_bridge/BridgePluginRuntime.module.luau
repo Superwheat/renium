@@ -4991,7 +4991,12 @@ function BridgePluginRuntime.start(context)
 		assert(type(p.property) == "string" and p.property ~= "", "Invalid property sample")
 		local instance = IdentityModule.resolvePathSegments(p.pathSegments, nil, p.pathOrdinals)
 		assert(instance ~= nil and instance.ClassName == p.className, "Property sample target changed")
-		Config.studioChanges.samplePropertyChange(instance, p.property)
+		-- Studio signals no change of a property that is closed to plugins.
+		if p.closed then
+			Config.studioChanges.noteItem(instance, p.property)
+		else
+			Config.studioChanges.samplePropertyChange(instance, p.property)
+		end
 		return { ok = true }
 	end
 

@@ -17,12 +17,13 @@ end
 local live = scriptValue("old live source", service)
 local staged = scriptValue("new staged source", nil)
 local currentLease, cancelled = "owner", false
+local stagedIsLive, known = false, nil
 local transaction = {
 	state = "prepared", leaseId = "owner",
 	assertOwnership = function() end,
 	studioGenerations = { ReplicatedFirst = 0 },
 	nativeImportServices = { ReplicatedFirst = true },
-	resolveStagedPath = function() return staged end,
+	resolveStagedPath = function() return staged, stagedIsLive end,
 }
 local api = {}
 local guard = luau.load(
@@ -38,6 +39,9 @@ local guard = luau.load(
 		assertRequestLeaseActive = function() assert(not cancelled, "cancelled") end,
 		denseArrayLength = function(values) return type(values) == "table", #values end,
 		resolvePathSegments = function() return live end,
+		game = { GetService = function() return service end },
+		matchedSettingsInstance = function() return known end,
+		instanceMatchesExpectedName = function() return true end,
 		readScriptSource = function(instance) return true, instance.Source end,
 		pathKey = function(segments) return table.concat(segments, ".") end,
 	} }
@@ -56,6 +60,11 @@ transaction.nativeImportServices.ReplicatedFirst = nil
 assert(api.getLiveSourceBatch(request).rows[1].source == live.Source, "existing additive-import siblings remain live")
 staged = scriptValue("additive source", nil)
 assert(api.getLiveSourceBatch(request).rows[1].source == staged.Source, "new additive roots verify staged contents")
+-- A new script stands behind older ones of its name until the commit.
+staged, stagedIsLive, selector.settingsId = live, true, "new"
+known = scriptValue("new source beside", service)
+assert(api.getLiveSourceBatch(request).rows[1].source == known.Source, "a script is told from its namesakes by its id")
+stagedIsLive, selector.settingsId, known = false, nil, nil
 transaction.nativeImportServices.ReplicatedFirst = true
 selector.pathSegments[1] = "ServerStorage"
 assert(not pcall(api.getLiveSourceBatch, request))
@@ -100,6 +109,7 @@ print("Nested import resolution: most-specific group wins without stale or dupli
 broad.additive = true
 local groups = { broad }
 assert(overlay.resolvePreparedPath(groups, { "StarterPlayer", "Existing" }, { 1, 1 }, {}) == live)
+assert(select(2, overlay.resolvePreparedPath(groups, { "StarterPlayer", "Existing" }, { 1, 1 }, {})), "what stands there is told from what comes")
 assert(overlay.resolvePreparedPath(groups, { "StarterPlayer", "StarterCharacterScripts", "Missing" }, { 1, 1, 1 }, {}) == nil)
 assert(overlay.resolvePreparedPath(groups, { "StarterPlayer", "StarterCharacterScripts", "Script" }, { 1, 1, 1 }, {}) == live)
 local shelves = {}

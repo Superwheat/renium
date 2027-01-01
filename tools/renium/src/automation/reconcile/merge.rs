@@ -499,47 +499,59 @@ fn without_deleted_scripts<'a>(
         if there.is_none_or(|there| there == store) || !baseline.entries.contains_key(path) {
             continue;
         }
-        let folder = script_folder_in_project(path)?;
-        if !gone.iter().any(|file| file.starts_with(&folder)) {
+        let Some(store) = store_without_scripts(path, store, (&gone, folders))? else {
             continue;
-        }
-        let scripts = scripts_document(Some(store))?;
-        let instances = &scripts.instances;
-        let mut goes = (source_paths_by_settings_index(&scripts, path)?
-            .iter()
-            .zip(instances))
-        .map(|(file, script)| {
-            file.as_ref().is_some_and(|file| gone.contains(file))
-                && !crate::editor::paths::has_own_text(script)
-                && !folders.is_some_and(|folders| folders.contains(&script.settings_id))
-        })
-        .collect::<Vec<_>>();
-        for row in 0..instances.len() {
-            let mut above = instances[row].parent_index.filter(|_| !goes[row]);
-            while let Some(row) = above {
-                goes[row] = false;
-                above = instances[row].parent_index;
-            }
-        }
-        let goes = (0..goes.len()).filter(|row| goes[*row]).collect::<Vec<_>>();
-        if goes.is_empty() {
-            continue;
-        }
-        let service = service_of(path).context("The store of a script names no service")?;
-        let (folder, _) = folder_of_scripts(path)?;
-        let mut document = settings_document(Some(store))?;
-        crate::editor::paths::remove_scripts_without_files(&mut document, &service, &folder, goes)?;
+        };
         let found = found.get_or_insert_with(|| WithLostStores {
             baseline: std::borrow::Cow::Borrowed(baseline),
             files: sides.editor.clone(),
             lost: Vec::new(),
             given: HashSet::new(),
         });
-        let store = SnapshotEntry::file(encode_settings_bytecode(&document)?);
+        let store = SnapshotEntry::file(encode_settings_bytecode(&store)?);
         found.files.entries.insert(path.clone(), store);
         found.given.insert(path.clone());
     }
     Ok(found)
+}
+
+/// The `store` at `path` without the scripts whose files are `gone`, where it
+/// has such: one that holds something else stays, and one of the `folders`.
+pub(super) fn store_without_scripts(
+    path: &Path,
+    store: &SnapshotEntry,
+    (gone, folders): (&HashSet<&PathBuf>, Option<&HashSet<String>>),
+) -> Result<Option<SettingsBytecode>> {
+    let folder = script_folder_in_project(path)?;
+    if !gone.iter().any(|file| file.starts_with(&folder)) {
+        return Ok(None);
+    }
+    let scripts = scripts_document(Some(store))?;
+    let instances = &scripts.instances;
+    let files = source_paths_by_settings_index(&scripts, path)?;
+    let mut goes = (files.iter().zip(instances))
+        .map(|(file, script)| {
+            file.as_ref().is_some_and(|file| gone.contains(file))
+                && !crate::editor::paths::has_own_text(script)
+                && !folders.is_some_and(|folders| folders.contains(&script.settings_id))
+        })
+        .collect::<Vec<_>>();
+    for row in 0..instances.len() {
+        let mut above = instances[row].parent_index.filter(|_| !goes[row]);
+        while let Some(row) = above {
+            goes[row] = false;
+            above = instances[row].parent_index;
+        }
+    }
+    let goes = (0..goes.len()).filter(|row| goes[*row]).collect::<Vec<_>>();
+    if goes.is_empty() {
+        return Ok(None);
+    }
+    let service = service_of(path).context("The store of a script names no service")?;
+    let (folder, _) = folder_of_scripts(path)?;
+    let mut document = settings_document(Some(store))?;
+    crate::editor::paths::remove_scripts_without_files(&mut document, &service, &folder, goes)?;
+    Ok(Some(document))
 }
 
 /// The most instances of stores that are merged at a time: a merge holds each

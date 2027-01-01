@@ -1164,6 +1164,75 @@ pub(super) mod transaction_recovery_tests {
         }
     }
 
+    /// A script whose file makes it another kind than it was is replaced in
+    /// Studio, and in the store. One that is not sent stays there as it was.
+    #[test]
+    fn a_script_of_another_file_is_replaced_by_one_of_its_kind() {
+        use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs};
+        use crate::tests::support::{settings_document, settings_instance};
+        let inits = ["T/init.luau", "T/init.server.luau"];
+        for (files, gone, was, is) in [
+            (&inits[1..], Some(inits[0]), "ModuleScript", "Script"),
+            (&inits[..], None, "Script", "ModuleScript"),
+            (
+                &["T.client.luau"],
+                Some("T.luau"),
+                "ModuleScript",
+                "LocalScript",
+            ),
+        ] {
+            let root = crate::tests::support::temp_dir("script-of-another-file");
+            let shared = root.join("src/shared");
+            fs::create_dir_all(&shared).unwrap();
+            fs::write(
+                root.join("default.project.json"),
+                r#"{"name": "x", "tree": {"$className": "DataModel", "ReplicatedStorage": {"Shared": {"$path": "src/shared"}}}}"#,
+            )
+            .unwrap();
+            for file in files.iter().chain(&["Left.server.luau"]) {
+                let file = shared.join(file);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, "return 1").unwrap();
+            }
+            settings_document(vec![
+                settings_instance("root", "Shared", "Folder", None),
+                settings_instance("t", "T", was, Some(0)),
+                settings_instance("left", "Left", "ModuleScript", Some(0)),
+            ])
+            .write_file(&root.join("instances/ReplicatedStorage/Shared.renium"))
+            .unwrap();
+            let mut args = PushEditorChangesArgs::new(
+                ProjectSourceArgs {
+                    project_root: root.clone(),
+                    src_root: "src".into(),
+                },
+                BridgeConnectionArgs::local(0.1),
+            );
+            let paths = gone.iter().chain(files).map(|file| shared.join(file));
+            args.changed_paths = paths.collect();
+            let (mut changes, stage) = collect_project_editor_changes(&args).unwrap();
+            let replaced = (changes.instance_changes.iter())
+                .filter(|change| change.mode == "replaceInstances")
+                .flat_map(|change| &change.instances)
+                .map(|row| {
+                    (
+                        &*row.settings_id,
+                        &*row.class_name,
+                        row.previous_class_name.as_deref(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(replaced, [("t", is, Some(was))], "{files:?}");
+            write_pushed_services(&mut changes, stage.as_ref(), &[]).unwrap();
+            let kinds = (changes.settings_writes.iter())
+                .flat_map(|write| &write.document.instances[1..])
+                .map(|row| (&*row.settings_id, &*row.class_name))
+                .collect::<Vec<_>>();
+            assert_eq!(kinds, [("left", "ModuleScript"), ("t", is)], "{files:?}");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     #[test]
     fn a_window_sent_alone_is_told_from_one_sent_with_all_below_it() {
         use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs};
@@ -4869,6 +4938,7 @@ fn collect_project_editor_changes_with_documents(
                 .map(|path| path_key(&canonical_editor_changed_path(&project_root, path)))
                 .collect(),
             adopted: projection.adopted(),
+            turned: projection.turned(),
             documents,
             created,
             ..PreparedEditorDocuments::default()
@@ -5106,8 +5176,11 @@ fn named_file_instances(
     }
     let mut instances = projection.transformed_targets_for_source(source);
     let whole = !instances.is_empty();
-    for relative in &relatives {
-        instances.extend(config::metadata_sidecar_instance(loaded, relative)?);
+    instances.extend(projection.described_among_others(source));
+    if instances.is_empty() {
+        for relative in &relatives {
+            instances.extend(config::metadata_sidecar_instance(loaded, relative)?);
+        }
     }
     let mut staged = Vec::new();
     for instance in instances {
@@ -5123,9 +5196,13 @@ fn named_file_instances(
         staged.push(
             below
                 .iter()
-                .fold(projection.root().join(service), |path, name| {
-                    path.join(sanitize_name(name))
-                }),
+                .fold(
+                    projection.root().join(service),
+                    |path, name| match config::name_and_row(name).1 {
+                        Some(_) => path.join(name),
+                        None => path.join(sanitize_name(name)),
+                    },
+                ),
         );
     }
     Ok(Some(NamedFileInstances { staged, whole }))
@@ -7981,7 +8058,13 @@ pub(crate) fn apply_editor_property_with_warm_bridge(
         return Ok(summary);
     }
     let verify_sources = !changes.source_changes.is_empty();
-    push_editor_changes_with_collected(
+    let unreadable = (changes.property_changes.first())
+        .filter(|change| {
+            let fields = super::native_roots::capture_properties(&change.class_name);
+            (change.properties.keys()).any(|name| fields.contains(&name.as_str()))
+        })
+        .cloned();
+    let summary = push_editor_changes_with_collected(
         PushEditorChangesArgs {
             no_review: args.no_review,
             yes: args.yes || global_yes(),
@@ -7999,7 +8082,25 @@ pub(crate) fn apply_editor_property_with_warm_bridge(
             guard: None,
             finalize_settings: None,
         },
-    )
+    )?;
+    if let Some(change) = unreadable
+        && direct_editor_summary_changed(&summary)
+    {
+        note_unreadable_property(bridge, &change)?;
+    }
+    Ok(summary)
+}
+
+/// Studio signals no change of a property that plugins cannot read, so the
+/// plugin learns of it here and the next pull reads it.
+fn note_unreadable_property(bridge: &BridgeServer, change: &EditorPropertyChange) -> Result<()> {
+    let noted = bridge.call_for_target(
+        "sampleStudioProperty",
+        json!({ "pathSegments": change.path_segments, "pathOrdinals": change.path_ordinals,
+            "className": change.class_name, "property": change.properties.keys().next(), "closed": true }),
+        BridgeTarget::Edit,
+    )?;
+    crate::app::output::ensure_plugin_api_ok(&noted)
 }
 
 fn resolve_editor_property_source_file(args: &mut ApplyEditorPropertyArgs) -> Result<()> {
@@ -8078,6 +8179,7 @@ fn apply_direct_saved_field(
     summary.insert("ok".to_string(), Value::Bool(true));
     summary.insert("propertyUpdated".to_string(), json!(u64::from(written)));
     if written {
+        note_unreadable_property(bridge, change)?;
         summary.insert("savedFieldsApplied".to_string(), json!(1));
     }
     Ok(Some(summary))
@@ -8468,6 +8570,7 @@ fn fetch_live_source_batch(
             let change = &changes.source_changes[*index];
             json!({
                 "index": index,
+                "settingsId": &change.settings_id,
                 "pathSegments": &change.path_segments,
                 "pathOrdinals": &change.path_ordinals,
             })
@@ -10600,7 +10703,11 @@ fn inspect_enforced_changed_paths(
             .filter_map(|(path, ..)| place(path))
             .collect::<HashSet<_>>();
         inspected_paths.retain(|(path, kind, _)| {
-            kind.is_some() || !place(path).is_some_and(|place| held.contains(&place))
+            let is_apart = || {
+                let folder = path.parent().unwrap_or(src_root);
+                crate::project::config::cached_script_naming(folder).apart
+            };
+            kind.is_some() || !place(path).is_some_and(|place| held.contains(&place)) || is_apart()
         });
     }
     log_editor_collection_timing("path inspection", phase_started);
@@ -10773,6 +10880,8 @@ fn ensure_service_scope_and_index(
     documents: &ServiceDocumentMap,
     source_scopes: &mut PushScopes,
     source_children: &mut HashMap<String, EditorDocumentIndex>,
+    files: Option<&Arc<crate::editor::types::VirtualStageFiles>>,
+    gone: &Arc<HashSet<PathBuf>>,
 ) {
     if explicit_targets.has_target_ids() {
         source_scopes.entry(service.to_string()).or_insert_with(|| {
@@ -10786,12 +10895,12 @@ fn ensure_service_scope_and_index(
     source_children
         .entry(service.to_string())
         .or_insert_with(|| {
-            documents
-                .get(service)
-                .and_then(Option::as_ref)
-                .map_or_else(EditorDocumentIndex::default, |document| {
-                    EditorDocumentIndex::new(document)
-                })
+            let document = documents.get(service).and_then(Option::as_ref);
+            let index = document.map(|document| EditorDocumentIndex::new(document));
+            let mut index = index.unwrap_or_default();
+            index.files = files.cloned();
+            index.gone = Arc::clone(gone);
+            index
         });
 }
 
@@ -10867,6 +10976,113 @@ fn collect_directory_target_change(
     true
 }
 
+/// The `target`, unless it is one of the `turned` scripts of its service. That one
+/// is what Studio has then, so that one of its file's kind replaces it.
+fn not_turned(
+    (target, turned): (
+        Option<EditorSourceTarget>,
+        Option<&mut crate::project::config::ScriptKinds>,
+    ),
+    (documents, indexes): (
+        &mut ServiceDocumentMap,
+        &HashMap<String, EditorDocumentIndex>,
+    ),
+    (read, src_root): (&mut bulk::DocumentsRead, &Path),
+) -> Result<Option<EditorSourceTarget>> {
+    let id = target
+        .as_ref()
+        .and_then(|target| target.settings_id.as_deref());
+    let was = turned
+        .zip(id)
+        .and_then(|(turned, id)| turned.remove_entry(id));
+    let Some((target, was)) = target.as_ref().zip(was) else {
+        return Ok(target);
+    };
+    let service = target.service.as_str();
+    read.for_edit(documents, src_root, service)?;
+    let document = documents.get_mut(service).and_then(Option::as_mut);
+    let document = Arc::make_mut(document.context("The script's store is not loaded")?);
+    let row = document_instance_index_by_settings_id(document, &was.0);
+    crate::project::config::turn_back(document, &HashMap::from([was]));
+    if let Some((index, row)) = indexes.get(service).zip(row) {
+        index.class_changed(document, row);
+    }
+    Ok(None)
+}
+
+/// Has the edited stores keep the kind of the `turned` scripts that do not go to
+/// Studio.
+fn keep_kinds(
+    turned: &HashMap<String, crate::project::config::ScriptKinds>,
+    documents: &mut ServiceDocumentMap,
+    read: &bulk::DocumentsRead,
+) {
+    for (service, kinds) in turned.iter().filter(|(_, kinds)| !kinds.is_empty()) {
+        let document = documents.get_mut(service).and_then(Option::as_mut);
+        if let Some(document) = document.filter(|_| read.is_for_edit(service)) {
+            crate::project::config::turn_back(Arc::make_mut(document), kinds);
+        }
+    }
+}
+
+/// The files that go to Studio together with the one `spec` names. None for one
+/// that is gone, with the changed files `standing` then, where its instance goes
+/// on with one of these.
+fn files_beside(
+    spec: Option<&crate::editor::types::EditorSourcePathSpec>,
+    (documents, indexes): (&ServiceDocumentMap, &HashMap<String, EditorDocumentIndex>),
+    (service, src_root): (&str, &Path),
+    standing: Option<&HashSet<String>>,
+    adopted: &HashSet<String>,
+) -> Option<Vec<PathBuf>> {
+    let document = documents.get(service).and_then(Option::as_ref);
+    let Some(((spec, index), document)) = spec.zip(indexes.get(service)).zip(document) else {
+        return Some(Vec::new());
+    };
+    match standing {
+        Some(standing) => (!bulk::goes_on(document, index, spec, standing)).then(Vec::new),
+        None => Some(index.files_alike(document, spec, (service, src_root), adopted)),
+    }
+}
+
+/// Has Studio tell the new scripts from others of their name as it makes them,
+/// not by the places that their texts go to.
+fn name_new_scripts(
+    changes: &EditorChangeSet,
+    adopted: &HashSet<String>,
+    (documents, indexes): (&ServiceDocumentMap, &HashMap<String, EditorDocumentIndex>),
+    (property_filter, changed_services): (&mut EditorPropertyFilter, &mut EditorChangedServices),
+) {
+    let mut new_scripts = HashMap::<_, HashSet<_>>::new();
+    for change in (changes.source_changes.iter()).filter(|change| !change.deleted) {
+        if let Some(id) = change
+            .settings_id
+            .as_ref()
+            .filter(|id| adopted.contains(*id))
+        {
+            let of_service = new_scripts.entry(&change.service).or_default();
+            of_service.insert(id.as_str());
+        }
+    }
+    for (service, ids) in new_scripts {
+        let document = documents.get(service).and_then(Option::as_ref);
+        let Some((document, index)) = document.zip(indexes.get(service)) else {
+            continue;
+        };
+        let rows = (document.instances.iter().enumerate())
+            .filter(|(_, instance)| ids.contains(instance.settings_id.as_str()));
+        let is_whole = changed_services.target_upsert.contains(service);
+        let beside = rows.filter(|(row, _)| is_whole || index.shares_name(document, *row));
+        let beside = beside.map(|(_, instance)| instance.settings_id.clone());
+        let beside = beside.collect::<Vec<_>>();
+        if !beside.is_empty() {
+            property_filter.add_service_ids(service, beside);
+            changed_services.settings.insert(service.clone());
+            changed_services.target_upsert.insert(service.clone());
+        }
+    }
+}
+
 pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
     args: &PushEditorChangesArgs,
     project_root: &Path,
@@ -10874,6 +11090,8 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
     link_enforcement: &LinkEnforcement,
     prepared_documents: &mut PreparedEditorDocuments,
 ) -> Result<EditorChangeSet> {
+    // A source root of `.` leaves that in the paths made of it.
+    let src_root = &*src_root.components().collect::<PathBuf>();
     let mut property_filter = EditorPropertyFilter::from_args(args)?;
     let explicit_targets = property_filter.clone();
     let mut source_scopes = PushScopes::new();
@@ -10920,6 +11138,13 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
         .filter(|(_, kind, _)| kind.is_none())
         .map(|(path, ..)| path_key(path))
         .collect::<HashSet<_>>();
+    let is_apart = crate::project::config::cached_script_naming(src_root).apart;
+    let gone = (inspected_paths.iter()).filter(|(_, kind, _)| is_apart && kind.is_none());
+    let gone = Arc::new(gone.map(|(path, ..)| path.clone()).collect::<HashSet<_>>());
+    let standing = (inspected_paths.iter())
+        .filter(|(_, kind, _)| !deleted.is_empty() && *kind == Some(ChangedPathKind::File))
+        .map(|(path, ..)| path_key(path))
+        .collect::<HashSet<_>>();
     let phase_started = Instant::now();
     let mut next = 0;
     while next < inspected_paths.len() {
@@ -10954,6 +11179,8 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
             &documents,
             &mut source_scopes,
             &mut source_children,
+            prepared_documents.virtual_files.as_ref(),
+            &gone,
         );
 
         if collect_directory_target_change(
@@ -10989,6 +11216,17 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
 
         let exists_as_file = kind == Some(ChangedPathKind::File);
         let inferred_spec = infer_editor_source_path_spec(src_root, &service, &absolute_path);
+        let Some(alike) = files_beside(
+            inferred_spec.as_ref(),
+            (&documents, &source_children),
+            (&service, src_root),
+            (!exists_as_file).then_some(&standing),
+            &prepared_documents.adopted,
+        ) else {
+            continue;
+        };
+        let alike = alike.into_iter();
+        inspected_paths.extend(alike.map(|file| (file, Some(ChangedPathKind::File), None)));
         let protected_path = mapped_target
             .as_ref()
             .map(|target| {
@@ -11021,6 +11259,13 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
             continue;
         }
         changed_services.record_scope(full_reconcile, &service, protected_path);
+        let is_sent = exists_as_file && inferred_spec.is_some();
+        let turned = (prepared_documents.turned.get_mut(&service)).filter(|_| is_sent);
+        mapped_target = not_turned(
+            (mapped_target, turned),
+            (&mut documents, &source_children),
+            (&mut read, src_root),
+        )?;
         if mapped_target.is_none()
             && exists_as_file
             && let Some(spec) = inferred_spec.as_ref()
@@ -11101,6 +11346,7 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
                     referrers: &mut store_referrers,
                     indexes: &mut source_children,
                     stood_for: &stood_for,
+                    standing: &standing,
                     seen_paths: &mut seen_paths,
                     changed_services: &mut changed_services,
                     retired_ids: &mut retired_ids,
@@ -11293,6 +11539,7 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
         });
     }
 
+    keep_kinds(&prepared_documents.turned, &mut documents, &read);
     for (service, ids) in gone_folders {
         let document = documents.get_mut(&service).and_then(Option::as_mut);
         let document = Arc::make_mut(document.context("The deleted folders' store is not loaded")?);
@@ -11327,6 +11574,12 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
     for (service, id) in changed_services.made.drain(..) {
         property_filter.add_service_ids(&service, [id]);
     }
+    name_new_scripts(
+        &changes,
+        &prepared_documents.adopted,
+        (&documents, &source_children),
+        (&mut property_filter, &mut changed_services),
+    );
     for service in changed_services.beyond_scripts() {
         read.whole(&mut documents, service)?;
     }

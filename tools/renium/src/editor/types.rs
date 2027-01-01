@@ -361,6 +361,9 @@ pub(crate) struct EditorSourcePathSpec {
     pub(crate) instance_stem: String,
     pub(crate) parent_components: Vec<String>,
     pub(crate) path_segments: Vec<String>,
+    /// The folder of the service and the file, where each file of one name is
+    /// an instance.
+    pub(crate) apart: Option<(PathBuf, PathBuf)>,
 }
 
 #[derive(Default)]
@@ -508,6 +511,9 @@ pub(crate) struct PreparedEditorDocuments {
     /// Instances only the project's folders and files stand for: a push makes
     /// those above what it sends where Studio lacks them.
     pub(crate) adopted: HashSet<String>,
+    /// Scripts whose files make them another kind than they are in Studio, each
+    /// as it is there, by service.
+    pub(crate) turned: HashMap<String, crate::project::config::ScriptKinds>,
     /// Script files and directories kept in memory instead of copied onto the
     /// temporary push stage on disk.
     pub(crate) virtual_files: Option<Arc<VirtualStageFiles>>,

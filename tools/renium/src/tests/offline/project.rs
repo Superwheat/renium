@@ -2217,7 +2217,23 @@ const LIB: &str = r#"{"$className": "DataModel", "ReplicatedStorage": {"A": {"$p
 #[test]
 fn files_of_one_name_are_an_instance_each() {
     type Case<'c> = (&'c [(&'c str, &'c str)], &'c [&'c str]);
-    let cases: [Case; 5] = [
+    let cases: [Case; 6] = [
+        (
+            &[
+                ("src/D.luau", "module"),
+                ("src/D.server.luau", "script"),
+                ("src/D.toml", "a = 1"),
+                ("src/D/In.luau", "in it"),
+            ],
+            &[
+                "Folder A",
+                "Folder A/D",
+                "ModuleScript A/D/In: in it",
+                "ModuleScript A/D: module",
+                "ModuleScript A/D: return {\n\ta = 1,\n}",
+                "Script A/D: script",
+            ],
+        ),
         (
             &[("src/V.client.lua", "client"), ("src/V.lua", "module")],
             &[

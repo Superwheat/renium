@@ -96,6 +96,22 @@ pub(crate) fn note_some_services(root: &Path) -> Result<()> {
     write_note(&some_services(root), "")
 }
 
+fn told_services(root: &Path) -> PathBuf {
+    root.join(".renium").join("told-services")
+}
+
+/// Notes which services of a project only its copy tells of (`noted_as_told`).
+pub(super) fn note_told_services(root: &Path, services: &[String]) -> Result<()> {
+    write_note(&told_services(root), &services.join("\n"))
+}
+
+/// The services that only a copy tells of in the project whose files, or some
+/// of them, are at `root`; none where they are the project's own.
+pub(super) fn noted_as_told(root: &Path) -> Option<Vec<String>> {
+    let noted = fs::read_to_string(told_services(root)).ok()?;
+    Some(noted.lines().map(str::to_string).collect())
+}
+
 fn write_note(note: &Path, text: &str) -> Result<()> {
     fs::create_dir_all(note.parent().context("The note has no folder")?)?;
     fs::write(note, text).with_context(|| format!("Failed to write {}", note.display()))

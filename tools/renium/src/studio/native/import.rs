@@ -2573,7 +2573,7 @@ pub(crate) fn build_editor_binary_import_with_documents(
 /// so every sibling is a fresh insertion.
 /// A root that takes in an instance Studio holds elsewhere is none: the import
 /// would insert a second one. Neither is one below an instance that takes the
-/// place of another: it would go with that one.
+/// place of another: it would go with that one, or below one that moves away.
 fn additive_native_roots(
     changes: &EditorChangeSet,
     replaced: &HashSet<String>,
@@ -2610,6 +2610,15 @@ fn additive_native_roots(
         .filter(|change| change.mode == "deleteInstances")
         .flat_map(|change| change.instances.iter().map(|row| &*row.path_segments))
         .collect::<HashSet<_>>();
+    let left = (upserts.iter())
+        .flat_map(|change| &change.instances)
+        .map(|row| {
+            let was = (&*row.previous_path_segments, &*row.previous_path_ordinals);
+            (was, place(row, row.path_segments.len()))
+        })
+        .filter(|(was, now)| !was.0.is_empty() && was != now)
+        .map(|(was, _)| was)
+        .collect::<HashSet<_>>();
     let mut above = BTreeMap::<_, NewRoots>::new();
     let mut roots = HashSet::new();
     let mut rejected = HashSet::new();
@@ -2623,7 +2632,12 @@ fn additive_native_roots(
                 .last();
             let at = place(row, depth);
             let is_created = created.contains(&at);
-            let goes = || (2..depth).any(|depth| deleted.contains(&row.path_segments[..depth]));
+            let goes = || {
+                (2..depth).any(|depth| {
+                    let above = place(row, depth);
+                    deleted.contains(above.0) || left.contains(&above)
+                })
+            };
             match top {
                 None if is_created && goes() => {}
                 None if is_created && roots.insert(at) => {
@@ -2811,6 +2825,14 @@ mod additive_import_tests {
         changes.instance_changes.push(deletes);
         assert!(roots_of(&changes, held).is_empty(), "what held it goes");
         changes.instance_changes.pop();
+        let renamed = EditorInstanceDescriptor {
+            path_segments: vec!["TestService".into(), "OldCar".into()],
+            previous_path_segments: root.path_segments.clone(),
+            previous_path_ordinals: root.path_ordinals.clone(),
+            ..root.clone()
+        };
+        changes.instance_changes[0].instances.push(renamed);
+        assert!(roots_of(&changes, held).is_empty(), "what held it moves");
         changes.instance_changes[0].instances = vec![root.clone()];
         let replaced = HashSet::from(["TestService".into()]);
         let missing = HashSet::from([(root.path_segments, root.path_ordinals)]);

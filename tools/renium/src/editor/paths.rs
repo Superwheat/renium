@@ -12,6 +12,7 @@ use crate::editor::document::{
     EditorDocumentIndex, change_class, ensure_editor_source_target_with_index,
 };
 use crate::editor::sync::is_lua_source_class;
+use crate::editor::twins::{self, Asked, Children, Sibling, child_files};
 use crate::editor::types::{EditorInstancePath, EditorSourcePathSpec, EditorSourceTarget};
 use crate::project::config;
 use crate::project::package_links::LinkEnforcement;
@@ -33,14 +34,15 @@ pub(crate) const SOURCE_PATH_CONTEXT_PROPERTY: &str = "RunContext";
 /// The fewest paths a worker builds at once.
 const PATHS_PER_TASK: usize = 256;
 
-#[derive(Clone, Copy, PartialEq)]
-enum SourceContext {
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) enum SourceContext {
     Client,
     Plugin,
+    #[default]
     Other,
 }
 
-fn source_context(name: Option<&str>) -> SourceContext {
+pub(crate) fn source_context(name: Option<&str>) -> SourceContext {
     match name {
         Some(name) if name.eq_ignore_ascii_case("Client") => SourceContext::Client,
         Some(name) if name.eq_ignore_ascii_case("Plugin") => SourceContext::Plugin,
@@ -80,6 +82,14 @@ impl ProjectScriptFileNames {
             directory,
         }
     }
+
+    /// The file, from the folder that the script is in.
+    pub(crate) fn place(self, stem: &str) -> PathBuf {
+        match self.directory {
+            true => Path::new(stem).join(self.source_file_name),
+            false => PathBuf::from(format!("{stem}{}", self.leaf_suffix)),
+        }
+    }
 }
 
 fn project_script_suffix<'a>(
@@ -87,14 +97,16 @@ fn project_script_suffix<'a>(
     class_name: &str,
     properties: &Map<String, Value>,
 ) -> Option<&'a str> {
-    if !is_lua_source_class(class_name) {
-        return None;
-    }
-    let run_context = source_context(
-        properties
-            .get(SOURCE_PATH_CONTEXT_PROPERTY)
-            .and_then(run_context_name),
-    );
+    let run_context = properties.get(SOURCE_PATH_CONTEXT_PROPERTY);
+    let run_context = source_context(run_context.and_then(run_context_name));
+    script_suffix(naming, class_name, run_context)
+}
+
+pub(crate) fn script_suffix<'a>(
+    naming: &'a config::ProjectScriptNaming,
+    class_name: &str,
+    run_context: SourceContext,
+) -> Option<&'a str> {
     if class_name == "Script" && run_context == SourceContext::Client {
         Some(&naming.client_run_context_suffix)
     } else if class_name == "Script" && run_context == SourceContext::Plugin {
@@ -109,7 +121,7 @@ fn project_script_suffix<'a>(
     }
 }
 
-fn default_script_extension(policy: config::ScriptExtensionPolicy) -> &'static str {
+pub(crate) fn default_script_extension(policy: config::ScriptExtensionPolicy) -> &'static str {
     match policy {
         config::ScriptExtensionPolicy::Lua => "lua",
         config::ScriptExtensionPolicy::Preserve | config::ScriptExtensionPolicy::Luau => "luau",
@@ -382,6 +394,7 @@ fn build_editor_source_path_map(
     let mut map = HashMap::new();
     let mut walk = EditorSourceMapWalk {
         document,
+        all_children: Children::default(),
         is_file: &|path| listed.has(path),
         children_by_parent: &children_by_parent,
         service,
@@ -404,8 +417,8 @@ pub(crate) fn editor_source_index(
     let mut index = editor_service_root_index(document, service)?;
     let mut path_segments = vec![document.instances[index].name.clone()];
     let mut path_ordinals = vec![1];
-    for stem in spec.parent_components.iter().chain([&spec.instance_stem]) {
-        let child = children.child_by_stem(document, index, stem)?;
+    for level in 0..=spec.parent_components.len() {
+        let child = children.child_of(document, index, &spec, level)?;
         path_segments.push(document.instances[child].name.clone());
         path_ordinals.push(children.name_ordinal(document, index, child));
         index = child;
@@ -456,14 +469,31 @@ pub(crate) fn editor_directory_target(
     let mut path_segments = vec![document.instances[root_index].name.clone()];
     let mut path_ordinals = vec![1];
     let mut above = Vec::new();
+    let mut folder = service_dir.to_path_buf();
     for component in relative.components() {
         let std::path::Component::Normal(component) = component else {
             return None;
         };
-        let (child_index, _, child_ordinal) =
-            editor_child_stems(document, &children_by_parent[index])
-                .into_iter()
-                .find(|(_, stem, _)| std::ffi::OsStr::new(stem) == component)?;
+        let (stem, id) = config::name_and_row(component.to_str()?);
+        let stems = editor_child_stems(document, &children_by_parent[index]);
+        let mut found = stems.iter().find(|(_, own, _)| own == stem);
+        let naming = config::cached_script_naming(&folder);
+        if let Some(id) = id {
+            found = (stems.iter()).find(|(row, ..)| document.instances[*row].settings_id == id);
+        } else if naming.apart && folder.join(stem).is_dir() {
+            let namesakes = twins::namesakes_of(document, &children_by_parent[index]);
+            let row = twins::row_of(
+                &naming,
+                (&folder, stem, &folder.join(stem)),
+                Asked::Folder,
+                (&namesakes, found.map(|(row, ..)| *row)),
+                &|row, asked| Sibling::of(document, row, children_by_parent, None, asked),
+                &config::lent::stands,
+            )?;
+            found = stems.iter().find(|(own, ..)| *own == row);
+        }
+        let &(child_index, _, child_ordinal) = found?;
+        folder.push(stem);
         above.push(index);
         index = child_index;
         path_segments.push(document.instances[index].name.clone());
@@ -713,6 +743,7 @@ fn service_source_files(service: &str, service_dir: &Path) -> Result<SourceFiles
             scripts.push((file.clone(), spec));
         }
     }
+    twins::luau_first(&mut scripts, |(file, _)| file);
     let listed = ListedFiles::of(&listing, service_dir);
     Ok(SourceFiles { scripts, listed })
 }
@@ -986,6 +1017,7 @@ pub(crate) fn source_paths_among(
     let mut paths = HashMap::new();
     let mut walk = EditorSourcePathWalk {
         document,
+        all_children: Children::default(),
         naming: config::script_naming_throughout(service_dir),
         children: &|index| children.get(&index).map_or(&[][..], Vec::as_slice),
         contains_source: &contains_source,
@@ -1013,6 +1045,7 @@ fn source_paths_for_rows(
     let listed = AskedFiles::of(service_dir);
     let mut walk = EditorSourcePathWalk {
         document,
+        all_children: Children::default(),
         naming: config::script_naming_throughout(service_dir),
         children: &|index| {
             (children_by_parent.get(index)).map_or(&[][..], |children| children.as_slice())
@@ -1069,6 +1102,7 @@ fn rows_with_sources(
 
 struct EditorSourcePathWalk<'a> {
     document: &'a SettingsBytecode,
+    all_children: Children,
     /// The naming of every folder, where one holds for all.
     naming: Option<Arc<config::ProjectScriptNaming>>,
     children: &'a dyn Fn(usize) -> &'a [usize],
@@ -1090,35 +1124,49 @@ impl EditorSourcePathWalk<'_> {
         if !child_indices.iter().copied().any(holds) {
             return;
         }
-        for (child_index, child_stem, _) in editor_child_stems(self.document, child_indices) {
+        let naming = self.naming_of(parent_dir);
+        let files = child_files(
+            self.document,
+            child_indices,
+            &naming,
+            parent_dir,
+            &self.all_children,
+            self.is_file,
+        );
+        for (child_index, child_stem, _, file) in files {
             if holds(child_index) {
-                self.append_node(child_index, parent_dir, &child_stem);
+                let file = file.map(|file| parent_dir.join(file));
+                self.append_node(child_index, parent_dir, &child_stem, (&naming, file));
             }
         }
     }
 
-    fn append_node(&mut self, index: usize, parent_dir: &Path, fs_stem: &str) {
+    fn naming_of(&self, folder: &Path) -> Arc<config::ProjectScriptNaming> {
+        (self.naming.clone()).unwrap_or_else(|| config::cached_script_naming(folder))
+    }
+
+    fn append_node(
+        &mut self,
+        index: usize,
+        parent_dir: &Path,
+        fs_stem: &str,
+        (naming, file): (&config::ProjectScriptNaming, Option<PathBuf>),
+    ) {
         let instance = &self.document.instances[index];
         let child_indices = (self.children)(index);
         let has_children = !child_indices.is_empty();
         let source_path = is_lua_source_class(&instance.class_name).then(|| {
-            let of_folder;
-            let naming = match &self.naming {
-                Some(naming) => naming,
-                None => {
-                    of_folder = config::cached_script_naming(parent_dir);
-                    &of_folder
-                }
-            };
-            named_script_path(
-                naming,
-                parent_dir,
-                fs_stem,
-                has_children,
-                &instance.class_name,
-                &instance.properties,
-                self.is_file,
-            )
+            file.or_else(|| {
+                named_script_path(
+                    naming,
+                    parent_dir,
+                    fs_stem,
+                    has_children,
+                    &instance.class_name,
+                    &instance.properties,
+                    self.is_file,
+                )
+            })
         });
         if let Some(source_path) = source_path.flatten() {
             (self.out)(index, source_path);
@@ -1133,6 +1181,7 @@ impl EditorSourcePathWalk<'_> {
 
 struct EditorSourceMapWalk<'a> {
     document: &'a SettingsBytecode,
+    all_children: Children,
     is_file: &'a dyn Fn(&Path) -> bool,
     children_by_parent: &'a [Vec<usize>],
     service: &'a str,
@@ -1143,10 +1192,18 @@ struct EditorSourceMapWalk<'a> {
 
 impl EditorSourceMapWalk<'_> {
     fn append_children(&mut self, child_indices: &[usize], parent_dir: &Path) {
-        for (child_index, child_stem, child_ordinal) in
-            editor_child_stems(self.document, child_indices)
-        {
-            self.append_node(child_index, parent_dir, &child_stem, child_ordinal);
+        let naming = config::cached_script_naming(parent_dir);
+        let files = child_files(
+            self.document,
+            child_indices,
+            &naming,
+            parent_dir,
+            &self.all_children,
+            self.is_file,
+        );
+        for (child_index, child_stem, child_ordinal, file) in files {
+            let file = file.map(|file| parent_dir.join(file));
+            self.append_node(child_index, parent_dir, &child_stem, (child_ordinal, file));
         }
     }
 
@@ -1155,7 +1212,7 @@ impl EditorSourceMapWalk<'_> {
         index: usize,
         parent_dir: &Path,
         fs_stem: &str,
-        child_ordinal: usize,
+        (child_ordinal, file): (usize, Option<PathBuf>),
     ) {
         let instance = &self.document.instances[index];
         self.path_segments.push(instance.name.clone());
@@ -1165,14 +1222,16 @@ impl EditorSourceMapWalk<'_> {
             .get(index)
             .map_or(&[][..], Vec::as_slice);
         let has_children = !child_indices.is_empty();
-        let source_path = project_script_path(
-            parent_dir,
-            fs_stem,
-            has_children,
-            &instance.class_name,
-            &instance.properties,
-            self.is_file,
-        );
+        let source_path = file.or_else(|| {
+            project_script_path(
+                parent_dir,
+                fs_stem,
+                has_children,
+                &instance.class_name,
+                &instance.properties,
+                self.is_file,
+            )
+        });
         let is_source = source_path.is_some();
         if let Some(source_path) = source_path {
             self.map.insert(
@@ -1494,8 +1553,9 @@ pub(crate) fn path_ordinals_match(candidate: &[usize], path_ordinals: &[usize]) 
 }
 
 /// Where the instance of a script file stands: its service and the file names
-/// from there to it. `Name.luau` and `Name/init.luau` stand at one place. That
-/// of a file beside the project begins with its `..`.
+/// from there to it. `Name.luau` and `Name/init.luau` stand at one place, but
+/// where each file of one name is an instance. That of a file beside the project
+/// begins with its `..`.
 pub(crate) fn script_place(src_root: &Path, path: &Path) -> Option<Vec<String>> {
     let below = path.strip_prefix(src_root).ok();
     let above = below.map_or(0, |below| {
@@ -1519,14 +1579,65 @@ pub(crate) fn script_place(src_root: &Path, path: &Path) -> Option<Vec<String>> 
     let spec = infer_editor_source_path_spec(&src_root, &service, path)?;
     let mut place = vec!["..".to_string(); above];
     place.push(service);
+    let name = spec.place_name();
     place.extend(spec.parent_components);
-    place.push(spec.instance_stem);
+    place.push(name);
     Some(place)
 }
 
+/// What a place has after the name of a script that stands beside a folder and
+/// other scripts of that name.
+const KIND_IN_PLACE: char = '\u{1}';
+/// What it has after the name of one that is its folder's, which every place
+/// below that lacks.
+const CLASS_IN_PLACE: char = '\u{2}';
+
+impl EditorSourcePathSpec {
+    /// The last name of the script's place.
+    pub(crate) fn place_name(&self) -> String {
+        if self.apart.is_none() {
+            return self.instance_stem.clone();
+        }
+        if self.is_init {
+            return format!("{}{CLASS_IN_PLACE}{}", self.instance_stem, self.class_name);
+        }
+        let context = match source_context(self.run_context.as_deref()) {
+            SourceContext::Client => "Client",
+            SourceContext::Plugin => "Plugin",
+            SourceContext::Other => "",
+        };
+        let (stem, class) = (&self.instance_stem, &self.class_name);
+        format!("{stem}{KIND_IN_PLACE}{class}{KIND_IN_PLACE}{context}")
+    }
+}
+
+/// The name in a part of a place.
+pub(crate) fn name_in_place(part: &str) -> &str {
+    part.split([KIND_IN_PLACE, CLASS_IN_PLACE])
+        .next()
+        .unwrap_or(part)
+}
+
+/// The class that a part of a place tells of the script of a folder.
+pub(crate) fn class_in_place(part: &str) -> Option<&str> {
+    part.split_once(CLASS_IN_PLACE).map(|(_, class)| class)
+}
+
+/// A part of a place as places are compared.
+pub(crate) fn part_key(part: &str) -> String {
+    normalized_child_stem_key(part.split(CLASS_IN_PLACE).next().unwrap_or(part))
+}
+
+/// The class and the RunContext that a part of a place tells of its script.
+pub(crate) fn kind_in_place(part: &str) -> Option<(&str, SourceContext)> {
+    let (_, kind) = part.split_once(KIND_IN_PLACE)?;
+    let (class, context) = kind.split_once(KIND_IN_PLACE)?;
+    Some((class, source_context(Some(context))))
+}
+
 pub(crate) fn place_key(place: &[String]) -> String {
-    let stems = place.iter().map(|stem| normalized_child_stem_key(stem));
-    stems.collect::<Vec<_>>().join("\0")
+    let parts = place.iter().map(|part| part_key(part));
+    parts.collect::<Vec<_>>().join("\0")
 }
 
 pub(crate) fn infer_editor_source_path_spec(
@@ -1583,6 +1694,7 @@ pub(crate) fn named_source_path_spec(
     path_segments.push(service.to_string());
     path_segments.extend(parent_components.iter().cloned());
     path_segments.push(instance_name.clone());
+    let apart = (naming.apart).then(|| (service_dir.to_path_buf(), source_path.to_path_buf()));
 
     Some(EditorSourcePathSpec {
         service: service.to_string(),
@@ -1593,6 +1705,7 @@ pub(crate) fn named_source_path_spec(
         instance_stem,
         parent_components,
         path_segments,
+        apart,
     })
 }
 

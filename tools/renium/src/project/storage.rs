@@ -60,12 +60,12 @@ static LAYOUTS: OnceLock<RwLock<HashMap<String, StoreLayout>>> = OnceLock::new()
 impl StoreLayout {
     /// Whether the folder has the layout of a project that goes by another file.
     fn is_beside_its_project(&self) -> bool {
+        let file = |loaded: &LoadedProject| path_key(&absolutize_for_daemon(&loaded.path));
+        let own = file(&self.loaded);
         LAYOUTS.get().is_some_and(|layouts| {
             let layouts = layouts.read().unwrap_or_else(|e| e.into_inner());
             layouts.values().any(|other| {
-                !other.nested
-                    && other.project == self.project
-                    && other.loaded.path.file_name() != self.loaded.path.file_name()
+                !other.nested && other.project == self.project && file(&other.loaded) != own
             })
         })
     }

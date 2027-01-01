@@ -914,8 +914,14 @@ fn staged_settings_redirect_keeps_concurrent_write_protection() {
                 let mut changes = writes(&written);
                 let redirect = |changes: &mut EditorChangeSet, kept: &[PathBuf]| {
                     let kept = kept.iter().cloned().collect();
-                    redirect_staged_settings_writes(changes, &stage, &root, expected, (&kept, None))
-                        .map(|(generated, _)| generated)
+                    redirect_staged_settings_writes(
+                        changes,
+                        &stage,
+                        &root,
+                        (expected, &[]),
+                        (&kept, None),
+                    )
+                    .map(|(generated, _)| generated)
                 };
                 redirect(&mut changes, &[]).unwrap();
                 let mut same = writes(&document);

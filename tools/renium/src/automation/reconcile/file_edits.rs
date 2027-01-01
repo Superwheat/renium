@@ -113,7 +113,8 @@ pub(super) fn held_at_last_sync(
     path: &Path,
     entry: Option<&SnapshotEntry>,
 ) -> bool {
-    let synced = || files.hashes.at_and_below(path).next().is_some();
+    let synced =
+        || files.hashes.at_and_below(path).next().is_some() || files.folders.contains(path);
     match entry {
         None => !synced(),
         Some(SnapshotEntry::Directory) => synced(),
@@ -546,14 +547,15 @@ fn keep_the_bytes_of<'a>(
 /// before `left` alone still is, and `project`, which is `files_alone` else,
 /// holds it as Studio does and has the defaults that the silence of the stores
 /// `told` means (`with_defaults_told`). `aligned` is `studio` with the ids of the files'
-/// (`with_the_files_ids`).
+/// (`with_the_files_ids`). The last sync had these empty `folders`, which one
+/// side alone has.
 pub(super) fn edits_over_studio(
     context: &BoundContext,
     bridge: &BridgeServer,
     [files_alone, project, studio, aligned]: [&ProjectSnapshot; 4],
     differences: &HashSet<PathBuf>,
     prepared: &mut HashMap<PathBuf, PreparedEditorSettingsChange>,
-    (replace, lost, left, told): (bool, &[PathBuf], &LeftAlone, &[PathBuf]),
+    (replace, lost, left, told, folders): (bool, &[PathBuf], &LeftAlone, &[PathBuf], &[PathBuf]),
     args: &PushEditorChangesArgs,
 ) -> Result<Option<FileEdits>> {
     let has_file = |path: &Path| project.entries.contains_key(path);
@@ -593,6 +595,8 @@ pub(super) fn edits_over_studio(
     } else {
         last_sync(context, (&files, left), (project, aligned), differences)?
     };
+    let had = (folders.iter()).map(|path| (path.clone(), SnapshotEntry::Directory));
+    baseline.entries.extend(had);
     unkept::leave_unsent(&files, (project, aligned), differences, &mut baseline)?;
     // Work in the files that nobody sent stays out of a command's edit.
     let mut settled = match (&args.merged_from, &args.sent_edit) {
@@ -693,7 +697,13 @@ pub(super) fn edits_over_studio(
         false => {
             let named = |file: &Path| !only_named || names(file);
             let had = |path: &Path| files.hashes.contains_key(path);
-            with_stores_never_had(source, &had, (&both, studio), differences, &named)?
+            with_stores_never_had(
+                source,
+                &had,
+                (&both, studio),
+                (differences, folders),
+                &named,
+            )?
         }
     };
     for store in given.iter().flat_map(|(_, stores)| stores) {

@@ -21,8 +21,9 @@ use crate::cli::args::GenerateSourcemapArgs;
 use crate::cli::rojo::{RojoSourcemapArgs, project_name};
 use crate::editor::paths::{
     SOURCE_PATH_CONTEXT_PROPERTY, existing_script_path, infer_source_script,
-    packed_link_enforcement,
+    packed_link_enforcement, run_context_name, source_context,
 };
+use crate::editor::twins::{Disk, Named, Sibling, name_children};
 use crate::project::config;
 use crate::roblox::services::{container_class, explorer_service_order};
 use crate::settings::bytecode::blocks::{BlockStore, is_block_store};
@@ -32,8 +33,8 @@ use crate::snapshot::types::{ServiceState, SnapshotInstance};
 use crate::system::contents;
 use crate::system::files::{
     absolutize_for_daemon, atomic_write_file, path_key, read_file_if_present, read_json_file,
-    service_settings_path, strip_extended_prefix, unique_child_stem, write_json_file,
-    write_staged_json_streaming, write_utf8_file,
+    service_settings_path, strip_extended_prefix, write_json_file, write_staged_json_streaming,
+    write_utf8_file,
 };
 use crate::system::listing::{ListedFiles, ListedOnce, Listing};
 use crate::system::watch::FileWatcher;
@@ -391,27 +392,38 @@ fn build_full_sourcemap_children<I: SourcemapInstance + Sync>(
     if !child_indices.iter().any(|&index| scripts_below[index]) {
         return build_plain_sourcemap_children(instances, children_by_parent, child_indices);
     }
-    let mut used_stem_keys = ahash::AHashSet::new();
-    let mut next_suffix_by_base = ahash::AHashMap::new();
-    let named_children = child_indices
-        .iter()
-        .map(|&index| {
-            let instance = &instances[index];
-            let fs_stem = unique_child_stem(
-                instance.name(),
-                instance.class_name(),
-                &mut used_stem_keys,
-                &mut next_suffix_by_base,
-            );
-            (index, fs_stem)
-        })
-        .collect::<Vec<_>>();
-    let build = |(index, fs_stem): &(usize, String)| {
-        let instance = &instances[*index];
+    let names = child_indices.iter().map(|&index| {
+        let instance = &instances[index];
+        (instance.name(), instance.class_name())
+    });
+    let sibling = |at: usize| {
+        let below = children_by_parent.get(child_indices[at]);
+        let below = below.map_or(&[][..], Vec::as_slice);
+        let instance = &instances[child_indices[at]];
+        let context = instance.properties().get(SOURCE_PATH_CONTEXT_PROPERTY);
+        Sibling {
+            class: instance.class_name(),
+            context: context
+                .and_then(run_context_name)
+                .map(|name| source_context(Some(name))),
+            has_children: !below.is_empty(),
+            holds_scripts: below.iter().any(|&index| scripts_below[index]),
+        }
+    };
+    let disk = Disk {
+        is_file: files.is_file,
+        is_dir: &|path| path.is_dir(),
+    };
+    let naming = || config::cached_script_naming(parent_dir);
+    let named = name_children(parent_dir, names, naming, sibling, disk);
+    let named_children = child_indices.iter().zip(named).collect::<Vec<_>>();
+    let build = |(index, named): &(&usize, Named)| {
+        let fs_stem = &named.stem;
+        let instance = &instances[**index];
         let child_indices = children_by_parent
-            .get(*index)
+            .get(**index)
             .map_or(&[][..], Vec::as_slice);
-        if !scripts_below[*index] {
+        if !scripts_below[**index] {
             return SourcemapNode {
                 name: instance.name().to_string(),
                 class_name: instance.class_name().to_string(),
@@ -425,6 +437,9 @@ fn build_full_sourcemap_children<I: SourcemapInstance + Sync>(
         }
         let by_row = (instance.settings_id()).and_then(|row| files.of_rows.get(row).cloned());
         let source_path = by_row.or_else(|| {
+            if let Some(file) = &named.file {
+                return Some(parent_dir.join(file)).filter(|path| (files.is_file)(path));
+            }
             existing_script_path(
                 parent_dir,
                 fs_stem,
@@ -943,7 +958,11 @@ fn rewrite_projected_sourcemap_paths(
     } else {
         let mut files = Vec::with_capacity(node.file_paths.len());
         for file_path in &node.file_paths {
-            let source = sources.source_of(Path::new(file_path))?;
+            let staged = Path::new(file_path);
+            let source = match projection.file_that_gave(staged) {
+                Some(file) => file.to_path_buf(),
+                None => sources.source_of(staged)?,
+            };
             // A script inside a model file has no file of its own.
             if !in_a_file || source.is_file() {
                 files.push(path_to_sourcemap_relative(&loaded.root, &source));
@@ -1436,7 +1455,7 @@ mod tests {
     use super::*;
     use crate::editor::paths::project_script_path;
     use crate::settings::bytecode::SETTINGS_BINARY_VERSION;
-    use crate::system::files::OnDrop;
+    use crate::system::files::{OnDrop, unique_child_stem};
     use crate::tests::support::{SimRng, run_seeds, temp_dir};
     use serde_json::json;
     use std::io::Write;

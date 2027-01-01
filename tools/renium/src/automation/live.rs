@@ -3142,6 +3142,22 @@ fn add_unread(
     }
 }
 
+/// Has the file at `path` count as sent where no instance is made of it, an
+/// `init` file that another one of its folder goes before.
+fn note_unread(
+    path: &Path,
+    current: FileStamp,
+    baseline: &mut PathMap<FileStamp>,
+    pending: &mut BTreeSet<PathBuf>,
+) -> bool {
+    let is_unread = crate::editor::twins::is_unread(path);
+    if is_unread {
+        baseline.insert(path.to_path_buf(), current);
+        pending.remove(path);
+    }
+    is_unread
+}
+
 fn record_accepted_stamp(
     root: &Path,
     path: &Path,
@@ -3203,6 +3219,11 @@ fn reconcile_published_changes(
         if !relevant(project, &path) {
             baseline.remove(&path);
             pending.remove(&path);
+            continue;
+        }
+        if let Some(current) = current.get(&path)
+            && note_unread(&path, *current, baseline, pending)
+        {
             continue;
         }
         let relative = path.strip_prefix(&project.root).unwrap_or(&path);
@@ -4466,6 +4487,12 @@ impl LiveLoop {
         add_unread(&push.captured, &mut accepted);
         for (path, expected) in accepted {
             let current = self.project.stamp(&path);
+            if let Ok(Some(current)) = &current
+                && note_unread(&path, *current, &mut self.baseline, &mut self.pending)
+            {
+                self.blocked.remove(&path);
+                continue;
+            }
             record_accepted_stamp(
                 &self.project.root,
                 &path,

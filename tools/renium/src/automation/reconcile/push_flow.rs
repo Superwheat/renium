@@ -254,6 +254,72 @@ fn named_push(
     }))
 }
 
+/// The folders without a file that the last push had and the project lost since.
+pub(super) fn lost_folders(context: &BoundContext, bridge: &BridgeServer) -> HashSet<PathBuf> {
+    let held = bridge.verified_full_pushes.lock_recover();
+    let runtime = context.runtime_id.as_ref();
+    let Some(held) = runtime.and_then(|runtime| held.get(runtime)) else {
+        return HashSet::new();
+    };
+    let is_folder = |entry: &SnapshotEntry| *entry == SnapshotEntry::Directory;
+    let entries = &held.project.entries;
+    (entries.iter())
+        .filter(|(path, entry)| {
+            is_folder(entry)
+                && entries
+                    .at_and_below(path)
+                    .all(|(_, entry)| is_folder(entry))
+                && !matches!(held.left.files.get(*path), Some(None))
+                && !Path::new(&context.root).join(path).exists()
+        })
+        .map(|(path, _)| path.clone())
+        .collect()
+}
+
+/// Whether the last push left the folders that came and went in Studio since,
+/// where that is held: no file tells which side an empty one is new to.
+struct HadFolders(Option<HashMap<PathBuf, bool>>);
+
+impl HadFolders {
+    /// `moved` has what Studio held before wherever it changed.
+    fn before(moved: Option<&HeldEntries>) -> Self {
+        let was_there = |was: &Option<SnapshotEntry>| match was {
+            None => Some(false),
+            Some(SnapshotEntry::Directory) => Some(true),
+            Some(_) => None,
+        };
+        Self(moved.map(|moved| {
+            let folders = moved.iter();
+            folders
+                .filter_map(|(path, was)| Some((path.clone(), was_there(was)?)))
+                .collect()
+        }))
+    }
+
+    /// Those of the empty `folders` one side has that a push sends, which are all
+    /// where it `keeps` nothing of Studio's own, and those that both had then.
+    fn sent(
+        &self,
+        mut folders: Vec<PathBuf>,
+        keeps: bool,
+        (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
+        left: &LeftAlone,
+    ) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let had = |path: &&PathBuf| {
+            let before = self.0.as_ref().is_some_and(|moved| {
+                let before = moved.get(*path).copied();
+                before.unwrap_or_else(|| studio.entries.contains_key(*path))
+            });
+            before && !matches!(left.files.get(*path), Some(None))
+        };
+        let had = folders.iter().filter(had).cloned().collect::<Vec<_>>();
+        if keeps {
+            folders.retain(|path| project.entries.contains_key(path) != had.contains(path));
+        }
+        (folders, had)
+    }
+}
+
 /// A full push whose files match the last verified one answers "unchanged"
 /// when Studio still carries that push's proof; otherwise the candidate is
 /// handed on so the new push can continue its native observers.
@@ -3008,6 +3074,7 @@ fn push_compared_project(
     let is_synced = |path: &Path, entry: Option<&SnapshotEntry>| {
         super::file_edits::held_at_last_sync(&last, path, entry)
     };
+    let had_folders = HadFolders::before(moved.as_ref());
     let left = (left.filter(|_| left_counts).zip(moved))
         .map(|(left, moved)| left.since(&moved, &mut studio, captured, is_synced))
         .transpose()?
@@ -3073,6 +3140,8 @@ fn push_compared_project(
         .collect::<HashSet<_>>();
     prepared_settings.retain(|path, _| !externally_managed_only.contains(path));
     let folders = empty_folders_apart(&root, &differences, (&project, &studio))?;
+    let (folders, had) =
+        had_folders.sent(folders, keeps_studio_changes, (&project, &studio), &left);
     let differences = differences
         .into_iter()
         .filter(|path| bulk_patches.contains_key(path) || !externally_managed_only.contains(path))
@@ -3115,7 +3184,7 @@ fn push_compared_project(
             [&project, &compared, &studio, &aligned],
             &differences,
             &mut prepared_settings,
-            (!keeps_studio_changes, lost, &left, &told),
+            (!keeps_studio_changes, lost, &left, &told, &had),
             &push_args,
         )
     });
@@ -5779,6 +5848,10 @@ pub(crate) fn import_studio_services_into_stage(
         false,
         crate::snapshot::export::ExportPurpose::Readback,
     )?;
+    for service in services {
+        let staged = stage.import_project_root.join(&stage.import_src_dir);
+        config::lent::name_scripts_of_rows(&staged.join(service), Default::default());
+    }
     let regenerate_sourcemap = generate_sourcemap && stage.capture_sourcemap_needs_regeneration();
     stage.finish_projection(regenerate_sourcemap)?;
     Ok(stage)

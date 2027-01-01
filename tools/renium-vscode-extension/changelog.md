@@ -14,6 +14,7 @@
 
 ### Improvements
 
+- **Files that share a name work in a Rojo project.** `Shop.luau` beside the folder `Shop`, beside `Shop.client.luau` or beside `Shop.json` is an instance of its own, as Rojo builds it, with Live Sync, `rbx ps`, `rbx pl` and in the sourcemap. Before, such files stopped the push or one took the place of the other.
 - **Renium knows all of today's Studio, and stays up to date by itself.** Pushes, pulls, builds, `rbx ba`, `rbx ck` and `rbx test --offline` know the classes, properties, methods and enums of Studio 0.751, among them 48 new classes and 277 new properties. When a newer Studio comes out, Renium fetches what that one added within the hour, or at once where a file names something it does not know. A number in a property it did not know was left out of built places before. The Properties view and the list of objects to insert are renewed too.
 - **Headless Studio is called Rodium now.** `--headless` opens it under the new name and under the old one, so an installed one goes on working, and the settings stay as they are. It lives at [github.com/Superwheat/rodium](https://github.com/Superwheat/rodium).
 - **Methods that only Roblox's own scripts may call fail in `rbx test --offline` as in a game.** `EditableImage:DrawTriangle()` answers `lacking capability RobloxScript` there now.
@@ -37,9 +38,21 @@
 
 ### Fixes
 
+- **Folder of a module deleted from the files:** `rbx ps` takes it out of Studio as a whole. It left an empty Folder there.
+- **Rojo project that maps a whole service:** `rbx ps` takes out of Studio what a deleted `.model.json` or `.meta.json` file gave it. It said that Studio had changed it, and left it there.
+- **Deleted script in a Rojo project:** after `rbx ps`, its attributes and other values leave the `instances` files too. A new data file of the same name later took them over, and Studio refused the push with "Could not identify the previous instance".
+- **Empty folder in a Rojo project:** `rbx ps` makes it in Studio when it is new and takes it out when you delete it. It answered "unchanged" for both.
+- **File saved together with a new folder beside it:** Live Sync sends it too. It could miss a `.txt`, `.csv` or other data file of the same moment until the next edit.
+- **New script after a data file was deleted:** Live Sync sends it in a project that maps whole services too. It sent no new scripts there until it started again.
+- **Script file with a new ending:** where the script has attributes or other values of its own, `rbx build` and `rbx tr` now go by the file at once when `Shop.server.luau` becomes `Shop.client.luau` or `Shop.luau`. It stayed a server script there.
+- **Folder with a `default.project.json` of its own beside a script or data file of its name:** both are in the build and in Studio now, as with Rojo. The whole service failed to build.
+- **Attributes on such a folder, or on a folder that gets an `init` file later:** it is the module its files make it in every build. After `rbx tr`, the next `rbx build` wrote a plain Folder, so `require` failed. A name such as `Client` that the project gives a folder `client` no longer turns into `client` either.
+- **New `Shop.lua` beside `Shop.luau`:** `Shop.luau` keeps its attributes. They went to the new file.
 - `rbx play -s` and `rbx test` no longer give up on a start while the computer is overloaded and Studio still loads the test. They wait up to 4 minutes then, instead of 60 to 90 seconds.
 - **A Studio without a window title no longer blocks other projects.** While one was open, for example Roblox's own Studio without a window, every `rbx` command in every other project with a local place failed with "Could not read Studio's window name". Such a Studio now only counts where it can have the project's place open.
 - `rbx status` no longer advises `rbx setup` for a place that is just opening without a window while Studio has another project open.
+- `rbx pl` now brings a property that plugins cannot read, such as `Workspace.PhysicsSteppingMethod` or `FluidForces`, into the files after `rbx prop` has set it. The files kept the old value until the place was opened again.
+- `rbx prop` sets `Lighting.LightingStyle`, `Workspace.ModelStreamingBehavior` and similar properties, also by the name of their value alone (`-j '"Realistic"'`). It answered "Invalid native root writes".
 - When a folder with an `init` file was deleted or moved away as a whole, an empty Folder of its name stayed in Studio. It goes with its scripts now, unless it holds something in Studio that is in no file.
 - **Folder with only an `init` file moved into another folder:** Live Sync moved the file on into a new folder of the same name again and again (`Kept/Shop/Shop/Shop/init.luau`) and Studio never got the move. The file stays where you put it now, and Studio follows.
 - When Renium was killed in the middle of a push, `rbx lon` and each push failed for two minutes with "Another editor transaction is already active". The next command now takes that push back at once.

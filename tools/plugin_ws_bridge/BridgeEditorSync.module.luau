@@ -1259,11 +1259,8 @@ local function resolveInstance(
 		end
 	end
 	if type(pathSegments) == "table" and ctx.resolveStagedPath ~= nil then
-		local staged = matchingChangeInstance(
-			ctx.resolveStagedPath(pathSegments, change.pathOrdinals, ctx.resolveChildIndex),
-			change,
-			allowClassMismatch
-		)
+		local staged, isLive = ctx.resolveStagedPath(pathSegments, change.pathOrdinals, ctx.resolveChildIndex)
+		staged = if isLive then nil else matchingChangeInstance(staged, change, allowClassMismatch)
 		if staged ~= nil then
 			return staged
 		end
@@ -1613,8 +1610,8 @@ local function decodeRefValue(raw: { [string]: any }, ctx: { [string]: any }?, s
 		then tostring(raw.pathSegments[1])
 		else serviceName
 	if ctx ~= nil and ctx.resolveStagedPath ~= nil and hasPath then
-		local staged = ctx.resolveStagedPath(raw.pathSegments, raw.pathOrdinals, ctx.resolveChildIndex)
-		if staged ~= nil then
+		local staged, isLive = ctx.resolveStagedPath(raw.pathSegments, raw.pathOrdinals, ctx.resolveChildIndex)
+		if staged ~= nil and not isLive then
 			return staged
 		end
 	end
@@ -2199,7 +2196,12 @@ local function resolveEntryInstance(
 			`Could not uniquely identify {table.concat(entry.pathSegments, ".")} ({if #candidates > BridgeCandidateMatch.MOST_CANDIDATES then `over {BridgeCandidateMatch.MOST_CANDIDATES}` else #candidates} unmatched siblings: {table.concat(details, "; ")}); reconcile before retrying`
 		)
 	end
-	if chosen == nil and instanceAtPath() ~= nil and not classCompatible(instanceAtPath()) then
+	if
+		chosen == nil
+		and instanceAtPath() ~= nil
+		and not claimedInstances[instanceAtPath()]
+		and not classCompatible(instanceAtPath())
+	then
 		error(`Ambiguous class replacement at {entry.key}; reconcile before replacing it`)
 	end
 	return chosen
@@ -2982,6 +2984,15 @@ local function sortedInstanceEntries(
 	end
 
 	table.sort(entries, entryApplyOrder)
+	local holders = {}
+	for _, entry in entries do
+		if entry.parentSettingsId ~= nil then
+			holders[entry.parentSettingsId] = true
+		end
+	end
+	for _, entry in entries do
+		entry.isHolder = entry.settingsId ~= nil and holders[entry.settingsId] == true
+	end
 	return entries
 end
 
@@ -2999,6 +3010,11 @@ local function syncDesiredEntry(
 		instance = resolveEntryInstance(entry, serviceName, ctx, resolvedEntries, claimedInstances)
 	end
 	if entry.anchorOnly and instance == nil then
+		if entry.ambiguousSiblings and not entry.isHolder then
+			-- It was to tell its namesakes apart, which Studio does without.
+			stats.noops += 1
+			return nil
+		end
 		local missing = table.concat(entry.pathSegments, ".")
 		error(`Studio does not have {missing}, which holds what this push sends; "rbx ps" sends both`, 0)
 	end
@@ -3368,6 +3384,17 @@ local function applyInstanceUpserts(
 	ctx.matchCandidateBuckets = {}
 	local createMissing = liveHydrateEnabled(ctx)
 	local verified = 0
+	-- One of several namesakes that Studio knows by its identity is no other
+	-- entry's, wherever it stands among them.
+	for _, entry in entries do
+		if entry.ambiguousSiblings then
+			local known = matchedEntryInstance(entry, serviceName, ctx)
+			if known ~= nil and known.ClassName == entry.className and not claimedInstances[known] then
+				resolvedEntries[entry.key] = known
+				rememberEntryResolution(entry, serviceName, known, claimedInstances, ctx)
+			end
+		end
+	end
 	-- A replaced instance goes behind its siblings, which gives its namesakes
 	-- other numbers, so every entry is found before the first is replaced.
 	local replaces = false
@@ -3376,7 +3403,7 @@ local function applyInstanceUpserts(
 	end
 	TransactionState.eachResolving(entries, ctx, function(entry)
 		local moved = #entry.previousPathSegments > 0
-		if not moved and not replaces then
+		if not moved and not replaces or resolvedEntries[entry.key] ~= nil then
 			return
 		end
 		local instance = resolveEntryInstance(entry, serviceName, ctx, resolvedEntries, claimedInstances)
@@ -3675,6 +3702,9 @@ local function queueNativeRootWrite(instance, propertyName, rawValue, change, ct
 		value = decoded
 	end
 	local okRead, current = readProperty(instance, propertyName)
+	if typeof(current) == "EnumItem" and type(value) == "string" then
+		value = current.EnumType:FromName(value) -- so that its event is known as this write's
+	end
 	-- What plugins cannot read is in an instance that was loaded with it. The
 	-- host reads it back.
 	local held = if okRead
@@ -3717,7 +3747,7 @@ local function queueNativeRootWrite(instance, propertyName, rawValue, change, ct
 	stats.nativeRootWrites = stats.nativeRootWrites or {}
 	table.insert(stats.nativeRootWrites, {
 		index = index, className = instance.ClassName, pathSegments = change.pathSegments,
-		pathOrdinals = change.pathOrdinals, name = propertyName, value = rawValue,
+		pathOrdinals = change.pathOrdinals or table.create(#change.pathSegments, 1), name = propertyName, value = rawValue,
 	})
 	markLiveMutation(ctx, instance)
 	stats.propertyUpdated += 1
@@ -7997,9 +8027,27 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				end
 			end
 			local stagedService = transaction ~= nil and transaction.nativeImportServices[serviceName]
-			local instance = if transaction ~= nil and transaction.resolveStagedPath ~= nil
-				then transaction.resolveStagedPath(selector.pathSegments, selector.pathOrdinals)
-				else nil
+			local instance, isLive = nil, true
+			if transaction ~= nil and transaction.resolveStagedPath ~= nil then
+				instance, isLive = transaction.resolveStagedPath(selector.pathSegments, selector.pathOrdinals)
+			end
+			-- A new script can stand behind older ones of its name until the commit.
+			if transaction ~= nil and selector.settingsId ~= nil and (instance == nil or isLive) and not stagedService then
+				local known = matchedSettingsInstance(
+					serviceName,
+					selector.settingsId,
+					ctx,
+					selector.pathSegments,
+					selector.pathOrdinals
+				)
+				if
+					known ~= nil
+					and instanceMatchesExpectedName(known, selector.pathSegments)
+					and known:IsDescendantOf(game:GetService(serviceName))
+				then
+					instance = known
+				end
+			end
 			if instance == nil and not stagedService then
 				instance = resolvePathSegments(selector.pathSegments, nil, selector.pathOrdinals)
 			end

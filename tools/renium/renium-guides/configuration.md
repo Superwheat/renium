@@ -50,7 +50,7 @@ Without a mapping, folders in `src/` are named like services (`sourceRoot` names
 ```
 
 - `.server.luau`, `.client.luau` and `.luau` choose the script class. All other instances stay in `instances/<Service>.renium`.
-- Scripts and folders of one name are numbered: `Main.luau`, `Main_2.luau`, `Main_3.luau`. When one goes, the next sync gives those after it new numbers, so list the folder again before you edit them. A name that would be another script's file gets a number too, so a ModuleScript named `Shop.server` is `Shop.server_2.luau`.
+- Scripts and folders of one name are numbered: `Main.luau`, `Main_2.luau`, `Main_3.luau`. In a project with `default.project.json` only those that would have the same file are. When one goes, the next sync gives those after it new numbers, so list the folder again before you edit them. A name that would be another script's file gets a number too, so a ModuleScript named `Shop.server` is `Shop.server_2.luau`.
 - Commands name a mapped instance by its path in the place (`ReplicatedStorage.Shared`), not by its folder.
 - Map a folder to another place, or no longer, while Live Sync is on, and Studio follows. With Live Sync off, rename or delete the instance in Studio too: `lon`, `ps` and `pl` stop while Studio has it where nothing maps it any more.
 - Renamed or deleted in Studio alone, a mapped folder stays as the files have it, and what you change in it waits: rename it in the project file too, or put it back with `rbx ps FOLDER --replace-studio`.
@@ -86,7 +86,7 @@ Without a mapping, folders in `src/` are named like services (`sourceRoot` names
 
 Values take the forms of `rbx bs -p` ([data](data.md)). These files and the `tree` win over the stores: `bs` and `ba` refuse to change what they define and name the file to edit. A pull writes Studio's changes into them. A value or file you delete leaves Studio with the next push.
 
-A `.meta.json` goes by the name of its instance, and by the first where several have it. `rbx rn`, `mv`, `cp` and `rm` take it along; when you rename a script by hand, rename its `.meta.json` too.
+A `.meta.json` goes by the name of its instance, and by the first where several have it. In a project with `default.project.json` it goes by the files of its name, all of them, as in Rojo. `rbx rn`, `mv`, `cp` and `rm` take it along; when you rename a script by hand, rename its `.meta.json` too.
 
 ## Settings
 

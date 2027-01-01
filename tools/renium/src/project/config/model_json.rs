@@ -106,7 +106,7 @@ pub(super) fn stage_model_json(stage: &Path, target: &[String], source: &Path) -
                 .context("Model JSON instances must be an array")?,
         ),
         None => {
-            hierarchical_instances = flatten_rojo_model_json(object, target)?;
+            hierarchical_instances = flatten_rojo_model_json(object, &super::names_of(target))?;
             tell_apart_from(&document, target_index, &mut hierarchical_instances);
             let root_id = hierarchical_instances
                 .first()
