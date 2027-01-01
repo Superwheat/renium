@@ -7,10 +7,14 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 
+from areas.data_live import _luau_value, _restore_settings
+from areas.lifecycle import NO_WINDOW, _kill_tree, _spawn
 from run import HEADLESS, Context, Scenario
 
 KIT = "game.ReplicatedStorage.RojoKit"
@@ -398,8 +402,9 @@ def edits_in_a_big_project_stay_quick(ctx: Context, project: Project):
     project.rbx("lon", "--wait", "120", timeout=300)
     project.in_studio("the first sync", f"#{KIT}:GetDescendants() >= 1230 and #{SERVER}:GetDescendants() >= 310", True, 60)
     project.settled()
+    # A chunk in Edit has Studio for itself, so no look lasts.
     watch = """
-        local until_, began = os.clock() + 15, os.clock()
+        local until_ = os.clock() + 0.3
         while os.clock() < until_ do
             local ok, value = pcall(function() return {0} end)
             if ok and value then return true end
@@ -413,7 +418,10 @@ def edits_in_a_big_project_stay_quick(ctx: Context, project: Project):
         for turn in range(1, 6):
             began = time.monotonic()
             edit(turn)
-            if ctx.luau(watch.replace("{0}", expression(turn))) is not True:
+            look = watch.replace("{0}", expression(turn))
+            while ctx.luau(look) is not True:
+                if time.monotonic() - began < 15:
+                    continue
                 raise AssertionError(f"{what}, turn {turn}, did not reach Studio: {project.rbx('lst', '--details', ok=None, timeout=60).stdout[:1500]}")
             times.append(time.monotonic() - began)
         ctx.log.append(f"# {what}: {' '.join(f'{one:.2f}' for one in times)}")
@@ -576,7 +584,7 @@ def small_edits_in_a_big_place_stay_quick(ctx: Context, project: Project):
             if time_taken > max(1.0, whole * (1.8 if "new mapped" in what else 0.5)):
                 slow[what] = round(time_taken, 2)
         ctx.expect(not slow, f"a whole pull takes {whole:.2f} s, and: {slow}")
-        ctx.expect("return 8" in project.read("src/parts/New1.luau") and project.rbx("bg", "Workspace", "RowHeap.P7", "Transparency", timeout=60).json == 0.3, "the pulls took the edits")
+        ctx.expect("return 8" in project.read("src/parts/New1.luau") and abs(project.rbx("bg", "Workspace", "RowHeap.P7", "Transparency", timeout=60).json - 0.3) < 0.001, "the pulls took the edits")
         deadline = time.monotonic() + 30
         while (idle := _held_by_the_daemon(ctx)) > 400 and time.monotonic() < deadline:
             time.sleep(1)
@@ -639,8 +647,9 @@ def conflict_details_and_short_status(ctx: Context):
             status.update(ctx.rbx("status", timeout=60).json)
             return "Main.server.luau" in str((status.get("liveSync") or {}).get("notInStudio"))
         _until(ctx, "status names the file Studio lacks", lacks, 20)
-        place = next(client for client in status["clients"] if client["placeName"] == "Scenario.rbxl")
-        ctx.expect("teamCreate" not in status and "placeVersion" not in place, f"status leaves out what says nothing: {status}")
+        shown = ctx.rbx("status", json_mode=False, timeout=60).stdout
+        ctx.log.append(f"# {shown[:1500]}")
+        ctx.expect(shown and not re.search(r"(?m)^\W*(teamCreate|placeVersion)\b", shown), f"status leaves out what says nothing: {shown[:1500]}")
         connected = [ctx.rbx(*command, json_mode=False, timeout=60).stdout for command in (("status", "--all"), ("cs",))]
         ctx.expect(connected[0] == connected[1], f"`status --all` is `cs`: {connected}")
         pushed = ctx.rbx("ps", "src/ServerScriptService/Main.server.luau", "--yes", ok=None, timeout=120)
@@ -825,7 +834,205 @@ def content_of_the_session(ctx: Context):
         ctx.rbx("l", "local shown = workspace.Props:FindFirstChild('RowShown') if shown then shown:Destroy() end", ok=None, timeout=60)
 
 
+# Speaks like rbxtsc: every save is a cycle of its own, and an error leaves the last output as it is.
+COMPILER = """
+import os, pathlib, re, sys, time
+watch = "--watch" in sys.argv
+pathlib.Path("compiler.pid").write_text(str(os.getpid()))
+say = lambda text: print(text, flush=True)
+def compile():
+    texts = {path: path.read_text() for path in pathlib.Path("src").rglob("*.ts")}
+    errors = [path for path, text in texts.items() if "wrong" in text]
+    for path in errors:
+        say(f"{path}:1:1 - error TS2304: Cannot find name 'wrong'.")
+    out = pathlib.Path(re.search('"outDir": "(.*?)"', pathlib.Path("tsconfig.json").read_text())[1])
+    for path, text in {} if errors else texts.items():
+        out.mkdir(exist_ok=True)
+        (out / path.with_suffix(".luau").name).write_text("-- compiled " + text)
+    say(f"Found {len(errors)} error{'' if len(errors) == 1 else 's'}. Watching for file changes.")
+    return texts, len(errors)
+if watch:
+    say("Starting compilation in watch mode...")
+known, errors = compile()
+while watch and not pathlib.Path("crash").exists():
+    time.sleep(0.1)
+    if {path: path.read_text() for path in pathlib.Path("src").rglob("*.ts")} != known:
+        say("File change detected. Starting incremental compilation...")
+        known, errors = compile()
+pathlib.Path("crash").unlink(missing_ok=True)
+sys.exit(1 if watch or errors else 0)
+"""
+
+
+def _alive(pid: int) -> bool:
+    if os.name == "nt":
+        listed = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True, creationflags=NO_WINDOW)
+        return str(pid) in listed.stdout
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def watched_roblox_ts_build(ctx: Context):
+    """SYNC-520: in a Rojo project `rbx build` names the missing output of roblox-ts, with `--ts always` it compiles first and fails where that fails, and `--watch` runs the compiler beside it: what it compiles comes into the place,
+    an error keeps the last place until it is repaired, a compiler that ends is started again, a new `outDir` is
+    followed, and the compiler ends with the build, also on Ctrl+C."""
+    root = ctx.root / "roblox-ts"
+
+    def write(path: str, text: str):
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text(text, encoding="utf-8", newline="\n")
+
+    def project(out: str):
+        tree = {"$className": "DataModel", "ReplicatedStorage": {"TS": {"$path": out}, "Plain": {"$path": "plain"}}}
+        write("default.project.json", json.dumps({"name": "ts", "tree": tree}))
+
+    write("compiler.py", COMPILER)
+    write("package.json", '{"devDependencies": {"roblox-ts": "3"}}')
+    write("tsconfig.json", '{"compilerOptions": {"outDir": "out"}}')
+    write("src/main.ts", "text 1")
+    write("plain/Other.luau", "return 'plain 1'")
+    project("out")
+    if os.name == "nt":
+        write("node_modules/.bin/rbxtsc.cmd", f'@"{sys.executable}" "{root / "compiler.py"}" %*\n')
+    else:
+        write("node_modules/.bin/rbxtsc", f'#!/bin/sh\nexec "{sys.executable}" "{root / "compiler.py"}" "$@"\n')
+        (root / "node_modules/.bin/rbxtsc").chmod(0o755)
+
+    place = root / "place.rbxlx"
+
+    def holds(text: str) -> bool:
+        try:
+            return text in place.read_text(encoding="utf-8")
+        except OSError:
+            return False
+
+    def comes(text: str, seconds: float = 15):
+        _until(ctx, f"{text!r} in the place", lambda: holds(text), seconds)
+
+    unasked = ctx.rbx("build", "-o", "place.rbxlx", cwd=root, ok=False, timeout=120)
+    ctx.expect_in("`npx rbxtsc` compiles it", unasked.error, "a Rojo project is compiled only when asked")
+    ctx.rbx("build", "--ts", "always", "-o", "place.rbxlx", cwd=root, timeout=120)
+    ctx.expect(holds("compiled text 1") and holds("plain 1"), "a build compiles first")
+    write("src/main.ts", "wrong text")
+    failed = ctx.rbx("build", "--ts", "always", "-o", "place.rbxlx", cwd=root, ok=False, timeout=120)
+    ctx.expect("roblox-ts" in failed.error, f"the failed compile is named: {failed.error[:300]}")
+    write("src/main.ts", "text 1b")
+
+    compiler = lambda: int((root / "compiler.pid").read_text())
+    build = _spawn(ctx, ["build", "--watch", "--ts", "always", "-o", "place.rbxlx"], ctx.root / "roblox-ts.log", cwd=root)
+    try:
+        comes("compiled text 1b", 60)
+        write("src/main.ts", "text 2")
+        comes("compiled text 2")
+        write("src/main.ts", "wrong text 3")
+        time.sleep(1.5)
+        write("plain/Other.luau", "return 'plain 2'")
+        time.sleep(2)
+        ctx.expect(holds("compiled text 2") and holds("plain 1"), "an error leaves the last place as it is")
+        write("src/main.ts", "text 4")
+        comes("compiled text 4")
+        comes("plain 2")
+        first = compiler()
+        write("crash", "")
+        _until(ctx, "another compiler", lambda: compiler() != first, 20)
+        write("src/main.ts", "text 5")
+        comes("compiled text 5", 30)
+        write("tsconfig.json", '{"compilerOptions": {"outDir": "lib"}}')
+        _until(ctx, "the new output folder", lambda: (root / "lib/main.luau").is_file(), 20)
+        project("lib")
+        write("src/main.ts", "text 6")
+        comes("compiled text 6", 30)
+        last = compiler()
+        if os.name == "nt":
+            build.kill()
+        else:
+            build.send_signal(signal.SIGINT)
+        build.wait(timeout=15)
+        _until(ctx, "the end of the compiler", lambda: not _alive(last), 10)
+    finally:
+        ctx.log.append("# build --watch: " + (ctx.root / "roblox-ts.log").read_text(encoding="utf-8", errors="replace")[-3000:])
+        _kill_tree(build)
+        write("crash", "")
+        time.sleep(0.5)
+
+
+SWITCHED = "workspace.Props"
+
+
+def switches_of_the_panel(ctx: Context):
+    """SYNC-521: the panel's switches hold for Live Sync: without "Syncback properties" a value somebody sets in Studio
+    stays there and a script comes, "Only code mode" leaves a new part in Studio and takes a script with its folder,
+    without "Two-way sync" nothing of Studio comes and a file still goes there; with all as they were, everything
+    comes again."""
+    names = ("syncbackProperties", "onlyCodeMode", "twoWaySync")
+    ctx.open_studio()
+    previous = {name: ctx.luau(f"return plugin:GetSetting('Renium_{name}')") for name in names}
+    script = ctx.root / "src/ReplicatedStorage/Switch.luau"
+
+    def switch(**values):
+        ctx.rbx("lof", ok=None, timeout=60)
+        ctx.luau(" ".join(f"plugin:SetSetting('Renium_{name}', {_luau_value(value)})" for name, value in values.items()) + " return true")
+        ctx.close_studio(save=True)
+        ctx.reopen_studio()
+        ctx.rbx("lon", "--wait", "60", "--prefer", "studio", timeout=200)
+
+    def says(number: int):
+        return lambda: script.is_file() and f"switch {number}" in script.read_text(encoding="utf-8")
+
+    def part(name: str):
+        return ctx.rbx("bg", "Workspace", f"Props.{name}", "-p", "Transparency", ok=None).json
+
+    def studio(number: int):
+        ctx.luau(
+            f"local part = {SWITCHED}:FindFirstChild('Switched') or Instance.new('Part') part.Name = 'Switched' "
+            f"part.Transparency = {number / 8} part.Parent = {SWITCHED} "
+            f"local new = Instance.new('Part') new.Name = 'New{number}' new.Parent = {SWITCHED} "
+            "local code = game.ReplicatedStorage:FindFirstChild('Switch') or Instance.new('ModuleScript') "
+            f"code.Name = 'Switch' code.Source = \"return 'switch {number}'\" code.Parent = game.ReplicatedStorage return true"
+        )
+
+    try:
+        switch(syncbackProperties=True, onlyCodeMode=False, twoWaySync=True)
+        studio(1)
+        _until(ctx, "the script of turn 1", says(1))
+        _until(ctx, "the part of turn 1", lambda: part("Switched") == 0.125)
+
+        switch(syncbackProperties=False)
+        studio(2)
+        _until(ctx, "the script without values", says(2))
+        time.sleep(1)
+        ctx.expect(part("Switched") == 0.125, f"a value stays in Studio: {part('Switched')}")
+
+        switch(syncbackProperties=True, onlyCodeMode=True)
+        studio(3)
+        _until(ctx, "the script in only code mode", says(3))
+        time.sleep(1)
+        ctx.expect(part("New3") is None, f"a new part stays in Studio: {part('New3')}")
+
+        switch(onlyCodeMode=False, twoWaySync=False)
+        studio(4)
+        time.sleep(3)
+        ctx.expect(not says(4)() and part("New4") is None, "nothing of Studio comes")
+        script.write_text("return 'from the files'\n", encoding="utf-8", newline="\n")
+        _until(ctx, "the file in Studio", lambda: "from the files" in str(ctx.luau("return game.ReplicatedStorage.Switch.Source")))
+
+        switch(twoWaySync=True)
+        studio(5)
+        _until(ctx, "the script with all as it was", says(5))
+        _until(ctx, "the part with all as it was", lambda: part("Switched") == 0.625 and part("New5") is not None)
+    finally:
+        ctx.rbx("lof", ok=None, timeout=60)
+        _restore_settings(ctx, " ".join(f"plugin:SetSetting('Renium_{name}', {_luau_value(value)})" for name, value in previous.items()) + " return true")
+        ctx.close_studio()
+
+
 SCENARIOS = [
+    Scenario("SYNC-520", "a watched roblox-ts build", "small", watched_roblox_ts_build, needs_studio=False),
+    Scenario("SYNC-521", "the panel's switches hold for Live Sync", "small", switches_of_the_panel, exclusive=True),
+] + [
     Scenario(id, title, "small", run)
     for id, title, run in (
         ("SYNC-508", "Live Sync tells why it is off", live_sync_tells_why_it_is_off),

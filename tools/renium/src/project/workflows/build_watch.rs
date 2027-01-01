@@ -99,6 +99,9 @@ pub(super) fn roblox_ts_command(
 
 struct RobloxTsWatch {
     child: Child,
+    /// Ends the compiler with this process, however that ends.
+    #[cfg(windows)]
+    job: Option<crate::app::mcp::CommandJob>,
     output_threads: Vec<thread::JoinHandle<()>>,
     output: mpsc::Receiver<String>,
     output_dropped: Arc<AtomicBool>,
@@ -157,6 +160,38 @@ fn roblox_ts_error_line(line: &str) -> bool {
 }
 
 #[cfg(unix)]
+static WATCHED_GROUP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// The compiler has a process group of its own, so Ctrl+C reaches only this process.
+#[cfg(unix)]
+extern "C" fn end_watched_group(signal: libc::c_int) {
+    let group = WATCHED_GROUP.load(Ordering::Relaxed);
+    // SAFETY: all three calls are allowed in a signal handler.
+    unsafe {
+        if group > 0 {
+            libc::kill(-group, libc::SIGTERM);
+        }
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+}
+
+#[cfg(unix)]
+fn end_with_this_process(child: &Child) {
+    WATCHED_GROUP.store(child.id() as i32, Ordering::Relaxed);
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        let handler = end_watched_group as extern "C" fn(libc::c_int);
+        // SAFETY: the handler only makes calls allowed in one.
+        unsafe {
+            // nohup ignores SIGHUP, and that stays so.
+            if libc::signal(signal, handler as libc::sighandler_t) == libc::SIG_IGN {
+                libc::signal(signal, libc::SIG_IGN);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
 fn configure_watched_process(command: &mut Command) {
     use std::os::unix::process::CommandExt;
 
@@ -181,6 +216,7 @@ fn configure_watched_process(command: &mut Command) {
 #[cfg(unix)]
 fn terminate_watched_process(child: &mut Child) {
     let pid = child.id() as i32;
+    WATCHED_GROUP.store(0, Ordering::Relaxed);
     unsafe {
         libc::kill(-pid, libc::SIGTERM);
     }
@@ -235,6 +271,14 @@ impl RobloxTsWatch {
             .stderr(Stdio::piped());
         configure_watched_process(&mut command);
         let mut child = command.spawn().context("Failed to start roblox-ts watch")?;
+        #[cfg(unix)]
+        end_with_this_process(&child);
+        #[cfg(windows)]
+        let job = crate::app::mcp::CommandJob::whole().ok();
+        #[cfg(windows)]
+        if let Some(job) = &job {
+            job.adopt(&child);
+        }
         let (sender, output) = mpsc::sync_channel(1_024);
         let output_dropped = Arc::new(AtomicBool::new(false));
         let mut output_threads = Vec::new();
@@ -254,6 +298,8 @@ impl RobloxTsWatch {
         }
         Ok(Some(Self {
             child,
+            #[cfg(windows)]
+            job,
             output_threads,
             output,
             output_dropped,
@@ -641,6 +687,8 @@ fn build_after_roblox_ts(loaded: &LoadedProject, args: &BuildArgs, output: &Path
 impl Drop for RobloxTsWatch {
     fn drop(&mut self) {
         terminate_watched_process(&mut self.child);
+        #[cfg(windows)]
+        drop(self.job.take());
         for handle in self.output_threads.drain(..) {
             let _ = handle.join();
         }

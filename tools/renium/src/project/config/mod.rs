@@ -8071,6 +8071,113 @@ mod tests {
         Ok(())
     }
 
+    /// A build of adapters that fails leaves every file as it was, and one
+    /// that is gone takes its module along unless somebody wrote in it.
+    #[test]
+    fn a_failed_adapter_build_changes_nothing_and_a_removed_one_goes() -> Result<()> {
+        let root = crate::tests::support::temp_dir("adapter-rollback");
+        fs::create_dir_all(root.join("src/ReplicatedStorage"))?;
+        let build = |names: &[&str], check: bool| {
+            let adapters = (names.iter())
+                .map(|name| {
+                    json!({
+                        "source": format!("{name}.json"),
+                        "target": format!("ReplicatedStorage.{name}"),
+                        "format": "json", "generated": true,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let project = json!({"schemaVersion": 1, "adapters": adapters});
+            fs::write(root.join("renium.project.jsonc"), project.to_string())?;
+            build_adapters(&load_project(None, Some(&root))?, check)
+        };
+        let files = || {
+            ["A", "B", "C"].map(|name| {
+                let module = format!("src/ReplicatedStorage/{name}.luau");
+                fs::read_to_string(root.join(module)).ok()
+            })
+        };
+        let baseline = || fs::read(root.join(".renium/adapter-baseline.json")).ok();
+        for name in ["A", "B", "C"] {
+            fs::write(root.join(name).with_extension("json"), r#"{"k": 1}"#)?;
+        }
+        build(&["A", "B", "C"], false)?;
+        let (built, known) = (files(), baseline());
+        assert!(built.iter().flatten().count() == 3 && known.is_some());
+
+        fs::write(root.join("A.json"), r#"{"k": 2}"#)?;
+        fs::write(root.join("B.json"), "{")?;
+        let failed = format!("{:#}", build(&["A", "B"], false).unwrap_err());
+        assert!(failed.contains("B.json"), "{failed}");
+        assert_eq!((files(), baseline()), (built, known));
+
+        fs::write(root.join("src/ReplicatedStorage/B.luau"), "return 'mine'")?;
+        let stale = format!("{:#}", build(&["A"], true).unwrap_err());
+        assert!(
+            stale.contains("C.luau") && !stale.contains("B.luau"),
+            "{stale}"
+        );
+        build(&["A"], false)?;
+        let [a, b, c] = files();
+        assert!(a.is_some_and(|text| text.contains('2')));
+        assert_eq!((b.as_deref(), c), (Some("return 'mine'"), None));
+        Ok(())
+    }
+
+    /// An edit in Studio goes into the mapped file its script came from. What
+    /// is new there comes in none below an overlay, and in none where the
+    /// project ignores what it does not know.
+    #[test]
+    fn overlays_and_unknown_instances_keep_to_their_files() -> Result<()> {
+        use crate::tests::support::{settings_instance, temp_dir};
+        let mount = |ownership: &str| {
+            json!({"schemaVersion": 1, "mounts": [
+                {"source": "kit", "target": "ReplicatedStorage.Kit", "ownership": ownership},
+            ]})
+        };
+        let ignores = json!({"name": "a", "tree": {
+            "$className": "DataModel",
+            "ReplicatedStorage": {"Kit": {"$path": "kit", "$ignoreUnknownInstances": true}},
+        }});
+        for (name, file, project, new) in [
+            (
+                "exclusive",
+                "renium.project.jsonc",
+                mount("exclusive"),
+                Some("new"),
+            ),
+            ("overlay", "renium.project.jsonc", mount("overlay"), None),
+            ("unknown", "default.project.json", ignores, None),
+        ] {
+            let root = temp_dir(name);
+            fs::create_dir_all(root.join("kit"))?;
+            fs::write(root.join(file), project.to_string())?;
+            fs::write(root.join("kit/A.luau"), "a")?;
+            fs::write(root.join("kit/Same.luau"), "same")?;
+            let loaded = load_project(None, Some(&root))?;
+            let stage = stage_project(&loaded)?.dated();
+            let staged = stage.root().join("ReplicatedStorage");
+            let store = service_settings_path(&staged);
+            let mut document = SettingsBytecode::read_file(&store)?;
+            let kit = (document.instances.iter()).position(|row| row.name == "Kit");
+            let added = settings_instance("new", "New", "ModuleScript", kit);
+            document.instances.push(added);
+            document.write_file(&store)?;
+            fs::write(staged.join("Kit/A.luau"), "a of Studio")?;
+            fs::write(staged.join("Kit/New.luau"), "new")?;
+            syncback_project_projection(&loaded, &stage, None, &mut Default::default())?;
+            for (file, text) in [
+                ("kit/A.luau", Some("a of Studio")),
+                ("kit/Same.luau", Some("same")),
+                ("kit/New.luau", new),
+            ] {
+                let read = fs::read_to_string(root.join(file)).ok();
+                assert_eq!(read.as_deref(), text, "{name}: {file}");
+            }
+        }
+        Ok(())
+    }
+
     /// Each kind of project file can say which published places it is for, and
     /// what the one of Renium says goes before the Rojo project it goes by.
     #[test]

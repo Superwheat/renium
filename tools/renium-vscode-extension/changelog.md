@@ -10,6 +10,8 @@
 - **New instances with a value that Studio clamps** (such as a new part 5,000 studs long): the push that brings them names the value, as a push of an edit does. It said nothing, and the next push or Live Sync start took it for a change of Studio and stopped with a conflict.
 - **"Open scripts externally" after no editor opened a script:** the script goes to the editor again once it was closed in Studio, also when no other script was open there.
 - **Pull filters in model, metadata, script and project files:** what `filters` or a Rojo project's `syncbackRules` leave in Studio no longer goes into a `.model.json`, `.meta.json` or project file, and a script among it keeps its file and text. They held for the stores alone.
+- **Markdown files mapped with an adapter:** a text that begins with a heading or a list no longer starts with an empty line, and a quote or a list item whose text is a paragraph stands behind its mark instead of on the line below.
+- **Ctrl+C on `rbx build --watch` in a roblox-ts project:** the compiler it started ends too. It stayed running and went on writing `out` until its next message.
 - **Filter with `isA` alone:** `renium.project.jsonc` refused it with "has no matching condition". It matches the class and every class that inherits from it.
 
 ## 0.8.2 - 2027-01-01
