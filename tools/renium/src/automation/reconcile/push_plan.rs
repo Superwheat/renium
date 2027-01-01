@@ -195,7 +195,7 @@ pub(crate) fn push_staged_project(
         .filter(|(service, _)| plan.initial_native_services.contains(*service))
         .map(|(service, document)| (service.clone(), Arc::clone(document)))
         .collect::<HashMap<_, _>>();
-    stop_holding();
+    stop_listing();
     #[cfg(test)]
     if let Some(result) = super::push_flow_tests::mutation(
         context,
@@ -322,11 +322,12 @@ fn scripts_gone(stage: &ExportProjectStage, paths: &[PathBuf]) -> Result<HashMap
     };
     let source = loaded.root.join(&loaded.project.source_root);
     let files = paths.iter().filter(|path| is_source_path(path));
+    let mut places = config::StagedPlaces::of(loaded)?;
     for file in files.map(|path| stage.project_root.join(path)) {
         if file.exists() {
             continue;
         }
-        for staged in config::project_source_to_staged_relatives(loaded, &file)? {
+        for staged in places.of_source(&file)? {
             let place = script_place(&source, &source.join(staged)).unwrap_or_default();
             let class = place.last().and_then(|part| {
                 class_in_place(part).or_else(|| kind_in_place(part).map(|(class, _)| class))

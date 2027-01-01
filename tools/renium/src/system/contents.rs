@@ -104,6 +104,16 @@ impl Looks {
         seen.map(|seen| seen.is_folder)
     }
 
+    /// What was read at `path`, or listed in it, from `begun` on: where it last
+    /// changed well before that, it is known again.
+    pub(crate) fn read_since(&mut self, path: &Path, begun: SystemTime) {
+        let seen = Seen::at(path).ok().map(|seen| Seen {
+            settled: (seen.changed()).is_some_and(|changed| has_settled(changed, begun)),
+            ..seen
+        });
+        self.0.push((path.to_path_buf(), seen));
+    }
+
     /// Whether all is still there as it was, a folder with the same entries.
     pub(crate) fn stand(&self) -> bool {
         self.0.iter().all(|(path, seen)| {

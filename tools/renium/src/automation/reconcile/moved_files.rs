@@ -1553,11 +1553,8 @@ impl Store {
     /// that holds nothing is the one of the folder.
     fn child_apart(&self, namesakes: &Namesakes, part: &str, folder: &Path) -> Option<usize> {
         let name = normalized_child_stem_key(name_in_place(part));
-        let others = namesakes.iter().filter(|(other, _)| **other != name);
-        let numbered = others.flat_map(|(_, rows)| rows);
-        let numbered = numbered.filter(|(_, stem)| normalized_child_stem_key(stem) == name);
-        let named = namesakes.get(&name).into_iter().flatten();
-        let rows = named.chain(numbered).map(|(row, _)| *row);
+        let named = namesakes.named(&name).iter().map(|(row, _)| *row);
+        let rows = named.chain(namesakes.numbered.get(&name).into_iter().flatten().copied());
         let rows = rows.collect::<Vec<_>>();
         let Some((class, context)) = kind_in_place(part) else {
             let class_of = |row: usize| &self.document.instances[row].class_name;

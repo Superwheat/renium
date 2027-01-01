@@ -306,12 +306,8 @@ impl EditorDocumentIndex {
             return numbered.into_iter().collect();
         }
         let namesakes = self.children_by_name(document, parent);
-        let named = namesakes.get(&normalized_child_stem_key(stem));
-        let mut rows = named
-            .into_iter()
-            .flatten()
-            .map(|(row, _)| *row)
-            .collect::<Vec<_>>();
+        let named = namesakes.named(&normalized_child_stem_key(stem)).iter();
+        let mut rows = named.map(|(row, _)| *row).collect::<Vec<_>>();
         rows.extend(numbered.filter(|row| !rows.contains(row)));
         rows.retain(|row| !self.sibling(document, *row, false).stands_alone());
         rows
@@ -331,8 +327,8 @@ impl EditorDocumentIndex {
         };
         let numbered = self.child_by_stem(document, parent, &spec.instance_stem);
         let namesakes = self.children_by_name(document, parent);
-        let named = namesakes.get(&normalized_child_stem_key(&spec.instance_stem));
-        let named = named.into_iter().flatten().map(|(row, _)| *row);
+        let named = namesakes.named(&normalized_child_stem_key(&spec.instance_stem));
+        let named = named.iter().map(|(row, _)| *row);
         let rows = named.chain(numbered);
         rows.filter(|row| document.instances[*row].class_name == "Script")
             .collect()
@@ -364,12 +360,11 @@ impl EditorDocumentIndex {
         let Some(parent) = own.parent_index else {
             return Vec::new();
         };
-        let mut rows = Vec::new();
         let key = normalized_child_stem_key(&sanitize_name(&own.name));
-        if let Some(named) = self.children_by_name(document, parent).get(&key) {
-            let is_alike = |row: &usize| document.instances[*row].class_name == own.class_name;
-            rows.extend(named.iter().map(|(row, _)| *row).filter(is_alike));
-        }
+        let namesakes = self.children_by_name(document, parent);
+        let is_alike = |row: &usize| document.instances[*row].class_name == own.class_name;
+        let rows = namesakes.named(&key).iter().map(|(row, _)| *row);
+        let mut rows = rows.filter(is_alike).collect::<Vec<_>>();
         if rows.len() < 2
             || !(rows.iter()).any(|row| adopted.contains(&document.instances[*row].settings_id))
         {

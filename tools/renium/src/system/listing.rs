@@ -11,6 +11,7 @@ use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::SystemTime;
 
 use ahash::AHashSet;
 use anyhow::{Context, Result, bail};
@@ -130,8 +131,9 @@ pub(crate) fn link_refusal(link: &Path) -> Option<String> {
 
 /// What a walk of folders finds, each kind in the order of the paths, without
 /// what Renium keeps for itself in a project.
-#[derive(Default)]
 pub(crate) struct Listing {
+    /// When the walk began.
+    pub(crate) begun: SystemTime,
     files: Vec<PathBuf>,
     folders: Vec<PathBuf>,
     links: Vec<PathBuf>,
@@ -148,7 +150,23 @@ struct Held {
     number: u64,
     listings: Vec<Arc<Listing>>,
     /// What `held_once` read, each with what was asked for.
-    answers: Vec<Box<dyn Any>>,
+    answers: Answers,
+    /// The same of `said_once`.
+    said: Answers,
+    /// Whether this thread changes files by now (`stop_listing`).
+    is_over: bool,
+}
+
+type Answers = Vec<Box<dyn Any>>;
+
+impl Held {
+    fn answers(&mut self) -> Option<&mut Answers> {
+        (!self.is_over).then_some(&mut self.answers)
+    }
+
+    fn said(&mut self) -> Option<&mut Answers> {
+        Some(&mut self.said)
+    }
 }
 
 thread_local! {
@@ -160,29 +178,43 @@ thread_local! {
 /// of them. The private copies it makes of them, which it does change, are not
 /// among them.
 pub(crate) struct ListedOnce {
-    outermost: bool,
+    around: Around,
     of_this_thread: PhantomData<*const ()>,
+}
+
+/// What a `ListedOnce` began in.
+enum Around {
+    Nothing,
+    /// One that `stop_listing` ended.
+    Over,
+    Another,
 }
 
 static BEGUN: AtomicU64 = AtomicU64::new(1);
 
 /// The number of the `ListedOnce` that this thread has.
 pub(crate) fn holding() -> Option<u64> {
-    HELD.with_borrow(|held| held.as_ref().map(|held| held.number))
+    HELD.with_borrow(|held| {
+        let held = held.as_ref().filter(|held| !held.is_over);
+        held.map(|held| held.number)
+    })
 }
 
 impl ListedOnce {
     pub(crate) fn begin() -> Self {
-        let outermost = HELD.with_borrow_mut(|held| {
-            let first = held.is_none();
-            held.get_or_insert_with(|| Held {
-                number: BEGUN.fetch_add(1, Ordering::Relaxed),
-                ..Held::default()
-            });
-            first
+        let around = HELD.with_borrow_mut(|held| {
+            let around = match held {
+                None => Around::Nothing,
+                Some(held) if held.is_over => Around::Over,
+                Some(_) => return Around::Another,
+            };
+            let held = held.get_or_insert_default();
+            held.number = BEGUN.fetch_add(1, Ordering::Relaxed);
+            held.is_over = false;
+            around
         });
         Self {
-            outermost,
+            around,
             of_this_thread: PhantomData,
         }
     }
@@ -190,8 +222,10 @@ impl ListedOnce {
 
 impl Drop for ListedOnce {
     fn drop(&mut self) {
-        if self.outermost {
-            HELD.set(None);
+        match self.around {
+            Around::Nothing => stop_holding(),
+            Around::Over => stop_listing(),
+            Around::Another => {}
         }
     }
 }
@@ -202,12 +236,25 @@ pub(crate) fn stop_holding() {
     HELD.set(None);
 }
 
+/// `stop_holding` for a push, which changes none of the files that `said_once`
+/// is about.
+pub(crate) fn stop_listing() {
+    HELD.with_borrow_mut(|held| {
+        if let Some(held) = held {
+            held.is_over = true;
+            held.listings.clear();
+            held.answers.clear();
+        }
+    });
+}
+
 /// The folders are listed anew from here on: this thread changed files.
 pub(crate) fn list_again() {
     HELD.with_borrow_mut(|held| {
         if let Some(held) = held {
             held.listings.clear();
             held.answers.clear();
+            held.said.clear();
         }
     });
 }
@@ -215,7 +262,12 @@ pub(crate) fn list_again() {
 /// What `held_once` gave is read again from here on: this thread wrote files
 /// that were there before. The listings stand.
 pub(crate) fn read_again() {
-    HELD.with_borrow_mut(|held| held.iter_mut().for_each(|held| held.answers.clear()));
+    HELD.with_borrow_mut(|held| {
+        if let Some(held) = held {
+            held.answers.clear();
+            held.said.clear();
+        }
+    });
 }
 
 /// What `read` gives for `asked`, read once while `ListedOnce` lives, unless
@@ -225,8 +277,27 @@ pub(crate) fn held_once<K: PartialEq + 'static, T: Clone + 'static>(
     stands: impl Fn(&T) -> bool,
     read: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
-    let found = HELD.with_borrow(|held| {
-        let answers = held.iter().flat_map(|held| held.answers.iter().rev());
+    once(Held::answers, asked, stands, read)
+}
+
+/// `held_once` for what the project files in the folders of a project say,
+/// which a whole push goes by, beyond `stop_listing` too.
+pub(crate) fn said_once<K: PartialEq + 'static, T: Clone + 'static>(
+    asked: K,
+    stands: impl Fn(&T) -> bool,
+    read: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    once(Held::said, asked, stands, read)
+}
+
+fn once<K: PartialEq + 'static, T: Clone + 'static>(
+    answers: fn(&mut Held) -> Option<&mut Answers>,
+    asked: K,
+    stands: impl Fn(&T) -> bool,
+    read: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let found = HELD.with_borrow_mut(|held| {
+        let answers = held.as_mut().and_then(answers)?.iter().rev();
         let mut answers = answers.filter_map(|held| held.downcast_ref::<(K, T)>());
         answers.find_map(|(known, answer)| (*known == asked).then(|| answer.clone()))
     });
@@ -235,8 +306,8 @@ pub(crate) fn held_once<K: PartialEq + 'static, T: Clone + 'static>(
     }
     let answer = read()?;
     HELD.with_borrow_mut(|held| {
-        if let Some(held) = held {
-            held.answers.push(Box::new((asked, answer.clone())));
+        if let Some(answers) = held.as_mut().and_then(answers) {
+            answers.push(Box::new((asked, answer.clone())));
         }
     });
     Ok(answer)
@@ -341,6 +412,19 @@ fn among(paths: &[PathBuf], path: &Path) -> bool {
         .is_ok()
 }
 
+impl Default for Listing {
+    fn default() -> Self {
+        Self {
+            begun: SystemTime::now(),
+            files: Vec::new(),
+            folders: Vec::new(),
+            links: Vec::new(),
+            followed: Vec::new(),
+            unread: Vec::new(),
+        }
+    }
+}
+
 impl Listing {
     pub(crate) fn of(folder: &Path) -> Arc<Self> {
         Self::of_all([folder])
@@ -360,6 +444,7 @@ impl Listing {
         let read = Arc::new(Self::read(&folders));
         HELD.with_borrow_mut(|held| {
             if let Some(held) = held
+                && !held.is_over
                 && !(folders.iter()).any(|folder| is_private(folder) || is_kept_stage(folder))
             {
                 held.listings.push(Arc::clone(&read));
@@ -704,7 +789,22 @@ mod tests {
         assert!(Listing::of(&copy).has(&copy.join("filled.luau")));
         list_again();
         assert!(Listing::of(&root).has(&root.join("a/later.luau")));
+        let said = |now: u8| said_once("said", |_| true, || Ok(now)).unwrap();
+        let held = |now: u8| held_once("held", |_| true, || Ok(now)).unwrap();
+        assert_eq!((said(1), held(1)), (1, 1));
+        stop_listing();
+        put("a/last.luau");
+        assert!(Listing::of(&root).has(&root.join("a/last.luau")));
+        assert_eq!((said(2), held(2), holding()), (1, 2, None));
+        {
+            let _inner = ListedOnce::begin();
+            assert_eq!((said(3), held(3), held(4)), (1, 3, 3));
+        }
+        assert_eq!((said(4), held(4)), (1, 4));
+        list_again();
+        assert_eq!(said(5), 5);
         drop(outer);
+        assert_eq!(said(6), 6);
         put("last.luau");
         assert!(Listing::of(&root).has(&root.join("last.luau")));
         assert!(Listing::of(&root.join("gone")).files.is_empty());

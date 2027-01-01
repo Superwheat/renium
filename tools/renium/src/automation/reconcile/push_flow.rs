@@ -3015,7 +3015,7 @@ fn push_compared_project(
     let before = (!requires_stage).then(|| studio.entries.keys());
     let before = before.into_iter().flatten();
     let project = seen_whole(&root, &source_paths, before, project?)?.without(&push_args.gone);
-    stop_holding();
+    stop_listing();
     let pulled = (pulled.zip(moved.as_mut())).map(|(pulled, moved)| {
         pulled.follow_captured((&mut studio, moved), left.as_mut(), &project)
     });
