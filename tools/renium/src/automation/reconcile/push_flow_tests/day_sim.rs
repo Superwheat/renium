@@ -507,8 +507,12 @@ fn held_in(studio: &Tree, service: &str, id: &str) -> Option<String> {
 
 /// The id the model gives the instance of `service` that `row` is: the plugin
 /// finds one that the files know by another id, and it keeps its UniqueId.
-fn instance_of(studio: &Tree, service: &str, row: &SettingsBytecodeInstance) -> Option<String> {
-    held_in(studio, service, &row.settings_id).or_else(|| {
+fn instance_of(
+    studio: &Tree,
+    service: &str,
+    (id, row): (&str, &SettingsBytecodeInstance),
+) -> Option<String> {
+    held_in(studio, service, id).or_else(|| {
         let own = row.properties.get("UniqueId")?;
         let is_it = |id: &&String| {
             super::super::sim::unique_id(id) == *own && studio.service_of(id) == Some(service)
@@ -715,13 +719,18 @@ fn take_push(
             bail!("{FOLDER_ONLY} is not a property of {}", row.class_name);
         }
         let is_whole = whole(service, store);
+        // The plugin finds one that moved by the id Studio has for it.
+        let id_there = |id: &String| {
+            let there = (input.plan.previous_identities).get(&(service.clone(), id.clone()));
+            there.unwrap_or(id).clone()
+        };
         // What stood in one that is made anew went with the one before.
         let mut lost = HashSet::new();
         let mut place = |row: usize| {
             let instance = &document.instances[row];
             let id = &instance.settings_id;
             let is_made = input.plan.recreates(service, id);
-            let went = instance_of(&before, service, instance).filter(|id| gone.contains(id));
+            let went = instance_of(&before, service, (id, instance)).filter(|id| gone.contains(id));
             let above = (instance.parent_index).is_some_and(|above| lost.contains(&above));
             let is_named = named.contains(&format!("{service}/{id}"));
             if let Some(went) = went.filter(|_| is_made || above && !is_named) {
@@ -736,12 +745,13 @@ fn take_push(
             node.parent = (instance.parent_index)
                 .map(|parent| &document.instances[parent])
                 .map(|parent| {
-                    instance_of(studio, service, parent)
+                    let id = id_there(&parent.settings_id);
+                    instance_of(studio, service, (&id, parent))
                         .unwrap_or_else(|| parent.settings_id.clone())
                 });
             if node.source.is_some() {
                 let path = names_down_to(&document, row);
-                let held = instance_of(&before, service, instance);
+                let held = instance_of(&before, service, (id, instance));
                 let sent = sources.get(&(service.clone(), id.clone()));
                 node.source = (sent.map(|(source, _)| source.clone()))
                     .or_else(|| lost.contains(&row).then(String::new))
@@ -750,9 +760,15 @@ fn take_push(
                     .or_else(|| before.nodes.get(id)?.source.clone())
                     .or(node.source);
             }
-            let known = instance_of(studio, service, instance).or_else(|| {
-                instance_of(&before, service, instance).filter(|id| !studio.nodes.contains_key(id))
+            let there = id_there(id);
+            let known = instance_of(studio, service, (&there, instance)).or_else(|| {
+                instance_of(&before, service, (&there, instance))
+                    .filter(|id| !studio.nodes.contains_key(id))
             });
+            let is_other = |known: &&String| ![id, &twin(id, service)].contains(known);
+            if let Some(known) = known.as_ref().filter(is_other) {
+                found_by_place.insert(id.clone(), known.clone());
+            }
             // The plugin knows an instance by its place too, unless the push
             // says that Studio has none there.
             let is_found = known.is_none() && is_whole && !input.plan.recreates(service, id);
@@ -797,7 +813,13 @@ fn take_push(
             for instance in &change.instances {
                 let held = rows.get(&instance.settings_id).map_or_else(
                     || held_in(&before, service, &instance.settings_id),
-                    |row| instance_of(&before, service, &document.instances[*row]),
+                    |row| {
+                        instance_of(
+                            &before,
+                            service,
+                            (&instance.settings_id, &document.instances[*row]),
+                        )
+                    },
                 );
                 let held = held.is_some();
                 let is_made = input.plan.recreates(service, &instance.settings_id);
@@ -2488,8 +2510,9 @@ impl<'a> Day<'a> {
                 if exports == EXPORTS.with(Cell::get) {
                     let unsent = answer["keptFiles"].is_array();
                     let wrote = answer["changedPaths"].is_array();
-                    // A capture of this model brings no sourcemap.
-                    if anew && captures == capture_requests() {
+                    // A capture of this model brings no sourcemap, and one that
+                    // Studio's side was merged under is the daemon's to follow.
+                    if anew && captures == capture_requests() && !(unsent && wrote) {
                         let left = fs::read(&sourcemap)?;
                         let made = crate::project::sourcemap::follow_the_files(&self.root)?;
                         let made = made.context("the files make no sourcemap")?;
@@ -3438,6 +3461,89 @@ fn a_store_that_came_back_from_studio_gives_references_its_places() -> Result<()
             "{command}"
         );
         assert_eq!(day.references()?[1]["early"].as_deref(), Some("tool"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_reference_follows_what_studio_renamed_while_its_store_was_gone() -> Result<()> {
+    // Another instance takes the old place in Studio, or none does.
+    for taken in [true, false] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("top", "Top", "Folder", "root"),
+                ("tool", "Tool", "Folder", "top"),
+                ("early", "Early", "ObjectValue", "root2"),
+            ],
+        )?;
+        (day.studio.borrow_mut().nodes.get_mut("early").unwrap()).value = Some("tool".into());
+        day.pull(&[])?;
+        {
+            let mut studio = day.studio.borrow_mut();
+            let [top, mut tool] = ["top", "tool"].map(|id| studio.nodes[id].clone());
+            studio.nodes.get_mut("top").unwrap().name = "Now".into();
+            if taken {
+                tool.parent = Some("other".into());
+                studio.nodes.insert("other".into(), top);
+                studio.nodes.insert("another".into(), tool);
+            }
+        }
+        fs::remove_file(day.root.join(&day.scopes["ReplicatedStorage"][0]))?;
+        day.run("pl ReplicatedStorage")?;
+        let place = path_of_reference(&day, "Early")?;
+        assert_eq!(place, ["ReplicatedStorage", "Now", "Tool"], "{taken}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_script_that_moved_to_a_service_without_its_store_keeps_its_references() -> Result<()> {
+    for pull in ["pl", "pl ServerStorage"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("some", "Some", "Folder", "root"),
+                ("fold", "Fold", "Folder", "root2"),
+                ("refer", "Refer", "ObjectValue", "root2"),
+            ],
+        )?;
+        // Studio crashes with the script unsaved.
+        let code = Node {
+            name: "Code".into(),
+            class: "ModuleScript".into(),
+            parent: Some("fold".into()),
+            value: None,
+            attributes: BTreeMap::new(),
+            source: Some("return 1\n".into()),
+        };
+        day.studio.borrow_mut().nodes.insert("code".into(), code);
+        (day.studio.borrow_mut().nodes.get_mut("refer").unwrap()).value = Some("code".into());
+        day.pull(&[])?;
+        let store = day.root.join(&day.scopes["ReplicatedStorage"][0]);
+        let held = fs::read(&store)?;
+        fs::remove_file(&store)?;
+        let source = day.root.join("src");
+        fs::create_dir_all(source.join("ReplicatedStorage"))?;
+        let was = source.join("ServerStorage/Fold");
+        fs::rename(&was, source.join("ReplicatedStorage/Now"))?;
+        day.reopen()?;
+        day.run_next(pull)?;
+        assert!(!was.exists(), "{pull}");
+        if !store.is_file() {
+            fs::write(&store, held)?;
+        }
+        day.run_next("lon")?;
+        let place = path_of_reference(&day, "Refer")?;
+        assert_eq!(place, ["ReplicatedStorage", "Now", "Code"], "{pull}");
+        let studio = day.studio.borrow();
+        assert_eq!(
+            studio.nodes["refer"].value.as_deref(),
+            Some("code"),
+            "{pull}"
+        );
     }
     Ok(())
 }
@@ -4521,6 +4627,56 @@ fn a_reference_of_an_older_store_leads_to_no_other_of_the_old_name() -> Result<(
             let value = day.studio.borrow().nodes["link"].value.clone();
             assert_eq!(value.as_deref(), Some("kit"), "{what}");
         }
+    }
+    Ok(())
+}
+
+/// Two scripts with one text, of which the save has one alone: that was edited
+/// in Studio since and both were renamed on disk.
+#[test]
+fn a_script_sent_after_the_save_keeps_its_file_beside_an_edited_one_of_its_text() -> Result<()> {
+    for command in ["ps", "lon"] {
+        let fixture = day_fixture()?;
+        let below = [
+            ("kit", "Kit", "ModuleScript", "root"),
+            ("base", "Base", "Folder", "root2"),
+        ];
+        let mut day = day_of(&fixture, &below)?;
+        day.run("lon")?;
+        day.save()?;
+        let source = day.root.join("src");
+        let [kit, copy, far] = [
+            "ReplicatedStorage/Kit.luau",
+            "ServerStorage/Copy.luau",
+            "ReplicatedStorage/Far.luau",
+        ]
+        .map(|place| source.join(place));
+        fs::create_dir_all(source.join("ServerStorage"))?;
+        fs::copy(&kit, &copy)?;
+        day.run("ps")?;
+        let id = {
+            let studio = day.studio.borrow();
+            let mut nodes = studio.nodes.iter();
+            let found = nodes.find(|(_, node)| node.name == "Copy");
+            found.context("no copy")?.0.clone()
+        };
+        let set = json!({
+            "op": "set", "service": "ServerStorage", "path": id, "attrs": {"K1": "a63"},
+        });
+        day.edit_row(set)?;
+        fs::rename(&kit, &far)?;
+        day.run("ps")?;
+        (day.studio.borrow_mut().nodes.get_mut("kit").unwrap()).source = Some("return 65\n".into());
+        day.run("pl")?;
+        fs::rename(&copy, source.join("ServerStorage/New.luau"))?;
+        fs::rename(&far, source.join("ReplicatedStorage/Other.luau"))?;
+        day.reopen()?;
+        day.run(command)?;
+        let studio = day.studio.borrow();
+        assert_eq!(studio.nodes["kit"].name, "Other", "{command}");
+        let copy = studio.nodes.values().find(|node| node.name == "New");
+        let values = copy.context("no copy")?.attributes.values();
+        assert_eq!(values.collect::<Vec<_>>(), ["a63"], "{command}");
     }
     Ok(())
 }
@@ -5816,14 +5972,16 @@ fn a_script_goes_into_the_script_that_has_the_place_of_its_folder() -> Result<()
 #[test]
 fn a_folder_both_sides_renamed_stays_one_where_its_store_is_gone() -> Result<()> {
     let folder = "src/ReplicatedStorage";
-    for (above, first) in [
-        ("Top", "pl"),
-        ("Above", "pl"),
-        ("Top", "lon"),
-        ("Above", "ps"),
+    for (above, first, beside) in [
+        ("Top", "pl", ""),
+        ("Above", "pl", ""),
+        ("Top", "lon", ""),
+        ("Above", "ps", ""),
+        ("Above", "pl", "edited"),
+        ("Above", "pl", "away"),
     ] {
         for side in [ConflictSide::Studio, ConflictSide::Editor] {
-            let what = format!("{above}, {first}, {side:?}");
+            let what = format!("{above}, {first}, {beside}, {side:?}");
             let fixture = day_fixture()?;
             let mut day = day_of(
                 &fixture,
@@ -5832,8 +5990,16 @@ fn a_folder_both_sides_renamed_stays_one_where_its_store_is_gone() -> Result<()>
                     ("fold", "Fold", "Folder", "top"),
                     ("mid", "Mid", "StringValue", "fold"),
                     ("code", "Code", "ModuleScript", "mid"),
+                    ("other", "Other", "Folder", "root2"),
                 ],
             )?;
+            if beside == "edited" {
+                day.edit_row(
+                    json!({"op": "set", "path": "ServerStorage.Other", "attrs": {"K": 1}}),
+                )?;
+            } else if beside == "away" {
+                fs::remove_file(day.root.join(&day.scopes["ServerStorage"][0]))?;
+            }
             let source = day.root.join(folder);
             fs::rename(source.join("Top/Fold"), source.join("Top/Mine"))?;
             (day.studio.borrow_mut().nodes.get_mut("fold").unwrap()).name = "Theirs".into();
@@ -9496,12 +9662,12 @@ fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
 /// place, so nothing but where they stand tells them apart.
 #[test]
 fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
-    const FAILED: [u64; 30] = [
+    const FAILED: [u64; 32] = [
         1910000418, 1900000536, 1680000480, 1670000253, 1660000451, 1660000052, 1660000181,
         1660000207, 1660000426, 1650000294, 1630000179, 1620000059, 1620000062, 1610000203,
         8600000457, 8600002152, 1540000567, 1540000163, 1550000351, 1560000067, 1560000534,
         1560000671, 1550001706, 1800070056, 1800090007, 1800130321, 1800150323, 1800150431,
-        1800140155, 1800160291,
+        1800140155, 1800160291, 1800170430, 1800170398,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, true, false], log).map_err(|error| told(&error))
@@ -9554,5 +9720,74 @@ fn what_is_below_a_script_moves_with_it_when_its_old_folder_is_renamed() -> Resu
         let value = points(&day).and_then(|points| points.value);
         assert_eq!(value.as_deref(), Some("target"), "{pull}");
     }
+    Ok(())
+}
+
+/// Studio saved an edit of a script that the files had moved, and Git took it
+/// back after the sync.
+#[test]
+fn an_edit_taken_back_stays_gone_where_its_script_moved_before_the_save() -> Result<()> {
+    for command in ["lon", "ps"] {
+        let fixture = day_fixture()?;
+        let below = [
+            ("box", "Box", "Folder", "root"),
+            ("code", "Code", "ModuleScript", "root"),
+        ];
+        let mut day = day_of(&fixture, &below)?;
+        day.move_row("code", ["ReplicatedStorage", "ReplicatedStorage"], "box")?;
+        let edited = "return 'studio'\n";
+        let text = |day: &Day| day.studio.borrow().nodes["code"].source.clone();
+        (day.studio.borrow_mut().nodes.get_mut("code"))
+            .context("no script")?
+            .source = Some(edited.into());
+        day.save()?;
+        day.run_next("lon")?;
+        let file = day.root.join("src/ReplicatedStorage/Box/Code.luau");
+        assert_eq!(fs::read_to_string(&file)?, edited);
+        fs::write(&file, "return 'code'\n")?;
+        day.run_next("lon")?;
+        day.reopen()?;
+        day.run_next(command)?;
+        assert_eq!(fs::read_to_string(&file)?, "return 'code'\n", "{command}");
+        assert_eq!(text(&day).as_deref(), Some("return 'code'\n"), "{command}");
+    }
+    Ok(())
+}
+
+/// Studio saved something new in a folder that the files had moved to another
+/// service, and it is deleted after Studio opened that save again.
+#[test]
+fn what_studio_made_in_a_folder_that_left_its_service_can_be_deleted_after_a_reopen() -> Result<()>
+{
+    let fixture = day_fixture()?;
+    let below = [
+        ("top", "Top", "Folder", "root"),
+        ("code", "Code", "ModuleScript", "top"),
+    ];
+    let mut day = day_of(&fixture, &below)?;
+    day.pull(&[])?;
+    let new = Node {
+        name: "New".into(),
+        class: "Folder".into(),
+        parent: Some("top".into()),
+        value: None,
+        attributes: BTreeMap::new(),
+        source: None,
+    };
+    day.studio.borrow_mut().nodes.insert("new".into(), new);
+    day.save()?;
+    let src = day.root.join("src");
+    fs::create_dir_all(src.join("ServerStorage"))?;
+    fs::rename(
+        src.join("ReplicatedStorage/Top"),
+        src.join("ServerStorage/Top"),
+    )?;
+    day.run_next("lon")?;
+    assert!(day.stand()?[0].contains("ServerStorage/Top/New"));
+    day.reopen()?;
+    day.studio.borrow_mut().nodes.remove("new");
+    day.run_next("lon")?;
+    let left = ["ServerStorage/Top", "ServerStorage/Top/Code"].map(String::from);
+    assert_eq!(day.stand()?, [left.clone().into(), left.into()]);
     Ok(())
 }

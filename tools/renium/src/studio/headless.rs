@@ -27,10 +27,11 @@ use crate::studio::sound::{self, AudioPacket};
 use crate::system::LockRecover;
 use crate::system::files::{OnDrop, place_file_path};
 
-const PROGRAM: &str = if cfg!(windows) {
-    "renium-headless.exe"
+/// The program, and what it was called before Rodium had its name.
+const PROGRAMS: [&str; 2] = if cfg!(windows) {
+    ["rodium.exe", "renium-headless.exe"]
 } else {
-    "renium-headless"
+    ["rodium", "renium-headless"]
 };
 
 /// The engine's program, in small letters.
@@ -222,7 +223,7 @@ impl Drawing {
                 let drawn = json!({ "on": self.view.on });
                 let _ = (self.view.session).call("finish", drawn, STATUS_LIMIT);
                 let said = self.ended.recv_timeout(limit).ok();
-                said.context("Headless Studio ended in the middle of it")??
+                said.context("Rodium ended in the middle of it")??
             }
         };
         Ok(self.said.insert(said))
@@ -380,15 +381,24 @@ enum Ready {
     },
 }
 
-/// The folder Headless Studio installs itself into.
-fn installed() -> Option<PathBuf> {
+/// The folders Rodium installs itself into, now and before it had its name.
+fn installed() -> Option<[PathBuf; 2]> {
     #[cfg(windows)]
-    let folder = Path::new(&std::env::var_os("LOCALAPPDATA")?).join("Programs/Headless Studio");
+    let (within, names) = (
+        PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Programs"),
+        ["Rodium", "Headless Studio"],
+    );
     #[cfg(target_os = "linux")]
-    let folder = super::renium::data()?.with_file_name("headless-studio");
+    let (within, names) = (
+        super::renium::data()?.parent()?.to_owned(),
+        ["rodium", "headless-studio"],
+    );
     #[cfg(target_os = "macos")]
-    let folder = Path::new(&std::env::var_os("HOME")?).join(".headless-studio");
-    Some(folder)
+    let (within, names) = (
+        PathBuf::from(std::env::var_os("HOME")?),
+        [".rodium", ".headless-studio"],
+    );
+    Some(names.map(|name| within.join(name)))
 }
 
 /// The program: the one the setting `studioHeadlessProgram` names, else the one
@@ -405,16 +415,17 @@ pub(crate) fn program() -> Result<PathBuf> {
     }
     let own = crate::system::files::resolved_current_executable()?;
     let folder = own.parent().context("Renium's own folder is unknown")?;
+    let which = |program| crate::system::tools::which(program).ok();
     ["", "renium-engine", "renium-engine/bin"]
         .map(|within| folder.join(within))
         .into_iter()
-        .chain(installed())
-        .map(|folder| folder.join(PROGRAM))
+        .chain(installed().into_iter().flatten())
+        .flat_map(|folder| PROGRAMS.map(|program| folder.join(program)))
         .find(|program| program.is_file())
-        .or_else(|| super::renium::installed(PROGRAM))
-        .or_else(|| crate::system::tools::which(PROGRAM).ok())
+        .or_else(|| PROGRAMS.into_iter().find_map(super::renium::installed))
+        .or_else(|| PROGRAMS.into_iter().find_map(which))
         .context(
-            "Headless Studio is not installed here. https://github.com/Superwheat/headless-studio has it; where its program lies elsewhere, name it with `rbx cfg set studioHeadlessProgram PATH`",
+            "Rodium is not installed here. https://github.com/Superwheat/rodium has it; where its program lies elsewhere, name it with `rbx cfg set studioHeadlessProgram PATH`",
         )
 }
 
@@ -482,10 +493,10 @@ fn open_with(
     };
     let opened = opening
         .join()
-        .unwrap_or_else(|_| bail!("Opening the place in headless Studio failed"))
+        .unwrap_or_else(|_| bail!("Opening the place in Rodium failed"))
         .and_then(|status| {
             // Another one than before where Roblox refused that Studio's version.
-            let opened = engine_in(&status).context("Headless Studio names no engine")?;
+            let opened = engine_in(&status).context("Rodium names no engine")?;
             if engine != Some(opened) {
                 started(opened);
             }
@@ -974,7 +985,7 @@ impl Session {
         sessions: &Path,
         place: &StudioReopenTarget,
     ) -> Result<Self> {
-        let _profile = crate::app::profile::span("headless Studio starts");
+        let _profile = crate::app::profile::span("Rodium starts");
         fs::create_dir_all(sessions)?;
         let left = fs::read_dir(sessions)?.flatten().map(|left| left.path());
         let left = left.collect::<Vec<_>>();
@@ -1013,23 +1024,22 @@ impl Session {
         let mut note = WaitNote::new();
         loop {
             note.tell(|| {
-                "Waiting for headless Studio to start. Its first start can fetch Roblox Studio, which takes a few minutes".to_owned()
+                "Waiting for Rodium to start. Its first start can fetch Roblox Studio, which takes a few minutes".to_owned()
             });
             let over = ended();
             match session.ready()? {
                 Some(Ready::Listens { .. }) => return Ok(session),
                 Some(Ready::Failed { error, .. }) => {
                     let _ = fs::remove_file(&session.0);
-                    bail!("Headless Studio did not start: {error}");
+                    bail!("Rodium did not start: {error}");
                 }
                 None if over => bail!(
-                    "Headless Studio ended before it was ready. Run `{}` in a terminal to see why",
+                    "Rodium ended before it was ready. Run `{}` in a terminal to see why",
                     program.display()
                 ),
-                None if started.elapsed() > START_LIMIT => bail!(
-                    "Headless Studio was not ready within {} s",
-                    START_LIMIT.as_secs()
-                ),
+                None if started.elapsed() > START_LIMIT => {
+                    bail!("Rodium was not ready within {} s", START_LIMIT.as_secs())
+                }
                 None => thread::sleep(Duration::from_millis(20)),
             }
         }
@@ -1179,9 +1189,11 @@ impl Session {
     /// What the program says of itself, once it has said it.
     fn ready(&self) -> Result<Option<Ready>> {
         match fs::read(&self.0) {
-            Ok(ready) => Ok(Some(serde_json::from_slice(&ready).with_context(|| {
-                format!("{} is not of headless Studio", self.0.display())
-            })?)),
+            Ok(ready) => {
+                Ok(Some(serde_json::from_slice(&ready).with_context(|| {
+                    format!("{} is not of Rodium", self.0.display())
+                })?))
+            }
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
         }
@@ -1205,16 +1217,16 @@ impl Session {
 
     fn call(&self, method: &str, parameters: Value, limit: Duration) -> Result<Value> {
         let Some(Ready::Listens { port, token, .. }) = self.ready()? else {
-            bail!("This headless Studio has ended");
+            bail!("This Rodium has ended");
         };
         let late = || {
             let limit = limit.as_secs();
-            format!("Headless Studio did not answer `{method}` within {limit} s")
+            format!("Rodium did not answer `{method}` within {limit} s")
         };
-        let ended = || format!("Headless Studio ended during `{method}`");
+        let ended = || format!("Rodium ended during `{method}`");
         let mut stream = connect(port, limit).map_err(|error| match error.kind() {
             ErrorKind::TimedOut => anyhow!(late()),
-            _ => anyhow!("This headless Studio has ended"),
+            _ => anyhow!("This Rodium has ended"),
         })?;
         stream.set_read_timeout(Some(limit))?;
         let request = json!({ "id": 1, "method": method, "params": parameters });
@@ -1393,7 +1405,7 @@ impl Session {
         let mut processes = processes_in(&now).into_iter();
         let (name, _) = processes
             .find(|(_, own)| *own == pid)
-            .with_context(|| format!("Headless Studio runs no process {pid} now"))?;
+            .with_context(|| format!("Rodium runs no process {pid} now"))?;
         Ok(View {
             on: match client && name == "edit" {
                 true => "client".to_owned(),
@@ -1828,7 +1840,7 @@ mod tests {
         static ENGINE: AtomicU32 = AtomicU32::new(0);
         ENGINE.store(pid, Relaxed);
         workflows::TEST_STUDIO_WINDOWS.set(Some(|| {
-            vec![(ENGINE.load(Relaxed), PROGRAM.to_owned(), None)]
+            vec![(ENGINE.load(Relaxed), PROGRAMS[0].to_owned(), None)]
         }));
         let windows = || {
             workflows::place_windows(
@@ -1901,7 +1913,7 @@ mod tests {
         let engine = r#""${0%/*}/renium-engine.exe" -c 'for i in $(seq 300); do sleep 0.2; done' 3> "${0%/*}/Logs/1_Studio_A_last.log" 4> "${0%/*}/a copy.rbxl.lock" & echo $! > "${0%/*}/engine""#;
         let home = StandIn::new(
             "headless",
-            PROGRAM,
+            PROGRAMS[0],
             &format!(r#"{engine}; {tell} '{ready}' > "$f.new"; mv "$f.new" "$f"; wait"#),
         );
         let place = home.0.join("My Game.rbxl");
@@ -1916,7 +1928,7 @@ mod tests {
         };
         let start = |home: &StandIn, file: &str, started: &mut dyn FnMut(u32)| {
             let [program, plugin, sessions] =
-                [PROGRAM, "Renium.rbxm", "sessions"].map(|name| home.0.join(name));
+                [PROGRAMS[0], "Renium.rbxm", "sessions"].map(|name| home.0.join(name));
             open_with(
                 &program,
                 &plugin,
@@ -2008,7 +2020,7 @@ mod tests {
             ),
             ("exit 1".to_owned(), "ended before it was ready"),
         ] {
-            let home = StandIn::new("headless-fails", PROGRAM, &script);
+            let home = StandIn::new("headless-fails", PROGRAMS[0], &script);
             let error = start(&home, "My Game.rbxl", &mut |_| ()).unwrap_err();
             assert!(error.to_string().contains(says), "{error}");
         }
@@ -2016,7 +2028,7 @@ mod tests {
         let sessions = home.0.join("sessions");
         let named = |name: &str| engine_path(&home.0.join(name));
         what_was_not_saved_comes_back_once(&home, |changes| {
-            let [program, plugin] = [PROGRAM, "Renium.rbxm"].map(|name| home.0.join(name));
+            let [program, plugin] = [PROGRAMS[0], "Renium.rbxm"].map(|name| home.0.join(name));
             let place = target(&home, "My Game.rbxl");
             open_with(&program, &plugin, &sessions, &place, changes, |_| ()).unwrap()
         });

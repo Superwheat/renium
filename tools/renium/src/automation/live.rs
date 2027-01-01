@@ -417,6 +417,8 @@ struct Control {
     observer_thread: Mutex<Option<thread::JoinHandle<()>>>,
     /// Ends the wait of the session's worker for the next event.
     waker: OnceLock<Waker>,
+    /// The thread of the session, once it waits for work of another one.
+    loop_thread: OnceLock<thread::Thread>,
     retry: AtomicBool,
     retry_pull: AtomicBool,
     review_settled: AtomicBool,
@@ -512,6 +514,7 @@ impl Control {
             observer_lease: Mutex::new(None),
             observer_thread: Mutex::new(None),
             waker: OnceLock::new(),
+            loop_thread: OnceLock::new(),
             retry: AtomicBool::new(false),
             retry_pull: AtomicBool::new(false),
             review_settled: AtomicBool::new(false),
@@ -1098,6 +1101,9 @@ impl Control {
     fn request_stop(&self) {
         self.stop.store(true, Ordering::Release);
         self.wake();
+        if let Some(waiting) = self.loop_thread.get() {
+            waiting.unpark();
+        }
         if let Some(lease) = self.observer_lease.lock_recover().as_ref() {
             lease.cancel();
         }
@@ -4659,19 +4665,45 @@ impl LiveLoop {
         {
             return;
         }
-        let done = match &mut self.unready {
-            Some(services) => (services.pop()).map_or(Ok(()), |service| {
-                make_ready_to_send(&self.context, &service)
-            }),
-            None => services_to_make_ready(&self.context, self.baseline.keys())
-                .map(|services| self.unready = Some(services)),
-        };
-        if let Err(error) = done {
+        let left = self.make_next_ready().unwrap_or_else(|error| {
             // The push itself tells what is wrong.
             log_global(4, format_args!("[renium] no push made ready: {error:#}"));
-            self.unready = Some(Vec::new());
+            Vec::new()
+        });
+        self.unready = Some(left);
+    }
+
+    /// Finds the services to make ready, or makes the next of them ready, and
+    /// tells which are left. That takes a while in a large project, so it is
+    /// not waited for past the end of the session, which has no use for it.
+    fn make_next_ready(&mut self) -> Result<Vec<String>> {
+        let context = self.context.clone();
+        let known = self.unready.take();
+        let files = match known {
+            Some(_) => Vec::new(),
+            None => self.baseline.keys().cloned().collect(),
+        };
+        let waiting = thread::current();
+        let _ = self.control.loop_thread.set(waiting.clone());
+        let work = thread::spawn(move || {
+            let _selection = bound_context::select_for_thread(&context);
+            let left = match known {
+                None => services_to_make_ready(&context, files.iter()),
+                Some(mut left) => (left.pop())
+                    .map_or(Ok(()), |service| make_ready_to_send(&context, &service))
+                    .map(|()| left),
+            };
+            crate::daemon::memory::after_background_work();
+            waiting.unpark();
+            left
+        });
+        while !work.is_finished() {
+            if !self.running() {
+                return Ok(Vec::new());
+            }
+            thread::park_timeout(EVENT_DEBOUNCE);
         }
-        crate::daemon::memory::after_background_work();
+        (work.join()).map_err(|_| anyhow::anyhow!("It was not finished"))?
     }
 
     fn pull_due(&self) -> bool {

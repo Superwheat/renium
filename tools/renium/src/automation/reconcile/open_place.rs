@@ -111,6 +111,10 @@ struct OpenPlace {
     /// what the place file has as these do is no change of Studio.
     #[serde(default)]
     saved: PathMap<String>,
+    /// The digests that the last sync had of files that were gone from there
+    /// when Studio opened without them.
+    #[serde(default)]
+    went: PathMap<String>,
 }
 
 /// What the files had of Studio after that sync.
@@ -506,14 +510,17 @@ impl PlaceState {
     ) -> Result<()> {
         let mut open = self.known.clone().unwrap_or_default();
         let mut held = SyncedFiles::default();
-        let assumed = (!changed.is_empty()).then(assumed).flatten();
-        let all = assumed == Some(Assumed::All);
         if !changed.is_empty() {
             held = self.held()?;
             let known = ScopeSet::new(&open.scopes);
             changed.retain(|path, _| {
                 !known.contains(path) || is_store_path(path) && !held.hashes.contains_key(path)
             });
+        }
+        // It asks Studio, so only where something is left to tell.
+        let assumed = (!changed.is_empty()).then(assumed).flatten();
+        let all = assumed == Some(Assumed::All);
+        if !changed.is_empty() {
             let (mut moved, mut left) = (PathMap::new(), BTreeSet::new());
             for (path, digest) in changed.iter().filter(|(path, _)| is_store_path(path)) {
                 if let Some(digest) = digest
@@ -1269,6 +1276,7 @@ pub(super) fn follow_studio(
         if last.as_ref().is_none_or(|last| last.hashes != held.hashes) {
             if let Some(last) = &last {
                 open.lost.extend(missing(context, last, &held)?);
+                open.went = went(context, last, &held);
             }
             last = Some(held.copy_to(&pull_state_path(Path::new(&context.root), &key))?);
         }
@@ -1321,6 +1329,16 @@ fn missing(
         (path, digest)
     };
     Ok(missing.into_iter().map(synced).collect())
+}
+
+/// The files of the last sync that `held` has not and the disk neither.
+fn went(context: &BoundContext, last: &SyncedFiles, held: &SyncedFiles) -> PathMap<String> {
+    let root = Path::new(&context.root);
+    (last.hashes.unlike(&held.hashes))
+        .filter(|path| !is_store_path(path) && !held.hashes.contains_key(path))
+        .filter(|path| !root.join(path).is_file())
+        .filter_map(|path| Some((path.clone(), last.hashes.get(path)?.clone())))
+        .collect()
 }
 
 fn file_digest(context: &BoundContext, path: &Path) -> Option<String> {
@@ -1469,6 +1487,12 @@ pub(super) fn learn_studio(
             _ => None,
         });
     let forms = forms.collect::<Digests>();
+    // What Studio did to one that moved in the files is told where it is there.
+    let left_edited = |path: &Path| match (studio.entries.get(path), files.entries.get(path)) {
+        (Some(SnapshotEntry::File(bytes)), None) => digest(bytes).as_ref() != last.hashes.get(path),
+        (Some(studio), Some(files)) => is_store_path(path) && studio != files,
+        _ => false,
+    };
     let paths = (files.entries.iter())
         .filter(|(_, entry)| matches!(entry, SnapshotEntry::File(_)))
         .map(|(path, _)| path)
@@ -1478,7 +1502,10 @@ pub(super) fn learn_studio(
             (!known.contains(path) || new && is_store_path(path))
                 && match compared {
                     Some((_, by)) => {
-                        new || !by.studio.contains(*path) || by.editor.contains(*path) || by.decided
+                        new || !by.studio.contains(*path)
+                            || by.editor.contains(*path)
+                            || by.decided
+                            || left_edited(path)
                     }
                     None => new,
                 }
@@ -1862,12 +1889,16 @@ pub(crate) fn waits_alone(
 }
 
 /// The digests of the files that a Studio opened its place without, as the
-/// sync before had them.
-pub(super) fn lost_digests(root: &Path) -> PathMap<String> {
-    let files = open_places(&root.join(".renium").join(RECORD_DIR)).flat_map(|open| open.lost);
-    files
-        .filter_map(|(path, digest)| Some((path, digest?)))
-        .collect()
+/// sync before had them, but for those that went and are `synced` again.
+pub(super) fn lost_digests(root: &Path, synced: &SyncedFiles) -> PathMap<String> {
+    let mut digests = PathMap::new();
+    for open in open_places(&root.join(".renium").join(RECORD_DIR)) {
+        let went = open.went.into_iter();
+        digests.extend(went.filter(|(path, _)| !synced.hashes.contains_key(path)));
+        let lost = open.lost.into_iter();
+        digests.extend(lost.filter_map(|(path, digest)| Some((path, digest?))));
+    }
+    digests
 }
 
 /// The digests of the stores that the state of a place in `states` names
@@ -2238,6 +2269,12 @@ mod tests {
             "nothing compared the two since the last save"
         );
         assert_eq!(learn("since", None, &[])?.0, [newer.clone(), newer]);
+        let state = PlaceState::of(&root, place.to_str())?.unwrap();
+        let known = found.clone().map(|path| (path, Some("since".into())));
+        let compared = (Vec::new(), false);
+        state.learn(&state.held()?, known.into(), compared, || {
+            panic!("Studio is asked about files that are known")
+        })?;
 
         // A file nothing was sent of is none that Studio opened without.
         let made = &found[1];

@@ -16,11 +16,11 @@ rbx ro                             # the place this project belongs to; --check 
 
 ## Renium Studio, with and without a window
 
-Renium Studio is Studio's own engine with another window, on Windows and Linux. [Headless Studio](https://github.com/Superwheat/headless-studio) is that engine without a window, on a Mac too. Neither comes with Renium. Commands work on both as on Roblox Studio.
+Renium Studio is Studio's own engine with another window, on Windows and Linux. [Rodium](https://github.com/Superwheat/rodium), once called Headless Studio, is that engine without a window, on a Mac too. Neither comes with Renium. Commands work on both as on Roblox Studio.
 
 ```powershell
 rbx cfg set studioProgram renium              # open places in Renium Studio; `roblox` for Roblox Studio
-rbx so Place.rbxl --headless                  # in Headless Studio; also on ro, play -s and test
+rbx so Place.rbxl --headless                  # in Rodium; also on ro, play -s and test
 rbx cfg set studioHeadless true               # always for this project; --scope user for every place
 rbx so Place.rbxl --headless=false            # with a window again
 ```
@@ -39,7 +39,7 @@ Without a window:
 - Commands of Studio's window (its menus, layout, publishing with Studio's login) say that there is none.
 - `rbx cfg set studioHeadlessTurns true` opens the further Studios of [`rbx turn --copy`](links.md) without a window, so more of them fit. `rbx perf` measures no frames there: `rbx turn NAME 5 WHY --copy --window` waits for one with a window.
 - It installs without administrator rights, and `rbx` finds it there, beside `rbx`, in `renium-engine` or on the PATH; `rbx cfg set studioHeadlessProgram PATH` names another place.
-- The user signs in once with `renium-headless --sign-in` in a terminal, best through the browser: a code can sign the account out on other computers. On Windows and Linux a sign-in of Renium Studio serves as well.
+- The user signs in once with `rodium --sign-in` in a terminal, best through the browser: a code can sign the account out on other computers. On Windows and Linux a sign-in of Renium Studio serves as well.
 - Its first start fetches Roblox Studio where no installed one fits, which takes a few minutes.
 
 ## An agent in a container or on another computer

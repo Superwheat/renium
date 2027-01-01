@@ -772,6 +772,27 @@ pub(crate) fn with_moved(
     Ok(paths.into_iter().collect())
 }
 
+/// The files of those of the `followed` scripts that moved to a service whose
+/// store is gone, each with the one it was, from the project's root.
+pub(crate) fn waiting_for_a_store(
+    context: &BoundContext,
+    followed: &[Followed],
+) -> Vec<[PathBuf; 2]> {
+    let waiting = (followed.iter()).filter(|script| !script.stores[1].exists());
+    let was = waiting.filter_map(|script| {
+        let file = script_file_form(&script.file, false).unwrap_or_else(|| script.file.clone());
+        let kind = (file.file_name()?.to_str()?).strip_prefix(script.to.last()?.as_str())?;
+        let (name, above) = script.from.split_last()?;
+        let was = above
+            .iter()
+            .collect::<PathBuf>()
+            .join(format!("{name}{kind}"));
+        let file = script.file.strip_prefix(&context.root).ok()?;
+        Some([was, file.to_path_buf()])
+    });
+    was.collect()
+}
+
 /// Whether the script file at `path`, from the project's root, stood where one
 /// of those `followed` did before it moved.
 pub(super) fn left_by_a_move(root: &Path, path: &Path, followed: &[Followed]) -> bool {
@@ -784,7 +805,7 @@ pub(super) fn left_by_a_move(root: &Path, path: &Path, followed: &[Followed]) ->
 
 /// The stores of `services` that the files lost and moved scripts of, where the
 /// files say what became of all their scripts and the last sync kept them: none
-/// where a script changed its service or the files changed another store too.
+/// where a script changed its service or another store took something of them.
 pub(crate) fn lost_stores_moved_in(
     context: &BoundContext,
     synced: &SyncedFiles,
@@ -792,7 +813,7 @@ pub(crate) fn lost_stores_moved_in(
     followed: &[Followed],
 ) -> Vec<PathBuf> {
     let (root, source) = (Path::new(&context.root), Path::new(&context.source));
-    if (followed.iter()).any(|moved| moved.stores[0] != moved.stores[1]) {
+    if followed.is_empty() || (followed.iter()).any(|moved| moved.stores[0] != moved.stores[1]) {
         return Vec::new();
     }
     let had = |store: &Path| synced.hashes.contains_key(store);
@@ -801,15 +822,40 @@ pub(crate) fn lost_stores_moved_in(
         let file = root.join(store);
         followed.iter().any(|moved| moved.stores[0] == file) && synced.kept(store).is_some()
     });
-    let changed = |(path, last): (&PathBuf, &String)| {
-        is_store_path(path)
-            && !lost.contains(path)
-            && !contents::sha256(&root.join(path)).is_ok_and(|(now, _)| now == *last)
-    };
-    if !lost.is_empty() && synced.hashes.iter().any(changed) {
+    let changed = (synced.hashes.iter())
+        .filter(|(path, last)| {
+            is_store_path(path)
+                && !lost.contains(path)
+                && !contents::sha256(&root.join(path)).is_ok_and(|(now, _)| now == **last)
+        })
+        .map(|(path, _)| path);
+    if !lost.is_empty() && took_from(root, synced, &lost, changed) {
         lost.clear();
     }
     lost
+}
+
+/// Whether a `changed` store of the files holds something of the `lost` ones.
+fn took_from<'a>(
+    root: &Path,
+    synced: &SyncedFiles,
+    lost: &[PathBuf],
+    mut changed: impl Iterator<Item = &'a PathBuf>,
+) -> bool {
+    let ids = |bytes: &[u8]| -> Result<HashSet<String>> {
+        let rows = SettingsBytecode::decode_structure(bytes)?.instances;
+        let below = rows.into_iter().filter(|row| row.parent_index.is_some());
+        Ok(below.map(|row| row.settings_id).collect())
+    };
+    let mut held = HashSet::new();
+    for bytes in lost.iter().filter_map(|store| synced.kept(store)) {
+        let Ok(ids) = ids(&bytes) else { return true };
+        held.extend(ids);
+    }
+    changed.any(|path| {
+        fs::read(root.join(path))
+            .is_ok_and(|now| !ids(&now).is_ok_and(|now| now.is_disjoint(&held)))
+    })
 }
 
 /// Lists a script that moved among what a pull kept only where it is now.
@@ -1717,7 +1763,7 @@ impl Stores<'_> {
             .filter(|(script, _)| script.digest.is_empty())
             .peekable();
         if unknown.peek().is_some() {
-            let mut lost = super::open_place::lost_digests(self.root);
+            let mut lost = super::open_place::lost_digests(self.root, self.synced);
             for (script, file) in unknown {
                 let file = file.strip_prefix(self.root).ok();
                 if let Some(digest) = file.and_then(|file| lost.remove(file)) {
@@ -1806,6 +1852,17 @@ impl Stores<'_> {
         let mut known = HashSet::new();
         let mut unknown = Vec::new();
         let mut respelled = BTreeMap::new();
+        // A Studio that opened an older save left the last sync older texts.
+        let lost = if left.is_empty() {
+            HashMap::new()
+        } else {
+            let lost = super::open_place::lost_digests(self.root, self.synced).into_iter();
+            let placed = lost.filter_map(|(path, digest)| {
+                let at = self.folders.place(&self.root.join(path))?;
+                Some((place_key(&at), digest))
+            });
+            placed.collect::<HashMap<_, _>>()
+        };
         for (at, digest, now, found) in left {
             let Some((row, id)) = found else {
                 // It has a new file to itself all the same.
@@ -1847,6 +1904,7 @@ impl Stores<'_> {
                     self.note(at, now, path);
                 }
                 None => {
+                    let digest = lost.get(&place_key(&now)).cloned().unwrap_or(digest);
                     let store = self.store(&now[0])?;
                     let holds = store
                         .at(&now)
