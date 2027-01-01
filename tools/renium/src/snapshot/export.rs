@@ -1949,12 +1949,13 @@ impl ExportProjectStage {
             None if current.get(path) == staged.get(path) => read(project_root, path),
             staged => Ok(staged),
         };
+        let scope = ScopeSet::new(&self.publish_paths);
         let mut stood = held.stand_in(
             project_root,
             (staged.iter())
                 .filter(|(path, state)| publish_digest(Some(state)) != last.digest(path))
                 .map(|(path, _)| path),
-            (&last).into(),
+            ((&last).into(), &scope),
             [&files, &studio],
         )?;
         let sourcemap = Path::new("sourcemap.json");
@@ -1967,7 +1968,6 @@ impl ExportProjectStage {
             )?;
             staged.insert(sourcemap.to_path_buf(), state.clone());
         }
-        let scope = ScopeSet::new(&self.publish_paths);
         let states = (PublishEntryState::Directory, |bytes: &FileBytes| {
             file_publish_state(bytes)
         });

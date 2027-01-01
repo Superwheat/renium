@@ -191,14 +191,14 @@ impl Work<'_> {
     }
 
     /// What a command may not do, beside what it was to do.
-    fn check(&self, before: &[FileRow], sent: bool) -> Result<()> {
+    fn check(&mut self, before: &[FileRow], sent: bool) -> Result<()> {
         let [files, studio] = self.day.marks()?;
-        let tree = self.day.studio.borrow();
+        let tree = self.day.studio.borrow().clone();
         if let Err(error) = Tree::read(&self.day.files()?) {
             let is_new = (self.files.keys()).any(|mark| error.ends_with(&format!("/{mark}.luau")));
             anyhow::ensure!(is_new && !sent, "the files: {error}");
         }
-        for (mark, (id, held)) in &self.studio {
+        for (mark, (id, held)) in &mut self.studio {
             anyhow::ensure!(studio.contains_key(mark), "Studio lost its {mark} at {id}");
             let is_held = match held {
                 Held::Value => self.switches[0],
@@ -206,7 +206,11 @@ impl Work<'_> {
                     let holder = (tree.nodes.iter()).find(|(_, node)| {
                         node.name == *mark || node.attributes.values().any(|held| held == mark)
                     });
-                    self.switches[1] && holder.is_some_and(|(id, _)| !holds_code(&tree, id))
+                    // What came while a script stood below it stays there.
+                    if holder.is_some_and(|(id, _)| holds_code(&tree, id)) {
+                        *held = Held::Not;
+                    }
+                    self.switches[1] && *held == Held::BesideCode
                 }
                 Held::Not => false,
             };
@@ -254,7 +258,7 @@ impl Work<'_> {
 }
 
 /// Answers whether the work of a seed went to its end, or to a decision.
-fn run(seed: u64, log: &mut Vec<String>) -> Result<bool> {
+fn run(seed: u64, log: &mut Vec<String>, sets: bool) -> Result<bool> {
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let fixture = day_fixture()?;
     let classes = ["Folder", "Folder", "StringValue", "ModuleScript"];
@@ -268,7 +272,7 @@ fn run(seed: u64, log: &mut Vec<String>) -> Result<bool> {
     let below = (names.iter()).map(|(id, name, class, parent)| (&**id, &**name, *class, &**parent));
     let day = day_of(&fixture, &below.collect::<Vec<_>>())?;
     log.push(format!("{names:?}"));
-    let switches = SWITCHES[rng.below(3)];
+    let switches = SWITCHES[rng.below(3)].map(|set| set && sets);
     let mut work = Work {
         day,
         rng,
@@ -310,7 +314,7 @@ fn run(seed: u64, log: &mut Vec<String>) -> Result<bool> {
         if work.crossed {
             command = command.split(' ').next().unwrap_or(command);
         }
-        work.crossed &= command.starts_with("ps");
+        work.crossed &= switches[1] || command.starts_with("ps");
         log.push(command.into());
         work.day.counter = work.rng.below(12) as u64;
         let before = work.rows()?;
@@ -347,7 +351,7 @@ fn run(seed: u64, log: &mut Vec<String>) -> Result<bool> {
 fn seeded_work_beside_the_switches_of_the_panel_stays_where_it_belongs() {
     let decided = AtomicUsize::new(0);
     let seeds = run_seeds_and(120, &[], |seed, log| {
-        let ended = run(seed, log);
+        let ended = run(seed, log, true);
         let ended = ended.map_err(|error| format!("{}\n{}", log.join("\n"), told(&error)))?;
         decided.fetch_add(usize::from(!ended), Ordering::Relaxed);
         Ok(())
@@ -355,6 +359,15 @@ fn seeded_work_beside_the_switches_of_the_panel_stays_where_it_belongs() {
     let decided = decided.into_inner() as u64;
     eprintln!("{decided} of {seeds} ended at a decision");
     assert!(decided * 2 < seeds.max(2), "{decided} of {seeds}");
+}
+
+#[test]
+fn control_without_a_switch() {
+    run_seeds_and(120, &[], |seed, log| {
+        run(seed, log, false)
+            .map(drop)
+            .map_err(|error| told(&error))
+    });
 }
 
 #[test]

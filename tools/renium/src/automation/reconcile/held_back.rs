@@ -91,12 +91,19 @@ struct Store<'a> {
 enum Before {
     /// It stays there in the files.
     Stays,
-    /// Studio took it along, as it was then.
-    Came(SettingsBytecodeInstance),
+    /// It comes, as it was then, and whether it is or was code.
+    Comes(SettingsBytecodeInstance, bool),
 }
 
-/// These by the store an instance is new in and its id there.
-type Elsewhere<'a> = HashMap<(&'a Path, &'a str), Before>;
+/// The instances that Studio took from one service to another: both stores go
+/// by one decision about each.
+#[derive(Default)]
+struct Elsewhere<'a> {
+    /// By the store an instance is new in and its id there.
+    new: HashMap<(&'a Path, &'a str), Before>,
+    /// Whether one that a store held at the last sync stays there.
+    stays: HashMap<(&'a Path, usize), bool>,
+}
 
 /// A store as the files get it, `None` where nothing is held back, and whether
 /// one of its instances is a script, where scripts are told apart.
@@ -153,15 +160,15 @@ impl HeldBack {
             Some(SnapshotEntry::File(bytes)) => Ok(Some(bytes.clone())),
             _ => Ok(None),
         };
+        let scope = ScopeSet::new(paths);
         let mut stood = self.stand_in(
             root,
             studio.entries.keys(),
-            last,
+            (last, &scope),
             [&|path| of(files, path), &|path| of(studio, path)],
         )?;
         let entry = |bytes: &FileBytes| SnapshotEntry::File(bytes.clone());
         let states = (SnapshotEntry::Directory, entry);
-        let scope = ScopeSet::new(paths);
         let held = stood.held_at_pull(self);
         let placed = stood.place((staged, &scope), &mut studio.entries, states)?;
         Ok((!placed.is_empty(), held))
@@ -169,12 +176,12 @@ impl HeldBack {
 
     /// What stands at the `paths` of Studio, and at those its scripts go by,
     /// once what is held back is as the last sync has it. Only what differs is
-    /// told.
+    /// told. Of what is in `scope` Studio was read.
     pub(crate) fn stand_in<'a>(
         self,
         root: &Path,
         paths: impl Iterator<Item = &'a PathBuf>,
-        last: LastHeld<'_>,
+        (last, scope): (LastHeld<'_>, &ScopeSet),
         [files, studio]: Sides<'_>,
     ) -> Result<Stood> {
         let mut stood = Stood::default();
@@ -209,7 +216,7 @@ impl HeldBack {
                 stood.files.insert((*path).clone(), Some(given.clone()));
             }
         }
-        let elsewhere = from_other_services(&stores, last, self.beside_code)?;
+        let elsewhere = from_other_services(&stores, (last, scope), self.beside_code)?;
         for store in &stores {
             let Some(bytes) = self.given(store, &elsewhere)? else {
                 continue;
@@ -435,14 +442,14 @@ impl HeldBack {
                 let below = instance
                     .parent_index
                     .is_some_and(|parent| new_whole[parent]);
-                let elsewhere = elsewhere.get(&(store.path, &*now.instances[at].settings_id));
-                let is_code = is_code(None, Some(at));
-                if matches!(elsewhere, Some(Before::Stays)) || !below && !is_code {
-                    continue;
-                }
-                new_whole[at] = true;
-                if let Some(Before::Came(was)) = elsewhere {
-                    self.hold_what_came(&mut instance, was, !is_code);
+                let id = &*now.instances[at].settings_id;
+                match elsewhere.new.get(&(store.path, id)) {
+                    Some(Before::Stays) => continue,
+                    Some(Before::Comes(was, is_code)) => {
+                        self.hold_what_came(&mut instance, was, !is_code);
+                    }
+                    None if !below && !is_code(None, Some(at)) => continue,
+                    None => new_whole[at] = true,
                 }
             }
             row_of_now[at] = Some(rows.len());
@@ -464,8 +471,13 @@ impl HeldBack {
             let gone = row_of_was[at].is_none()
                 && above.is_some()
                 && !replaced.contains(&instance.settings_id)
-                && !is_code(Some(at), None)
-                && left(at).is_some_and(|files| is_as_it_was(files, instance));
+                && match elsewhere.stays.get(&(store.path, at)) {
+                    Some(stays) => *stays,
+                    None => {
+                        !is_code(Some(at), None)
+                            && left(at).is_some_and(|files| is_as_it_was(files, instance))
+                    }
+                };
             if gone {
                 row_of_was[at] = Some(rows.len());
                 rows.push(Row {
@@ -791,38 +803,21 @@ impl<'a> Store<'a> {
         }
     }
 
-    /// The instances that Studio has here and the last sync has not, where
-    /// scripts are told apart those of new code and what it holds.
-    fn new_rows(&self) -> Vec<usize> {
+    /// The instances that Studio has here and the last sync has not, and whether
+    /// each is new code or stands below some, where scripts are told apart.
+    fn new_rows(&self) -> Vec<(usize, bool)> {
         let was = rows_by_id(&self.was);
         let code = &self.code[1];
-        let mut new = vec![false; self.now.instances.len()];
+        let mut with_code = vec![false; self.now.instances.len()];
+        let mut new = Vec::new();
         for (at, row) in self.now.instances.iter().enumerate() {
-            let below = row.parent_index.is_some_and(|parent| new[parent]);
-            new[at] = !was.contains_key(&*row.settings_id)
-                && (below || code.get(at).is_none_or(|code| *code));
+            if !was.contains_key(&*row.settings_id) {
+                let below = row.parent_index.is_some_and(|parent| with_code[parent]);
+                with_code[at] = below || code.get(at) == Some(&true);
+                new.push((at, with_code[at]));
+            }
         }
-        (0..new.len()).filter(|at| new[*at]).collect()
-    }
-
-    /// Whether scripts are told apart and Studio's instance at `at` is no code.
-    fn is_beside_code(&self, at: usize) -> bool {
-        self.code[1].get(at) == Some(&false)
-    }
-
-    /// Which instances of the last sync the files still have here where
-    /// scripts are told apart.
-    fn stays_in_files(&self) -> Vec<bool> {
-        let [files, now] = [&self.files, &self.now].map(rows_by_id);
-        let mut stays = Vec::with_capacity(self.was.instances.len());
-        for (at, row) in self.was.instances.iter().enumerate() {
-            let is_there = now.contains_key(&*row.settings_id);
-            let above = row.parent_index.is_none_or(|parent| stays[parent]);
-            let files = files.get(&*row.settings_id);
-            let is_left = files.is_some_and(|at| is_as_it_was(&self.files.instances[*at], row));
-            stays.push(is_there || above && is_left && self.code[0].get(at) == Some(&false));
-        }
-        stays
+        new
     }
 }
 
@@ -858,7 +853,7 @@ pub(super) fn given_both_ways(
     let given = |store: &Store<'_>, known: Option<Given>| {
         let given = match known {
             Some((given, _)) => given,
-            None => switches.given(store, &Elsewhere::new())?,
+            None => switches.given(store, &Elsewhere::default())?,
         };
         let is_held = given.is_some();
         anyhow::Ok((given.unwrap_or_else(|| store.held.clone()), is_held))
@@ -905,90 +900,109 @@ fn is_as_it_was(files: &SettingsBytecodeInstance, was: &SettingsBytecodeInstance
         && files.attributes == was.attributes
 }
 
-/// What the `last` sync had in another service of the instances that are new
-/// in one of the `stores`. Where scripts are told apart, one that is no code
-/// and that Studio took out of what it stood in stays there, as long as that
-/// does.
+/// Instances that are new in a store, by what tells them in another.
+type Came<'a> = HashMap<(&'a str, &'a str), Vec<(&'a Store<'a>, usize)>>;
+
+/// The store and the number in it of the one that is new in another store than
+/// that at `path`, and was `row` there.
+fn came_from<'a>(
+    came: &Came<'a>,
+    path: &Path,
+    row: &SettingsBytecodeInstance,
+) -> Option<(&'a Store<'a>, usize)> {
+    let rows = came.get(&told_by(row))?;
+    let mut others = rows.iter().filter(|(store, at)| {
+        store.path != path && store.now.instances[*at].class_name == row.class_name
+    });
+    others.next().copied()
+}
+
+/// What Studio took from one service to another since the `last` sync. Where
+/// scripts are told apart, one that is no code on either side stays where it
+/// was, as long as what it stood in does. Of a service that is not in `scope`
+/// Studio was not read.
 fn from_other_services<'a>(
     stores: &'a [Store<'a>],
-    last: LastHeld<'_>,
+    (last, scope): (LastHeld<'_>, &ScopeSet),
     beside_code: bool,
 ) -> Result<Elsewhere<'a>> {
-    let mut came = Came::new();
+    let mut found = Elsewhere::default();
+    let (mut came, mut with_code) = (Came::new(), Came::new());
     for store in stores {
-        for at in store.new_rows() {
-            let row = &store.now.instances[at];
-            came.entry(told_by(row)).or_default().push((store, at));
+        for (at, is_with_code) in store.new_rows() {
+            let told = told_by(&store.now.instances[at]);
+            came.entry(told).or_default().push((store, at));
+            if is_with_code {
+                with_code.entry(told).or_default().push((store, at));
+            }
         }
     }
-    let mut found = Elsewhere::new();
     if came.is_empty() {
         return Ok(found);
     }
+    let is_code =
+        |store: &Store<'_>, side: usize, at: usize| store.code[side].get(at) == Some(&true);
     for store in stores {
-        let now = rows_by_id(&store.now);
-        let gone = (store.was.instances.iter().enumerate())
-            .filter(|(_, row)| !now.contains_key(&*row.settings_id))
-            .map(|(at, _)| at)
-            .collect::<Vec<_>>();
-        let stays = match beside_code && !gone.is_empty() {
-            true => store.stays_in_files(),
-            false => Vec::new(),
-        };
-        for at in gone {
-            let stays = stays.get(at).is_some_and(|stays| *stays);
-            note_elsewhere(&mut found, &came, (store.path, &store.was, at), stays);
+        let [files, now] = [&store.files, &store.now].map(rows_by_id);
+        let mut stays = Vec::with_capacity(store.was.instances.len());
+        for (at, row) in store.was.instances.iter().enumerate() {
+            if now.contains_key(&*row.settings_id) {
+                stays.push(true);
+                continue;
+            }
+            let above = row.parent_index.is_none_or(|parent| stays[parent]);
+            let was_code = is_code(store, 0, at);
+            let Some((to, there)) = came_from(&came, store.path, row) else {
+                let files = files.get(&*row.settings_id);
+                let is_left =
+                    files.is_some_and(|at| is_as_it_was(&store.files.instances[*at], row));
+                stays.push(beside_code && above && !was_code && is_left);
+                continue;
+            };
+            let code = !beside_code || was_code || is_code(to, 1, there);
+            let id = &*to.now.instances[there].settings_id;
+            stays.push(above && !code);
+            found.stays.insert((store.path, at), above && !code);
+            let before = match above && !code {
+                true => Before::Stays,
+                false => Before::Comes(row.clone(), code),
+            };
+            found.new.insert((to.path, id), before);
         }
     }
-    // Studio may have one in two services, and a pull of one reads no other.
-    came.retain(|_, rows| {
+    with_code.retain(|_, rows| {
         rows.retain(|(store, at)| {
             let id = &*store.now.instances[*at].settings_id;
-            store.is_beside_code(*at) && !found.contains_key(&(store.path, id))
+            !found.new.contains_key(&(store.path, id))
         });
         !rows.is_empty()
     });
-    if came.is_empty() {
+    if with_code.is_empty() {
         return Ok(found);
     }
-    for path in last.files.hashes.keys().filter(|path| is_store_path(path)) {
+    let stored = last.files.hashes.keys();
+    for path in stored.filter(|path| is_store_path(path) && !scope.contains(path)) {
         let Some(bytes) = last.kept(path) else {
             continue;
         };
         let was = SettingsBytecode::decode_cached(&bytes)?;
-        for at in 0..was.instances.len() {
-            note_elsewhere(&mut found, &came, (path, &was, at), true);
+        let code = has_code(&was.instances);
+        let mut comes = vec![false; was.instances.len()];
+        for (at, row) in was.instances.iter().enumerate() {
+            let Some((to, there)) = came_from(&with_code, path, row) else {
+                continue;
+            };
+            let code = code[at] || is_code(to, 1, there);
+            comes[at] = code || row.parent_index.is_some_and(|parent| comes[parent]);
+            let before = match comes[at] {
+                true => Before::Comes(row.clone(), code),
+                false => Before::Stays,
+            };
+            let id = &*to.now.instances[there].settings_id;
+            found.new.insert((to.path, id), before);
         }
     }
     Ok(found)
-}
-
-/// Instances that are new in a store, by what tells them in another.
-type Came<'a> = HashMap<(&'a str, &'a str), Vec<(&'a Store<'a>, usize)>>;
-
-/// Notes for those that `came` what the store at a path `was` to hold at `at`,
-/// which `stays` there in the files where Studio did not take it along with
-/// what it stood in.
-fn note_elsewhere<'a>(
-    found: &mut Elsewhere<'a>,
-    came: &Came<'a>,
-    (path, was, at): (&Path, &SettingsBytecode, usize),
-    stays: bool,
-) {
-    let row = &was.instances[at];
-    for (store, now) in came.get(&told_by(row)).into_iter().flatten() {
-        let instance = &store.now.instances[*now];
-        if store.path == path || instance.class_name != row.class_name {
-            continue;
-        }
-        let above = [(was, row), (&store.now, instance)]
-            .map(|(rows, row)| row.parent_index.map(|at| told_by(&rows.instances[at])));
-        let before = match stays && store.is_beside_code(*now) && above[0] != above[1] {
-            true => Before::Stays,
-            false => Before::Came(row.clone()),
-        };
-        found.insert((store.path, &*instance.settings_id), before);
-    }
 }
 
 /// What tells an instance in another service too: its UniqueId, or its id

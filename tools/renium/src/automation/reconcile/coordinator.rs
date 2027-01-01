@@ -166,11 +166,36 @@ impl HeldAtStart {
         };
         let sides: Sides<'_> = [&|_| Ok(bytes(files)), &|_| Ok(bytes(Some(is)))];
         let paths = std::iter::once(path);
-        let stood = (self.switches).stand_in(root, paths, self.last(), sides)?;
+        let scope = ScopeSet::new(std::iter::once(path));
+        let stood = (self.switches).stand_in(root, paths, (self.last(), &scope), sides)?;
         Ok(stood
             .at(path)
             .map_or_else(|| is.clone(), SnapshotEntry::File))
     }
+}
+
+/// Takes the files a push made into the `merged` ones, and into what was sent
+/// where that is `beside` what Studio's switches hold back. Answers their paths.
+fn written_by_push(
+    root: &Path,
+    generated: ProjectSnapshot,
+    mut beside: Option<(&HeldAtStart, &mut ProjectSnapshot)>,
+    merged: &mut ProjectSnapshot,
+) -> Result<Vec<PathBuf>> {
+    let mut written = Vec::new();
+    for (path, entry) in generated.entries {
+        let for_files = match &mut beside {
+            Some((held, sent)) => {
+                let files = held.without_it(root, &path, [&**sent, &*merged], &entry)?;
+                sent.entries.insert(path.clone(), entry);
+                files
+            }
+            None => entry,
+        };
+        merged.entries.insert(path.clone(), for_files);
+        written.push(path);
+    }
+    Ok(written)
 }
 
 impl ReconcileCapture {
@@ -2778,18 +2803,10 @@ impl Coordinator {
             let generated_paths = generated.entries.keys().cloned().collect::<HashSet<_>>();
             if !generated_paths.is_empty() {
                 apply_snapshot_paths(&stage.project_root, &generated_paths, &generated)?;
-                for (path, entry) in generated.entries {
-                    let for_files = match (&held_back, &mut whole) {
-                        (Some(held), Some((sent, _))) => {
-                            let files = held.without_it(root, &path, [&*sent, &merged], &entry)?;
-                            sent.entries.insert(path.clone(), entry);
-                            files
-                        }
-                        _ => entry,
-                    };
-                    merged.entries.insert(path.clone(), for_files);
-                    changes.studio.insert(path);
-                }
+                let whole = whole.as_mut().map(|(sent, _)| sent);
+                let beside = held_back.as_ref().zip(whole);
+                let written = written_by_push(root, generated, beside, &mut merged)?;
+                changes.studio.extend(written);
             }
             log_reconcile_timing("Studio push", phase);
             let phase = Instant::now();
