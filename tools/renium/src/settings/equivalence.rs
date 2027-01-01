@@ -10508,16 +10508,8 @@ pub(crate) fn reconciliation_property_is_unknown_when_absent(
     class_name: &str,
     name: &str,
 ) -> bool {
-    // Every capture and store spells a script's Disabled flag and a weld's
-    // State of 0 as Enabled and carries it only for a disabled one, so a record
-    // without it says it is enabled; reflection alone would call the field
-    // unserialized.
-    if name == "Enabled"
-        && (class_name == "WeldConstraint"
-            || database.is_some_and(|database| {
-                crate::rbx::decode::rbx_reflection_class_is_a(database, class_name, "BaseScript")
-            }))
-    {
+    // A record without a switch says it is on.
+    if database.is_some_and(|database| crate::rbx::decode::is_switch(database, class_name, name)) {
         return false;
     }
     // Every capture saves the Terrain, and one without voxels is an empty one.
@@ -10574,13 +10566,8 @@ pub(crate) fn reconciliation_property_value_is_default(
     let Ok(database) = rbx_reflection_database::get() else {
         return false;
     };
-    // Reflection knows the legacy Disabled=false default, not the canonical
-    // Enabled spelling; a legacy store that said Disabled=false arrives here
-    // as Enabled=true.
-    if name == "Enabled"
-        && value == &Value::Bool(true)
-        && crate::rbx::decode::rbx_reflection_class_is_a(database, class_name, "BaseScript")
-    {
+    // A legacy store that said Disabled=false arrives here as Enabled=true.
+    if value == &Value::Bool(true) && crate::rbx::decode::is_switch(database, class_name, name) {
         return true;
     }
     let Some(default) = reflection_default_settings_value(database, class_name, name) else {
@@ -11197,6 +11184,26 @@ mod tests {
 
     use super::*;
     use crate::settings::bytecode::SETTINGS_BINARY_VERSION;
+
+    /// A record names the switch of a constraint or a script only where it is
+    /// off, and one that does not name it says it is on.
+    #[test]
+    fn a_switch_that_is_off_differs_from_one_not_named() {
+        let database = rbx_reflection_database::get().unwrap();
+        for class in ["WeldConstraint", "Script", "LocalScript"] {
+            let is_default =
+                |on: bool| reconciliation_property_value_is_default(class, "Enabled", &json!(on));
+            assert!(is_default(true) && !is_default(false), "{class}");
+            assert!(!reconciliation_property_is_unknown_when_absent(
+                Some(database),
+                class,
+                "Enabled"
+            ));
+            assert!(crate::rbx::decode::property_has_serialized_form(
+                database, class, "Enabled"
+            ));
+        }
+    }
 
     #[test]
     fn ids_are_aligned_beside_a_run_one_copy_alone_holds() {
