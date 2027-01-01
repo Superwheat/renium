@@ -650,15 +650,24 @@ function BridgePluginRuntime.start(context)
 	if RunService:IsEdit() then
 		Config.looks.watch()
 	end
-	function Config.moveQuietly(instance, parent)
-		if not RunService:IsEdit() then
-			instance.Parent = parent
-			return
-		end
+	-- What Renium changes for a moment is no edit, neither for the files nor for
+	-- the user's undo.
+	local function quietly(expect, change)
 		BridgePluginRuntime.withSuppression(Config.studioChanges, function()
-			Config.studioChanges.expectParentChange(instance, parent)
-			instance.Parent = parent
+			expect()
+			requireChildModule("BridgeRun").withoutUndo(change)
 		end)
+	end
+	function Config.moveQuietly(instance, parent)
+		local function move()
+			instance.Parent = parent
+		end
+		if not RunService:IsEdit() then
+			return move()
+		end
+		quietly(function()
+			Config.studioChanges.expectParentChange(instance, parent)
+		end, move)
 	end
 	function Config.followSounds()
 		return requireChildModule("BridgeSounds").follow(RuntimeApi.pathOf)
@@ -720,14 +729,15 @@ function BridgePluginRuntime.start(context)
 			return device
 		end,
 		set = function(instance, property, value)
-			if not RunService:IsEdit() then
+			local function set()
 				instance[property] = value
-				return
 			end
-			BridgePluginRuntime.withSuppression(Config.studioChanges, function()
+			if not RunService:IsEdit() then
+				return set()
+			end
+			quietly(function()
 				Config.studioChanges.expectPropertyEvent(instance, property, value)
-				instance[property] = value
-			end)
+			end, set)
 		end,
 	})
 	Config.creatorApi = whenNeeded("BridgeCreatorApi", {
