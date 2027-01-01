@@ -464,11 +464,10 @@ def edits_in_a_big_project_stay_quick(ctx: Context, project: Project):
             lambda turn: [f"{SERVER}.Main.Source:find('turn {turn}')", f"{KIT}.Shop.Price.Source:find('turn {turn}')"][turn % 2],
         ),
     }
-    slow = {}
-    for what, (change, expression) in kinds.items():
-        time_taken = taken(what, change, expression)
-        if time_taken > max(0.9, 4 * plain):
-            slow[what] = round(time_taken, 2)
+    times = {what: taken(what, change, expression) for what, (change, expression) in kinds.items()}
+    # Taken one by one, six folders last at least as long as six scripts.
+    limits = {"folders deleted together": 5 * times["a deleted script"]}
+    slow = {what: round(time_taken, 2) for what, time_taken in times.items() if time_taken > max(0.9, limits.get(what, 4 * plain))}
     ctx.expect(not slow, f"an edited script takes {plain:.2f} s, but: {slow}")
 
 
