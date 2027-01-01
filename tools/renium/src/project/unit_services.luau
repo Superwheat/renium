@@ -1094,7 +1094,7 @@ function Http.GenerateGUID(_, braces)
 	return if braces == false then text else `\{{text}}`
 end
 function Http.UrlEncode(_, text)
-	return (string.gsub(text, "[^%w%-_%.~]", function(letter)
+	return (string.gsub(text, "%W", function(letter)
 		return string.format("%%%02X", string.byte(letter))
 	end))
 end

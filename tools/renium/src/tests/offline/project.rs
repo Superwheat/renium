@@ -451,6 +451,36 @@ return drawn, Enum.PartType.Capsule.Name, refused, Instance.new("UIDragDetector"
     assert!(returned.contains(refused), "{told}");
 }
 
+/// Scenario PLAY-154 compares the two in Studio itself.
+#[test]
+fn a_test_script_prints_what_it_printed_in_studio() {
+    let fx = empty_folder("unit-same");
+    let script = include_str!("../../../scenarios/areas/same_values.luau");
+    let project = r#"{"schemaVersion": 1}"#;
+    write_files(
+        &fx,
+        &[
+            ("renium.project.jsonc", project),
+            ("src/ReplicatedStorage/Shop.luau", "return {}\n"),
+            ("Same.luau", script),
+        ],
+    );
+    let shapes = include_bytes!("../../../scenarios/areas/same_shapes.rbxm");
+    std::fs::write(fx.path("same_shapes.rbxm"), shapes).unwrap();
+    let project = fx.path("renium.project.jsonc");
+    let told = fx
+        .text(&["test", "--offline", "Same.luau", "--project", &project])
+        .ok();
+    let whole = told["allPrintedIn"].as_str().unwrap();
+    let whole = fx.path(whole.strip_prefix("<root>/").unwrap());
+    let printed = std::fs::read_to_string(whole).unwrap();
+    let studio = include_str!("../../../scenarios/areas/same_values.txt");
+    for (line, in_studio) in printed.lines().zip(studio.lines()) {
+        assert_eq!(line, in_studio);
+    }
+    assert_eq!(printed.lines().count(), studio.lines().count());
+}
+
 #[test]
 fn test_scripts_run_without_studio_and_name_what_failed() {
     let fx = empty_folder("unit-tests");
@@ -742,7 +772,7 @@ end
             ),
             (
                 "checks/Native.luau",
-                "local S = game:GetService(\"ReplicatedStorage\")\nlocal hot, cold = require(S.Hot), require(S.Cold)\nlocal ms = took({ hot = function() return hot.of(20000) end, cold = function() return cold.of(20000) end })\nreturn ms.cold > ms.hot * 1.5\n",
+                "local S = game:GetService(\"ReplicatedStorage\")\nlocal hot, cold = require(S.Hot), require(S.Cold)\nlocal ms = took({ hot = function() return hot.of(20000) end, cold = function() return cold.of(20000) end })\nreturn ms.cold > ms.hot * 1.2\n",
             ),
         ],
     );

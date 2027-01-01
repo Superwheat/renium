@@ -191,6 +191,10 @@ Enum = setmetatable({}, {
 	end,
 })
 
+-- Studio rounds each step to single precision.
+local function single(number)
+	return vector.create(number, 0, 0).x
+end
 local vectorMembers = {
 	Dot = vector.dot,
 	Cross = vector.cross,
@@ -203,7 +207,9 @@ local vectorMembers = {
 	Floor = vector.floor,
 	Ceil = vector.ceil,
 	Sign = vector.sign,
-	Angle = vector.angle,
+	Angle = function(one, other, axis)
+		return single(vector.angle(one, other, axis))
+	end,
 	FuzzyEq = function(one, other, off)
 		return vector.magnitude(one - other) <= (off or 1e-5)
 	end,
@@ -270,7 +276,7 @@ local makeVector2 = heldType("Vector2", { "X", "Y" }, {
 	hasOldNames = true,
 	methods = {
 		Angle = function(self, other, isSigned)
-			local angle = math.atan2(self:Cross(other), self:Dot(other))
+			local angle = single(math.atan2(self:Cross(other), self:Dot(other)))
 			return if isSigned then angle else math.abs(angle)
 		end,
 		FuzzyEq = function(self, other, off)
@@ -306,18 +312,24 @@ local makeColor = heldType("Color3", { "R", "G", "B" }, {
 			return string.format("%02x%02x%02x", byte(self.R), byte(self.G), byte(self.B))
 		end,
 		ToHSV = function(self)
-			local high, low = math.max(self.R, self.G, self.B), math.min(self.R, self.G, self.B)
-			local span, hue = high - low, 0
-			if span > 0 then
-				if high == self.R then
-					hue = (self.G - self.B) / span % 6
-				elseif high == self.G then
-					hue = (self.B - self.R) / span + 2
-				else
-					hue = (self.R - self.G) / span + 4
-				end
+			local red, green, blue = self.R, self.G, self.B
+			local high, low = math.max(red, green, blue), math.min(red, green, blue)
+			local span = single(high - low)
+			if span == 0 then
+				return 0, 0, high
 			end
-			return hue / 6, if high == 0 then 0 else span / high, high
+			local function off(part)
+				return single(single(high - part) / span)
+			end
+			local hue
+			if high == red then
+				hue = if low == green then 5 + off(blue) else 1 - off(green)
+			elseif high == green then
+				hue = if low == blue then 1 + off(red) else 3 - off(blue)
+			else
+				hue = if low == red then 3 + off(green) else 5 - off(red)
+			end
+			return single(single(hue) / 6), single(span / high), high
 		end,
 	},
 })
@@ -339,11 +351,16 @@ Color3 = library("Color3", {
 		return makeColor((number // 65536) / 255, (number // 256 % 256) / 255, (number % 256) / 255)
 	end,
 	fromHSV = function(hue, saturation, value)
-		local function part(offset)
-			local at = (offset + hue * 6) % 6
-			return value - value * saturation * math.clamp(math.min(at, 4 - at), 0, 1)
+		saturation, value = single(saturation), single(value)
+		local sixths = single(single(hue) * 6)
+		local whole = math.floor(sixths)
+		local share = single(sixths - whole)
+		local function less(by)
+			return single(value * single(1 - single(saturation * by)))
 		end
-		return makeColor(part(5), part(3), part(1))
+		local low, falling, rising = less(1), less(share), less(single(1 - share))
+		local reds = { value, falling, low, low, rising, value }
+		return makeColor(reds[whole % 6 + 1], reds[(whole + 4) % 6 + 1], reds[(whole + 2) % 6 + 1])
 	end,
 })
 
@@ -358,7 +375,7 @@ makeUDim2 = heldType("UDim2", { "X", "Y" }, {
 		Lerp = function(self, other, share)
 			local function between(one, two)
 				return makeUDim(
-					one.Scale + (two.Scale - one.Scale) * share,
+					one.Scale + single(single(two.Scale - one.Scale) * single(share)),
 					math.round(one.Offset + (two.Offset - one.Offset) * share)
 				)
 			end
@@ -410,7 +427,7 @@ local function anglesOf(frame, order)
 	else
 		angles[a], angles[c] = math.atan2(way * at(c, b), at(b, b)), 0
 	end
-	return angles[0], angles[1], angles[2]
+	return single(angles[0]), single(angles[1]), single(angles[2])
 end
 function frameMethods.ToEulerAngles(frame, order)
 	return anglesOf(frame, order)
@@ -621,8 +638,9 @@ local function drawn(state, range)
 		local number = draw(state)
 		return (number * (range // 65536) + number * (range % 65536) // 65536) // 65536
 	end
+	-- Of so many, Studio never draws the last one.
 	local low = draw(state)
-	return host.wide(low, draw(state), range)
+	return host.wide(low, draw(state), range - 1)
 end
 local randomMethods = {}
 function randomMethods.NextNumber(self, low, high)
@@ -635,7 +653,7 @@ function randomMethods.NextNumber(self, low, high)
 		first, second = draw(state), draw(state)
 	end
 	local share = first / 2 ^ 64 + second / 2 ^ 32
-	return if low then low + (high - low) * share else share
+	return if low then low * (1 - share) + high * share else share
 end
 function randomMethods.NextInteger(self, low, high)
 	if high < low then
@@ -652,10 +670,10 @@ function randomMethods.Shuffle(self, list)
 end
 function randomMethods.NextUnitVector(self)
 	local state = getmetatable(self).state
-	local angle = draw(state) / 2 ^ 32 * 2 * math.pi
-	local height = draw(state) / 2 ^ 32 * 2 - 1
-	local wide = math.sqrt(1 - height * height)
-	return vector.create(wide * math.cos(angle), wide * math.sin(angle), height)
+	local angle = single(single(draw(state) / 2 ^ 32) * single(2 * math.pi))
+	local height = single(single(draw(state) / 2 ^ 32) * 2 - 1)
+	local wide = single(math.sqrt(single(1 - single(height * height))))
+	return vector.create(wide * single(math.cos(angle)), wide * single(math.sin(angle)), height)
 end
 local function newRandom(numbers, at)
 	return setmetatable({}, {

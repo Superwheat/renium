@@ -6,3 +6,5 @@ rustflags = ["-C", "target-feature=+crt-static"]
 # Luau's compiler checks itself where this is missing, for a sixth of its time.
 [env]
 CXXFLAGS = "-DNDEBUG"
+# A Mac would round math.noise once where Studio does so twice.
+CXXFLAGS_aarch64_apple_darwin = "-ffp-contract=off"

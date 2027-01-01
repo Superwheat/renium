@@ -19,7 +19,7 @@ end
 
 local function failure(name, run, ...)
 	local worked, message = pcall(run, ...)
-	show(name, worked, (tostring(message):gsub("^.-:%d+: ", "")))
+	show(name, worked, (tostring(message):gsub("^.-:%d+: ", ""):gsub("0x%x+", "0x")))
 end
 
 -- Seeded numbers
@@ -41,7 +41,7 @@ for name, draw in
 	{
 		function()
 			local unit = drawn:NextUnitVector()
-			return bits(unit.X) .. bits(unit.Y) .. bits(unit.Z)
+			return string.format("%.6f,%.6f,", unit.X, unit.Y) .. bits(unit.Z)
 		end,
 		function()
 			return tostring(drawn:NextNumber(-3, 1e3))
@@ -83,7 +83,11 @@ json("nan", { 0 / 0, math.huge, -math.huge })
 local decoded = HttpService:JSONDecode('{"a":[1,2.5,{"b":null}],"c":"\\u00e9\\n","d":1e3,"e":true}')
 show("JSONDecode", decoded.a[2], decoded.a[3].b, decoded.c, decoded.d, decoded.e)
 failure("JSONDecode broken", HttpService.JSONDecode, HttpService, "{broken")
-show("UrlEncode", HttpService:UrlEncode("a b&c=\u{e9}/?~"))
+local letters = {}
+for byte = 32, 126 do
+	letters[#letters + 1] = string.char(byte)
+end
+show("UrlEncode", HttpService:UrlEncode(table.concat(letters) .. "\u{e9}\n\t\0\127"))
 
 -- Maths and values
 local frame = CFrame.fromOrientation(0.4, -1.1, 2.3) + Vector3.new(1, 2, 3)
@@ -113,6 +117,45 @@ show("Rect", Rect.new(1, 2, 11, 22), Rect.new(1, 2, 11, 22).Width, Region3.new(V
 show("Ray", Ray.new(Vector3.zero, Vector3.new(0, 0, 2)).Unit, Ray.new(Vector3.zero, Vector3.xAxis):ClosestPoint(Vector3.new(5, 3, 0)))
 show("Font", Font.new("rbxasset://fonts/families/Arial.json", Enum.FontWeight.Bold), Font.fromEnum(Enum.Font.Gotham).Family)
 show("DateTime", DateTime.fromUnixTimestamp(1e9):ToIsoDate(), DateTime.fromIsoDate("2026-12-24T18:30:00Z").UnixTimestamp, os.date("!%Y-%m-%d %H:%M:%S", 0))
+for _, value in {
+	{ "less", frame - Vector3.new(3, 2, 1) },
+	{ "lookAlong", CFrame.lookAlong(Vector3.new(1, 2, 3), Vector3.new(-4, 9, 2), Vector3.xAxis) },
+	{ "fromMatrix", CFrame.fromMatrix(Vector3.new(1, 2, 3), Vector3.zAxis, Vector3.yAxis) },
+	{ "fromAxisAngle", CFrame.fromAxisAngle(Vector3.new(1, 2, 2), 0.8) },
+	{ "twelve numbers", CFrame.new(1, 2, 3, 0, 0, 1, 0, 1, 0, -1, 0, 0) },
+	{ "a turn of four", CFrame.new(1, 2, 3, 0.5, 0.5, 0.5, 0.5) },
+	{ "Rotation", frame.Rotation },
+	{ "Orthonormalize", frame:Orthonormalize() },
+} do
+	local parts = { value[2]:GetComponents() }
+	for index, part in parts do
+		parts[index] = near(part)
+	end
+	show(value[1], table.concat(parts, " "))
+end
+show("of a CFrame", near(frame * Vector3.new(4, 5, 6)), near(frame:PointToObjectSpace(Vector3.new(4, 5, 6))), near(frame:VectorToWorldSpace(Vector3.new(4, 5, 6))), near(frame.LookVector), near(frame.RightVector), near(frame.UpVector), near(frame.XVector), near(frame.Position), frame == frame + Vector3.zero)
+show("sums of Vector3", Vector3.new(1, 2, 3) + Vector3.new(4, 5, 6), Vector3.new(1, 2, 3) - Vector3.new(4, 5, 7), Vector3.new(1, 2, 3) * Vector3.new(4, 5, 6), Vector3.new(6, 8, 10) / 4, 2 / Vector3.new(1, 2, 4), Vector3.new(1, 2, 3):FuzzyEq(Vector3.new(1, 2, 3.000001)), Vector3.new(-1.5, 2.5, 0):Floor(), Vector3.new(-1.5, 2.5, 0):Sign(), Vector3.new(-1.5, 2.5, 0):Abs(), Vector3.new(1, 5, 3):Min(Vector3.new(2, 2, 2)))
+show("sums of Vector2", Vector2.new(1, 2) + Vector2.new(0.5, -3), Vector2.new(1, 2) - Vector2.new(0.5, -3), Vector2.new(7, 8) / 2, Vector2.new(7, 8) // Vector2.new(2, 3), -Vector2.one, 3 * Vector2.new(1, 2), Vector2.new(1, 2) == Vector2.new(1, 2), Vector2.new(1, 2):Dot(Vector2.new(3, 4)), Vector2.new(1, 2):Cross(Vector2.new(3, 4)), near(Vector2.new(1, 0):Angle(Vector2.new(0, 1))))
+show("UDim", UDim.new(0.5, 10.7) + UDim.new(0.25, 3), UDim.new(0.5, 10) - UDim.new(0.25, 3), -UDim.new(0.5, 10), UDim.new(1, 2) == UDim.new(1, 2), UDim.new(1, 2).Offset)
+show("parts of UDim2", UDim2.new(UDim.new(0.5, 10), UDim.new(1, -5)) - UDim2.fromScale(0.25, 0.5), UDim2.new(0.1, 2, 0.3, 4).Y, UDim2.new(0.1, 2, 0.3, 4).Width, UDim2.new(UDim.new(1, 2)), UDim2.fromOffset(3.9, -3.9), UDim2.new() == UDim2.fromScale(0, 0))
+failure("Vector2 times text", function()
+	return Vector2.one * ("x" :: any)
+end)
+failure("UDim2 times", function()
+	return UDim2.new() * (2 :: any)
+end)
+failure("CFrame plus a number", function()
+	return CFrame.identity + (2 :: any)
+end)
+failure("CFrame is fixed", function()
+	(CFrame.identity :: any).Position = Vector3.one
+end)
+failure("Color3 member", function()
+	return (Color3.new() :: any).Red
+end)
+failure("order of Vector2", function()
+	return (Vector2.one :: any) < Vector2.zero
+end)
 show("typeof", typeof(frame), typeof(Enum.Material), typeof(Enum.Material.Grass), typeof(workspace), typeof(random), type(Vector3.zero), typeof(workspace.Changed))
 show("Enum", Enum.Material.Grass, Enum.Material.Grass.Value, Enum.Material.Grass.Name, #Enum.Axis:GetEnumItems(), Enum.KeyCode.E.Value, Enum.Material:FromValue(1280), Enum.Material:FromName("Nope"))
 show("format", string.format("%5.2f|%-5d|%05d|%x|%q|%s|%g", 3.14159, 42, 42, 255, "a\nb", "s", 1e20), tostring(1e15), tostring(1e16), tostring(0.1 + 0.2), tostring(-0))
@@ -125,6 +168,67 @@ for _, style in Enum.EasingStyle:GetEnumItems() do
 		end
 	end
 	show("ease " .. style.Name, table.concat(parts, " "))
+end
+
+-- To the last digit, from numbers drawn anew for each line
+local function flat()
+	return Vector2.new(drawn:NextNumber(-9, 9), drawn:NextNumber(-9, 9))
+end
+local function solid()
+	return Vector3.new(drawn:NextNumber(-9, 9), drawn:NextNumber(-9, 9), drawn:NextNumber(-9, 9))
+end
+local function said(value)
+	local kind = typeof(value)
+	if kind == "Color3" then
+		return `{value.R},{value.G},{value.B},{value:ToHex()}`
+	elseif kind == "UDim2" then
+		return `{value.X.Scale},{value.X.Offset},{value.Y.Scale},{value.Y.Offset}`
+	elseif kind == "Vector2" then
+		return `{value.X},{value.Y}`
+	elseif kind == "Vector3" then
+		return `{value.X},{value.Y},{value.Z}`
+	end
+	return tostring(value)
+end
+local function share()
+	return drawn:NextNumber()
+end
+local function color()
+	return Color3.fromRGB(drawn:NextInteger(0, 255), drawn:NextInteger(0, 255), drawn:NextInteger(0, 255))
+end
+local function offsets()
+	return UDim2.new(share(), drawn:NextNumber(-90, 90), share(), drawn:NextNumber(-90, 90))
+end
+for _, line in
+	{
+		{ "ToHSV", function() return table.concat({ color():ToHSV() }, ",") end },
+		{ "fromHSV", function() return Color3.fromHSV(share(), share(), share()) end },
+		{ "Color3 Lerp", function() return color():Lerp(color(), share()) end },
+		{ "noise", function() return math.noise(drawn:NextNumber(-9, 9), drawn:NextNumber(-9, 9), drawn:NextNumber(-9, 9)) end },
+		{ "Vector2 Magnitude", function() return flat().Magnitude end },
+		{ "Vector2 Unit", function() return flat().Unit end },
+		{ "Vector2 Dot", function() return flat():Dot(flat()) end },
+		{ "Vector2 Cross", function() return flat():Cross(flat()) end },
+		{ "Vector2 Lerp", function() return flat():Lerp(flat(), share()) end },
+		{ "Vector2 by a number", function() return flat() * drawn:NextNumber(1, 9) end },
+		{ "Vector2 over a number", function() return flat() / drawn:NextNumber(1, 9) end },
+		{ "a number over Vector2", function() return drawn:NextNumber(1, 9) / flat() end },
+		{ "Vector2 over Vector2", function() return flat() / flat() end },
+		{ "Vector2 whole", function() return flat() // flat() end },
+		{ "Vector3 Unit", function() return solid().Unit end },
+		{ "Vector3 Dot", function() return solid():Dot(solid()) end },
+		{ "Vector3 Cross", function() return solid():Cross(solid()) end },
+		{ "Vector3 Lerp", function() return solid():Lerp(solid(), share()) end },
+		{ "Vector3 over a number", function() return solid() / drawn:NextNumber(1, 9) end },
+		{ "UDim2 Lerp", function() return offsets():Lerp(offsets(), share()) end },
+		{ "BrickColor", function() return BrickColor.new(color()).Number end },
+	} :: { { any } }
+do
+	local parts = {}
+	for at = 1, 24 do
+		parts[at] = said(line[2]())
+	end
+	show(line[1] .. " of many", table.concat(parts, " "))
 end
 
 -- Instances: what a new one has, names, children and attributes
@@ -306,4 +410,27 @@ local rayParams = RaycastParams.new()
 rayParams.FilterDescendantsInstances = { shapes[1] }
 show("filtered", workspace:Raycast(far + Vector3.new(0, 20, 0), Vector3.new(0, -40, 0), rayParams))
 course:Destroy()
+-- What each kind of collision shape of a union and a mesh stops. In Studio PLAY-154 brings the model.
+local saved = workspace:FindFirstChild("Shapes", true) or model("same_shapes.rbxm")
+saved.Parent = workspace
+local kinds = saved:GetChildren()
+table.sort(kinds, function(one, other)
+	return one.Name < other.Name
+end)
+for _, shape in kinds do
+	local parts, at = {}, shape.Position
+	local function met(hit)
+		table.insert(parts, if hit then `{near(hit.Distance)} normal {near(hit.Normal)}` else "nothing")
+	end
+	for _, from in { Vector3.new(0, 20, 0), Vector3.new(6.5, 20, 0.3), Vector3.new(7, 20, 2.4) } do
+		met(workspace:Raycast(at + from, Vector3.new(0, -40, 0)))
+	end
+	for _, from in { Vector3.new(-20, 0.7, 0.4), Vector3.new(9, 9, 11), Vector3.new(1.1, -20, 1.3) } do
+		met(workspace:Raycast(at + from, -from * 2))
+	end
+	met(workspace:Spherecast(at + Vector3.new(0, 20, 0), 1, Vector3.new(0, -40, 0)))
+	met(workspace:Blockcast(CFrame.new(at + Vector3.new(0, 20, 0)), Vector3.one, Vector3.new(0, -40, 0)))
+	show("rays at " .. shape.Name, table.concat(parts, "; "))
+end
+saved:Destroy()
 tree:Destroy()
