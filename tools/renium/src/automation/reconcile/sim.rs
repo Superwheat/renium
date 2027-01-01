@@ -4219,7 +4219,9 @@ fn holds_only_its_service(path: &Path, entry: Option<&SnapshotEntry>) -> bool {
 
 /// The UniqueId the model's Studio gives the instance `id`.
 pub(super) fn unique_id(id: &str) -> Value {
-    let unique = (id.bytes()).fold(0u128, |all, byte| all << 8 | u128::from(byte));
+    let unique = (id.bytes()).fold(0u128, |all, byte| {
+        (all.wrapping_mul(0x0100_0000_01b3)).wrapping_add(u128::from(byte))
+    });
     json!({"_type": "UniqueId", "value": format!("{unique:032x}")})
 }
 

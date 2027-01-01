@@ -5,6 +5,7 @@
 use super::live_store_edits::edit;
 use super::*;
 use crate::settings::bytecode::blocks::sim::in_blocks;
+use crate::settings::bytecode::for_each_reference_mut;
 use crate::settings::equivalence::canonicalize_instances;
 use crate::tests::support::{SimRng, run_seeds, told};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -36,6 +37,11 @@ fn simulate(seed: u64, [read, held]: [&AtomicUsize; 2]) -> Result<(), String> {
     let (files, studio) = (edited(&mut rng, edits), edited(&mut rng, 1 + edits));
     let (Some(files), Some(studio)) = (files, studio) else {
         return Ok(());
+    };
+    // A capture names Studio's instances anew where it knows none of them.
+    let studio = match rng.below(2) {
+        0 => studio,
+        _ => named_anew(&studio, blocks).map_err(|error| told(&error))?,
     };
     for switches in [(true, false), (false, true), (true, true)] {
         let sides = [&synced, &files, &studio].map(|side| side.clone().into());
@@ -80,6 +86,34 @@ fn simulate(seed: u64, [read, held]: [&AtomicUsize; 2]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn named_anew(store: &[u8], blocks: usize) -> Result<Vec<u8>> {
+    let mut store = decode_settings_bytecode(store)?;
+    let below = store
+        .instances
+        .iter_mut()
+        .filter(|row| row.parent_index.is_some());
+    let mut named = HashMap::new();
+    for (at, row) in below.enumerate() {
+        let id = format!("debug:7_{at}");
+        named.insert(std::mem::replace(&mut row.settings_id, id.clone()), id);
+    }
+    for row in &mut store.instances {
+        for value in row
+            .properties
+            .values_mut()
+            .chain(row.attributes.values_mut())
+        {
+            for_each_reference_mut(value, &mut |reference| {
+                let id = reference.get("settingsId").and_then(Value::as_str);
+                if let Some(id) = id.and_then(|id| named.get(id)) {
+                    reference["settingsId"] = json!(id);
+                }
+            });
+        }
+    }
+    in_blocks(&store, blocks)
 }
 
 #[test]
