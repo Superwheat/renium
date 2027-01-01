@@ -514,23 +514,25 @@ function BridgePluginRuntime.start(context)
 	local networkSimulation = requireChildModule("BridgeNetworkSimulation").create(function()
 		return settings():GetService("NetworkSettings")
 	end)
-	local lentLevel = SETTINGS_PREFIX .. "lentLevel"
-	if RunService:IsEdit() and plugin:GetSetting(lentLevel) == true then
-		plugin:SetSetting(lentLevel, nil)
+	-- All of one Studio process has these settings in common and no other has: a
+	-- test with processes of its own, and another Studio, each have their own mark.
+	local renderSettings = settings():GetService("RenderSettings")
+	if RunService:IsEdit() and renderSettings:GetAttribute("ReniumLentLevel") == true then
+		renderSettings:SetAttribute("ReniumLentLevel", nil)
 	end
 	local RuntimeApi
 	local renderQuality = requireChildModule("BridgeRenderQuality").create(function()
-		return settings():GetService("RenderSettings")
+		return renderSettings
 	end, function()
 		return UserSettings():GetService("UserGameSettings")
 	end, Enum.QualityLevel:GetEnumItems(), if RunService:IsClient() and not RunService:IsEdit()
 		then { before = RunService.RenderStepped, after = RunService.PreAnimation }
 		else nil, {
 		read = function()
-			return plugin:GetSetting(lentLevel)
+			return renderSettings:GetAttribute("ReniumLentLevel")
 		end,
 		write = function(value)
-			plugin:SetSetting(lentLevel, value)
+			renderSettings:SetAttribute("ReniumLentLevel", value)
 		end,
 		inTest = function()
 			return RuntimeApi.isPlayModeRunning()
@@ -5257,7 +5259,7 @@ function BridgePluginRuntime.start(context)
 		local ownPlayer = requireChildModule("BridgePlayer").create(RuntimeApi.coveredBy, BridgePace.unixMillis)
 		ownPlayer.tellTo(RuntimeApi.news)
 		Config.looks.watchLight()
-		task.spawn(requireChildModule("BridgeSounds").watch, RuntimeApi.pathOf, RuntimeApi.news)
+		task.spawn(requireChildModule("BridgeSounds").watch, RuntimeApi.pathOf, RuntimeApi.news, pace.onReal)
 		local readScreen, followScreen = requireChildModule("BridgeScreen").create(RuntimeApi.gui, Config.followSounds, Config.units.followed)
 		Config.bridgeMethodHandlers.playerState = ownPlayer.playerState
 		Config.bridgeMethodHandlers.readScreen = readScreen

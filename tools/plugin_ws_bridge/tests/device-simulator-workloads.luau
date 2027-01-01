@@ -669,6 +669,40 @@ do
 	graphics.handle({ action = "restore" })
 	advance(1.1)
 	same(renderSettings.QualityLevel.Value, 4, "the level that `rbx gfx restore` brings back")
+
+	graphics, lentMark = quality(), nil
+	same(graphics.told(), nil, "a level that nobody set through Renium")
+	graphics.handle({ action = "set", values = { play = 9 } })
+	advance(1.1)
+	local told = graphics.told()
+	assert(string.find(told, "Play draws at level 9 of 21 since `rbx gfx` set it, 4 before", 1, true), told)
+	playRunning = true
+	same(graphics.told(), nil, "whose level it is while a test runs")
+	graphics.handle({ action = "set", values = { play = 3, edit = 2 } })
+	advance(1.1)
+	graphics.handle({ action = "set", values = { play = 5 } })
+	advance(1.1)
+	graphics.comeBack()
+	same(renderSettings.QualityLevel.Value, 5, "a level set in Edit while the test runs")
+	playRunning = false
+	graphics.comeBack()
+	advance(1.1)
+	same(renderSettings.QualityLevel.Value, 9, "the level after a test in which Edit was given another")
+	same(renderSettings.EditQualityLevel.Value, 0, "the level of Edit after that test")
+	graphics.handle({ action = "restore" })
+	advance(1.1)
+	same(renderSettings.QualityLevel.Value, 4, "the level from before all of it")
+	same(graphics.told(), nil, "a level that was put back")
+
+	savedLevel, noted, renderSettings.QualityLevel = 0, 0, levels[0]
+	graphics, playRunning = quality(), true
+	graphics.handle({ action = "set", values = { play = 5 } })
+	advance(1.1)
+	playRunning = false
+	graphics.comeBack()
+	same(renderSettings.QualityLevel.Value, 0, "automatic graphics after a test in which Edit was given a level")
+	assert(graphics.isLeft(), "what Studio saved of it ends with a simulated device")
+	lentMark = nil
 	looking = false
 	advance(0.6)
 	savedLevel, renderSettings.QualityLevel = 0, levels[0]
@@ -780,6 +814,20 @@ do
 	studio.handle({ action = "set", values = { play = 4 } })
 	studio.restore(true)
 	same(renderSettings.QualityLevel.Value, 3, "the level of a Studio that closes before it saw another step")
+	lentMark, renderSettings.QualityLevel = nil, levels[12]
+	player = quality({ before = before, after = after })
+	player.handle({ action = "set", values = { play = 3 } })
+	same(levelAt(begin), 3, "the level of a test")
+	over()
+	lentMark = nil
+	same(levelAt(begin), 12, "the level of a test that Edit has ended")
+	same(player.handle({}).settings.play, 12, "the level it is told to have then")
+	player.handle({ action = "set", values = { play = 3 } })
+	same(levelAt(begin), 3, "the level that it is given again")
+	over()
+	lentMark = nil
+	begin()
+	renderSettings.QualityLevel = levels[3]
 	savedLevel = 0
 	player = quality({ before = before, after = after })
 	player.expect()
@@ -818,6 +866,17 @@ do
 	lagged = false
 	assert(closeBar(), "a level that came with the bar goes with it")
 	same(renderSettings.QualityLevel.Value, 0, "the level once the bar is closed")
+
+	savedLevel, renderSettings.QualityLevel = 10, levels[21]
+	local automatic = quality()
+	assert(automatic.handle({ action = "set", values = { play = 0, edit = 0 } }).left, "Studio goes back to a level that it saved")
+	calls = #edit.calls
+	device(edit, { action = "restore" })
+	assert(table.find(edit.calls, "SetDeviceAsync", calls + 1) and closeBar(), "only a simulated device ends it")
+	local now = automatic.handle({})
+	same(`{now.settings.play} {now.settings.game}`, "0 0", "the level some time after `rbx gfx auto`")
+	assert(not automatic.handle({ action = "set", values = { edit = 3 } }).left, "nothing is left to end")
+	automatic.handle({ action = "restore" })
 	own({ device = "iPhone 7", pixelDensity = 326 })
 end
 

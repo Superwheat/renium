@@ -13,6 +13,8 @@ local properties = {
 function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frames, mark)
 	local baseline = {}
 	local written = {}
+	-- The levels from before those that Edit was given while a test ran.
+	local beforeTest = {}
 	local lent = nil
 	local coming = nil
 	local api = {}
@@ -34,7 +36,7 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 		if gameOk and type(game) == "number" then
 			result.game = game
 		end
-		if lent then
+		if lent and not lent.ended then
 			result.play = lent.level or lent.own.Value
 		elseif coming then
 			result.play = coming
@@ -84,7 +86,10 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 				end
 			end)
 			markOwn(loan.own.Value)
-		elseif not mark.read() and not lent.ended then
+		elseif not mark.read() and (not lent.ended or level and level ~= lent.own.Value) then
+			if lent.ended then
+				lent.own = service.QualityLevel
+			end
 			markOwn(lent.own.Value)
 		end
 		lent.level = if level ~= lent.own.Value then level else nil
@@ -133,6 +138,9 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 			elseif not leaving and value ~= 0 and value ~= service.QualityLevel.Value and isSaved(value) then
 				comeBy(service, value)
 				return
+			elseif value == 0 and (read(service).game or 0) ~= 0 then
+				-- Studio goes back to the one it saved.
+				mark.write(true)
 			end
 		end
 		service[name] = levelsByValue[value]
@@ -153,6 +161,12 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 				baseline[key], written[key] = nil, nil
 			end
 		end
+	end
+
+	-- Whether the daemon has to end the level that Studio saved, for automatic
+	-- graphics in Edit.
+	local function isToEnd()
+		return if not frames and not mark.inTest() and api.isLeft() then true else nil
 	end
 
 	function api.handle(params)
@@ -202,7 +216,7 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 				return { ok = true, settings = read(service), restored = restored, skipped = skipped }
 			end
 			api.restore()
-			return { ok = true, settings = read(service), before = before, restored = true, maximum = maximum }
+			return { ok = true, settings = read(service), before = before, restored = true, maximum = maximum, left = isToEnd() }
 		end
 		local changed = {}
 		local ok, failure = pcall(function()
@@ -231,9 +245,12 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 				baseline[key] = before[key]
 			end
 			written[key] = current[key]
+			if not frames and beforeTest[key] == nil and mark.inTest() then
+				beforeTest[key] = before[key]
+			end
 			changedNames[#changedNames + 1] = key
 		end
-		return { ok = true, settings = current, before = before, changed = changedNames, maximum = maximum }
+		return { ok = true, settings = current, before = before, changed = changedNames, maximum = maximum, left = isToEnd() }
 	end
 
 	-- Studio can bring back a level of its own as it opens its bar of devices,
@@ -319,14 +336,50 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 		return { changed = { "play" }, settings = { play = level }, before = { play = own } }
 	end
 
-	-- Studio may have seen the level of a test that has ended as a frame was
-	-- drawn, and would put it in the place of its own.
+	-- A level that was set while a test ran ends with it, whoever set it. Studio
+	-- may also have seen one that a player had lent as a frame was drawn, and
+	-- would put it in the place of its own.
 	function api.comeBack()
-		local own = mark.read()
-		if type(own) == "number" and not mark.inTest() then
-			mark.write(nil)
-			comeBy(getSettings(), own)
+		if frames or mark.inTest() then
+			return
 		end
+		local service, own = getSettings(), mark.read()
+		local play, edit = beforeTest.play, beforeTest.edit
+		table.clear(beforeTest)
+		for key, level in { play = play, edit = edit } do
+			if written[key] ~= nil then
+				written[key] = level
+				if baseline[key] == level then
+					baseline[key], written[key] = nil, nil
+				end
+			end
+		end
+		if edit then
+			service.EditQualityLevel = levelsByValue[edit]
+		end
+		if play == nil and type(own) == "number" then
+			play = own
+		end
+		if play == 0 then
+			mark.write(true)
+			service.QualityLevel = levelsByValue[0]
+		elseif play then
+			mark.write(nil)
+			comeBy(service, play)
+		end
+	end
+
+	-- What Renium set for good and nobody has put back, for `rbx status`.
+	function api.told(): string?
+		local levels = read(getSettings())
+		for _, key in { "play", "edit" } do
+			local level, before = levels[key], baseline[key]
+			if before ~= nil and written[key] == level and not mark.inTest() then
+				return `{if key == "play" then "Play" else "Edit"} draws at level {level} of {maximum} since \`rbx gfx\` set it, {if before == 0
+					then "automatic" else tostring(before)} before: \`rbx gfx restore\` puts it back`
+			end
+		end
+		return nil
 	end
 
 	-- A test that starts draws at the level set right before it.

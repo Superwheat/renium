@@ -6903,6 +6903,7 @@ updateMouse()
 			launchNonce = status.launchNonce or game:GetAttribute("__ReniumLaunchNonce"),
 			teamCreate = RunService:IsEdit() and #game:GetService("Players"):GetChildren() > 0,
 			placeVersion = game.PlaceVersion,
+			graphics = if RunService:IsEdit() then runtimeContext.renderQuality.told() else nil,
 			changedAt = runtimeContext.changedAt(),
 		}
 	end
