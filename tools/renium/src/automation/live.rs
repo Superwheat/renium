@@ -1085,7 +1085,11 @@ impl Control {
         {
             self.fail("Live sync Studio observer panicked".to_string());
         }
-        self.status.lock_recover().running = false;
+        {
+            let mut status = self.status.lock_recover();
+            status.running = false;
+            status.terrain_observation = None;
+        }
         self.notify_sync_state();
         *self.finished.lock_recover() = true;
         self.finished_event.notify_all();
@@ -6218,7 +6222,9 @@ mod tests {
             key: "place".into(),
             session_id: 1,
         };
+        stopping.status.lock_recover().terrain_observation = Some("retrying".into());
         stopping.finish();
+        assert!(stopping.snapshot()["terrainObservation"].is_null());
         // A push that ends after the session is done all the same.
         let pushed = Rebase::Captured(CapturedState {
             full: false,
