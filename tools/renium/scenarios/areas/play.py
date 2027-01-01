@@ -387,7 +387,7 @@ def _trial(ctx, started, mode):
     for text, count in (("^tried$", 1), ("^extra$", 1), ("^own", 0)):
         ctx.expect(_poll(ctx, lambda: said(text) == count), f"{text} {count} times in the console of mode {mode}")
     # Kits is new with the module it holds, Crate a folder of the place that became a module.
-    held = ctx.rbx("l", "--server", "(require(Kits) :: any).speed = 4 return require(Kits).speed, require(Kits).part, require(Crate), #game.ReplicatedStorage:QueryDescendants('#Kits')", timeout=60)
+    held = ctx.rbx("l", "--server", "(require(game.ReplicatedStorage.Kits) :: any).speed = 4 return Kits.speed, Kits.part, require(game.ReplicatedStorage.Crate), #game.ReplicatedStorage:QueryDescendants('#Kits')", timeout=60)
     ctx.expect(held.get("results") == [4, "part", "held", 1], f"a new module has what it holds in mode {mode}: {held.stdout[:600]}")
     edit = ctx.rbx("l", "--edit", "return game.ServerScriptService.Main.Source", timeout=60)
     ctx.expect_in('print("own"', str(edit.json), "the Edit window keeps its script")
@@ -417,7 +417,7 @@ def a_trial_runs_in_one_test_alone(ctx: Context):
             apart = ctx.rbx("play", "-r", "-p", "1", "--mode", "play", "--with", other, timeout=300)
             _trial(ctx, apart, "multi")
             ctx.rbx("pf", "use", "4x", "-p", "1", timeout=60)
-        ctx.expect_in("new: src/ServerScriptService/Extra.server.luau", str(started.get("trial")), "trial")
+        ctx.expect(re.search(r"new: .*src/ServerScriptService/Extra\.server\.luau", str(started.get("trial"))), f"trial: {started.get('trial')}")
         ctx.expect_in('print("own"', ctx.read(MAIN), "the project keeps its script")
         again = ctx.rbx("play", "-r", timeout=300)
         ctx.expect(again.get("mode") == "multi" and str(again.get("trial")).startswith("none"), f"play -r after a trial: {again.json}")

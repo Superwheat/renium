@@ -953,7 +953,7 @@ pub(crate) fn run(asked: &[PathBuf], with: &[String], project: Option<&Path>) ->
     let failures = (report.get::<Vec<Table>>("failures")?.iter())
         .map(|failure| {
             let error = failure.get::<String>("error")?;
-            let error = with_the_nil(&error, &source);
+            let error = with_the_nil(&error, source);
             Ok([failure.get::<String>("test")?, error])
         })
         .collect::<mlua::Result<Vec<_>>>()?;

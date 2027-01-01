@@ -305,6 +305,15 @@ fn a_script_in_a_folder_of_its_own_stays_there() {
     assert!(stands("Old/init.luau") && !stands("Old.luau"));
     fx.text(&["br", "-f", &store, "Old.Inner"]).ok();
     assert!(stands("Old.luau") && !dir.join("Old").exists());
+    // The folder of the first of two is not taken for the second's.
+    add("Pair", &["-p", "Source=\"return 'one'\""]);
+    add("Level", &["-I", "Pair"]);
+    add("Pair", &["-p", "Source=\"return 'two'\""]);
+    assert!(stands("Pair/init.luau") && stands("Pair_2.luau"));
+    fx.text(&["br", "-f", &store, "Pair[1]"]).ok();
+    assert!(!dir.join("Pair").exists() && !stands("Pair_2.luau"));
+    let left = fs::read_to_string(dir.join("Pair.luau")).unwrap();
+    assert_eq!(left, "return 'two'");
 }
 
 fn source_tree(fx: &Fixture) -> Vec<String> {
