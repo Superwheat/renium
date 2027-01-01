@@ -1912,18 +1912,20 @@ mod tests {
             return;
         }
         let home = crate::tests::support::temp_dir("rodium-path");
-        let of_user = "HOME USERPROFILE APPDATA LOCALAPPDATA XDG_DATA_HOME XDG_CONFIG_HOME PATH";
-        for name in of_user.split(' ') {
+        let of_user = "HOME USERPROFILE APPDATA LOCALAPPDATA XDG_DATA_HOME XDG_CONFIG_HOME";
+        let on_path = home.join("bin");
+        let folders = of_user.split(' ').map(|name| (name, &home));
+        for (name, folder) in folders.chain([("PATH", &on_path)]) {
             // SAFETY: this process runs this test alone.
-            unsafe { std::env::set_var(name, &home) };
+            unsafe { std::env::set_var(name, folder) };
         }
         let missing = program().unwrap_err().to_string();
         assert!(missing.contains("not installed here"), "{missing}");
         let [now, before] = installed().unwrap();
         let [name, older] = PROGRAMS;
         for program_file in [
-            home.join(older),
-            home.join(name),
+            on_path.join(older),
+            on_path.join(name),
             before.join(older),
             now.join(name),
         ] {
