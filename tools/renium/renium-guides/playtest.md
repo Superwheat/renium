@@ -117,7 +117,7 @@ rbx play -s --saves fresh                           # start over: the copy is re
 - `AwardBadge` returns true and awards nothing (`saves.badges`), while `UserHasBadge` gives the real answer. Without the copy the badge is really awarded.
 - Messages of a published place still reach its live servers. Purchases in Studio are always mocked.
 - Play does not start, and names the line, when the game uses something without a copy, such as `GetDistributedCounter`, `QueueService`, `SavePlaceAsync`, or HTTP requests that can change data on another site. `--block-http` starts it all the same: only GET requests work then.
-- For 40 s after such a test a Play the user starts in Studio still uses the copy.
+- A Play the user starts within about 3 s of the end of such a test still uses the copy, or within 40 s where the test never connected. A later one uses the real saves.
 
 In a place that is not published `--saves copy` works with stores that start empty, and `MessagingService` reaches the test's own server. Without it every store raises an error there and `MessagingService` calls never return, so call them in `task.spawn`. What several servers do together is tested in Edit with `server()` ([live Luau](runtime.md)).
 
