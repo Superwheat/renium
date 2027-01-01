@@ -3858,8 +3858,9 @@ local function applyChangedProperty(instance, propertyName, rawValue, change, ct
 		end
 	end
 	-- A reference stays as it is where Studio lacks its new target and still
-	-- has the old one.
+	-- has the old one, unless the files lack that target too.
 	local lacksTarget = decoded == nil and type(rawValue) == "table" and type(rawValue.pathSegments) == "table"
+		and not rawValue.lost
 	local stays = false
 	if lacksTarget then
 		local okRead, held = readProperty(instance, propertyName)

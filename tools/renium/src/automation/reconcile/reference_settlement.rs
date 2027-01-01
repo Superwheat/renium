@@ -1197,6 +1197,51 @@ fn store_of<'a>(service: &str, merged: &'a PathMap<SnapshotEntry>) -> Option<&'a
     })
 }
 
+/// Says of each reference in `changes` whose target `files`, those of the
+/// project at `root`, have nowhere that it is lost: Studio, which keeps a
+/// reference while a target is still to come, empties it.
+pub(super) fn mark_lost_references(
+    changes: &mut EditorChangeSet,
+    (root, files): (&Path, &ProjectSnapshot),
+) -> Result<()> {
+    let mut trees = HashMap::new();
+    let properties = (changes.property_changes.iter_mut()).map(|change| &mut change.properties);
+    for value in properties.flat_map(|properties| properties.values_mut()) {
+        let Some(path) = value["pathSegments"].as_array() else {
+            continue;
+        };
+        let names = [path.first(), path.last()].map(|name| name.and_then(Value::as_str));
+        let [Some(service), Some(name)] = names else {
+            continue;
+        };
+        if standing_at(value, &files.entries, &mut trees)?.is_some() {
+            continue;
+        }
+        let Some(Some((store, _))) = trees.get(service) else {
+            continue;
+        };
+        let id = value.as_object().and_then(reference_id);
+        // A script that is new in the files has no row yet.
+        let is_file_of_it = |path: &PathBuf| {
+            let above = path.parent().and_then(Path::file_name);
+            let file = path.file_name().and_then(|file| file.to_str());
+            let rest = file.and_then(|file| file.strip_prefix(name));
+            !is_store_path(path)
+                && (above == Some(name.as_ref())
+                    || rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('.')))
+        };
+        if !(store.instances.iter()).any(|row| Some(row.settings_id.as_str()) == id)
+            && !files.entries.keys().any(is_file_of_it)
+        {
+            if push_flow::requires_temporary_stage(root)? {
+                return Ok(());
+            }
+            value["lost"] = true.into();
+        }
+    }
+    Ok(())
+}
+
 /// The id of the instance that `merged` has at the path of `reference`, with
 /// the `trees` of the services read so far.
 pub(super) fn standing_at<'a>(
