@@ -693,6 +693,111 @@ return buffer.readu32(drawn, 0), buffer.readu32(drawn, 4), buffer.readu32(drawn,
     );
 }
 
+#[test]
+fn a_broken_test_leaves_the_others_running_and_measured_code_is_as_in_roblox() {
+    let fx = empty_folder("unit-beside");
+    let sum = "local Sum = {}\nfunction Sum.of(many)\n    local n = 0\n    for i = 1, many do\n        n = (n * 7 + i) % 1009\n    end\n    return n\nend\nreturn Sum\n";
+    let hot = format!("--!native\n{sum}");
+    write_files(
+        &fx,
+        &[
+            ("renium.project.jsonc", r#"{"schemaVersion": 1}"#),
+            ("src/ReplicatedStorage/Cold.luau", sum),
+            ("src/ReplicatedStorage/Hot.luau", &hot),
+            (
+                "src/ReplicatedStorage/Broken.spec.luau",
+                "return function()\n    local x = = 1\nend\n",
+            ),
+            (
+                "src/ReplicatedStorage/Whole.spec.luau",
+                r#"return function()
+    it("reads an axis by its name", function()
+        local function along(vector, axis)
+            return vector[axis]
+        end
+        local sum = 0
+        for _ = 1, 1000 do
+            for _, axis in { "X", "Y", "Z" } do
+                sum += along(Vector3.new(1, 2, 3), axis)
+            end
+        end
+        expect(sum).to.equal(6000)
+    end)
+    it("hears its own messages", function()
+        local MessagingService = game:GetService("MessagingService")
+        local heard = {}
+        local subscribed = MessagingService:SubscribeAsync("News", function(message)
+            table.insert(heard, message.Data.text)
+        end)
+        MessagingService:PublishAsync("News", { text = "open" })
+        MessagingService:PublishAsync("Other", { text = "closed" })
+        task.wait(1)
+        subscribed:Disconnect()
+        MessagingService:PublishAsync("News", { text = "late" })
+        task.wait(1)
+        expect(table.concat(heard, " ")).to.equal("open")
+    end)
+end
+"#,
+            ),
+            (
+                "checks/Native.luau",
+                "local S = game:GetService(\"ReplicatedStorage\")\nlocal hot, cold = require(S.Hot), require(S.Cold)\nlocal ms = took({ hot = function() return hot.of(20000) end, cold = function() return cold.of(20000) end })\nreturn ms.cold > ms.hot * 1.5\n",
+            ),
+        ],
+    );
+    let project = fx.path("renium.project.jsonc");
+    let run = |words: &[&str]| {
+        fx.text(&[&["test", "--offline"], words, &["--project", &project]].concat())
+    };
+    let all = run(&[]).value;
+    assert_eq!([&all["passed"], &all["failed"]], [2, 1], "{all}");
+    let broken = all["failures"][0].as_str().unwrap();
+    assert!(broken.contains("Broken.spec.luau:2"), "{broken}");
+    let native = run(&["checks/Native.luau"]).ok();
+    assert_eq!(native["returned"], "true", "{native}");
+}
+
+#[test]
+fn a_build_tells_what_the_typescript_compiler_printed() {
+    let fx = empty_folder("typescript-errors");
+    let compiler = if cfg!(windows) {
+        (
+            "node_modules/.bin/rbxtsc.cmd",
+            "@echo src/Shop.ts:3:7 - error TS1005: ';' expected.\r\n@exit /b 1\r\n",
+        )
+    } else {
+        (
+            "node_modules/.bin/rbxtsc",
+            "#!/bin/sh\necho \"src/Shop.ts:3:7 - error TS1005: ';' expected.\"\nexit 1\n",
+        )
+    };
+    write_files(
+        &fx,
+        &[
+            ("renium.project.jsonc", r#"{"schemaVersion": 1}"#),
+            ("package.json", r#"{"devDependencies":{"roblox-ts":"3"}}"#),
+            compiler,
+        ],
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let program = fx.path(compiler.0);
+        std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let project = fx.path("renium.project.jsonc");
+    let place = fx.path("Built.rbxl");
+    let error = fx
+        .text(&["build", "--project", &project, "-o", &place])
+        .err();
+    assert!(
+        error.contains("src/Shop.ts:3:7 - error TS1005: ';' expected"),
+        "{error}"
+    );
+    assert!(!fx.exists("Built.rbxl"));
+}
+
 /// The commits of two branches that change a script below a mapped folder,
 /// more than one list holds.
 fn the_history_of_a_mapped_script(fx: &Fixture, project: &str) {

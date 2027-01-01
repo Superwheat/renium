@@ -287,3 +287,77 @@ impl Drop for Watch {
         self.bell.hush();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SUM: &[u8] = b"local function sum(seconds)
+    local clock, n, turns = os.clock, 0, 0
+    local over = clock() + seconds
+    repeat
+        for i = 1, 1000 do n = (n * 7 + i) % 1009 end
+        turns += 1
+    until clock() > over
+    return n, turns
+end
+return sum";
+
+    fn sum(lua: &Lua, is_hot: bool) -> Function {
+        let top = load(lua, "sum", SUM, &lua.globals(), is_hot).unwrap();
+        top.call(()).unwrap()
+    }
+
+    fn is_machine_code(lua: &Lua, function: &Function) -> bool {
+        let mut is_machine_code = false;
+        unsafe {
+            lua.exec_raw::<()>(function, |state| {
+                let closure = ffi::lua_topointer(state, -1).cast::<Closure>();
+                let code = &*(*closure).code;
+                is_machine_code = code.entry != code.first;
+                ffi::lua_settop(state, 0);
+            })
+        }
+        .unwrap();
+        is_machine_code
+    }
+
+    #[test]
+    fn what_runs_long_becomes_machine_code_while_it_runs() {
+        for (seconds, warms, is_hot, expected) in [
+            (0.1, true, false, true),
+            (0.0, true, false, false),
+            (0.1, false, false, false),
+            (0.0, false, true, true),
+        ] {
+            let lua = Lua::new();
+            lua.enable_jit(false);
+            let sum = sum(&lua, is_hot);
+            {
+                let _watch = Watch::over(&lua, Duration::from_secs(60), warms).unwrap();
+                let (n, turns) = sum.call::<(f64, u32)>(seconds).unwrap();
+                let expected = (0..turns)
+                    .flat_map(|_| 1..=1000)
+                    .fold(0, |n, i| (n * 7 + i) % 1009);
+                assert_eq!(n, f64::from(expected), "the same value after {turns} turns");
+            }
+            let found = is_machine_code(&lua, &sum);
+            assert_eq!(found, expected, "{seconds} s, warms {warms}, hot {is_hot}");
+        }
+    }
+
+    #[test]
+    fn a_run_without_end_is_stopped_where_it_is() {
+        let lua = Lua::new();
+        let endless = load(
+            &lua,
+            "Loop",
+            b"local n = 0\nwhile true do n += 1 end",
+            &lua.globals(),
+            false,
+        );
+        let _watch = Watch::over(&lua, Duration::from_millis(30), false).unwrap();
+        let error = endless.unwrap().call::<()>(()).unwrap_err().to_string();
+        assert!(error.contains("Loop:2: the tests ran for 120 s"), "{error}");
+    }
+}

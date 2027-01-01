@@ -1056,7 +1056,7 @@ end
 local Messages = service("MessagingService")
 local topics = {}
 local function needsServer()
-	if kit.side ~= "server" then
+	if kit.side == "client" then
 		error("MessagingService can only be executed by game server", 3)
 	end
 end
