@@ -5,6 +5,7 @@
 ### Fixes
 
 - **Film of a moment in which Studio stood still:** it is as long as what it shows. The pictures drawn right after it were spread out, so the film could come out a second too long.
+- **A death told by `rbx inp`:** it is told also where the game destroys the character as soon as it dies. On a Mac without a window, about one in three was missed.
 - **Waits in a test on a Mac without a window:** the time in which Studio does nothing is left out there too. `rbx wait 20s` took 20 s.
 - **A test window that stands still while it opens, without a window:** `rbx play -s` closes it and starts the test again there too. On Linux it said that a session with 0 clients was running.
 
