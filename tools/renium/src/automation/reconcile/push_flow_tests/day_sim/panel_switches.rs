@@ -45,7 +45,21 @@ fn holds_code(tree: &Tree, id: &str) -> bool {
     (tree.subtree(id).iter()).any(|id| tree.nodes[id].source.is_some())
 }
 
-impl Work<'_> {
+impl<'a> Work<'a> {
+    fn of(day: Day<'a>, rng: Rng, switches: [bool; 2]) -> Self {
+        Self {
+            day,
+            rng,
+            switches,
+            studio: BTreeMap::new(),
+            files: BTreeMap::new(),
+            made: 0,
+            crossed: false,
+            files_crossed: false,
+            live: None,
+        }
+    }
+
     fn mark(&mut self, of: &str) -> String {
         self.made += 1;
         format!("{of}{}", self.made)
@@ -72,20 +86,25 @@ impl Work<'_> {
             .cloned()
     }
 
-    /// What is a script in the files or has one below it there.
+    /// What is a script in the files or at the last sync or has one below it
+    /// there.
     fn with_code_in_files(&self) -> Result<BTreeSet<String>> {
         let mut found = BTreeSet::new();
+        let state = pair_state(self.day.context, self.day.bridge)?.state;
+        let last = super::super::super::types::last_synced_files(&state);
         for [store, _] in self.day.scopes.values() {
-            let store = self.day.root.join(store);
-            if !store.is_file() {
-                continue;
-            }
-            let rows = SettingsBytecode::read_file(&store)?.instances;
-            for (at, row) in rows.iter().enumerate() {
-                if is_lua_source_class(&row.class_name) {
-                    let above = |at: &usize| rows[*at].parent_index;
-                    let with_it = std::iter::successors(Some(at), above);
-                    found.extend(with_it.filter_map(|at| self.studio_id(&rows[at])));
+            let at = self.day.root.join(store);
+            let files = at.is_file().then(|| SettingsBytecode::read_file(&at));
+            let synced = last.as_ref().and_then(|last| last.kept(store));
+            let synced = synced.map(|bytes| decode_settings_bytecode(&bytes));
+            for rows in files.into_iter().chain(synced) {
+                let rows = rows?.instances;
+                for (at, row) in rows.iter().enumerate() {
+                    if is_lua_source_class(&row.class_name) {
+                        let above = |at: &usize| rows[*at].parent_index;
+                        let with_it = std::iter::successors(Some(at), above);
+                        found.extend(with_it.filter_map(|at| self.studio_id(&rows[at])));
+                    }
                 }
             }
         }
@@ -277,6 +296,27 @@ impl Work<'_> {
         Ok(format!("files: {} ({id}) gets {mark}", row.name))
     }
 
+    /// Gives an instance of the files a value that Studio does not keep.
+    fn limit_files(&mut self, rng: &mut Rng) -> Result<String> {
+        let rows = self.rows()?;
+        let rows = rows
+            .into_iter()
+            .filter(|(_, row)| row.parent_index.is_some());
+        let Some((service, row)) = rng.pick(&rows.collect::<Vec<_>>()) else {
+            return Ok("files: no value".into());
+        };
+        self.made += 1;
+        let value = format!("over{}", self.made);
+        self.day.edit_row(json!({
+            "op": "set", "service": service, "path": row.settings_id,
+            "attributes": {LIMITED: value},
+        }))?;
+        Ok(format!(
+            "files: {} gets {value}, which Studio does not keep",
+            row.name
+        ))
+    }
+
     /// What a command may not do, beside what it was to do.
     fn check(&mut self, before: &[FileRow], sent: bool) -> Result<()> {
         let [files, studio] = self.day.marks()?;
@@ -414,18 +454,6 @@ impl Work<'_> {
     }
 
     fn pull_live(&self, key: &str, services: &[String]) -> Result<()> {
-        let came_from = self.pull_live_once(key, services)?;
-        if came_from.is_empty() {
-            return Ok(());
-        }
-        let services = services_for_snapshot_paths(self.day.context, &came_from);
-        let more = self.pull_live_once(key, &services)?;
-        anyhow::ensure!(more.is_empty(), "a third pull for {more:?}");
-        Ok(())
-    }
-
-    /// Answers the stores of other services that hold what came.
-    fn pull_live_once(&self, key: &str, services: &[String]) -> Result<HashSet<PathBuf>> {
         let day = &self.day;
         day.arm();
         let told = json!({
@@ -446,16 +474,17 @@ impl Work<'_> {
             paths_moved: false,
         };
         let session = (day.context, key);
-        let mut published =
+        let (mut published, _) =
             (day.coordinator).pull_live_changes(session, day.bridge, &info, &mut args, &changes)?;
         let pulled = published.take_pulled();
         (day.coordinator).advance_pulled_baseline(day.context, day.bridge, key, pulled)?;
-        Ok(published.came_from.drain(..).collect())
+        Ok(())
     }
 }
 
 /// Answers whether the work of a seed went to its end, or to a decision.
-fn run(seed: u64, log: &mut Vec<String>) -> Result<bool> {
+fn run(seed: u64, log: &mut Vec<String>, limited: bool) -> Result<bool> {
+    let mut limits = Rng(seed.wrapping_mul(0xd134_2543_de82_ef95) | 1);
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let fixture = day_fixture()?;
     let classes = ["Folder", "Folder", "StringValue", "ModuleScript"];
@@ -471,17 +500,7 @@ fn run(seed: u64, log: &mut Vec<String>) -> Result<bool> {
     log.push(format!("{names:?}"));
     let sets = std::env::var_os("RENIUM_SIM_PLAIN").is_none();
     let switches = SWITCHES[rng.below(3)].map(|set| set && sets);
-    let mut work = Work {
-        day,
-        rng,
-        switches,
-        studio: BTreeMap::new(),
-        files: BTreeMap::new(),
-        made: 0,
-        crossed: false,
-        files_crossed: false,
-        live: None,
-    };
+    let mut work = Work::of(day, rng, switches);
     work.day.tracker.lock_recover().renumbers = work.rng.below(2) == 0;
     work.day.run("lon")?;
     if work.rng.below(2) == 0 {
@@ -510,6 +529,10 @@ fn run(seed: u64, log: &mut Vec<String>) -> Result<bool> {
             let told = work.edit_files()?;
             log.push(told);
         }
+        if limited && limits.below(2) == 0 {
+            let told = work.limit_files(&mut limits)?;
+            log.push(told);
+        }
         let mut command = commands[work.rng.below(commands.len())];
         if work.live.is_some() && work.rng.below(4) != 0 {
             command = LIVE;
@@ -518,6 +541,7 @@ fn run(seed: u64, log: &mut Vec<String>) -> Result<bool> {
             command = command.split(' ').next().unwrap_or(command);
         }
         work.crossed &= switches[1] || command.starts_with("ps") || command == LIVE;
+        work.crossed |= work.files_crossed;
         work.files_crossed &= command == "pl";
         log.push(command.into());
         work.day.counter = work.rng.below(12) as u64;
@@ -553,9 +577,18 @@ fn run(seed: u64, log: &mut Vec<String>) -> Result<bool> {
 
 #[test]
 fn seeded_work_beside_the_switches_of_the_panel_stays_where_it_belongs() {
+    run_all(false);
+}
+
+#[test]
+fn seeded_work_beside_the_switches_and_values_studio_does_not_keep_stays_too() {
+    run_all(true);
+}
+
+fn run_all(limited: bool) {
     let decided = AtomicUsize::new(0);
     let seeds = run_seeds_and(120, &[], |seed, log| {
-        let ended = run(seed, log);
+        let ended = run(seed, log, limited);
         let ended = ended.map_err(|error| format!("{}\n{}", log.join("\n"), told(&error)))?;
         decided.fetch_add(usize::from(!ended), Ordering::Relaxed);
         Ok(())
@@ -670,6 +703,243 @@ fn only_code_mode_leaves_nothing_in_the_service_it_moved_from_once_both_are_read
             let [files, studio] = day.stand()?;
             if files != studio {
                 wrong.push(format!("{first} {takes:?}: {files:?}, Studio {studio:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    Ok(())
+}
+
+/// A command and the edit before it.
+type Step<'a> = (&'a str, &'a dyn Fn(&mut Day<'_>) -> Result<()>);
+
+/// Runs `steps` of commands in "Only code mode", each after an edit, with a
+/// Live Sync that goes on where one is named, and answers what the files have
+/// and what Studio has. Each command finds what the one before knew of Studio
+/// where that is `known`.
+fn in_only_code_mode(
+    known: bool,
+    below: &[(&str, &str, &str, &str)],
+    steps: &[Step<'_>],
+) -> Result<[BTreeSet<String>; 2]> {
+    let fixture = day_fixture()?;
+    let day = day_of(&fixture, below)?;
+    {
+        let mut tracker = day.tracker.lock_recover();
+        (tracker.switches, tracker.proves) = ([false, true], known);
+    }
+    let mut work = Work::of(day, Rng(1), [false, true]);
+    for (command, edit) in steps {
+        edit(&mut work.day)?;
+        let went = work.attempt(command).with_context(|| command.to_string())?;
+        anyhow::ensure!(went.is_some(), "{command} waits for a decision");
+        Tree::read(&work.day.files()?).map_err(|error| anyhow::anyhow!("{command}: {error}"))?;
+    }
+    work.day.stand()
+}
+
+fn nothing(_: &mut Day<'_>) -> Result<()> {
+    Ok(())
+}
+
+fn code_changes(day: &mut Day<'_>) -> Result<()> {
+    let mut studio = day.studio.borrow_mut();
+    let code = studio.nodes.get_mut("code").context("no script")?;
+    (code.source.as_mut().context("no text")?).push_str("-- and more\n");
+    Ok(())
+}
+
+#[test]
+fn what_only_code_mode_left_to_studio_comes_after_live_sync_took_more() -> Result<()> {
+    let below = [
+        ("kit", "Kit", "Folder", "root2"),
+        ("other", "Other", "ModuleScript", "root2"),
+        ("code", "Code", "ModuleScript", "root"),
+    ];
+    for (first, known) in [("ps", true), ("pl", true), ("lon", true), ("ps", false)] {
+        let goes = |day: &mut Day<'_>| {
+            let mut studio = day.studio.borrow_mut();
+            studio.nodes.remove("kit");
+            let other = studio.nodes.get_mut("other").context("no other")?;
+            other.name = "Renamed".into();
+            let mut new = other.clone();
+            new.name = "New".into();
+            studio.nodes.insert("new".into(), new);
+            Ok(())
+        };
+        let changes = |day: &mut Day<'_>| {
+            day.tracker.lock_recover().switches = [false; 2];
+            Ok(())
+        };
+        let [files, studio] = in_only_code_mode(
+            known,
+            &below,
+            &[
+                (first, &goes),
+                ("lon", &nothing),
+                (LIVE, &code_changes),
+                ("pl", &changes),
+            ],
+        )?;
+        assert_eq!(files, studio, "{first}, known {known}");
+    }
+    Ok(())
+}
+
+#[test]
+fn live_sync_keeps_what_moved_away_before_its_old_place_went() -> Result<()> {
+    let below = [
+        ("kit", "Kit", "Folder", "root2"),
+        ("code", "Code", "ModuleScript", "kit"),
+        ("deco", "Deco", "Folder", "kit"),
+        ("leaf", "Leaf", "Folder", "deco"),
+        ("other", "Other", "ModuleScript", "root"),
+    ];
+    for (first, known) in [("ps", true), ("pl", true), ("lon", true), ("ps", false)] {
+        let moves = |day: &mut Day<'_>| {
+            let mut studio = day.studio.borrow_mut();
+            studio.nodes.get_mut("deco").context("no deco")?.parent = Some("root".into());
+            Ok(())
+        };
+        let goes = |day: &mut Day<'_>| {
+            let mut studio = day.studio.borrow_mut();
+            studio
+                .nodes
+                .retain(|id, _| !["kit", "code"].contains(&&**id));
+            Ok(())
+        };
+        let steps: [Step<'_>; 3] = [(first, &moves), ("lon", &nothing), (LIVE, &goes)];
+        let [files, studio] = in_only_code_mode(known, &below, &steps)?;
+        assert_eq!(files, studio, "{first}, known {known}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_script_the_files_move_keeps_what_only_code_mode_held_below_it() -> Result<()> {
+    let below = [
+        ("code", "Code", "ModuleScript", "root"),
+        ("deco", "Deco", "Folder", "code"),
+        ("kit", "Kit", "Folder", "root2"),
+        ("other", "Other", "ModuleScript", "root2"),
+    ];
+    let goes = |day: &mut Day<'_>| {
+        day.studio.borrow_mut().nodes.remove("deco");
+        Ok(())
+    };
+    for reads_again in [false, true] {
+        let both = |day: &mut Day<'_>| {
+            code_changes(day)?;
+            if reads_again {
+                day.edit_row(json!({
+                    "op": "set", "service": "ServerStorage", "path": "kit",
+                    "attributes": {LIMITED: "over"},
+                }))?;
+            }
+            day.move_row("code", ["ReplicatedStorage", "ServerStorage"], "kit")
+        };
+        let [files, studio] = in_only_code_mode(true, &below, &[("lon", &goes), ("lon", &both)])?;
+        let more = files.difference(&studio).collect::<Vec<_>>();
+        assert_eq!(more, ["ServerStorage/Kit/Code/Deco"], "{reads_again}");
+        assert!(studio.is_subset(&files), "{reads_again}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_value_studio_does_not_keep_leaves_what_a_switch_holds_back() -> Result<()> {
+    let below = [
+        ("kit", "Kit", "Folder", "root"),
+        ("run", "Run", "Script", "kit"),
+        ("deco", "Deco", "Folder", "kit"),
+        ("light", "Light", "Folder", "root"),
+        ("lamp", "Lamp", "Folder", "root2"),
+        ("shift", "Shift", "Folder", "root"),
+        ("other", "Other", "ModuleScript", "root2"),
+    ];
+    let mut wrong = Vec::new();
+    for switches in SWITCHES {
+        for proves in [true, false] {
+            for (first, commands) in [
+                (None, &[LIVE, "pl", "ps", "pl"][..]),
+                (Some(LIVE), &[LIVE, "pl", "ps", "pl"]),
+                (Some(LIVE), &["lon", "pl", "ps", "pl"]),
+                (None, &["pl", "ps", "pl"]),
+                (None, &["ps", "pl", "ps"]),
+            ] {
+                let what = format!("{switches:?}, known {proves}, {first:?} {commands:?}");
+                let fixture = day_fixture()?;
+                let day = day_of(&fixture, &below)?;
+                day.tracker.lock_recover().proves = proves;
+                (day.studio.borrow_mut().nodes.get_mut("run").unwrap()).value =
+                    Some("Server".into());
+                let mut work = Work::of(day, Rng(1), switches);
+                work.attempt("lon")?;
+                work.day.tracker.lock_recover().switches = switches;
+                {
+                    let mut studio = work.day.studio.borrow_mut();
+                    studio.nodes.get_mut("kit").unwrap().parent = Some("root2".into());
+                    let run = studio.nodes.get_mut("run").unwrap();
+                    run.value = Some("Client".into());
+                    run.source = Some("return 'new'\n".into());
+                    for id in ["run", "deco", "shift"] {
+                        let node = studio.nodes.get_mut(id).unwrap();
+                        node.attributes.insert("Own".into(), format!("own {id}"));
+                    }
+                }
+                if let Some(command) = first {
+                    work.attempt(command)?;
+                }
+                let service = "ReplicatedStorage";
+                let from = [service, "ServerStorage"];
+                for (service, path) in [(service, "light"), ("ServerStorage", "lamp")] {
+                    work.day.edit_row(json!({
+                        "op": "set", "service": service, "path": path,
+                        "attributes": {LIMITED: "over"},
+                    }))?;
+                }
+                work.day.move_row("shift", from, "other")?;
+                for command in commands {
+                    match work.attempt(command) {
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            wrong.push(format!("{what}: {command} waits for a decision"));
+                            break;
+                        }
+                        Err(error) => {
+                            wrong.push(format!("{what} {command}: {error:#}"));
+                            break;
+                        }
+                    }
+                    if let Err(error) = Tree::read(&work.day.files()?) {
+                        wrong.push(format!("{what} {command}: {error}"));
+                    }
+                    let run = work.day.studio.borrow().nodes["run"].value.clone();
+                    if run.as_deref() != Some("Client") {
+                        wrong.push(format!("{what} {command}: the script runs on {run:?}"));
+                    }
+                    let [files, studio] = work.day.marks()?;
+                    for id in ["run", "deco", "shift"] {
+                        let mark = format!("own {id}");
+                        if !studio.contains_key(&mark) {
+                            wrong.push(format!("{what} {command}: Studio lost {mark}"));
+                        }
+                        let is_held = switches[0] || id != "run";
+                        if is_held && files.contains_key(&mark) {
+                            wrong.push(format!("{what} {command}: {mark} came"));
+                        }
+                    }
+                    let [files, _] = work.day.stand()?;
+                    let shift = files.iter().filter(|at| at.ends_with("/Shift"));
+                    let shift = shift.collect::<Vec<_>>();
+                    if shift != ["ServerStorage/Other/Shift"] {
+                        wrong.push(format!("{what} {command}: {shift:?}"));
+                    }
+                    let held = row_in_files(&work.day, service, "Light")?;
+                    if !format!("{held:?}").contains("over") {
+                        wrong.push(format!("{what} {command}: the files have {held:?}"));
+                    }
+                }
             }
         }
     }

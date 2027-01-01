@@ -44,32 +44,6 @@ pub(crate) struct HeldBack {
 /// The files and Studio, each as it has the file at a path.
 pub(crate) type Sides<'a> = [&'a dyn Fn(&Path) -> Result<Option<FileBytes>>; 2];
 
-/// The last sync, and what it had at some paths where a sync since may have
-/// removed the copies of that.
-#[derive(Clone, Copy)]
-pub(crate) struct LastHeld<'a> {
-    files: &'a SyncedFiles,
-    taken: Option<&'a PathMap<FileBytes>>,
-}
-
-impl<'a> From<&'a SyncedFiles> for LastHeld<'a> {
-    fn from(files: &'a SyncedFiles) -> Self {
-        Self { files, taken: None }
-    }
-}
-
-impl<'a> LastHeld<'a> {
-    pub(super) fn beside(files: &'a SyncedFiles, taken: &'a PathMap<FileBytes>) -> Self {
-        let taken = Some(taken);
-        Self { files, taken }
-    }
-
-    fn kept(self, path: &Path) -> Option<FileBytes> {
-        let taken = self.taken.and_then(|taken| taken.get(path));
-        taken.cloned().or_else(|| self.files.kept(path))
-    }
-}
-
 struct Store<'a> {
     path: &'a Path,
     synced: FileBytes,
@@ -133,8 +107,22 @@ struct Elsewhere<'a> {
     /// One that a store held at the last sync as it stays there, or that it does
     /// not.
     stays: HashMap<(&'a Path, usize), Option<SettingsBytecodeInstance>>,
-    /// Stores of services Studio was not read of that held one which comes.
-    came_from: Vec<PathBuf>,
+    /// The stores of what stays, each with that which has it in Studio.
+    apart: BTreeSet<[PathBuf; 2]>,
+}
+
+/// Where a pair keeps which stores hold something apart, for its last sync at
+/// `state`.
+fn apart_path(state: &Path) -> PathBuf {
+    state.with_extension("").with_extension("apart")
+}
+
+/// The stores that hold something in the files which stands in another one in
+/// Studio, each with that one, as the reads of Studio found them.
+fn stores_apart(state: &Path) -> BTreeSet<[PathBuf; 2]> {
+    let held = fs::read(apart_path(state)).ok();
+    let apart = held.and_then(|held| serde_json::from_slice(&held).ok());
+    apart.unwrap_or_default()
 }
 
 /// A store as the files get it, `None` where nothing is held back, and whether
@@ -150,9 +138,8 @@ pub(crate) struct Stood {
     beside_stores: bool,
     /// Whether instances stand elsewhere than in Studio.
     pub(crate) restructured: bool,
-    /// Stores that hold an instance which stands in another service now, until
-    /// Studio is read of theirs.
-    pub(crate) came_from: Vec<PathBuf>,
+    /// The stores of what stays where it was while Studio has it in another one.
+    apart: BTreeSet<[PathBuf; 2]>,
 }
 
 /// An instance as the files get it, and its rows in the last sync and in
@@ -173,6 +160,27 @@ impl HeldBack {
         (held.values || held.beside_code).then_some(held)
     }
 
+    /// The services to read beside these `services`, by what was found at `state`:
+    /// what Studio moved from one to another stays in the files where it was, as
+    /// long as what it stood in does, so one alone does not tell where it goes.
+    pub(super) fn read_together(self, state: &Path, services: &[String]) -> Vec<String> {
+        if !self.beside_code {
+            return Vec::new();
+        }
+        let apart = stores_apart(state).into_iter();
+        let pairs = apart.filter_map(|[files, studio]| {
+            Some([service_of_store(&files)?, service_of_store(&studio)?])
+        });
+        let others = pairs.filter_map(|[files, studio]| {
+            match [&files, &studio].map(|service| services.contains(service)) {
+                [true, false] => Some(studio),
+                [false, true] => Some(files),
+                _ => None,
+            }
+        });
+        others.collect::<BTreeSet<_>>().into_iter().collect()
+    }
+
     /// The switches as the panel names them.
     pub(crate) fn switches(self) -> &'static str {
         match (self.values, self.beside_code) {
@@ -188,7 +196,7 @@ impl HeldBack {
     pub(super) fn stand_in_capture(
         self,
         (root, (staged, paths)): (&Path, (&Path, &[PathBuf])),
-        last: LastHeld<'_>,
+        (state, last): (&Path, &SyncedFiles),
         (files, studio): (&ProjectSnapshot, &mut ProjectSnapshot),
     ) -> Result<(bool, Option<HeldAtPull>)> {
         let of = |side: &ProjectSnapshot, path: &Path| match side.entries.get(path) {
@@ -202,6 +210,7 @@ impl HeldBack {
             (last, &scope),
             [&|path| of(files, path), &|path| of(studio, path)],
         )?;
+        stood.keep_apart(state, &scope)?;
         let entry = |bytes: &FileBytes| SnapshotEntry::File(bytes.clone());
         let states = (SnapshotEntry::Directory, entry);
         let held = stood.held_at_pull(self);
@@ -216,7 +225,7 @@ impl HeldBack {
         self,
         root: &Path,
         paths: impl Iterator<Item = &'a PathBuf>,
-        (last, scope): (LastHeld<'_>, &ScopeSet),
+        (last, scope): (&SyncedFiles, &ScopeSet),
         [files, studio]: Sides<'_>,
     ) -> Result<Stood> {
         let mut stood = Stood::default();
@@ -278,7 +287,7 @@ impl HeldBack {
             (stood.studio).insert(store.path.to_path_buf(), Some(there));
             stood.files.insert(store.path.to_path_buf(), Some(bytes));
         }
-        stood.came_from = elsewhere.came_from;
+        stood.apart = elsewhere.apart;
         for (path, synced, files, held) in described {
             let values = |bytes: &FileBytes| -> Result<Value> {
                 config::parse_jsonc_value(std::str::from_utf8(bytes)?)
@@ -707,9 +716,17 @@ impl HeldBack {
 }
 
 impl Stood {
-    /// What stands at `path` where that is not what Studio has.
-    pub(crate) fn at(&self, path: &Path) -> Option<FileBytes> {
-        self.files.get(path)?.clone()
+    /// Keeps at `state` which stores hold something apart. Those that are both in
+    /// `scope` were read, and tell it anew.
+    pub(crate) fn keep_apart(&self, state: &Path, scope: &ScopeSet) -> Result<()> {
+        let before = stores_apart(state);
+        let mut apart = before.clone();
+        apart.retain(|stores| !stores.iter().all(|store| scope.contains(store)));
+        apart.extend(self.apart.iter().cloned());
+        if apart != before {
+            atomic_write_file(&apart_path(state), &serde_json::to_vec(&apart)?)?;
+        }
+        Ok(())
     }
 
     /// What `switches` held back, where the stores alone tell it.
@@ -1115,19 +1132,13 @@ fn with_rows<T>(
 }
 
 /// What the `files` have in another store since the `last` sync of what these
-/// held then, by where that was, and what of it is in a store that is not in
-/// `scope`.
-#[allow(clippy::type_complexity)]
+/// held then, by where that was.
 fn moved_in_files<'a>(
     stores: &'a [Store<'a>],
-    (last, scope): (LastHeld<'_>, &ScopeSet),
+    last: &SyncedFiles,
     files: &dyn Fn(&Path) -> Result<Option<FileBytes>>,
-) -> Result<(
-    HashMap<(&'a Path, usize), SettingsBytecodeInstance>,
-    HashSet<(&'a Path, usize)>,
-)> {
+) -> Result<HashMap<(&'a Path, usize), SettingsBytecodeInstance>> {
     let (mut gone, mut moved) = (HashMap::new(), HashMap::new());
-    let mut unread = HashSet::new();
     for store in stores {
         let held = rows_by_id(&store.files);
         let rows = store.was.instances.iter().enumerate();
@@ -1136,9 +1147,9 @@ fn moved_in_files<'a>(
         }
     }
     if gone.is_empty() {
-        return Ok((moved, unread));
+        return Ok(moved);
     }
-    for (path, digest) in last.files.hashes.iter() {
+    for (path, digest) in last.hashes.iter() {
         if !is_store_path(path) {
             continue;
         }
@@ -1156,14 +1167,11 @@ fn moved_in_files<'a>(
             for (at, row) in rows.iter().zip(store.read(&rows)?) {
                 let (from, was, _) = gone[&told[*at]];
                 moved.insert((from, was), row);
-                if !scope.contains(path) {
-                    unread.insert((from, was));
-                }
             }
             Ok(())
         })?;
     }
-    Ok((moved, unread))
+    Ok(moved)
 }
 
 /// The instances beside code that Studio no longer has in a store, while the
@@ -1171,7 +1179,7 @@ fn moved_in_files<'a>(
 /// them there.
 fn synced_elsewhere<'a>(
     stores: &'a [Store<'a>],
-    last: LastHeld<'_>,
+    last: &SyncedFiles,
 ) -> Result<HashSet<(&'a Path, usize)>> {
     let (mut gone, mut found) = (HashMap::new(), HashSet::new());
     for store in stores {
@@ -1186,7 +1194,7 @@ fn synced_elsewhere<'a>(
     if gone.is_empty() {
         return Ok(found);
     }
-    for path in last.files.hashes.keys().filter(|path| is_store_path(path)) {
+    for path in last.hashes.keys().filter(|path| is_store_path(path)) {
         let Some(bytes) = last.kept(path) else {
             continue;
         };
@@ -1205,18 +1213,18 @@ fn synced_elsewhere<'a>(
 /// there. Of a service that is not in `scope` Studio was not read.
 fn from_other_services<'a>(
     stores: &'a [Store<'a>],
-    (last, scope): (LastHeld<'_>, &ScopeSet),
+    (last, scope): (&SyncedFiles, &ScopeSet),
     files: &dyn Fn(&Path) -> Result<Option<FileBytes>>,
     beside_code: bool,
 ) -> Result<Elsewhere<'a>> {
-    let (moved, mut gone) = moved_in_files(stores, (last, scope), files)?;
     let mut found = Elsewhere {
-        files: moved,
+        files: moved_in_files(stores, last, files)?,
         ..Elsewhere::default()
     };
-    if beside_code {
-        gone.extend(synced_elsewhere(stores, last)?);
-    }
+    let gone = match beside_code {
+        true => synced_elsewhere(stores, last)?,
+        false => HashSet::new(),
+    };
     (found.stays).extend(gone.iter().map(|at| (*at, None)));
     let (mut came, mut left) = (Came::default(), Vec::new());
     for store in stores {
@@ -1283,7 +1291,11 @@ fn from_other_services<'a>(
             let as_left = is_left.then(|| as_it_stays([row, files.unwrap_or(row), new.instance()]));
             found.stays.insert((store.path, at), as_left);
             let before = match is_left {
-                true => Before::Stays,
+                true => {
+                    let apart = [store.path, new.store.path].map(Path::to_path_buf);
+                    found.apart.insert(apart);
+                    Before::Stays
+                }
                 false => {
                     let files = new.in_files().or(files).unwrap_or(row);
                     Before::Comes(Box::new([row, files].map(Clone::clone)), code)
@@ -1298,8 +1310,7 @@ fn from_other_services<'a>(
             came.add(new);
         }
     }
-    let mut came_from = HashSet::new();
-    let stored = last.files.hashes.keys();
+    let stored = last.hashes.keys();
     for path in stored.filter(|path| is_store_path(path) && !scope.contains(path)) {
         if came.told.is_empty() {
             break;
@@ -1333,18 +1344,21 @@ fn from_other_services<'a>(
                 comes[*at] = code || below || new.files.is_some();
                 let before = match comes[*at] {
                     true => {
-                        came_from.insert(path.clone());
                         let files = new.in_files().unwrap_or(&row).clone();
                         Before::Comes(Box::new([row, files]), code)
                     }
-                    false => Before::Stays,
+                    false => {
+                        found
+                            .apart
+                            .insert([path.clone(), new.store.path.to_path_buf()]);
+                        Before::Stays
+                    }
                 };
                 found.new.insert(new.key(), before);
             }
             Ok(())
         })?;
     }
-    found.came_from = came_from.into_iter().collect();
     Ok(found)
 }
 
