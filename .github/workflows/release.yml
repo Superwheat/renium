@@ -572,6 +572,7 @@ jobs:
             $firstTarget = $false
             if (-not (Test-Path -LiteralPath $vsix -PathType Leaf)) { throw "VSIX for $target was not produced" }
           }
+          git diff --exit-code --stat -- "tools/renium-vscode-extension/assets/*.png"
           "RENIUM_EXTENSIONS_DIR=$output" >> $env:GITHUB_ENV
 
       - uses: actions/upload-artifact@v4

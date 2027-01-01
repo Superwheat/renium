@@ -86,6 +86,61 @@ const checkInstaller = () => {
   expectText(choose(`${nowhere}\n`), "0 ", "Renium 9.9.9 was installed");
 };
 
+/** What an installer fetches on such a system, where no download has the digest it should. */
+const fetchedOn = (system, machine, script, ...args) => {
+  const root = fs.mkdtempSync(path.join(temporary, "system-"));
+  const home = path.join(root, "home");
+  const stubs = path.join(root, "programs");
+  const fetched = path.join(root, "fetched");
+  fs.mkdirSync(home);
+  fs.mkdirSync(stubs);
+  const program = (name, text) => fs.writeFileSync(path.join(stubs, name), `#!/bin/sh\n${text}\n`, { mode: 0o755 });
+  const assets = ["windows-x64", "linux-x64", "linux-arm64", "macos-x64", "macos-arm64"].map((build) =>
+    `{"url": "https://example.com/renium-9.9.9-${build}.zip",\n"sha256": "${"0".repeat(64)}"}`);
+  fs.writeFileSync(path.join(root, "manifest"), `{"version": "9.9.9",\n"artifacts": [${assets.join(",\n")}]}\n`);
+  // A terminal under Rosetta calls an Apple Silicon Mac x86_64.
+  program("uname", `[ "$1" = -s ] && echo ${system} || echo ${machine.split(" ")[0]}`);
+  program("sysctl", `[ "$2" = hw.optional.arm64 ] && echo ${/arm64|Rosetta/.test(machine) ? 1 : 0}`);
+  program("curl", `echo "$2" >> "${fetched}"; case "$2" in *.json) cat "${root}/manifest" ;; *) echo damaged ;; esac > "$4"`);
+  const { status, stdout, stderr } = childProcess.spawnSync("sh", [script, ...args.map((arg) => arg === "HOME" ? home : arg)], {
+    env: { HOME: home, SHELL: "/bin/sh", PATH: `${stubs}:/usr/bin:/bin:/usr/sbin:/sbin`, TMPDIR: root },
+    encoding: "utf8",
+  });
+  const left = fs.readdirSync(home, { recursive: true, withFileTypes: true }).filter((entry) => !entry.isDirectory());
+  if (status !== 1 || !stderr.includes("failed SHA-256 verification") || left.length) {
+    throw new Error(`a damaged download for ${system} ${machine} was not refused: ${status} ${stdout}${stderr}${left.map((entry) => entry.name)}`);
+  }
+  const [manifest, archive, ...more] = fs.readFileSync(fetched, "utf8").trim().split("\n").map((url) => url.replace("https://github.com/Superwheat/renium/releases/download/v9.9.9/", ""));
+  if (manifest !== "update-manifest.json" || more.length) throw new Error(`the installer fetched ${manifest} ${archive} ${more}`);
+  return archive;
+};
+
+const checkDownloads = () => {
+  for (const [system, machine, build] of [
+    ["Darwin", "arm64", "macos-arm64"],
+    ["Darwin", "x86_64", "macos-x64"],
+    ["Darwin", "x86_64 of Rosetta", "macos-arm64"],
+    ["Linux", "x86_64", "linux-x64"],
+    ["Linux", "aarch64", "linux-arm64"],
+  ]) {
+    const archive = fetchedOn(system, machine, path.join(packageFiles, "install.sh"), "9.9.9");
+    if (archive !== `renium-9.9.9-${build}.zip`) throw new Error(`${system} ${machine} gets ${archive}`);
+  }
+};
+
+/** The installer for a Mac takes both kinds of Mac and fetches what the archive's own installer does. */
+const checkMacPackage = () => {
+  const file = path.join(temporary, "Install-Renium.pkg");
+  childProcess.execFileSync("sh", [path.join(repository, "tools", "build-macos-launcher.sh"), "9.9.9", file], { stdio: "pipe" });
+  const opened = path.join(temporary, "opened");
+  childProcess.execFileSync("pkgutil", ["--expand", file, opened]);
+  const distribution = fs.readFileSync(path.join(opened, "Distribution"), "utf8");
+  if (!distribution.includes('hostArchitectures="arm64,x86_64"')) throw new Error(distribution);
+  const script = path.join(opened, "setup.pkg", "Scripts", "postinstall");
+  const archive = fetchedOn("Darwin", "arm64", script, file, "HOME");
+  if (archive !== "renium-9.9.9-macos-arm64.zip") throw new Error(`the package fetches ${archive}`);
+};
+
 const hasCommand = (command) => childProcess.spawnSync(
   process.platform === "win32" ? "where.exe" : "sh",
   process.platform === "win32" ? [command] : ["-c", `command -v ${command}`],
@@ -146,6 +201,9 @@ try {
     run("env", ["-u", "HOME", path.join(stable, "rbx"), "f", "Workspace"], { RENIUM_CLI: "" });
     if (process.platform === "linux") {
       checkInstaller();
+      checkDownloads();
+    } else {
+      checkMacPackage();
     }
   }
 } finally {
