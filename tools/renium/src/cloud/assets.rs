@@ -275,10 +275,6 @@ pub(crate) fn search(
             for (name, value) in &request.options {
                 append_query(&mut url, name, value)?;
             }
-            #[cfg(test)]
-            if let Some(answer) = super::transport::TEST_ROBLOX.get() {
-                return answer("GET", url.as_str(), &json!({}));
-            }
             let body = checked_response(
                 agent().get(url.as_str()).call(),
                 &CloudAuth::Anonymous,
