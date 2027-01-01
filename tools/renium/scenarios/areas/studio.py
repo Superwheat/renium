@@ -101,7 +101,7 @@ def requests_without_a_key(ctx: Context):
     listed = games.get("experiences") or []
     ctx.expect(listed and games.get("count") == len(listed), f"games of the account: {games.json}")
     ctx.expect(all(game.get("source") == "login" and game.get("universeId") and game.get("rootPlaceId") for game in listed), f"each comes with its ids: {listed}")
-    may = _run(ctx, "oc", "key", env=env, ok=None, timeout=120)
+    may = _run(ctx, "oc", "key", "--universe", str(listed[0]["universeId"]), env=env, ok=None, timeout=120)
     stores = _run(ctx, "oc", "data", "stores", "--universe", str(listed[0]["universeId"]), env=env, ok=False, timeout=120)
     ctx.expect_in("rbx oc key add NAME", stores.error, "the way to a key")
     if HEADLESS:
