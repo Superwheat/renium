@@ -235,13 +235,13 @@ def film_that_follows(ctx: Context):
             pixel = _middle(ctx, film, "--at-ms", str(at))
             ctx.expect(_red(pixel), f"the runner at {at} ms: {pixel}")
         sizes = []
-        for quality in ("5", "95"):
+        for quality in ("1", "50", "95"):
             clip = ctx.root / f"q{quality}.mp4"
-            ctx.rbx("rs", "-p", "1", "--look-at", "Workspace.Runner", "--quality", quality, "--size", "1280x720", "--max-seconds", "1", "--no-audio", "-o", str(clip), timeout=120)
+            ctx.rbx("rs", "-p", "1", "--from", "0,40,60", "--look-at", "0,0,0", "--quality", quality, "--size", "1280x720", "--max-seconds", "1", "--no-audio", "-o", str(clip), timeout=120)
             time.sleep(1.2)
             _ended(ctx, "--no-review")
             sizes.append(clip.stat().st_size)
-        ctx.expect(sizes[1] > 1.5 * sizes[0], f"bytes at --quality 5 and 95: {sizes}")
+        ctx.expect(sizes == sorted(sizes) and sizes[-1] > 1.5 * sizes[0], f"bytes at --quality 1, 50 and 95: {sizes}")
     finally:
         _stop(ctx)
 

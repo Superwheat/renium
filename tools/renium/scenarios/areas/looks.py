@@ -564,8 +564,7 @@ def a_screen_that_comes_to_rest(ctx: Context):
     try:
         ctx.rbx("wait", "-p", "1", "Slide.Cover", timeout=60)
         go = "local s = game.Players.LocalPlayer.PlayerGui.Slide s:SetAttribute('Go', os.clock()) return true"
-        ctx.rbx("sc", "-p", "1", "--size", "64x36", "-o", str(ctx.root / "first.png"), timeout=60)
-        for words, right in ((("--no-settle",), _red), ((), _blue)):
+        for words, right in (((), _blue), (("--no-settle",), _red)):
             picture = ctx.root / "rest.png"
             ctx.rbx("lc", go, "1", timeout=60)
             ctx.rbx("sc", "-p", "1", *words, "--size", "64x36", "-o", str(picture), timeout=60)

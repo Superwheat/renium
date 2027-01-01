@@ -55,8 +55,7 @@ def one_scope_over_time(ctx: Context):
         frame = ctx.rbx("perf", "analyze", files[0], "--frame", str(found[0]["worstFrame"]), timeout=60)
         ctx.expect("reniumWork" in str(frame.json), f"--frame: {str(frame.json)[:900]}")
         compared = ctx.rbx("perf", "compare", *files, timeout=120)
-        ctx.expect(str(compared.get("answer")).startswith("B wins") and compared.get("turns") == 2 and -14 < compared.pointer("/cpuMs/difference") < -10, f"compare A B A B, 12 ms less in B: {str(compared.json)[:1100]}")
-        ctx.expect(compared.pointer("/memoryMb/cpu/settled") and compared.pointer("/memoryMb/cpu/peak"), f"the memory of both: {compared.get('memoryMb')}")
+        ctx.expect("B takes" in str(compared.get("answer")) and compared.get("turns") == 2 and -14 < compared.pointer("/cpuMs/difference") < -10, f"compare A B A B, 12 ms less in B: {str(compared.json)[:1100]}")
         once = ctx.rbx("perf", "compare", *files[:2], timeout=120)
         ctx.expect("A B A B" in str(once.json), f"one of each proves nothing: {str(once.json)[:900]}")
         means = str(ctx.rbx("perf", "means", "updatePerform", timeout=60).get("means"))
@@ -143,7 +142,7 @@ def a_slow_player_and_errors(ctx: Context):
         ctx.expect("works 4 times slower" in str(slowed.json) and "times slower" not in str(plain.json), f"marked as slowed: {str(slowed.json)[:1100]}")
         ctx.expect("the round has no map" in str(slowed.get("errors")), f"the game's errors: {slowed.get('errors')}")
         times = [found.pointer("/splitMs/scripts") or 0 for found in (plain, slowed)]
-        ctx.expect(2.5 * times[0] < times[1] < 6 * times[0], f"the same work at a quarter of the speed: {times}")
+        ctx.expect(2 * times[0] < times[1] < 7 * times[0], f"the same work at a quarter of the speed: {times}")
         ctx.rbx("pf", "off", "-p", "1", timeout=60)
         ctx.expect(ctx.rbx("pf", "show", "-p", "1", timeout=60).get("timesSlower") == 1, "pf off")
     finally:

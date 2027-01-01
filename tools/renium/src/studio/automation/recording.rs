@@ -940,7 +940,8 @@ fn fast_coder(size: (usize, usize), options: &RecordingOptions) -> Result<Box<dy
     };
     // It looks ahead, so it may be coarser, and a keyframe each second costs it
     // little and makes the clip quick to cut and to look through.
-    let (quality, every) = (quantizer(options) + 2, key_frame_every(options).div_ceil(2));
+    let quality = (quantizer(options) + 2).min(51);
+    let every = key_frame_every(options).div_ceil(2);
     let nvidia = Nvidia::new(session, size, options.fps, quality, every)?;
     Ok(Box::new(nvidia))
 }

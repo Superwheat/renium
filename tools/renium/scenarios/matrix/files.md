@@ -95,7 +95,7 @@ Size small = baseplate fixture. All rows run on Windows, macOS and Linux.
 | FILM-103 | films and their Play | `play -x` during a film, `re`; `rs` in the next Play without `re` | the film; where the last one is; no conflict |
 | FILM-104 | two clients | `rs -p 1`, `rs -p 2`, two `sc` at once, `re` without and with an id | both ids; each its own client |
 | FILM-105 | through a Play | `rs --studio`, `play -s`, `play -x`, `re`, `sc --studio` | one film of the 3D view from begin to end |
-| FILM-106 | following | `rs --look-at` a runner `--size 1080x1920 --no-ui`, `--quality 5` and 95 | the runner in the middle; the player's camera as it was; a smaller file |
+| FILM-106 | following | `rs --look-at` a runner `--size 1080x1920 --no-ui`, `--quality 1`, 50 and 95 | the runner in the middle; the player's camera as it was; each file larger than the one before |
 | FILM-107 | inputs | `inp --frames-ms --crop`, `--profile`, `--failure-shot`, `wait --result --shot` | before and after the press; frame times and what was hit; a picture of the failure; value and picture |
 | FILM-108 | sounds | three sounds in a film, two of them the same at once, `rs --no-audio` | each with its time; the two named; no sound track |
 | FILM-109 | animations | `rs --studio --look-at R15 --play` a KeyframeSequence, `re` | other poses half a second later; `motion`; nothing left in Workspace |
