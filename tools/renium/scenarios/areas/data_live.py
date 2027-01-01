@@ -21,7 +21,6 @@ WORKSPACE = "instances/Workspace.renium"
 RS_STORE = "instances/ReplicatedStorage.renium"
 SIGN = ("-s", "Workspace", "-p", '["Props","Sign"]')
 CRATE_2 = ("-s", "Workspace", "-c", "Part", "-p", '["Props","Crate"]', "-o", "[1,2]")
-STREAMING_MIN_RADII = (64, 128)
 
 
 def _live(ctx: Context):
@@ -127,19 +126,18 @@ def prop_refuses_game_settings_fields(ctx: Context):
     ctx.expect(ctx.luau("return game.Players.MaxPlayers") == before, "Studio unchanged")
 
 
-def _saved_field_value(ctx: Context) -> tuple[int, str]:
-    """Workspace.StreamingMinRadius is not writable from plugin Luau; the pulled store reads it."""
+def _saved_field_value(ctx: Context) -> tuple[str, str]:
+    """Workspace.PhysicsSteppingMethod is not writable from plugin Luau; the pulled store reads it."""
     current = _pulled_saved_field(ctx)
-    wanted = next(radius for radius in STREAMING_MIN_RADII if radius != current)
-    return current, json.dumps(wanted)
+    return current, json.dumps("Fixed" if current != "Fixed" else "Adaptive")
 
 
-def _pulled_saved_field(ctx: Context) -> int:
+def _pulled_saved_field(ctx: Context) -> str:
     ctx.rbx("pl", timeout=180)
-    return ctx.rbx("bg", "Workspace", "Workspace", "StreamingMinRadius", timeout=60).json
+    return ctx.rbx("bg", "Workspace", "Workspace", "PhysicsSteppingMethod", timeout=60).json["name"]
 
 
-SAVED_FIELD = ("-s", "Workspace", "-c", "Workspace", "-p", '["Workspace"]', "-n", "StreamingMinRadius")
+SAVED_FIELD = ("-s", "Workspace", "-c", "Workspace", "-p", '["Workspace"]', "-n", "PhysicsSteppingMethod")
 
 
 def protected_field_without_yes(ctx: Context):
@@ -155,11 +153,12 @@ def protected_field_without_yes(ctx: Context):
         ctx.expect("native property writer could not set it" in applied.error and "rbx ps instances/Workspace.renium -u --yes" in applied.error, f"macOS saved-field refusal must name the store push: {applied.json}")
         return
     ctx.expect(applied.get("changed") is True and applied.get("savedFieldsApplied") == 1, f"a protected prop without --yes neither applied nor named the field (D2/D7): {applied.json}")
-    ctx.expect(_pulled_saved_field(ctx) == json.loads(value) != current, "StreamingMinRadius changed in the saved place")
+    ctx.expect(_pulled_saved_field(ctx) == json.loads(value) != current, "PhysicsSteppingMethod changed in the saved place")
 
 
 def protected_field_with_yes(ctx: Context):
-    """DATA-009 (D2): prop --yes of a field without a plugin API applies it (native writer or an offline reopen)."""
+    """DATA-009 (D2): prop --yes of a field without a plugin API applies it (native writer or an offline reopen), and
+    the next pull reads it, also of enums given by their name."""
     ctx.open_studio()
     current, value = _saved_field_value(ctx)
     applied = ctx.rbx("prop", *SAVED_FIELD, "-j", value, "--yes", ok=None, timeout=300)
@@ -173,8 +172,14 @@ def protected_field_with_yes(ctx: Context):
         time.sleep(2)
     ctx.guard_binding()
     actual = _pulled_saved_field(ctx)
-    ctx.expect(actual == json.loads(value), f"prop --yes of a protected field changed nothing (D7): StreamingMinRadius {actual} (was {current}); prop answered {applied.json}")
+    ctx.expect(actual == json.loads(value), f"prop --yes of a protected field changed nothing (D7): PhysicsSteppingMethod {actual} (was {current}); prop answered {applied.json}")
     _documented_fields(ctx, applied, "protected prop --yes")
+    for service, name, values in (("Lighting", "LightingStyle", ("Soft", "Realistic")), ("Workspace", "ModelStreamingBehavior", ("Improved", "Legacy"))):
+        read = lambda: ctx.rbx("bg", service, service, name, timeout=60).json["name"]
+        wanted = next(value for value in values if value != read())
+        ctx.rbx("prop", "-s", service, "-c", service, "-p", json.dumps([service]), "-n", name, "-j", json.dumps(wanted), "--yes", timeout=180)
+        ctx.rbx("pl", timeout=180)
+        ctx.expect(read() == wanted, f"{service}.{name} set to {wanted} by its name alone reaches the files: {read()}")
 
 
 def prop_under_live_sync(ctx: Context):
@@ -723,13 +728,13 @@ def saved_field_review_at_threshold_zero(ctx: Context):
         current, value = _saved_field_value(ctx)
         held = ctx.rbx("prop", *SAVED_FIELD, "-j", value, ok=False, timeout=120)
         _expect_held(ctx, held, "saved-field prop")
-        ctx.expect(_pulled_saved_field(ctx) == current, "StreamingMinRadius unchanged while the prop is held")
+        ctx.expect(_pulled_saved_field(ctx) == current, "PhysicsSteppingMethod unchanged while the prop is held")
         applied = ctx.rbx("prop", *SAVED_FIELD, "-j", value, "--yes", ok=None, timeout=180)
         if sys.platform == "darwin" and not applied.ok:
             ctx.expect("native property writer could not set it" in applied.error + json.dumps(applied.json), f"macOS saved-field refusal: {applied.error[:300]}")
             return
         ctx.expect(applied.get("changed") is True and applied.get("savedFieldsApplied") == 1, f"saved-field prop --yes: {applied.json}")
-        ctx.expect(_pulled_saved_field(ctx) == json.loads(value), "StreamingMinRadius written with --yes")
+        ctx.expect(_pulled_saved_field(ctx) == json.loads(value), "PhysicsSteppingMethod written with --yes")
 
 
 def saved_field_on_duplicate_sibling(ctx: Context):

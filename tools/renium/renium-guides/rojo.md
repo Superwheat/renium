@@ -33,6 +33,8 @@ Every command line of Rojo works after `rbx` too, so scripts and tasks only need
 | Auto Connect Playtest Server | a running test keeps its scripts until `rbx play -r` |
 | "is already syncing" in Team Create | `rbx lon` is refused while a teammate's Rojo syncs, and Rojo is refused while Live Sync runs |
 
+- Files and folders of one name are an instance each, as Rojo builds them: `Shop.luau` beside the folder `Shop`, beside `Shop.client.luau` or beside `Shop.json`. Where Studio has two of one name and class, a pull numbers the second file, as `Shop_2.luau`.
+- A folder of `src` that has the name of a service goes to Studio too, also where the project file does not map it.
 - A `.json`, `.toml` or `.yaml` file that is half written holds back only the services it is in. `rbx lst` names it.
 - A place that Studio closed without saving is brought up to date when it opens again: the files stay as they are.
 

@@ -87,6 +87,9 @@ ctx.resolveStagedPath = function(segments)
 	return if table.concat(segments, "/") == "ReplicatedStorage/A" then staged else nil
 end
 equal(decodeRefValue(ref("a", { "ReplicatedStorage", "A" }), ctx, "Workspace"), staged, "staged path")
+-- One that only stands there now is not that.
+ctx.resolveStagedPath = function() return squatter, true end
+equal(decodeRefValue(ref("a", { "ReplicatedStorage", "A" }), ctx, "Workspace"), renamed, "live path beside a staged one")
 ctx.resolveStagedPath = nil
 -- An id the service does not know leaves the path, and a positional id never
 -- precedes it.

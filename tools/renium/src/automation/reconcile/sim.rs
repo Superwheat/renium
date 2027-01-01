@@ -134,6 +134,33 @@ impl Tree {
         here == there
     }
 
+    /// What `other` holds otherwise in `service` where the two have the same
+    /// instances at the same places, as Studio's plugin names it.
+    pub(super) fn values_unlike(&self, other: &Self, service: &str) -> Vec<Value> {
+        let nodes = other.nodes.iter();
+        let unlike = nodes.filter(|(id, node)| {
+            other.service_of(id) == Some(service) && self.nodes.get(*id) != Some(node)
+        });
+        let named = unlike.map(|(id, node)| {
+            let was = &self.nodes[id];
+            let changed = [
+                ("Value", was.value != node.value),
+                ("Source", was.source != node.source),
+            ];
+            let names = changed.iter().filter(|(_, changed)| *changed);
+            json!({
+                "pathSegments": other.name_path(id),
+                "pathOrdinals": other.number_path(id),
+                "kind": "values",
+                "debugId": id,
+                "properties": names.map(|(name, _)| name).collect::<Vec<_>>(),
+                "attributes": was.attributes != node.attributes,
+                "tags": false,
+            })
+        });
+        named.collect()
+    }
+
     /// The names from a node's service down to it.
     fn name_path(&self, id: &str) -> Vec<String> {
         let mut names = self
@@ -2474,6 +2501,8 @@ fn scoped_pull_step(
         sourcemap: Box::default(),
         files: HeldEntries::new(),
         captured: false,
+        held_back: None,
+        exact: false,
     };
     while rng.below(3) == 0 {
         match rng.below(2) {
@@ -3979,6 +4008,8 @@ fn edits_stand_beside_studios_own_changes_of_something_else() {
             row("house", "House", "Folder", Some(0)),
             row("door", "Door", "Part", Some(1)),
         ];
+        let root = json!({ "_type": "Ref", "settingsId": "root" });
+        instances[1].properties = Map::from_iter([("Leads".into(), root)]);
         instances[2].properties = Map::from_iter([("Transparency".into(), json!(0.5))]);
         edits.iter().for_each(|edit| edit(&mut instances));
         let version = SETTINGS_BINARY_VERSION;
@@ -3993,6 +4024,10 @@ fn edits_stand_beside_studios_own_changes_of_something_else() {
             house.properties.insert("ExplorerIconContent".into(), icon);
         }
     };
+    let leads: Edit = |rows| {
+        let house = json!({ "_type": "Ref", "settingsId": "house" });
+        rows[2].properties.insert("Leads".into(), house);
+    };
     let no_door: Edit = |rows| rows.truncate(2);
     let no_house: Edit = |rows| rows.truncate(1);
     let lamp: Edit = |rows| rows.push(row("lamp", "Lamp", "Folder", Some(1)));
@@ -4001,6 +4036,8 @@ fn edits_stand_beside_studios_own_changes_of_something_else() {
     for (index, (files, studio, is_apart)) in [
         (clear, bright, true),
         (clear, icon, true),
+        (leads, bright, true),
+        (clear, leads, true),
         (clear, faded, false),
         (clear, no_door, false),
         (no_door, icon, true),

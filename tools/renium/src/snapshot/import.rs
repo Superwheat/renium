@@ -18,7 +18,11 @@ use crate::automation::reconcile::{
     LastSync, stage_as_synced, stage_by_contents, stage_in_kept_order,
 };
 use crate::bytecode::acquire_settings_file_lock;
-use crate::editor::paths::{project_script_file_names_in_layout, script_file_names};
+use crate::editor::paths::{
+    project_script_file_names_in_layout, run_context_name, script_file_names, source_context,
+};
+use crate::editor::twins::{Disk, Named, Sibling, name_children};
+use crate::project::config::lent::name_scripts_of_rows;
 use crate::project::sourcemap::{
     SourcemapNode, build_service_sourcemap_from_state, finalize_project_sourcemap_temp,
     load_existing_sourcemap_root, sourcemap_root_is_current,
@@ -48,8 +52,7 @@ use crate::studio::bridge::{BridgeServer, ChunkFetchMetrics, SourceBatchMap};
 use crate::system::LockRecover;
 use crate::system::contents::read_own;
 use crate::system::files::{
-    OnDrop, path_key, sanitize_name, service_settings_path, unique_child_stem,
-    write_bytes_if_changed_in_existing_dir,
+    OnDrop, path_key, sanitize_name, service_settings_path, write_bytes_if_changed_in_existing_dir,
 };
 use crate::system::path_map::PathMap;
 use sha2::{Digest, Sha256};
@@ -1454,21 +1457,48 @@ fn derive_parent_path(path: &str) -> Option<String> {
     Some(path[..last_dot].to_string())
 }
 
-fn name_child_indices(state: &ServiceState, child_indices: &[usize]) -> Vec<(usize, String)> {
-    let mut used_stem_keys = ahash::AHashSet::new();
-    let mut next_suffix_by_base = ahash::AHashMap::new();
-    let mut named_children = Vec::with_capacity(child_indices.len());
-    for child_index in child_indices {
-        let child = &state.instances[*child_index];
-        let child_stem = unique_child_stem(
-            &child.name,
-            &child.class_name,
-            &mut used_stem_keys,
-            &mut next_suffix_by_base,
-        );
-        named_children.push((*child_index, child_stem));
-    }
-    named_children
+/// Where each of the children has its files.
+fn name_child_indices(
+    state: &ServiceState,
+    child_indices: &[usize],
+    parent_dir: &Path,
+    layout_dir: &Path,
+    output: &SourceOutput,
+) -> Vec<(usize, Named)> {
+    let child = |at: usize| &state.instances[child_indices[at]];
+    let children =
+        (0..child_indices.len()).map(|at| (&*child(at).name, child(at).class_name.as_str()));
+    let holds = |index: usize| state.source_in_subtree.get(index).copied().unwrap_or(false);
+    let sibling = |at: usize| {
+        let below = child_indices_for_instance(state, child_indices[at]);
+        let context = child(at).properties.get("RunContext");
+        Sibling {
+            class: child(at).class_name.as_str(),
+            context: context
+                .and_then(run_context_name)
+                .map(|name| source_context(Some(name))),
+            has_children: !below.is_empty(),
+            holds_scripts: below.iter().any(|index| holds(*index)),
+        }
+    };
+    let names = || crate::project::config::cached_script_naming(parent_dir);
+    let named = match output {
+        SourceOutput::VirtualFiles { stage } if layout_dir == parent_dir => {
+            let disk = Disk {
+                is_file: &|path| stage.has_baseline_file(path),
+                is_dir: &|path| stage.has_baseline_dir(path),
+            };
+            name_children(layout_dir, children, names, sibling, disk)
+        }
+        _ => {
+            let disk = Disk {
+                is_file: &|path| path.is_file(),
+                is_dir: &|path| path.is_dir(),
+            };
+            name_children(layout_dir, children, names, sibling, disk)
+        }
+    };
+    child_indices.iter().copied().zip(named).collect()
 }
 
 /// Scripts keep the file names and forms the project already has. The files
@@ -1524,6 +1554,7 @@ fn import_service_tree_owned_with_store_gate(
             |root| root.join(sanitize_name(service)),
         );
         let cleanup_required = ensure_import_service_dir(&service_dir)?;
+        name_scripts_of_rows(&service_dir, BTreeMap::new());
         let fresh_service_dir = !cleanup_required;
         let expected_paths = Arc::new(ImportPathSets::default());
         track_expected_dir(&expected_paths, &service_dir);
@@ -1636,6 +1667,8 @@ fn import_service_tree_with_store_gate(
         |root| root.join(sanitize_name(service)),
     );
     let cleanup_required = ensure_import_service_dir(&service_dir)?;
+    // Each script stands where the name of its instance leads now.
+    name_scripts_of_rows(&service_dir, BTreeMap::new());
     let fresh_service_dir = !cleanup_required;
     let expected_paths = Arc::new(ImportPathSets::default());
     track_expected_dir(&expected_paths, &service_dir);
@@ -2893,7 +2926,10 @@ fn emit_node_index(
     index: usize,
     parent_dir: &Path,
     layout_dir: &Path,
-    fs_stem: &str,
+    Named {
+        stem: fs_stem,
+        file,
+    }: &Named,
     output: &SourceOutput,
     visited: &[AtomicBool],
 ) -> Result<ExpectedPathBatch> {
@@ -2908,6 +2944,7 @@ fn emit_node_index(
     let mut expected = ExpectedPathBatch::default();
 
     let script_names = match output {
+        _ if file.is_some() => None,
         SourceOutput::VirtualFiles { stage } if layout_dir == parent_dir => {
             crate::editor::paths::project_script_file_names_with_lookup(
                 parent_dir,
@@ -2929,18 +2966,19 @@ fn emit_node_index(
             &instance.properties,
         ),
     };
-    if let Some(names) = script_names {
+    let place = (file.clone()).or_else(|| script_names.map(|names| names.place(fs_stem)));
+    if let Some(place) = place {
         let source = instance
             .properties
             .get("Source")
             .and_then(Value::as_str)
             .unwrap_or("");
 
-        if names.directory {
+        if place.starts_with(fs_stem) {
             let dir_path = parent_dir.join(fs_stem);
             output.directory(&dir_path, &mut expected)?;
             expected.track_dir(&dir_path);
-            let source_path = dir_path.join(names.source_file_name);
+            let source_path = parent_dir.join(place);
             output.source(&source_path, source, &mut expected)?;
             expected.track_file(&source_path);
 
@@ -2956,7 +2994,7 @@ fn emit_node_index(
             return Ok(expected);
         }
 
-        let script_path = parent_dir.join(format!("{fs_stem}{}", names.leaf_suffix));
+        let script_path = parent_dir.join(place);
         output.source(&script_path, source, &mut expected)?;
         expected.track_file(&script_path);
 
@@ -2992,7 +3030,7 @@ fn emit_children_indices(
     output: &SourceOutput,
     visited: &[AtomicBool],
 ) -> Result<ExpectedPathBatch> {
-    let named_children = name_child_indices(state, child_indices);
+    let named_children = name_child_indices(state, child_indices, dir_path, layout_dir, output);
 
     const PARALLEL_CHILD_THRESHOLD: usize = 8;
     let has_subtrees = named_children.len() >= 2
@@ -3005,13 +3043,13 @@ fn emit_children_indices(
     {
         let built = named_children
             .par_iter()
-            .map(|(child_index, child_stem)| {
+            .map(|(child_index, named)| {
                 emit_node_index(
                     state,
                     *child_index,
                     dir_path,
                     layout_dir,
-                    child_stem,
+                    named,
                     output,
                     visited,
                 )
@@ -3024,13 +3062,13 @@ fn emit_children_indices(
         Ok(expected)
     } else {
         let mut expected = ExpectedPathBatch::default();
-        for (child_index, child_stem) in named_children {
+        for (child_index, named) in named_children {
             let child_expected = emit_node_index(
                 state,
                 child_index,
                 dir_path,
                 layout_dir,
-                &child_stem,
+                &named,
                 output,
                 visited,
             )?;

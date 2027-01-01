@@ -234,6 +234,7 @@ fn named_push(
             return Ok(NamedPush::Beside);
         }
         cached.renew();
+        cached.tell()?;
         own_changes::unchanged_answer(context, bridge, services, &cached.left)
             .map(NamedPush::Unchanged)
     };
@@ -251,6 +252,72 @@ fn named_push(
         );
         NamedPush::Part
     }))
+}
+
+/// The folders without a file that the last push had and the project lost since.
+pub(super) fn lost_folders(context: &BoundContext, bridge: &BridgeServer) -> HashSet<PathBuf> {
+    let held = bridge.verified_full_pushes.lock_recover();
+    let runtime = context.runtime_id.as_ref();
+    let Some(held) = runtime.and_then(|runtime| held.get(runtime)) else {
+        return HashSet::new();
+    };
+    let is_folder = |entry: &SnapshotEntry| *entry == SnapshotEntry::Directory;
+    let entries = &held.project.entries;
+    (entries.iter())
+        .filter(|(path, entry)| {
+            is_folder(entry)
+                && entries
+                    .at_and_below(path)
+                    .all(|(_, entry)| is_folder(entry))
+                && !matches!(held.left.files.get(*path), Some(None))
+                && !Path::new(&context.root).join(path).exists()
+        })
+        .map(|(path, _)| path.clone())
+        .collect()
+}
+
+/// Whether the last push left the folders that came and went in Studio since,
+/// where that is held: no file tells which side an empty one is new to.
+struct HadFolders(Option<HashMap<PathBuf, bool>>);
+
+impl HadFolders {
+    /// `moved` has what Studio held before wherever it changed.
+    fn before(moved: Option<&HeldEntries>) -> Self {
+        let was_there = |was: &Option<SnapshotEntry>| match was {
+            None => Some(false),
+            Some(SnapshotEntry::Directory) => Some(true),
+            Some(_) => None,
+        };
+        Self(moved.map(|moved| {
+            let folders = moved.iter();
+            folders
+                .filter_map(|(path, was)| Some((path.clone(), was_there(was)?)))
+                .collect()
+        }))
+    }
+
+    /// Those of the empty `folders` one side has that a push sends, which are all
+    /// where it `keeps` nothing of Studio's own, and those that both had then.
+    fn sent(
+        &self,
+        mut folders: Vec<PathBuf>,
+        keeps: bool,
+        (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
+        left: &LeftAlone,
+    ) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let had = |path: &&PathBuf| {
+            let before = self.0.as_ref().is_some_and(|moved| {
+                let before = moved.get(*path).copied();
+                before.unwrap_or_else(|| studio.entries.contains_key(*path))
+            });
+            before && !matches!(left.files.get(*path), Some(None))
+        };
+        let had = folders.iter().filter(had).cloned().collect::<Vec<_>>();
+        if keeps {
+            folders.retain(|path| project.entries.contains_key(path) != had.contains(path));
+        }
+        (folders, had)
+    }
 }
 
 /// A full push whose files match the last verified one answers "unchanged"
@@ -282,6 +349,7 @@ fn reuse_verified_full_push(
     {
         let mut candidate = candidate.expect("checked above");
         log_global(5, format_args!("[renium] baseline: full push unchanged"));
+        candidate.cached.tell()?;
         let left = &candidate.cached.left;
         let answer = own_changes::unchanged_answer(context, bridge, services, left)?;
         if let Some(runtime) = context.runtime_id.as_deref() {
@@ -1422,6 +1490,21 @@ pub(crate) fn bulk_patches_allow_preserved_sourcemap(
     }
 }
 
+/// Whether a push sends values alone, and which.
+pub(super) struct ValuesAlone(Option<BulkSourcemapPolicy>);
+
+impl ValuesAlone {
+    pub(super) fn of(plan: &ReconcilePushPlan) -> Self {
+        let policy = || bulk_patches_sourcemap_policy(&plan.bulk_property_patches);
+        Self(is_bulk_only_values_plan(plan).then(policy))
+    }
+
+    /// Whether Studio said that it holds them as they were sent.
+    pub(super) fn landed(&self, summary: &Map<String, Value>) -> bool {
+        (self.0).is_some_and(|policy| bulk_patches_allow_preserved_sourcemap(policy, summary))
+    }
+}
+
 fn is_bulk_only_values_plan(plan: &ReconcilePushPlan) -> bool {
     !plan.bulk_property_patches.is_empty()
         && plan.changed_paths.is_empty()
@@ -1432,7 +1515,7 @@ fn is_bulk_only_values_plan(plan: &ReconcilePushPlan) -> bool {
         && plan.property_removals.is_empty()
 }
 
-fn summary_has_pending_or_unsupported(summary: &Map<String, Value>) -> bool {
+pub(super) fn summary_has_pending_or_unsupported(summary: &Map<String, Value>) -> bool {
     summary.contains_key("protectedPending")
         || summary.contains_key("supplementalImportPendingWrites")
         || summary.contains_key("unsupportedProperties")
@@ -2394,21 +2477,24 @@ fn push_edits_over_studio(
         super::file_edits::EditsPush<'_>,
     ),
     (cache_input, source_paths): (Option<&Value>, &[PathBuf]),
-    pulled: Option<Pulled>,
+    (pulled, were_as_pulled): (Option<Pulled>, bool),
     tracking_release: &mut StudioTrackingGuardRelease<'_>,
     native_relay: &mut Option<NativeRelay>,
 ) -> Result<Map<String, Value>> {
     let (guard, files) = (push.guard, push.project);
     let (mut summary, held) = edits.push(context, bridge, push, tracking_release)?;
     let proof = summary.remove("verifiedPushProof");
-    if let Some((mut left, mut project, has_more)) = held {
-        if has_more {
+    if let Some((mut left, mut project, files_left)) = held {
+        if matches!(files_left, super::file_edits::FilesLeft::Unsent) {
             // The next push or pull finds what this one did not send in all
             // that differs.
             left = LeftAlone::default();
         }
         project.exchange(&mut left.files);
-        let pulled = pulled.map(|pulled| pulled.follow(files, &project));
+        let pulled = pulled.map(|pulled| Pulled {
+            exact: were_as_pulled && matches!(files_left, super::file_edits::FilesLeft::AsPulled),
+            ..pulled.follow(files, &project)
+        });
         project.exchange(&mut left.files);
         hold_studio(
             (bridge, guard),
@@ -2537,6 +2623,8 @@ struct TakenBaseline {
     pulled: Option<Pulled>,
     /// The sourcemap a pull left, where it wrote these files.
     sourcemap: Option<Box<SourcemapState>>,
+    /// The same where that pull held something back.
+    held_beside: Option<Box<SourcemapState>>,
     left: Option<LeftAlone>,
 }
 
@@ -2546,12 +2634,15 @@ impl From<VerifiedFullPushCandidate> for TakenBaseline {
             mut cached,
             files_unchanged,
         } = candidate;
+        let held_back = cached.held_back.is_some();
+        let pulled = cached.take_pulled();
         Self {
-            pulled: cached.take_pulled(),
+            held_beside: pulled.as_ref().and_then(Pulled::sourcemap_beside),
+            pulled,
             held: Some((cached.proof, cached.project)),
             files_unchanged,
             relay: cached.relay,
-            sourcemap: cached.sourcemap,
+            sourcemap: cached.sourcemap.filter(|_| !held_back),
             left: Some(cached.left),
         }
     }
@@ -2737,6 +2828,7 @@ fn push_compared_project(
         relay: mut previous_attributes,
         mut pulled,
         sourcemap: held_sourcemap,
+        held_beside,
         mut left,
     } = verified_candidate.map_or_else(TakenBaseline::default, |candidate| (*candidate).into());
     let candidate_proof = candidate_parts.as_ref().map(|(proof, _)| proof.clone());
@@ -2791,6 +2883,7 @@ fn push_compared_project(
     } else {
         (None, held_sourcemap)
     };
+    let held_beside = held_beside.filter(|_| initial_state["pushProofMatches"] == true);
     let candidate = candidate_parts.map(|(_, project)| project);
     let (mut verified_baseline, mut scoped_baseline) =
         verified_or_scoped(candidate, &initial_state);
@@ -2981,6 +3074,7 @@ fn push_compared_project(
     let is_synced = |path: &Path, entry: Option<&SnapshotEntry>| {
         super::file_edits::held_at_last_sync(&last, path, entry)
     };
+    let had_folders = HadFolders::before(moved.as_ref());
     let left = (left.filter(|_| left_counts).zip(moved))
         .map(|(left, moved)| left.since(&moved, &mut studio, captured, is_synced))
         .transpose()?
@@ -3046,6 +3140,8 @@ fn push_compared_project(
         .collect::<HashSet<_>>();
     prepared_settings.retain(|path, _| !externally_managed_only.contains(path));
     let folders = empty_folders_apart(&root, &differences, (&project, &studio))?;
+    let (folders, had) =
+        had_folders.sent(folders, keeps_studio_changes, (&project, &studio), &left);
     let differences = differences
         .into_iter()
         .filter(|path| bulk_patches.contains_key(path) || !externally_managed_only.contains(path))
@@ -3088,7 +3184,7 @@ fn push_compared_project(
             [&project, &compared, &studio, &aligned],
             &differences,
             &mut prepared_settings,
-            (!keeps_studio_changes, lost, &left, &told),
+            (!keeps_studio_changes, lost, &left, &told, &had),
             &push_args,
         )
     });
@@ -3123,7 +3219,7 @@ fn push_compared_project(
             (context, bridge),
             (edits, push),
             (cache_input.as_ref(), &source_paths),
-            pulled,
+            (pulled, held_beside.is_some()),
             &mut tracking_release,
             &mut native_relay,
         );
@@ -3524,7 +3620,8 @@ fn push_compared_project(
         remember_pushed(context, bridge, &source_paths, &project)?;
         let mut candidate_sourcemap = held_pull
             .as_ref()
-            .map(|((sourcemap, _), _)| sourcemap.clone());
+            .map(|((sourcemap, _), _)| sourcemap.clone())
+            .or_else(|| held_beside.clone());
         let preserved_sourcemap = preserved_sourcemap_for_bulk_push(
             is_bulk_only_values_push,
             sourcemap_policy,
@@ -3535,11 +3632,12 @@ fn push_compared_project(
             candidate_sourcemap
                 .filter(|_| sources_alone_as_pulled(&studio, &project, &pushed.summary))
         });
+        let kept = as_a_pull_leaves(preserved_sourcemap, pulled, held_beside.is_some());
         retain_full_push(
             bridge,
             cache_input.as_ref(),
             &source_paths,
-            RetainedPushScope::of(project, preserved_sourcemap, pulled, order),
+            RetainedPushScope::of(project, kept.0, kept.1, order),
             &tracking_release,
             &mut native_relay,
         );
@@ -3589,15 +3687,18 @@ fn push_compared_project(
         remember_pushed(context, bridge, &source_paths, &project)?;
         let kept_sourcemap = held_pull
             .as_ref()
+            .map(|((sourcemap, _), _)| sourcemap)
+            .or(held_beside.as_ref())
             .filter(|_| {
                 generated.is_empty() && sources_alone_as_pulled(&studio, &project, &pushed.summary)
             })
-            .map(|((sourcemap, _), _)| sourcemap.clone());
+            .cloned();
+        let kept = as_a_pull_leaves(kept_sourcemap, pulled, held_beside.is_some());
         retain_full_push(
             bridge,
             cache_input.as_ref(),
             &source_paths,
-            RetainedPushScope::of(project, kept_sourcemap, pulled, order),
+            RetainedPushScope::of(project, kept.0, kept.1, order),
             &tracking_release,
             &mut native_relay,
         );
@@ -3730,6 +3831,20 @@ fn push_compared_project(
         &mut native_relay,
     );
     Ok(pushed.summary)
+}
+
+/// The `sourcemap` a push kept with the pull before it: `beside` what that pull
+/// held back, the push only tells that it left the files as another would.
+fn as_a_pull_leaves(
+    sourcemap: Option<Box<SourcemapState>>,
+    pulled: Option<Pulled>,
+    beside: bool,
+) -> (Option<Box<SourcemapState>>, Option<Pulled>) {
+    if !beside {
+        return (sourcemap, pulled);
+    }
+    let exact = sourcemap.is_some();
+    (None, pulled.map(|pulled| Pulled { exact, ..pulled }))
 }
 
 pub(super) fn preserved_sourcemap_for_bulk_push(
@@ -4946,6 +5061,7 @@ impl<'a> LeasedBaseline<'a> {
             sourcemap: held.sourcemap.take(),
             pulled: held.pulled.take(),
             left: std::mem::take(&mut held.left),
+            held_back: held.held_back.take(),
             relay: None,
         };
         known.pulled = known.take_pulled();
@@ -4993,6 +5109,7 @@ impl<'a> LeasedBaseline<'a> {
                 service.is_some_and(|service| verified.services.contains(&service.to_lowercase()))
             };
             let _span = crate::app::profile::span("held state: what Studio took");
+            let beside = held.pulled.as_ref().and_then(Pulled::sourcemap_beside);
             held.exchange_left();
             let within = (Path::new(&context.root), &held.paths[..]);
             let files = changed.and_then(|changed| {
@@ -5007,6 +5124,9 @@ impl<'a> LeasedBaseline<'a> {
                 files.and_then(|files| held.left.follow(&held.project, files, &taken.took));
             let project = project.map_err(|error| baseline_not_kept(&error)).ok()?;
             let sourcemap = sourcemap_after_push(&held, &project, &summary);
+            if let (Some(_), Some(pulled)) = (beside, &mut held.pulled) {
+                pulled.exact = sources_alone_as_pulled(&held.project, &project, &summary);
+            }
             log_global(5, format_args!("[renium] baseline: kept after the change"));
             Some(VerifiedFullPush {
                 project,
@@ -5728,6 +5848,10 @@ pub(crate) fn import_studio_services_into_stage(
         false,
         crate::snapshot::export::ExportPurpose::Readback,
     )?;
+    for service in services {
+        let staged = stage.import_project_root.join(&stage.import_src_dir);
+        config::lent::name_scripts_of_rows(&staged.join(service), Default::default());
+    }
     let regenerate_sourcemap = generate_sourcemap && stage.capture_sourcemap_needs_regeneration();
     stage.finish_projection(regenerate_sourcemap)?;
     Ok(stage)
@@ -5886,14 +6010,23 @@ pub(crate) fn services_for_snapshot_paths(
     context: &BoundContext,
     paths: &HashSet<PathBuf>,
 ) -> Vec<String> {
+    services_with_places(context, paths, &std::cell::OnceCell::new(), &mut None)
+}
+
+/// `services_for_snapshot_paths` with what it `loaded` of the project and the
+/// `places` of its files, for one that asks for many paths in turn.
+fn services_with_places<'a>(
+    context: &BoundContext,
+    paths: &HashSet<PathBuf>,
+    loaded: &'a std::cell::OnceCell<Option<config::LoadedProject>>,
+    places: &mut Option<config::StagedPlaces<'a>>,
+) -> Vec<String> {
     let root = Path::new(&context.root);
     let source = Path::new(&context.source);
     let Some(source) = source.strip_prefix(root).ok() else {
         return sync_services();
     };
     let mut services = HashSet::new();
-    let loaded = std::cell::OnceCell::new();
-    let mut places = None;
     for path in paths {
         if let Some(service) = config::project_part(path)
             .map(|(_, service)| service.to_string())
@@ -5925,7 +6058,7 @@ pub(crate) fn services_for_snapshot_paths(
                 return sync_services();
             };
             if places.is_none() {
-                places = config::StagedPlaces::of(project).ok();
+                *places = config::StagedPlaces::of(project).ok();
             }
             let mapped = (places.as_mut()).and_then(|it| it.of_source(&root.join(path)).ok());
             let Some(mapped) = mapped else {
@@ -5975,9 +6108,10 @@ pub(crate) fn services_to_make_ready<'a>(
         folder.0 = HashSet::from([file.clone()]);
         folder.1 += 1;
     }
+    let (loaded, mut places) = (std::cell::OnceCell::new(), None);
     let mut counts = BTreeMap::<String, usize>::new();
     for (file, count) in folders.values() {
-        for service in services_for_snapshot_paths(context, file) {
+        for service in services_with_places(context, file, &loaded, &mut places) {
             *counts.entry(service).or_default() += count;
         }
     }

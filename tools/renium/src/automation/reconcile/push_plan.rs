@@ -1,6 +1,8 @@
 use super::common_state::studio_store_after;
 use super::*;
+use crate::editor::types::EditorSettingsWrite;
 use crate::settings::bytecode::blocks::bulk_diff::changed_along;
+use crate::snapshot::export::is_store_path;
 use std::borrow::Cow;
 
 pub(crate) struct StagedPushResult {
@@ -48,6 +50,33 @@ pub(crate) struct AppliedEditorChanges {
     /// The last sync holds them as Studio does, and no file of them is
     /// accepted.
     pub(crate) deferred: Vec<PathBuf>,
+    pub(crate) left: Option<LeftByPush>,
+}
+
+/// What a push left in Studio: the proof its commit took, and the stores it
+/// changed there, each as it was and as it is.
+pub(crate) struct LeftByPush {
+    pub(super) proof: Value,
+    pub(super) stores: Vec<(PathBuf, [SnapshotEntry; 2])>,
+}
+
+impl LeftByPush {
+    /// Of the stores at `paths` in Studio's files `before` and `after`; `None`
+    /// where the `summary` names no proof or one of them is not in both.
+    pub(super) fn of<'p>(
+        summary: &Map<String, Value>,
+        paths: impl Iterator<Item = &'p PathBuf>,
+        before: &ProjectSnapshot,
+        after: impl Fn(&Path) -> Option<SnapshotEntry>,
+    ) -> Option<Self> {
+        let proof = summary.get("verifiedPushProof")?.clone();
+        let stores = paths.filter(|path| is_store_path(path)).map(|path| {
+            let sides = [before.entries.get(path)?.clone(), after(path)?];
+            Some((path.clone(), sides))
+        });
+        let stores = stores.collect::<Option<Vec<_>>>()?;
+        (!proof.is_null()).then_some(Self { proof, stores })
+    }
 }
 
 pub(crate) fn accepted_editor_entries(
@@ -182,6 +211,7 @@ pub(crate) fn push_staged_project(
     // The push sends the project as it was captured. Files edited since stay
     // as they are and go out with the next one.
     let written = Arc::clone(push_args.written_stores.get_or_insert_default());
+    let sent = plan.changed_paths.clone();
     let (mut generated, mut read) = (ProjectSnapshot::default(), HashSet::new());
     let summary = push_reconciled_editor_changes_with_warm_bridge(
         push_args,
@@ -205,7 +235,7 @@ pub(crate) fn push_staged_project(
                 changes,
                 &stage.project_root,
                 Path::new(&context.root),
-                expected_project,
+                (expected_project, &sent),
                 (&kept_stores, merged.as_deref_mut()),
             )?;
             Ok(())
@@ -260,12 +290,16 @@ fn append_described_changes(
         return Ok(());
     }
     let changed = plan.changed_paths.iter().cloned().collect();
-    plan.add(described_changes(
-        context,
-        (stage, source),
-        studio,
-        (&described, &changed),
-    )?);
+    let mut changes = described_changes(context, (stage, source), studio, (&described, &changed))?;
+    if !changes.instance_deletes.is_empty() {
+        let scripts = scripts_gone(stage, &plan.changed_paths)?;
+        leave_out_told(
+            &plan.instance_deletes,
+            &mut changes.instance_deletes,
+            scripts,
+        );
+    }
+    plan.add(changes);
     plan.changed_paths.retain(|path| {
         !described.contains(path) || root.join(path).is_file() && !config::only_gives_values(path)
     });
@@ -274,6 +308,77 @@ fn append_described_changes(
     plan.target_settings_ids.sort();
     plan.target_settings_ids.dedup();
     Ok(())
+}
+
+/// The service of an instance, its path and its class.
+type NamedRow = (String, Vec<String>, String);
+
+/// How many script files of `paths` each kind of instance lost in the stage.
+fn scripts_gone(stage: &ExportProjectStage, paths: &[PathBuf]) -> Result<HashMap<NamedRow, usize>> {
+    use crate::editor::paths::{class_in_place, kind_in_place, name_in_place, script_place};
+    let mut gone = HashMap::new();
+    let Some(loaded) = &stage.loaded else {
+        return Ok(gone);
+    };
+    let source = loaded.root.join(&loaded.project.source_root);
+    let files = paths.iter().filter(|path| is_source_path(path));
+    for file in files.map(|path| stage.project_root.join(path)) {
+        if file.exists() {
+            continue;
+        }
+        for staged in config::project_source_to_staged_relatives(loaded, &file)? {
+            let place = script_place(&source, &source.join(staged)).unwrap_or_default();
+            let class = place.last().and_then(|part| {
+                class_in_place(part).or_else(|| kind_in_place(part).map(|(class, _)| class))
+            });
+            if let Some(class) = class {
+                let path = place.iter().map(|part| name_in_place(part).to_string());
+                let kind = (place[0].clone(), path.collect(), class.to_string());
+                *gone.entry(kind).or_default() += 1;
+            }
+        }
+    }
+    Ok(gone)
+}
+
+/// Takes out of `more` the removals that `told` has, which may know an instance
+/// by another id: once it is gone, its place is that of another one of its
+/// name. Those of the `scripts` whose files are gone are in `told` alone.
+pub(super) fn leave_out_told(
+    told: &[EditorInstanceChange],
+    more: &mut Vec<EditorInstanceChange>,
+    mut scripts: HashMap<NamedRow, usize>,
+) {
+    let row = |service: &str, gone: &crate::editor::types::EditorInstanceDescriptor| {
+        let path = gone.path_segments.clone();
+        (service.to_string(), path, gone.class_name.clone())
+    };
+    let mut rows = HashMap::<_, Vec<&str>>::new();
+    for change in told {
+        for gone in &change.instances {
+            let ids = rows.entry(row(&change.service, gone)).or_default();
+            ids.push(&gone.settings_id);
+        }
+    }
+    for change in more.iter_mut() {
+        for by_id in [true, false] {
+            change.instances.retain(|gone| {
+                let Some(ids) = rows.get_mut(&row(&change.service, gone)) else {
+                    return true;
+                };
+                let alone = scripts.entry(row(&change.service, gone)).or_default();
+                if !by_id {
+                    return ids.len() <= *alone || ids.pop().is_none();
+                }
+                let told = ids.iter().position(|id| **id == *gone.settings_id);
+                if told.map(|at| ids.swap_remove(at)).is_some() {
+                    *alone = alone.saturating_sub(1);
+                }
+                told.is_none()
+            });
+        }
+    }
+    more.retain(|change| !change.instances.is_empty());
 }
 
 /// Those of `paths` that are folders without a file that makes an instance,
@@ -301,8 +406,22 @@ pub(crate) fn empty_folders_apart(
         })
     };
     folders.retain(|folder| is_empty(files, folder) && is_empty(studio, folder));
+    if folders.is_empty() {
+        return Ok(folders);
+    }
     let loaded = config::load_project(None, Some(root))?;
-    let mapped = config::projection_source_owner_paths(&loaded);
+    let mut mapped = config::projection_source_owner_paths(&loaded);
+    if loaded.shares_with_rojo() && config::project_requires_temporary_stage(&loaded)? {
+        let source = loaded.root.join(&loaded.project.source_root);
+        // The stage of a push may have none of them.
+        let services = folders.iter().filter_map(|folder| {
+            let folder = loaded.root.join(folder);
+            let name = folder.strip_prefix(&source).ok()?.iter().next()?;
+            Some(source.join(name))
+        });
+        let services = services.collect::<HashSet<_>>().into_iter();
+        mapped.extend(services.filter(|service| crate::project::storage::holds_service(service)));
+    }
     folders.retain(|folder| {
         let is_new = files.entries.contains_key(folder);
         let folder = loaded.root.join(folder);
@@ -381,7 +500,8 @@ fn new_since(
         if held.entries.contains_key(path) {
             continue;
         }
-        let above = path.ancestors().skip(1);
+        let is_file = !loaded.root.join(path).is_dir();
+        let above = path.ancestors().skip(usize::from(is_file));
         let above = above.take_while(|folder| {
             *(folders.entry(folder.to_path_buf())).or_insert_with(|| is_new(folder))
         });
@@ -400,7 +520,7 @@ fn new_since(
 }
 
 /// The services as the last push sent them, where the stage has nothing else
-/// than that and `held` but the `described` files and scripts.
+/// than that and `held` but the `described` files, scripts and what holds those.
 fn last_sent(
     stage: &ExportProjectStage,
     folders: (&Path, &Path),
@@ -408,11 +528,14 @@ fn last_sent(
     (described, changed): (&HashSet<PathBuf>, &HashSet<PathBuf>),
     services: &[String],
 ) -> Result<Option<HashMap<String, SettingsBytecode>>> {
-    if !stage.lacked_by(held)?.is_empty() {
+    let root = &stage.project_root;
+    let is_new_folder = |path: &PathBuf| {
+        !is_source_path(path) && !held.entries.contains_key(path) && root.join(path).is_dir()
+    };
+    if !stage.lacked_by(held)?.is_empty() || changed.iter().any(is_new_folder) {
         return Ok(None);
     }
-    let scripts = (changed.iter())
-        .filter(|path| is_source_path(path) && stage.project_root.join(path).is_file());
+    let scripts = (changed.iter()).filter(|path| is_source_path(path) && root.join(path).is_file());
     let before = (described.iter().chain(scripts)).map(|path| match held.entries.get(path) {
         Some(SnapshotEntry::File(bytes)) => Some((path.as_path(), Some(bytes.as_slice()))),
         Some(_) => None,
@@ -595,15 +718,23 @@ pub(crate) fn stage_native_bootstrap_services(
 }
 
 /// Has the push write its stores into the project, and answers them with those
-/// that hold values read from Studio.
+/// that hold values read from Studio. The scripts it takes out leave their stores
+/// with their files, also where it only finds them in Studio's.
 pub(crate) fn redirect_staged_settings_writes(
     changes: &mut EditorChangeSet,
     staged_root: &Path,
     project_root: &Path,
-    expected_project: Option<&ProjectSnapshot>,
+    (expected_project, sent): (Option<&ProjectSnapshot>, &[PathBuf]),
     (kept_stores, mut merged): (&HashSet<PathBuf>, Option<&mut ProjectSnapshot>),
 ) -> Result<(ProjectSnapshot, HashSet<PathBuf>)> {
     let (mut generated, mut read) = (ProjectSnapshot::default(), HashSet::new());
+    let mut left = expected_project.map_or_else(
+        || Ok(HashMap::new()),
+        |project| {
+            let is_written = |path: &PathBuf| !kept_stores.contains(path) || merged.is_some();
+            stores_without_gone_scripts(project, sent, is_written)
+        },
+    )?;
     for mut write in std::mem::take(&mut changes.settings_writes) {
         let relative = write
             .path
@@ -633,9 +764,10 @@ pub(crate) fn redirect_staged_settings_writes(
         let mut store = write.store_bytes()?.to_vec();
         let is_kept = kept_stores.contains(&relative);
         let files = expected_project.and_then(|project| project.entries.get(&relative));
+        let left = left.remove(&relative).map(|(_, store)| store);
         if let Some(merged) = merged.as_deref_mut().filter(|_| is_kept) {
             let (Some(SnapshotEntry::File(files)), Some(SnapshotEntry::File(staged))) =
-                (files, merged.entries.get(&relative))
+                (left.as_ref().or(files), merged.entries.get(&relative))
             else {
                 continue;
             };
@@ -661,7 +793,45 @@ pub(crate) fn redirect_staged_settings_writes(
         }
         generated.entries.insert(relative, store);
     }
+    for (path, (document, store)) in left {
+        let files = expected_project.and_then(|project| project.entries.get(&path));
+        let hash = match files {
+            Some(SnapshotEntry::File(bytes)) => Some(bytes.digest()),
+            _ => None,
+        };
+        let write = EditorSettingsWrite::whole(project_root.join(&path), hash, Arc::new(document));
+        changes.settings_writes.push(write);
+        generated.entries.insert(path, store);
+    }
     Ok((generated, read))
+}
+
+/// The stores of the `project` that still have scripts whose files are gone among
+/// those `sent`, without these, where `is_written` lets the push write them.
+fn stores_without_gone_scripts(
+    project: &ProjectSnapshot,
+    sent: &[PathBuf],
+    is_written: impl Fn(&PathBuf) -> bool,
+) -> Result<HashMap<PathBuf, (SettingsBytecode, SnapshotEntry)>> {
+    let stands = |path: &Path| project.entries.contains_key(path);
+    let gone = (sent.iter())
+        .filter(|path| is_source_path(path) && !stands(path))
+        .filter(|path| !other_file_form(path).is_some_and(|other| stands(&other)))
+        .collect::<HashSet<_>>();
+    let mut left = HashMap::new();
+    if gone.is_empty() {
+        return Ok(left);
+    }
+    for (path, store) in project.entries.iter() {
+        if !is_store_path(path) || !is_written(path) {
+            continue;
+        }
+        if let Some(document) = super::merge::store_without_scripts(path, store, (&gone, None))? {
+            let store = SnapshotEntry::file(encode_settings_bytecode(&document)?);
+            left.insert(path.clone(), (document, store));
+        }
+    }
+    Ok(left)
 }
 
 pub(crate) fn amend_reconciled_changes(
@@ -1643,16 +1813,14 @@ pub(crate) fn attach_capture_identities(
 pub(crate) fn move_escaping_instances_before_deletes(
     instance_changes: &mut Vec<EditorInstanceChange>,
 ) {
-    let mut deleted = HashMap::<String, HashSet<Vec<String>>>::new();
+    let mut deleted = HashMap::<String, HashMap<Vec<String>, Vec<Vec<usize>>>>::new();
     for change in instance_changes.iter() {
         if change.mode == "deleteInstances" && !change.instances.is_empty() {
             let paths = deleted.entry(change.service.clone()).or_default();
-            paths.extend(
-                change
-                    .instances
-                    .iter()
-                    .map(|instance| instance.path_segments.clone()),
-            );
+            for instance in &change.instances {
+                let beside = paths.entry(instance.path_segments.clone()).or_default();
+                beside.push(instance.path_ordinals.clone());
+            }
         }
     }
     if deleted.is_empty() {
@@ -1674,7 +1842,16 @@ pub(crate) fn move_escaping_instances_before_deletes(
             .instances
             .iter()
             .filter(|instance| {
-                above(&instance.previous_path_segments).any(|path| deleted.contains(path))
+                // Another of the same name may be the one that is deleted.
+                let ordinals = &instance.previous_path_ordinals;
+                above(&instance.previous_path_segments).any(|path| {
+                    deleted.get(path).is_some_and(|gone| {
+                        let above = ordinals.get(..path.len());
+                        gone.iter().any(|gone| {
+                            above.is_none_or(|above| gone.len() != above.len() || gone == above)
+                        })
+                    })
+                })
             })
             .map(|instance| instance.settings_id.clone())
             .collect::<HashSet<_>>();
@@ -1797,7 +1974,8 @@ pub(super) fn unlike_on_disk(
 }
 
 /// The parts of project files among `roots`, and what stands at and below the
-/// others, without what is made from the files.
+/// others, without what is made from the files and without `init` files that
+/// another one of their folder goes before.
 #[allow(clippy::type_complexity)]
 fn parts_and_places(
     root: &Path,
@@ -1812,7 +1990,10 @@ fn parts_and_places(
         }
     }
     let mut standing = standing_at(root, paths)?;
-    standing.retain(|(path, _)| !derived_project_path(path));
+    standing.retain(|(path, kind)| {
+        let is_unread = || *kind == Kind::File && crate::editor::twins::is_unread(&root.join(path));
+        !derived_project_path(path) && !is_unread()
+    });
     Ok((parts, standing))
 }
 
@@ -1930,7 +2111,9 @@ pub(super) fn takes_default(
     name: &str,
     properties: &Map<String, Value>,
 ) -> bool {
+    // The text of a script that data gave before is in its own file now.
     name != "ScriptGuid"
+        && name != "Source"
         && crate::rbx::decode::property_has_serialized_form(database, class, name)
         && !reconciliation_property_is_derived(name)
         // A field the files may leave out without saying anything
@@ -2289,7 +2472,31 @@ mod review_threshold_tests {
     fn new_files_make_their_instances_alone() -> Result<()> {
         let meta = r#"{"properties":{"RunContext":"Client"},"attributes":{"A":1}}"#;
         type Row<'a> = (&'a [(&'a str, &'a str)], &'a [&'a str], &'a [&'a str]);
-        let rows: [Row; 4] = [
+        let attribute = r#"{"attributes":{"A":1}}"#;
+        let rows: [Row; 7] = [
+            (
+                &[
+                    ("Odd.luau", "return 1"),
+                    ("Odd/In.luau", "return 1"),
+                    ("Odd.txt", "a"),
+                ],
+                &["Odd:ModuleScript", "Odd:Folder", "Odd:StringValue", "In"],
+                &["Kit", "Sub"],
+            ),
+            (
+                &[
+                    ("Odd.luau", "return 1"),
+                    ("Odd.client.luau", "--1"),
+                    ("Odd.meta.json", attribute),
+                ],
+                &["Odd:ModuleScript", "Odd:LocalScript"],
+                &["Kit", "Sub"],
+            ),
+            (
+                &[("Kit.json", "[1]"), ("Kit.server.luau", "--1")],
+                &["Kit:ModuleScript:0", "Kit:Script"],
+                &["Kit:ModuleScript:1", "Sub"],
+            ),
             (
                 &[("Fresh.server.luau", "--1"), ("Fresh.meta.json", meta)],
                 &["Fresh"],
@@ -2335,7 +2542,9 @@ mod review_threshold_tests {
                     for (path, _) in files {
                         fs::remove_file(root.join("src/shared").join(path))?;
                     }
-                    let _ = fs::remove_dir_all(root.join("src/shared/New"));
+                    for folder in ["New", "Odd"] {
+                        let _ = fs::remove_dir_all(root.join("src/shared").join(folder));
+                    }
                     let sent = ExportProjectStage::create(&root, source, &services)?;
                     config::services_to_send((&sent.project_root, &root), &services, &[])?;
                 }
@@ -2354,8 +2563,20 @@ mod review_threshold_tests {
                 let plan = described_changes(&context, (&stage, source), &held, files)?;
                 let rows = config::services_to_send(folders, &services, &[])?;
                 let rows = &rows["ReplicatedStorage"].instances;
+                // An instance by its name, class and how many it holds.
                 let is_made = |name: &str| {
-                    let row = rows.iter().find(|row| row.name == name);
+                    let held = |at| rows.iter().filter(move |row| row.parent_index == Some(at));
+                    let row = rows.iter().enumerate().find(|(at, row)| {
+                        let (own, class, held) = (&row.name, &row.class_name, held(*at).count());
+                        [
+                            own.clone(),
+                            format!("{own}:{class}"),
+                            format!("{own}:{class}:{held}"),
+                        ]
+                        .iter()
+                        .any(|told| told == name)
+                    });
+                    let row = row.map(|(_, row)| row);
                     row.map(|row| {
                         let service = "ReplicatedStorage".to_string();
                         (plan.target_settings_ids)
@@ -2612,6 +2833,68 @@ mod review_threshold_tests {
         assert!(names.any(|name| name == "Empty"));
         assert!(names.all(|name| name == "Deep"));
         assert!(!stage.project_root.join("src/shared/Empty").exists());
+        Ok(())
+    }
+
+    /// What a data file made goes with it, whatever else has its name.
+    #[test]
+    fn data_files_go_from_beside_others_of_their_name() -> Result<()> {
+        let files = [
+            ("X.luau", "return 1"),
+            ("X/In.luau", "return 1"),
+            ("X.txt", "a"),
+        ];
+        for gone in [&files[2..], &files[1..], &files[..2], &files[..]] {
+            let root = crate::tests::support::temp_dir("gone-data-files");
+            let _cleanup = crate::system::files::OnDrop::new(|| {
+                let _ = fs::remove_dir_all(&root);
+            });
+            fs::create_dir_all(config::remembered_files(&root))?;
+            let folder = root.join("src/shared");
+            fs::create_dir_all(folder.join("X"))?;
+            fs::write(folder.join("A.luau"), "return 1")?;
+            for (path, text) in files {
+                fs::write(folder.join(path), text)?;
+            }
+            fs::write(
+                root.join("default.project.json"),
+                r#"{"name":"x","tree":{"$className":"DataModel","ReplicatedStorage":{"Shared":{"$path":"src/shared"}}}}"#,
+            )?;
+            let held = capture_snapshot(&root, &[PathBuf::from("src/shared")])?;
+            let (source, services) = (Path::new("src"), ["ReplicatedStorage".to_string()]);
+            // The store that Studio's state left has the scripts, too.
+            let made = config::composed_services(&root, &services, &[])?;
+            let mut store = made["ReplicatedStorage"].clone();
+            store
+                .instances
+                .retain(|row| row.class_name != "StringValue");
+            let stores = root.join("instances");
+            fs::create_dir_all(&stores)?;
+            store.write_file(&stores.join("ReplicatedStorage.renium"))?;
+            let sent = ExportProjectStage::create(&root, source, &services)?;
+            config::services_to_send((&sent.project_root, &root), &services, &[])?;
+            for (path, _) in gone {
+                fs::remove_file(folder.join(path))?;
+            }
+            let _ = fs::remove_dir(folder.join("X"));
+            let stage = ExportProjectStage::create(&root, source, &services)?;
+            let paths = gone
+                .iter()
+                .map(|(path, _)| Path::new("src/shared").join(path));
+            let mut plan = ReconcilePushPlan {
+                changed_paths: paths.collect(),
+                ..Default::default()
+            };
+            append_described_changes(&context(&root), (&stage, source), &held, &mut plan)?;
+            let deleted = plan.instance_deletes.iter().flat_map(|it| &it.instances);
+            let mut classes = deleted.map(|row| row.class_name.as_str());
+            let is_gone = gone.contains(&files[2]);
+            assert_eq!(
+                classes.any(|class| class == "StringValue"),
+                is_gone,
+                "{gone:?}"
+            );
+        }
         Ok(())
     }
 

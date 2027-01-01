@@ -820,6 +820,133 @@ fn names_property(
         })
 }
 
+/// Whether nothing moved in Studio, as `scope` says, but what a push made of
+/// the `stores`, each as it was and as it is, and texts of scripts.
+pub(crate) fn is_of_push(
+    scope: &ProofScope,
+    stores: &[(PathBuf, [SnapshotEntry; 2])],
+) -> Result<bool> {
+    let ProofScope::Services {
+        services, touched, ..
+    } = scope
+    else {
+        return Ok(false);
+    };
+    let mut named = Vec::new();
+    for service in services {
+        let Some(Some(entries)) = touched.get(service) else {
+            return Ok(false);
+        };
+        for entry in entries {
+            match &entry.fields {
+                Some(fields) if entry.kind == "values" => {
+                    if !names_text_alone(fields) {
+                        named.push((entry, fields));
+                    }
+                }
+                _ => return Ok(false),
+            }
+        }
+    }
+    if named.is_empty() {
+        return Ok(true);
+    }
+    let mut sent = Vec::new();
+    for (path, sides) in stores {
+        let (Some(target), [SnapshotEntry::File(was), SnapshotEntry::File(now)]) =
+            (crate::project::storage::store_target(path), sides)
+        else {
+            return Ok(false);
+        };
+        sent.extend(values_sent(&target, [was, now])?);
+    }
+    let database = rbx_reflection_database::get()?;
+    Ok(named.into_iter().all(|(entry, fields)| {
+        sent.iter().any(|sent| {
+            let gave = |property: &String| {
+                let one = TouchedFields {
+                    debug_id: String::new(),
+                    properties: vec![property.clone()],
+                    attributes: false,
+                    tags: false,
+                };
+                let mut names = sent.properties.iter();
+                names.any(|name| names_property(database, &sent.class, &one, name))
+            };
+            sent.path == entry.path_segments
+                && (sent.attributes || !fields.attributes)
+                && (sent.properties.contains("Tags") || !fields.tags)
+                && fields.properties.iter().all(gave)
+        })
+    }))
+}
+
+/// The values of an instance that a push sent.
+struct SentValues {
+    path: Vec<String>,
+    class: String,
+    properties: BTreeSet<String>,
+    attributes: bool,
+}
+
+/// Those of each instance that no other has the path of, where the push left
+/// all others of the store at `target` where they were.
+fn values_sent(target: &[String], [was, now]: [&FileBytes; 2]) -> Result<Vec<SentValues>> {
+    use crate::settings::bytecode::blocks::{
+        decode_rows_with_structure, reads_in_blocks, values_unlike,
+    };
+    if ![was, now].iter().all(|side| reads_in_blocks(side)) {
+        return Ok(Vec::new());
+    }
+    let Some(unlike) = values_unlike(was, now)? else {
+        return Ok(Vec::new());
+    };
+    let structure = SettingsBytecode::held_structure(now)?;
+    let instances = &structure.instances;
+    let rows = unlike.keys().copied().collect::<Vec<_>>();
+    if rows.len() > MOST_ROOTS {
+        return Ok(Vec::new());
+    }
+    let read = |side: &FileBytes| decode_rows_with_structure(side, instances, &rows);
+    let (stood, stands) = (read(was)?, read(now)?);
+    let above = |row: usize| std::iter::successors(Some(row), |row| instances[*row].parent_index);
+    let mut namesakes = (rows.iter().copied().flat_map(above))
+        .map(|row| {
+            (
+                (instances[row].parent_index, instances[row].name.as_str()),
+                0,
+            )
+        })
+        .collect::<HashMap<_, usize>>();
+    let parents = (namesakes.keys().map(|(parent, _)| *parent)).collect::<HashSet<_>>();
+    for instance in instances
+        .iter()
+        .filter(|row| parents.contains(&row.parent_index))
+    {
+        if let Some(count) = namesakes.get_mut(&(instance.parent_index, instance.name.as_str())) {
+            *count += 1;
+        }
+    }
+    let sides = stood.into_iter().zip(stands);
+    let sent = (unlike.into_iter().zip(sides)).filter_map(|((row, properties), (was, now))| {
+        let mut path = target[..target.len() - 1].to_vec();
+        let own = path.len();
+        for row in above(row) {
+            let instance = &instances[row];
+            let is_told = namesakes[&(instance.parent_index, instance.name.as_str())] == 1;
+            path.push(is_told.then(|| instance.name.clone())?);
+        }
+        path[own..].reverse();
+        Some(SentValues {
+            path,
+            class: now.class_name,
+            properties,
+            attributes: was.attributes != now.attributes,
+        })
+    });
+    Ok(sent.collect())
+}
+
 /// The premise of a pull of chosen instances once Studio moved as `now`
 /// says since its proof: inside where it changed only what `pulls` capture.
 pub(crate) fn instance_premise(now: &ProofScope, pulls: &[&StoreInstancePull]) -> ScopedPremise {
@@ -854,8 +981,15 @@ impl ScopedPull {
         (studio, sent): (&ProjectSnapshot, &Sent),
     ) -> Result<TouchedStores> {
         #[cfg(test)]
-        if let Some(taken) = super::push_flow_tests::touched(&self.held.project, &self.moved) {
-            return taken;
+        {
+            let files = match self.held.held_at_pull() {
+                Some(_) => studio,
+                None => &self.held.project,
+            };
+            let answer = super::push_flow_tests::touched(files, (studio, sent), &self.moved);
+            if let Some(taken) = answer {
+                return taken;
+            }
         }
         touched_stores(
             (bridge, runtime),
@@ -980,6 +1114,25 @@ impl Sent {
         }
         Ok(())
     }
+}
+
+/// The `rows` of the store `files` by their numbers in `there`, which may hold
+/// the same instances in other places; `None` where it lacks one.
+pub(super) fn numbered_as_in(
+    rows: &UnlikeValues,
+    files: &FileBytes,
+    there: &FileBytes,
+) -> Result<Option<UnlikeValues>> {
+    if crate::settings::bytecode::blocks::same_structure_frame(files, there) {
+        return Ok(Some(rows.clone()));
+    }
+    let files = SettingsBytecode::held_structure(files)?;
+    let there = SettingsBytecode::held_structure(there)?.rows_of_ids();
+    let numbered = rows.iter().map(|(row, names)| {
+        let id = &files.instances.get(*row)?.settings_id;
+        Some((*there.get(id)?, names.clone()))
+    });
+    Ok(numbered.collect())
 }
 
 /// Whether a script file stands under `folder` in `files`.
@@ -1136,6 +1289,29 @@ impl StudioMoved {
         let changes = structural_changes_from_touched(&self.paths_moved, &self.touched);
         self.referring = referring_services_for_changes(held, &changes)?;
         Ok(self)
+    }
+
+    /// Has the services be captured whole whose stores among the files `unsent`
+    /// refer to what moved: Studio does not know these references yet.
+    pub(crate) fn referred_in_unsent(
+        &mut self,
+        root: &Path,
+        unsent: &BTreeSet<PathBuf>,
+    ) -> Result<()> {
+        let stores = unsent.iter().filter(|path| {
+            is_store_path(path)
+                && service_of_store(path).is_some_and(|service| !self.services.contains(&service))
+        });
+        let stores = stores.cloned().collect::<Vec<_>>();
+        if stores.is_empty() || self.paths_moved.is_empty() {
+            return Ok(());
+        }
+        let changes = structural_changes_from_touched(&self.paths_moved, &self.touched);
+        let files = capture_snapshot(root, &stores)?;
+        for service in referring_services_for_changes(&files, &changes)? {
+            self.as_a_whole(&service, false);
+        }
+        Ok(())
     }
 
     /// The services a capture of whole services takes.
@@ -1460,6 +1636,10 @@ pub(crate) fn touched_stores(
     proof: (Option<&Value>, bool),
     (moved, once_more): (&StudioMoved, bool),
 ) -> Result<TouchedStores> {
+    #[cfg(test)]
+    if let Some(taken) = super::push_flow_tests::touched(held, (held, sent), moved) {
+        return taken;
+    }
     taken_in_parts((held, sent), moved, |touched| {
         stores_of_touched(studio, (held, sent), proof, (touched, once_more))
     })

@@ -28,20 +28,20 @@ use crate::system::files::{
 use super::adapter_format::{AdapterFormat, localization_json_to_csv};
 use super::parts::{DescribedFiles, given_or_empty, part_bytes, project_part, tree_with_part};
 use super::projection::{
-    is_metadata_sidecar, metadata_sidecar_target, normalize_property_map, projection_field_owners,
-    set_stage_properties, stage_services,
+    is_metadata_sidecar, is_of_files, metadata_sidecar_target, normalize_property_map,
+    projection_field_owners, set_stage_properties, stage_services,
 };
 use super::projection_references::{complete_outward_references, rojo_references};
 use super::syncback::{
     ProjectedPart, StagedServices, export_model_json, is_nested_project_path,
-    model_json_bytes_are_hierarchical, projection_copy, reverse_model_bytes, reverse_owners,
+    model_json_bytes_are_hierarchical, owners_in, projection_copy, reverse_model_bytes,
     reversible_bytes, stabilize_reference_indices,
 };
 use super::{
     LoadedProject, ProjectTarget, ProjectionFieldOwner, ProjectionStage, ProjectionTransform,
-    jsonc_holding, load_project, mapped_places, parse_jsonc_value, project_script_naming,
-    project_source_to_staged_relatives, stage_pushed, staged_path_to_project_source,
-    take_attributes_among,
+    jsonc_holding, load_project, mapped_places, name_and_row, names_of, parse_jsonc_value,
+    project_script_naming, project_source_to_staged_relatives, stage_pushed,
+    staged_path_to_project_source, take_attributes_among, with_row,
 };
 
 /// A change of Studio that the file which gives the instance cannot say.
@@ -237,7 +237,7 @@ impl Composed {
             }
         }
         Ok(Self {
-            fields: projection_field_owners(loaded, &stage, &reverse_owners(loaded)?)?,
+            fields: projection_field_owners(loaded, &stage, &owners_in(loaded, &stage)?)?,
             services: StagedServices::of(stage.root(), documents),
             stage,
         })
@@ -272,7 +272,11 @@ impl<'a> Lookup<'a> {
     }
 
     pub(super) fn at(&self, target: &[String]) -> Option<usize> {
-        let named = |index: &usize, name: &String| self.document.instances[*index].name == *name;
+        let named = |index: &usize, name: &String| {
+            let row = &self.document.instances[*index];
+            let (name, id) = name_and_row(name);
+            row.name == name && id.is_none_or(|id| row.settings_id == id)
+        };
         let (service, below) = target.split_first()?;
         let root = (0..self.document.instances.len()).find(|index| {
             self.document.instances[*index].parent_index.is_none() && named(index, service)
@@ -282,16 +286,30 @@ impl<'a> Lookup<'a> {
         })
     }
 
-    /// How many instances the parent of the one at `target` holds of its name.
-    pub(super) fn count(&self, target: &[String]) -> usize {
+    /// The instance at `target` and the others of its name there, by their
+    /// numbers. With a `class` those of another one that a script file or a
+    /// folder of their own can hold are left out.
+    pub(super) fn alike(&self, target: &[String], class: Option<&str>) -> Vec<usize> {
         let Some((name, above)) = target.split_last() else {
-            return 0;
+            return Vec::new();
         };
         let children = self
             .at(above)
             .map_or(&[][..], |above| &self.children[above]);
-        let named = |child: &&usize| self.document.instances[**child].name == *name;
-        children.iter().filter(named).count()
+        let name = name_and_row(name).0;
+        let named = children
+            .iter()
+            .map(|child| &self.document.instances[*child])
+            .filter(|row| row.name == name)
+            .enumerate();
+        let alike = named.filter(|(_, row)| {
+            class.is_none_or(|class| row.class_name == class || !is_of_files(row))
+        });
+        alike.map(|(at, _)| at + 1).collect()
+    }
+
+    pub(super) fn class_at(&self, target: &[String]) -> Option<&str> {
+        Some(&self.document.instances[self.at(target)?].class_name)
     }
 
     fn by_id(&self, id: &str) -> Option<usize> {
@@ -303,10 +321,39 @@ impl<'a> Lookup<'a> {
         ids.get(id).copied()
     }
 
-    fn path(&self, index: usize) -> Vec<String> {
-        let above = |index: &usize| self.document.instances[*index].parent_index;
+    /// The numbers of the instances on the way to the one at `target` among
+    /// those of their names.
+    pub(super) fn numbers(&self, target: &[String]) -> Vec<usize> {
+        let numbers = (1..=target.len()).map(|depth| {
+            let own = self.at(&target[..depth]);
+            let above = own.and_then(|own| self.document.instances[own].parent_index);
+            let (Some(own), Some(above)) = (own, above) else {
+                return 1;
+            };
+            let name = &self.document.instances[own].name;
+            let named = |row: &&usize| self.document.instances[**row].name == *name;
+            let namesakes = self.children[above].iter().filter(named);
+            namesakes.take_while(|row| **row != own).count() + 1
+        });
+        numbers.collect()
+    }
+
+    /// The names on the way to the instance at `index`, each that it shares
+    /// with others with its id, too.
+    fn exact_path(&self, index: usize) -> Vec<String> {
+        let row = |index: usize| &self.document.instances[index];
+        let part = |index: usize| {
+            let name = &row(index).name;
+            let beside = row(index).parent_index.map(|above| &self.children[above]);
+            let mut beside = beside.into_iter().flatten();
+            match beside.any(|other| *other != index && row(*other).name == *name) {
+                true => with_row(name, &row(index).settings_id),
+                false => name.clone(),
+            }
+        };
+        let above = |index: &usize| row(*index).parent_index;
         let mut path = std::iter::successors(Some(index), above)
-            .map(|index| self.document.instances[index].name.clone())
+            .map(part)
             .collect::<Vec<_>>();
         path.reverse();
         path
@@ -320,6 +367,17 @@ impl<'a> Lookup<'a> {
     }
 }
 
+/// Where `studio` has the instance at `target` of `made` in the place where it
+/// was made.
+pub(super) fn place_there(
+    made: &Lookup<'_>,
+    studio: &Lookup<'_>,
+    target: &[String],
+) -> Option<Vec<String>> {
+    let place = studio_place(made, studio, target);
+    place.filter(|place| names_of(place) == names_of(target))
+}
+
 /// The instance of `studio` that is the one at `target` of `made`.
 pub(super) fn studio_place(
     made: &Lookup<'_>,
@@ -327,10 +385,8 @@ pub(super) fn studio_place(
     target: &[String],
 ) -> Option<Vec<String>> {
     let id = &made.document.instances[made.at(target)?].settings_id;
-    match studio.by_id(id) {
-        Some(index) => Some(studio.path(index)),
-        None => studio.at(target).map(|_| target.to_vec()),
-    }
+    let index = studio.by_id(id).or_else(|| studio.at(target))?;
+    Some(studio.exact_path(index))
 }
 
 #[derive(Clone, Copy)]
@@ -417,17 +473,22 @@ impl<'a> Studio<'a> {
             let Some(index) = made.at(&owner.target) else {
                 return true;
             };
-            if lost(&owner.target) && studio.at(&owner.target).is_none() {
-                return true;
-            }
-            (studio.at(&owner.target))
-                .is_some_and(|held| owner.holds(&studio.held(held), &made.held(index)))
+            let place = place_there(made, studio, &owner.target);
+            let Some(held) = place.and_then(|place| studio.at(&place)) else {
+                return lost(&owner.target);
+            };
+            owner.holds(&studio.held(held), &made.held(index))
         });
         fields
             && given.made.iter().all(|transform| {
+                let service = transform.target[0].as_str();
+                let place = match (places.get(service), self.lookups.get(service)) {
+                    (Some(made), Some(studio)) => place_there(made, studio, &transform.target),
+                    _ => None,
+                };
                 match (
                     made.services.held(&transform.target).ok(),
-                    self.services.held(&transform.target).ok(),
+                    place.and_then(|place| self.services.held(&place).ok()),
                 ) {
                     (Some(made), Some(studio)) => projected_parts_alike(made, studio),
                     (made, studio) => made.is_none() && studio.is_none() || lost(&transform.target),
@@ -446,7 +507,7 @@ impl Studio<'_> {
                 let document = made.services.documents.get(service)?;
                 let held = self.lookups.get(service.as_str())?;
                 let place = studio_place(&Lookup::new(document), held, &transform.target)?;
-                Some(ProjectTarget::from_parts(place, Vec::new()))
+                Some(ProjectTarget::from_parts(names_of(&place), Vec::new()))
             })
             .collect()
     }
@@ -465,15 +526,15 @@ fn values_unkept(
         let (made, held) = (places.get(service)?, studio.lookups.get(service)?);
         let (made, held) = (
             made.held(made.at(&owner.target)?),
-            held.held(held.at(&owner.target)?),
+            held.held(held.at(&place_there(made, held, &owner.target)?)?),
         );
         if made.instance.class_name != held.instance.class_name {
             return None;
         }
         unkept.extend(owner.unlike(&held, &made).map(|(attribute, name)| {
             Unkept::of(
-                owner.target.clone(),
-                vec![1; owner.target.len()],
+                names_of(&owner.target),
+                places[service].numbers(&owner.target),
                 (made.instance, held.instance),
                 (attribute, name.to_string()),
             )
@@ -481,9 +542,14 @@ fn values_unkept(
     }
     for transform in &given.made {
         let made = with_texts(made.services.held(&transform.target).ok()?);
-        let mut held = with_texts(studio.services.held(&transform.target).ok()?);
+        let service = transform.target[0].as_str();
+        let (own, there) = (places.get(service)?, studio.lookups.get(service)?);
+        let place = place_there(own, there, &transform.target)?;
+        let mut held = with_texts(studio.services.held(&place).ok()?);
         align_settings_ids_to_reference(&made, &mut held);
-        let (root, above) = transform.target.split_last()?;
+        let names = names_of(&transform.target);
+        let (root, above) = names.split_last()?;
+        let numbers = own.numbers(&transform.target);
         let paths = crate::editor::paths::build_editor_instance_paths(&made, root);
         for (row, path) in paths.into_iter().enumerate() {
             let (instance, path) = (&made.instances[row], path?);
@@ -500,7 +566,7 @@ fn values_unkept(
                 .map(|(attribute, name)| {
                     Unkept::of(
                         [above, &path.path_segments].concat(),
-                        [&vec![1; above.len()][..], &path.path_ordinals].concat(),
+                        [&numbers[..], &path.path_ordinals[1..]].concat(),
                         (instance, as_held.instance),
                         (attribute, name.clone()),
                     )
@@ -666,6 +732,19 @@ fn before_edits(
     let source_root = loaded.root.join(&loaded.project.source_root);
     let project_file = loaded.tree_file();
     let project_file = project_file.strip_prefix(&loaded.root)?;
+    let services_of = |path: &Path| -> Result<Vec<String>> {
+        if let Some((_, service)) = project_part(path) {
+            return Ok(vec![service.to_string()]);
+        }
+        let staged = project_source_to_staged_relatives(loaded, &loaded.root.join(path))?;
+        let names = (staged.iter()).filter_map(|staged| staged.iter().next()?.to_str());
+        Ok(names.map(|name| metadata_stem(name).to_string()).collect())
+    };
+    // One that a folder is mapped to can have no store and no part.
+    let has_file = |service: &String| {
+        let of_it = |path: &PathBuf| services_of(path).is_ok_and(|names| names.contains(service));
+        last_sync.hashes.keys().any(of_it)
+    };
     let synced = services
         .iter()
         .filter(|service| {
@@ -674,20 +753,15 @@ fn before_edits(
             [store, &project_file.join(service)]
                 .iter()
                 .any(|path| last_sync.hashes.contains_key(*path))
+                || has_file(service)
         })
         .collect::<BTreeSet<_>>();
-    let of_synced = |path: &Path| -> Result<bool> {
-        if let Some((_, service)) = project_part(path) {
-            return Ok(synced.contains(&service.to_string()));
-        }
-        let staged = project_source_to_staged_relatives(loaded, &loaded.root.join(path))?;
-        Ok((staged.iter())
-            .filter_map(|staged| staged.iter().next()?.to_str())
-            .any(|service| synced.contains(&metadata_stem(service).to_string())))
+    let of_synced = |path: &Path| {
+        Ok::<_, anyhow::Error>(services_of(path)?.iter().any(|it| synced.contains(it)))
     };
     let described = DescribedFiles::of_project(Some(loaded.clone()));
     let mut before = Files::new();
-    let mut unmade = BTreeSet::new();
+    let mut described_by_gone = BTreeSet::new();
     for (path, digest) in last_sync.hashes.iter() {
         if !described.holds(path) {
             continue;
@@ -696,9 +770,8 @@ fn before_edits(
         if is_metadata_sidecar(path) && !own.contains_key(&*file) {
             for staged in project_source_to_staged_relatives(loaded, &file)? {
                 let mut target = metadata_sidecar_target(loaded, &staged)?;
-                let made = places.get(&*target[0]);
-                if made.is_some_and(|made| made.at(&target).is_none()) {
-                    unmade.insert((path.parent(), target.pop()));
+                if places.contains_key(&*target[0]) {
+                    described_by_gone.insert((path.parent(), target.pop()));
                 }
             }
         }
@@ -710,13 +783,18 @@ fn before_edits(
             before.insert(file, Some(bytes.into()));
         }
     }
-    if !unmade.is_empty() {
+    if !described_by_gone.is_empty() {
         let naming = project_script_naming(&loaded.project);
         for path in last_sync.hashes.keys().filter(|path| is_source_path(path)) {
             let name = path.file_name().and_then(OsStr::to_str);
             let script = name.and_then(|name| infer_source_script(name, &naming));
-            if script.is_some_and(|(_, name, _)| unmade.contains(&(path.parent(), name))) {
-                before.insert(loaded.root.join(path), Some(Vec::new()));
+            let file = loaded.root.join(path);
+            let stands = |ending| file.with_extension(ending).exists();
+            if script.is_some_and(|(_, name, _)| described_by_gone.contains(&(path.parent(), name)))
+                && !stands("luau")
+                && !stands("lua")
+            {
+                before.insert(file, Some(Vec::new()));
             }
         }
     }
@@ -743,7 +821,7 @@ fn sent_otherwise(loaded: &LoadedProject, sent: &Files) -> Result<Files> {
 }
 
 /// The service a metadata file beside the service folders describes.
-fn metadata_stem(name: &str) -> &str {
+pub(super) fn metadata_stem(name: &str) -> &str {
     name.split_once(".meta.json").map_or(name, |(stem, _)| stem)
 }
 
@@ -894,7 +972,7 @@ fn not_said(loaded: &LoadedProject, path: &Path, given: &Given<'_>) -> Unheld {
         .chain(given.made.iter().map(|made| &made.target))
         .collect::<Vec<_>>();
     let mut targets = (given.iter())
-        .map(|target| target.join("."))
+        .map(|target| names_of(target).join("."))
         .collect::<Vec<_>>();
     targets.dedup();
     let (file, push) = match project_part(path) {
@@ -960,13 +1038,13 @@ fn fields_as_held(
             }
             continue;
         };
-        if sidecar && place != owner.target {
+        if sidecar && names_of(&place) != names_of(&owner.target) {
             to = moved_file(loaded, path, &owner.target, &place)?;
         }
         let held_index = held.at(&place).context("Studio's instance is gone")?;
         let node = node_at(&mut json, &names).context("The file has no such node")?;
         give_fields(node, &made.held(index), &held.held(held_index), false)?;
-        let name = &place[place.len() - 1];
+        let name = name_and_row(&place[place.len() - 1]).0;
         if !sidecar
             && names
                 .last()
@@ -979,7 +1057,7 @@ fn fields_as_held(
             let node = take_member(&mut json, &names).context("The file has no such node")?;
             names.pop();
             let parent = node_at(&mut json, &names).context("The file has no such node")?;
-            parent.insert(name.clone(), node);
+            parent.insert(name.to_string(), node);
         }
     }
     let bytes = if part {
@@ -1012,6 +1090,7 @@ fn moved_file(
 ) -> Result<PathBuf> {
     let name = file.file_name().and_then(|name| name.to_str());
     let name = name.context("The file has no UTF-8 name")?;
+    let (target, place) = (&names_of(target), &names_of(place));
     let (old, new) = (&target[target.len() - 1], &place[place.len() - 1]);
     if sanitize_name(new) != *new {
         bail!("No file can have the name {new}");
@@ -1050,21 +1129,23 @@ fn made_as_held(
         .get(service)
         .context("Studio has no such service")?;
     let place = studio_place(&places[service], held, target);
-    if transform.is_named && place.as_ref() != Some(target) {
+    let names = names_of(target);
+    let is_there = place.as_ref().is_some_and(|place| names_of(place) == names);
+    if transform.is_named && !is_there {
         bail!("The project names the file");
     }
     let Some(place) = place else {
         return Ok(Files::from([(path.to_path_buf(), None)]));
     };
-    let to = match place == *target {
+    let to = match is_there {
         true => path.to_path_buf(),
         false => moved_file(loaded, path, target, &place)?,
     };
     let made = with_texts(made.services.held(target)?);
     let mut held = with_texts(studio.services.held(&place)?);
-    held.instances[0].name.clone_from(&target[target.len() - 1]);
+    held.instances[0].name.clone_from(&names[names.len() - 1]);
     align_settings_ids_to_reference(&made, &mut held);
-    let root = std::slice::from_ref(&target[target.len() - 1]);
+    let root = std::slice::from_ref(&names[names.len() - 1]);
     let text = |name| {
         held.instances[0]
             .properties

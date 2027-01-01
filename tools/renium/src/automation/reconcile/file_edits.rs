@@ -52,11 +52,19 @@ impl MergedEdits {
     }
 }
 
-/// What Studio holds after a push, which of it the push left alone, and
-/// whether the files have more that it did not send.
-type Held = (LeftAlone, ProjectSnapshot, bool);
+/// What Studio holds after a push, which of it the push left alone, and what
+/// that leaves the files.
+type Held = (LeftAlone, ProjectSnapshot, FilesLeft);
 
-type Left = (LeftAlone, ProjectSnapshot);
+type Left = (LeftAlone, ProjectSnapshot, bool);
+
+pub(super) enum FilesLeft {
+    /// What a pull would, where they were that before.
+    AsPulled,
+    Other,
+    /// More that the push did not send.
+    Unsent,
+}
 
 /// What Studio held at some paths, for the undo (`as_last_synced`), with the ids
 /// of the files' in the stores of which a part goes.
@@ -105,7 +113,8 @@ pub(super) fn held_at_last_sync(
     path: &Path,
     entry: Option<&SnapshotEntry>,
 ) -> bool {
-    let synced = || files.hashes.at_and_below(path).next().is_some();
+    let synced =
+        || files.hashes.at_and_below(path).next().is_some() || files.folders.contains(path);
     match entry {
         None => !synced(),
         Some(SnapshotEntry::Directory) => synced(),
@@ -538,14 +547,15 @@ fn keep_the_bytes_of<'a>(
 /// before `left` alone still is, and `project`, which is `files_alone` else,
 /// holds it as Studio does and has the defaults that the silence of the stores
 /// `told` means (`with_defaults_told`). `aligned` is `studio` with the ids of the files'
-/// (`with_the_files_ids`).
+/// (`with_the_files_ids`). The last sync had these empty `folders`, which one
+/// side alone has.
 pub(super) fn edits_over_studio(
     context: &BoundContext,
     bridge: &BridgeServer,
     [files_alone, project, studio, aligned]: [&ProjectSnapshot; 4],
     differences: &HashSet<PathBuf>,
     prepared: &mut HashMap<PathBuf, PreparedEditorSettingsChange>,
-    (replace, lost, left, told): (bool, &[PathBuf], &LeftAlone, &[PathBuf]),
+    (replace, lost, left, told, folders): (bool, &[PathBuf], &LeftAlone, &[PathBuf], &[PathBuf]),
     args: &PushEditorChangesArgs,
 ) -> Result<Option<FileEdits>> {
     let has_file = |path: &Path| project.entries.contains_key(path);
@@ -585,6 +595,8 @@ pub(super) fn edits_over_studio(
     } else {
         last_sync(context, (&files, left), (project, aligned), differences)?
     };
+    let had = (folders.iter()).map(|path| (path.clone(), SnapshotEntry::Directory));
+    baseline.entries.extend(had);
     unkept::leave_unsent(&files, (project, aligned), differences, &mut baseline)?;
     // Work in the files that nobody sent stays out of a command's edit.
     let mut settled = match (&args.merged_from, &args.sent_edit) {
@@ -685,7 +697,13 @@ pub(super) fn edits_over_studio(
         false => {
             let named = |file: &Path| !only_named || names(file);
             let had = |path: &Path| files.hashes.contains_key(path);
-            with_stores_never_had(source, &had, (&both, studio), differences, &named)?
+            with_stores_never_had(
+                source,
+                &had,
+                (&both, studio),
+                (differences, folders),
+                &named,
+            )?
         }
     };
     for store in given.iter().flat_map(|(_, stores)| stores) {
@@ -904,7 +922,9 @@ impl FileEdits {
                     .map(|conflict| conflict.path.clone().into());
                 let services = services_for_snapshot_paths(context, &paths.collect());
                 let answer = unsent_answer((&conflicts, synced), &services);
-                let held = push.held.map(|studio| (push.left, studio.clone(), false));
+                let held = push
+                    .held
+                    .map(|studio| (push.left, studio.clone(), FilesLeft::Other));
                 Ok((answer, held))
             }
         }
@@ -961,9 +981,14 @@ impl MergedEdits {
         if !note.is_empty() {
             summary.insert("note".into(), json!(note));
         }
-        let held = held.map(|(mut left, studio)| {
+        let held = held.map(|(mut left, studio, as_pulled)| {
             left.told = own;
-            (left, studio, !sends_all)
+            let files = match (sends_all, as_pulled) {
+                (false, _) => FilesLeft::Unsent,
+                (true, true) => FilesLeft::AsPulled,
+                (true, false) => FilesLeft::Other,
+            };
+            (left, studio, files)
         });
         Ok((summary, held))
     }
@@ -1023,7 +1048,8 @@ impl MergedEdits {
                 ("unchanged".into(), json!(true)),
             ]);
             let left = LeftAlone::beside(project, &mut merged, &order, changes.editor)?;
-            return Ok((summary, Some((left, merged))));
+            let as_pulled = merged.unlike(studio).next().is_none();
+            return Ok((summary, Some((left, merged, as_pulled))));
         }
         plan.order.extend(beside);
         let order = plan.order.clone();
@@ -1047,6 +1073,7 @@ impl MergedEdits {
         let composed = push_flow::requires_temporary_stage(root)?;
         let staged = (staged, &*plan.changed_paths);
         let virtual_files = push_flow::stage_sent_paths(stage, staged, &merged, composed)?;
+        let values = push_flow::ValuesAlone::of(&plan);
         let StagedPushResult {
             generated,
             read,
@@ -1068,7 +1095,7 @@ impl MergedEdits {
             },
         )?;
         if push_applied_nothing(&summary) {
-            return Ok((summary, held.map(|studio| (left, studio.clone()))));
+            return Ok((summary, held.map(|studio| (left, studio.clone(), false))));
         }
         let took = Took::told(false, Some(&mut summary));
         let order = studio_order::keep_order_taken(&state, order, [&merged, aligned], &took)?;
@@ -1146,7 +1173,12 @@ impl MergedEdits {
             return Ok((summary, None));
         }
         let left = LeftAlone::beside(&held, &mut merged, &order, changes.editor)?;
-        Ok((summary, Some((left, merged))))
+        let as_pulled = generated.entries.is_empty()
+            && read.is_empty()
+            && unverified.is_empty()
+            && !push_flow::summary_has_pending_or_unsupported(&summary)
+            && (values.landed(&summary) || sources_alone_as_pulled(studio, &merged, &summary));
+        Ok((summary, Some((left, merged, as_pulled))))
     }
 }
 

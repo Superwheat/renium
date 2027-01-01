@@ -20,11 +20,11 @@ use crate::app::timing::{
 };
 use crate::automation::reconcile::history;
 use crate::automation::reconcile::{
-    KeptOrder, KnownUnkept, LastSync, LeftStores, PlacesTaken, ProjectSnapshot, PulledEdits,
-    ScopeSet, SnapshotEntry, StoresApart, Unkept, UnkeptValues, apply_snapshot_paths,
-    capture_snapshot, entry_publish_state, keep_order, kept_order, last_synced_store,
-    name_moved_as_last, places_in_files, pulled_edits, script_folders, stores_beside_put_back,
-    sync_services,
+    HeldAtPull, HeldBack, KeptOrder, KnownUnkept, LastSync, LeftStores, PlacesTaken,
+    ProjectSnapshot, PulledEdits, ScopeSet, SnapshotEntry, StoresApart, Unkept, UnkeptValues,
+    apply_snapshot_paths, capture_snapshot, entry_publish_state, keep_order, kept_order,
+    last_synced_files, last_synced_store, lost_digests, name_moved_as_last, places_in_files,
+    pulled_edits, script_folders, stores_beside_put_back, sync_services,
 };
 use crate::automation::{op, presence::OPENS_STUDIO};
 use crate::bytecode::acquire_settings_file_locks;
@@ -1046,7 +1046,24 @@ impl ExportProjectStage {
         };
         let mut unsent = self.not_sent_yet();
         unsent.retain(|folder| !files.entries.at_and_below(folder).any(makes));
-        for (path, entry) in own_entries(&files.entries, kind, described) {
+        let own = own_entries(&files.entries, kind, described);
+        let is_lacked = |path: &&PathBuf| !captured.entries.contains_key(*path);
+        let lacked = own
+            .keys()
+            .filter(is_lacked)
+            .cloned()
+            .collect::<HashSet<_>>();
+        if !lacked.is_empty()
+            && let Some(loaded) = &self.loaded
+            && config::project_requires_temporary_stage(loaded)?
+        {
+            unsent.extend(crate::automation::reconcile::empty_folders_apart(
+                &self.project_root,
+                &lacked,
+                (files, captured),
+            )?);
+        }
+        for (path, entry) in own {
             if matches!(entry, SnapshotEntry::Directory)
                 && unsent.iter().any(|folder| path.starts_with(folder))
             {
@@ -1564,7 +1581,10 @@ impl ExportProjectStage {
         let guard = self.pull_guard.take();
         // A store that Studio left alone is no part of the pull.
         let beside = repair_reference_paths || guard.as_ref().is_some_and(|it| it.beside_moves);
+        let (mut held_back, mut held_at_pull) = (Vec::new(), None);
         if let Some(guard) = &guard {
+            (held_back, held_at_pull) =
+                self.hold_back(guard, project_root, (&current, &mut staged))?;
             guard.leave_unkept(project_root, &self.project_root, (&current, &mut staged))?;
         }
         if self.stops_at_local_work
@@ -1595,7 +1615,8 @@ impl ExportProjectStage {
             settings_candidates
                 .retain(|path| !kept.contains(path) && current.get(path) != staged.get(path));
             let reopened = std::cell::LazyCell::new(|| {
-                crate::automation::reconcile::lost_digests(project_root)
+                let synced = self.last_sync.as_ref();
+                synced.map(|synced| lost_digests(project_root, synced))
             });
             let lost = (staged.iter())
                 .filter(|(path, state)| {
@@ -1606,7 +1627,7 @@ impl ExportProjectStage {
                 })
                 .map(|(path, _)| {
                     let last = self.last_sync.as_ref().and_then(|last| {
-                        let before = reopened.get(path);
+                        let before = reopened.as_ref().and_then(|lost| lost.get(path));
                         (before.and_then(|digest| last.kept_as(path, digest)))
                             .or_else(|| last.kept(path))
                     });
@@ -1857,6 +1878,8 @@ impl ExportProjectStage {
             conflicts,
             synced: false,
             unheld: Vec::new(),
+            held_back,
+            held_at_pull,
             history_id: None,
             previous: Some(PublishBackups {
                 root: backup_root,
@@ -1929,6 +1952,62 @@ impl ExportProjectStage {
         let written = written.collect::<Vec<_>>();
         staged.extend(collect_publish_hashes(&self.project_root, &written)?);
         Ok(operations)
+    }
+
+    /// Has what Studio's switches hold back stand as at the last sync, and
+    /// tells the files that differ by it.
+    fn hold_back(
+        &self,
+        guard: &PullGuard,
+        project_root: &Path,
+        (current, staged): (&PathMap<PublishEntryState>, &mut PathMap<PublishEntryState>),
+    ) -> Result<(Vec<PathBuf>, Option<HeldAtPull>)> {
+        let told = guard.held_back.as_ref();
+        let told = told.and_then(|(switches, state)| Some(((*switches.get()?)?, state)));
+        let Some((held, state)) = told else {
+            return Ok(Default::default());
+        };
+        let last = guard.last_sync.clone();
+        let Some(last) = last.or_else(|| last_synced_files(state)) else {
+            return Ok(Default::default());
+        };
+        let read = |root: &Path, path: &Path| -> Result<Option<FileBytes>> {
+            let mut held = capture_snapshot(root, &[path.to_path_buf()])?;
+            Ok(match held.entries.remove(path) {
+                Some(SnapshotEntry::File(bytes)) => Some(bytes),
+                _ => None,
+            })
+        };
+        let files = |path: &Path| read(project_root, path);
+        let studio = |path: &Path| match read(&self.project_root, path)? {
+            None if current.get(path) == staged.get(path) => read(project_root, path),
+            staged => Ok(staged),
+        };
+        let mut stood = held.stand_in(
+            project_root,
+            (staged.iter())
+                .filter(|(path, state)| publish_digest(Some(state)) != last.digest(path))
+                .map(|(path, _)| path),
+            &last,
+            [&files, &studio],
+        )?;
+        let sourcemap = Path::new("sourcemap.json");
+        if stood.restructured
+            && let Some(state) = current.get(sourcemap)
+        {
+            fs::copy(
+                project_root.join(sourcemap),
+                self.project_root.join(sourcemap),
+            )?;
+            staged.insert(sourcemap.to_path_buf(), state.clone());
+        }
+        let scope = ScopeSet::new(&self.publish_paths);
+        let states = (PublishEntryState::Directory, |bytes: &FileBytes| {
+            file_publish_state(bytes)
+        });
+        let there = stood.held_at_pull(held);
+        let held_back = stood.place((&self.project_root, &scope), staged, states)?;
+        Ok((held_back, there))
     }
 
     /// Merges what the files and Studio changed since the last sync, and what
@@ -3163,6 +3242,10 @@ pub(crate) struct PublishedProjectChanges {
     pub(crate) synced: bool,
     /// What Studio changed that no file of the project can say.
     pub(crate) unheld: Vec<config::Unheld>,
+    /// The files that stand without what Studio's switches hold back.
+    pub(crate) held_back: Vec<PathBuf>,
+    /// What Studio has at these, where they are stores alone.
+    pub(crate) held_at_pull: Option<HeldAtPull>,
     pub(crate) previous: Option<PublishBackups>,
     /// The sync history entry a pull recorded for its replaced files.
     pub(crate) history_id: Option<String>,
@@ -3201,6 +3284,7 @@ impl PublishedProjectChanges {
         (unsent.chain(self.studio_overrides.keys())).all(told)
             && self.read_only_links_restored.is_empty()
             && self.unheld.is_empty()
+            && (self.held_back.is_empty() || self.held_at_pull.is_some())
     }
 
     /// `files`, those under its paths since, with what Studio holds where the
@@ -3323,7 +3407,12 @@ pub(crate) struct PullGuard {
     /// What `waiting_for_a_store` has.
     waiting: Vec<[PathBuf; 2]>,
     unkept: Option<PathBuf>,
+    /// What Studio's switches hold back, once Studio told, and where the state
+    /// of the last sync is.
+    held_back: Option<(ToldSwitches, PathBuf)>,
 }
+
+pub(crate) type ToldSwitches = Arc<OnceLock<Option<HeldBack>>>;
 
 /// Studio moved scripts too that the files moved in these stores, which are
 /// gone. Nothing was written.
@@ -3345,7 +3434,7 @@ pub(crate) type SettledFiles = PathMap<Option<String>>;
 pub(crate) struct SyncedFiles {
     pub(crate) path: PathBuf,
     pub(crate) hashes: Arc<PathMap<String>>,
-    /// Those of the folders lost since that Live Sync had there.
+    /// Those of the folders lost since that both sides had there, where known.
     pub(crate) folders: HashSet<PathBuf>,
 }
 
@@ -3412,6 +3501,7 @@ impl PullGuard {
             moved_in: Vec::new(),
             waiting: Vec::new(),
             unkept: None,
+            held_back: None,
         }
     }
 
@@ -3437,6 +3527,15 @@ impl PullGuard {
     pub(crate) fn beside_moves(self, beside_moves: bool) -> Self {
         Self {
             beside_moves,
+            ..self
+        }
+    }
+
+    /// Has the pull leave out what the switches hold back of the changes since
+    /// the last sync, whose state is at `state`.
+    pub(crate) fn holding_back(self, switches: ToldSwitches, state: PathBuf) -> Self {
+        Self {
+            held_back: Some((switches, state)),
             ..self
         }
     }
@@ -3725,6 +3824,7 @@ impl SyncedFiles {
             moved_in: Vec::new(),
             waiting: Vec::new(),
             unkept: Some(self.unkept_path()),
+            held_back: None,
         }
     }
 
@@ -3873,6 +3973,9 @@ impl SyncedFiles {
                     unnamed.remove(digest);
                 }
             }
+        }
+        for digest in crate::automation::reconcile::saved_digests(states) {
+            unnamed.remove(&digest);
         }
         for (name, copy) in unnamed {
             let written = copy.metadata().and_then(|copy| copy.modified());
@@ -6322,6 +6425,15 @@ fn collect_configured_export_paths(
             }
         }
     }
+    for source in config::sources_elsewhere(loaded)? {
+        // What lies outside of the project is not its own to write.
+        if let Ok(source) = source.strip_prefix(project_root) {
+            if clone_project_data {
+                clone_paths.push(source.to_path_buf());
+            }
+            publish_paths.push(source.to_path_buf());
+        }
+    }
     for mount in &loaded.project.mounts {
         clone_paths.push(mount.source.clone());
         if mount.ownership != config::MountOwnership::ReadOnly {
@@ -6377,6 +6489,7 @@ fn staged_project(
     write_bytes_if_changed(&staged, &serde_json::to_vec(&project)?)?;
     if loaded.shares_with_rojo() {
         config::note_project_file(&staged)?;
+        config::note_how_read(staged_root, loaded)?;
     }
     // A copy of this copy syncs the same parts of it.
     if (publish_paths.iter()).any(|path| config::project_part(path).is_some()) {
@@ -6603,6 +6716,121 @@ mod publication_tests {
             there,
             wanted.map(|(name, text)| (name.to_string(), text.to_string()))
         );
+        Ok(())
+    }
+
+    /// Studio's scripts go back into their own files where one is that of a
+    /// project beside another one of its name, in whichever order they stand.
+    #[test]
+    fn a_project_beside_a_script_takes_back_its_own_text() -> Result<()> {
+        use crate::snapshot::import::import_service_state_with_sourcemap_virtual;
+        use crate::snapshot::types::SnapshotInstance;
+        let service = "ReplicatedStorage";
+        let shapes = [
+            (
+                "Lib/default.project.json",
+                "lib",
+                "src/shared/Lib/lib/init.luau",
+            ),
+            (
+                "Lib/default.project.json",
+                "main.luau",
+                "src/shared/Lib/main.luau",
+            ),
+            (
+                "Lib.project.json",
+                "../../vendor/lib",
+                "vendor/lib/init.luau",
+            ),
+            (
+                "Lib/default.project.json",
+                "../../../vendor/lib",
+                "vendor/lib/init.luau",
+            ),
+            ("Lib.project.json", "../../vendor/m.luau", "vendor/m.luau"),
+        ];
+        let mut wrong = Vec::new();
+        for (project, path, main) in shapes {
+            let texts = [("main", "file"), ("edited", "file"), ("main", "edited")];
+            for (at, (own, file)) in texts.repeat(4).into_iter().enumerate() {
+                // A capture of Live Sync stages the staged copy once more.
+                let (first, twice) = (at % 2 == 0, at >= 6);
+                let root = crate::tests::support::temp_dir("project-back");
+                let write = |path: &str, text: &str| {
+                    let file = root.join(path);
+                    fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    fs::write(file, text).unwrap();
+                };
+                write(
+                    "default.project.json",
+                    r#"{"name":"P","tree":{"$className":"DataModel","ReplicatedStorage":{"Shared":{"$path":"src/shared"}}}}"#,
+                );
+                let nested = format!(r#"{{"name":"Lib","tree":{{"$path":"{path}"}}}}"#);
+                write(&format!("src/shared/{project}"), &nested);
+                write(main, "main");
+                write("src/shared/Lib.luau", "file");
+                let services = [service.to_string()];
+                let stage = ExportProjectStage::create(&root, Path::new("src"), &services)?;
+                let row = |id: usize, name: &str, class: &str, text: &str| SnapshotInstance {
+                    name: name.into(),
+                    class_name: class.into(),
+                    debug_id: Some(format!("0_{}", id + 90)),
+                    instance_index: Some(id),
+                    parent_index: (id > 1).then(|| (id - 1).min(2)),
+                    properties: match text {
+                        "" => Map::new(),
+                        text => Map::from_iter([("Source".to_string(), json!(text))]),
+                    },
+                    ..Default::default()
+                };
+                let texts = if first { [own, file] } else { [file, own] };
+                let state = build_service_state_from_instances(
+                    service,
+                    None,
+                    vec![
+                        row(1, service, service, ""),
+                        row(2, "Shared", "Folder", ""),
+                        row(3, "Lib", "ModuleScript", texts[0]),
+                        row(4, "Lib", "ModuleScript", texts[1]),
+                    ],
+                    HashMap::new(),
+                    true,
+                )?;
+                let copy = twice.then(|| {
+                    let (root, source) = (&stage.import_project_root, &stage.import_src_dir);
+                    ExportProjectStage::create_with_background_copy(root, source, &services)
+                });
+                let copy = copy.transpose()?;
+                let to = copy.as_ref().unwrap_or(&stage);
+                to.wait_for_copy()?;
+                import_service_state_with_sourcemap_virtual(
+                    state,
+                    &to.import_project_root,
+                    &to.import_project_root.join(&to.import_src_dir),
+                    None,
+                    service,
+                    (&Mutex::new(())).into(),
+                    to.virtual_scripts.as_ref(),
+                )?;
+                if twice {
+                    let to = &stage.import_project_root;
+                    finish_export_publication(copy, to, false, None, || Ok(()))?;
+                }
+                stage.finish_projection(false)?;
+                let read = |file: &str| fs::read_to_string(stage.project_root.join(file)).ok();
+                let scripts = ["src", "vendor"]
+                    .into_iter()
+                    .flat_map(|folder| walkdir::WalkDir::new(stage.project_root.join(folder)))
+                    .filter_map(|entry| Some(entry.ok()?.into_path()))
+                    .filter(|path| path.is_file() && !path.ends_with(project));
+                let held = (read(main), read("src/shared/Lib.luau"), scripts.count());
+                if held != (Some(own.to_string()), Some(file.to_string()), 2) {
+                    wrong.push(format!("{path} {first} {twice} {own} {file}: {held:?}"));
+                }
+                fs::remove_dir_all(root)?;
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
         Ok(())
     }
 

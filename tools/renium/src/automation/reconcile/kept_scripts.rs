@@ -167,7 +167,8 @@ pub(super) fn with_moved_scripts(
     with_kept_scripts(files, &prepared, &is_dropped)
 }
 
-/// Adds the instance `from` has at `row`, below what holds it there.
+/// Adds the instance `from` has at `row`, below what holds it there or what has
+/// the place of that by now: its files stand in the folder of both.
 pub(super) fn give_instance(
     store: &mut SettingsBytecode,
     from: &SettingsBytecode,
@@ -178,7 +179,10 @@ pub(super) fn give_instance(
     if let Some(held) = rows.get(&instance.settings_id) {
         return *held;
     }
-    let parent = (instance.parent_index).map(|parent| give_instance(store, from, parent, rows));
+    let parent = (instance.parent_index).map(|parent| {
+        let taken = in_its_place(store, from, parent, rows);
+        taken.unwrap_or_else(|| give_instance(store, from, parent, rows))
+    });
     let same = |held: &SettingsBytecodeInstance| {
         held.parent_index == parent
             && held.name == instance.name
@@ -193,6 +197,31 @@ pub(super) fn give_instance(
     });
     rows.insert(instance.settings_id.clone(), given);
     given
+}
+
+/// The one instance of `store` where `from` has the one at `row`, which it does
+/// not hold.
+fn in_its_place(
+    store: &SettingsBytecode,
+    from: &SettingsBytecode,
+    row: usize,
+    rows: &HashMap<String, usize>,
+) -> Option<usize> {
+    let instance = &from.instances[row];
+    let above = instance.parent_index?;
+    if rows.contains_key(&instance.settings_id) {
+        return None;
+    }
+    let parent = (rows.get(&from.instances[above].settings_id).copied())
+        .or_else(|| in_its_place(store, from, above, rows))?;
+    let only = |side: &SettingsBytecode, parent: usize| {
+        let mut named = (side.instances.iter().enumerate())
+            .filter(|(_, held)| held.parent_index == Some(parent) && held.name == instance.name);
+        let (row, _) = named.next()?;
+        named.next().is_none().then_some(row)
+    };
+    only(from, above)?;
+    only(store, parent)
 }
 
 #[cfg(test)]

@@ -6008,6 +6008,38 @@ fn run_editor_binary_import(
     Ok((payload_verified_services, answers))
 }
 
+/// Whether an instance of `change` goes to Studio in a request of its own,
+/// though the push has an `import`: what the import does not bring, and what it
+/// brings beside a new namesake, which Studio has to tell from it.
+fn goes_beside<'c>(
+    change: &'c EditorInstanceChange,
+    import: &'c EditorBinaryImport,
+) -> impl Fn(&EditorInstanceDescriptor) -> bool + 'c {
+    let imported = |instance: &EditorInstanceDescriptor| {
+        import.imports_path(
+            &change.service,
+            &instance.path_segments,
+            &instance.path_ordinals,
+        )
+    };
+    let place = |instance: &EditorInstanceDescriptor| {
+        let above = instance.path_ordinals.split_last().map(|(_, above)| above);
+        (
+            instance.path_segments.clone(),
+            above.unwrap_or_default().to_vec(),
+        )
+    };
+    let is_new = |instance: &&EditorInstanceDescriptor| {
+        instance.ambiguous_siblings && !instance.anchor_only && !imported(instance)
+    };
+    let new = change.instances.iter().filter(is_new);
+    let new = new.map(place).collect::<HashSet<_>>();
+    move |instance| {
+        !imported(instance)
+            || !new.is_empty() && instance.ambiguous_siblings && new.contains(&place(instance))
+    }
+}
+
 /// The instances of a push that its `import` does not bring.
 fn instances_beside<'c>(
     changes: &'c EditorChangeSet,
@@ -6031,7 +6063,14 @@ fn instances_beside<'c>(
             return Some(Cow::Borrowed(change));
         }
         let mut remaining = change.clone();
-        remaining.instances.retain(|instance| !imported(instance));
+        let goes = goes_beside(change, import);
+        remaining.instances.retain_mut(|instance| {
+            if imported(instance) {
+                instance.anchor_only = true;
+                instance.loaded = None;
+            }
+            goes(instance)
+        });
         (!remaining.instances.is_empty()).then_some(Cow::Owned(remaining))
     });
     beside.collect()
@@ -7099,18 +7138,14 @@ fn written_fields<'c>(
             change.mode == "deleteInstances"
                 || (change.instances.iter()).any(|instance| !instance.anchor_only)
         });
-        let made = |change: &EditorInstanceChange| {
-            let made = change.instances.iter().filter(|instance| {
-                change.mode == "deleteInstances"
-                    || binary_import.is_none_or(|import| {
-                        !import.imports_path(
-                            service,
-                            &instance.path_segments,
-                            &instance.path_ordinals,
-                        )
-                    })
-            });
-            made.count()
+        let made = |change: &EditorInstanceChange| match binary_import
+            .filter(|_| change.mode != "deleteInstances")
+        {
+            Some(import) => {
+                let goes = goes_beside(change, import);
+                (change.instances.iter().filter(|instance| goes(instance))).count()
+            }
+            None => change.instances.len(),
         };
         // Additive roots have the identity/class receipt of the reader or the
         // plugin, and those of the reader their supplemental fields above.
@@ -7647,6 +7682,56 @@ fn merge_editor_summary_checked(summary: &mut Map<String, Value>, result: &Value
 #[cfg(test)]
 mod source_change_tests {
     use super::*;
+
+    #[test]
+    fn a_namesake_of_an_import_is_told_from_what_is_made_beside_it() {
+        let row = |id: &str, name: &str, ordinal, ambiguous_siblings| EditorInstanceDescriptor {
+            settings_id: id.into(),
+            path_segments: vec!["ServerStorage".into(), name.into()],
+            path_ordinals: vec![1, ordinal],
+            ambiguous_siblings,
+            ..Default::default()
+        };
+        let mut import = crate::editor::sync::sync_tests::replacement_fixture();
+        import.groups[0].additive = true;
+        import.groups[0].service = "ServerStorage".into();
+        import.groups[0].instance_identities = Some(crate::editor::types::EditorBinaryStructure {
+            strings: Vec::new(),
+            nodes: String::new(),
+        });
+        for (name, ordinal) in [("Shop", 2), ("Lone", 1)] {
+            let root = crate::editor::types::EditorBinaryRootPath {
+                path_segments: vec!["ServerStorage".into(), name.into()],
+                path_ordinals: vec![1, ordinal],
+            };
+            import.groups[0].root_paths.push(root);
+        }
+        let mut changes = EditorChangeSet::default();
+        changes.instance_changes.push(EditorInstanceChange {
+            mode: "upsertInstances".into(),
+            service: "ServerStorage".into(),
+            allow_deletes: false,
+            instances: vec![
+                row("folder", "Shop", 1, true),
+                row("table", "Shop", 2, true),
+                row("lone", "Lone", 1, false),
+            ],
+            preserve_instances: Vec::new(),
+        });
+        let sent = |changes: &EditorChangeSet| {
+            let beside = instances_beside(changes, Some(&import));
+            let rows = beside.iter().flat_map(|change| &change.instances);
+            let rows = rows.map(|row| (row.settings_id.clone(), row.anchor_only));
+            let rows = rows.collect::<Vec<_>>();
+            let written = written_fields(changes, (Some(&import), &[]), &Default::default());
+            assert_eq!(written[0].made, Some(rows.len()));
+            rows
+        };
+        let (folder, table) = (("folder".to_string(), false), ("table".to_string(), true));
+        assert_eq!(sent(&changes), [folder.clone(), table]);
+        changes.instance_changes[0].instances[0].path_segments[1] = "Store".into();
+        assert_eq!(sent(&changes), [folder]);
+    }
 
     #[test]
     fn property_rows_fill_the_requests_the_plugin_takes() {

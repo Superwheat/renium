@@ -1,4 +1,4 @@
-use std::cell::OnceCell;
+use std::cell::{LazyCell, OnceCell};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
@@ -23,19 +23,22 @@ use crate::editor::paths::{
     infer_editor_source_path_spec_in_service, infer_source_script,
     merge_editor_source_files_into_document, run_context_name,
 };
+use crate::editor::twins::{Disk, Named, Sibling, init_files, name_children};
 use crate::settings::bytecode::{
     SettingsBytecode, SettingsBytecodeInstance, decode_settings_bytecode, encode_settings_bytecode,
     reindex_reference_indices, reindex_store_reference_indices, visit_reference_objects_mut,
 };
+use crate::settings::equivalence::align_settings_ids_to_reference;
 use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::export::SyncedFiles;
 use crate::snapshot::refs::{remap_record_reference_ids, store_service};
 use crate::system::contents::read_own;
 use crate::system::files::{
     atomic_write_file, discard_directory, path_extension_is, read_file_if_present,
-    service_settings_path, sha256_hex,
+    service_settings_path, sha256_hex, unique_child_stem,
 };
 use crate::system::listing::Listing;
+use crate::system::path_map::PathMap;
 use crate::system::watch::FileWatcher;
 
 use super::adapter_format::{
@@ -52,19 +55,20 @@ use super::projection::{
 use super::projection_references::{canonicalize_projection_references, id_in_file, way_to};
 use super::validation::{validate_nested_project, validate_project};
 use super::write_back::{
-    Composed, Lookups, Studio, cannot_say, described_as_held, documents_alike, files_of, lookups,
-    projected_parts_alike, studio_place,
+    Composed, Lookup, Lookups, Studio, cannot_say, described_as_held, documents_alike, files_of,
+    lookups, metadata_stem, place_there, projected_parts_alike, studio_place,
 };
 use super::{
     AdapterBaseline, AdapterBaselineEntry, AdapterDirection, AdapterSpec, DEFAULT_PROJECTS,
-    FilterDirection, FilterRule, FilterScope, LoadedProject, MountOwnership, OwnedFilterCandidate,
-    ProjectScriptNaming, ProjectTarget, ProjectionFieldOwner, ProjectionStage, ReverseOwner,
-    ReverseSource, StageRoot, Unheld, UnheldKind, absolute_path, active_target_ordinals,
-    cache_script_naming, filter_allows_scope, filter_path_segments, folder_project,
-    load_nested_project, load_project, maps_folder_projects, may_change, parse_jsonc_value,
-    path_slash, project_part, project_script_naming, project_source_roots, project_tree_nodes,
-    recording_stage, scripts_of_folder, target_is_within, targets_are_equal, with_project_target,
-    with_target_parts, write_project_parts,
+    DescribedFiles, FilterDirection, FilterRule, FilterScope, LoadedProject, MountOwnership,
+    OwnedFilterCandidate, ProjectScriptNaming, ProjectTarget, ProjectionFieldOwner,
+    ProjectionStage, ReverseOwner, ReverseSource, StageRoot, Unheld, UnheldKind, absolute_path,
+    active_target_ordinals, cache_script_naming, cached_script_naming, filter_allows_scope,
+    filter_path_segments, folder_project, load_nested_project, load_project, maps_folder_projects,
+    may_change, name_and_row, names_of, parse_jsonc_value, path_slash, project_part,
+    project_script_naming, project_source_roots, project_source_to_staged_relatives,
+    project_tree_nodes, recording_stage, scripts_of_folder, target_is_within, targets_are_equal,
+    with_project_target, with_target_parts, write_project_parts,
 };
 
 fn adapter_key(adapter: &AdapterSpec) -> String {
@@ -564,17 +568,18 @@ impl StagedServices {
 
 /// The copies Studio has beside an instance that a file or folder of the
 /// project `makes`, which nothing but a name of its own tells from it. Each is
-/// told, and stays in Studio alone until it has one.
+/// told, and stays in Studio alone until it has one. Beside a file that is
+/// `apart` from others of its name, scripts and folders have their own.
 fn copies_beside<'a>(
     loaded: &LoadedProject,
-    makes: impl Iterator<Item = (Vec<String>, &'a Path)>,
+    makes: impl Iterator<Item = (Vec<String>, &'a Path, bool)>,
     made: &Lookups<'_>,
     studio: &Studio<'_>,
     plan: &mut ReversePlan,
 ) -> Vec<ProjectTarget> {
     let mut seen = HashSet::new();
     let mut copies = Vec::new();
-    for (whole, source) in makes {
+    for (whole, source, apart) in makes {
         let (Some(made), Some(held)) = (
             made.get(whole[0].as_str()),
             studio.lookups.get(whole[0].as_str()),
@@ -583,13 +588,18 @@ fn copies_beside<'a>(
         };
         for depth in 2..=whole.len() {
             let target = &whole[..depth];
-            let (count, own) = (held.count(target), made.count(target).max(1));
+            let class = made
+                .class_at(target)
+                .filter(|_| apart && depth == whole.len());
+            let (alike, own) = (held.alike(target, class), made.alike(target, class));
+            let (count, own) = (alike.len(), own.len().max(1));
             if count <= own || !seen.insert(target.to_vec()) {
                 continue;
             }
-            copies.extend((own + 1..=count).map(|nth| {
-                let ordinals = [&vec![1; depth - 1][..], &[nth]].concat();
-                ProjectTarget::from_parts(target.to_vec(), ordinals)
+            let above = held.numbers(&target[..depth - 1]);
+            copies.extend(alike[own..].iter().map(|nth| {
+                let ordinals = [&above[..], &[*nth]].concat();
+                ProjectTarget::from_parts(names_of(target), ordinals)
             }));
             plan.unheld.push(Unheld {
                 service: target[0].clone(),
@@ -597,13 +607,91 @@ fn copies_beside<'a>(
                 kind: UnheldKind::Changed,
                 note: Some(format!(
                     "Studio has {} {count} times, and {} goes into the first. Give each copy a name of its own to have it in the files too, or delete it in Studio.",
-                    target.join("."),
+                    names_of(target).join("."),
                     path_slash(source.strip_prefix(&loaded.root).unwrap_or(source))
                 )),
             });
         }
     }
     copies
+}
+
+/// Gives Studio's rows the ids of the project's in services where only its row
+/// tells a project from others of its name. Has the scripts beside it stand
+/// where their files are, and gives its id to the one of them that has the
+/// text of its script, where another was taken for it.
+fn tell_projects_apart(
+    made: &Composed,
+    owners: &[ReverseOwner],
+    changed: &mut StagedServices,
+) -> Result<()> {
+    let mut matched = HashSet::new();
+    for target in owners.iter().map(|owner| &owner.target) {
+        let (service, id) = (
+            &target[0],
+            target.last().and_then(|name| name_and_row(name).1),
+        );
+        let (Some(id), true) = (id, changed.documents.contains_key(service)) else {
+            continue;
+        };
+        if matched.insert(service) {
+            let held = changed.documents.get_mut(service);
+            for (held, made) in held.into_iter().zip(made.services.documents.get(service)) {
+                align_settings_ids_to_reference(made, held);
+            }
+        }
+        let own = made.services.sources(service)?;
+        changed.sources(service)?;
+        let StagedServices {
+            documents, sources, ..
+        } = &mut *changed;
+        let document = documents.get_mut(service).context("No service")?;
+        let held = sources.get_mut(service).and_then(OnceCell::get_mut);
+        let held = held.context("No scripts")?;
+        let rows = &document.instances;
+        let Some(at) = rows.iter().position(|row| row.settings_id == id) else {
+            continue;
+        };
+        let is_beside = |other: &usize| {
+            let (row, other) = (&rows[at], &rows[*other]);
+            row.parent_index == other.parent_index && row.name == other.name
+        };
+        let beside = (0..rows.len()).filter(is_beside).collect::<Vec<_>>();
+        let has_text = |row: usize, of: usize| {
+            let texts = (held.get(&rows[row].settings_id)).zip(own.get(&rows[of].settings_id));
+            texts.is_some_and(|(held, own)| held.text == own.text)
+        };
+        let is_exchanged = |other: &usize| {
+            let is_like = *other != at && rows[*other].class_name == rows[at].class_name;
+            let stands = has_text(at, at) || has_text(*other, *other);
+            is_like && !stands && (has_text(*other, at) || has_text(at, *other))
+        };
+        let other = beside.iter().find(|other| is_exchanged(other));
+        let ids = other.map(|other| [at, *other].map(|row| rows[row].settings_id.clone()));
+        let beside = beside.iter().map(|row| &rows[*row].settings_id);
+        for id in beside.cloned().collect::<Vec<_>>() {
+            if let (Some(held), Some(own)) = (held.get_mut(&id), own.get(&id)) {
+                (held.in_folder, held.extension) = (own.in_folder, own.extension.clone());
+            }
+        }
+        if let Some([one, other]) = ids {
+            let texts = [&one, &other].map(|id| held.get(id).map(|held| held.text.clone()));
+            for (id, text) in [&other, &one].into_iter().zip(texts) {
+                if let Some((held, text)) = held.get_mut(id).zip(text) {
+                    held.text = text;
+                }
+            }
+            let ids = HashMap::from([(one.clone(), other.clone()), (other, one)]);
+            for row in &mut document.instances {
+                if let Some(id) = ids.get(&row.settings_id) {
+                    row.settings_id.clone_from(id);
+                }
+                remap_record_reference_ids(&mut row.properties, &ids, Some(service));
+                remap_record_reference_ids(&mut row.attributes, &ids, Some(service));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Takes from `owners` those whose place Studio does not have, which stay as
@@ -634,7 +722,7 @@ fn settle_owners(
                     studio.services.held(&owner.target)?,
                 );
             if changed {
-                let (target, source) = (owner.target.join("."), named(&owner.source));
+                let (target, source) = (names_of(&owner.target).join("."), named(&owner.source));
                 plan.unheld.push(Unheld {
                     note: Some(format!(
                         "Studio changed {target}, which {project} mounts read-only. Edit {source}, make the mount writable, or put it back with `rbx ps {source} --replace-studio`."
@@ -673,14 +761,18 @@ fn settle_owners(
         }
         let gone = |depth: &usize| {
             let target = &owner.target[..*depth];
-            studio_place(made, held, target).is_none_or(|place| place != *target)
+            let place = studio_place(made, held, target);
+            place.is_none_or(|place| names_of(&place) != names_of(target))
         };
         let depth = (2..owner.target.len())
             .find(gone)
             .unwrap_or(owner.target.len());
         let lost = owner.target[..depth].to_vec();
-        let (target, source) = (lost.join("."), named(&owner.source));
-        let note = match studio_place(made, held, &lost).filter(|place| *place != lost) {
+        let (target, source) = (names_of(&lost).join("."), named(&owner.source));
+        let note = match studio_place(made, held, &lost)
+            .map(|place| names_of(&place))
+            .filter(|place| *place != names_of(&lost))
+        {
             Some(place) => {
                 let now = place.join(".");
                 elsewhere.push(ProjectTarget::from_parts(place, Vec::new()));
@@ -730,6 +822,8 @@ struct ReversePlan {
     folders: Vec<PathBuf>,
     /// What the files cannot hold, which stays as they have it.
     unheld: Vec<Unheld>,
+    /// The project's folder, and the files it had at the last sync.
+    synced: Option<(PathBuf, Arc<PathMap<String>>)>,
 }
 
 /// Whether two contents of the file at `path` say the same: those of a store
@@ -749,6 +843,21 @@ fn files_alike(path: &Path, one: &[u8], other: &[u8]) -> Result<bool> {
 }
 
 impl ReversePlan {
+    /// Whether the script at `path` was there at the last sync and is gone,
+    /// without another one that took its name with another ending.
+    fn is_gone(&self, path: &Path) -> bool {
+        let Some((root, hashes)) = &self.synced else {
+            return false;
+        };
+        let was_there =
+            |path: &Path| (path.strip_prefix(root)).is_ok_and(|path| hashes.contains_key(path));
+        let is_new = |ending: &&str| {
+            let path = path.with_extension(ending);
+            path.is_file() && !was_there(&path)
+        };
+        was_there(path) && !path.is_file() && !["luau", "lua"].iter().any(is_new)
+    }
+
     /// Of two places that fill one file, the one that changed it counts.
     fn write(&mut self, path: PathBuf, bytes: Vec<u8>) -> Result<()> {
         if let Some(held) = self.writes.get(&path).filter(|held| **held != bytes) {
@@ -772,7 +881,17 @@ impl ReversePlan {
     }
 
     fn apply(mut self) -> Result<()> {
-        self.removals.retain(|path| !self.writes.contains_key(path));
+        // An `init` file that says nothing stays as long as the one that does.
+        let stays = |file: &PathBuf| {
+            self.writes.contains_key(file) || file.is_file() && !self.removals.contains(file)
+        };
+        let is_unread = |file: &PathBuf| {
+            let (files, own) = init_files(file);
+            files[..own].iter().any(stays)
+        };
+        let removals = self.removals.iter();
+        let removals = removals.filter(|file| !self.writes.contains_key(*file) && !is_unread(file));
+        self.removals = removals.cloned().collect();
         (self.writes).retain(|path, bytes| fs::read(path).map_or(true, |held| held != *bytes));
         if !self.writes.is_empty() || !self.removals.is_empty() {
             let removals = self.removals.into_iter().collect::<Vec<_>>();
@@ -808,17 +927,20 @@ impl ReversePlan {
                 .try_for_each(|path| filled.insert(path).then_some(()));
         }
         let index = OnceCell::new();
+        let apart = cached_script_naming(&place.folder).apart;
         let mut folders = Vec::new();
         for folder in found.folders.iter().rev() {
             if filled.contains(folder.as_path()) || path_is_ignored(loaded, folder)? {
                 continue;
             }
             let index = index.get_or_init(|| EditorDocumentIndex::new(document));
-            let mut names = folder.strip_prefix(&place.folder)?.iter();
-            let instance = names.try_fold(0, |parent, name| {
-                index.child_by_stem(document, parent, name.to_str()?)
-            });
-            if instance.is_none() {
+            let mut instances = vec![0];
+            for name in folder.strip_prefix(&place.folder)? {
+                let name = name.to_str().unwrap_or_default();
+                let below = |parent: &usize| index.folders_named(document, *parent, name, apart);
+                instances = instances.iter().flat_map(below).collect();
+            }
+            if instances.is_empty() {
                 folders.push(folder.clone());
             }
         }
@@ -1007,6 +1129,25 @@ pub(crate) fn mirrored_store(
     mirrored_place(loaded, stage, service).map(|place| place.store)
 }
 
+/// The services in which files that are gone described instances at the last
+/// sync.
+fn described_then(loaded: &LoadedProject, last_sync: &SyncedFiles) -> BTreeSet<String> {
+    let described = DescribedFiles::of_project(Some(loaded.clone()));
+    let mut services = BTreeSet::new();
+    for path in last_sync.hashes.keys() {
+        let file = loaded.root.join(path);
+        if project_part(path).is_some() || !described.holds(path) || file.exists() {
+            continue;
+        }
+        let staged = project_source_to_staged_relatives(loaded, &file).unwrap_or_default();
+        let names = staged
+            .iter()
+            .filter_map(|staged| staged.iter().next()?.to_str());
+        services.extend(names.map(|name| metadata_stem(name).to_string()));
+    }
+    services
+}
+
 /// Brings a changed staged copy back into the files of the project. Only the
 /// services the project composes are taken apart, and one that nobody wrote
 /// into since it was `dated` is what the files hold, unless its stores lack
@@ -1026,15 +1167,20 @@ pub(crate) fn syncback_project_projection(
     let naming = project_script_naming(&loaded.project);
     let keeps_unknown = (loaded.project.root.ignore_unknown_instances).unwrap_or(false);
     let mirrors = loaded.project.filters.is_empty() && !keeps_unknown;
-    // What the project file gave at the last sync is no change of Studio where
-    // it gives nothing now.
+    // What the project file or a file gone since gave at the last sync is no
+    // change of Studio where they give nothing now.
     let project_file = loaded.tree_file();
     let project_file = project_file.strip_prefix(&loaded.root)?;
+    let described = LazyCell::new(|| last_sync.map(|last| described_then(loaded, last)));
     let gave = |service: &str| {
         let part = last_sync.and_then(|last| last.kept(&project_file.join(service)));
         part.is_some_and(|part| *part != *b"{}")
+            || (described.as_ref()).is_some_and(|services| services.contains(service))
     };
-    let mut plan = ReversePlan::default();
+    let mut plan = ReversePlan {
+        synced: last_sync.map(|last| (loaded.root.clone(), Arc::clone(&last.hashes))),
+        ..ReversePlan::default()
+    };
     let mut documents = HashMap::new();
     let mut composed = BTreeSet::new();
     for folder in crate::project::storage::service_directories(stage.root())? {
@@ -1133,7 +1279,8 @@ pub(crate) fn projected_settings_writes(
     let mut documents = HashMap::new();
     let mut staged = HashMap::new();
     for (service, held, document) in services {
-        let held = decode_settings_bytecode(&held)?;
+        let mut held = decode_settings_bytecode(&held)?;
+        super::turn_back(&mut held, &stage.services[&service].turned);
         let document = document.map_or_else(|| held.clone(), Arc::unwrap_or_clone);
         documents.insert(service.clone(), document);
         staged.insert(service, held);
@@ -1142,7 +1289,7 @@ pub(crate) fn projected_settings_writes(
         canonicalize_projection_references(document)?;
     }
     let naming = crate::app::profile::span("sources of the project named");
-    let owners = reverse_owners(loaded)?;
+    let owners = owners_in(loaded, stage)?;
     let fields = projection_field_owners(loaded, stage, &owners)?;
     drop(naming);
     let taking = crate::app::profile::span("services taken apart");
@@ -1298,6 +1445,28 @@ fn made_outside_stores(
     Ok(apart)
 }
 
+/// The `targets` as `held` names the instances that they have in `made`: one may
+/// have others of its name beside it there.
+fn targets_as_held(
+    service: &str,
+    targets: &[ProjectTarget],
+    (made, held): (&SettingsBytecode, &SettingsBytecode),
+) -> Vec<ProjectTarget> {
+    let (made, held) = (Lookup::new(made), Lookup::new(held));
+    let as_held = |target: &ProjectTarget| {
+        let mut segments = target.segments();
+        if segments[0] == service
+            && target.ordinals().is_empty()
+            && let Some(name) = place_there(&made, &held, &segments).and_then(|mut it| it.pop())
+        {
+            *segments.last_mut().expect("a target has its service") = name;
+            return ProjectTarget::from_parts(segments, Vec::new());
+        }
+        target.clone()
+    };
+    targets.iter().map(as_held).collect()
+}
+
 /// Takes the composed services apart into what each source of the project
 /// holds of them: of `owners` with the `fields` files give, without what
 /// stands `apart` from both.
@@ -1309,6 +1478,17 @@ fn reverse_parts(
 ) -> Result<Vec<ReversePart>> {
     let mut external_targets = apart;
     external_targets.extend(owners.iter().map(|owner| owner.place()));
+    let mut held_targets = HashMap::new();
+    if loaded.shares_with_rojo() {
+        for (service, document) in documents {
+            let Some(baseline) = baseline_documents.get(service) else {
+                continue;
+            };
+            let targets = targets_as_held(service, &external_targets, (baseline, document));
+            held_targets.insert(service, targets);
+        }
+    }
+    let held_targets = |service| held_targets.get(service).unwrap_or(&external_targets);
     let keeps_unknown = (loaded.project.root.ignore_unknown_instances).unwrap_or(false);
     let mut parts = Vec::new();
     let mut services = documents.iter().collect::<Vec<_>>();
@@ -1326,8 +1506,12 @@ fn reverse_parts(
             .filter(|_| keeps_unknown)
             .map(|baseline| projection_identity_set(baseline, &target))
             .transpose()?;
-        let mut output =
-            extract_projection_document(document, &target, &external_targets, allowed.as_ref())?;
+        let mut output = extract_projection_document(
+            document,
+            &target,
+            held_targets(service),
+            allowed.as_ref(),
+        )?;
         let baseline_output = baseline_document
             .map(|baseline| extract_projection_document(baseline, &target, &external_targets, None))
             .transpose()?;
@@ -1361,19 +1545,21 @@ fn reverse_parts(
             .map(|baseline| projection_identity_set(baseline, &owner.target))
             .transpose()?;
         let allowed = (overlay.as_ref().map(|overlay| &overlay.identities)).or(unknown.as_ref());
-        let nested_exclusions = external_targets
-            .iter()
-            .filter(|target| {
-                target.segments().len() > owner.target.len()
-                    && target_is_within(target, &owner.place())
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        let extracted = |document: &SettingsBytecode| {
+        let extracted = |document: &SettingsBytecode, targets: &[ProjectTarget]| {
+            let nested_exclusions = targets
+                .iter()
+                .filter(|target| {
+                    target.segments().len() > owner.target.len()
+                        && target_is_within(target, &owner.place())
+                })
+                .cloned()
+                .collect::<Vec<_>>();
             extract_projection_document(document, &owner.target, &nested_exclusions, allowed)
         };
-        let mut output = extracted(document)?;
-        let baseline_output = baseline_document.map(extracted).transpose()?;
+        let mut output = extracted(document, held_targets(service))?;
+        let baseline_output = baseline_document
+            .map(|baseline| extracted(baseline, &external_targets))
+            .transpose()?;
         apply_reverse_filters(loaded, &owner.target, &mut output, baseline_output.as_ref())?;
         if let Some(overlay) = overlay {
             output.instances[0] = overlay.root;
@@ -1413,27 +1599,29 @@ fn plan_composed_services(
         }
         known.save()?;
     }
-    let changed = StagedServices::of(stage.root(), documents);
-    let mut studio = Studio::of(&changed);
-    let mut owners = reverse_owners(loaded)?;
+    let mut owners = owners_in(loaded, &made.stage)?;
     for made in made.stage.transforms().filter(|made| made.is_project()) {
         let nested = load_nested_project(&made.source)?;
         owners.push(owner_of_project(made.target.clone(), nested));
     }
     owners.sort_by_key(|owner| owner.target.len());
+    let mut changed = StagedServices::of(stage.root(), documents);
+    tell_projects_apart(&made, &owners, &mut changed)?;
+    let mut studio = Studio::of(&changed);
+    let apart = loaded.shares_with_rojo();
     let adapters =
         (loaded.project.adapters.iter()).filter(|it| it.direction != AdapterDirection::FromProject);
     let makes = (owners
         .iter()
-        .map(|owner| (owner.target.clone(), &*owner.source)))
-    .chain((made.stage.transforms()).map(|made| (made.target.clone(), &*made.source)))
-    .chain(adapters.map(|adapter| (adapter.target.segments(), &*adapter.source)));
+        .map(|owner| (owner.target.clone(), &*owner.source, false)))
+    .chain((made.stage.transforms()).map(|made| (made.target.clone(), &*made.source, apart)))
+    .chain(adapters.map(|adapter| (adapter.target.segments(), &*adapter.source, false)));
     let places = lookups(&made.services);
-    let mut apart = copies_beside(loaded, makes, &places, &studio, plan);
+    let mut outside = copies_beside(loaded, makes, &places, &studio, plan);
     let composed = (&made.services, &places, last_sync);
     let elsewhere = settle_owners(loaded, &mut owners, composed, &mut studio, plan)?;
     if !matches!(unkept, UnkeptValues::Replaced) {
-        apart.extend(elsewhere);
+        outside.extend(elsewhere);
     }
     drop(places);
     tell_one_way_adapters(loaded, &made.services, &studio, plan)?;
@@ -1444,10 +1632,10 @@ fn plan_composed_services(
     let (made, files, unsaid) =
         described_as_held((loaded, &services), made, &studio, last_sync, found)?;
     for unsaid in &unsaid {
-        apart.extend(studio.places_of(&made, &unsaid.path));
+        outside.extend(studio.places_of(&made, &unsaid.path));
     }
     plan.unheld.extend(unsaid);
-    apart.extend(made_outside_stores(
+    outside.extend(made_outside_stores(
         loaded,
         &made.stage,
         &made.services.documents,
@@ -1455,7 +1643,7 @@ fn plan_composed_services(
     drop(studio);
     let parts = reverse_parts(
         loaded,
-        (&owners, &made.fields, apart),
+        (&owners, &made.fields, outside),
         &changed.documents,
         &made.services.documents,
     )?;
@@ -1543,7 +1731,10 @@ fn syncback_nested_owner(
     let root_target = vec![root_name];
     let root_selector = ProjectTarget::from_parts(root_target.clone(), Vec::new());
     let owners = reverse_owners(&nested)?;
-    let naming = project_script_naming(&nested.project);
+    let naming = Arc::new(ProjectScriptNaming {
+        apart: cached_script_naming(&nested.root).apart,
+        ..project_script_naming(&nested.project)
+    });
     let filtered = prefixed_nested_filter_project(&nested, &root_target);
     let mut external_targets = owners
         .iter()
@@ -1710,7 +1901,7 @@ fn syncback_nested_owner(
                 fs::create_dir_all(&child_destination)?;
                 child.write_file(&service_settings_path(&child_destination))?;
                 for (source_path, source) in
-                    reverse_script_plan(&child_destination, &child, sources, &naming)?
+                    reverse_script_plan(&child_destination, (&child, sources, &naming), &|_| false)?
                 {
                     if let Some(parent) = source_path.parent() {
                         fs::create_dir_all(parent)?;
@@ -1838,6 +2029,24 @@ pub(super) fn reverse_owners(loaded: &LoadedProject) -> Result<Vec<ReverseOwner>
         (folder_projects.into_iter()).map(|(target, nested)| owner_of_project(target, nested)),
     );
     owners.sort_by_key(|owner| owner.target.len());
+    Ok(owners)
+}
+
+/// `reverse_owners`, with those that `stage` has beside others of their name
+/// at their own instances.
+pub(super) fn owners_in(
+    loaded: &LoadedProject,
+    stage: &ProjectionStage,
+) -> Result<Vec<ReverseOwner>> {
+    let mut owners = reverse_owners(loaded)?;
+    for (project, target) in stage.projects() {
+        let names = names_of(target);
+        let mut owners = owners.iter_mut();
+        if let Some(owner) = owners.find(|owner| owner.source == *project && owner.target == names)
+        {
+            owner.target.clone_from(target);
+        }
+    }
     Ok(owners)
 }
 
@@ -2790,12 +2999,17 @@ fn plan_reverse_owner(
             .context("Projected script owner has no source")?;
         return plan.write(destination.clone(), source.text.as_bytes().to_vec());
     }
-    let naming = project_script_naming(&loaded.project);
+    let naming = Arc::new(ProjectScriptNaming {
+        apart: cached_script_naming(destination).apart,
+        ..project_script_naming(&loaded.project)
+    });
     let needs_none = |(studio, files)| !place.store.is_file() && documents_alike(studio, files);
     if !sides.is_some_and(needs_none) {
         plan.write(place.store.clone(), encode_settings_bytecode(document)?)?;
     }
-    for (path, source) in reverse_script_plan(destination, document, projected_sources, &naming)? {
+    let is_gone = |path: &Path| plan.is_gone(path);
+    let scripts = (document, projected_sources, &naming);
+    for (path, source) in reverse_script_plan(destination, scripts, &is_gone)? {
         plan.write(path, source.into_bytes())?;
     }
     let found = place.found(loaded)?;
@@ -2889,9 +3103,12 @@ fn restore_model_roots(there: &SettingsBytecode, model: &mut SettingsBytecode) -
 
 fn reverse_script_plan(
     root: &Path,
-    document: &SettingsBytecode,
-    sources: &HashMap<String, ReverseSource>,
-    naming: &ProjectScriptNaming,
+    (document, sources, naming): (
+        &SettingsBytecode,
+        &HashMap<String, ReverseSource>,
+        &Arc<ProjectScriptNaming>,
+    ),
+    is_gone: &dyn Fn(&Path) -> bool,
 ) -> Result<Vec<(PathBuf, String)>> {
     let children = settings_children_by_parent(document);
     let roots = document
@@ -2906,6 +3123,7 @@ fn reverse_script_plan(
         children: &children,
         sources,
         naming,
+        is_gone,
         output: &mut output,
     };
     let mut used_root_names = AHashSet::new();
@@ -2914,7 +3132,7 @@ fn reverse_script_plan(
         let directory = if roots.len() == 1 {
             root.to_path_buf()
         } else {
-            root.join(crate::system::files::unique_child_stem(
+            root.join(unique_child_stem(
                 &document.instances[*index].name,
                 &document.instances[*index].class_name,
                 &mut used_root_names,
@@ -2930,7 +3148,9 @@ struct ReverseScriptPlanContext<'a> {
     document: &'a SettingsBytecode,
     children: &'a [Vec<usize>],
     sources: &'a HashMap<String, ReverseSource>,
-    naming: &'a ProjectScriptNaming,
+    naming: &'a Arc<ProjectScriptNaming>,
+    /// `ReversePlan::is_gone`
+    is_gone: &'a dyn Fn(&Path) -> bool,
     output: &'a mut Vec<(PathBuf, String)>,
 }
 
@@ -2939,25 +3159,34 @@ fn plan_reverse_script_node(
     index: usize,
     parent: &Path,
     is_root: bool,
-    stem: Option<&str>,
+    named: Option<&Named>,
 ) -> Result<()> {
+    let stem = named.map(|named| &*named.stem);
     let instance = &context.document.instances[index];
     let source = context.sources.get(&instance.settings_id);
     let in_folder =
         !context.children[index].is_empty() || source.is_some_and(|source| source.in_folder);
     let child_root = if let Some(source) = source {
         let suffix = reverse_script_suffix(instance, context.naming, &source.extension)?;
-        let path = if is_root {
+        let named_file = named.and_then(|named| named.file.as_ref());
+        let mut path = if is_root {
             parent.join(format!("init{suffix}"))
+        } else if let Some(file) = named_file {
+            parent.join(file)
         } else if in_folder {
             let directory = parent.join(stem.unwrap_or(&instance.name));
             directory.join(format!("init{suffix}"))
         } else {
             parent.join(format!("{}{suffix}", stem.unwrap_or(&instance.name)))
         };
-        context.output.push((path.clone(), source.text.clone()));
-        if in_folder {
-            path.parent().unwrap_or(parent).to_path_buf()
+        // Studio has it as that file gave it.
+        let as_it_was = path.with_extension("lua");
+        if named_file.is_none() && !path.is_file() && (context.is_gone)(&as_it_was) {
+            path = as_it_was;
+        }
+        context.output.push((path, source.text.clone()));
+        if in_folder && !is_root {
+            parent.join(stem.unwrap_or(&instance.name))
         } else {
             parent.to_path_buf()
         }
@@ -2966,18 +3195,22 @@ fn plan_reverse_script_node(
     } else {
         parent.join(stem.unwrap_or(&instance.name))
     };
-    let mut used_names = AHashSet::new();
-    let mut next_suffix = AHashMap::new();
-    let child_count = context.children[index].len();
-    for child_position in 0..child_count {
-        let child = context.children[index][child_position];
-        let child_stem = crate::system::files::unique_child_stem(
-            &context.document.instances[child].name,
-            &context.document.instances[child].class_name,
-            &mut used_names,
-            &mut next_suffix,
-        );
-        plan_reverse_script_node(context, child, &child_root, false, Some(&child_stem))?;
+    let (document, children) = (context.document, context.children);
+    let children = &children[index];
+    let names = children.iter().map(|child| {
+        let child = &document.instances[*child];
+        (&*child.name, &*child.class_name)
+    });
+    let below = context.children;
+    let sibling = |at: usize| Sibling::of(document, children[at], below, None, true);
+    let disk = Disk {
+        is_file: &|path| path.is_file() || (context.is_gone)(path),
+        is_dir: &|path| path.is_dir(),
+    };
+    let naming = || Arc::clone(context.naming);
+    let named = name_children(&child_root, names, naming, sibling, disk);
+    for (child, named) in children.iter().zip(&named) {
+        plan_reverse_script_node(context, *child, &child_root, false, Some(named))?;
     }
     Ok(())
 }

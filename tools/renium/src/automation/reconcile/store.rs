@@ -188,6 +188,11 @@ impl StoredSnapshot {
         })
     }
 
+    /// Whether this copy holds `entry` at `path`.
+    pub(super) fn holds_entry(&self, path: &Path, entry: &SnapshotEntry) -> bool {
+        (self.entries.get(path)).is_some_and(|stored| stored.matches(entry))
+    }
+
     /// Whether `snapshot`, a read of `path` alone, holds what this holds at
     /// `path` and under it: nothing where this holds nothing.
     pub(super) fn matches_at(&self, path: &Path, snapshot: &ProjectSnapshot) -> bool {

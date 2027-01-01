@@ -991,7 +991,23 @@ tracker.getState({})
 assert(codeRoot.AttributeChanged:Count() == 1 and codeBranch.AttributeChanged:Count() == 1)
 assert(nestedScript.AttributeChanged:Count() == 1 and emptyBranch.AttributeChanged:Count() == 0)
 assert(moving.AttributeChanged:Count() == 0 and tracker.hasNonArchivable("ReplicatedStorage") == nil)
-tracker.setOptions({ onlyCodeMode = false })
+assert(#tracker.getState({ start = false }).dirtyServices == 0)
+tracker.setOptions({ syncbackProperties = false })
+testGame.ItemChanged:Fire(codeRoot, "Archivable")
+testGame.ItemChanged:Fire(emptyBranch, "Name")
+assert(#tracker.getState({ start = false }).dirtyServices == 0, "a held-back edit was told")
+testGame.ItemChanged:Fire(codeRoot, "Name")
+assert(#tracker.getState({ start = false }).dirtyServices == 1, "a rename is no value to hold back")
+do
+	local told = tracker.getState({ start = false })
+	assert(told.syncbackProperties == false and told.onlyCodeMode == true)
+	tracker.getState({ start = false, ackSeq = told.seq, runtimeId = trackerConfig.bridgeRuntimeId })
+end
+assert(#tracker.getState({ start = false }).dirtyServices == 0)
+tracker.setOptions({ syncbackProperties = false, onlyCodeMode = true })
+assert(#tracker.getState({ start = false }).dirtyServices == 0, "the same switches again told of an edit")
+tracker.setOptions({ syncbackProperties = true, onlyCodeMode = false })
+assert(#tracker.getState({ start = false }).dirtyServices == 1, "what the switches held back was not told")
 assert(moving.AttributeChanged:Count() == 1 and sibling.AttributeChanged:Count() == 0)
 assert(tracker.hasNonArchivable("ReplicatedStorage") == true)
 local exported = tracker.exportInstances("ReplicatedStorage")
@@ -2484,7 +2500,10 @@ do
 			assert(released.tracking and released.retainedPushProof == proof and not relay.destroyed,
 				"a retained proof keeps the native lease armed for the next push")
 			assert(localScript.AttributeChanged:Count() == 0, "cached equality retained per-instance listeners")
-			assert(observer.getState({ start = false, verifyPushProof = proof }).pushProofMatches)
+			local answer = observer.getState({ start = false, verifyPushProof = proof })
+			assert(answer.pushProofMatches)
+			assert(answer.syncbackProperties == true and answer.onlyCodeMode == false,
+				"an answer about a proof does not tell the switches of the panel")
 			if mode == "attribute" then
 				local before = observer.attributeGeneration("ReplicatedStorage")
 				relay.Changed:Fire(localScript)
@@ -2512,7 +2531,16 @@ do
 				observer.getState({ services = { "ReplicatedStorage" } })
 				relay.Changed:Fire(nil)
 				assert(localScript.AttributeChanged:Count() == 1, "cached proof lost persistent observation")
-			else observer.getState({ stop = true }) end
+			else
+				local asked = { start = false, verifyPushProof = proof, scopeFrom = proof, capturePushProof = true }
+				local alone = observer.getState(asked)
+				assert(alone.pushProofMatches and alone.verifiedPushProof == nil, "a proof that holds was followed by another")
+				asked.keepForSettlement = true
+				local both = observer.getState(asked)
+				assert(both.pushProofMatches and both.verifiedPushProof ~= nil and both.pushProofScope ~= nil,
+					"a proof that holds left out the new one and where Studio moved")
+				observer.getState({ stop = true })
+			end
 			assert(not observer.getState({ start = false, verifyPushProof = proof }).pushProofMatches,
 				"cached equality survived an outside edit or observation loss")
 			observer.stop()

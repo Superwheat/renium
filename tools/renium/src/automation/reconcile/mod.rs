@@ -80,6 +80,7 @@ mod coordinator;
 mod escape_tests;
 mod file_edits;
 mod guards;
+mod held_back;
 mod identity;
 pub(crate) mod import_settle;
 mod kept_scripts;
@@ -122,6 +123,7 @@ pub(crate) use conflict::*;
 pub(crate) use coordinator::*;
 pub(crate) use file_edits::holds_digest;
 pub(crate) use guards::*;
+pub(crate) use held_back::{HeldBack, more_than_texts};
 pub(crate) use identity::*;
 pub(crate) use left_stores::{LeftStores, led_to_their_targets};
 pub(crate) use lost_stores::*;
@@ -138,7 +140,7 @@ pub(crate) use moved_files::{
 pub(crate) use moves_across::name_moved_as_last;
 pub(crate) use open_place::{
     add_note, built_stores, learn_pulled, lost_digests, lost_work, note_sent_again, remember_place,
-    sent_again, stores_before, waits_alone,
+    saved_digests, sent_again, stores_before, waits_alone,
 };
 pub(crate) use own_changes::*;
 pub(crate) use pairing::*;

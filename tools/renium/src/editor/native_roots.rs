@@ -289,6 +289,24 @@ impl RootWrite {
         is_weld_state(service, &self.class_name, &self.name, &self.value)
     }
 
+    /// The name of the enum value it is to hold, which a command may give alone.
+    fn enum_name(&self) -> Result<&str> {
+        let name = match &self.value {
+            Value::String(name) => Some(name.as_str()),
+            typed if typed["_type"] == "EnumItem" => typed["name"].as_str(),
+            _ => None,
+        };
+        name.with_context(|| format!("{} requires the name of an enum value", self.name))
+    }
+
+    fn is_of_enum(&self, wanted: &str) -> bool {
+        let named = self.value.get("enumType");
+        named.is_none_or(|named| {
+            let named = named.as_str().unwrap_or_default();
+            named.trim_start_matches("Enum.") == wanted.trim_start_matches("Enum.")
+        })
+    }
+
     fn text(&self) -> Result<String> {
         let root = self.path_segments.first().map_or("", String::as_str);
         let valid_path = if self.name == "SourceAssetId" {
@@ -365,28 +383,13 @@ impl RootWrite {
                 );
                 number.to_string()
             } else {
-                ensure!(
-                    self.value["_type"] == "EnumItem",
-                    "Native service field requires a typed enum"
-                );
-                self.value["name"]
-                    .as_str()
-                    .context("Native service enum omitted its name")?
-                    .to_owned()
+                self.enum_name()?.to_owned()
             };
             let decoded = decode_service_property(&self.class_name, &self.name, &text)?;
-            if let Some(enum_type) = self.value.get("enumType") {
-                ensure!(
-                    enum_type.as_str().is_some_and(|name| {
-                        name.strip_prefix("Enum.").unwrap_or(name)
-                            == decoded["enumType"]
-                                .as_str()
-                                .unwrap_or("")
-                                .trim_start_matches("Enum.")
-                    }),
-                    "Native service enum has the wrong type"
-                );
-            }
+            ensure!(
+                self.is_of_enum(decoded["enumType"].as_str().unwrap_or_default()),
+                "Native service enum has the wrong type"
+            );
             if let Some(number) = self.value.get("value") {
                 ensure!(
                     number == &decoded["value"],
@@ -432,24 +435,14 @@ impl RootWrite {
                     ))
                 }
                 _ => {
-                    ensure!(
-                        self.value["_type"] == "EnumItem"
-                            && self.value.get("enumType").is_none_or(|value| {
-                                value.as_str().is_some_and(|name| {
-                                    name.strip_prefix("Enum.").unwrap_or(name) == self.name
-                                })
-                            }),
-                        "Mesh fidelity requires its typed enum value"
-                    );
-                    let name = self.value["name"]
-                        .as_str()
-                        .context("Missing mesh fidelity name")?;
+                    let name = self.enum_name()?;
                     let database = rbx_reflection_database::get()?;
                     ensure!(
-                        database
-                            .enums
-                            .get(self.name.as_str())
-                            .is_some_and(|items| items.items.contains_key(name)),
+                        self.is_of_enum(&self.name)
+                            && database
+                                .enums
+                                .get(self.name.as_str())
+                                .is_some_and(|items| items.items.contains_key(name)),
                         "Unsupported mesh fidelity value"
                     );
                     Ok(name.to_owned())
@@ -462,23 +455,12 @@ impl RootWrite {
             _ => None,
         };
         if let Some(enum_names) = enum_names {
+            let name = self.enum_name()?;
             ensure!(
-                self.value["_type"] == "EnumItem"
-                    && self
-                        .value
-                        .get("enumType")
-                        .is_none_or(|value| value
-                            .as_str()
-                            .is_some_and(
-                                |name| name.strip_prefix("Enum.").unwrap_or(name) == self.name
-                            )),
-                "{} requires its typed enum value",
+                self.is_of_enum(&self.name) && enum_names.contains(&name),
+                "Unsupported {}",
                 self.name
             );
-            let name = self.value["name"]
-                .as_str()
-                .context("Missing native root enum name")?;
-            ensure!(enum_names.contains(&name), "Unsupported {}", self.name);
             return Ok(name.to_string());
         }
         Ok(self
@@ -1108,6 +1090,8 @@ mod tests {
         assert!(write.text().is_err());
         write.value = json!({"_type":"EnumItem","name":"Missing"});
         assert!(write.text().is_err());
+        write.value = json!("Box");
+        assert_eq!(write.text().unwrap(), "Box");
         write.path_segments.clear();
         assert!(write.text().is_err());
     }
@@ -1144,6 +1128,10 @@ mod tests {
         assert!(write.text().is_err());
         write.value.as_object_mut().unwrap().remove("enumType");
         assert_eq!(write.text().unwrap(), "Realistic");
+        write.value = json!("Soft");
+        assert_eq!(write.text().unwrap(), "Soft");
+        write.value = json!("Hard");
+        assert!(write.text().is_err());
         assert!(!is_property("Players", "PreferredPlayersInternal"));
         write.class_name = "TextChatService".into();
         write.path_segments = vec!["TextChatService".into()];

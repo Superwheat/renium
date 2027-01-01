@@ -14,6 +14,7 @@ use ahash::AHashMap;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use globset::{Glob, GlobMatcher};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -49,7 +50,7 @@ mod write_back;
 
 use crate::system::LockRecover;
 use crate::system::contents::Looks;
-use crate::system::listing::{Kind, held_once, is_private};
+use crate::system::listing::{Kind, Listing, held_once, is_private};
 use crate::system::tools::child_command;
 use adapter_format::{AdapterFormat, adapter_format, adapter_output_path, format_of_file};
 pub(crate) use adapter_format::{
@@ -72,9 +73,9 @@ pub(crate) use write_back::{
 
 pub(crate) use projection::{
     OwnFiles, PlainStamps, ToldPlace, files_of_service, goes_by_its_name, maps_into_service,
-    metadata_files_in, own_files, plain_stamps_below, projection_source_owner_paths, read_folder,
-    rewrite_staged_stores, services_of_source, services_of_sources, stage_pushed, stage_some,
-    stage_to_build, stage_to_read,
+    metadata_files_in, note_how_read, own_files, plain_stamps_below, projection_source_owner_paths,
+    read_folder, rewrite_staged_stores, services_of_source, services_of_sources, stage_pushed,
+    stage_some, stage_to_build, stage_to_read,
 };
 use projection::{
     adapter_target_script_path, compile_projection, file_target_destination, is_metadata_sidecar,
@@ -111,7 +112,7 @@ type ProjectionCacheEntry = Arc<Mutex<Option<CachedProjection>>>;
 /// Every file and folder a staged copy was built from, as it was on disk
 /// then. An entry is named by its source root and its path below that root,
 /// so two spellings of the project folder name the same entries.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct ProjectionInputs {
     /// When the first of them was looked at.
     taken: SystemTime,
@@ -834,6 +835,9 @@ pub struct ProjectScriptNaming {
     /// project maps these files, and a library in them may map that folder.
     #[serde(default)]
     pub keeps_folders: bool,
+    /// Each file of one name is an instance, as Rojo has it.
+    #[serde(default)]
+    pub apart: bool,
 }
 
 impl ProjectScriptNaming {
@@ -847,6 +851,7 @@ impl ProjectScriptNaming {
             client_run_context_suffix: naming.client_run_context_suffix,
             server_run_context: naming.server_run_context,
             keeps_folders: false,
+            apart: false,
         }
     }
 }
@@ -1250,6 +1255,22 @@ impl LoadedProject {
         is_rojo_project(&self.tree_file())
     }
 
+    /// What this project in another one takes in from outside of the folder that
+    /// it stands for.
+    fn sources_elsewhere(&self) -> Vec<PathBuf> {
+        let folder = self.path.parent().map(absolute_path).unwrap_or_default();
+        let is_folder = self.path.file_name().is_some_and(is_default_project);
+        if is_folder && absolute_path(&self.root) == folder {
+            return Vec::new();
+        }
+        let mut sources = projection::source_paths(self);
+        if !self.project.names_its_sources {
+            sources.push(absolute_path(&self.root.join(&self.project.source_root)));
+        }
+        sources.retain(|source| !is_folder || !source.starts_with(&folder));
+        sources
+    }
+
     /// Whether a mapped folder has no part of another one inside it. In a Rojo
     /// project it has, and the files there stand in both places.
     fn keeps_sources_apart(&self) -> bool {
@@ -1280,6 +1301,27 @@ pub struct ProjectionStage {
     kept: Option<ProjectionCacheEntry>,
 }
 
+/// Scripts by their ids, each with a class and a RunContext.
+pub(crate) type ScriptKinds = HashMap<String, (String, Option<Value>)>;
+
+/// Gives the instances of `document` that are in `kinds` the kinds they have
+/// there.
+pub(crate) fn turn_back(document: &mut SettingsBytecode, kinds: &ScriptKinds) {
+    if kinds.is_empty() {
+        return;
+    }
+    for instance in &mut document.instances {
+        if let Some((class, context)) = kinds.get(&instance.settings_id) {
+            instance.class_name.clone_from(class);
+            instance.properties.remove("RunContext");
+            let context = context
+                .clone()
+                .map(|context| ("RunContext".into(), context));
+            instance.properties.extend(context);
+        }
+    }
+}
+
 /// What staging a service found, beside what it wrote into the copy.
 #[derive(Default, Serialize, Deserialize)]
 struct StageRecord {
@@ -1294,9 +1336,31 @@ struct StageRecord {
     /// Instances no store of the project holds yet, such as those of new
     /// script files.
     adopted: HashSet<String>,
+    /// Scripts whose file makes them another kind than their store has, each with
+    /// its class and RunContext there.
+    #[serde(default)]
+    turned: ScriptKinds,
+    /// Instances whose RunContext the project or a metadata file gives.
+    #[serde(skip)]
+    contexts: HashSet<String>,
+    /// Instances that have the folder of their name, as they are projects of
+    /// their own with others beside them.
+    #[serde(skip)]
+    of_projects: HashSet<String>,
     /// The scripts of the copy that no source has as they stand there, such as
     /// those of a model, by their places in it.
     made: BTreeSet<PathBuf>,
+    /// The files that gave those of these that stand beside others of their
+    /// name, by the places of the scripts.
+    #[serde(default)]
+    given: BTreeMap<PathBuf, PathBuf>,
+    /// The folders that are projects of their own beside others of their name,
+    /// by their project files, each with its target.
+    #[serde(default)]
+    projects: Vec<(PathBuf, Vec<String>)>,
+    /// What the projects in it take in from outside of their folders.
+    #[serde(default)]
+    elsewhere: BTreeSet<PathBuf>,
     /// The other services its files refer to by path.
     outward: BTreeSet<String>,
     /// Whether they refer to an instance by a Rojo id that this service does
@@ -1314,14 +1378,16 @@ struct StageRecord {
     /// Whether its scripts are left at their sources (`lent`).
     #[serde(skip)]
     lends: bool,
+    /// Whether it has folders that a file makes scripts, which a copy that
+    /// `lends` has as those.
+    #[serde(default)]
+    leaves_folders: bool,
     /// Whether files of one name are an instance each (`rows_of_folder`).
     apart: bool,
     /// The scripts of the copy that stand for one file or its data, each with
     /// the folder of what is below its instance.
     #[serde(skip)]
     alone: Vec<(PathBuf, PathBuf)>,
-    /// Whether there are such, so that `apart` makes another store.
-    has_twins: bool,
     /// The scripts whose rows have other names than they, below its folder.
     scripts: lent::ScriptsOfRows,
 }
@@ -1334,12 +1400,17 @@ impl StageRecord {
         let files = (self.transforms.iter_mut().map(|made| &mut made.source))
             .chain(self.sidecars.iter_mut().map(|owner| &mut owner.file))
             .chain(&mut self.orphans)
+            .chain(self.given.values_mut())
+            .chain(self.projects.iter_mut().map(|(project, _)| project))
             .chain(self.identities.values_mut().map(|held| &mut held.source));
         for file in files {
             if let Some(now) = moved(file) {
                 *file = now;
             }
         }
+        self.elsewhere = (std::mem::take(&mut self.elsewhere).into_iter())
+            .map(|source| moved(&source).unwrap_or(source))
+            .collect();
         self.stores = (std::mem::take(&mut self.stores).into_iter())
             .map(|(store, digest)| (moved(&store).unwrap_or(store), digest))
             .collect();
@@ -1397,6 +1468,10 @@ impl ProjectionTransform {
     /// back into the files it maps.
     fn is_project(&self) -> bool {
         self.format == Some(AdapterFormat::NestedProject)
+    }
+
+    fn names(&self) -> Option<Vec<String>> {
+        names_alone(&self.target)
     }
 }
 
@@ -1495,6 +1570,10 @@ impl ProjectionStage {
         self.services.values().flat_map(|record| &record.sidecars)
     }
 
+    fn projects(&self) -> impl Iterator<Item = &(PathBuf, Vec<String>)> {
+        self.services.values().flat_map(|record| &record.projects)
+    }
+
     fn orphans(&self) -> impl Iterator<Item = &PathBuf> {
         self.services.values().flat_map(|record| &record.orphans)
     }
@@ -1503,6 +1582,26 @@ impl ProjectionStage {
     pub(crate) fn adopted(&self) -> HashSet<String> {
         (self.services.values())
             .flat_map(|record| record.adopted.iter().cloned())
+            .collect()
+    }
+
+    /// The scripts that are of another kind in the staged copy than in the stores
+    /// of the project, each as it is there, by service.
+    pub(crate) fn turned(&self) -> HashMap<String, ScriptKinds> {
+        (self.services.iter())
+            .filter(|(_, record)| !record.turned.is_empty())
+            .map(|(service, record)| (service.clone(), record.turned.clone()))
+            .collect()
+    }
+
+    /// The instances that the metadata file at `source` describes, where they
+    /// share their names with others.
+    pub(crate) fn described_among_others(&self, source: &Path) -> Vec<Vec<String>> {
+        let source = absolute_path(source);
+        self.sidecars()
+            .filter(|owner| absolute_path(&owner.file) == source)
+            .map(|owner| owner.target.clone())
+            .filter(|target| target.iter().any(|name| name_and_row(name).1.is_some()))
             .collect()
     }
 
@@ -1515,7 +1614,7 @@ impl ProjectionStage {
 
     pub fn transformed_source_for_target(&self, target: &[String]) -> Option<&Path> {
         self.transforms()
-            .find(|transform| transform.target == target)
+            .find(|transform| transform.names().as_deref() == Some(target))
             .map(|transform| transform.source.as_path())
     }
 
@@ -1528,21 +1627,23 @@ impl ProjectionStage {
             .collect()
     }
 
-    pub fn transformed_scripts(&self) -> impl Iterator<Item = (&[String], &Path, &str)> {
+    pub fn transformed_scripts(&self) -> impl Iterator<Item = (Vec<String>, &Path, &str)> {
         self.transforms().filter_map(|transform| {
-            transform.script_class_name.as_deref().map(|class_name| {
-                (
-                    transform.target.as_slice(),
-                    transform.source.as_path(),
-                    class_name,
-                )
-            })
+            let class_name = transform.script_class_name.as_deref()?;
+            Some((transform.names()?, transform.source.as_path(), class_name))
         })
+    }
+
+    /// The data file that gave the script at `staged` beside others of its name.
+    pub(crate) fn file_that_gave(&self, staged: &Path) -> Option<&Path> {
+        let service = self.services.get(staged.iter().next()?.to_str()?)?;
+        service.given.get(staged).map(PathBuf::as_path)
     }
 
     pub fn target_is_transformed(&self, target: &[String]) -> bool {
         self.transforms()
-            .any(|transform| target.starts_with(&transform.target))
+            .filter_map(ProjectionTransform::names)
+            .any(|made| target.starts_with(&made))
     }
 
     pub fn canonical_identity(&self, service: &str, staged_id: &str) -> Option<(&Path, &str)> {
@@ -1559,11 +1660,43 @@ impl ProjectionStage {
             let rest = target.strip_prefix(&made.join("."));
             rest.is_some_and(|rest| rest.is_empty() || holds && rest.starts_with('.'))
         };
-        let made = (self.transforms()).find(|made| is(&made.target, true));
-        let described = || self.sidecars().find(|owner| is(&owner.target, false));
+        let is_named = |target: &[String], holds: bool| {
+            names_alone(target).is_some_and(|made| is(&made, holds))
+        };
+        let made = (self.transforms()).find(|made| is_named(&made.target, true));
+        let described = || self.sidecars().find(|owner| is_named(&owner.target, false));
         made.map(|made| made.source.as_path())
             .or_else(|| Some(described()?.file.as_path()))
     }
+}
+
+/// Between the name and the id of an instance in a target, where others in its
+/// folder have the same name.
+const ROW_IN_NAME: char = '\u{1}';
+
+fn with_row(name: &str, settings_id: &str) -> String {
+    format!("{name}{ROW_IN_NAME}{settings_id}")
+}
+
+/// The name that a part of a target says, and the id where it has one.
+pub(crate) fn name_and_row(part: &str) -> (&str, Option<&str>) {
+    match part.split_once(ROW_IN_NAME) {
+        Some((name, id)) => (name, Some(id)),
+        None => (part, None),
+    }
+}
+
+fn names_of(target: &[String]) -> Vec<String> {
+    let names = target.iter().map(|part| name_and_row(part).0.to_string());
+    names.collect()
+}
+
+/// The names of `target`, unless its last one is that of several instances.
+fn names_alone(target: &[String]) -> Option<Vec<String>> {
+    let is_alone = target
+        .last()
+        .is_none_or(|part| name_and_row(part).1.is_none());
+    is_alone.then(|| names_of(target))
 }
 
 /// Runs a part of the staging and returns what it noted.
@@ -1787,6 +1920,9 @@ pub(crate) struct ProjectWatchInputs {
 pub(crate) fn project_watch_inputs(loaded: &LoadedProject) -> Result<ProjectWatchInputs> {
     let mut inputs = ProjectWatchInputs::default();
     project_watch_inputs_into(loaded, &mut inputs, &mut BTreeSet::new())?;
+    for source in sources_elsewhere(loaded)? {
+        record_project_watch_input(&mut inputs, &source);
+    }
     Ok(inputs)
 }
 
@@ -1996,6 +2132,68 @@ fn maps_folder_projects(loaded: &LoadedProject) -> Result<bool> {
         }
     }
     Ok(nested)
+}
+
+/// What the projects in the mapped folders take in from other places.
+pub(crate) fn sources_elsewhere(loaded: &LoadedProject) -> Result<Vec<PathBuf>> {
+    let own = mapped_sources(loaded);
+    let taken = taken_elsewhere(loaded)?
+        .into_iter()
+        .map(|(source, _)| source);
+    let is_new = |source: &PathBuf| !own.iter().any(|own| source.starts_with(own));
+    Ok(taken
+        .filter(is_new)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect())
+}
+
+/// These sources, each with the project file that names it.
+fn taken_elsewhere(loaded: &LoadedProject) -> Result<Vec<(PathBuf, PathBuf)>> {
+    if !maps_folder_projects(loaded)? {
+        return Ok(Vec::new());
+    }
+    #[derive(PartialEq)]
+    struct Asked(PathBuf, Vec<PathBuf>);
+    let mut searched = mapped_sources(loaded);
+    searched.reverse();
+    let asked = Asked(loaded.path.clone(), searched.clone());
+    let search = || {
+        let (mut next, mut taken) = (0, Vec::new());
+        while let Some(source) = searched.get(next).cloned() {
+            let is_known = searched[..next]
+                .iter()
+                .any(|known| source.starts_with(known));
+            next += 1;
+            if is_known {
+                continue;
+            }
+            let listing = Listing::of(&source);
+            let files = match source.is_file() {
+                true => std::slice::from_ref(&source),
+                false => listing.under(&source),
+            };
+            let files = files.iter().filter(|file| is_nested_project_path(file));
+            let files = files.collect::<Vec<_>>().into_par_iter();
+            let leads_out = |file: &&PathBuf| {
+                !file.file_name().is_some_and(is_default_project)
+                    || fs::read(file).is_ok_and(|text| memchr::memmem::find(&text, b"..").is_some())
+            };
+            for file in files.filter(leads_out).collect::<Vec<_>>() {
+                // What is wrong with it is told where the project is put together.
+                let Ok((project, root)) = load_instance_project(file) else {
+                    continue;
+                };
+                let nested = LoadedProject::new(file.clone(), root, project);
+                for source in nested.sources_elsewhere() {
+                    searched.push(source.clone());
+                    taken.push((source, file.clone()));
+                }
+            }
+        }
+        Ok(taken)
+    };
+    held_once(asked, |_| true, search)
 }
 
 /// The name of the instance a project file in a mapped folder describes.
@@ -2366,10 +2564,17 @@ pub(crate) fn project_source_to_staged_paths(
             .and_then(OsStr::to_str)
             .and_then(|name| infer_source_script(name, &project_script_naming(&loaded.project)))
             .is_some();
-    // A file in a mapped folder has its own name in the copy already.
+    // A file in a mapped folder has its own name in the copy already. Another
+    // one is the script of the folder that its instance has there.
     let copy_at = |mapped: &Path| match mapped.file_name() == source.file_name() {
         true => mapped.to_path_buf(),
-        false => file_target_destination(loaded, source, mapped),
+        false => {
+            let of_folder = file_target_destination(loaded, source, &mapped.join("init"));
+            match of_folder.is_file() {
+                true => of_folder,
+                false => file_target_destination(loaded, source, mapped),
+            }
+        }
     };
     for relative in places.of_source(source)? {
         let mapped = stage_root.join(&relative);
@@ -2477,6 +2682,10 @@ pub(crate) struct StagedPlaces<'a> {
     owners: Vec<(PathBuf, PathBuf, bool)>,
     seen: FoldersSeen,
     nested: HashMap<PathBuf, StagedPlaces<'static>>,
+    /// What projects in mapped folders take in from other places.
+    elsewhere: Option<Arc<[(PathBuf, PathBuf)]>>,
+    /// Where each of those projects stands.
+    others: HashMap<PathBuf, (Vec<PathBuf>, StagedPlaces<'static>)>,
 }
 
 impl<'a> StagedPlaces<'a> {
@@ -2496,6 +2705,8 @@ impl<'a> StagedPlaces<'a> {
             loaded,
             seen: FoldersSeen::default(),
             nested: HashMap::new(),
+            elsewhere: None,
+            others: HashMap::new(),
         })
     }
 
@@ -2508,10 +2719,51 @@ impl<'a> StagedPlaces<'a> {
             ]);
         }
         let mut mapped = Vec::new();
-        self.below(&source, Path::new(""), &mut mapped)?;
+        self.everywhere(&source, &mut Vec::new(), &mut mapped)?;
         mapped.sort();
         mapped.dedup();
         Ok(mapped)
+    }
+
+    /// `below`, and where projects in mapped folders have the `source` too, but
+    /// for those that are looked up already, `within` which this one is.
+    fn everywhere(
+        &mut self,
+        source: &Path,
+        within: &mut Vec<PathBuf>,
+        mapped: &mut Vec<PathBuf>,
+    ) -> Result<()> {
+        self.below(source, Path::new(""), mapped)?;
+        let elsewhere = match &self.elsewhere {
+            Some(elsewhere) => Arc::clone(elsewhere),
+            None => taken_elsewhere(&self.loaded)?.into(),
+        };
+        self.elsewhere = Some(Arc::clone(&elsewhere));
+        for (taken, file) in &*elsewhere {
+            if !source.starts_with(taken) || within.contains(file) {
+                continue;
+            }
+            let (places, mut nested) = match self.others.remove(file) {
+                Some(known) => known,
+                None => {
+                    let is_folder = file.file_name().is_some_and(is_default_project);
+                    let above = file.ancestors().nth(1 + usize::from(is_folder));
+                    let mut places = Vec::new();
+                    within.push(file.clone());
+                    self.everywhere(above.unwrap_or(file), within, &mut places)?;
+                    within.pop();
+                    let nested = load_nested_project(file)?;
+                    let name = nested_project_name(&nested);
+                    let places = places.iter().map(|place| place.join(&name)).collect();
+                    (places, StagedPlaces::mounted(Cow::Owned(nested), true)?)
+                }
+            };
+            for place in &places {
+                nested.below(source, place, mapped)?;
+            }
+            self.others.insert(file.clone(), (places, nested));
+        }
+        Ok(())
     }
 
     fn below(&mut self, source: &Path, target: &Path, mapped: &mut Vec<PathBuf>) -> Result<()> {
@@ -4157,10 +4409,17 @@ fn schema_of(
 /// Remembers the script names of the project for `root`, which is its source or
 /// a staged copy, and for what it maps.
 pub fn cache_script_naming(root: &Path, loaded: &LoadedProject) {
+    cache_nested_script_naming(root, loaded, loaded.shares_with_rojo());
+}
+
+/// `cache_script_naming` for a project in another one, which says whether files
+/// of one name are `apart`.
+fn cache_nested_script_naming(root: &Path, loaded: &LoadedProject, apart: bool) {
     let sources = named_sources(loaded).collect::<Vec<_>>();
     let root = absolute_path(root);
     let of_root = ProjectScriptNaming {
         keeps_folders: sources.iter().any(|source| root.starts_with(source)),
+        apart,
         ..project_script_naming(&loaded.project)
     };
     let mapped = Arc::new(ProjectScriptNaming {
@@ -6288,6 +6547,579 @@ mod tests {
         assert_eq!(values(&store)?, both("Studio"));
         assert_eq!(fs::read_to_string(root.join("one.txt"))?, "file");
         assert_eq!(fs::read_to_string(root.join("two.txt"))?, "Studio");
+        Ok(())
+    }
+
+    /// A push stages a project that maps whole services only while files other
+    /// than scripts are in them.
+    #[test]
+    fn a_kept_copy_goes_with_the_last_data_file() -> Result<()> {
+        let root = crate::tests::support::temp_dir("last-data-file");
+        let folder = root.join("src/ReplicatedStorage");
+        fs::create_dir_all(&folder)?;
+        fs::write(
+            root.join("default.project.json"),
+            r#"{ "name": "x", "tree": { "$className": "DataModel", "ReplicatedStorage": { "$path": "src/ReplicatedStorage" } } }"#,
+        )?;
+        let loaded = load_project(None, Some(&root))?;
+        for (file, is_staged) in [("A.luau", false), ("T.txt", true), ("B.luau", true)] {
+            fs::write(folder.join(file), "return 1")?;
+            assert_eq!(
+                stage_pushed(&loaded, &root, None)?.is_temporary(),
+                is_staged
+            );
+        }
+        fs::remove_file(folder.join("T.txt"))?;
+        for file in ["C.luau", "D/E.luau"] {
+            let file = folder.join(file);
+            fs::create_dir_all(file.parent().unwrap())?;
+            fs::write(file, "return 1")?;
+            assert!(!stage_pushed(&loaded, &root, None)?.is_temporary());
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// Files that a project in a mapped folder takes from outside of it are
+    /// watched, and a copy of them is not used again once they changed.
+    #[test]
+    fn a_kept_copy_goes_with_a_file_from_elsewhere() -> Result<()> {
+        let root = crate::tests::support::temp_dir("file-from-elsewhere");
+        let vendor = root.join("vendor/lib");
+        fs::create_dir_all(&vendor)?;
+        fs::create_dir_all(root.join("src/shared"))?;
+        fs::write(
+            root.join("default.project.json"),
+            r#"{ "name": "x", "tree": { "$className": "DataModel", "ReplicatedStorage": { "Shared": { "$path": "src/shared" } } } }"#,
+        )?;
+        fs::write(
+            root.join("src/shared/Lib.project.json"),
+            r#"{ "name": "Lib", "tree": { "$path": "../../vendor/lib" } }"#,
+        )?;
+        let loaded = load_project(None, Some(&root))?;
+        for (age, text) in [(60, "first"), (30, "second")] {
+            for file in ["Script.luau", "Text.txt"] {
+                fs::write(vendor.join(file), text)?;
+                let file = fs::File::options().write(true).open(vendor.join(file))?;
+                file.set_modified(SystemTime::now() - Duration::from_secs(age))?;
+            }
+            let staged = stage_project(&loaded)?;
+            let staged = staged.root().join("ReplicatedStorage");
+            let store = SettingsBytecode::read_file(&service_settings_path(&staged))?;
+            let row = store.instances.iter().find(|row| row.name == "Text");
+            assert_eq!(row.context("No Text")?.properties["Value"], json!(text));
+            let script = lent::read_script(&staged.join("Shared/Lib/Script.luau"))?;
+            assert_eq!(script, text);
+        }
+        let places = project_source_to_staged_relatives(&loaded, &vendor.join("Script.luau"))?;
+        assert_eq!(
+            places,
+            [Path::new("ReplicatedStorage/Shared/Lib/Script.luau")]
+        );
+        let watched = project_watch_inputs(&loaded)?.directories;
+        assert!(watched.contains(&absolute_path(&vendor)), "{watched:?}");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// The store keeps the id a folder got before it took another name, which
+    /// is that of a new folder of the old one.
+    #[test]
+    fn a_new_folder_leaves_its_id_to_the_one_that_had_its_name() -> Result<()> {
+        use crate::bytecode::{add_batch::new_store_document, write_store};
+        let root = crate::tests::support::temp_dir("id-of-a-moved-folder");
+        let shared = root.join("src/shared");
+        fs::create_dir_all(shared.join("T/In"))?;
+        fs::write(
+            root.join("default.project.json"),
+            r#"{ "name": "x", "tree": { "$className": "DataModel", "ReplicatedStorage": { "Shared": { "$path": "src/shared" } } } }"#,
+        )?;
+        for text in ["T/In.txt", "T/Of.txt"] {
+            fs::write(shared.join(text), "a")?;
+        }
+        let services = ["ReplicatedStorage".to_string()];
+        let rows = || -> Result<Vec<(String, String)>> {
+            let rows = services_to_send((&root, &root), &services, &[])?;
+            let rows = rows["ReplicatedStorage"].instances.iter();
+            Ok(rows
+                .map(|row| (row.settings_id.clone(), row.name.clone()))
+                .collect())
+        };
+        let id_of = |name: &str| -> Result<String> {
+            let row = rows()?.into_iter().find(|row| row.1 == name);
+            Ok(row.with_context(|| format!("No {name}"))?.0)
+        };
+        let id = id_of("T")?;
+        let store = crate::project::storage::service_store(&shared);
+        let mut document = new_store_document(&store, "")?;
+        (document.instances).push(crate::settings::bytecode::SettingsBytecodeInstance::new(
+            id.clone(),
+            "U".to_string(),
+            "Folder".to_string(),
+            Some(0),
+        ));
+        write_store(&store, &document)?;
+        fs::create_dir_all(shared.join("U"))?;
+        fs::write(shared.join("U/Mod.luau"), "return 1")?;
+        assert_eq!(id_of("U")?, id);
+        let ids = rows()?.into_iter().map(|row| row.0).collect::<Vec<_>>();
+        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), ids.len());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// The store can have instances of one name in another order than their
+    /// files, or one whose file has another ending since: each stays the one of
+    /// its file, and is what that makes it.
+    #[test]
+    fn a_store_leaves_each_file_its_instance() -> Result<()> {
+        use crate::bytecode::{add_batch::new_store_document, write_store};
+        use crate::editor::paths::{editor_run_context_value, run_context_name};
+        use crate::settings::bytecode::SettingsBytecodeInstance;
+        const NEW: &str = r#""emitLegacyScripts": false,"#;
+        let (server, client) = (("Script", "Server"), ("Script", "Client"));
+        let (legacy, module) = (("Script", "Legacy"), ("ModuleScript", ""));
+        let (local, folder) = (("LocalScript", ""), ("Folder", ""));
+        // The files, the instances the store has, and those the files make, each
+        // with the place it has in the store.
+        type Kind<'a> = (&'a str, &'a str);
+        type Case<'a> = (
+            &'a str,
+            &'a [&'a str],
+            &'a [Kind<'a>],
+            &'a [(Kind<'a>, Option<usize>)],
+        );
+        let cases: [Case; 11] = [
+            (
+                "",
+                &["Shop.luau", "Shop.server.luau"],
+                &[legacy],
+                &[(module, None), (legacy, Some(0))],
+            ),
+            (
+                "",
+                &["Shop.luau", "Shop.server.luau"],
+                &[client, module],
+                &[(module, Some(1)), (client, Some(0))],
+            ),
+            (
+                "",
+                &["Shop/In.luau", "Shop.server.luau"],
+                &[legacy],
+                &[(folder, None), (legacy, Some(0))],
+            ),
+            (
+                "",
+                &["Shop.client.luau", "Shop.server.luau"],
+                &[legacy, local],
+                &[(local, Some(1)), (legacy, Some(0))],
+            ),
+            (
+                NEW,
+                &["Shop.client.luau", "Shop.server.luau"],
+                &[server],
+                &[(client, None), (server, Some(0))],
+            ),
+            (
+                NEW,
+                &["Shop.client.luau", "Shop.server.luau"],
+                &[server, client],
+                &[(client, Some(1)), (server, Some(0))],
+            ),
+            ("", &["Shop.client.luau"], &[legacy], &[(local, Some(0))]),
+            ("", &["Shop.luau"], &[server], &[(module, Some(0))]),
+            (NEW, &["Shop.client.luau"], &[server], &[(client, Some(0))]),
+            (
+                "",
+                &["Shop.luau", "Shop.client.luau"],
+                &[module, legacy],
+                &[(local, Some(1)), (module, Some(0))],
+            ),
+            (
+                "",
+                &[
+                    "Shop/default.project.json",
+                    "Shop/main.luau",
+                    "Shop.server.luau",
+                ],
+                &[folder, legacy],
+                &[(module, Some(0)), (legacy, Some(1))],
+            ),
+        ];
+        for (settings, files, held, wanted) in cases {
+            let root = crate::tests::support::temp_dir("store-and-files");
+            let shared = root.join("src/shared");
+            fs::write(
+                root.join("default.project.json"),
+                format!(
+                    r#"{{ "name": "x", {settings} "tree": {{ "$className": "DataModel", "ReplicatedStorage": {{ "Shared": {{ "$path": "src/shared" }} }} }} }}"#
+                ),
+            )?;
+            for file in files {
+                let file = shared.join(file);
+                fs::create_dir_all(file.parent().context("No folder")?)?;
+                let text = match file.extension().is_some_and(|ending| ending == "json") {
+                    true => r#"{ "name": "Shop", "tree": { "$path": "main.luau" } }"#,
+                    false => "return 1",
+                };
+                fs::write(file, text)?;
+            }
+            let store = crate::project::storage::service_store(&shared);
+            let mut document = new_store_document(&store, "")?;
+            for (at, (class, context)) in held.iter().enumerate() {
+                let (name, class) = ("Shop".to_string(), class.to_string());
+                let mut row = SettingsBytecodeInstance::new(at.to_string(), name, class, Some(0));
+                if !context.is_empty() {
+                    let context = editor_run_context_value(context);
+                    row.properties.insert("RunContext".into(), context);
+                }
+                document.instances.push(row);
+                if held[at].0 == "Folder" {
+                    let (folder, class) = (document.instances.len() - 1, "ModuleScript".into());
+                    let id = format!("main{at}");
+                    let row = SettingsBytecodeInstance::new(id, "main".into(), class, Some(folder));
+                    document.instances.push(row);
+                }
+            }
+            write_store(&store, &document)?;
+            let services = ["ReplicatedStorage".to_string()];
+            let rows = services_to_send((&root, &root), &services, &[])?;
+            let rows = rows["ReplicatedStorage"].instances.iter();
+            let rows = rows.filter(|row| row.name == "Shop");
+            let rows = rows.map(|row| {
+                let context = row.properties.get("RunContext").and_then(run_context_name);
+                let kind = (&*row.class_name, context.unwrap_or_default());
+                (kind, row.settings_id.parse::<usize>().ok())
+            });
+            let mut rows = rows.collect::<Vec<_>>();
+            rows.sort_unstable();
+            assert_eq!(rows, wanted, "{files:?} {held:?}");
+            fs::remove_dir_all(root)?;
+        }
+        Ok(())
+    }
+
+    /// Every file and folder of one name is an instance, whether the project
+    /// maps a whole service or a folder below one.
+    #[test]
+    fn whole_services_have_files_of_one_name_too() -> Result<()> {
+        let cases: [(&[&str], &[&str], &[&str]); 5] = [
+            (
+                &["T.lua", "T.luau", "T/init.luau"],
+                &[],
+                &["T ModuleScript", "T ModuleScript", "T ModuleScript"],
+            ),
+            (&["T.client.luau"], &["T"], &["T Folder", "T LocalScript"]),
+            (
+                &["T.client.luau", "U/In/In.luau", "U.csv"],
+                &[],
+                &[
+                    "In Folder",
+                    "In ModuleScript",
+                    "T LocalScript",
+                    "U Folder",
+                    "U LocalizationTable",
+                ],
+            ),
+            (
+                &["T/init.luau", "T/init.server.luau"],
+                &[],
+                &["T ModuleScript"],
+            ),
+            (&["U.luau"], &["T"], &["T Folder", "U ModuleScript"]),
+        ];
+        let shapes = [
+            (
+                "src/ReplicatedStorage",
+                r#"{ "$path": "src/ReplicatedStorage" }"#,
+            ),
+            ("src/shared", r#"{ "Shared": { "$path": "src/shared" } }"#),
+        ];
+        for (source, tree) in shapes {
+            for (files, folders, wanted) in cases {
+                let root = crate::tests::support::temp_dir("one-name-in-services");
+                let source = root.join(source);
+                fs::create_dir_all(&source)?;
+                fs::write(
+                    root.join("default.project.json"),
+                    format!(
+                        r#"{{ "name": "x", "tree": {{ "$className": "DataModel", "ReplicatedStorage": {tree} }} }}"#
+                    ),
+                )?;
+                for folder in folders {
+                    fs::create_dir_all(source.join(folder))?;
+                }
+                for file in files {
+                    let file = source.join(file);
+                    fs::create_dir_all(file.parent().context("No folder")?)?;
+                    let is_table = file.extension().is_some_and(|ending| ending == "csv");
+                    let text = if is_table {
+                        "Key,Source,en\nA,a,a\n"
+                    } else {
+                        "return 1"
+                    };
+                    fs::write(file, text)?;
+                }
+                let services = ["ReplicatedStorage".to_string()];
+                let rows = services_to_send((&root, &root), &services, &[])?;
+                let rows = rows["ReplicatedStorage"].instances.iter();
+                let rows = rows.map(|row| format!("{} {}", row.name, row.class_name));
+                let mut rows = rows
+                    .filter(|row| !row.starts_with("ReplicatedStorage ") && row != "Shared Folder")
+                    .collect::<Vec<_>>();
+                rows.sort();
+                assert_eq!(rows, wanted, "{tree} {files:?} {folders:?}");
+                let own = OwnFiles::of(&load_project(None, Some(&root))?)?;
+                assert!(!own.hold("ReplicatedStorage"));
+                fs::remove_dir_all(root)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A folder that is a project of its own and the script of its name beside it
+    /// are an instance each, and each gets what is changed of it. Another
+    /// project there is one instance as before.
+    #[test]
+    fn a_project_in_a_folder_stands_beside_the_script_of_its_name() -> Result<()> {
+        let shapes = [
+            ("ReplicatedStorage", r#"{ "$path": "src" }"#),
+            (
+                "ReplicatedStorage/Shared",
+                r#"{ "Shared": { "$path": "src" } }"#,
+            ),
+        ];
+        for (place, tree) in shapes {
+            for (path, own) in [("lib", "lib/init.luau"), ("main.luau", "main.luau")] {
+                let root = crate::tests::support::temp_dir("project-beside-script");
+                let files = ["src/Lib.luau", &format!("src/Lib/{own}")].map(|file| root.join(file));
+                let other = root.join("src/Other").join(own);
+                for file in files.iter().chain([&other]) {
+                    fs::create_dir_all(file.parent().context("No folder")?)?;
+                    fs::write(file, "return 0")?;
+                }
+                fs::write(
+                    root.join("default.project.json"),
+                    format!(
+                        r#"{{ "name": "x", "tree": {{ "$className": "DataModel", "ReplicatedStorage": {tree} }} }}"#
+                    ),
+                )?;
+                for name in ["Lib", "Other"] {
+                    fs::write(
+                        root.join("src").join(name).join("default.project.json"),
+                        format!(r#"{{ "name": "{name}", "tree": {{ "$path": "{path}" }} }}"#),
+                    )?;
+                }
+                let services = ["ReplicatedStorage".to_string()];
+                let rows = services_to_send((&root, &root), &services, &[])?;
+                let rows = rows["ReplicatedStorage"].instances.iter();
+                let rows = rows.filter(|row| row.name == "Lib" || row.name == "Other");
+                let classes = rows.map(|row| row.class_name.as_str()).collect::<Vec<_>>();
+                assert_eq!(classes, ["ModuleScript"; 3], "{tree} {path}");
+
+                let loaded = load_project(None, Some(&root))?;
+                let stage = stage_project(&loaded)?;
+                let staged = ["Lib.luau", "Lib/init.luau"];
+                let mut places = StagedPlaces::of(&loaded)?;
+                for (source, staged) in files
+                    .iter()
+                    .zip(staged)
+                    .chain([(&other, "Other/init.luau")])
+                {
+                    let found =
+                        project_source_to_staged_paths(&loaded, &mut places, source, stage.root())?;
+                    let staged = stage.root().join(place).join(staged);
+                    assert_eq!(found[0], staged, "{tree} {path}");
+                }
+                for file in staged {
+                    let file = stage.root().join(place).join(file);
+                    assert_eq!(fs::read_to_string(&file)?, "return 0");
+                    fs::write(&file, format!("return {:?}", file.file_name()))?;
+                }
+                syncback_project_projection(&loaded, &stage, None, &mut Default::default())?;
+                for (file, staged) in files.iter().zip(staged) {
+                    let wanted = format!("return {:?}", Path::new(staged).file_name());
+                    assert_eq!(fs::read_to_string(file)?, wanted, "{tree} {path}");
+                }
+                fs::remove_dir_all(root)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The copy that a push keeps loses a folder with the files in it.
+    #[test]
+    fn a_deleted_folder_leaves_its_name_to_the_files_beside_it() -> Result<()> {
+        let shapes = [
+            (
+                "src/ReplicatedStorage",
+                r#"{ "$path": "src/ReplicatedStorage" }"#,
+            ),
+            ("src/shared", r#"{ "Shared": { "$path": "src/shared" } }"#),
+        ];
+        for (source, tree) in shapes {
+            let root = crate::tests::support::temp_dir("deleted-beside-a-script");
+            let source = root.join(source);
+            fs::create_dir_all(source.join("V"))?;
+            fs::write(
+                root.join("default.project.json"),
+                format!(
+                    r#"{{ "name": "x", "tree": {{ "$className": "DataModel", "ReplicatedStorage": {tree} }} }}"#
+                ),
+            )?;
+            for file in ["V/init.lua", "V/In.lua", "V.client.lua"] {
+                fs::write(source.join(file), "return 1")?;
+            }
+            let services = ["ReplicatedStorage".to_string()];
+            let classes = || -> Result<Vec<String>> {
+                let rows = services_to_send((&root, &root), &services, &[])?;
+                let rows = rows["ReplicatedStorage"].instances.iter();
+                let named = rows.filter(|row| row.name == "V" || row.name == "In");
+                Ok(named.map(|row| row.class_name.clone()).collect())
+            };
+            assert_eq!(classes()?.len(), 3, "{tree}");
+            fs::remove_dir_all(source.join("V"))?;
+            assert_eq!(classes()?, ["LocalScript"], "{tree}");
+            fs::remove_dir_all(root)?;
+        }
+        Ok(())
+    }
+
+    /// Two modules of one name keep their rows once a store has them.
+    #[test]
+    fn a_module_beside_a_folder_of_its_name_stays_the_one_it_was() -> Result<()> {
+        let root = crate::tests::support::temp_dir("module-beside-folder");
+        let source = root.join("src/ReplicatedStorage");
+        fs::create_dir_all(source.join("V.x"))?;
+        fs::write(
+            root.join("default.project.json"),
+            r#"{ "name": "x", "tree": { "$className": "DataModel", "ReplicatedStorage": { "$path": "src/ReplicatedStorage" } } }"#,
+        )?;
+        for file in ["V.x/init.luau", "V.x.client.luau", "V.x.luau"] {
+            fs::write(source.join(file), "return 1")?;
+        }
+        let meta = r#"{"attributes":{"N":1}}"#;
+        fs::write(source.join("V.x.meta.json"), meta)?;
+        let services = ["ReplicatedStorage".to_string()];
+        let rows = || services_to_send((&root, &root), &services, &[]);
+        let own = |document: &SettingsBytecode| {
+            let mut rows = document.instances.iter();
+            let own =
+                rows.find(|row| row.class_name == "ModuleScript" && row.attributes.is_empty());
+            own.map(|row| row.settings_id.clone())
+        };
+        let first = rows()?.remove("ReplicatedStorage").context("No service")?;
+        assert!(own(&first).is_some());
+        first.write_file(&crate::system::files::service_settings_path(&source))?;
+        assert_eq!(own(&rows()?["ReplicatedStorage"]), own(&first));
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// A copy of a project that lacks a script does not take its folder for an
+    /// empty one.
+    #[test]
+    fn a_copy_is_read_as_its_project() -> Result<()> {
+        use crate::snapshot::export::ExportProjectStage;
+        let root = crate::tests::support::temp_dir("read-as-the-project");
+        let folder = root.join("src/ReplicatedStorage/T");
+        fs::create_dir_all(&folder)?;
+        fs::write(folder.join("init.luau"), "return 1")?;
+        fs::write(
+            root.join("default.project.json"),
+            r#"{ "name": "x", "tree": { "$className": "DataModel", "ReplicatedStorage": { "$path": "src/ReplicatedStorage" } } }"#,
+        )?;
+        let is_staged = || project_requires_temporary_stage(&load_project(None, Some(&root))?);
+        assert!(!is_staged()?);
+        let copy = || ExportProjectStage::create_for_comparison(&root, Path::new("src"), &[]);
+        let full = copy()?;
+        let copied = full.loaded.as_ref().context("No copy")?;
+        fs::create_dir_all(copied.root.join("src/ReplicatedStorage/T"))?;
+        assert!(!project_requires_temporary_stage(copied)?);
+        fs::remove_file(folder.join("init.luau"))?;
+        assert!(is_staged()?);
+        let empty = copy()?;
+        let copied = empty.loaded.as_ref().context("No copy")?;
+        assert!(project_requires_temporary_stage(copied)?);
+        drop((full, empty));
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// Studio still has what files deleted since gave: it says those very
+    /// files, and nothing of them is only Studio's.
+    #[test]
+    fn what_deleted_files_gave_is_as_it_was_in_studio() -> Result<()> {
+        use crate::snapshot::export::SyncedFiles;
+        use crate::system::{files::sha256_hex, path_map::PathMap};
+        use crate::tests::support::temp_dir;
+        let trees = [
+            r#"{ "$path": "src/shared" }"#,
+            r#"{ "Shared": { "$path": "src/shared" } }"#,
+        ];
+        let files = ["A.luau", "T.lua", "T.luau", "T.txt", "U.csv", "V.lua"];
+        let gone = [&files[1..], &files[3..5], &files[4..], &files[1..3]];
+        for (tree, gone) in trees.iter().flat_map(|tree| gone.map(|gone| (tree, gone))) {
+            let root = temp_dir("gone-since");
+            let shared = root.join("src/shared");
+            fs::create_dir_all(&shared)?;
+            fs::write(
+                root.join("default.project.json"),
+                format!(
+                    r#"{{ "name": "x", "tree": {{ "$className": "DataModel", "ReplicatedStorage": {tree} }} }}"#
+                ),
+            )?;
+            let texts = files.map(|file| {
+                let is_table = file == "U.csv";
+                let text = if is_table {
+                    "Key,Source,en\nA,a,a\n"
+                } else {
+                    "return 1"
+                };
+                (Path::new("src/shared").join(file), text)
+            });
+            let mut hashes = PathMap::new();
+            for (path, text) in &texts {
+                fs::write(root.join(path), text)?;
+                hashes.insert(path.clone(), sha256_hex(text.as_bytes()));
+            }
+            let part = Path::new("default.project.json").join("ReplicatedStorage");
+            hashes.insert(part, sha256_hex(b"{}"));
+            let loaded = load_project(None, Some(&root))?;
+            let studio = stage_project(&loaded)?;
+            for file in gone {
+                fs::remove_file(shared.join(file))?;
+            }
+            let stage = stage_project(&loaded)?.dated();
+            let [from, to] = [&studio, &stage].map(|stage| stage.root().join("ReplicatedStorage"));
+            fs::remove_dir_all(&to)?;
+            projection::copy_directory_tree(&from, &to)?;
+            let last = SyncedFiles {
+                path: root.join(".renium/last"),
+                hashes: Arc::new(hashes),
+                ..Default::default()
+            };
+            for (path, text) in texts {
+                last.keep(&path, text)?;
+            }
+            syncback_project_projection(&loaded, &stage, Some(&last), &mut Default::default())?;
+            let left = fs::read_dir(&shared)?.map(|entry| Ok(entry?.file_name()));
+            let mut left = left.collect::<Result<Vec<_>>>()?;
+            left.sort();
+            assert_eq!(left, files, "{tree} {gone:?}");
+            for store in walkdir::WalkDir::new(root.join("instances")) {
+                let store = store?.into_path();
+                if path_extension_is(&store, &["renium"]) {
+                    let rows = SettingsBytecode::read_file(&store)?.instances;
+                    let mut classes = rows.iter().map(|row| row.class_name.as_str());
+                    assert!(
+                        !classes.any(|class| ["StringValue", "LocalizationTable"].contains(&class)),
+                        "{tree} {gone:?}"
+                    );
+                }
+            }
+            fs::remove_dir_all(root)?;
+        }
         Ok(())
     }
 

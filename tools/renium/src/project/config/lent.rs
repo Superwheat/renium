@@ -37,7 +37,7 @@ pub(crate) type ScriptsOfRows = BTreeMap<String, PathBuf>;
 /// folder.
 static OF_ROWS: RwLock<BTreeMap<String, ScriptsOfRows>> = RwLock::new(BTreeMap::new());
 
-pub(super) fn name_scripts_of_rows(service: &Path, scripts: ScriptsOfRows) {
+pub(crate) fn name_scripts_of_rows(service: &Path, scripts: ScriptsOfRows) {
     let mut named = OF_ROWS.write().unwrap_or_else(PoisonError::into_inner);
     match scripts.is_empty() {
         true => named.remove(&key(service)),

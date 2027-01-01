@@ -84,7 +84,7 @@ fn window_probe(memory: &ProcessMemory, title: &str) -> Result<Value> {
     }
     let (window, _) = memory.window(title)?;
     Ok(match window {
-        NO_WINDOW => json!({"contract": "requests to headless Studio"}),
+        NO_WINDOW => json!({"contract": "requests to Rodium"}),
         _ => {
             json!({"window": window, "contract": "PID-scoped Windows window APIs; no engine offsets"})
         }

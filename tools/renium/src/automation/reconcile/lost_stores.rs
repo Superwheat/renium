@@ -106,12 +106,12 @@ pub(super) fn lost_stores(
 
 /// The files with a store for each of the `differences` where no sync had
 /// one: what `studio` holds, without the scripts that a sync `had` and the
-/// files lost, as far as the push `names` them.
+/// empty `folders` that the files lost, as far as the push `names` them.
 pub(super) fn with_stores_never_had(
     source: &Path,
     had: &dyn Fn(&Path) -> bool,
     (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
-    differences: &HashSet<PathBuf>,
+    (differences, folders): (&HashSet<PathBuf>, &[PathBuf]),
     names: &dyn Fn(&Path) -> bool,
 ) -> Result<Option<(ProjectSnapshot, Vec<PathBuf>)>> {
     let mut given = None;
@@ -122,7 +122,9 @@ pub(super) fn with_stores_never_had(
             && !other_file_form(file).is_some_and(|other| has_file(&other))
             && names(file)
     };
-    if !(differences.iter()).any(|file| is_source_path(file) && gone(file)) {
+    let folders = (folders.iter()).filter(|folder| !has_file(folder) && names(folder));
+    let folders = folders.collect::<Vec<_>>();
+    if folders.is_empty() && !(differences.iter()).any(|file| is_source_path(file) && gone(file)) {
         return Ok(None);
     }
     let never_had = |path: &&PathBuf| is_store_path(path) && !has_file(path) && !had(path);
@@ -131,12 +133,16 @@ pub(super) fn with_stores_never_had(
             continue;
         };
         let mut store = settings_document(studio.entries.get(path))?;
+        let emptied = empty_folders_at(&store, path, &folders)?;
+        if !emptied.is_empty() {
+            crate::settings::instance::remove_instances_at_indices(&mut store, &emptied, true)?;
+        }
         let files = source_paths_by_settings_index(&store, path)?;
         let scripts = (files.iter().enumerate())
             .filter(|(_, file)| file.as_ref().is_some_and(gone))
             .map(|(row, _)| row)
             .collect::<Vec<_>>();
-        if scripts.is_empty() {
+        if scripts.is_empty() && emptied.is_empty() {
             continue;
         }
         let folder = source.join(&service);
@@ -147,6 +153,45 @@ pub(super) fn with_stores_never_had(
         stores.push(path.clone());
     }
     Ok(given)
+}
+
+/// The Folders of the `store` at `path` that stand for these `folders` and hold
+/// nothing else.
+fn empty_folders_at(
+    store: &SettingsBytecode,
+    path: &Path,
+    folders: &[&PathBuf],
+) -> Result<Vec<usize>> {
+    let source = super::merge::script_folder_in_project(path)?;
+    let rows = &store.instances;
+    let mut found = Vec::new();
+    for folder in folders {
+        let Ok(below) = folder.strip_prefix(&source) else {
+            continue;
+        };
+        let root = rows.iter().position(|row| row.parent_index.is_none());
+        let row = below.iter().try_fold(root, |above, part| {
+            let is_it = |row: &SettingsBytecodeInstance| {
+                row.parent_index == above
+                    && row.class_name == "Folder"
+                    && part == &*crate::system::files::sanitized_name(&row.name)
+            };
+            rows.iter().position(is_it).map(Some)
+        });
+        found.extend(row.flatten().filter(|row| Some(*row) != root));
+    }
+    loop {
+        let stays = |row: &usize| {
+            let holds = |(at, below): (usize, &SettingsBytecodeInstance)| {
+                below.parent_index == Some(*row) && !found.contains(&at)
+            };
+            rows.iter().enumerate().any(holds)
+        };
+        let Some(at) = found.iter().position(stays) else {
+            return Ok(found);
+        };
+        found.remove(at);
+    }
 }
 
 /// The files a pull of `services` writes again with the stores the files lost
