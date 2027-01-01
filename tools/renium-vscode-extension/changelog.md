@@ -85,6 +85,7 @@
 - **Reference in an older `instances` file that Git brought back:** when Studio had renamed the target since and the files had something new under the old name, `rbx lon` left the reference in the files on the new instance. It gets the target's new name now.
 - **Script copied on a Git branch that lacks a service:** when that service has a script with the same text in Studio, `rbx ps` and `rbx lon` took it out of there and into the copy's place. The copy is a new script now, and the service keeps its own.
 - **Something added in Studio to a folder that the files had moved to another service, then an older save:** when Studio reopens that save and it is deleted there, `rbx lon` no longer puts it back.
+- **Scripts with one text, moved on disk before Studio opens an older save:** the next `rbx ps` or `rbx lon` could take the file of a script sent after that save for another's, and its attributes were lost. Renium goes by the text each script had last now.
 
 ## 0.8.1 - 2026-12-31
 

@@ -4586,6 +4586,56 @@ fn a_reference_of_an_older_store_leads_to_no_other_of_the_old_name() -> Result<(
     Ok(())
 }
 
+/// Two scripts with one text, of which the save has one alone: that was edited
+/// in Studio since and both were renamed on disk.
+#[test]
+fn a_script_sent_after_the_save_keeps_its_file_beside_an_edited_one_of_its_text() -> Result<()> {
+    for command in ["ps", "lon"] {
+        let fixture = day_fixture()?;
+        let below = [
+            ("kit", "Kit", "ModuleScript", "root"),
+            ("base", "Base", "Folder", "root2"),
+        ];
+        let mut day = day_of(&fixture, &below)?;
+        day.run("lon")?;
+        day.save()?;
+        let source = day.root.join("src");
+        let [kit, copy, far] = [
+            "ReplicatedStorage/Kit.luau",
+            "ServerStorage/Copy.luau",
+            "ReplicatedStorage/Far.luau",
+        ]
+        .map(|place| source.join(place));
+        fs::create_dir_all(source.join("ServerStorage"))?;
+        fs::copy(&kit, &copy)?;
+        day.run("ps")?;
+        let id = {
+            let studio = day.studio.borrow();
+            let mut nodes = studio.nodes.iter();
+            let found = nodes.find(|(_, node)| node.name == "Copy");
+            found.context("no copy")?.0.clone()
+        };
+        let set = json!({
+            "op": "set", "service": "ServerStorage", "path": id, "attrs": {"K1": "a63"},
+        });
+        day.edit_row(set)?;
+        fs::rename(&kit, &far)?;
+        day.run("ps")?;
+        (day.studio.borrow_mut().nodes.get_mut("kit").unwrap()).source = Some("return 65\n".into());
+        day.run("pl")?;
+        fs::rename(&copy, source.join("ServerStorage/New.luau"))?;
+        fs::rename(&far, source.join("ReplicatedStorage/Other.luau"))?;
+        day.reopen()?;
+        day.run(command)?;
+        let studio = day.studio.borrow();
+        assert_eq!(studio.nodes["kit"].name, "Other", "{command}");
+        let copy = studio.nodes.values().find(|node| node.name == "New");
+        let values = copy.context("no copy")?.attributes.values();
+        assert_eq!(values.collect::<Vec<_>>(), ["a63"], "{command}");
+    }
+    Ok(())
+}
+
 /// A branch of Git without a service takes nothing out of that in Studio.
 #[test]
 fn a_copied_script_is_none_of_a_service_that_is_away() -> Result<()> {
@@ -9567,12 +9617,12 @@ fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
 /// place, so nothing but where they stand tells them apart.
 #[test]
 fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
-    const FAILED: [u64; 30] = [
+    const FAILED: [u64; 32] = [
         1910000418, 1900000536, 1680000480, 1670000253, 1660000451, 1660000052, 1660000181,
         1660000207, 1660000426, 1650000294, 1630000179, 1620000059, 1620000062, 1610000203,
         8600000457, 8600002152, 1540000567, 1540000163, 1550000351, 1560000067, 1560000534,
         1560000671, 1550001706, 1800070056, 1800090007, 1800130321, 1800150323, 1800150431,
-        1800140155, 1800160291,
+        1800140155, 1800160291, 1800170430, 1800170398,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, true, false], log).map_err(|error| told(&error))
