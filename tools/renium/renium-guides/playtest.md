@@ -33,7 +33,7 @@ rbx play -s --until 'shared.Ready' --console 40 --shot --stop-after
 - A game that spawns nobody by itself, such as one that begins in a menu, is not waited for. `--no-ready` waits for no player at all.
 - `--at PATH` or `--at X,Y,Z` stands the first player there as `stand(me, ...)` does, and fails the start when they do not get there.
 - After a failed wait or chunk the session stays open. Repeat the corrected chunk with `rbx l --server` or `rbx lc`, not with another start.
-- While a session runs, `play -s` starts nothing (`alreadyRunning`). Its waits and chunks then run in that session, with all that earlier calls changed there. `play -r` starts fresh.
+- While a session runs, `play -s` starts nothing (`alreadyRunning`). Its waits and chunks then run in that session, with all that earlier calls changed there. `play -r` starts fresh. One that the user started in Studio is theirs: `play -r`, `play -x` and `test --push` leave it running and say so, and `-w 300` waits until they end it.
 
 ## Wait for a condition and read the result
 
