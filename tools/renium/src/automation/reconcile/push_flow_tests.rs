@@ -37,18 +37,25 @@ impl MutationInput<'_> {
     /// The changes the push finds in it.
     fn collected(&self) -> Result<EditorChangeSet> {
         let project = &self.args.project;
-        crate::editor::sync::collect_editor_changes_with_link_enforcement_and_documents(
-            self.args,
-            &project.project_root,
-            &project.src_root,
-            &Default::default(),
-            &mut PreparedEditorDocuments {
-                documents: self.prepared.clone(),
-                native_services: self.plan.initial_native_services.clone(),
-                virtual_files: self.virtual_files.clone(),
-                ..Default::default()
-            },
-        )
+        let mut changes =
+            crate::editor::sync::collect_editor_changes_with_link_enforcement_and_documents(
+                self.args,
+                &project.project_root,
+                &project.src_root,
+                &Default::default(),
+                &mut PreparedEditorDocuments {
+                    documents: self.prepared.clone(),
+                    native_services: self.plan.initial_native_services.clone(),
+                    virtual_files: self.virtual_files.clone(),
+                    ..Default::default()
+                },
+            )?;
+        if let Some((root, files)) =
+            (self.args.link_project_root.as_deref()).zip(self.expected_project)
+        {
+            reference_settlement::mark_lost_references(&mut changes, (root, files))?;
+        }
+        Ok(changes)
     }
 
     /// Writes the stores of `changes` to the project as a push does, and
@@ -2989,7 +2996,7 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: Hold) -> 
             };
             let session = (context, setup.key.as_str());
             let mut published =
-                coordinator.pull_live_changes(session, bridge, &info, &mut args, &changes)?;
+                (coordinator.pull_live_changes(session, bridge, &info, &mut args, &changes)?).0;
             let pulled = published.take_pulled();
             coordinator.advance_pulled_baseline(context, bridge, &setup.key, pulled)?;
             let files = capture_snapshot(root, &paths)?;

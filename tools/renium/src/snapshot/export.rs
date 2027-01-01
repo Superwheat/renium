@@ -1586,9 +1586,9 @@ impl ExportProjectStage {
         let guard = self.pull_guard.take();
         // A store that Studio left alone is no part of the pull.
         let beside = repair_reference_paths || guard.as_ref().is_some_and(|it| it.beside_moves);
-        let (mut held_back, mut held_at_pull, mut came_from) = Default::default();
+        let (mut held_back, mut held_at_pull) = (Vec::new(), None);
         if let Some(guard) = &guard {
-            (held_back, held_at_pull, came_from) =
+            (held_back, held_at_pull) =
                 self.hold_back(guard, project_root, (&current, &mut staged))?;
             guard.leave_unkept(project_root, &self.project_root, (&current, &mut staged))?;
         }
@@ -1895,7 +1895,6 @@ impl ExportProjectStage {
             unheld: Vec::new(),
             held_back,
             held_at_pull,
-            came_from,
             history_id: None,
             previous: Some(PublishBackups {
                 root: backup_root,
@@ -1977,7 +1976,7 @@ impl ExportProjectStage {
         guard: &PullGuard,
         project_root: &Path,
         (current, staged): (&PathMap<PublishEntryState>, &mut PathMap<PublishEntryState>),
-    ) -> Result<(Vec<PathBuf>, Option<HeldAtPull>, Vec<PathBuf>)> {
+    ) -> Result<(Vec<PathBuf>, Option<HeldAtPull>)> {
         let told = guard.held_back.as_ref();
         let told = told.and_then(|(switches, state)| Some(((*switches.get()?)?, state)));
         let Some((held, state)) = told else {
@@ -2005,7 +2004,7 @@ impl ExportProjectStage {
             (staged.iter())
                 .filter(|(path, state)| publish_digest(Some(state)) != last.digest(path))
                 .map(|(path, _)| path),
-            ((&last).into(), &scope),
+            (&last, &scope),
             [&files, &studio],
         )?;
         let sourcemap = Path::new("sourcemap.json");
@@ -2021,10 +2020,10 @@ impl ExportProjectStage {
         let states = (PublishEntryState::Directory, |bytes: &FileBytes| {
             file_publish_state(bytes)
         });
+        stood.keep_apart(state, &scope)?;
         let there = stood.held_at_pull(held);
-        let came_from = std::mem::take(&mut stood.came_from);
         let held_back = stood.place((&self.project_root, &scope), staged, states)?;
-        Ok((held_back, there, came_from))
+        Ok((held_back, there))
     }
 
     /// Merges what the files and Studio changed since the last sync, and what
@@ -3263,9 +3262,6 @@ pub(crate) struct PublishedProjectChanges {
     pub(crate) held_back: Vec<PathBuf>,
     /// What Studio has at these, where they are stores alone.
     pub(crate) held_at_pull: Option<HeldAtPull>,
-    /// Stores of other services that hold an instance which came here, until a
-    /// pull of these.
-    pub(crate) came_from: Vec<PathBuf>,
     pub(crate) previous: Option<PublishBackups>,
     /// The sync history entry a pull recorded for its replaced files.
     pub(crate) history_id: Option<String>,
@@ -3549,6 +3545,11 @@ impl PullGuard {
             beside_moves,
             ..self
         }
+    }
+
+    /// What the switches of Studio's panel hold back, where these are told.
+    pub(crate) fn switches(&self) -> Option<HeldBack> {
+        *self.held_back.as_ref()?.0.get()?
     }
 
     /// Has the pull leave out what the switches hold back of the changes since
