@@ -117,6 +117,7 @@ pub(super) fn set(pid: u32, server: u32, wanted: Weak, anew: bool) -> Result<()>
     if anew || wanted.slower != before.slower {
         let times = wanted.slower;
         weaken(pid, Weaken::Slower { times })?;
+        crate::system::cores::stay(pid, times > 1.0);
     }
     let mut players = PLAYERS.lock_recover();
     let players = players.get_or_insert_default();
@@ -175,10 +176,12 @@ pub(super) fn seconds(pid: u32) -> Option<(Vec<u16>, f64)> {
 }
 
 /// While it lives, a server that starts from the Edit window `edit` sends to
-/// everybody at `in_rate`, from the first packet of a join on.
+/// everybody at the rate of `every`, from the first packet of a join on, and
+/// each player that starts works slower from its own first packet on.
 pub(super) struct Joins {
     ended: Arc<AtomicBool>,
-    limited: Arc<AtomicBool>,
+    /// The line of the server, and the processors of all the players.
+    late: [Arc<AtomicBool>; 2],
 }
 
 impl Drop for Joins {
@@ -192,44 +195,66 @@ impl Joins {
     pub(super) fn problem(&self, connected: &Value) -> Option<String> {
         let mut players = connected.as_object().into_iter().flatten();
         let failed = players.find_map(|(_, told)| told.as_str()?.strip_prefix("error: "));
+        let [line, processor] = self
+            .late
+            .each_ref()
+            .map(|late| late.load(Ordering::Relaxed));
         match failed {
-            Some(error) => Some(format!("the line is not slow, only its delay, jitter and loss are there: {error}")),
-            None if self.limited.load(Ordering::Relaxed) => None,
-            None => Some("the line is slow now, but the join went at full speed: Renium could not limit the server in time".into()),
+            Some(error) => Some(format!("nothing is slow there, and only delay, jitter and loss of `--net` are as asked: {error}")),
+            None if line => Some("the line is slow now, but the join went at full speed: Renium could not limit the server in time".into()),
+            None if processor => Some("the player is slow now, but it joined at full speed: Renium did not see its join in time".into()),
+            None => None,
         }
     }
 }
 
-pub(super) fn joins(edit: u32, in_rate: f64) -> Joins {
-    let [ended, limited] = [false; 2].map(|no| Arc::new(AtomicBool::new(no)));
-    let (over, done) = (Arc::clone(&ended), Arc::clone(&limited));
-    let old = test_servers(edit);
+/// For `players` that join a test of the Edit window `edit`, a new one or the
+/// one that runs.
+pub(super) fn joins(edit: u32, players: u32, every: network::Every) -> Joins {
+    let in_rate = every.rates().map(|(rate, _)| rate);
+    let late = [in_rate.is_some(), every.slower.is_some()];
+    let late = late.map(|awaited| Arc::new(AtomicBool::new(awaited)));
+    let ended = Arc::<AtomicBool>::default();
+    let (over, [server_late, player_late]) = (Arc::clone(&ended), late.clone());
+    let mut old = test_windows(edit).map(|pid| pid.0).collect::<Vec<_>>();
     thread::spawn(move || {
-        while !over.load(Ordering::Relaxed) {
-            for server in test_servers(edit) {
-                let line = Weaken::Line {
-                    port: 0,
-                    rate: rate(in_rate),
-                };
-                if !old.contains(&server) && weaken(server, line).is_ok() {
-                    done.store(true, Ordering::Relaxed);
-                    return;
+        let mut left = players;
+        let awaited = || server_late.load(Ordering::Relaxed) || player_late.load(Ordering::Relaxed);
+        while awaited() && !over.load(Ordering::Relaxed) {
+            for (pid, role) in test_windows(edit) {
+                if old.contains(&pid) {
+                    continue;
+                }
+                if role == BRIDGE_ROLE_PLAY_SERVER {
+                    let line = in_rate.map(|in_rate| Weaken::Line {
+                        port: 0,
+                        rate: rate(in_rate),
+                    });
+                    if line.is_some_and(|line| weaken(pid, line).is_ok()) {
+                        server_late.store(false, Ordering::Relaxed);
+                        old.push(pid);
+                    }
+                } else if let Some(times) = every.slower
+                    && weaken(pid, Weaken::OwnPort).is_ok_and(|[port, _]| port != 0)
+                    && weaken(pid, Weaken::Slower { times }).is_ok()
+                {
+                    old.push(pid);
+                    left = left.saturating_sub(1);
+                    player_late.store(left > 0, Ordering::Relaxed);
                 }
             }
             thread::sleep(Duration::from_millis(100));
         }
     });
-    Joins { ended, limited }
+    Joins { ended, late }
 }
 
-fn test_servers(edit: u32) -> Vec<u32> {
+fn test_windows(edit: u32) -> impl Iterator<Item = (u32, &'static str)> {
     let table = studio_process_table();
     let of_edit = test_descendants(&table, edit);
-    (table.iter())
-        .filter(|process| process.test_role == Some(BRIDGE_ROLE_PLAY_SERVER))
-        .map(|process| process.pid)
-        .filter(|pid| of_edit.contains(pid))
-        .collect()
+    (table.into_iter())
+        .filter_map(|process| Some((process.pid, process.test_role?)))
+        .filter(move |(pid, _)| of_edit.contains(pid))
 }
 
 #[cfg(test)]
@@ -238,15 +263,22 @@ mod tests {
 
     #[test]
     fn a_line_that_is_not_slow_is_told() {
-        let joins = |limited| Joins {
+        let joins = |line, processor| Joins {
             ended: Arc::default(),
-            limited: Arc::new(AtomicBool::new(limited)),
+            late: [line, processor].map(|late| Arc::new(AtomicBool::new(late))),
         };
         let slow = json!({"Player1": "slow", "Player2": "slow"});
-        assert_eq!(joins(true).problem(&slow), None);
-        assert!(joins(false).problem(&slow).unwrap().contains("the join"));
+        assert_eq!(joins(false, false).problem(&slow), None);
+        assert!(
+            joins(true, false)
+                .problem(&slow)
+                .unwrap()
+                .contains("the join")
+        );
+        let fast = joins(false, true).problem(&slow).unwrap();
+        assert!(fast.contains("joined at full speed"));
         let failed = json!({"Player1": "slow", "Player2": "error: no helper"});
-        let told = joins(true).problem(&failed).unwrap();
-        assert!(told.contains("not slow") && told.ends_with("no helper"));
+        let told = joins(false, false).problem(&failed).unwrap();
+        assert!(told.contains("nothing is slow") && told.ends_with("no helper"));
     }
 }

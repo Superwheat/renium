@@ -246,6 +246,7 @@ pub(super) fn play(operation: u16, parameters: &Value) -> Result<StartStopPlayAr
             .map(Option::<Preset>::deserialize)
             .transpose()?
             .flatten(),
+        pf: optional_number(object, "pf")?,
         until: None,
         client_until: None,
         until_console: None,

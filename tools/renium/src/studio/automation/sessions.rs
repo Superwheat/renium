@@ -9,7 +9,7 @@ use std::time::{Instant, SystemTime};
 
 use serde_json::Value;
 
-use super::network::Preset;
+use super::network::Every;
 use super::result_text::compact_value;
 use super::{PlayLaunchPlan, Saves, SavesMode};
 use crate::daemon::{Caller, is_process_alive, request_caller};
@@ -62,8 +62,8 @@ struct Session {
     /// The command that is ending it now.
     stopping: Option<(&'static str, Event)>,
     ended: Option<End>,
-    /// The connection the session was started with.
-    net: Option<Preset>,
+    /// What every player of the session was started with.
+    every: Every,
     /// The connection `rbx net set` gave each player, by name.
     network: BTreeMap<String, Value>,
     outdated: bool,
@@ -89,7 +89,7 @@ pub(super) fn began(
     edit_runtime_id: &str,
     plan: PlayLaunchPlan,
     mut saves: Saves,
-    net: Option<Preset>,
+    every: Every,
 ) {
     if saves.mode == SavesMode::Fresh {
         saves.mode = SavesMode::Copy;
@@ -115,7 +115,7 @@ pub(super) fn began(
             servers: Vec::new(),
             stopping: None,
             ended: None,
-            net,
+            every,
             network: BTreeMap::new(),
             outdated: false,
             changed: Vec::new(),
@@ -445,8 +445,10 @@ pub(super) fn connections(edit_runtime_id: &str) -> BTreeMap<String, Value> {
     session.map_or_else(BTreeMap::new, |session| session.network.clone())
 }
 
-pub(super) fn net(edit_runtime_id: &str) -> Option<Preset> {
-    SESSIONS.lock_recover().get(edit_runtime_id)?.net
+pub(super) fn every(edit_runtime_id: &str) -> Every {
+    let sessions = SESSIONS.lock_recover();
+    let session = sessions.get(edit_runtime_id);
+    session.map_or_else(Every::default, |session| session.every)
 }
 
 pub(super) fn launched_as(edit_runtime_id: &str) -> Option<(PlayLaunchPlan, Saves)> {
@@ -518,7 +520,14 @@ mod tests {
                 mode: SavesMode::Real,
                 block_http: false,
             };
-            began(Instant::now(), 7, window, PlayLaunchPlan::Play, saves, None);
+            began(
+                Instant::now(),
+                7,
+                window,
+                PlayLaunchPlan::Play,
+                saves,
+                Every::default(),
+            );
         };
         let hears = |agent: &str, process: u32| by(agent, process, "l", || news(window, false));
         let nothing = Vec::<String>::new();
@@ -575,7 +584,7 @@ mod tests {
                     window,
                     PlayLaunchPlan::Multi(2),
                     saves,
-                    None,
+                    Every::default(),
                 )
             });
         };

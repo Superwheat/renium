@@ -1151,6 +1151,7 @@ fn main() {
     println!("cargo:rerun-if-changed=native/renium_main_thread_release.h");
     println!("cargo:rerun-if-changed=native/renium_task_context_macos.h");
     println!("cargo:rerun-if-changed=native/renium_code_patch_macos.h");
+    println!("cargo:rerun-if-changed=native/renium_fps_policy.h");
     println!("cargo:rerun-if-changed=native/renium_tagged_callback.h");
     println!("cargo:rerun-if-changed=native/renium_property_many.h");
     println!("cargo:rerun-if-changed=native/renium_property_task.h");

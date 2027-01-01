@@ -68,15 +68,15 @@ pub(crate) struct MonitorArgs {
     #[arg(
         long,
         value_name = "LUAU",
-        conflicts_with_all = ["a", "variant", "repeat"],
-        help = "Tell what the frames cost by the time since this Luau ran, or since the event that it returns last fired"
+        conflicts_with = "repeat",
+        help = "Tell what the frames cost by the time since this Luau ran, or since the event that it returns last fired. With --a and --b or --variant: compare them over that event, run by run in turns"
     )]
     since: Option<String>,
     #[arg(
         long,
         value_name = "SECONDS",
         requires = "since",
-        help = "Run the Luau of --since again and again, and put its runs together"
+        help = "Run the Luau of --since again and again, and put its runs together. In a comparison: how long each run of the event is measured, 5 seconds by default"
     )]
     every: Option<f64>,
     #[arg(
@@ -283,6 +283,8 @@ const HEAP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(45);
 const ENDED_CAPTURE_TIMEOUT: Duration = Duration::from_secs(12);
 /// Finding the users of every asset takes as long as the place is large.
 const ASSETS_TIMEOUT: Duration = Duration::from_secs(30);
+/// What an agent would otherwise take for the frame rate of the players.
+const ORDINARY: &str = "the server and the editor work in the frames of this player too, so a player has more FPS than these: `rbx play -r -p 1 --mode play` gives this one a process of its own. Two measurements made like this can be compared";
 pub(super) const NO_CARD: &str = "this computer has no graphics card, and how long the processor takes to draw says nothing about a player's computer";
 const PAGE_BYTES: u64 = 3 * 1024 * 1024;
 const PAGES_AT_ONCE: usize = 4;
@@ -438,7 +440,9 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
         variants.len() != 1,
         "--variant compares: give the first one, which the others are told beside, and at least one more"
     );
+    let over_event = !variants.is_empty() && args.since.is_some();
     let measured = match args.seconds {
+        seconds if over_event => seconds.or(Some(0.0)),
         None if !variants.is_empty() => {
             Some((variants.len() as f64 * TURN_ROUNDS).clamp(DEFAULT_SECONDS, 90.0))
         }
@@ -447,7 +451,7 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
     };
     let measured = measured.filter(|_| args.action == "snapshot");
     ensure!(
-        measured.is_none_or(|seconds| (0.1..=120.0).contains(&seconds)),
+        over_event || measured.is_none_or(|seconds| (0.1..=120.0).contains(&seconds)),
         "--seconds takes 0.1–120"
     );
     let stops = measured.is_some() || args.action == "stop";
@@ -480,6 +484,13 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
             && !(starts && args.every.is_some()),
         "--every takes 0.05–60 seconds, and goes with --seconds N, not with start"
     );
+    if let Some(event) = args.since.as_deref().filter(|_| over_event) {
+        ensure!(
+            args.action == "snapshot" && args.out.is_none(),
+            "--since with variants measures and answers, each run in a file of its own: `rbx perf -p 1 --since LUAU --a LUAU --b LUAU`"
+        );
+        return print_tables(&compare_over(&args, event, &variants, question.top)?);
+    }
     if looks {
         return print_tables(&look(&args, question.top)?);
     }
@@ -539,7 +550,7 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
         result = match variants.is_empty() {
             false => {
                 let names = Vec::from_iter(names);
-                super::microprofiler::compare_variants(path, &names, args.budget)?
+                super::microprofiler::compare_variants(&[path.into()], &names, args.budget)?
             }
             true => super::microprofiler::analyze(path, question, None)?,
         };
@@ -698,6 +709,84 @@ const UNDO: &str =
 /// plugin itself.
 const REPLACE: &str = "local before = shared.reniumVariant shared.reniumVariant = script if before then before:Destroy() end;";
 
+/// How often each variant has the event at least: less tells chance for a change.
+const FEWEST_RUNS: usize = 3;
+/// How long a run waits for an event that the game fires by itself.
+const EVENT_SECONDS: f64 = 90.0;
+
+/// How long each run of an event is measured, and how many there are in all.
+fn runs_of(args: &MonitorArgs, variants: usize, steps: usize) -> Result<(f64, usize)> {
+    let length = args.every.unwrap_or(args.step * steps as f64);
+    let every = length * variants as f64;
+    let rounds = (args.seconds).map_or(TURN_ROUNDS as usize, |seconds| {
+        (seconds / every).round() as usize
+    });
+    ensure!(
+        (FEWEST_RUNS..=100).contains(&rounds),
+        "{FEWEST_RUNS} to 100 runs with each variant make a comparison, {length} s each: --seconds {} to {}, or another --every",
+        every * FEWEST_RUNS as f64,
+        every * 100.0
+    );
+    Ok((length, rounds * variants))
+}
+
+/// Compares variants over an event: each run of it belongs to one of them, in
+/// turns, and has a recording of its own, as one holds little of a large game.
+fn compare_over(
+    args: &MonitorArgs,
+    event: &str,
+    variants: &[(&str, &str)],
+    steps: usize,
+) -> Result<Value> {
+    let (length, runs) = runs_of(args, variants.len(), steps)?;
+    let mut parameters = Parameters {
+        player: args.player.clone(),
+        server: args.server,
+        stopped_by: Some(std::process::id()),
+        ..Default::default()
+    };
+    let mut captures = Vec::new();
+    for run in 0..runs {
+        let variant = super::microprofiler::variant_of(run, variants.len());
+        switch(args, variants, variant, &settled(), 0.0)?;
+        parameters.action = "start".into();
+        parameters.seconds = Some((length + EVENT_SECONDS).min(120.0));
+        parameters.size = args.drawn_size()?;
+        let begun = ask(&args.bridge, &parameters)?;
+        let ran = run_event(args, event, run, length);
+        parameters.action = "stop".into();
+        (parameters.seconds, parameters.size) = (None, None);
+        parameters.capture_id = begun["captureId"].as_str().map(str::to_owned);
+        parameters.output_path = Some(captures::new_file("perf", "gprx")?);
+        let recorded = ask(&args.bridge, &parameters);
+        (parameters.capture_id, parameters.output_path) = (None, None);
+        if let Err(error) = ran {
+            let _ = switch(args, variants, 0, "", 0.0);
+            return Err(error);
+        }
+        captures.push(recorded_path(&recorded?)?.to_path_buf());
+    }
+    switch(args, variants, 0, "", 0.0)?;
+    let names = (variants.iter().map(|(name, _)| *name)).filter(|_| args.a.is_none());
+    super::microprofiler::compare_variants(&captures, &Vec::from_iter(names), args.budget)
+}
+
+/// Runs the Luau of an event, or waits until the one that it returns fires, and
+/// numbers the frames from then on.
+fn run_event(args: &MonitorArgs, event: &str, run: usize, length: f64) -> Result<()> {
+    let code = event_code(event, run, length);
+    let timeout = length + EVENT_SECONDS + 10.0;
+    let parameters = json!({"code": code, "timeout": timeout, "keepAliveSeconds": super::LUAU_KEEP_ALIVE_SECONDS});
+    run_with(args, args.server, parameters).map(|_| ())
+}
+
+fn event_code(event: &str, run: usize, length: f64) -> String {
+    format!(
+        "local event = (function() {event}\nend)() if typeof(event) == \"RBXScriptSignal\" then local came = false local heard = event:Once(function() came = true end) local late = os.clock() + {EVENT_SECONDS} while not came and os.clock() < late do task.wait() end heard:Disconnect() assert(came, \"the event of --since did not fire within {EVENT_SECONDS} s\") end {}",
+        numbered_frames(run, length)
+    )
+}
+
 /// Switches between the variants while a capture runs and leaves the first on. A
 /// scope in every frame of a turn numbers it, once the variant has taken effect.
 fn take_turns(args: &MonitorArgs, seconds: f64, variants: &[(&str, &str)]) -> Result<()> {
@@ -705,22 +794,31 @@ fn take_turns(args: &MonitorArgs, seconds: f64, variants: &[(&str, &str)]) -> Re
     let rounds = (seconds / count as f64).clamp(FEWEST_ROUNDS, MOST_ROUNDS) as usize;
     let turns = rounds * count;
     let length = seconds / turns as f64;
+    for turn in 0..turns {
+        let variant = super::microprofiler::variant_of(turn, count);
+        let frames = settled() + &numbered_frames(turn, length);
+        switch(args, variants, variant, &frames, length)?;
+    }
+    switch(args, variants, 0, "", 0.0)
+}
+
+/// Undoes the variant before, switches to this one and then does `then`, for so
+/// many seconds.
+fn switch(
+    args: &MonitorArgs,
+    variants: &[(&str, &str)],
+    variant: usize,
+    then: &str,
+    seconds: f64,
+) -> Result<()> {
     let replace = match args.server || args.player.is_some() {
         true => REPLACE,
         false => "",
     };
-    let switch = |variant: usize, then: &str| {
-        let (name, code) = variants[variant];
-        let code = turn_code(replace, code, then);
-        let parameters = json!({"code": code, "timeout": 10.0 + length, "keepAliveSeconds": super::LUAU_KEEP_ALIVE_SECONDS});
-        run_with(args, args.server, parameters).with_context(|| format!("Variant {name}"))
-    };
-    for turn in 0..turns {
-        let variant = super::microprofiler::variant_of(turn, count);
-        switch(variant, &numbered_frames(turn, length))?;
-    }
-    switch(0, "")?;
-    Ok(())
+    let (name, code) = variants[variant];
+    let code = turn_code(replace, code, then);
+    let parameters = json!({"code": code, "timeout": 10.0 + seconds, "keepAliveSeconds": super::LUAU_KEEP_ALIVE_SECONDS});
+    (run_with(args, args.server, parameters).map(|_| ())).with_context(|| format!("Variant {name}"))
 }
 
 fn turn_code(replace: &str, variant: &str, then: &str) -> String {
@@ -729,10 +827,14 @@ fn turn_code(replace: &str, variant: &str, then: &str) -> String {
     )
 }
 
-/// Numbers the frames of so many seconds, after those that settle.
+fn settled() -> String {
+    format!("for _ = 1, {SETTLING_FRAMES} do task.wait() end ")
+}
+
+/// Numbers the frames of so many seconds.
 fn numbered_frames(turn: usize, seconds: f64) -> String {
     format!(
-        "for _ = 1, {SETTLING_FRAMES} do task.wait() end local over = os.clock() + {seconds} repeat debug.profilebegin(\"renium:{turn}\") debug.profileend() task.wait() until os.clock() > over"
+        "local over = os.clock() + {seconds} repeat debug.profilebegin(\"renium:{turn}\") debug.profileend() task.wait() until os.clock() > over"
     )
 }
 
@@ -1001,9 +1103,12 @@ pub(crate) fn result(
     }
     if let Some(measured) = result.get_mut("measured") {
         super::frames::say_held(measured, parameters.player.as_deref());
-        if shared {
-            measured["shared"] = json!(true);
-        }
+        let edit = (target == BridgeTarget::Client).then(|| {
+            bridge
+                .studio_pid_for_selector(BridgeTarget::Edit, None)
+                .ok()
+        });
+        say_shared(measured, shared, edit.flatten(), pid);
         if undrawn.is_some() {
             measured["undrawn"] = json!(true);
         }
@@ -1040,6 +1145,16 @@ pub(crate) fn result(
         super::heap::save_report(&path, &bytes, parameters.target.as_deref(), parameters.top)
     } else {
         super::microprofiler::save_capture(&path, &bytes, &result)
+    }
+}
+
+/// Tells who else works in the frames of the process `pid`, as its editor does
+/// where that is `edit`.
+fn say_shared(measured: &mut Value, shared: bool, edit: Option<u32>, pid: u32) {
+    if shared {
+        measured["shared"] = json!(true);
+    } else if edit == Some(pid) {
+        measured["ordinaryPlay"] = json!(ORDINARY);
     }
 }
 
@@ -1308,11 +1423,99 @@ mod tests {
             validate_luau_syntax(&code).unwrap();
         }
         for replace in ["", REPLACE] {
-            for then in ["", &numbered_frames(3, 0.5)] {
+            for then in ["", &(settled() + &numbered_frames(3, 0.5))] {
                 let code = turn_code(replace, "workspace.Gravity = 9 -- low", then);
                 validate_luau_syntax(&code).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn a_player_in_the_process_of_its_editor_is_told_to_have_fewer_frames() {
+        let said = |edit| {
+            let mut measured = json!({});
+            say_shared(&mut measured, false, edit, 7);
+            measured["ordinaryPlay"].take()
+        };
+        assert!(said(Some(7)).as_str().unwrap().contains("--mode play"));
+        assert_eq!([said(Some(8)), said(None)], [Value::Null, Value::Null]);
+    }
+
+    #[test]
+    fn each_run_of_an_event_belongs_to_one_variant() {
+        use clap::Parser;
+        use std::cell::RefCell;
+        thread_local! { static ASKED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) }; }
+        let args = |words: &[&str]| {
+            let words = ["rbx", "perf", "-p", "1", "--since", "return wave"]
+                .iter()
+                .chain(words);
+            let crate::cli::Commands::PerformanceMonitor(args) =
+                crate::cli::Cli::try_parse_from(words).unwrap().command
+            else {
+                panic!("expected perf")
+            };
+            args
+        };
+        let two = ["--a", "old()", "--b", "new()"];
+        let of = |more: &[&str]| runs_of(&args(&[&two, more].concat()), 2, 10);
+        assert_eq!(of(&[]).unwrap(), (5.0, 12));
+        assert_eq!(of(&["--every", "20"]).unwrap(), (20.0, 12));
+        assert_eq!(of(&["--seconds", "30"]).unwrap(), (5.0, 6));
+        let few = of(&["--seconds", "20"]).unwrap_err().to_string();
+        assert!(few.contains("--seconds 30 to"), "{few}");
+
+        // The first recording cannot be read, but all have been made by then.
+        crate::daemon::TEST_DAEMON.set(Some(|_, params| {
+            let said = match params["code"].as_str() {
+                Some(code) => ["old()", "new()", "return wave"]
+                    .into_iter()
+                    .filter(|part| code.contains(part))
+                    .collect(),
+                None => params["action"].as_str().unwrap().to_owned(),
+            };
+            ASKED.with_borrow_mut(|asked| asked.push(said));
+            json!({"captureId": "one", "path": "none.gprx"})
+        }));
+        let asked = command(args(&[&two[..], &["--seconds", "30"]].concat()));
+        crate::daemon::TEST_DAEMON.set(None);
+        assert!(format!("{:#}", asked.unwrap_err()).contains("none.gprx"));
+        let run = |variant| [variant, "start", "return wave", "stop"];
+        let order = ["old()", "new()", "new()", "old()", "old()", "new()"];
+        let all = order.into_iter().flat_map(run).chain(["old()"]);
+        assert_eq!(ASKED.take(), Vec::from_iter(all));
+
+        // It tells frames from the moment the event fires.
+        let lua = mlua::Lua::new();
+        lua.load(
+            "now, log = 0, {} os.clock = function() return now end
+            debug = { profilebegin = function(name) table.insert(log, name .. ' ' .. now) end, profileend = function() end }
+            typeof = function(value) return if type(value) == 'table' then 'RBXScriptSignal' else type(value) end
+            wave = {} function wave:Once(call) fire = call return { Disconnect = function() fire = nil end } end
+            task = { wait = function() now += 1 if now == fires and fire then fire() end end }",
+        )
+        .exec()
+        .unwrap();
+        for (event, fires, log) in [
+            (
+                "return wave -- the next",
+                3,
+                "renium:4 3,renium:4 4,renium:4 5",
+            ),
+            ("started = now", 0, "renium:4 0,renium:4 1,renium:4 2"),
+        ] {
+            let code = format!(
+                "now, fires = 0, {fires} table.clear(log) {} return table.concat(log, ',')",
+                event_code(event, 4, 2.0)
+            );
+            assert_eq!(lua.load(code).eval::<String>().unwrap(), log);
+        }
+        let late = lua.load(event_code("return wave", 4, 2.0)).exec();
+        assert!(
+            late.unwrap_err()
+                .to_string()
+                .contains("did not fire within 90 s")
+        );
     }
 
     #[test]

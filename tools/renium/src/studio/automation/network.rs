@@ -97,6 +97,59 @@ impl Preset {
     }
 }
 
+/// What every player of a test has from its join on.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Every {
+    pub(super) net: Option<Preset>,
+    /// How many times slower it works.
+    pub(super) slower: Option<f64>,
+}
+
+impl Every {
+    pub(super) fn of(args: &crate::cli::StartStopPlayArgs) -> Self {
+        Self {
+            net: args.net,
+            slower: args.pf.filter(|times| *times > 1.0),
+        }
+    }
+
+    pub(super) fn rates(self) -> Option<(f64, f64)> {
+        self.net?.rates()
+    }
+
+    /// Whether the player cannot be in the process of its server.
+    pub(super) fn needs_own_process(self) -> bool {
+        self.rates().is_some() || self.slower.is_some()
+    }
+
+    fn settings(self) -> Option<Value> {
+        let given = self != Self::default();
+        given.then(|| {
+            json!(NetworkValues {
+                slower: self.slower,
+                ..self.net.map(Preset::values).unwrap_or_default()
+            })
+        })
+    }
+}
+
+/// How many times slower a player works, as `--pf` names it.
+pub(crate) fn slower_argument(text: &str) -> Result<f64> {
+    if text.eq_ignore_ascii_case("off") {
+        return Ok(1.0);
+    }
+    let times = crate::studio::performance::times_slower(text)?;
+    check_slower(times)?;
+    Ok(times)
+}
+
+fn check_slower(times: f64) -> Result<()> {
+    if !(1.0..=MOST_SLOWER).contains(&times) {
+        bail!("A player works 1 to {MOST_SLOWER} times slower");
+    }
+    Ok(())
+}
+
 fn show_summary(result: &Value) -> Value {
     let settings = result.get("settings").cloned().unwrap_or_else(|| json!({}));
     let differs = |value: Option<&Value>, expected: f64| {
@@ -237,9 +290,7 @@ impl NetworkRequest {
             }
         }
         if let Some(slower) = self.values.slower {
-            if !(1.0..=MOST_SLOWER).contains(&slower) {
-                bail!("A player works 1 to {MOST_SLOWER} times slower");
-            }
+            check_slower(slower)?;
             count += 1;
         }
         if (self.action == "set") != (count > 0 || self.preset.is_some()) {
@@ -491,13 +542,13 @@ fn verify_scope(
 pub(super) fn connect(
     bridge: &BridgeServer,
     connections: &BTreeMap<String, Value>,
-    every: Option<Preset>,
+    every: Every,
     clients: &[Value],
 ) -> Map<String, Value> {
     let connected = clients.iter().filter_map(|client| {
         let player = client["playerName"].as_str()?;
         let settings = connections.get(player).cloned();
-        let settings = settings.or_else(|| every.map(|net| json!(net.values())))?;
+        let settings = settings.or_else(|| every.settings())?;
         let parameters = json!({"action": "set", "player": player, "values": settings});
         let told = match result(&parameters, bridge, 5.0) {
             Ok(answer) => told(&answer),
@@ -511,10 +562,15 @@ pub(super) fn connect(
 /// A connection in short: the preset it is, or its six values.
 fn told(answer: &Value) -> Value {
     let summary = show_summary(answer);
-    match (&summary["preset"], summary["active"] == true) {
+    let net = match (&summary["preset"], summary["active"] == true) {
         (_, false) => json!(Preset::Off),
         (Value::Null, _) => summary["settings"].clone(),
         (preset, _) => preset.clone(),
+    };
+    match (net.as_str(), answer["settings"]["slower"].as_f64()) {
+        (Some("off"), Some(times)) => json!(format!("{times} times slower")),
+        (Some(net), Some(times)) => json!(format!("{net}, {times} times slower")),
+        _ => net,
     }
 }
 
@@ -775,6 +831,25 @@ pub(crate) fn result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slow_player_of_a_start_is_told_with_its_connection() {
+        let set = |net, slower| Every { net, slower }.settings();
+        assert_eq!(set(None, None), None);
+        assert_eq!(set(None, Some(4.0)), Some(json!({"slower": 4.0})));
+        let both = set(Some(Preset::High), Some(4.0)).unwrap();
+        assert_eq!(both["slower"], 4.0);
+        assert_eq!(both["inDelay"], 100.0);
+        let answer = |net: Preset, slower: f64| {
+            let mut settings = json!(net.values());
+            settings["slower"] = json!(slower);
+            told(&json!({"settings": settings}))
+        };
+        assert_eq!(answer(Preset::Off, 4.0), "4 times slower");
+        assert_eq!(answer(Preset::High, 4.0), "high, 4 times slower");
+        assert_eq!(slower_argument("off").unwrap(), 1.0);
+        assert!(slower_argument("99x").is_err() && slower_argument("nokia").is_err());
+    }
 
     #[test]
     fn network_validation_rejects_partial_invalid_requests_before_mutation() {

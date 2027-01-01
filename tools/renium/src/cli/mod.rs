@@ -2691,6 +2691,7 @@ pub(crate) enum SavesMode {
 
 const SAVES_HELP: &str = "Data stores and memory stores the test changes: `copy` reads the real saves and keeps every change in a throwaway copy, which later starts go on with; `fresh` starts that copy over from the real saves; `real` changes the real saves, the default. A restart keeps the choice";
 const NET_HELP: &str = "Delay, jitter and loss of every client of this test, loading included: a preset of `rbx net presets`, or off. Studio's own values return when Play ends";
+const PF_HELP: &str = "Every player of this test works as slowly as this phone, or so many times slower than this computer, from its join on: a device of `rbx pf ls`, or 4x. Each gets a process of its own; `rbx pf use NAME -p 1` changes one that runs";
 const SEED_HELP: &str = "Put this save into the copy after the last session ended and before this one starts; {id} is the user id of the first player, null takes the key away. Starts with --saves copy unless fresh is given";
 const WITH_HELP: &str = "Run other scripts in this session alone: those of a folder laid out like the project (a copy of the project runs its scripts and none it lacks), or one, as in Shop=try/Shop.luau; Shop= goes without it. The project, Studio's Edit window and whoever works in them keep theirs, and the next start has the project's again. Repeatable";
 const RANDOM_HELP: &str = "Have the game's scripts draw the same random numbers in every session started with this seed, whatever Random.new(), math.random and seeds from the clock gave them; the answer names the lines that still differ";
@@ -2782,6 +2783,14 @@ pub(super) struct StartStopPlayArgs {
         conflicts_with_all = ["stop", "add_players", "leave", "kill_orphans"]
     )]
     pub(super) net: Option<Preset>,
+    #[arg(
+        help = PF_HELP,
+        long,
+        value_name = "DEVICE|4x",
+        value_parser = crate::studio::automation::network::slower_argument,
+        conflicts_with_all = ["stop", "add_players", "leave", "kill_orphans"]
+    )]
+    pub(super) pf: Option<f64>,
     #[arg(
         help = "After starting, wait until this Luau expression is true on the server, or on the client when it reads PlayerGui or LocalPlayer or is written in paths (Shop.Window, 'Shop.Title.Text~=\"\"')",
         long,
@@ -3056,6 +3065,8 @@ pub(super) struct TestPlayArgs {
     pub(super) block_http: bool,
     #[arg(help = NET_HELP, long, value_name = "PRESET")]
     pub(super) net: Option<Preset>,
+    #[arg(help = PF_HELP, long, value_name = "DEVICE|4x", value_parser = crate::studio::automation::network::slower_argument)]
+    pub(super) pf: Option<f64>,
     #[arg(
         help = "Stand the first player at this instance path or x,y,z before --until",
         long,
@@ -3166,6 +3177,7 @@ impl TestPlayArgs {
             trial: None,
             block_http: self.block_http,
             net: self.net,
+            pf: self.pf,
             until: self.until,
             client_until: self.client_until,
             until_console: self.until_console,
