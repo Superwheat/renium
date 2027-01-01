@@ -2779,6 +2779,9 @@ impl<'a> StagedPlaces<'a> {
             let mut staged = target.join(owner_target);
             let segments = path_segments(relative);
             let nested = (self.seen).project_along(&self.loaded, &owner, &segments)?;
+            // A script beside a project can have its name, and can be gone.
+            let is_in = |folder: &Path| source.starts_with(absolute_path(folder));
+            let nested = nested.filter(|(nested, _)| nested.path.parent().is_some_and(is_in));
             if let Some((nested, depth)) = nested {
                 if depth > 0 {
                     staged.extend(relative.components().take(depth - 1));
@@ -7087,7 +7090,8 @@ mod tests {
         fs::create_dir_all(source.join("Other"))?;
         fs::write(source.join("Other/init.server.luau"), "return 3")?;
         alone.extend(rows()?);
-        (alone.sort(), both.sort());
+        alone.sort();
+        both.sort();
         assert_eq!(both, alone);
         fs::remove_dir_all(root)?;
         Ok(())
@@ -7309,6 +7313,63 @@ mod tests {
                 }
             }
             fs::remove_dir_all(root)?;
+        }
+        Ok(())
+    }
+
+    /// A script beside a project of its name whose file went since is still there in
+    /// Studio as that file, and no copy of the project.
+    #[test]
+    fn a_script_beside_a_project_goes_with_its_file() -> Result<()> {
+        use crate::snapshot::export::SyncedFiles;
+        use crate::system::{files::sha256_hex, path_map::PathMap};
+        for (source, script) in [("main.luau", "T/main.luau"), ("lib", "T/lib/init.luau")] {
+            for twin in ["T.luau", "T.server.luau"] {
+                let root = crate::tests::support::temp_dir("script-beside-project");
+                let shared = root.join("src/shared");
+                let project = format!(r#"{{ "name": "T", "tree": {{ "$path": "{source}" }} }}"#);
+                let files = [
+                    (twin, "return 1"),
+                    ("T/default.project.json", &project),
+                    (script, "return 2"),
+                ];
+                fs::create_dir_all(shared.join("T/lib"))?;
+                fs::write(
+                    root.join("default.project.json"),
+                    r#"{ "name": "x", "tree": { "$className": "DataModel", "ReplicatedStorage": { "Shared": { "$path": "src/shared" } } } }"#,
+                )?;
+                let mut hashes = PathMap::new();
+                for (file, text) in files {
+                    fs::write(shared.join(file), text)?;
+                    let path = Path::new("src/shared").join(file);
+                    hashes.insert(path, sha256_hex(text.as_bytes()));
+                }
+                let loaded = load_project(None, Some(&root))?;
+                let studio = stage_project(&loaded)?;
+                fs::remove_file(shared.join(twin))?;
+                let stage = stage_project(&loaded)?.dated();
+                let [from, to] =
+                    [&studio, &stage].map(|stage| stage.root().join("ReplicatedStorage"));
+                fs::remove_dir_all(&to)?;
+                projection::copy_directory_tree(&from, &to)?;
+                let last = SyncedFiles {
+                    path: root.join(".renium/last"),
+                    hashes: Arc::new(hashes),
+                    ..Default::default()
+                };
+                let unheld = syncback_project_projection(
+                    &loaded,
+                    &stage,
+                    Some(&last),
+                    &mut Default::default(),
+                )?;
+                assert!(unheld.is_empty(), "{source} {twin}");
+                for (file, text) in files {
+                    let held = fs::read_to_string(shared.join(file)).ok();
+                    assert_eq!(held.as_deref(), Some(text), "{source} {twin} {file}");
+                }
+                fs::remove_dir_all(root)?;
+            }
         }
         Ok(())
     }

@@ -4,6 +4,7 @@
 
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -187,6 +188,14 @@ fn extensions(naming: &ProjectScriptNaming) -> &'static [&'static str] {
         ScriptExtensionPolicy::Luau => &["luau"],
         ScriptExtensionPolicy::Preserve => &["luau", "lua"],
     }
+}
+
+/// The files that a script beside `folder` with its name may have.
+pub(crate) fn scripts_named(naming: &ProjectScriptNaming, folder: &Path) -> Vec<PathBuf> {
+    let stem = folder.file_name().and_then(OsStr::to_str);
+    let files = script_files(naming, stem.unwrap_or_default()).into_iter();
+    let alone = files.filter(|(_, standing)| standing.form == Form::Alone);
+    alone.map(|(file, _)| folder.with_file_name(file)).collect()
 }
 
 /// The files a script called `stem` may have, from the folder it is in, each

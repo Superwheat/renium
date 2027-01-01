@@ -5152,7 +5152,27 @@ fn live_sync_sends_that_a_folder_with_scripts_is_gone() -> Result<()> {
 #[test]
 fn live_sync_takes_away_the_instances_of_deleted_files_of_one_name() -> Result<()> {
     type Case<'a> = (&'a [&'a str], &'a [&'a str], &'a [&'a str]);
-    let cases: [Case; 3] = [
+    let cases: [Case; 7] = [
+        (
+            &["T.luau", "T/default.project.json", "T/main.luau"],
+            &["T.luau"],
+            &["T ModuleScript"],
+        ),
+        (
+            &["T.server.luau", "T/default.project.json", "T/main.luau"],
+            &["T.server.luau"],
+            &["T Script"],
+        ),
+        (
+            &["T.luau", "T/default.project.json", "T/lib/init.luau"],
+            &["T.luau"],
+            &["T ModuleScript"],
+        ),
+        (
+            &["T.server.luau", "T/default.project.json", "T/lib/init.luau"],
+            &["T.server.luau"],
+            &["T Script"],
+        ),
         (
             &["T.client.luau", "T/init.luau"],
             &["T.client.luau", "T"],
@@ -5196,9 +5216,16 @@ fn live_sync_takes_away_the_instances_of_deleted_files_of_one_name() -> Result<(
                 ),
             )?;
             for file in files.iter().chain([&"A.luau"]) {
+                let text = match *file {
+                    "T/default.project.json" if files.contains(&"T/main.luau") => {
+                        r#"{ "name": "T", "tree": { "$path": "main.luau" } }"#
+                    }
+                    "T/default.project.json" => r#"{ "name": "T", "tree": { "$path": "lib" } }"#,
+                    _ => "return 1",
+                };
                 let file = root.join(source).join(file);
                 fs::create_dir_all(file.parent().unwrap())?;
-                fs::write(file, "return 1")?;
+                fs::write(file, text)?;
             }
             // The store has the instances as the push of these files left it.
             let services = ["ReplicatedStorage".to_string()];

@@ -25,7 +25,7 @@ use crate::editor::paths::{
     source_context, take_in_folders,
 };
 use crate::editor::sync::is_lua_source_class;
-use crate::editor::twins::{Disk, Named, Sibling, init_files, name_children};
+use crate::editor::twins::{Disk, Named, Sibling, init_files, name_children, scripts_named};
 use crate::settings::bytecode::{
     SettingsBytecode, SettingsBytecodeInstance, decode_settings_bytecode, encode_settings_bytecode,
     reindex_reference_indices, reindex_store_reference_indices, visit_reference_objects_mut,
@@ -571,9 +571,10 @@ impl StagedServices {
 /// The copies Studio has beside an instance that a file or folder of the
 /// project `makes`, which nothing but a name of its own tells from it. Each is
 /// told, and stays in Studio alone until it has one. Beside a file that is
-/// `apart` from others of its name, scripts and folders have their own.
+/// `apart` from others of its name, scripts and folders have their own, and the
+/// script of a file beside a project that went since the `last_sync` is no copy.
 fn copies_beside<'a>(
-    loaded: &LoadedProject,
+    (loaded, last_sync): (&LoadedProject, Option<&SyncedFiles>),
     makes: impl Iterator<Item = (Vec<String>, &'a Path, bool)>,
     made: &Lookups<'_>,
     studio: &Studio<'_>,
@@ -581,6 +582,16 @@ fn copies_beside<'a>(
 ) -> Vec<ProjectTarget> {
     let mut seen = HashSet::new();
     let mut copies = Vec::new();
+    let naming = project_script_naming(&loaded.project);
+    let gone_beside = |source: &Path| {
+        let folder = files_of(source);
+        let is_gone = |file: &PathBuf| {
+            let held = file.strip_prefix(&loaded.root).unwrap_or(file);
+            last_sync.is_some_and(|last| last.hashes.contains_key(held)) && !file.exists()
+        };
+        let files = scripts_named(&naming, folder);
+        files.into_iter().filter(is_gone).count()
+    };
     for (whole, source, apart) in makes {
         let (Some(made), Some(held)) = (
             made.get(whole[0].as_str()),
@@ -594,7 +605,10 @@ fn copies_beside<'a>(
                 .class_at(target)
                 .filter(|_| apart && depth == whole.len());
             let (alike, own) = (held.alike(target, class), made.alike(target, class));
-            let (count, own) = (alike.len(), own.len().max(1));
+            let (count, mut own) = (alike.len(), own.len().max(1));
+            if count > own && depth == whole.len() && is_nested_project_path(source) {
+                own += gone_beside(source);
+            }
             if count <= own || !seen.insert(target.to_vec()) {
                 continue;
             }
@@ -1703,7 +1717,7 @@ fn plan_composed_services(
     .chain((made.stage.transforms()).map(|made| (made.target.clone(), &*made.source, apart)))
     .chain(adapters.map(|adapter| (adapter.target.segments(), &*adapter.source, false)));
     let places = lookups(&made.services);
-    let mut outside = copies_beside(loaded, makes, &places, &studio, plan);
+    let mut outside = copies_beside((loaded, last_sync), makes, &places, &studio, plan);
     let composed = (&made.services, &places, last_sync);
     let elsewhere = settle_owners(loaded, &mut owners, composed, &mut studio, plan)?;
     if !matches!(unkept, UnkeptValues::Replaced) {
