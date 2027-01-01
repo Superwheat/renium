@@ -1231,6 +1231,52 @@ do
 end
 
 do
+	-- The time of day of the service itself, which has a watcher of its own.
+	local lighting = { "Lighting" }
+	local w = world({ fakes = lighting, names = { "TimeOfDay", "ClockTime" }, dataType = "Float32" })
+	local held, changed = w.roots.Lighting, signal()
+	held.Changed, held.TimeOfDay, held.ClockTime = changed, "14:00:00", 14
+	w.roots.Lighting = setmetatable({}, {
+		__index = held,
+		__newindex = function(_, key, value)
+			held.ClockTime = if key == "TimeOfDay" then tonumber(string.sub(value, 1, 2)) else value
+			held.TimeOfDay = string.format("%02d:00:00", held.ClockTime)
+			changed.fire("ClockTime")
+			changed.fire("TimeOfDay")
+		end,
+	})
+	local tracker = track(w, { Lighting = true }, EDITING)
+	relayed(w, tracker, "service-time", lighting, LAZY_RELAY, { "lazyTracking" })
+	local api = editorSync(w, {
+		allowedServices = { Lighting = true },
+		setBulkExpectedProperties = tracker.setBulkExpectedProperties,
+		setBulkPropertySignalPaused = tracker.setBulkPropertySignalPaused,
+		hasBulkSideEffectObserved = tracker.hasBulkSideEffectObserved,
+		isItemChangedActive = tracker.isItemChangedActive,
+		noteWriting = tracker.noteWriting,
+	})
+	local before = tracker.serviceGeneration("Lighting")
+	local call = transaction(api, "tx-service-time", lighting)
+	local later, defer = {}, w.env.task.defer
+	w.env.task.defer = function(fn)
+		table.insert(later, fn)
+	end
+	local result = bulk(call, tree({}, {}), { column("TimeOfDay", "indexed", { 0 }, "03:00:00") }, { service = "Lighting" })
+	w.env.task.defer = defer
+	for _, fn in later do
+		fn()
+	end
+	assert(result.ok and held.ClockTime == 3, `{result.ok}, {held.ClockTime}`)
+	assert(result.sideEffectObserved ~= true, "the other name of the time on Lighting is no side effect")
+	assert(tracker.serviceGeneration("Lighting") == before, "the other name of the time a push writes on Lighting is no edit in Studio")
+	call("commitTransaction")
+	before = tracker.serviceGeneration("Lighting")
+	w.roots.Lighting.ClockTime = 5
+	assert(tracker.serviceGeneration("Lighting") > before, "an edit of Lighting's time after the push still counts")
+	tracker.stop()
+end
+
+do
 	local both = { "Workspace", "ReplicatedStorage" }
 	local function harness()
 		local clock = 100

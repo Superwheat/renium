@@ -5460,12 +5460,14 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		local connections: { RBXScriptConnection } = {
 			service.Changed:Connect(function(propertyName: string)
 				local property = tostring(propertyName)
+				local besides = state.written[service]
+				local isBeside = besides ~= nil and besides[property] == true
 				if bulkExpectedProperties ~= nil then
 					if activeBulkWrite ~= nil and activeBulkWrite[1] == service then
 						if activeBulkWrite[2] == property then
 							updateExpectedPropertyCache(service, property, activeBulkWrite[3])
 							return
-						elseif not shouldIgnoreRootProperty(service, serviceName, property) then
+						elseif not isBeside and not shouldIgnoreRootProperty(service, serviceName, property) then
 							bulkSideEffectObserved = true
 						end
 					end
@@ -5495,6 +5497,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 							nil
 						)
 					then
+						return
+					end
+					if isBeside then
 						return
 					end
 					if
