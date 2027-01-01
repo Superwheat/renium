@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::{LazyCell, OnceCell};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -558,6 +559,29 @@ impl StagedServices {
         Ok(sources.get_or_init(|| read))
     }
 
+    /// Takes what the filters of the project leave in Studio as the files
+    /// `made` it.
+    fn leave_filtered(&mut self, loaded: &LoadedProject, made: &Self) -> Result<()> {
+        if loaded.project.filters.is_empty() {
+            return Ok(());
+        }
+        for service in self.documents.keys().cloned().collect::<Vec<_>>() {
+            self.sources(&service)?;
+            let document = self.documents.get_mut(&service);
+            let target = std::slice::from_ref(&service);
+            let baseline = made.documents.get(&service);
+            let left = document
+                .map(|document| apply_reverse_filters(loaded, target, document, baseline))
+                .transpose()?
+                .unwrap_or_default();
+            let sources = self.sources.get_mut(&service).and_then(OnceCell::get_mut);
+            if let Some(sources) = sources.filter(|_| !left.is_empty()) {
+                leave_sources(sources, &left, made.sources(&service)?);
+            }
+        }
+        Ok(())
+    }
+
     /// What the service holds at `target`, with the text of its scripts.
     pub(super) fn held(&self, target: &[String]) -> Result<ProjectedPart<'_>> {
         let service = &target[0];
@@ -565,6 +589,20 @@ impl StagedServices {
             .with_context(|| format!("Missing projected service {service}"))?;
         let extracted = extract_projection_document(document, target, &[], None)?;
         Ok((extracted, self.sources(service)?))
+    }
+}
+
+/// Gives the scripts `left` in Studio the text that the files have.
+fn leave_sources(
+    sources: &mut HashMap<String, ReverseSource>,
+    left: &[String],
+    files: &HashMap<String, ReverseSource>,
+) {
+    for id in left {
+        match files.get(id) {
+            Some(source) => sources.insert(id.clone(), source.clone()),
+            None => sources.remove(id),
+        };
     }
 }
 
@@ -1717,6 +1755,7 @@ fn plan_composed_services(
     owners.sort_by_key(|owner| owner.target.len());
     let mut changed = StagedServices::of(stage.root(), documents);
     tell_projects_apart((loaded, last_sync), &made, &owners, &mut changed)?;
+    changed.leave_filtered(loaded, &made.services)?;
     let mut studio = Studio::of(&changed);
     let apart = loaded.shares_with_rojo();
     let adapters =
@@ -2074,12 +2113,16 @@ fn syncback_nested_owner(
             allowed.as_ref(),
         )
     })?;
-    apply_reverse_filters(&filtered, &root_target, &mut output, Some(&baseline_output))?;
+    let left = apply_reverse_filters(&filtered, &root_target, &mut output, Some(&baseline_output))?;
+    let mut own = Cow::Borrowed(sources);
+    if !left.is_empty() {
+        leave_sources(own.to_mut(), &left, baseline_sources);
+    }
     let place = ProjectPlace::of_source(nested.root.join(&nested.project.source_root));
     let studio = output.clone();
     restore_project_owned_fields(fields, &[], &place, &mut output)?;
     let sides = Some((studio, baseline_output));
-    plan_reverse_owner(&nested, &place, &output, sides, sources, plan)?;
+    plan_reverse_owner(&nested, &place, &output, sides, &own, plan)?;
     let mut overlay_provenance = HashMap::new();
     for owner in owners
         .iter()
@@ -2132,12 +2175,15 @@ fn syncback_nested_owner(
         let owner_baseline = with_project_target(&target, |target| {
             extract_projection_document(baseline_document, target, &exclusions, allowed.as_ref())
         })?;
-        apply_reverse_filters(
+        let left = apply_reverse_filters(
             &filtered,
             &target.segments(),
             &mut owner_output,
             Some(&owner_baseline),
         )?;
+        if !left.is_empty() {
+            leave_sources(own.to_mut(), &left, baseline_sources);
+        }
         if owner.ownership == MountOwnership::Overlay {
             owner_output.instances[0] = overlay_provenance
                 .get(&reverse_owner_key(&owner))
@@ -2154,14 +2200,14 @@ fn syncback_nested_owner(
                 &place.folder,
                 &owner_output,
                 &owner_baseline,
-                sources,
+                &own,
                 baseline_sources,
                 &fields_below(fields, &owner.target),
                 plan,
             )?;
         } else {
             let sides = Some((studio, owner_baseline));
-            plan_reverse_owner(&nested, &place, &owner_output, sides, sources, plan)?;
+            plan_reverse_owner(&nested, &place, &owner_output, sides, &own, plan)?;
         }
     }
     if nested
@@ -2826,15 +2872,19 @@ fn restore_removed_reference_fields(
     Ok(())
 }
 
+/// Takes the instances and values of `document` that the filters of the
+/// project leave in Studio as the `baseline` has them, and gives the ids of
+/// those whose scripts go by it too.
 fn apply_reverse_filters(
     loaded: &LoadedProject,
     target: &[String],
     document: &mut SettingsBytecode,
     baseline: Option<&SettingsBytecode>,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     if loaded.project.filters.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
+    let mut left = Vec::new();
     let baseline_by_id = baseline
         .map(|baseline| {
             let paths = projection_instance_paths(baseline);
@@ -2888,6 +2938,17 @@ fn apply_reverse_filters(
             baseline_candidate.as_ref(),
             FilterScope::Instance,
         )?;
+        let with_source = allowed[index]
+            && filter_allows_candidate_pair(
+                &loaded.project.filters,
+                FilterDirection::StudioToFiles,
+                &candidate,
+                baseline_candidate.as_ref(),
+                FilterScope::Property("Source"),
+            )?;
+        if !with_source && baseline_candidate.is_some() {
+            left.push(instance.settings_id.clone());
+        }
         if allowed[index] {
             let baseline_instance = baseline_by_id
                 .get(&instance.settings_id)
@@ -2910,6 +2971,7 @@ fn apply_reverse_filters(
             )?;
         }
     }
+    let held = document.instances.len();
     restore_filtered_baseline_deletions(
         &loaded.project.filters,
         document,
@@ -2918,6 +2980,8 @@ fn apply_reverse_filters(
         &mut parent_ids,
         &mut allowed,
     )?;
+    let restored = document.instances[held..].iter();
+    left.extend(restored.map(|instance| instance.settings_id.clone()));
     let mut keep = allowed.clone();
     let indices_by_id = document
         .instances
@@ -3024,7 +3088,7 @@ fn apply_reverse_filters(
         reindex_reference_indices(&mut instance.attributes, &indices_by_id);
     }
     document.instances = instances;
-    Ok(())
+    Ok(left)
 }
 
 pub(super) fn stabilize_reference_indices(

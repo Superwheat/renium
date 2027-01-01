@@ -7,6 +7,9 @@
 - **Film of a moment in which Studio stood still:** it is as long as what it shows. The pictures drawn right after it were spread out, so the film could come out a second too long.
 - **Reference to a script whose `init.luau` is deleted while its folder stays:** when the folder holds a new script, `rbx ps` and `rbx lon` keep the reference on the folder. They emptied it in the files and in Studio without a word.
 - **Model file with properties in a nested Rojo project:** a `$path` to a `.rbxm` or `.rbxmx` file beside `$properties` or `$attributes` made an empty folder of that name too, and a reference inside the model failed `rbx build` and `rbx wally` ("Reference selectors do not identify the same instance"). It is one instance now, as in Rojo.
+- **New instances with a value that Studio clamps** (such as a new part 5,000 studs long): the push that brings them names the value, as a push of an edit does. It said nothing, and the next push or Live Sync start took it for a change of Studio and stopped with a conflict.
+- **"Open scripts externally" after no editor opened a script:** the script goes to the editor again once it was closed in Studio, also when no other script was open there.
+- **Pull filters in model, metadata, script and project files:** what `filters` or a Rojo project's `syncbackRules` leave in Studio no longer goes into a `.model.json`, `.meta.json` or project file, and a script among it keeps its file and text. They held for the stores alone.
 - **Filter with `isA` alone:** `renium.project.jsonc` refused it with "has no matching condition". It matches the class and every class that inherits from it.
 
 ## 0.8.2 - 2027-01-01

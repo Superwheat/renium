@@ -847,7 +847,7 @@ fn full_push_reuses_populated_instances_and_plans_only_the_delta() {
         reset_properties: Vec::new(),
         attributes: Map::from_iter([("Keep".into(), json!(false))]),
         deleted_attributes: vec!["Removed".into()],
-        attributes_complete: false,
+        ..Default::default()
     });
     amend_reconciled_changes(&mut changes, plan).unwrap();
     assert_eq!(changes.instance_changes[0].mode, "deleteInstances");

@@ -1273,6 +1273,7 @@ fn a_push_of_an_instance_sends_what_studio_has_otherwise() -> Result<()> {
             attributes: Map::from_iter([("Kept".into(), json!(1))]),
             deleted_attributes: Vec::new(),
             attributes_complete: true,
+            ..Default::default()
         });
         common_state::leave_held_values(&mut changes, &synced.path, &mut found, whole)?;
         let row = &changes.property_changes[0];
@@ -1486,6 +1487,7 @@ fn an_edited_value_goes_without_the_one_studio_changes_along() -> Result<()> {
             attributes: Map::new(),
             deleted_attributes: Vec::new(),
             attributes_complete: true,
+            ..Default::default()
         });
         common_state::leave_held_values(&mut changes, &synced.path, &mut found, true)?;
         let row = &changes.property_changes[0];

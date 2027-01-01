@@ -960,12 +960,15 @@ function BridgePluginRuntime.start(context)
 		return true
 	end
 
-	local function openExternally(opened: Instance)
+	local function openExternally(opened: Instance?)
 		local documents = requireChildModule("BridgeScriptDocuments")
 		for script in pairs(staysOpen) do
 			if not documents.isOpen(script) then
 				staysOpen[script] = nil
 			end
+		end
+		if opened == nil then
+			return
 		end
 		for _, script in pairs(closesOnceOpened) do
 			if script == opened then
@@ -1166,8 +1169,7 @@ function BridgePluginRuntime.start(context)
 			local liveSync = editorSyncStats.liveSync
 			-- Renium opens the scripts again that a sync of its own replaced.
 			if
-				opened == nil
-				or closingScripts > 0
+				closingScripts > 0
 				or not Config.getBridgeSettings().openScriptsExternally
 				or type(liveSync) ~= "table"
 				or liveSync.running ~= true

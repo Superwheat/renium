@@ -1881,6 +1881,7 @@ struct ProjectionFieldOwner {
     tags: bool,
 }
 
+#[derive(Clone)]
 struct ReverseSource {
     text: String,
     extension: String,
@@ -7901,6 +7902,173 @@ mod tests {
         .unwrap();
         let loaded = load_project(Some(&root), None).unwrap();
         validation::validate_project(&loaded).unwrap();
+    }
+
+    /// What `syncbackRules` name stays out of a pull, and goes to Studio.
+    #[test]
+    fn a_rojo_project_says_what_a_pull_leaves_alone() -> Result<()> {
+        let root = crate::tests::support::temp_dir("syncback-rules");
+        let project = json!({
+            "name": "a",
+            "tree": {"$className": "DataModel"},
+            "syncbackRules": {
+                "ignoreTrees": ["Workspace/Made [1]"],
+                "ignoreProperties": {"BasePart": ["Color"]},
+            },
+        });
+        fs::write(root.join("default.project.json"), project.to_string())?;
+        let rules = load_project(Some(&root), None)?.project.filters;
+        let (tags, names) = (BTreeSet::new(), BTreeSet::new());
+        let goes = |path: &str, class: &str, property: Option<&str>, direction| {
+            let candidate = FilterCandidate {
+                id: "editor:1",
+                path,
+                name: path.rsplit('/').next().unwrap(),
+                class,
+                tags: &tags,
+                attributes: &names,
+                properties: &names,
+            };
+            let scope = property.map_or(FilterScope::Instance, FilterScope::Property);
+            filter_allows_scope(&rules, direction, &candidate, scope)
+        };
+        for (path, class, property, pulled) in [
+            ("Workspace/Made [1]", "Folder", None, false),
+            ("Workspace/Made [1]/In/Deep", "Part", None, false),
+            ("Workspace/Made 1", "Folder", None, true),
+            ("Workspace/Wall", "MeshPart", Some("Color"), false),
+            ("Workspace/Wall", "MeshPart", Some("Size"), true),
+            ("Workspace/Wall", "MeshPart", None, true),
+            ("Workspace/Lamp", "PointLight", Some("Color"), true),
+        ] {
+            let to_files = goes(path, class, property, FilterDirection::StudioToFiles)?;
+            assert_eq!(to_files, pulled, "{path} {class} {property:?}");
+            assert!(goes(path, class, property, FilterDirection::FilesToStudio)?);
+        }
+        Ok(())
+    }
+
+    /// What a filter keeps in Studio stays out of every file that says values:
+    /// model, metadata and project files, and the stores.
+    #[test]
+    fn a_pull_filter_holds_for_files_beside_the_stores() -> Result<()> {
+        use crate::tests::support::temp_dir;
+        let root = temp_dir("filters-beside-stores");
+        fs::create_dir_all(root.join("kit"))?;
+        let project = json!({
+            "name": "a",
+            "tree": {
+                "$className": "DataModel",
+                "ReplicatedStorage": {"Kit": {"$path": "kit"}},
+                "Workspace": {"Pad": {
+                    "$className": "Part",
+                    "$properties": {"Transparency": 0.5, "Reflectance": 0.25},
+                }},
+            },
+            "syncbackRules": {
+                "ignoreTrees": [
+                    "ReplicatedStorage/Kit/Lamp/Scratch",
+                    "ReplicatedStorage/Kit/Kept",
+                    "ReplicatedStorage/Kit/Own",
+                ],
+                "ignoreProperties": {
+                    "Light": ["Color", "Range"],
+                    "BasePart": ["Transparency"],
+                    "ModuleScript": ["Tags"],
+                },
+            },
+        });
+        for (file, text) in [
+            ("default.project.json", project.to_string()),
+            (
+                "kit/Lamp.model.json",
+                r#"{"ClassName":"PointLight","Properties":{"Brightness":3,"Range":5}}"#.into(),
+            ),
+            ("kit/Tool.luau", "return 1".into()),
+            ("kit/Kept.luau", "return 2".into()),
+            ("kit/Own.luau", "return 3".into()),
+            (
+                "kit/Tool.meta.json",
+                r#"{"properties":{"Tags":["Sharp"]},"attributes":{"Level":1}}"#.into(),
+            ),
+        ] {
+            fs::write(root.join(file), text)?;
+        }
+        let loaded = load_project(None, Some(&root))?;
+        let stage = stage_project(&loaded)?.dated();
+        let change = |service: &str, change: &dyn Fn(&mut SettingsBytecode)| -> Result<()> {
+            let staged = service_settings_path(&stage.root().join(service));
+            let mut document = SettingsBytecode::read_file(&staged)?;
+            change(&mut document);
+            document.write_file(&staged)
+        };
+        change("ReplicatedStorage", &|document| {
+            let lamp = (document.instances.iter()).position(|row| row.name == "Lamp");
+            let scratch =
+                crate::tests::support::settings_instance("new", "Scratch", "Folder", lamp);
+            for row in &mut document.instances {
+                let (values, attributes) = match row.name.as_str() {
+                    "Lamp" => (
+                        json!({"Brightness": 7, "Range": 9, "Color": [1, 0, 0]}),
+                        json!({}),
+                    ),
+                    "Tool" => (json!({"Tags": ["Blunt"]}), json!({"Level": 2})),
+                    _ => continue,
+                };
+                (row.properties).extend(values.as_object().unwrap().clone());
+                (row.attributes).extend(attributes.as_object().unwrap().clone());
+            }
+            document.instances.push(scratch);
+            let kept = (document.instances.iter()).position(|row| row.name == "Kept");
+            assert_eq!(kept.unwrap(), 2);
+            document.instances.remove(2);
+            for row in &mut document.instances {
+                row.parent_index = row
+                    .parent_index
+                    .map(|parent| parent - usize::from(parent > 2));
+            }
+        })?;
+        let staged = stage.root().join("ReplicatedStorage/Kit");
+        fs::remove_file(staged.join("Kept.luau"))?;
+        for script in ["Own", "Tool"] {
+            fs::write(
+                staged.join(script).with_extension("luau"),
+                "return 'of Studio'",
+            )?;
+        }
+        change("Workspace", &|document| {
+            let pad = document.instances.iter_mut().find(|row| row.name == "Pad");
+            let values = json!({"Transparency": 0.75, "Reflectance": 0.75});
+            (pad.unwrap().properties).extend(values.as_object().unwrap().clone());
+        })?;
+        syncback_project_projection(&loaded, &stage, None, &mut Default::default())?;
+
+        let read = |file: &str| read_jsonc(&root.join(file));
+        let lamp = json!({"ClassName": "PointLight", "Properties": {"Brightness": 7, "Range": 5}});
+        assert_eq!(read("kit/Lamp.model.json")?, lamp);
+        let tool = json!({"properties": {"Tags": ["Sharp"]}, "attributes": {"Level": 2}});
+        assert_eq!(read("kit/Tool.meta.json")?, tool);
+        for (script, text) in [
+            ("Kept", "return 2"),
+            ("Own", "return 3"),
+            ("Tool", "return 'of Studio'"),
+        ] {
+            let file = root.join("kit").join(script).with_extension("luau");
+            assert_eq!(
+                fs::read_to_string(file).ok().as_deref(),
+                Some(text),
+                "{script}"
+            );
+        }
+        let pad = &read("default.project.json")?["tree"]["Workspace"]["Pad"]["$properties"];
+        assert_eq!(*pad, json!({"Transparency": 0.5, "Reflectance": 0.75}));
+        for store in crate::project::storage::store_files(&root)? {
+            for row in SettingsBytecode::read_file(&store)?.instances {
+                assert_ne!(row.name, "Scratch");
+                assert!(!row.properties.contains_key("Color"), "{}", store.display());
+            }
+        }
+        Ok(())
     }
 
     /// Each kind of project file can say which published places it is for, and
