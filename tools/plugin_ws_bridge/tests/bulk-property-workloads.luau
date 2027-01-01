@@ -886,6 +886,7 @@ do
 	})
 	assert(result.ok == true and result.verified == 5 and result.propertyUpdated == 5, "all 5 edits (half turn, byte color, sub-1e-4 float color, sub-1e-4 size, sub-1e-4 rotation) must be written & verified")
 	assert(result.exactRetained == false, "byte-truncated BasePart.Color=0.5 must mark exactRetained=false")
+	assert(math.round(ws.children[1].Color.R * 255) == 128, "Studio would cut 0.5 down to 127; the files and a saved place mean 128")
 	call("commitTransaction")
 end
 

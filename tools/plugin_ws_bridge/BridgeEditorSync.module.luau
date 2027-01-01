@@ -1777,19 +1777,18 @@ local function sortedIdList(text: string): string
 	return table.concat(ids, ",")
 end
 
-local function colorBytesEqual(a: Color3, b: Color3): boolean
-	local function channelMatches(actual: number, expected: number): boolean
-		local actualByte = math.round(math.clamp(actual, 0, 1) * 255)
-		local scaled = math.clamp(expected, 0, 1) * 255
-		local nearest = math.round(scaled)
-		if math.abs(scaled - nearest) <= 1e-3 then
-			return actualByte == nearest
-		end
-		return actualByte == math.floor(scaled) or actualByte == nearest
-	end
-	return channelMatches(a.R, b.R)
-		and channelMatches(a.G, b.G)
-		and channelMatches(a.B, b.B)
+-- The whole bytes that the files and a saved place mean by a part's color, whose
+-- product is a Float32 too: 0.7 is 179 and not 178. Studio itself cuts down.
+local function nearestBytes(color: Color3): Vector3
+	local bytes = Vector3.new(color.R, color.G, color.B) * 255
+	return Vector3.new(
+		math.round(math.clamp(bytes.X, 0, 255)), math.round(math.clamp(bytes.Y, 0, 255)), math.round(math.clamp(bytes.Z, 0, 255))
+	)
+end
+
+local function inBytes(color: Color3): Color3
+	local bytes = nearestBytes(color)
+	return Color3.fromRGB(bytes.X, bytes.Y, bytes.Z)
 end
 
 local function propertyValuesEqual(instance: Instance, name: string, current: any, expected: any): boolean
@@ -1798,7 +1797,7 @@ local function propertyValuesEqual(instance: Instance, name: string, current: an
 		and instance:IsA("BasePart")
 		and typeof(current) == "Color3"
 		and typeof(expected) == "Color3"
-		and colorBytesEqual(current, expected)
+		and nearestBytes(current) == nearestBytes(expected)
 	then
 		return true
 	end
@@ -2208,6 +2207,9 @@ local function resolveEntryInstance(
 end
 
 local function writeProperty(instance: Instance, propertyName: string, value: any): (boolean, any)
+	if propertyName == "Color" and typeof(value) == "Color3" and instance:IsA("BasePart") then
+		value = inBytes(value)
+	end
 	if instance == Workspace and propertyName == "CollisionGroupData" then
 		return pcall(BridgeCollisionGroups.write, value)
 	end
@@ -2425,6 +2427,8 @@ local function setColumnValue(instance: any, propName: string, value: any, follo
 		if not ok then
 			error(err, 0)
 		end
+	elseif propName == "Color" and typeof(value) == "Color3" and instance:IsA("BasePart") then
+		instance.Color = inBytes(value)
 	else
 		instance[propName] = value
 	end
