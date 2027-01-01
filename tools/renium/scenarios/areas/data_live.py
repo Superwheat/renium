@@ -21,7 +21,6 @@ WORKSPACE = "instances/Workspace.renium"
 RS_STORE = "instances/ReplicatedStorage.renium"
 SIGN = ("-s", "Workspace", "-p", '["Props","Sign"]')
 CRATE_2 = ("-s", "Workspace", "-c", "Part", "-p", '["Props","Crate"]', "-o", "[1,2]")
-STREAMING_MIN_RADII = (64, 128)
 
 
 def _live(ctx: Context):
@@ -127,19 +126,18 @@ def prop_refuses_game_settings_fields(ctx: Context):
     ctx.expect(ctx.luau("return game.Players.MaxPlayers") == before, "Studio unchanged")
 
 
-def _saved_field_value(ctx: Context) -> tuple[int, str]:
-    """Workspace.StreamingMinRadius is not writable from plugin Luau; the pulled store reads it."""
+def _saved_field_value(ctx: Context) -> tuple[bool, str]:
+    """Workspace.TouchesUseCollisionGroups is not writable from plugin Luau; the pulled store reads it."""
     current = _pulled_saved_field(ctx)
-    wanted = next(radius for radius in STREAMING_MIN_RADII if radius != current)
-    return current, json.dumps(wanted)
+    return current, json.dumps(not current)
 
 
-def _pulled_saved_field(ctx: Context) -> int:
+def _pulled_saved_field(ctx: Context) -> bool:
     ctx.rbx("pl", timeout=180)
-    return ctx.rbx("bg", "Workspace", "Workspace", "StreamingMinRadius", timeout=60).json
+    return ctx.rbx("bg", "Workspace", "Workspace", "TouchesUseCollisionGroups", timeout=60).json
 
 
-SAVED_FIELD = ("-s", "Workspace", "-c", "Workspace", "-p", '["Workspace"]', "-n", "StreamingMinRadius")
+SAVED_FIELD = ("-s", "Workspace", "-c", "Workspace", "-p", '["Workspace"]', "-n", "TouchesUseCollisionGroups")
 
 
 def protected_field_without_yes(ctx: Context):
@@ -155,7 +153,7 @@ def protected_field_without_yes(ctx: Context):
         ctx.expect("native property writer could not set it" in applied.error and "rbx ps instances/Workspace.renium -u --yes" in applied.error, f"macOS saved-field refusal must name the store push: {applied.json}")
         return
     ctx.expect(applied.get("changed") is True and applied.get("savedFieldsApplied") == 1, f"a protected prop without --yes neither applied nor named the field (D2/D7): {applied.json}")
-    ctx.expect(_pulled_saved_field(ctx) == json.loads(value) != current, "StreamingMinRadius changed in the saved place")
+    ctx.expect(_pulled_saved_field(ctx) == json.loads(value) != current, "TouchesUseCollisionGroups changed in the saved place")
 
 
 def protected_field_with_yes(ctx: Context):
@@ -173,7 +171,7 @@ def protected_field_with_yes(ctx: Context):
         time.sleep(2)
     ctx.guard_binding()
     actual = _pulled_saved_field(ctx)
-    ctx.expect(actual == json.loads(value), f"prop --yes of a protected field changed nothing (D7): StreamingMinRadius {actual} (was {current}); prop answered {applied.json}")
+    ctx.expect(actual == json.loads(value), f"prop --yes of a protected field changed nothing (D7): TouchesUseCollisionGroups {actual} (was {current}); prop answered {applied.json}")
     _documented_fields(ctx, applied, "protected prop --yes")
 
 
@@ -723,13 +721,13 @@ def saved_field_review_at_threshold_zero(ctx: Context):
         current, value = _saved_field_value(ctx)
         held = ctx.rbx("prop", *SAVED_FIELD, "-j", value, ok=False, timeout=120)
         _expect_held(ctx, held, "saved-field prop")
-        ctx.expect(_pulled_saved_field(ctx) == current, "StreamingMinRadius unchanged while the prop is held")
+        ctx.expect(_pulled_saved_field(ctx) == current, "TouchesUseCollisionGroups unchanged while the prop is held")
         applied = ctx.rbx("prop", *SAVED_FIELD, "-j", value, "--yes", ok=None, timeout=180)
         if sys.platform == "darwin" and not applied.ok:
             ctx.expect("native property writer could not set it" in applied.error + json.dumps(applied.json), f"macOS saved-field refusal: {applied.error[:300]}")
             return
         ctx.expect(applied.get("changed") is True and applied.get("savedFieldsApplied") == 1, f"saved-field prop --yes: {applied.json}")
-        ctx.expect(_pulled_saved_field(ctx) == json.loads(value), "StreamingMinRadius written with --yes")
+        ctx.expect(_pulled_saved_field(ctx) == json.loads(value), "TouchesUseCollisionGroups written with --yes")
 
 
 def saved_field_on_duplicate_sibling(ctx: Context):

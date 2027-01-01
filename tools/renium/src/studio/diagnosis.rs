@@ -1343,7 +1343,12 @@ fn diagnose_windows(
     // An engine without a window got its plugin as it was started.
     let plugin = plugin_file().filter(|_| {
         let windowed = |process: &StudioProcess| Kind::of(process.pid) != Kind::Headless;
-        processes.is_empty() || processes.iter().any(windowed)
+        let here = |process: &StudioProcess| !elsewhere.contains(&process.pid);
+        let all_elsewhere = !processes.iter().any(here);
+        processes.is_empty()
+            || processes
+                .iter()
+                .any(|process| windowed(process) && (all_elsewhere || here(process)))
     });
     let open_places = clients
         .iter()
