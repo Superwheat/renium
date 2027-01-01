@@ -1294,7 +1294,8 @@ fn drive_recording(
     let limit = Duration::from_secs_f64(options.max_seconds);
     let mut next_frame = started + interval;
     // A picture comes a little early or late; shown at even times, it moves
-    // evenly.
+    // evenly. Of those that come at once after a pause, the film has as many
+    // as it has time for.
     let shown = |step: u64| Duration::from_secs_f64(step as f64 / options.fps);
     let mut last_step = 0;
     let mut frames = 1usize;
@@ -1338,8 +1339,12 @@ fn drive_recording(
         if ended.is_some_and(|ended| at > ended) {
             break;
         }
+        let step = (at.as_secs_f64() * options.fps).round() as u64;
+        if step < last_step {
+            continue;
+        }
+        let step = step.max(last_step + 1);
         resized_frames += usize::from(picture.size() != size);
-        let step = ((at.as_secs_f64() * options.fps).round() as u64).max(last_step + 1);
         let encode_started = Instant::now();
         let planes = picture.planes(size, &mut room);
         video.add(planes, shown(step))?;
@@ -2903,6 +2908,39 @@ mod tests {
             );
             Box::new(self.inner).end()
         }
+    }
+
+    #[test]
+    fn a_burst_of_pictures_makes_the_film_no_longer() -> Result<()> {
+        let root = std::env::temp_dir().join(automation_token("recording-burst"));
+        fs::create_dir_all(&root)?;
+        let output = root.join("burst.mp4");
+        let temp = temp_path_for(&output);
+        let options = RecordingOptions {
+            fps: 20.0,
+            max_seconds: 1.0,
+            filmed: true,
+            ..options(&output)
+        };
+        let frame = |k: u32| picture(64, 32, |x, _| [(k * 8) as u8, x as u8, 120, 255]);
+        let started = Instant::now() - Duration::from_millis(900);
+        let (ready, _ready) = mpsc::sync_channel(1);
+        let mut n = 0u32;
+        let film = drive_recording(
+            written(&options, &temp, false).map(Box::new)?,
+            (None, None, None),
+            |_| {
+                n += 1;
+                thread::sleep(Duration::from_millis(1));
+                let at = started + Duration::from_millis(500) + Duration::from_millis(3) * n;
+                Ok((n <= 30).then(|| (frame(n), at)))
+            },
+            (frame(0), started),
+            &options,
+            (&Stop::new(), ready, &temp),
+        )?;
+        assert_eq!((film.duration_ms, film.frames), (1000, 5));
+        Ok(())
     }
 
     #[test]
