@@ -428,6 +428,11 @@ enum HeldStart {
 }
 
 impl HeldStart {
+    /// Whether Studio is read for it, where it moved or whole.
+    fn reads_studio(&self) -> bool {
+        matches!(self, Self::NotHeld | Self::Moved { .. })
+    }
+
     /// The files as the start read them, where it did.
     fn files(&self) -> Option<&ProjectSnapshot> {
         if let Self::Unchanged(held) = self {
@@ -1304,6 +1309,51 @@ fn prove_start(
     Ok(super::types::told_proof(&state).filter(|_| is_kept && stands(&state)))
 }
 
+/// Studio's proof from a start and what its switches held back then, with the
+/// files that the start gave Studio after it, as the last sync had them.
+type KnownFromStart = ((Value, HeldAtPull), HeldEntries);
+
+/// What a start that read all of Studio tells the commands after it once it is
+/// through: Studio's proof of then, and what is held back beside the files it
+/// left, which it `merged`. What it `sent` is all that Studio has, and where it
+/// `sends` without that nothing tells what Studio has. Nor does anything where
+/// Studio has something in another order or out of its stores (`is_told`).
+fn left_by_start(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    (record, studio_state): (&PairRecord, &Value),
+    (is_told, sends): (bool, bool),
+    (held_back, sent, [merged, files]): (
+        Option<&HeldAtStart>,
+        Option<&ProjectSnapshot>,
+        [&ProjectSnapshot; 2],
+    ),
+) -> Result<Option<KnownFromStart>> {
+    let (Some(switches), Some(checkpoint), Some(runtime)) = (
+        HeldBack::told(studio_state).filter(|_| is_told),
+        &record.studio_checkpoint,
+        context.runtime_id.as_deref(),
+    ) else {
+        return Ok(None);
+    };
+    let left = match held_back {
+        Some(held) => match sent.or((!sends).then_some(&held.there)) {
+            Some(now) => held.left_there(now, [merged, files])?,
+            None => None,
+        },
+        None => Some(HeldAtPull {
+            switches,
+            studio: HeldEntries::new(),
+        }),
+    };
+    let Some(left) = left else {
+        return Ok(None);
+    };
+    let stands = |state: &Value| checkpoint.matches_state(context, state);
+    let proof = prove_start(bridge, runtime, None, stands)?;
+    Ok(proof.map(|proof| ((proof, left), HeldEntries::new())))
+}
+
 /// Has Studio keep its `proof` from before all of it was read, and answers
 /// whether it still holds.
 fn keep_as_read(bridge: &BridgeServer, runtime: &str, proof: &Value) -> Result<bool> {
@@ -1364,6 +1414,36 @@ fn known_from_start(
     let studio = now;
     known.hold_back(HeldAtPull { switches, studio })?;
     Ok(Ok(known))
+}
+
+/// Has the commands after a start go by what it told (`known_from_start`).
+fn keep_from_start(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    runtime: &str,
+    known: Option<KnownFromStart>,
+    files: &ProjectSnapshot,
+) -> Result<()> {
+    let Some((known, before)) = known else {
+        return Ok(());
+    };
+    match known_from_start(context, bridge, known, (&before, files))? {
+        Ok(mut entry) => {
+            log_global(
+                5,
+                format_args!("[renium] baseline: kept as the start read it"),
+            );
+            // Its proof counts from what the relay of the one before observes.
+            let before = bridge.verified_full_pushes.lock_recover().remove(runtime);
+            entry.relay = before.and_then(|held| held.relay);
+            hold_again(bridge, runtime, entry);
+        }
+        Err(reason) => log_global(
+            5,
+            format_args!("[renium] baseline: not kept as the start read it: {reason}"),
+        ),
+    }
+    Ok(())
 }
 
 /// Gives the store that the last sync has as `was` and Studio's `there` of it
@@ -2659,7 +2739,7 @@ impl Coordinator {
             return Ok(());
         };
         let runtime = studio_guard.runtime_id.clone();
-        let reads_studio = matches!(start, HeldStart::NotHeld | HeldStart::Moved { .. });
+        let reads_studio = start.reads_studio();
         let ((capture, side_differences, mut side_prepared), mut proved) =
             proved_capture(context, bridge, (&*setup, &record), &studio_state, start)?;
         let placed_otherwise = capture.placed_otherwise();
@@ -2673,30 +2753,8 @@ impl Coordinator {
             publish_paths,
             held_back,
         } = capture;
-        let keep_known = |known: Option<(Value, HeldAtPull)>,
-                          sent: &HeldEntries,
-                          files: &ProjectSnapshot|
-         -> Result<()> {
-            let Some(known) = known else {
-                return Ok(());
-            };
-            match known_from_start(context, bridge, known, (sent, files))? {
-                Ok(mut entry) => {
-                    log_global(
-                        5,
-                        format_args!("[renium] baseline: kept as the start read it"),
-                    );
-                    // Its proof counts from what the relay of the one before observes.
-                    let before = bridge.verified_full_pushes.lock_recover().remove(&runtime);
-                    entry.relay = before.and_then(|held| held.relay);
-                    hold_again(bridge, &runtime, entry);
-                }
-                Err(reason) => log_global(
-                    5,
-                    format_args!("[renium] baseline: not kept as the start read it: {reason}"),
-                ),
-            }
-            Ok(())
+        let keep_known = |known, files: &ProjectSnapshot| {
+            keep_from_start(context, bridge, &runtime, known, files)
         };
         let standing = apart.as_ref().map_or(&editor, |(_, files)| files);
         setup.unheld = stage.unheld();
@@ -2746,7 +2804,8 @@ impl Coordinator {
                     (&publish_paths, &editor),
                     (&studio_state, &studio_guard),
                 )?;
-                return keep_known(proved, &HeldEntries::new(), &editor);
+                let known = proved.map(|proved| (proved, HeldEntries::new()));
+                return keep_known(known, &editor);
             }
         };
         log_reconcile_merge_paths(conflicts.len(), &changes);
@@ -2769,7 +2828,7 @@ impl Coordinator {
             record.baseline.as_ref(),
             (root, &setup.key),
         )?;
-        let has_stores = left_out.is_none();
+        let tells_left = reads_studio && apart.is_none() && left_out.is_none();
         // A folder is published with all it holds.
         let holds_stores = (left_out.iter())
             .flat_map(|left_out| left_out.entries.keys().chain(merged.entries.keys()))
@@ -3139,42 +3198,17 @@ impl Coordinator {
         write_full_record(context, &setup.key, &record, &publish_paths)?;
         learned.keep(context, bridge)?;
         log_reconcile_timing("final baseline write", phase);
-        if proved.is_some() && before.len() != changes.studio.len() {
-            log_global(
-                5,
-                format_args!(
-                    "[renium] baseline: not kept as the start read it: its push made files"
-                ),
-            );
-            proved = None;
-        }
-        if proved.is_some() {
-            return keep_known(proved, &before, &baseline);
-        }
-        // What the start left in Studio tells the commands after it as much.
-        let switches =
-            HeldBack::told(&studio_state).filter(|_| reads_studio && apart.is_none() && has_stores);
-        let (Some(switches), Some(checkpoint)) = (switches, &record.studio_checkpoint) else {
-            return Ok(());
+        let known = proved
+            .filter(|_| before.len() == changes.studio.len())
+            .map(|proved| (proved, before));
+        let left = || {
+            let sent = whole.as_ref().map(|(sent, _)| sent);
+            let sides = (held_back.as_ref(), sent, [&merged, &baseline]);
+            let (told, tells) = ((&record, &studio_state), (tells_left, sends));
+            left_by_start(context, bridge, told, tells, sides)
         };
-        let left = match &held_back {
-            Some(_) if sends && whole.is_none() => None,
-            Some(held) => {
-                let now = whole.as_ref().map_or(&held.there, |(sent, _)| sent);
-                held.left_there(now, [&merged, &baseline])?
-            }
-            None => Some(HeldAtPull {
-                switches,
-                studio: HeldEntries::new(),
-            }),
-        };
-        let Some(left) = left else {
-            return Ok(());
-        };
-        let stands = |state: &Value| checkpoint.matches_state(context, state);
-        let proof = prove_start(bridge, &runtime, None, stands)?;
-        let known = proof.map(|proof| (proof, left));
-        keep_known(known, &HeldEntries::new(), &baseline)
+        let known = known.map_or_else(left, |known| Ok(Some(known)))?;
+        keep_known(known, &baseline)
     }
 
     pub(crate) fn reconcile_current(
