@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import ctypes
 import json
-import os
 import struct
 import threading
 import time
@@ -13,6 +12,7 @@ from ctypes import wintypes
 
 from areas.lifecycle import _env, _run
 from areas.play import _poll
+from areas.windows import POINTER, OwnWork, _edit as edit_pid, _hand
 from run import HEADLESS, Context, Scenario, ScenarioSkip
 
 UTIL = "src/ReplicatedStorage/Shared/Util.luau"
@@ -122,9 +122,7 @@ def a_test_gives_the_script_back(ctx: Context):
     """PERS-003: after a test that an agent ends, starts again or that ends by itself, the script somebody
     was in is in front again, with the cursor where it was."""
     before = _begin(ctx)
-    if os.name == "nt" and not HEADLESS:
-        from areas.windows import OwnWork, _edit as edit_pid
-
+    if POINTER and not HEADLESS:
         # Behind another window Studio keeps the script in front by itself.
         work = OwnWork(ctx)
         _come(work, work.studio(edit_pid(ctx)))
@@ -205,12 +203,18 @@ class Screen:
         self.user.ReleaseDC(None, self.screen)
 
 
+def _has_hands() -> bool:
+    if not HEADLESS and not POINTER:
+        raise ScenarioSkip("uses the system's own pointer: RENIUM_SCENARIO_POINTER=1")
+    return not HEADLESS
+
+
 def _come(work, window) -> tuple:
     """Somebody brings this window to the front. Gives its place on the screen."""
-    work.user.SetForegroundWindow(wintypes.HWND(window))
+    _hand(work.user, -1, window)
+    in_front = _poll(work.ctx, lambda: work.user.GetForegroundWindow() == window, 5, 0.05)
+    work.ctx.expect(in_front, "a hand brings a window to the front")
     time.sleep(0.5)
-    if work.user.GetForegroundWindow() != window:
-        raise ScenarioSkip("this desktop does not let a program change the window in front")
     area = wintypes.RECT()
     work.user.GetWindowRect(wintypes.HWND(window), ctypes.byref(area))
     return area.left, area.top, area.right - area.left, area.bottom - area.top
@@ -219,10 +223,8 @@ def _come(work, window) -> tuple:
 def the_window_keeps_their_view(ctx: Context):
     """PERS-005: Studio's window goes on showing the view of who works there in each of its frames while an agent
     takes pictures of something else."""
-    from areas.windows import OwnWork, _edit as edit_pid
-
     ctx.open_studio()
-    if HEADLESS:
+    if not _has_hands():
         return
     ctx.luau("""local part = Instance.new("Part") part.Name = "Red" part.Anchored = true part.Size = Vector3.new(60, 60, 60)
 part.Position = Vector3.new(0, 900, 0) part.Color = Color3.new(1, 0, 0) part.Material = Enum.Material.Neon part.Parent = workspace
@@ -255,13 +257,9 @@ workspace.CurrentCamera.CFrame = CFrame.lookAt(Vector3.new(0, 60, 0.1), Vector3.
 def panels_are_there_for_who_comes(ctx: Context):
     """PERS-006: a test starts in the open Studio without its panels, and they are there within three seconds once
     somebody comes to it and moves the mouse; the test starts behind their own work."""
-    from areas.windows import POINTER, OwnWork, _edit as edit_pid
-
     ctx.open_studio()
-    if HEADLESS:
+    if not _has_hands():
         return
-    if not POINTER:
-        raise ScenarioSkip("moves the system's own pointer: RENIUM_SCENARIO_POINTER=1")
     with OwnWork(ctx) as work:
         studio = work.studio(edit_pid(ctx))
         left, top, width, height = _come(work, studio)
@@ -274,7 +272,7 @@ def panels_are_there_for_who_comes(ctx: Context):
             ctx.rbx("play", "-s", timeout=300)
             _come(work, studio)
             for step in range(4):
-                work.user.SetCursorPos(left + width * 2 // 5 + 9 * step, top + height // 2)
+                _hand(work.user, 0, left + width * 2 // 5 + 9 * step, top + height // 2)
                 time.sleep(0.05)
             shown = _poll(ctx, lambda: len(set(explorer.colors())) * 2 > before, 3, 0.1)
             ctx.expect(shown, f"the panel has {len(set(explorer.colors()))} colors after 3 s, {before} in Edit")
@@ -283,21 +281,12 @@ def panels_are_there_for_who_comes(ctx: Context):
             ctx.rbx("play", "-x", ok=None, timeout=120)
 
 
-
 TYPED = "somebody writes this line while an agent works"
 RED = """local part = workspace:FindFirstChild("Red") or Instance.new("Part") part.Name = "Red" part.Anchored = true part.Size = Vector3.new(6, 6, 6)
 part.Position = Vector3.new(0, 503, 0) part.Color = Color3.new(1, 0, 0) part.Material = Enum.Material.Neon part.Parent = workspace
 workspace.CurrentCamera.CFrame = CFrame.lookAt(Vector3.new(30, 525, 30), part.Position)
 game.Selection:Set({}) game.ChangeHistoryService:SetWaypoint("red") return true"""
 WHERE = "local at = workspace.Red.Position return { at.X, at.Y, at.Z }"
-
-
-def _press(user, *codes: int):
-    """These keys go down and up again, the first one last."""
-    for code in codes:
-        user.keybd_event(code, 0, 0, 0)
-    for code in reversed(codes):
-        user.keybd_event(code, 0, 2, 0)  # KEYEVENTF_KEYUP
 
 
 def _beside(ctx: Context, command, hand) -> int:
@@ -323,13 +312,9 @@ def _beside(ctx: Context, command, hand) -> int:
 def hands_keep_working(ctx: Context):
     """PERS-007: what somebody types into a script arrives whole, and a part they drag goes where they drag it in one
     step to undo, while an agent opens menus and panels, pushes and takes pictures."""
-    from areas.windows import POINTER, OwnWork, _edit as edit_pid
-
     _begin(ctx)
-    if HEADLESS:
+    if not _has_hands():
         return
-    if not POINTER:
-        raise ScenarioSkip("moves the system's own pointer: RENIUM_SCENARIO_POINTER=1")
     picture = ctx.root.parent / f"{ctx.root.name}-person.png"
 
     def push(number: int):
@@ -348,14 +333,13 @@ def hands_keep_working(ctx: Context):
         left, top, width, height = _come(work, work.studio(edit_pid(ctx)))
 
         def click(x: int, y: int):
-            user.SetCursorPos(x, y)
-            for button in (2, 4):  # the left button goes down and up
-                user.mouse_event(button, 0, 0, 0, 0)
+            for move in ((0, x, y), (2,), (4,)):
+                _hand(user, *move)
                 time.sleep(0.05)
 
         def types():
-            for letter in TYPED.upper():
-                _press(user, ord(letter))
+            for letter in TYPED.upper().encode():
+                _hand(user, -3, letter, letter | 256)
                 time.sleep(0.05)
 
         document = "game:GetService('ScriptEditorService'):FindScriptDocument(game.ReplicatedStorage.Shared.Util)"
@@ -379,20 +363,20 @@ def hands_keep_working(ctx: Context):
                 begun = ctx.luau(WHERE)
 
                 def drags():
-                    user.SetCursorPos(left + x, top + y)
+                    _hand(user, 0, left + x, top + y)
                     time.sleep(0.1)
-                    user.mouse_event(2, 0, 0, 0, 0)
+                    _hand(user, 2)
                     for step in range(40):
-                        user.SetCursorPos(left + x + 4 * step, top + y + step)
+                        _hand(user, 0, left + x + 4 * step, top + y + step)
                         time.sleep(0.04)
-                    user.mouse_event(4, 0, 0, 0, 0)
+                    _hand(user, 4)
 
                 _beside(ctx, agents[name], drags)
                 dragged = ctx.luau(WHERE)
                 if name == "nobody" and dragged == begun:
                     raise ScenarioSkip("no tool that drags is chosen in this Studio")
                 ctx.expect(dragged != begun, f"dragged beside {name}: it stands at {dragged}")
-                _press(user, 0x11, ord("Z"))  # Ctrl+Z
+                _hand(user, -3, 0x11, ord("Z"), ord("Z") | 256, 0x11 | 256)  # Ctrl+Z
                 ctx.expect(_poll(ctx, lambda: ctx.luau(WHERE) == begun, 3, 0.2), f"one step undoes the drag beside {name}: {begun}, {dragged}, {ctx.luau(WHERE)}")
         finally:
             window.close()
