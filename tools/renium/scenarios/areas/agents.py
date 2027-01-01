@@ -290,13 +290,18 @@ def place_is_saved_where_it_is(ctx: Context):
 
 
 def frame_rate_mode(ctx: Context):
-    """TOOL-005: fps unlock holds for this Studio until default takes it back."""
+    """TOOL-005: fps unlock holds for this Studio until default takes it back, and what goes on for it keeps no
+    file of the command open."""
     ctx.open_studio()
     if HEADLESS:
         ctx.expect("full rate" in str(ctx.rbx("fps", "status", timeout=60).get("note")), "fps status without a window")
         return
     try:
         ctx.rbx("fps", "unlock", timeout=60)
+        said = ctx.root / "fps.txt"
+        with said.open("wb") as out:
+            subprocess.run([RBX, "fps", "unlock"], cwd=ctx.root, env=dict(os.environ, RENIUM_PLACE=str(ctx.root / ctx.place)), stdout=out, stderr=out, timeout=60)
+        said.unlink()
         ctx.expect_in("unlock", json.dumps(ctx.rbx("fps", "status", timeout=60).json).lower(), "fps status")
     finally:
         ctx.rbx("fps", "default", ok=None, timeout=60)

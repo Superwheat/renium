@@ -3095,6 +3095,26 @@ mod tests {
     }
 
     #[test]
+    fn a_comparison_tells_where_the_memory_of_both_settled() {
+        let holds = |settled: f64, peak: f64| {
+            let mut study = Study::new();
+            let samples = [peak, settled, settled, settled].map(|mb| (0, mb * 1048576.0));
+            study.counters.insert("memory/total".into(), samples.into());
+            study
+        };
+        let pairs = [0.0, 1.0].map(|more| [holds(100.0 + more, 300.0), holds(150.0 + more, 300.0)]);
+        let mut result = json!({"answer": "Neither wins"});
+        super::super::compare::add_memory(&mut result, &pairs);
+        assert_eq!(
+            result["answer"],
+            "Neither wins. CPU memory: B settles at 50 MB more, 150.5 instead of 100.5"
+        );
+        assert_eq!(result["memoryMb"]["cpu"]["settled"]["difference"], 50.0);
+        assert_eq!(result["memoryMb"]["cpu"]["peak"]["difference"], 0.0);
+        assert!(result["memoryMb"]["gpu"].is_null());
+    }
+
+    #[test]
     fn variants_are_told_apart_though_most_of_their_frames_are_lost() {
         let game = ["renium:0", "renium:1", "renium:2", "renium:3"];
         let plugin = ["::renium:0", "::renium:1", "::renium:2", "::renium:3"];

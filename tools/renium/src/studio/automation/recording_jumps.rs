@@ -504,7 +504,7 @@ fn turned(
                 blocks.len() <= BLOCKS / 4 && is_edge(sides, &blocks, edge * turns)
                     || is_on_its_way(this, sides, &blocks, turns, later > 0)
             });
-            if moves {
+            if moves || later == 0 && is_step(this, last, &blocks) {
                 continue;
             }
             let kind = match later {
@@ -515,6 +515,41 @@ fn turned(
         }
     }
     all
+}
+
+/// Whether only the edge of something went on a little: a strip shows more of
+/// what lies on one side of it and less of the other.
+fn is_step(this: &Seen, last: &Seen, blocks: &[usize]) -> bool {
+    const ABOUT: f32 = 2.0;
+    let goes_on = |block: usize| {
+        let (x, y) = (block % ACROSS, block / ACROSS);
+        let ways = [(1, x, ACROSS), (ACROSS, y, DOWN)];
+        ways.into_iter().any(|(by, at, all)| {
+            if at == 0 || at + 1 == all {
+                return false;
+            }
+            let sides = [&this.looks[block - by], &this.looks[block + by]];
+            let shown = [&this.looks[block], &last.looks[block]];
+            let apart = |of: [&Look; 2]| {
+                apart(
+                    &[of[0][0], of[0][1], of[0][2], 0.0],
+                    &[of[1][0], of[1][1], of[1][2], 0.0],
+                )
+            };
+            apart(sides) > apart(shown)
+                && (0..3).all(|at| {
+                    let (low, high) = (
+                        sides[0][at].min(sides[1][at]),
+                        sides[0][at].max(sides[1][at]),
+                    );
+                    shown
+                        .iter()
+                        .all(|look| (low - ABOUT..=high + ABOUT).contains(&look[at]))
+                })
+        })
+    };
+    !is_thick(blocks)
+        && blocks.iter().filter(|block| goes_on(**block)).count() * 3 >= blocks.len() * 2
 }
 
 /// Whether what changes at once and stays is something that comes or goes.
@@ -897,6 +932,20 @@ mod tests {
         }
         let found = jumps.end();
         found.iter().map(|jump| (jump.frame, jump.kind)).collect()
+    }
+
+    #[test]
+    fn an_edge_that_goes_on_by_steps_is_no_jump_and_a_bar_in_another_color_is() {
+        let step = film(40, 0, |picture| {
+            let left = if picture < 20 { 480 } else { 482 };
+            vec![([left, 111, 50, 48], 230)]
+        });
+        assert_eq!(step, []);
+        let bar = film(40, 0, |picture| {
+            let color = if picture < 20 { 230 } else { 150 };
+            vec![([120, 200, 200, 10], color)]
+        });
+        assert!(matches!(bar[..], [(20, _)]), "{bar:?}");
     }
 
     #[test]
