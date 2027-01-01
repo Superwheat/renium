@@ -12394,6 +12394,115 @@ pub(crate) mod sync_tests {
         );
     }
 
+    /// An edit of a store takes in each script file below its folder, those of
+    /// a project in there too, which makes other instances of them.
+    #[test]
+    fn a_push_sends_what_a_project_makes_and_not_its_files() -> Result<()> {
+        use crate::bytecode::{add_batch::new_store_document, take_in_script_files, write_store};
+        use crate::cli::ProjectSourceArgs;
+        use crate::settings::bytecode::SettingsBytecodeInstance;
+        use crate::snapshot::export::ExportProjectStage;
+
+        for beside in ["A", "N2", "N3", "N4"] {
+            let root = crate::tests::support::temp_dir("files-of-a-project");
+            let put = |path: &str, text: &str| -> Result<()> {
+                let path = root.join("src/shared").join(path);
+                fs::create_dir_all(path.parent().unwrap())?;
+                Ok(fs::write(path, text)?)
+            };
+            put(
+                "../../default.project.json",
+                r#"{"name":"P","tree":{"$className":"DataModel","ReplicatedStorage":{"Shared":{"$path":"src/shared"}}}}"#,
+            )?;
+            for (name, path, files) in [
+                ("N2", "lib", &["lib/init.luau", "lib/X.luau"][..]),
+                ("N3", "main.luau", &["main.luau"]),
+                ("N4", "src", &["src/M.luau", "src/In/M.luau"]),
+            ] {
+                let project = format!(r#"{{"name":"{name}","tree":{{"$path":"{path}"}}}}"#);
+                put(&format!("{name}/default.project.json"), &project)?;
+                for file in files {
+                    put(&format!("{name}/{file}"), file)?;
+                }
+            }
+            put(&format!("{beside}.luau"), "")?;
+            let loaded = crate::project::config::load_project(None, Some(&root))?;
+            crate::project::storage::prepare(&loaded, false)?;
+            let store = root.join("instances/ReplicatedStorage/Shared.renium");
+            write_store(&store, &new_store_document(&store, "")?)?;
+            take_in_script_files(&store)?;
+            let mut document = SettingsBytecode::read_file(&store)?;
+            let project = (document.instances.iter())
+                .position(|row| row.name == "N2" && row.class_name == "Folder");
+            let class = "ModuleScript".to_string();
+            (document.instances).push(SettingsBytecodeInstance::new(
+                "x".into(),
+                "X".into(),
+                class.clone(),
+                project,
+            ));
+            for row in &mut document.instances {
+                row.attributes.insert("K".into(), json!(1));
+            }
+            let services = ["ReplicatedStorage".to_owned()];
+            let source = PathBuf::from("src");
+            for is_script in [false, true] {
+                if is_script {
+                    // As Studio has it.
+                    document.instances[project.context("No N2")?]
+                        .class_name
+                        .clone_from(&class);
+                }
+                write_store(&store, &document)?;
+                // The copy that Studio is compared with.
+                let compared = crate::project::config::stage_project(&loaded)?;
+                let held = compared.root().join("ReplicatedStorage");
+                let held = crate::system::files::service_settings_path(&held);
+                let held = SettingsBytecode::read_file(&held)?.instances;
+                let is_held = |name: &str| held.iter().any(|row| row.name == name);
+                assert!(!["lib", "main", "src"].into_iter().any(is_held));
+                let made = held.iter().rfind(|row| row.name == "N2");
+                assert_eq!(made.context("No N2")?.class_name, class);
+                let stage = ExportProjectStage::create_to_send(&root, &source, &services)?;
+                let mut args = PushEditorChangesArgs::new(
+                    ProjectSourceArgs {
+                        project_root: stage.project_root.clone(),
+                        src_root: stage.project_root.join(&source),
+                    },
+                    BridgeConnectionArgs::local(0.1),
+                );
+                args.changed_paths = vec![store.strip_prefix(&root)?.to_path_buf()];
+                args.target_settings_ids = (document.instances.iter())
+                    .map(|row| format!("ReplicatedStorage/{}", row.settings_id))
+                    .collect();
+                args.link_project_root = Some(root.clone());
+                args.exact_target_ids = true;
+                args.targets_extend_paths = true;
+                let (changes, _) = collect_project_editor_changes(&args)?;
+                let sent = (changes.instance_changes.iter()).flat_map(|change| &change.instances);
+                let sent = sent.map(|row| {
+                    let place = row.path_segments[1..].join(".");
+                    format!("{place} {}", row.class_name)
+                });
+                let mut sent = sent.collect::<Vec<_>>();
+                sent.sort();
+                let beside = format!("Shared.{beside} ModuleScript");
+                let mut made = [
+                    "Shared Folder",
+                    &beside,
+                    "Shared.N2 ModuleScript",
+                    "Shared.N2.X ModuleScript",
+                    "Shared.N3 ModuleScript",
+                    "Shared.N4 Folder",
+                ];
+                made.sort_unstable();
+                assert_eq!(sent, made, "{is_script}");
+            }
+            let _ = fs::remove_dir_all(&root);
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_script_beside_a_library_in_the_projects_own_folder_is_pushed() -> Result<()> {
         use crate::cli::ProjectSourceArgs;

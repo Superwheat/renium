@@ -21,8 +21,9 @@ use crate::bytecode::edit::validate_settings_model_internal_references;
 use crate::editor::document::EditorDocumentIndex;
 use crate::editor::paths::{
     infer_editor_source_path_spec_in_service, infer_source_script,
-    merge_editor_source_files_into_document, run_context_name,
+    merge_editor_source_files_into_document, run_context_name, script_of_folder,
 };
+use crate::editor::sync::is_lua_source_class;
 use crate::editor::twins::{Disk, Named, Sibling, init_files, name_children};
 use crate::settings::bytecode::{
     SettingsBytecode, SettingsBytecodeInstance, decode_settings_bytecode, encode_settings_bytecode,
@@ -1357,7 +1358,9 @@ pub(crate) fn projected_settings_writes(
         } else if crate::project::storage::source_directory_exists(&after.place.folder)
             || after.place.of_source_root
         {
-            write(after.place.store, after.document);
+            let sides = (&documents[&after.service], staged.get(&after.service));
+            let rows = with_rows_of_projects(&after.place, &owners, sides, &after.document)?;
+            write(after.place.store, rows.unwrap_or(after.document));
         }
     }
     Ok(stores)
@@ -1676,9 +1679,129 @@ fn plan_composed_services(
             )?;
         } else {
             plan_reverse_owner(loaded, &part.place, &part.document, None, sources, plan)?;
+            let (studio, files) = (&changed.documents, &made.services.documents);
+            let sides = (&studio[&part.service], files.get(&part.service));
+            let rows = with_rows_of_projects(&part.place, &owners, sides, &part.document)?;
+            if let Some(whole) = rows {
+                let store = part.place.store.clone();
+                plan.writes.insert(store, encode_settings_bytecode(&whole)?);
+            }
         }
     }
     Ok(project_parts)
+}
+
+/// `document`, which is what Studio has of the folder at `place`, with the rows
+/// that the store there has for the files of the projects in the folder. `studio`
+/// has what these projects make of them, so without the rows a merge takes the files
+/// as gone. The row of a project has the values it has in Studio, and those that
+/// Studio alone has where no other store takes them, as the project is one script:
+/// `files` has what the files make. `None` where the store has no such rows.
+fn with_rows_of_projects(
+    place: &ProjectPlace,
+    owners: &[ReverseOwner],
+    (studio, files): (&SettingsBytecode, Option<&SettingsBytecode>),
+    document: &SettingsBytecode,
+) -> Result<Option<SettingsBytecode>> {
+    let projects = owners.iter().filter_map(|owner| {
+        let folder = (owner.source.parent()).filter(|_| is_nested_project_path(&owner.source))?;
+        let below = folder.strip_prefix(&place.folder).ok()?;
+        (below != Path::new("")).then_some((owner, folder, below))
+    });
+    let projects = projects.collect::<Vec<_>>();
+    if projects.is_empty() || !place.store.is_file() {
+        return Ok(None);
+    }
+    let held = SettingsBytecode::read_file(&place.store)?;
+    if held.instances.is_empty() || document.instances.is_empty() {
+        return Ok(None);
+    }
+    let children = settings_children_by_parent(&held);
+    // The ids of Studio's rows can be others than those of the store.
+    let named = |document: &SettingsBytecode, children: &[Vec<usize>], below: &Path| {
+        below.iter().fold(vec![0], |above, name| {
+            let rows = above.iter().flat_map(|row| &children[*row]).copied();
+            let is_named = |row: &usize| name == document.instances[*row].name.as_str();
+            rows.filter(is_named).collect::<Vec<_>>()
+        })
+    };
+    let there = settings_children_by_parent(document);
+    let mut ids = (document.instances.iter())
+        .map(|instance| instance.settings_id.clone())
+        .collect::<AHashSet<_>>();
+    let mut whole = None;
+    for (owner, folder, below) in projects {
+        // A script beside the folder has a row of this name too.
+        let stands = |row: &usize| {
+            let is_folder = !is_lua_source_class(&held.instances[*row].class_name);
+            (is_folder, !children[*row].is_empty())
+        };
+        let project = named(&held, &children, below)
+            .into_iter()
+            .max_by_key(stands);
+        let project = project
+            .filter(|row| stands(row) != (false, false) || script_of_folder(folder).is_some());
+        let Some(project) = project else {
+            continue;
+        };
+        let made = find_document_target_optional(studio, &owner.target)?;
+        let above = named(document, &there, below.parent().unwrap_or(below));
+        let (Some(made), Some(&above)) = (made, above.first()) else {
+            continue;
+        };
+        let made = &studio.instances[made];
+        let row = &held.instances[project];
+        let given = match files {
+            Some(files) => find_document_target_optional(files, &owner.target)?
+                .map(|row| &files.instances[row]),
+            None => None,
+        };
+        let is_new = |name: &str| {
+            !row.attributes.contains_key(name)
+                && !given.is_some_and(|given| given.attributes.contains_key(name))
+        };
+        let mut new = (made.attributes.iter())
+            .filter(|(name, _)| is_new(name))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect::<Map<_, _>>();
+        let has_tags = row.properties.contains_key("Tags")
+            || given.is_some_and(|given| given.properties.contains_key("Tags"));
+        let mut tags = (made.properties.get_key_value("Tags")).filter(|_| !has_tags);
+        if !new.is_empty() || tags.is_some() {
+            let nested = load_nested_project(&owner.source)?;
+            if !nested.root.join(&nested.project.source_root).is_file() {
+                new.clear();
+                tags = None;
+            }
+        }
+        let whole = whole.get_or_insert_with(|| document.clone());
+        let mut left = vec![(project, above)];
+        while let Some((row, above)) = left.pop() {
+            let mut instance = held.instances[row].clone();
+            if !ids.insert(instance.settings_id.clone()) {
+                continue;
+            }
+            instance.parent_index = Some(above);
+            if row == project {
+                for (own, made) in [
+                    (&mut instance.properties, &made.properties),
+                    (&mut instance.attributes, &made.attributes),
+                ] {
+                    own.retain(|name, _| made.contains_key(name));
+                    for (name, value) in own.iter_mut() {
+                        value.clone_from(&made[name]);
+                    }
+                }
+                instance.attributes.append(&mut new);
+                let tags = tags.map(|(name, tags)| (name.clone(), tags.clone()));
+                instance.properties.extend(tags);
+            }
+            let place = whole.instances.len();
+            whole.instances.push(instance);
+            left.extend(children[row].iter().map(|child| (*child, place)));
+        }
+    }
+    Ok(whole)
 }
 
 pub(crate) fn is_nested_project_path(path: &Path) -> bool {

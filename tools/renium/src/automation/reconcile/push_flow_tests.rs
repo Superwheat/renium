@@ -5259,6 +5259,8 @@ struct RojoPair {
     source: &'static str,
     /// The ids that pushes gave the instances, which Studio keeps.
     ids: Arc<Mutex<Vec<(String, String, String)>>>,
+    /// The names of those the last push takes as none of Studio's.
+    made: Arc<Mutex<Vec<String>>>,
 }
 
 /// An instance in the mapped folder: its name, its class and its attribute. That
@@ -5298,6 +5300,7 @@ impl RojoPair {
             fixture,
             source,
             ids: Arc::default(),
+            made: Arc::default(),
         })
     }
 
@@ -5381,6 +5384,8 @@ impl RojoPair {
         }
         let sent = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&sent);
+        self.made.lock().unwrap().clear();
+        let made = Arc::clone(&self.made);
         MUTATION.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move |_, mut input| {
                 // A plan that names nothing is all there is to send.
@@ -5396,6 +5401,10 @@ impl RojoPair {
                         format!("{} {name}", change.mode)
                     });
                     seen.lock().unwrap().extend(rows);
+                    let new = (change.instances.iter())
+                        .filter(|row| input.plan.recreates(&change.service, &row.settings_id))
+                        .filter_map(|row| row.path_segments.last().cloned());
+                    made.lock().unwrap().extend(new);
                     let mut ids = ids.lock().unwrap();
                     for row in &change.instances {
                         ids.retain(|(id, ..)| *id != row.settings_id);
@@ -5425,6 +5434,57 @@ impl RojoPair {
         sent.retain(|row| row != "upsertInstances Shared");
         Ok((sent, answer))
     }
+}
+
+/// The store names the files of a project in a folder by their own places once an
+/// edit wrote it. A push of it makes none of what Studio has of the project again.
+#[test]
+fn a_push_of_a_value_makes_no_project_of_a_folder_again() -> Result<()> {
+    use crate::bytecode::{add_batch::new_store_document, take_in_script_files, write_store};
+
+    for shape in RojoPair::SHAPES {
+        let pair = RojoPair::new(shape)?;
+        let put = |name: &str| -> Result<()> {
+            fs::create_dir(pair.file(name))?;
+            let project = format!(r#"{{"name":"{name}","tree":{{"$path":"main.luau"}}}}"#);
+            fs::write(pair.file(&format!("{name}/default.project.json")), project)?;
+            Ok(fs::write(
+                pair.file(&format!("{name}/main.luau")),
+                "return 1",
+            )?)
+        };
+        fs::write(pair.file("A.luau"), "return 1")?;
+        let store = Path::new(&pair.fixture.context.root).join(match pair.source {
+            "src/shared" => "instances/ReplicatedStorage/Shared.renium",
+            _ => "instances/ReplicatedStorage.renium",
+        });
+        write_store(&store, &new_store_document(&store, "")?)?;
+        take_in_script_files(&store)?;
+        put("N")?;
+        let held = ["A", "N"].map(|name| (name, "ModuleScript", None));
+        let (sent, answer) = pair.push([&held[..1], &held], false)?;
+        assert_eq!(sent, ["upsertInstances N"], "{shape:?} {answer:?}");
+        take_in_script_files(&store)?;
+        let mut document = SettingsBytecode::read_file(&store)?;
+        let row = document.instances.iter_mut().find(|row| row.name == "N");
+        let attributes = &mut row.context("No N")?.attributes;
+        attributes.insert("N".into(), json!(1));
+        write_store(&store, &document)?;
+        let edited = [held[0], ("N", "ModuleScript", Some(1))];
+        let (sent, answer) = pair.push([&held, &edited], false)?;
+        assert_eq!(sent, ["upsertInstances N"], "{shape:?} {answer:?}");
+        assert_eq!(*pair.made.lock().unwrap(), [""; 0], "{shape:?}");
+
+        // Studio changed something since, so the two are merged.
+        put("M")?;
+        let more = [edited[0], edited[1], ("M", "ModuleScript", None)];
+        let (sent, answer) = pair.push([&edited, &more], true)?;
+        assert_eq!(sent, ["upsertInstances M"], "{shape:?} {answer:?}");
+        assert!(pair.file("N/main.luau").is_file());
+        let (sent, answer) = pair.push([&more; 2], true)?;
+        assert_eq!(sent, [""; 0], "{shape:?} {answer:?}");
+    }
+    Ok(())
 }
 
 /// A folder of a mapped project that holds nothing is an instance too: a push

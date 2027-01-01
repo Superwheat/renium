@@ -1359,6 +1359,9 @@ struct StageRecord {
     /// by their project files, each with its target.
     #[serde(default)]
     projects: Vec<(PathBuf, Vec<String>)>,
+    /// All folders that are projects of their own, each with its target.
+    #[serde(skip)]
+    folder_projects: Vec<(PathBuf, Vec<String>)>,
     /// What the projects in it take in from outside of their folders.
     #[serde(default)]
     elsewhere: BTreeSet<PathBuf>,
@@ -7150,6 +7153,66 @@ mod tests {
             }
             fs::remove_dir_all(root)?;
         }
+        Ok(())
+    }
+
+    /// Studio has one script for a project in a folder, and the store of the folder
+    /// around it a row for the project and one for its file, once an edit wrote it.
+    #[test]
+    fn a_store_keeps_the_rows_of_a_project_in_its_folder() -> Result<()> {
+        use crate::tests::support::{settings_document, settings_instance, temp_dir};
+        let root = temp_dir("rows-of-projects");
+        let project = r#"{"name":"x","tree":{"$className":"DataModel","ReplicatedStorage":{"Shared":{"$path":"lib"}}}}"#;
+        let own = r#"{"name":"N","tree":{"$path":"main.luau","$attributes":{"Given":1}}}"#;
+        for folder in ["lib/N", "instances/ReplicatedStorage"] {
+            fs::create_dir_all(root.join(folder))?;
+        }
+        for (file, text) in [
+            ("default.project.json", project),
+            ("lib/A.luau", "A"),
+            ("lib/N/default.project.json", own),
+            ("lib/N/main.luau", "N"),
+        ] {
+            fs::write(root.join(file), text)?;
+        }
+        let store = root.join("instances/ReplicatedStorage/Shared.renium");
+        let mut held = settings_document(vec![
+            settings_instance("s", "Shared", "Folder", None),
+            settings_instance("a", "A", "ModuleScript", Some(0)),
+            settings_instance("n", "N", "Folder", Some(0)),
+            settings_instance("m", "main", "ModuleScript", Some(2)),
+        ]);
+        for name in ["Stays", "Changes", "Goes"] {
+            (held.instances[2].attributes).insert(name.to_string(), json!(1));
+        }
+        held.write_file(&store)?;
+        let loaded = load_project(None, Some(&root))?;
+        let stage = stage_project(&loaded)?.dated();
+        let staged = service_settings_path(&stage.root().join("ReplicatedStorage"));
+        let mut document = SettingsBytecode::read_file(&staged)?;
+        let row = document.instances.iter_mut().find(|row| row.name == "N");
+        let row = row.context("No N")?;
+        (row.properties).insert("Tags".to_string(), json!(["New"]));
+        let attributes = &mut row.attributes;
+        assert_eq!(attributes.len(), 4);
+        attributes.remove("Goes");
+        for name in ["Changes", "New"] {
+            attributes.insert(name.to_string(), json!(2));
+        }
+        document.write_file(&staged)?;
+        syncback_project_projection(&loaded, &stage, None, &mut Default::default())?;
+        let held = SettingsBytecode::read_file(&store)?.instances;
+        let row = |name: &str| held.iter().find(|row| row.name == name);
+        let row = |name: &str| row(name).with_context(|| format!("No row of {name}"));
+        let wanted = json!({"Stays": 1, "Changes": 2, "New": 2});
+        assert_eq!(json!(row("N")?.attributes), wanted);
+        assert_eq!(json!(row("N")?.properties), json!({"Tags": ["New"]}));
+        assert_eq!(row("N")?.class_name, "Folder");
+        let above = row("main")?.parent_index.context("No parent")?;
+        assert_eq!(held[above].name, "N");
+        assert_eq!(held.len(), 4);
+        assert_eq!(fs::read_to_string(root.join("lib/N/main.luau"))?, "N");
+        fs::remove_dir_all(root)?;
         Ok(())
     }
 

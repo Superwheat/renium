@@ -21,7 +21,8 @@ use walkdir::WalkDir;
 use crate::bytecode::fold_derived_property;
 use crate::editor::document::change_class;
 use crate::editor::paths::{
-    build_editor_source_paths_by_index, infer_source_script, run_context_name, source_context,
+    build_editor_source_paths_by_index, has_own_text, infer_source_script, run_context_name,
+    script_of_folder, source_context,
 };
 use crate::editor::sync::is_lua_source_class;
 use crate::editor::twins::{self, Sibling};
@@ -3449,6 +3450,22 @@ fn stage_nested_project_at_target(
             if let Some(row) = row.filter(|_| data_behind(nested).is_none()) {
                 note_stage(|record| record.of_projects.insert(row.to_string()));
             }
+        } else if nested.project.root.class_name.is_none()
+            && left_class.is_none()
+            && source.is_dir()
+            && stage_target_class(stage, target)?.is_some_and(|class| is_lua_source_class(&class))
+        {
+            // The store has the script that its files make of it.
+            override_stage_identity(stage, target, Some("Folder"), None)?;
+        } else if nested.project.root.class_name.is_none()
+            && source.is_file()
+            && stage_target_class(stage, target)?.as_deref() == Some("Folder")
+        {
+            // The store has the folder of the script's file.
+            let naming = project_script_naming(&nested.project);
+            let name = source.file_name().and_then(OsStr::to_str);
+            let class = name.and_then(|name| Some(infer_source_script(name, &naming)?.0));
+            override_stage_identity(stage, target, class, None)?;
         }
         if let Some(format) = format_of_file(&source).filter(|_| source.is_file()) {
             note_stage(|record| {
@@ -3578,6 +3595,92 @@ fn stage_nested_project_at_target(
         stack.borrow_mut().remove(&path);
     });
     result.with_context(|| format!("Failed to read {}", nested.path.display()))
+}
+
+/// Takes out of a staged service what its stores have for the files in the folders
+/// of the projects in it by their own places, and the projects do not make: an edit
+/// of a store takes in every script file below its folder. `rows` are those of what
+/// stands in the stage.
+fn leave_out_files_of_projects(service_dir: &Path, rows: &mut [usize]) -> Result<()> {
+    let projects = note_stage(|record| std::mem::take(&mut record.folder_projects));
+    let projects = projects.unwrap_or_default();
+    if projects.is_empty() {
+        return Ok(());
+    }
+    let service = service_dir.file_name().and_then(OsStr::to_str);
+    let service = service.context("Projection service name is not UTF-8")?;
+    let stage = service_dir.parent().unwrap_or(service_dir);
+    let mut document = take_service_document(stage, service)?;
+    let children = settings_children_by_parent(&document);
+    let made = rows.iter().copied().collect::<HashSet<_>>();
+    let mut left_out = Vec::new();
+    for (folder, target) in &projects {
+        let row = find_target_by_rows(&document, &children, target)?;
+        for &child in row.iter().flat_map(|row| &children[*row]) {
+            let rows = (&document, &children[..], &made);
+            stands_for_a_file(rows, child, folder, &mut left_out);
+        }
+    }
+    if !left_out.is_empty() {
+        let gone =
+            crate::settings::instance::remove_instances_at_indices(&mut document, &left_out, true)?;
+        for row in rows {
+            *row -= gone.partition_point(|gone| *gone < *row);
+        }
+    }
+    keep_stage_document(service_settings_path(service_dir), document)?;
+    note_stage(|record| record.folder_projects = projects);
+    Ok(())
+}
+
+/// `find_document_target_optional` for many targets, where the `children` of each
+/// row are known.
+fn find_target_by_rows(
+    document: &SettingsBytecode,
+    children: &[Vec<usize>],
+    target: &[String],
+) -> Result<Option<usize>> {
+    if !active_target_ordinals(target).is_empty() {
+        return find_document_target_optional(document, target);
+    }
+    let is_named = |row: &usize, name: &str| {
+        let (name, id) = name_and_row(name);
+        let instance = &document.instances[*row];
+        instance.name == name && id.is_none_or(|id| instance.settings_id == id)
+    };
+    let root = (document.instances.iter()).position(|instance| instance.parent_index.is_none());
+    let root = root.filter(|row| is_named(row, &target[0]));
+    Ok(target[1..].iter().fold(root, |above, name| {
+        let mut below = children[above?].iter().copied();
+        below.find(|row| is_named(row, name))
+    }))
+}
+
+/// Whether the instance at `row` is there for a script that has its place in
+/// `folder`, or for what such ones stand in, and is none of those `made`. Adds
+/// each to `found`.
+fn stands_for_a_file(
+    rows: (&SettingsBytecode, &[Vec<usize>], &HashSet<usize>),
+    row: usize,
+    folder: &Path,
+    found: &mut Vec<usize>,
+) -> bool {
+    let (document, children, made) = rows;
+    let instance = &document.instances[row];
+    let place = folder.join(&instance.name);
+    let mut is_alone = true;
+    for &child in &children[row] {
+        is_alone &= stands_for_a_file(rows, child, &place, found);
+    }
+    let has_file = || match is_lua_source_class(&instance.class_name) {
+        true => !has_own_text(instance) && script_of_folder(&place).is_some(),
+        false => instance.class_name == "Folder" && !children[row].is_empty() && place.is_dir(),
+    };
+    let stands = is_alone && !made.contains(&row) && has_file();
+    if stands {
+        found.push(row);
+    }
+    stands
 }
 
 pub(super) fn find_document_target_optional(
@@ -4025,6 +4128,8 @@ fn stage_source_directory(
 ) -> Result<()> {
     if let Some(nested) = folder_project(loaded, source)? {
         stage_nested_project_at_target(&nested, stage, target)?;
+        let project = (source.to_path_buf(), target.to_vec());
+        note_stage(|record| record.folder_projects.push(project));
         return merge_source_store(stage, source, target, None);
     }
     let destination = target_fs_path(stage, target);
@@ -4268,12 +4373,15 @@ fn stage_standing(
             None => {
                 let target = stage_target(stage, &staged)?;
                 stage_nested_project_at_target(&nested, stage, &target)?;
-                continue;
+                target
             }
         };
         if target.iter().any(|name| name_and_row(name).1.is_some()) {
-            note_stage(|record| record.projects.push((nested.path, target)));
+            note_stage(|record| {
+                (record.projects).push((nested.path.clone(), target.clone()));
+            });
         }
+        note_stage(|record| record.folder_projects.push((nested.root, target)));
     }
     if places.is_none() {
         refresh_described(stage, target, sidecars.iter().map(|(_, staged)| staged))?;
@@ -5983,23 +6091,21 @@ pub(super) fn refresh_stage_service_settings(service_dir: &Path) -> Result<RowsO
         .file_name()
         .and_then(OsStr::to_str)
         .context("Projection service name is not UTF-8")?;
-    refresh_stage_rows(service_dir, service, None)
+    let (mut rows, (_, files)) = stage_rows(service_dir, service, None)?;
+    leave_out_files_of_projects(service_dir, &mut rows)?;
+    Ok(rows_of_files(rows, files))
 }
 
 /// `refresh_stage_service_settings` for what stands at `target` and below it.
 fn refresh_stage_rows_below(stage: &Path, target: &[String]) -> Result<RowsOfFiles> {
-    refresh_stage_rows(&stage.join(&target[0]), &target[0], Some(target))
+    let (rows, (_, files)) = stage_rows(&stage.join(&target[0]), &target[0], Some(target))?;
+    Ok(rows_of_files(rows, files))
 }
 
-fn refresh_stage_rows(
-    service_dir: &Path,
-    service: &str,
-    below: Option<&[String]>,
-) -> Result<RowsOfFiles> {
-    let (rows, (_, files)) = stage_rows(service_dir, service, below)?;
+fn rows_of_files(rows: Vec<usize>, files: Vec<Option<PathBuf>>) -> RowsOfFiles {
     let scripts = rows.into_iter().zip(files);
     let scripts = scripts.filter_map(|(row, file)| Some((row, file?)));
-    Ok(scripts.collect())
+    scripts.collect()
 }
 
 /// The row of each file and folder in a staged service, `below` a target.
