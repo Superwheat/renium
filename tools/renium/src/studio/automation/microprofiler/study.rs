@@ -3264,6 +3264,18 @@ mod tests {
         for (word, number) in [("second", "1"), ("0.02s", "0.02")] {
             assert_eq!(table(word, None), table(number, None));
         }
+
+        let each = Each::read("frame").unwrap();
+        let question = Question {
+            each: Some(&each),
+            ..question(None)
+        };
+        let study = frames_of(&marks, &[calm; MOST_LINES + 3], &question).summed();
+        let answer = study.answer(&question, None).unwrap();
+        let lines = answer["each"].as_array().unwrap();
+        assert_eq!(lines.len(), MOST_LINES + 2);
+        let last = lines[MOST_LINES + 1].as_str().unwrap();
+        assert!(last.starts_with("... 2 more lines: --during "), "{last}");
     }
 
     #[test]
@@ -3414,6 +3426,40 @@ mod tests {
             "{steps:?}"
         );
         assert_eq!(answer["slowestFrames"][0]["sinceEvent"], 0.0);
+    }
+
+    #[test]
+    fn scopes_of_one_thread_and_counters_of_one_kind_can_be_asked_for() {
+        let told = |mut question: Question, thread| {
+            question.thread = thread;
+            let mut study = Study::new();
+            study.segment(recorded(question.first), &question);
+            study.summed().answer(&question, None).unwrap()["scopes"].to_string()
+        };
+        assert!(told(question(Some("worldStep")), Some("workers")).contains("worldStep"));
+        let of_main = told(question(None), Some("main"));
+        assert!(of_main.contains("Pets"), "{of_main}");
+        let of_workers = told(question(None), Some("workers"));
+        assert!(!of_workers.contains("Pets"), "{of_workers}");
+
+        let mut segment = recorded(2);
+        segment.counters = ["memorygpu/mesh", "memory/total"]
+            .map(|path| Counter {
+                path: path.into(),
+                samples: vec![(3, 5.0)],
+            })
+            .into();
+        let mut study = Study::new();
+        study.segment(segment, &question(None));
+        let asked = Question {
+            counter: Some("memorygpu/"),
+            ..question(None)
+        };
+        let told = study.summed().answer(&asked, None).unwrap().to_string();
+        assert!(
+            told.contains("memorygpu/mesh") && !told.contains("memory/total"),
+            "{told}"
+        );
     }
 
     #[test]

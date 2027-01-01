@@ -137,6 +137,19 @@ test("Properties drops stale detail loads and refreshes after a newer selection"
   }
 });
 
+test("An instance chosen before the Properties view is ready shows once it is", async () => {
+  const shown: unknown[] = [];
+  const message = { type: "package", id: "door" };
+  const view = Object.assign(Object.create(FilePropertiesViewProvider.prototype), {
+    webviewReady: false, currentPackageMessage: message,
+    webviewView: { webview: { postMessage: (sent: unknown) => { shown.push(sent); } } },
+  });
+  view.pushCurrent();
+  assert.deepEqual(shown, [], "the page would lose it");
+  await view.onMessage({ type: "ready" });
+  assert.deepEqual(shown, [message]);
+});
+
 test("An edit left by choosing another instance is stored on its own instance and answered, also while its service is read again", async () => {
   for (const rereading of [false, true]) {
     const chosen = deferred<unknown>();

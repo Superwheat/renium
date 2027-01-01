@@ -1064,6 +1064,11 @@ pub(crate) struct AttributeGuard {
 }
 
 impl AttributeGuard {
+    #[cfg(test)]
+    pub(crate) fn of_nothing() -> Self {
+        Self { kept: None }
+    }
+
     pub(crate) fn finish(&mut self) -> Result<()> {
         self.kept
             .take()

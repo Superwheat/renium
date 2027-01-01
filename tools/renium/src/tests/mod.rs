@@ -1,6 +1,7 @@
 use super::*;
 
 mod offline;
+mod shipped;
 pub(crate) mod support;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -1710,6 +1711,36 @@ fn vc_merge_keeps_parallel_additions_with_colliding_ids() {
             (instances, conflicts)
         );
     }
+}
+
+/// Both branches saved in a Studio that computed these anew.
+#[test]
+fn vc_merge_asks_nothing_over_what_the_engine_computes() {
+    let saved = |number: i64, size: i64| {
+        let of_part = [
+            ("Size", json!(size)),
+            ("VertexCount", json!(number)),
+            ("UnscaledVolume", json!(number)),
+            ("UnscaledCofm", json!([number, 0, 0])),
+        ];
+        let of_weld = [("CFrame0", json!([number]))];
+        let mut part = vc_test_instance("part", "Part", "MeshPart", Some(0), &of_part);
+        part.attributes.insert("RBX_Version".into(), json!(number));
+        settings_document(vec![
+            vc_test_instance("root", "Workspace", "Workspace", None, &[]),
+            part,
+            vc_test_instance("weld", "Weld", "WeldConstraint", Some(1), &of_weld),
+        ])
+    };
+    let merge = |sizes: [i64; 2]| {
+        let sides = [saved(2, sizes[0]), saved(3, sizes[1])];
+        merge_settings_documents(&saved(1, 1), &sides[0], &sides[1], None)
+    };
+    let (merged, conflicts) = merge([1, 5]);
+    let conflicts = conflicts.iter().map(|one| &one.detail).collect::<Vec<_>>();
+    assert!(conflicts.is_empty(), "{conflicts:?}");
+    assert_eq!(merged.instances[1].properties["Size"], json!(5));
+    assert_eq!(merge([4, 5]).1.len(), 1);
 }
 
 #[test]

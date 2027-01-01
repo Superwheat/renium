@@ -53,6 +53,21 @@ fn still_there(program: PathBuf) -> PathBuf {
     }
 }
 
+/// The end of an older update runs from a copy that is thrown away.
+#[test]
+fn what_an_update_starts_runs_from_the_installed_program() {
+    if !crate::tests::support::runs_in_its_own_process(
+        "system::files::what_an_update_starts_runs_from_the_installed_program",
+    ) {
+        return;
+    }
+    let installed = crate::tests::support::temp_dir("installed-program").join("renium");
+    fs::write(&installed, "").unwrap();
+    let installed = fs::canonicalize(installed).unwrap();
+    assert_eq!(count_as(installed.clone()), installed);
+    assert_eq!(resolved_current_executable().unwrap(), installed);
+}
+
 #[test]
 fn a_replaced_program_is_found_in_its_place() {
     let folder = crate::tests::support::temp_dir("replaced-program");

@@ -306,7 +306,7 @@ export class GitController<TConfig extends GitControllerConfig> {
 
       await this.confirmGitCommitAndPush(plannedChanges, state, cfg);
       const commitMessage = await this.gitCommitMessage(cfg, branch);
-      await this.stageGitSyncChanges(cfg, repoRoot);
+      await this.stageGitSyncChanges(cfg, repoRoot, plannedChanges);
       const staged = await this.gitStagedChanges(cfg, repoRoot);
       if (staged.length === 0) {
         throw new Error("No files were staged after applying the configured Git sync path filters.");
@@ -836,10 +836,12 @@ export class GitController<TConfig extends GitControllerConfig> {
     await this.host.pullFromStudio(cfg);
   }
 
-  private async stageGitSyncChanges(cfg: TConfig, repoRoot: string): Promise<void> {
+  private async stageGitSyncChanges(cfg: TConfig, repoRoot: string, planned: GitNameStatusEntry[]): Promise<void> {
     const configuredPaths = cfg.gitSync.stagePaths.map((value) => value.trim()).filter((value) => value.length > 0);
     const hasConfiguredPaths = cfg.gitSync.stageMode === "configuredPaths" && configuredPaths.length > 0;
-    const defaultScopes = this.defaultGitStageScopes(repoRoot, cfg);
+    // Git refuses a folder that it has nothing of.
+    const defaultScopes = this.defaultGitStageScopes(repoRoot, cfg)
+      .filter((scope) => planned.some((entry) => this.gitEntryMatchesScopes(entry, [scope])));
     const args = cfg.gitSync.includeUntracked
       ? ["add", "-A", "--", ...(hasConfiguredPaths ? configuredPaths : defaultScopes)]
       : ["add", "-u", "--", ...(hasConfiguredPaths ? configuredPaths : defaultScopes)];
@@ -897,7 +899,7 @@ export class GitController<TConfig extends GitControllerConfig> {
     });
   }
 
-  private gitEntryMatchesScopes(entry: GitStatusEntry, scopes: string[]): boolean {
+  private gitEntryMatchesScopes(entry: { path: string; originalPath?: string }, scopes: string[]): boolean {
     const matches = (filePath: string | undefined): boolean => {
       if (!filePath) {
         return false;

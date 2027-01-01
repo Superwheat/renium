@@ -748,6 +748,40 @@ mod tests {
     }
 
     #[test]
+    fn a_project_that_cannot_become_places_stays_as_it_was() {
+        let root = crate::tests::support::temp_dir("place-refused");
+        let files = [
+            ("renium.project.jsonc", "{\n  \"schemaVersion\": 1\n}\n"),
+            ("src/ServerScriptService/Main.server.luau", "return 1"),
+            ("instances/Workspace.renium", "store"),
+        ];
+        for (path, text) in files {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        // The list of places is written last, when all have moved.
+        fs::create_dir_all(root.join("renium.experience.json/taken")).unwrap();
+        let context = context_of(&root);
+        let refused = add(&context, &json!({"placeId": 7, "name": "lobby"}));
+        assert!(refused.is_err(), "{refused:?}");
+        for (path, text) in files {
+            assert_eq!(fs::read_to_string(root.join(path)).unwrap(), text, "{path}");
+        }
+        assert_eq!(fs::read_dir(root.join("places")).unwrap().count(), 0);
+        crate::system::files::retry_denied(|| {
+            fs::remove_dir_all(root.join("renium.experience.json"))
+        })
+        .unwrap();
+        let added = add(&context, &json!({"placeId": 7, "name": "lobby"})).unwrap();
+        let place = root.join(added["moved"]["root"].as_str().unwrap());
+        for (path, text) in files {
+            let moved = place.join(path);
+            assert_eq!(fs::read_to_string(moved).unwrap(), text, "{path}");
+        }
+    }
+
+    #[test]
     fn renaming_gives_a_place_without_an_id_its_own() {
         let root = crate::tests::support::temp_dir("place-ids");
         let manifest = json!({"gameId": 5, "placeOrder": [1], "places": {

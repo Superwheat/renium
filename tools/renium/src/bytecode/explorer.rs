@@ -860,7 +860,7 @@ pub(crate) fn bytecode_explorer_batch_result(mut args: BytecodeExplorerBatchArgs
             op.path.clone_from(&args.target);
         }
     }
-    if args.project_root.is_none() && args.input.settings_file.is_none() {
+    if args.input.settings_file.is_none() {
         let positional_service = args
             .input
             .service_or_file
@@ -872,8 +872,10 @@ pub(crate) fn bytecode_explorer_batch_result(mut args: BytecodeExplorerBatchArgs
             (None, Some(service)) => Some(service.to_string()),
             _ => None,
         };
-        if let (Some(service), Some(loaded)) = (service, config::try_load_project(None, None)?) {
-            args.project_root = Some(loaded.root);
+        if args.project_root.is_none() && service.is_some() {
+            args.project_root = config::try_load_project(None, None)?.map(|loaded| loaded.root);
+        }
+        if let (Some(service), Some(_)) = (service, &args.project_root) {
             args.service = service;
             args.input.service_or_file = None;
         }
