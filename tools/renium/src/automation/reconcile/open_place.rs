@@ -510,14 +510,17 @@ impl PlaceState {
     ) -> Result<()> {
         let mut open = self.known.clone().unwrap_or_default();
         let mut held = SyncedFiles::default();
-        let assumed = (!changed.is_empty()).then(assumed).flatten();
-        let all = assumed == Some(Assumed::All);
         if !changed.is_empty() {
             held = self.held()?;
             let known = ScopeSet::new(&open.scopes);
             changed.retain(|path, _| {
                 !known.contains(path) || is_store_path(path) && !held.hashes.contains_key(path)
             });
+        }
+        // It asks Studio, so only where something is left to tell.
+        let assumed = (!changed.is_empty()).then(assumed).flatten();
+        let all = assumed == Some(Assumed::All);
+        if !changed.is_empty() {
             let (mut moved, mut left) = (PathMap::new(), BTreeSet::new());
             for (path, digest) in changed.iter().filter(|(path, _)| is_store_path(path)) {
                 if let Some(digest) = digest
@@ -2266,6 +2269,12 @@ mod tests {
             "nothing compared the two since the last save"
         );
         assert_eq!(learn("since", None, &[])?.0, [newer.clone(), newer]);
+        let state = PlaceState::of(&root, place.to_str())?.unwrap();
+        let known = found.clone().map(|path| (path, Some("since".into())));
+        let compared = (Vec::new(), false);
+        state.learn(&state.held()?, known.into(), compared, || {
+            panic!("Studio is asked about files that are known")
+        })?;
 
         // A file nothing was sent of is none that Studio opened without.
         let made = &found[1];
