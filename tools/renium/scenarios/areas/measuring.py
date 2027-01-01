@@ -56,9 +56,11 @@ def one_scope_over_time(ctx: Context):
         ctx.expect("reniumWork" in str(frame.json), f"--frame: {str(frame.json)[:900]}")
         compared = ctx.rbx("perf", "compare", *files, timeout=120)
         ctx.expect(str(compared.get("answer")).startswith("B wins") and compared.get("turns") == 2 and -14 < compared.pointer("/cpuMs/difference") < -10, f"compare A B A B, 12 ms less in B: {str(compared.json)[:1100]}")
+        ctx.expect(compared.pointer("/memoryMb/cpu/settled") and compared.pointer("/memoryMb/cpu/peak"), f"the memory of both: {compared.get('memoryMb')}")
         once = ctx.rbx("perf", "compare", *files[:2], timeout=120)
         ctx.expect("A B A B" in str(once.json), f"one of each proves nothing: {str(once.json)[:900]}")
-        ctx.expect("shadow" in str(ctx.rbx("perf", "means", "updatePerform", ok=None, timeout=60).json).lower() or ctx.rbx("perf", "means", "updatePerform", timeout=60).ok, "means")
+        means = str(ctx.rbx("perf", "means", "updatePerform", timeout=60).get("means"))
+        ctx.expect("updatePerform" in means and len(means) > 60, f"means: {means}")
         ctx.rbx("perf", "start", "-p", "1", "--seconds", "1", timeout=60)
         time.sleep(2)
         first = ctx.rbx("perf", "stop", "-p", "1", timeout=60)
@@ -92,14 +94,14 @@ def lamps_drawn_again(ctx: Context):
         ctx.rbx("l", "--server", (
             "local function part(name, size, at) local p = Instance.new('Part') p.Name = name p.Anchored = true p.Size = size p.Position = at p.Parent = workspace return p end "
             "part('Hall', Vector3.new(60, 1, 60), Vector3.new(1000, 20, 0)) part('Fan', Vector3.new(4, 1, 1), Vector3.new(1000, 26, 0)) part('Crate', Vector3.new(4, 4, 4), Vector3.new(1010, 23, 5)) "
-            "for name, x in { NearLamp = 1005, FarLamp = 1900 } do local l = Instance.new('PointLight') l.Name = name l.Shadows = true l.Range = 30 l.Brightness = 3 l.Parent = part(name .. 'Post', Vector3.new(1, 1, 1), Vector3.new(x, 32, 0)) end "
+            "for name, at in { NearLamp = Vector3.new(1005, 32, 0), FarLamp = Vector3.new(1000, 32, -70) } do local l = Instance.new('PointLight') l.Name = name l.Shadows = true l.Range = 30 l.Brightness = 3 l.Parent = part(name .. 'Post', Vector3.new(1, 1, 1), at) end "
             "task.wait(0.2) game.Players:GetPlayers()[1].Character:PivotTo(CFrame.new(1000, 24, 20)) return true"
         ), timeout=60)
         time.sleep(2)
         event = "task.spawn(function() local t = os.clock() while os.clock() - t < 6 do workspace.Fan.CFrame *= CFrame.Angles(0, 0.2, 0) task.wait() end end)"
         told = ctx.rbx("perf", "changing", "-p", "1", "--since", event, "--seconds", "4", ok=None, timeout=180)
         ctx.expect("Fan" in str(told.json), f"what moves: {told.error[:300]} {str(told.json)[:1500]}")
-        ctx.expect("6 of 6 sides of lamps drawn again: Workspace.Fan 6" in str(told.get("steps")), f"all sides of the near lamp: {told.get('steps')}")
+        ctx.expect(re.search("6 of (6|12) sides of lamps drawn again: Workspace.Fan 6", str(told.get("steps"))), f"all sides of the near lamp: {told.get('steps')}")
         ctx.expect("FarLamp" not in str(told.json) and "Crate" not in str(told.json), f"what has no part in it: {str(told.json)[:1500]}")
     finally:
         _stop(ctx)
@@ -156,7 +158,7 @@ def what_a_join_waits_for(ctx: Context):
     try:
         joined = ctx.rbx("play", "-s", "--join", timeout=300)
         told = joined.get("join") or {}
-        ctx.expect(all("SlowStart" in str(told.get(part)) for part in ("scripts", "frozen")) and "ready" in str(told.get("phases")), f"--join: {str(joined.json)[:1500]}")
+        ctx.expect(all("SlowStart" in str(told.get(part)) for part in ("scripts", "frozen")) and "ready" in str(told.get("phases")), f"--join: {told}")
     finally:
         _stop(ctx)
 

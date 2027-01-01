@@ -215,11 +215,16 @@ def film_that_follows(ctx: Context):
     try:
         mover = (
             "local p = Instance.new('Part') p.Name = 'Runner' p.Anchored = true p.Size = Vector3.new(12, 12, 12) p.Material = Enum.Material.Neon p.Color = Color3.new(1, 0, 0) p.Position = Vector3.new(0, 700, 0) p.Parent = workspace "
-            "local began = os.clock() while os.clock() - began < 20 do p.Position = Vector3.new((os.clock() - began) * 40, 700, 0) task.wait() end"
+            "local began = os.clock() while os.clock() - began < 30 do p.Position = Vector3.new((os.clock() - began) * 40, 700, 0) task.wait() end"
         )
         ctx.rbx("lc", "--detach", "mover", mover, "1", timeout=60)
         camera = "game:GetService('RunService').Heartbeat:Wait() local c = workspace.CurrentCamera.CFrame.Position return { c.X, c.Y, c.Z }"
-        before, film = _client(ctx, camera), ctx.root / "runner.mp4"
+        before, film = None, ctx.root / "runner.mp4"
+        for _ in range(20):
+            last, before = before, _client(ctx, camera)
+            if last and all(abs(a - b) < 0.05 for a, b in zip(last, before)):
+                break
+            time.sleep(0.3)
         ctx.rbx("rs", "-p", "1", "--look-at", "Workspace.Runner", "--no-ui", "--size", "1080x1920", "-o", str(film), timeout=120)
         during = _client(ctx, camera)
         time.sleep(2.5)

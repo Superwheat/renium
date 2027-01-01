@@ -424,7 +424,7 @@ def faults_of_a_character(ctx: Context):
     good = told("good")
     ctx.expect(not any(fault in good for fault in faults), f"a character built right: {good}")
     ctx.luau(
-        "local m = workspace.Guard m.LeftUpperArm.Anchored = true m.Humanoid.HipHeight += 2 local h = Instance.new('Part') h.Name = 'Hat' h.Size = Vector3.one h.Anchored = true h.Position = m.Head.Position + Vector3.yAxis h.Parent = m return true"
+        "local m = workspace.Guard m.LeftUpperArm.Anchored = true m.Humanoid.HipHeight += 2 local h = Instance.new('Part') h.Name = 'Hat' h.Size = Vector3.one h.Position = m.Head.Position + Vector3.yAxis h.Parent = m return true"
     )
     bad = told("bad")
     ctx.expect(all(fault in bad for fault in faults) and "floats" in bad, f"its three faults: {bad}")
@@ -555,7 +555,7 @@ def a_screen_that_comes_to_rest(ctx: Context):
     measures a screen at rest, and --preview and --orientation go with it; --details tells all of the device."""
     ctx.open_studio()
     ctx.luau(
-        "local s = Instance.new('ScreenGui') s.Name = 'Slide' s.ResetOnSpawn = false s.IgnoreGuiInset = true local f = Instance.new('Frame') f.Name = 'Cover' f.BorderSizePixel = 0 f.Size = UDim2.fromScale(1, 1) f.BackgroundColor3 = Color3.new(1, 0, 0) f.Parent = s "
+        "local s = Instance.new('ScreenGui') s.Name = 'Slide' s.ResetOnSpawn = false s.IgnoreGuiInset = true local f = Instance.new('Frame') f.Name = 'Cover' f.BorderSizePixel = 0 f.Size = UDim2.fromScale(0.8, 0.8) f.BackgroundColor3 = Color3.new(1, 0, 0) f.Parent = s "
         "local c = Instance.new('LocalScript') c.Source = [[local f = script.Parent.Cover script.Parent:GetAttributeChangedSignal('Go'):Connect(function() f.BackgroundColor3 = Color3.new(1, 0, 0) local began = os.clock() while os.clock() - began < 1 do f.Position = UDim2.fromOffset((os.clock() - began) * 60, 0) task.wait() end f.Position = UDim2.new() f.BackgroundColor3 = Color3.new(0, 0, 1) end)]] c.Parent = s s.Parent = game.StarterGui return true"
     )
     shown = ctx.rbx("dev", "set", "iPad 10th Generation", "off", "--preview", "StarterGui.Slide", "--shot", str(ctx.root / "closed.png"), timeout=120).get("devices") or []
@@ -564,6 +564,7 @@ def a_screen_that_comes_to_rest(ctx: Context):
     try:
         ctx.rbx("wait", "-p", "1", "Slide.Cover", timeout=60)
         go = "local s = game.Players.LocalPlayer.PlayerGui.Slide s:SetAttribute('Go', os.clock()) return true"
+        ctx.rbx("sc", "-p", "1", "--size", "64x36", "-o", str(ctx.root / "first.png"), timeout=60)
         for words, right in ((("--no-settle",), _red), ((), _blue)):
             picture = ctx.root / "rest.png"
             ctx.rbx("lc", go, "1", timeout=60)
