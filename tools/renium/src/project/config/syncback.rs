@@ -583,14 +583,9 @@ fn copies_beside<'a>(
     let mut seen = HashSet::new();
     let mut copies = Vec::new();
     let naming = project_script_naming(&loaded.project);
-    let gone_beside = |source: &Path| {
-        let folder = files_of(source);
-        let is_gone = |file: &PathBuf| {
-            let held = file.strip_prefix(&loaded.root).unwrap_or(file);
-            last_sync.is_some_and(|last| last.hashes.contains_key(held)) && !file.exists()
-        };
-        let files = scripts_named(&naming, folder);
-        files.into_iter().filter(is_gone).count()
+    let is_gone = |file: &Path| {
+        let held = file.strip_prefix(&loaded.root).unwrap_or(file);
+        last_sync.is_some_and(|last| last.hashes.contains_key(held)) && !file.exists()
     };
     for (whole, source, apart) in makes {
         let (Some(made), Some(held)) = (
@@ -604,11 +599,19 @@ fn copies_beside<'a>(
             let class = made
                 .class_at(target)
                 .filter(|_| apart && depth == whole.len());
-            let (alike, own) = (held.alike(target, class), made.alike(target, class));
-            let (count, mut own) = (alike.len(), own.len().max(1));
-            if count > own && depth == whole.len() && is_nested_project_path(source) {
-                own += gone_beside(source);
+            let (mut alike, own) = (held.alike(target, class), made.alike(target, class));
+            let own = own.len().max(1);
+            if alike.len() > own && depth == whole.len() && is_nested_project_path(source) {
+                let gone = scripts_named(&naming, files_of(source));
+                for (_, class) in gone.filter(|(file, _)| is_gone(file)) {
+                    let is_it = |nth: &usize| held.class_of(target, *nth) == Some(&*class);
+                    let of_project = usize::from(made.class_at(target) == Some(&*class));
+                    if alike.iter().filter(|nth| is_it(nth)).count() > of_project {
+                        alike.remove(alike.iter().rposition(is_it).expect("one is counted"));
+                    }
+                }
             }
+            let count = alike.len();
             if count <= own || !seen.insert(target.to_vec()) {
                 continue;
             }

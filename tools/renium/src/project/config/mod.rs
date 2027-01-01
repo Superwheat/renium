@@ -7313,7 +7313,12 @@ mod tests {
         use crate::snapshot::export::SyncedFiles;
         use crate::system::{files::sha256_hex, path_map::PathMap};
         for (source, script) in [("main.luau", "T/main.luau"), ("lib", "T/lib/init.luau")] {
-            for twin in ["T.luau", "T.server.luau"] {
+            // The last one has a copy of the project in Studio, too.
+            for (twin, copy) in [
+                ("T.luau", None),
+                ("T.server.luau", None),
+                ("T.server.luau", Some("T.luau")),
+            ] {
                 let root = crate::tests::support::temp_dir("script-beside-project");
                 let shared = root.join("src/shared");
                 let project = format!(r#"{{ "name": "T", "tree": {{ "$path": "{source}" }} }}"#);
@@ -7333,9 +7338,14 @@ mod tests {
                     let path = Path::new("src/shared").join(file);
                     hashes.insert(path, sha256_hex(text.as_bytes()));
                 }
+                if let Some(copy) = copy {
+                    fs::write(shared.join(copy), "return 2")?;
+                }
                 let loaded = load_project(None, Some(&root))?;
                 let studio = stage_project(&loaded)?;
-                fs::remove_file(shared.join(twin))?;
+                for file in copy.iter().chain([&twin]) {
+                    fs::remove_file(shared.join(file))?;
+                }
                 let stage = stage_project(&loaded)?.dated();
                 let [from, to] =
                     [&studio, &stage].map(|stage| stage.root().join("ReplicatedStorage"));
@@ -7352,7 +7362,7 @@ mod tests {
                     Some(&last),
                     &mut Default::default(),
                 )?;
-                assert!(unheld.is_empty(), "{source} {twin}");
+                assert_eq!(unheld.len(), copy.iter().len(), "{source} {twin}");
                 for (file, text) in files {
                     let held = fs::read_to_string(shared.join(file)).ok();
                     assert_eq!(held.as_deref(), Some(text), "{source} {twin} {file}");

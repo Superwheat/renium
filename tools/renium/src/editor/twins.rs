@@ -190,12 +190,15 @@ fn extensions(naming: &ProjectScriptNaming) -> &'static [&'static str] {
     }
 }
 
-/// The files that a script beside `folder` with its name may have.
-pub(crate) fn scripts_named(naming: &ProjectScriptNaming, folder: &Path) -> Vec<PathBuf> {
+/// The files that a script beside `folder` with its name may have, each with its class.
+pub(crate) fn scripts_named(
+    naming: &ProjectScriptNaming,
+    folder: &Path,
+) -> impl Iterator<Item = (PathBuf, String)> {
     let stem = folder.file_name().and_then(OsStr::to_str);
     let files = script_files(naming, stem.unwrap_or_default()).into_iter();
     let alone = files.filter(|(_, standing)| standing.form == Form::Alone);
-    alone.map(|(file, _)| folder.with_file_name(file)).collect()
+    alone.map(|(file, standing)| (folder.with_file_name(file), standing.class))
 }
 
 /// The files a script called `stem` may have, from the folder it is in, each
