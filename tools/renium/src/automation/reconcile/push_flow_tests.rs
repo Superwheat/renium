@@ -2936,7 +2936,11 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: Hold) -> 
         let state = {
             let mut tracker = fixture.tracker.lock().unwrap();
             tracker.checkpoint = true;
-            tracker_reply(&tracker, &json!({}), "push-fixture")
+            tracker_reply(
+                &tracker,
+                &json!({"includeGenerations": true}),
+                "push-fixture",
+            )
         };
         coordinator.record_studio_checkpoint(context, &setup.key, (&state, false))?;
         let mut stop = || {
@@ -4779,7 +4783,11 @@ fn a_start_before_renium_leaves_every_store_unwritten() -> Result<()> {
         if studio_known {
             let mut tracker = fixture.tracker.lock().unwrap();
             tracker.checkpoint = true;
-            let state = tracker_reply(&tracker, &json!({}), "push-fixture");
+            let state = tracker_reply(
+                &tracker,
+                &json!({"includeGenerations": true}),
+                "push-fixture",
+            );
             drop(tracker);
             coordinator.record_studio_checkpoint(context, &setup.key, (&state, false))?;
             setup.requires_reconcile = false;
