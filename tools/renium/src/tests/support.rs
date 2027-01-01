@@ -5,6 +5,7 @@ use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 
+use rayon_core::Chosen;
 use serde_json::json;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -93,12 +94,33 @@ fn a_stranger_is_not_taken_for_the_test_s_own_connection() {
 /// The folders a test made, which go when its thread ends.
 struct Made(RefCell<Vec<PathBuf>>);
 
+/// Folders that are gone, whose projects this process still knows.
+static GONE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+impl Made {
+    fn remove(&self) {
+        for folder in self.0.take() {
+            let known = crate::system::files::canonical_path(&folder);
+            let _ = fs::remove_dir_all(&folder);
+            let known = known.map(crate::system::files::strip_extended_prefix);
+            GONE.lock().unwrap().push(known.unwrap_or(folder));
+        }
+    }
+}
+
+/// Every look for the project of a file goes through all that are known: with
+/// those of a thousand tests each took longer than what was tested.
+fn forget_gone_projects() {
+    let gone = std::mem::take(&mut *GONE.lock().unwrap());
+    for folder in gone {
+        crate::project::config::remove_cached_script_naming(&folder);
+    }
+}
+
 impl Drop for Made {
     /// Waits for no other thread: on Windows none can start or end meanwhile.
     fn drop(&mut self) {
-        for folder in self.0.get_mut() {
-            let _ = fs::remove_dir_all(folder);
-        }
+        self.remove();
     }
 }
 
@@ -119,6 +141,7 @@ pub(crate) fn program_dir(tag: &str) -> PathBuf {
 
 fn new_dir_in(folder: &Path, tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+    forget_gone_projects();
     let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -241,17 +264,10 @@ pub(crate) fn run_seeds_and(
         && (seeds.len() == 1 || std::env::var_os("RENIUM_SIM_DUMP").is_some());
     let count = seeds.len();
     // The code under simulation runs its own work on the shared thread pool,
-    // so the seeds are spread over a few plain threads instead of that pool.
+    // so the seeds are spread over plain threads instead of that pool.
     let next = AtomicUsize::new(0);
     let failures = std::sync::Mutex::new(Vec::new());
-    let workers = number("RENIUM_SIM_THREADS").map_or_else(
-        || {
-            let auto =
-                std::thread::available_parallelism().map_or(2, |cores| cores.get().div_ceil(4));
-            if asked.is_some() { auto } else { auto.min(2) }
-        },
-        |threads| threads as usize,
-    );
+    let workers = places().min(count);
     let running = std::sync::Mutex::new(HashMap::new());
     let (works, ended) = std::sync::mpsc::channel::<()>();
     std::thread::scope(|scope| {
@@ -262,6 +278,7 @@ pub(crate) fn run_seeds_and(
             scope.spawn(move || {
                 let _works = works;
                 while let Some(&seed) = seeds.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let _place = Place::take();
                     let began = std::time::Instant::now();
                     running.lock().unwrap().insert(worker, (seed, began));
                     let mut log = Vec::new();
@@ -285,8 +302,8 @@ pub(crate) fn run_seeds_and(
                             .unwrap()
                             .push((seed, format!("{steps}seed {seed}: {failure}")));
                     }
+                    running.lock().unwrap().remove(&worker);
                 }
-                running.lock().unwrap().remove(&worker);
             });
         }
         drop(works);
@@ -305,6 +322,155 @@ pub(crate) fn run_seeds_and(
             .join("\n")
     );
     count as u64
+}
+
+/// How many seeds and cases run at once in all the tests of this process: each
+/// keeps its own workers and a Studio's answers busy beside it.
+fn places() -> usize {
+    static PLACES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PLACES.get_or_init(|| {
+        let named = std::env::var("RENIUM_SIM_THREADS").ok();
+        let named = named.and_then(|threads| threads.parse().ok());
+        let half = || std::thread::available_parallelism().map_or(4, |all| all.get() / 2);
+        named.unwrap_or_else(|| half().max(4)).max(1)
+    })
+}
+
+/// One of the `places`. They belong to all tests together, so the last ones
+/// that run have the whole machine.
+struct Place;
+
+/// How many are taken, and the worker threads of those that were.
+static TAKEN: std::sync::Mutex<(usize, Vec<Chosen>)> = std::sync::Mutex::new((0, Vec::new()));
+static LEFT: std::sync::Condvar = std::sync::Condvar::new();
+
+thread_local! {
+    static WORKERS: RefCell<Chosen> = RefCell::default();
+}
+
+impl Place {
+    fn take() -> Self {
+        static CHOICE: std::sync::Once = std::sync::Once::new();
+        CHOICE.call_once(|| rayon_core::choose_pools(|| WORKERS.with_borrow(Chosen::clone)));
+        let taken = TAKEN.lock().unwrap();
+        let mut taken = LEFT.wait_while(taken, |taken| taken.0 >= places()).unwrap();
+        taken.0 += 1;
+        let workers = taken.1.pop();
+        drop(taken);
+        WORKERS.set(workers.unwrap_or_else(own_workers));
+        Self
+    }
+}
+
+/// Workers for one place alone, as a command has them beside others: all places
+/// together stood in line for the shared ones.
+fn own_workers() -> Chosen {
+    let workers = rayon::ThreadPoolBuilder::new().num_threads(2);
+    let workers = workers.spawn_handler(crate::start_worker).build();
+    Chosen::new(Some(workers.unwrap()))
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        // What its seed or case made goes with it.
+        MADE.with(Made::remove);
+        let workers = WORKERS.take();
+        let mut taken = TAKEN.lock().unwrap();
+        taken.0 -= 1;
+        taken.1.push(workers);
+        drop(taken);
+        LEFT.notify_one();
+    }
+}
+
+type Case<'a> = Box<dyn FnOnce(&mut Vec<String>) -> anyhow::Result<()> + Send + 'a>;
+
+/// The cases of a test, each with a fixture of its own, which run beside each
+/// other on threads of their own.
+#[derive(Default)]
+pub(crate) struct Cases<'a>(Vec<Case<'a>>);
+
+impl<'a> Cases<'a> {
+    /// Adds one that puts what it finds wrong into the list it gets.
+    pub(crate) fn add(
+        &mut self,
+        case: impl FnOnce(&mut Vec<String>) -> anyhow::Result<()> + Send + 'a,
+    ) {
+        self.0.push(Box::new(case));
+    }
+
+    /// Fails with what any of them found wrong, in the order they were added.
+    pub(crate) fn run(self) -> anyhow::Result<()> {
+        let count = self.0.len();
+        assert!(count > 0, "no case was added");
+        let next = std::sync::Mutex::new(self.0.into_iter().enumerate());
+        let wrong = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..places().min(count) {
+                scope.spawn(|| {
+                    loop {
+                        let Some((at, case)) = next.lock().unwrap().next() else {
+                            return;
+                        };
+                        let _place = Place::take();
+                        let mut found = Vec::new();
+                        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            case(&mut found)
+                        }));
+                        match ended {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => found.push(format!("{error:#}")),
+                            Err(panic) => found.push(said(&*panic)),
+                        }
+                        let found = found.into_iter().map(|text| (at, text));
+                        wrong.lock().unwrap().extend(found);
+                    }
+                });
+            }
+        });
+        let mut wrong = wrong.into_inner().unwrap();
+        wrong.sort_by_key(|(at, _)| *at);
+        let told = wrong.iter().map(|(at, text)| format!("case {at}: {text}"));
+        let told = told.collect::<Vec<_>>().join("\n");
+        assert!(
+            wrong.is_empty(),
+            "{} in {count} cases:\n{told}",
+            wrong.len()
+        );
+        Ok(())
+    }
+}
+
+/// What a panic said.
+fn said(panic: &(dyn std::any::Any + Send)) -> String {
+    let text = panic.downcast_ref::<String>().map(String::as_str);
+    let text = text.or_else(|| panic.downcast_ref::<&str>().copied());
+    text.unwrap_or("it panicked").into()
+}
+
+#[test]
+fn every_case_runs_and_each_that_fails_is_told() {
+    let ran = AtomicUsize::new(0);
+    let mut cases = Cases::default();
+    for at in 0..100 {
+        let ran = &ran;
+        cases.add(move |wrong| {
+            ran.fetch_add(1, Ordering::Relaxed);
+            match at {
+                7 => wrong.extend(["one".into(), "two".into()]),
+                30 => anyhow::bail!("an error"),
+                61 => panic!("a panic"),
+                _ => {}
+            }
+            Ok(())
+        });
+    }
+    let told = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cases.run()));
+    assert_eq!(ran.into_inner(), 100);
+    assert_eq!(
+        said(&*told.unwrap_err()),
+        "4 in 100 cases:\ncase 7: one\ncase 7: two\ncase 30: an error\ncase 61: a panic"
+    );
 }
 
 /// Ends the process once one of the seeds `running` takes longer than any does.

@@ -314,6 +314,7 @@ fn a_move_taken_back_in_the_files_keeps_the_instance_in_studio() -> Result<()> {
 #[test]
 fn an_instance_the_files_deleted_and_studio_moved_elsewhere_is_a_conflict() -> Result<()> {
     let classes = ["Folder", "StringValue", "ModuleScript"];
+    let mut checks = Cases::default();
     for (command, class) in ["ps", "pl"]
         .into_iter()
         .flat_map(|c| classes.map(|k| (c, k)))
@@ -326,42 +327,45 @@ fn an_instance_the_files_deleted_and_studio_moved_elsewhere_is_a_conflict() -> R
             ("rest", false, false),
             ("rest", false, true),
         ] {
-            let fixture = day_fixture()?;
-            let below = [
-                ("rest", "Rest", "Folder", "root"),
-                ("box", "Box", class, "root"),
-                ("level", "Level", "ModuleScript", "box"),
-                ("other", "Other", "StringValue", "root2"),
-            ];
-            let mut day = day_of(&fixture, &below)?;
-            day.edit_row(json!({"op": "remove", "service": HERE, "path": "box"}))?;
-            day.set_in_studio("other", "studio");
-            let mut studio = day.studio.borrow_mut();
-            let node = studio.nodes.get_mut("box").unwrap();
-            node.parent = Some(into.into());
-            if renamed {
-                node.name = "Crate".into();
-            }
-            drop(studio);
-            let answer = day.told(command);
-            let case = format!("{command}, {class}, {into}, {renamed}, {kept}: {answer}");
-            assert!(answer.contains("conflict"), "{case}");
-            assert!(day.studio.borrow().nodes.contains_key("level"), "{case}");
-            let [files, _] = day.stand()?;
-            let held = files.iter().any(|place| place.ends_with("Level"));
-            assert!(!held, "{case} {files:?}");
-            let side = [ConflictSide::Editor, ConflictSide::Studio][usize::from(kept)];
-            day.start_deciding(side)?;
-            let [files, studio] = day.stand()?;
-            assert_eq!(files, studio, "{case}");
-            let held = files.iter().any(|place| place.ends_with("Level"));
-            assert_eq!(held, kept, "{case} {files:?}");
-            let text = day.studio.borrow().nodes.get("level").cloned();
-            let text = text.and_then(|node| node.source);
-            assert_eq!(text, kept.then(|| "return 'level'\n".into()), "{case}");
+            checks.add(move |_| {
+                let fixture = day_fixture()?;
+                let below = [
+                    ("rest", "Rest", "Folder", "root"),
+                    ("box", "Box", class, "root"),
+                    ("level", "Level", "ModuleScript", "box"),
+                    ("other", "Other", "StringValue", "root2"),
+                ];
+                let mut day = day_of(&fixture, &below)?;
+                day.edit_row(json!({"op": "remove", "service": HERE, "path": "box"}))?;
+                day.set_in_studio("other", "studio");
+                let mut studio = day.studio.borrow_mut();
+                let node = studio.nodes.get_mut("box").unwrap();
+                node.parent = Some(into.into());
+                if renamed {
+                    node.name = "Crate".into();
+                }
+                drop(studio);
+                let answer = day.told(command);
+                let case = format!("{command}, {class}, {into}, {renamed}, {kept}: {answer}");
+                assert!(answer.contains("conflict"), "{case}");
+                assert!(day.studio.borrow().nodes.contains_key("level"), "{case}");
+                let [files, _] = day.stand()?;
+                let held = files.iter().any(|place| place.ends_with("Level"));
+                assert!(!held, "{case} {files:?}");
+                let side = [ConflictSide::Editor, ConflictSide::Studio][usize::from(kept)];
+                day.start_deciding(side)?;
+                let [files, studio] = day.stand()?;
+                assert_eq!(files, studio, "{case}");
+                let held = files.iter().any(|place| place.ends_with("Level"));
+                assert_eq!(held, kept, "{case} {files:?}");
+                let text = day.studio.borrow().nodes.get("level").cloned();
+                let text = text.and_then(|node| node.source);
+                assert_eq!(text, kept.then(|| "return 'level'\n".into()), "{case}");
+                Ok(())
+            });
         }
     }
-    Ok(())
+    checks.run()
 }
 
 /// Both sides made a folder of one name, the files have a script in theirs,

@@ -691,74 +691,78 @@ fn run_all(how: [bool; 2]) {
 
 #[test]
 fn only_code_mode_leaves_out_what_is_new_in_a_service_without_a_script() -> Result<()> {
-    let mut wrong = Vec::new();
+    let mut checks = Cases::default();
     for with_script in [false, true] {
         for takes in TAKES {
-            let fixture = day_fixture()?;
-            let mut below = vec![("code", "Code", "ModuleScript", "root")];
-            if with_script {
-                below.push(("other", "Other", "ModuleScript", "root2"));
-            }
-            let mut day = day_of(&fixture, &below)?;
-            let had = day.root.join(&day.scopes["ServerStorage"][0]).is_file();
-            let what = format!("a script {with_script}, a store {had}, {takes:?}");
-            day.tracker.lock_recover().switches = [false, true];
-            {
-                let mut studio = day.studio.borrow_mut();
-                let mut node = studio.nodes["code"].clone();
-                (node.name, node.class, node.source) = ("Alone".into(), "Folder".into(), None);
-                node.parent = Some("root2".into());
-                studio.nodes.insert("alone".into(), node);
-                studio.nodes.get_mut("code").unwrap().source = Some("return 'new'\n".into());
-            }
-            for command in takes {
-                if let Err(error) = day.run(command) {
-                    wrong.push(format!("{what} {command}: {error:#}"));
-                    break;
+            checks.add(move |wrong| {
+                let fixture = day_fixture()?;
+                let mut below = vec![("code", "Code", "ModuleScript", "root")];
+                if with_script {
+                    below.push(("other", "Other", "ModuleScript", "root2"));
                 }
-                if day.stand()?[0].contains("ServerStorage/Alone") {
-                    wrong.push(format!("{what} {command}: came"));
-                    break;
+                let mut day = day_of(&fixture, &below)?;
+                let had = day.root.join(&day.scopes["ServerStorage"][0]).is_file();
+                let what = format!("a script {with_script}, a store {had}, {takes:?}");
+                day.tracker.lock_recover().switches = [false, true];
+                {
+                    let mut studio = day.studio.borrow_mut();
+                    let mut node = studio.nodes["code"].clone();
+                    (node.name, node.class, node.source) = ("Alone".into(), "Folder".into(), None);
+                    node.parent = Some("root2".into());
+                    studio.nodes.insert("alone".into(), node);
+                    studio.nodes.get_mut("code").unwrap().source = Some("return 'new'\n".into());
                 }
-            }
+                for command in takes {
+                    if let Err(error) = day.run(command) {
+                        wrong.push(format!("{what} {command}: {error:#}"));
+                        break;
+                    }
+                    if day.stand()?[0].contains("ServerStorage/Alone") {
+                        wrong.push(format!("{what} {command}: came"));
+                        break;
+                    }
+                }
+                Ok(())
+            });
         }
     }
-    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
-    Ok(())
+    checks.run()
 }
 
 #[test]
 fn only_code_mode_takes_what_moves_to_another_service_with_its_script() -> Result<()> {
-    let mut wrong = Vec::new();
+    let mut checks = Cases::default();
     for takes in TAKES {
-        let fixture = day_fixture()?;
-        let below = [
-            ("kit", "Kit", "Folder", "root"),
-            ("code", "Code", "ModuleScript", "kit"),
-            ("deco", "Deco", "Folder", "kit"),
-            ("other", "Other", "ModuleScript", "root2"),
-        ];
-        let mut day = day_of(&fixture, &below)?;
-        day.tracker.lock_recover().switches = [false, true];
-        (day.studio.borrow_mut().nodes.get_mut("kit").unwrap()).parent = Some("root2".into());
-        for command in takes {
-            if let Err(error) = day.run(command) {
-                wrong.push(format!("{takes:?} {command}: {error:#}"));
-                break;
+        checks.add(move |wrong| {
+            let fixture = day_fixture()?;
+            let below = [
+                ("kit", "Kit", "Folder", "root"),
+                ("code", "Code", "ModuleScript", "kit"),
+                ("deco", "Deco", "Folder", "kit"),
+                ("other", "Other", "ModuleScript", "root2"),
+            ];
+            let mut day = day_of(&fixture, &below)?;
+            day.tracker.lock_recover().switches = [false, true];
+            (day.studio.borrow_mut().nodes.get_mut("kit").unwrap()).parent = Some("root2".into());
+            for command in takes {
+                if let Err(error) = day.run(command) {
+                    wrong.push(format!("{takes:?} {command}: {error:#}"));
+                    break;
+                }
             }
-        }
-        let [files, studio] = day.stand()?;
-        if files != studio {
-            wrong.push(format!("{takes:?}: {files:?}, Studio {studio:?}"));
-        }
+            let [files, studio] = day.stand()?;
+            if files != studio {
+                wrong.push(format!("{takes:?}: {files:?}, Studio {studio:?}"));
+            }
+            Ok(())
+        });
     }
-    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
-    Ok(())
+    checks.run()
 }
 
 #[test]
 fn only_code_mode_leaves_nothing_in_the_service_it_moved_from_once_both_are_read() -> Result<()> {
-    let mut wrong = Vec::new();
+    let mut checks = Cases::default();
     let takes: [&[&str]; 5] = [
         &["pl ReplicatedStorage", "pl"],
         &["pl ReplicatedStorage", "pl ServerStorage"],
@@ -768,84 +772,91 @@ fn only_code_mode_leaves_nothing_in_the_service_it_moved_from_once_both_are_read
     ];
     for first in ["pl", "lon"] {
         for takes in takes {
-            let fixture = day_fixture()?;
-            let below = [
-                ("deco", "Deco", "Folder", "root2"),
-                ("leaf", "Leaf", "Folder", "deco"),
-                ("code", "Code", "ModuleScript", "root"),
-                ("other", "Other", "ModuleScript", "root2"),
-            ];
-            let mut day = day_of(&fixture, &below)?;
-            day.tracker.lock_recover().switches = [false, true];
-            (day.studio.borrow_mut().nodes.get_mut("deco").unwrap()).parent = Some("root".into());
-            day.run(first)?;
-            let code = Node {
-                parent: Some("deco".into()),
-                name: "New".into(),
-                ..day.studio.borrow().nodes["code"].clone()
-            };
-            day.studio.borrow_mut().nodes.insert("new".into(), code);
-            for command in takes {
-                if let Err(error) = day.run(command) {
-                    wrong.push(format!("{first} {takes:?} {command}: {error:#}"));
-                    break;
+            checks.add(move |wrong| {
+                let fixture = day_fixture()?;
+                let below = [
+                    ("deco", "Deco", "Folder", "root2"),
+                    ("leaf", "Leaf", "Folder", "deco"),
+                    ("code", "Code", "ModuleScript", "root"),
+                    ("other", "Other", "ModuleScript", "root2"),
+                ];
+                let mut day = day_of(&fixture, &below)?;
+                day.tracker.lock_recover().switches = [false, true];
+                (day.studio.borrow_mut().nodes.get_mut("deco").unwrap()).parent =
+                    Some("root".into());
+                day.run(first)?;
+                let code = Node {
+                    parent: Some("deco".into()),
+                    name: "New".into(),
+                    ..day.studio.borrow().nodes["code"].clone()
+                };
+                day.studio.borrow_mut().nodes.insert("new".into(), code);
+                for command in takes {
+                    if let Err(error) = day.run(command) {
+                        wrong.push(format!("{first} {takes:?} {command}: {error:#}"));
+                        break;
+                    }
                 }
-            }
-            let [files, studio] = day.stand()?;
-            if files != studio {
-                wrong.push(format!("{first} {takes:?}: {files:?}, Studio {studio:?}"));
-            }
+                let [files, studio] = day.stand()?;
+                if files != studio {
+                    wrong.push(format!("{first} {takes:?}: {files:?}, Studio {studio:?}"));
+                }
+                Ok(())
+            });
         }
     }
-    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
-    Ok(())
+    checks.run()
 }
 
 #[test]
 fn what_the_files_made_goes_with_the_script_that_studio_put_below_it_elsewhere() -> Result<()> {
-    let mut wrong = Vec::new();
+    let mut checks = Cases::default();
     for switches in [[false, true], [true, true]] {
         let before: [&[&str]; 3] = [&["lon"], &["lon", "pl"], &["pl", "lon"]];
-        for (before, takes) in (before.iter()).flat_map(|before| [(before, "pl"), (before, "lon")])
+        for (before, takes) in
+            (before.into_iter()).flat_map(|before| [(before, "pl"), (before, "lon")])
         {
-            let fixture = day_fixture()?;
-            let below = [
-                ("box", "Box", "Folder", "root2"),
-                ("code", "Code", "ModuleScript", "root"),
-            ];
-            let mut day = day_of(&fixture, &below)?;
-            day.tracker.lock_recover().switches = switches;
-            day.edit_row(json!({
-                "op": "add", "service": "ServerStorage", "parent": "box",
-                "name": "Made", "class": "Folder", "id": "made",
-            }))?;
-            day.run("ps")?;
-            let made = (day.studio.borrow().nodes.iter())
-                .find(|(_, node)| node.name == "Made")
-                .map(|(id, _)| id.clone())
-                .context("Studio did not get it")?;
-            (day.studio.borrow_mut().nodes.get_mut(&made).unwrap()).parent = Some("root".into());
-            day.tracker.lock_recover().checkpoint = true;
-            for command in *before {
-                day.run(command)?;
-            }
-            let code = Node {
-                parent: Some(made),
-                name: "New".into(),
-                ..day.studio.borrow().nodes["code"].clone()
-            };
-            day.studio.borrow_mut().nodes.insert("new".into(), code);
-            let took = day.run(takes);
-            let [files, studio] = day.stand()?;
-            if files != studio || took.is_err() {
-                wrong.push(format!(
-                    "{switches:?} {before:?} {takes}: {took:?} {files:?}, Studio {studio:?}"
-                ));
-            }
+            checks.add(move |wrong| {
+                let fixture = day_fixture()?;
+                let below = [
+                    ("box", "Box", "Folder", "root2"),
+                    ("code", "Code", "ModuleScript", "root"),
+                ];
+                let mut day = day_of(&fixture, &below)?;
+                day.tracker.lock_recover().switches = switches;
+                day.edit_row(json!({
+                    "op": "add", "service": "ServerStorage", "parent": "box",
+                    "name": "Made", "class": "Folder", "id": "made",
+                }))?;
+                day.run("ps")?;
+                let made = (day.studio.borrow().nodes.iter())
+                    .find(|(_, node)| node.name == "Made")
+                    .map(|(id, _)| id.clone())
+                    .context("Studio did not get it")?;
+                (day.studio.borrow_mut().nodes.get_mut(&made).unwrap()).parent =
+                    Some("root".into());
+                day.tracker.lock_recover().checkpoint = true;
+                for command in before {
+                    day.run(command)?;
+                }
+                let code = Node {
+                    parent: Some(made),
+                    name: "New".into(),
+                    ..day.studio.borrow().nodes["code"].clone()
+                };
+                day.studio.borrow_mut().nodes.insert("new".into(), code);
+                let took = day.run(takes);
+                let [files, studio] = day.stand()?;
+                if files != studio || took.is_err() {
+                    wrong.push(format!(
+                        "{switches:?} {before:?} {takes}: {took:?} {files:?}, Studio {studio:?}"
+                    ));
+                }
+                Ok(())
+            });
         }
     }
-    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
-    Ok(())
+    checks.run()
 }
 
 #[test]
@@ -898,7 +909,7 @@ fn what_only_code_mode_left_behind_goes_once_a_script_comes_below_it() -> Result
         &[("pl", &moves), ("lon", &edits_there), (LIVE, &comes)],
         &[("pl", &moves), ("lon", &adds_there), (LIVE, &comes)],
     ];
-    let mut wrong = Vec::new();
+    let mut checks = Cases::default();
     let none = |_: &mut Day<'_>| Ok(());
     let heard: [&[Step<'_>]; 6] = [
         &[("lon", &none), (LIVE, &moves), (LIVE, &comes)],
@@ -930,12 +941,13 @@ fn what_only_code_mode_left_behind_goes_once_a_script_comes_below_it() -> Result
     ];
     for known in [false, true] {
         for (at, steps) in heard.iter().enumerate() {
-            let what = format!("known {known}, heard {at}");
-            match in_only_code_mode_of(known, &below, steps, true) {
-                Ok([files, studio]) if files == studio => {}
-                Ok([files, studio]) => wrong.push(format!("{what}: {files:?}, Studio {studio:?}")),
-                Err(error) => wrong.push(format!("{what}: {error:#}")),
-            }
+            checks.add(move |_| {
+                let what = format!("known {known}, heard {at}");
+                let ended = in_only_code_mode_of(known, &below, steps, true);
+                let [files, studio] = ended.with_context(|| what.clone())?;
+                assert_eq!(files, studio, "{what}");
+                Ok(())
+            });
         }
         for (at, steps) in steps.iter().enumerate() {
             let commands = steps
@@ -943,19 +955,19 @@ fn what_only_code_mode_left_behind_goes_once_a_script_comes_below_it() -> Result
                 .map(|(command, _)| *command)
                 .collect::<Vec<_>>();
             let what = format!("known {known}, {at} {commands:?}");
-            match in_only_code_mode(known, &below, steps) {
-                Ok([files, studio]) if files == studio => {}
-                Ok([files, studio]) => wrong.push(format!("{what}: {files:?}, Studio {studio:?}")),
-                Err(error) => wrong.push(format!("{what}: {error:#}")),
-            }
+            checks.add(move |_| {
+                let ended = in_only_code_mode(known, &below, steps);
+                let [files, studio] = ended.with_context(|| what.clone())?;
+                assert_eq!(files, studio, "{what}");
+                Ok(())
+            });
         }
     }
-    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
-    Ok(())
+    checks.run()
 }
 
 /// A command and the edit before it.
-type Step<'a> = (&'a str, &'a dyn Fn(&mut Day<'_>) -> Result<()>);
+type Step<'a> = (&'a str, &'a (dyn Fn(&mut Day<'_>) -> Result<()> + Sync));
 
 /// Runs `steps` of commands in "Only code mode", each after an edit, with a
 /// Live Sync that goes on where one is named, and answers what the files have
@@ -1149,7 +1161,7 @@ fn a_value_studio_does_not_keep_leaves_what_a_switch_holds_back() -> Result<()> 
         ("shift", "Shift", "Folder", "root"),
         ("other", "Other", "ModuleScript", "root2"),
     ];
-    let mut wrong = Vec::new();
+    let mut checks = Cases::default();
     for switches in SWITCHES {
         // Whether the files change something in the store that gets a new script.
         for (proves, alone) in [(true, false), (false, false), (true, true), (false, true)] {
@@ -1160,157 +1172,162 @@ fn a_value_studio_does_not_keep_leaves_what_a_switch_holds_back() -> Result<()> 
                 (None, &["pl", "ps", "pl"]),
                 (None, &["ps", "pl", "ps"]),
             ] {
-                let what =
-                    format!("{switches:?}, known {proves}, alone {alone}, {first:?} {commands:?}");
-                let fixture = day_fixture()?;
-                let day = day_of(&fixture, &below)?;
-                day.tracker.lock_recover().proves = proves;
-                (day.studio.borrow_mut().nodes.get_mut("run").unwrap()).value =
-                    Some("Server".into());
-                let mut work = Work::of(day, Rng(1), switches);
-                work.attempt("lon")?;
-                work.day.tracker.lock_recover().switches = switches;
-                {
-                    let mut studio = work.day.studio.borrow_mut();
-                    studio.nodes.get_mut("kit").unwrap().parent = Some("root2".into());
-                    let run = studio.nodes.get_mut("run").unwrap();
-                    run.value = Some("Client".into());
-                    run.source = Some("return 'new'\n".into());
-                    for id in ["run", "deco", "shift"] {
-                        let node = studio.nodes.get_mut(id).unwrap();
-                        node.attributes.insert("Own".into(), format!("own {id}"));
-                    }
-                }
-                if let Some(command) = first {
-                    work.attempt(command)?;
-                }
-                let service = "ReplicatedStorage";
-                let from = [service, "ServerStorage"];
-                let lamp = (!alone).then_some(("ServerStorage", "lamp"));
-                for (service, path) in [(service, "light")].into_iter().chain(lamp) {
-                    work.day.edit_row(json!({
-                        "op": "set", "service": service, "path": path,
-                        "attributes": {LIMITED: "over"},
-                    }))?;
-                }
-                if alone {
-                    // A push proves no service then.
-                    work.day.counter = 1;
-                } else {
-                    work.day.move_row("shift", from, "other")?;
-                }
-                // Last, since an edit gives a new script its row.
-                let folder = work.day.root.join(&work.day.scopes["ServerStorage"][1]);
-                fs::create_dir_all(&folder)?;
-                fs::write(folder.join("Fresh.luau"), "return 'fresh'\n")?;
-                let mut sent = false;
-                for command in commands {
-                    match work.attempt(command) {
-                        Ok(Some(_)) => {}
-                        Ok(None) => {
-                            wrong.push(format!("{what}: {command} waits for a decision"));
-                            break;
-                        }
-                        Err(error) => {
-                            wrong.push(format!("{what} {command}: {error:#}"));
-                            break;
-                        }
-                    }
-                    sent |= *command != "pl";
-                    if let Err(error) = Tree::read(&work.day.files()?)
-                        && (sent || !error.contains("Fresh.luau"))
+                checks.add(move |wrong| {
+                    let what = format!(
+                        "{switches:?}, known {proves}, alone {alone}, {first:?} {commands:?}"
+                    );
+                    let fixture = day_fixture()?;
+                    let day = day_of(&fixture, &below)?;
+                    day.tracker.lock_recover().proves = proves;
+                    (day.studio.borrow_mut().nodes.get_mut("run").unwrap()).value =
+                        Some("Server".into());
+                    let mut work = Work::of(day, Rng(1), switches);
+                    work.attempt("lon")?;
+                    work.day.tracker.lock_recover().switches = switches;
                     {
-                        wrong.push(format!("{what} {command}: {error}"));
-                    }
-                    let run = work.day.studio.borrow().nodes["run"].value.clone();
-                    if run.as_deref() != Some("Client") {
-                        wrong.push(format!("{what} {command}: the script runs on {run:?}"));
-                    }
-                    let [files, studio] = work.day.marks()?;
-                    for id in ["run", "deco", "shift"] {
-                        let mark = format!("own {id}");
-                        if !studio.contains_key(&mark) {
-                            wrong.push(format!("{what} {command}: Studio lost {mark}"));
-                        }
-                        let is_held = switches[0] || id != "run";
-                        if is_held && files.contains_key(&mark) {
-                            wrong.push(format!("{what} {command}: {mark} came"));
+                        let mut studio = work.day.studio.borrow_mut();
+                        studio.nodes.get_mut("kit").unwrap().parent = Some("root2".into());
+                        let run = studio.nodes.get_mut("run").unwrap();
+                        run.value = Some("Client".into());
+                        run.source = Some("return 'new'\n".into());
+                        for id in ["run", "deco", "shift"] {
+                            let node = studio.nodes.get_mut(id).unwrap();
+                            node.attributes.insert("Own".into(), format!("own {id}"));
                         }
                     }
-                    let [files, _] = work.day.stand()?;
-                    let shift = files.iter().filter(|at| at.ends_with("/Shift"));
-                    let shift = shift.collect::<Vec<_>>();
-                    let to = ["ServerStorage/Other/Shift", "ReplicatedStorage/Shift"];
-                    if shift != [to[usize::from(alone)]] {
-                        wrong.push(format!("{what} {command}: {shift:?}"));
+                    if let Some(command) = first {
+                        work.attempt(command)?;
                     }
-                    let held = row_in_files(&work.day, service, "Light")?;
-                    if !format!("{held:?}").contains("over") {
-                        wrong.push(format!("{what} {command}: the files have {held:?}"));
+                    let service = "ReplicatedStorage";
+                    let from = [service, "ServerStorage"];
+                    let lamp = (!alone).then_some(("ServerStorage", "lamp"));
+                    for (service, path) in [(service, "light")].into_iter().chain(lamp) {
+                        work.day.edit_row(json!({
+                            "op": "set", "service": service, "path": path,
+                            "attributes": {LIMITED: "over"},
+                        }))?;
                     }
-                }
+                    if alone {
+                        // A push proves no service then.
+                        work.day.counter = 1;
+                    } else {
+                        work.day.move_row("shift", from, "other")?;
+                    }
+                    // Last, since an edit gives a new script its row.
+                    let folder = work.day.root.join(&work.day.scopes["ServerStorage"][1]);
+                    fs::create_dir_all(&folder)?;
+                    fs::write(folder.join("Fresh.luau"), "return 'fresh'\n")?;
+                    let mut sent = false;
+                    for command in commands {
+                        match work.attempt(command) {
+                            Ok(Some(_)) => {}
+                            Ok(None) => {
+                                wrong.push(format!("{what}: {command} waits for a decision"));
+                                break;
+                            }
+                            Err(error) => {
+                                wrong.push(format!("{what} {command}: {error:#}"));
+                                break;
+                            }
+                        }
+                        sent |= *command != "pl";
+                        if let Err(error) = Tree::read(&work.day.files()?)
+                            && (sent || !error.contains("Fresh.luau"))
+                        {
+                            wrong.push(format!("{what} {command}: {error}"));
+                        }
+                        let run = work.day.studio.borrow().nodes["run"].value.clone();
+                        if run.as_deref() != Some("Client") {
+                            wrong.push(format!("{what} {command}: the script runs on {run:?}"));
+                        }
+                        let [files, studio] = work.day.marks()?;
+                        for id in ["run", "deco", "shift"] {
+                            let mark = format!("own {id}");
+                            if !studio.contains_key(&mark) {
+                                wrong.push(format!("{what} {command}: Studio lost {mark}"));
+                            }
+                            let is_held = switches[0] || id != "run";
+                            if is_held && files.contains_key(&mark) {
+                                wrong.push(format!("{what} {command}: {mark} came"));
+                            }
+                        }
+                        let [files, _] = work.day.stand()?;
+                        let shift = files.iter().filter(|at| at.ends_with("/Shift"));
+                        let shift = shift.collect::<Vec<_>>();
+                        let to = ["ServerStorage/Other/Shift", "ReplicatedStorage/Shift"];
+                        if shift != [to[usize::from(alone)]] {
+                            wrong.push(format!("{what} {command}: {shift:?}"));
+                        }
+                        let held = row_in_files(&work.day, service, "Light")?;
+                        if !format!("{held:?}").contains("over") {
+                            wrong.push(format!("{what} {command}: the files have {held:?}"));
+                        }
+                    }
+                    Ok(())
+                });
             }
         }
     }
-    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
-    Ok(())
+    checks.run()
 }
 
 #[test]
 fn a_run_context_that_a_switch_holds_back_keeps_the_file_of_its_script() -> Result<()> {
-    let mut wrong = Vec::new();
+    let mut checks = Cases::default();
     for switches in SWITCHES {
         for edits_text in [false, true] {
             for takes in TAKES {
-                let what = format!("{switches:?}, text {edits_text}, {takes:?}");
-                let fixture = day_fixture()?;
-                let below = [
-                    ("kit", "Kit", "Folder", "root"),
-                    ("run", "Run", "Script", "kit"),
-                    ("other", "Other", "ModuleScript", "root2"),
-                ];
-                let mut day = day_of(&fixture, &below)?;
-                {
-                    let mut studio = day.studio.borrow_mut();
-                    let run = studio.nodes.get_mut("run").unwrap();
-                    run.source = Some("return 'run'\n".into());
-                    run.value = Some("Server".into());
-                }
-                day.run("pl")?;
-                let before = day.scripts()?;
-                day.tracker.lock_recover().switches = switches;
-                {
-                    let mut studio = day.studio.borrow_mut();
-                    let run = studio.nodes.get_mut("run").unwrap();
-                    run.value = Some("Client".into());
-                    if edits_text {
-                        run.source = Some("return 'new'\n".into());
+                checks.add(move |wrong| {
+                    let what = format!("{switches:?}, text {edits_text}, {takes:?}");
+                    let fixture = day_fixture()?;
+                    let below = [
+                        ("kit", "Kit", "Folder", "root"),
+                        ("run", "Run", "Script", "kit"),
+                        ("other", "Other", "ModuleScript", "root2"),
+                    ];
+                    let mut day = day_of(&fixture, &below)?;
+                    {
+                        let mut studio = day.studio.borrow_mut();
+                        let run = studio.nodes.get_mut("run").unwrap();
+                        run.source = Some("return 'run'\n".into());
+                        run.value = Some("Server".into());
                     }
-                    let other = studio.nodes.get_mut("other").unwrap();
-                    other.source = Some("return 'other new'\n".into());
-                }
-                for command in takes {
-                    if let Err(error) = day.run(command) {
-                        wrong.push(format!("{what} {command}: {error:#}"));
-                        break;
+                    day.run("pl")?;
+                    let before = day.scripts()?;
+                    day.tracker.lock_recover().switches = switches;
+                    {
+                        let mut studio = day.studio.borrow_mut();
+                        let run = studio.nodes.get_mut("run").unwrap();
+                        run.value = Some("Client".into());
+                        if edits_text {
+                            run.source = Some("return 'new'\n".into());
+                        }
+                        let other = studio.nodes.get_mut("other").unwrap();
+                        other.source = Some("return 'other new'\n".into());
                     }
-                    let now = day.scripts()?;
-                    if switches[0] && now != before {
-                        wrong.push(format!("{what} {command}: {now:?} was {before:?}"));
-                        break;
+                    for command in takes {
+                        if let Err(error) = day.run(command) {
+                            wrong.push(format!("{what} {command}: {error:#}"));
+                            break;
+                        }
+                        let now = day.scripts()?;
+                        if switches[0] && now != before {
+                            wrong.push(format!("{what} {command}: {now:?} was {before:?}"));
+                            break;
+                        }
+                        if let Err(error) = Tree::read(&day.files()?) {
+                            wrong.push(format!("{what} {command}: {error}"));
+                            break;
+                        }
                     }
-                    if let Err(error) = Tree::read(&day.files()?) {
-                        wrong.push(format!("{what} {command}: {error}"));
-                        break;
+                    let there = day.studio.borrow().nodes["run"].clone();
+                    if there.value.as_deref() != Some("Client") {
+                        wrong.push(format!("{what}: Studio has {there:?}"));
                     }
-                }
-                let there = day.studio.borrow().nodes["run"].clone();
-                if there.value.as_deref() != Some("Client") {
-                    wrong.push(format!("{what}: Studio has {there:?}"));
-                }
+                    Ok(())
+                });
             }
         }
     }
-    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
-    Ok(())
+    checks.run()
 }
