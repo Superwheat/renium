@@ -7156,6 +7156,93 @@ mod tests {
         Ok(())
     }
 
+    /// `rbx bs` counts the instances of one name in the store, and `rbx tr` shows
+    /// them as the files and the store make them.
+    #[test]
+    fn instances_of_one_name_have_the_order_of_their_store() -> Result<()> {
+        use crate::tests::support::{settings_document, settings_instance, temp_dir};
+        let shapes = [
+            (
+                r#""Shared":{"$path":"lib"}"#,
+                "/Shared.renium",
+                ["Shared", "Folder"],
+            ),
+            (r#""$path":"lib""#, ".renium", ["ReplicatedStorage"; 2]),
+        ];
+        let own = r#"{"name":"Lib","tree":{"$path":"main.luau"}}"#;
+        let kinds: [&[_]; 3] = [
+            &[("X.luau", "X")],
+            &[("init.luau", "Lib"), ("X.luau", "X")],
+            &[("default.project.json", own), ("main.luau", "Lib")],
+        ];
+        let held: [&[_]; 4] = [
+            &[],
+            &["Script", "Folder"],
+            &["Folder", "Script"],
+            &["Folder"],
+        ];
+        for ((tree, store, [name, class]), kind, held) in shapes.iter().flat_map(|shape| {
+            let held = held.iter().map(move |held| (shape, held));
+            held.flat_map(|(shape, held)| kinds.iter().map(move |kind| (shape, kind, held)))
+        }) {
+            let root = temp_dir("order-of-store");
+            fs::create_dir_all(root.join("lib/Lib"))?;
+            fs::create_dir_all(root.join("lib/Lib-a"))?;
+            fs::create_dir_all(root.join("instances/ReplicatedStorage"))?;
+            let project = format!(
+                r#"{{"name":"x","tree":{{"$className":"DataModel","ReplicatedStorage":{{{tree}}}}}}}"#
+            );
+            fs::write(root.join("default.project.json"), project)?;
+            for file in [
+                "Lib.luau",
+                "Lib.server.luau",
+                "Lib.client.luau",
+                "Lib-a/A.luau",
+                "Lib b.luau",
+            ] {
+                fs::write(root.join("lib").join(file), "return 1")?;
+            }
+            for (file, text) in *kind {
+                fs::write(root.join("lib/Lib").join(file), text)?;
+            }
+            let store = root.join(format!("instances/ReplicatedStorage{store}"));
+            let mut rows = vec![settings_instance("s", *name, *class, None)];
+            for class in *held {
+                rows.push(settings_instance(*class, "Lib", *class, Some(0)));
+                if *class == "Folder" {
+                    let (file, _) = kind[kind.len() - 1];
+                    let (name, above) = (file.trim_end_matches(".luau"), Some(rows.len() - 1));
+                    rows.push(settings_instance("below", name, "ModuleScript", above));
+                }
+            }
+            settings_document(rows).write_file(&store)?;
+            let loaded = load_project(None, Some(&root))?;
+            let of_name = |store: &Path| {
+                let rows = SettingsBytecode::read_file(store)?.instances;
+                let rows = rows.into_iter().filter(|row| row.name == "Lib");
+                let rows = rows.map(|row| (row.settings_id, row.class_name));
+                Ok::<_, anyhow::Error>(rows.unzip::<_, _, Vec<_>, Vec<_>>())
+            };
+            let shown = || {
+                let stage = stage_project(&loaded)?;
+                of_name(&service_settings_path(
+                    &stage.root().join("ReplicatedStorage"),
+                ))
+            };
+            let before = shown()?.1;
+            crate::bytecode::take_in_script_files(&store)?;
+            let (ids, classes) = shown()?;
+            assert_eq!(ids.len(), 4, "{tree} {kind:?} {held:?}");
+            assert_eq!(ids, of_name(&store)?.0, "{tree} {kind:?} {held:?}");
+            // A service without other sources has its files only once it is read.
+            if before.len() == classes.len() {
+                assert_eq!(classes, before, "{tree} {kind:?} {held:?}");
+            }
+            fs::remove_dir_all(root)?;
+        }
+        Ok(())
+    }
+
     /// Studio has one script for a project in a folder, and the store of the folder
     /// around it a row for the project and one for its file, once an edit wrote it.
     #[test]

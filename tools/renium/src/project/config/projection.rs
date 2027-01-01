@@ -34,7 +34,7 @@ use crate::settings::bytecode::{
     SettingsBytecode, SettingsBytecodeInstance, is_reference_object, reindex_reference_indices,
 };
 use crate::settings::equivalence::migrate_legacy_property;
-use crate::settings::instance::PropertyScope;
+use crate::settings::instance::{PropertyScope, remap_ref_indices};
 use crate::settings::tree::{editor_child_stems, settings_children_by_parent};
 use crate::system::contents::note_own;
 use crate::system::files::{
@@ -3059,6 +3059,8 @@ fn merge_settings_document_at_target(
                 .unwrap_or(target_index);
             // Of several of one name, the one that is most like it. An edit has
             // spelled one of a project of its own as its folder is.
+            let of_files = is_apart && is_of_files(source_instance);
+            let is_folder = of_files && source_instance.class_name == "Folder";
             let unlike = |child: usize| {
                 let there = &destination.instances[child];
                 let is_spelled_so = there.name == source_instance.name;
@@ -3069,15 +3071,18 @@ fn merge_settings_document_at_target(
                         !is_spelled_so,
                         there.class_name != source_instance.class_name,
                         holds_some[child] != holds[source_index],
-                        context_of(there) != context_of(source_instance),
+                        !is_folder && context_of(there) != context_of(source_instance),
                     )
                 })
             };
             let child = held.get_mut(parent).and_then(|children| {
                 let mut found = None;
                 for (at, child) in children.iter().enumerate() {
+                    // Of several files, the one whose instance this is not comes
+                    // anew behind the others, so it is the last.
                     if let Some(far) = unlike(*child)
-                        && found.is_none_or(|(held, _)| far < held)
+                        && found
+                            .is_none_or(|(held, _)| far < held || of_files && far == held && far.1)
                     {
                         found = Some((far, at));
                         if far == (false, false, false, false) {
@@ -3147,7 +3152,74 @@ fn merge_settings_document_at_target(
         single_root,
         source,
     )?;
+    if is_apart {
+        put_in_order_of_store(&mut destination, &index_map);
+    }
     keep_stage_document(settings_path, destination)
+}
+
+/// Gives the instances of one name in `document` the order they have in a store, as
+/// an edit of it counts them, and has those that it lacks follow. `places` has the
+/// row here of each row there.
+fn put_in_order_of_store(document: &mut SettingsBytecode, places: &HashMap<usize, usize>) {
+    let mut ranks = vec![usize::MAX; document.instances.len()];
+    for (rank, row) in places {
+        ranks[*row] = *rank;
+    }
+    let rows = document.instances.iter().enumerate();
+    let rows = rows.filter_map(|(row, instance)| Some((row, instance.parent_index?, instance)));
+    let mut last = vec![0; ranks.len()];
+    let mut mixed = HashSet::new();
+    for (row, above, _) in rows.clone() {
+        if ranks[row] < last[above] {
+            mixed.insert(above);
+        }
+        last[above] = ranks[row];
+    }
+    let mut named = BTreeMap::<_, Vec<_>>::new();
+    for (row, above, instance) in rows.filter(|(_, above, _)| mixed.contains(above)) {
+        let name = instance.name.to_ascii_lowercase();
+        named.entry((above, name)).or_default().push(row);
+    }
+    named.retain(|_, rows| !rows.is_sorted_by_key(|row| ranks[*row]));
+    if named.is_empty() {
+        return;
+    }
+    let children = settings_children_by_parent(document);
+    let mut order = (0..document.instances.len()).collect::<Vec<_>>();
+    // Those further down first: what is below an instance goes with it.
+    for mut rows in named.into_values().rev() {
+        rows.sort_by_key(|row| ranks[*row]);
+        let (mut places, mut moved) = (Vec::new(), Vec::new());
+        for row in rows {
+            let mut below = vec![row];
+            let mut at = 0;
+            while let Some(row) = below.get(at) {
+                below.extend(&children[*row]);
+                at += 1;
+            }
+            below.sort_unstable();
+            moved.extend(below.iter().map(|place| order[*place]));
+            places.extend(below);
+        }
+        places.sort_unstable();
+        for (place, row) in places.into_iter().zip(moved) {
+            order[place] = row;
+        }
+    }
+    let mut new = vec![None; order.len()];
+    for (place, row) in order.iter().enumerate() {
+        new[*row] = Some(place);
+    }
+    let mut rows = std::mem::take(&mut document.instances)
+        .into_iter()
+        .map(Some)
+        .collect::<Vec<_>>();
+    document.instances = order.iter().filter_map(|row| rows[*row].take()).collect();
+    for instance in &mut document.instances {
+        instance.parent_index = instance.parent_index.and_then(|above| new[above]);
+    }
+    remap_ref_indices(document, &new);
 }
 
 /// Gives the instance that the stage made as `id` another one, where a store
