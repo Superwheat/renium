@@ -7882,7 +7882,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         && args.annotate.is_none();
     wanted.whole = windowless && any_size;
     let window = access.and_then(|()| capture_window(bridge, use_studio, gui_target, player));
-    let source = match window {
+    let mut source = match window {
         Ok(window) => gui_capture::Source::Window(Box::new(match size.filter(|_| any_size) {
             Some(size) => window.drawn_in(size),
             None => window,
@@ -7913,6 +7913,9 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         Some(output) => output.clone(),
         None => captures::new_file("shot", "png")?,
     };
+    if View::shows_another(&wanted) || args.preview.is_some() {
+        source.keep_still();
+    }
     let view = View::take(bridge, gui_target, player, &wanted, None)?;
     // A picture of one thing is about that thing; another one also says what
     // is wrong on the screen and with what was built since the last one.
@@ -7967,7 +7970,9 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     if let Some(before) = before {
         let token = view.as_ref().map(|view| &view.token);
         let compared = same_as((bridge, gui_target, player), &output, before, token, look);
-        view.map(|view| view.give_back(bridge, None)).transpose()?;
+        let said = view.map(|view| view.give_back(bridge, None)).transpose();
+        source.let_go();
+        said?;
         return compared;
     }
     let taken_from = view.as_ref().filter(|_| args.around.is_none());
@@ -7981,6 +7986,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             gui_capture::capture(args, bridge, gui_target, source, &output, taken_from, see)
         });
     let said = view.map(|view| view.give_back(bridge, None)).transpose();
+    source.let_go();
     let mut picture = picture?;
     picture.wrong.extend(lacks);
     let asked = args.view.look_at.is_some() || args.crop.is_some() || args.preview.is_some();
@@ -8107,6 +8113,12 @@ pub(super) struct View {
 }
 
 impl View {
+    /// Whether `args` ask for another view than the one Studio shows.
+    fn shows_another(args: &CameraArgs) -> bool {
+        let plain = !args.no_ui && !args.lit && args.level.is_none();
+        args.look_at.is_some() || args.from.is_some() || !plain
+    }
+
     /// None when `args` ask for nothing. `watched` is for a recording: the view
     /// outlives the request, up to that time, and what it shows is watched.
     pub(super) fn take(
@@ -8121,8 +8133,7 @@ impl View {
             args.fov.is_none() || !nothing,
             "--fov goes with --look-at or --from"
         );
-        let plain = !args.no_ui && !args.lit && args.level.is_none();
-        if nothing && plain && watched.is_none() {
+        if !Self::shows_another(args) && watched.is_none() {
             return Ok(None);
         }
         let point = args

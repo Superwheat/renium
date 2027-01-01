@@ -10,6 +10,12 @@ constexpr std::uint32_t kFilmVersion = 1;
 constexpr std::uint32_t kFilmSlots = 120;
 constexpr std::size_t kFilmPictures = 8192;
 
+// What is asked for: a recording, one picture with all its colors, or that the
+// window goes on showing its picture while others are drawn and taken.
+enum FilmKind : std::uint32_t { kFilm, kWhole, kStill };
+// For so many seconds at most.
+constexpr int kStillSeconds = 10;
+
 struct FilmSlot {
     // The how manieth picture it holds, and 0 while it is free.
     std::atomic<std::uint64_t> number;
@@ -41,7 +47,7 @@ inline std::uint8_t* FilmPicture(FilmHeader* header, std::size_t slot) {
 struct FilmRequest {
     std::uint32_t size, version, start, host;
     double fps;
-    std::uint32_t done, whole;
+    std::uint32_t done, kind;
     wchar_t name[128];
     char error[256];
 };

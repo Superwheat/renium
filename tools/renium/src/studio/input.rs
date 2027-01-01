@@ -194,6 +194,7 @@ impl Drop for ThreadDpiAwareness {
 pub struct StudioWindow {
     pub label: String,
     shown: Shown,
+    still: Option<super::film::Still>,
 }
 
 /// Where Studio shows its 3D view.
@@ -235,6 +236,23 @@ impl StudioWindow {
         Ok((side(width), side(height)))
     }
 
+    /// Has the window go on showing what it shows, so that who works there does
+    /// not see the other views that pictures are taken of until `let_go`.
+    pub(crate) fn keep_still(&mut self) -> Result<()> {
+        if matches!(self.shown, Shown::Window(_))
+            && let Some(place) = self.place()?
+        {
+            self.still = super::film::Still::start(self.pid()?, place.view)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn let_go(&mut self) {
+        if let Some(still) = self.still.take() {
+            still.end_soon();
+        }
+    }
+
     /// Pictures of this size, where the engine draws them for no window.
     pub(crate) fn drawn_in(mut self, (width, height): (u32, u32)) -> Self {
         if let Shown::Engine(view) = &mut self.shown {
@@ -262,6 +280,7 @@ impl From<(String, platform::WindowHandle)> for StudioWindow {
         Self {
             label,
             shown: Shown::Window(handle),
+            still: None,
         }
     }
 }
@@ -273,6 +292,7 @@ pub(crate) fn windowless(pid: u32, client: bool) -> Option<Result<StudioWindow>>
     Some(session.view(pid, client).map(|view| StudioWindow {
         label: format!("3D view of Studio PID {pid}, which has no window"),
         shown: Shown::Engine(view),
+        still: None,
     }))
 }
 
@@ -626,7 +646,7 @@ pub fn capture_window_rgba(window: &StudioWindow, drawn_size: DrawnSize<'_>) -> 
         Shown::Window(handle) => {
             #[cfg(windows)]
             platform::ensure_drawn_desktop()?;
-            let mut taken = view::picture(&handle.view, drawn_size)?;
+            let mut taken = view::picture(&handle.view, drawn_size, window.still.is_some())?;
             swap_red_and_blue(&mut taken.2);
             Ok(taken)
         }

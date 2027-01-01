@@ -70,8 +70,8 @@ struct Pending {
 struct Film {
     Shared shared;
     std::wstring name;
-    // Whether it takes all colors.
-    bool whole = false;
+    // Whether it takes all colors, or none and the window keeps its picture.
+    bool whole = false, still = false;
     std::int64_t interval = 0;
     std::int64_t next = 0;
 
@@ -103,6 +103,7 @@ struct Film {
     void Collect(ID3D11DeviceContext* context, bool wait);
     void Draw(ID3D11DeviceContext* context, ID3D11Texture2D* back, std::int64_t now);
     void Present(IDXGISwapChain* chain);
+    void Stay(IDXGISwapChain* chain);
     bool Running() const { return shared.header->active.load(std::memory_order_acquire) != 0; }
 };
 
@@ -281,12 +282,43 @@ void Film::Present(IDXGISwapChain* chain) {
     if (whole) Collect(context.it, true);
 }
 
+// Puts the picture of the window over each later one, once that was taken.
+void Film::Stay(IDXGISwapChain* chain) {
+    DXGI_SWAP_CHAIN_DESC desc{};
+    const HWND window = reinterpret_cast<HWND>(shared.header->window.load(std::memory_order_relaxed));
+    if (FAILED(chain->GetDesc(&desc)) || !IsOf(desc, window, true)) return;
+    Com<ID3D11Texture2D> back;
+    Com<ID3D11Device> on;
+    Com<ID3D11DeviceContext> context;
+    Check(chain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(back.Put())), "Studio does not draw with Direct3D 11");
+    back->GetDevice(on.Put());
+    on->GetImmediateContext(context.Put());
+    D3D11_TEXTURE2D_DESC now{};
+    back->GetDesc(&now);
+    LARGE_INTEGER time;
+    QueryPerformanceCounter(&time);
+    if (!picture) {
+        drawn = now;
+        device = on.it;
+        next = time.QuadPart + interval;
+        now.Usage = D3D11_USAGE_DEFAULT;
+        now.CPUAccessFlags = now.MiscFlags = 0;
+        Check(on->CreateTexture2D(&now, nullptr, picture.Put()), "No room for a picture");
+        context->CopyResource(picture.it, back.it);
+    } else if (time.QuadPart > next || on.it != device || now.Width != drawn.Width || now.Height != drawn.Height || now.Format != drawn.Format) {
+        throw std::runtime_error("The view changed or stood still for too long");
+    } else {
+        context->CopyResource(back.it, picture.it);
+    }
+    shared.header->slot[0].number.fetch_add(1, std::memory_order_release);
+}
+
 HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* chain, UINT interval, UINT flags) {
     if (!(flags & DXGI_PRESENT_TEST)) {
         std::unique_lock lock(g_mutex, std::try_to_lock);
-        if (lock) for (const auto& film : g_films) {
-            if (!film->Running()) continue;
-            try { film->Present(chain); }
+        if (lock) for (const bool still : {false, true}) for (const auto& film : g_films) {
+            if (film->still != still || !film->Running()) continue;
+            try { still ? film->Stay(chain) : film->Present(chain); }
             catch (const std::exception& error) { Say(*film->shared.header, error.what()); }
         }
     }
@@ -341,11 +373,12 @@ void Start(const FilmRequest& request) {
     FindPresent();
     std::lock_guard lock(g_mutex);
     End(request.name);
-    if (!request.whole && std::ranges::any_of(g_films, [](const auto& film) { return !film->whole; }))
+    if (request.kind == kFilm && std::ranges::any_of(g_films, [](const auto& film) { return !film->whole && !film->still; }))
         throw std::runtime_error("This Studio is being recorded already");
     auto film = std::make_unique<Film>();
     film->name = request.name;
-    film->whole = request.whole != 0;
+    film->whole = request.kind == kWhole;
+    film->still = request.kind == kStill;
     auto& shared = film->shared;
     shared.host = OpenProcess(SYNCHRONIZE, FALSE, request.host);
     shared.mapping = OpenFileMappingW(FILE_MAP_WRITE, FALSE, request.name);
@@ -355,7 +388,7 @@ void Start(const FilmRequest& request) {
     if (shared.header->version != kFilmVersion || shared.header->slots > kFilmSlots) throw std::runtime_error("Another version of Renium asked for pictures");
     LARGE_INTEGER frequency;
     QueryPerformanceFrequency(&frequency);
-    film->interval = static_cast<std::int64_t>(frequency.QuadPart / request.fps);
+    film->interval = film->still ? frequency.QuadPart * kStillSeconds : static_cast<std::int64_t>(frequency.QuadPart / request.fps);
     Hook();
     film->copier = std::thread(&Film::Copy, film.get());
     g_films.push_back(std::move(film));

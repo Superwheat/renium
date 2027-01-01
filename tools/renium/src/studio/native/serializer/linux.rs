@@ -35,7 +35,7 @@ use super::{
 };
 use crate::editor::types::EditorNativeReplacement;
 use crate::project::workflows::vinegar::wine_path;
-use crate::studio::film::Clock;
+use crate::studio::film::{Clock, Kind};
 use crate::studio::headless::SESSION_VARIABLE;
 use crate::studio::input::Place;
 use crate::studio::native::capture::CaptureUnavailable;
@@ -1208,7 +1208,7 @@ pub(crate) struct FilmHook(#[allow(dead_code)] Kept);
 
 impl FilmHook {
     pub(crate) fn start(pid: u32, memory: &str, fps: f64) -> Result<(Self, Clock)> {
-        let film = Desk::open(pid)?.prepare("film", (memory, Some(fps)))?;
+        let film = Desk::open(pid)?.prepare("film", (memory, Kind::Film, fps))?;
         let (kept, (ticks, a_second)) = film;
         let clock = Clock {
             ticks,
@@ -1218,9 +1218,10 @@ impl FilmHook {
         Ok((Self(kept), clock))
     }
 
-    /// The next picture goes to `memory` with all its colors.
-    pub(crate) fn whole(pid: u32, memory: &str) -> Result<Self> {
-        let (kept, ()) = Desk::open(pid)?.prepare("film", (memory, None::<f64>))?;
+    /// One picture with all its colors goes to `memory`, or none while the
+    /// window keeps the one it shows.
+    pub(crate) fn single(pid: u32, memory: &str, kind: Kind) -> Result<Self> {
+        let (kept, ()) = Desk::open(pid)?.prepare("film", (memory, kind, 0.0))?;
         Ok(Self(kept))
     }
 }

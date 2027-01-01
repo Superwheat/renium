@@ -584,14 +584,14 @@ impl Desk {
     }
 
     fn answer_film(&mut self, arguments: &[u8]) -> Answer {
-        let (id, (name, fps)) = wire::decode::<(u32, (String, Option<f64>))>(arguments)?;
+        let (id, (name, kind, fps)) = wire::decode::<(u32, (String, film::Kind, f64))>(arguments)?;
         let memory = film::Opened::new(&name)?;
-        let (hook, answer) = match fps {
-            Some(fps) => {
+        let (hook, answer) = match kind {
+            film::Kind::Film => {
                 let (hook, clock) = FilmHook::start(self.pid, &memory.name, fps)?;
                 (hook, said(&(clock.ticks, clock.a_second)))
             }
-            None => (FilmHook::whole(self.pid, &memory.name)?, said(&())),
+            _ => (FilmHook::single(self.pid, &memory.name, kind)?, said(&())),
         };
         self.kept.insert(id, Kept::Film(Box::new((hook, memory))));
         answer

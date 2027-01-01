@@ -1,10 +1,9 @@
 //! Studio hands Renium the pictures it draws, for as long as a `FilmHook` lives.
 use super::*;
-use crate::studio::film::Clock;
+use crate::studio::film::{Clock, Kind};
 
 const FILM_REQUEST: u32 = 8;
 const PROBE: u32 = 1;
-const WHOLE: u32 = 2;
 
 pub(crate) struct FilmHook {
     pid: u32,
@@ -14,21 +13,22 @@ pub(crate) struct FilmHook {
 impl FilmHook {
     /// `memory` is the name of what the pictures go to.
     pub(crate) fn start(pid: u32, memory: &str, fps: f64) -> Result<(Self, Clock)> {
-        Ok((Self::of(pid, memory, fps, 0)?, Clock::now()))
+        Ok((Self::of(pid, memory, fps, Kind::Film)?, Clock::now()))
     }
 
-    /// The next picture goes to `memory` with all its colors.
-    pub(crate) fn whole(pid: u32, memory: &str) -> Result<Self> {
-        Self::of(pid, memory, 60.0, WHOLE)
+    /// One picture with all its colors goes to `memory`, or none while the
+    /// window keeps the one it shows.
+    pub(crate) fn single(pid: u32, memory: &str, kind: Kind) -> Result<Self> {
+        Self::of(pid, memory, 60.0, kind)
     }
 
-    fn of(pid: u32, memory: &str, fps: f64, kind: u32) -> Result<Self> {
+    fn of(pid: u32, memory: &str, fps: f64, kind: Kind) -> Result<Self> {
         super::super::probes::run(pid, "", NativeOperation::Recording)?;
         let numbers = [fps.to_bits(), std::process::id().into()];
         ask_helper(
             pid,
             FILM_REQUEST,
-            kind,
+            kind as u32 * 2,
             numbers,
             &[0; 16],
             memory.as_bytes(),

@@ -15,6 +15,16 @@ use super::input::{COVERED, StudioWindow};
 use super::native::serializer::FilmHook;
 
 pub(crate) const VERSION: u32 = 1;
+
+/// What Studio is asked for: a recording, one picture with all its colors, or
+/// that its window goes on showing the picture it has.
+#[derive(Clone, Copy, Debug, serde::Deserialize, PartialEq, serde::Serialize)]
+pub(crate) enum Kind {
+    Film,
+    Whole,
+    Still,
+}
+
 const SLOTS: usize = 120;
 const PICTURES: usize = 8192;
 /// What waits here while the encoder is behind.
@@ -182,7 +192,7 @@ pub(crate) fn whole(pid: u32, place: &super::input::Place) -> Result<super::inpu
     loop {
         let room = (1, bytes.next_multiple_of(4096));
         let shared = Shared::with(pid, place.view, room)?;
-        let _hook = FilmHook::whole(pid, shared.memory.name())?;
+        let _hook = FilmHook::single(pid, shared.memory.name(), Kind::Whole)?;
         let header = shared.header();
         let slot = &header.slot[0];
         while header.wanted.load(Ordering::Acquire) <= room.1 as u64 {
@@ -205,6 +215,57 @@ pub(crate) fn whole(pid: u32, place: &super::input::Place) -> Result<super::inpu
             std::thread::sleep(Duration::from_millis(1));
         }
         bytes = header.wanted.load(Ordering::Acquire) as usize;
+    }
+}
+
+/// As long as this lives the window goes on showing the picture it had, for who
+/// works in that Studio, while another view is drawn and taken.
+pub(crate) struct Still {
+    // Ends before its memory goes.
+    _hook: FilmHook,
+    shared: Shared,
+}
+
+impl Still {
+    /// None where Studio draws nothing just now, as nobody sees a change then, or
+    /// cannot do it.
+    pub(crate) fn start(pid: u32, view: i64) -> Result<Option<Self>> {
+        const LIMIT: Duration = Duration::from_millis(500);
+        let shared = Shared::with(pid, view, (1, 4096))?;
+        let hook = FilmHook::single(pid, shared.memory.name(), Kind::Still)?;
+        let asked = Instant::now();
+        while shared.header().slot[0].number.load(Ordering::Acquire) == 0 {
+            ensure!(
+                shared.header().active.load(Ordering::Acquire) != 0,
+                "{}",
+                shared.error()
+            );
+            // The helper of a Studio that was open before an update takes this for a
+            // picture, and asks for room.
+            let is_old = shared.header().wanted.load(Ordering::Acquire) != 0;
+            if is_old || asked.elapsed() >= LIMIT {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(Some(Self {
+            _hook: hook,
+            shared,
+        }))
+    }
+
+    /// Ends it once Studio has shown its window a few times more: a picture of
+    /// the other view can still be on its way. Nobody has to wait for that.
+    pub(crate) fn end_soon(self) {
+        const PICTURES_ON_THEIR_WAY: u64 = 3;
+        const LIMIT: Duration = Duration::from_millis(250);
+        std::thread::spawn(move || {
+            let shown = || self.shared.header().slot[0].number.load(Ordering::Acquire);
+            let (last, asked) = (shown() + PICTURES_ON_THEIR_WAY, Instant::now());
+            while shown() < last && asked.elapsed() < LIMIT {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
     }
 }
 

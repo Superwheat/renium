@@ -28,6 +28,24 @@ impl Source {
         }
     }
 
+    /// Hides the views that are taken from who works in Studio, if it can.
+    pub(super) fn keep_still(&mut self) {
+        if let Self::Window(window) = self
+            && let Err(error) = window.keep_still()
+        {
+            log_global(
+                5,
+                format_args!("[renium] The view was not kept still: {error:#}"),
+            );
+        }
+    }
+
+    pub(super) fn let_go(&mut self) {
+        if let Self::Window(window) = self {
+            window.let_go();
+        }
+    }
+
     pub(super) fn pixels(
         &self,
         bridge: &BridgeServer,

@@ -225,13 +225,19 @@ impl View {
     }
 }
 
-/// One picture of the view, all of it where the window shows a part.
-pub(super) fn picture(view: &Mutex<View>, drawn_size: DrawnSize<'_>) -> Result<Pixels> {
+/// One picture of the view, all of it where the window shows a part or is kept
+/// `still`.
+pub(super) fn picture(
+    view: &Mutex<View>,
+    drawn_size: DrawnSize<'_>,
+    still: bool,
+) -> Result<Pixels> {
     const LIMIT: Duration = Duration::from_secs(3);
     let mut view = view.lock_recover();
     let pid = view.pid;
     let taken = view.picture(drawn_size, LIMIT, |place| match place.is_cut() {
         true => film::whole(pid, place).context(CUT),
+        false if still => film::whole(pid, place),
         false => platform::rendered(pid, place),
     })?;
     taken.context("Studio's panels kept moving or lay over the viewport while it was captured")
