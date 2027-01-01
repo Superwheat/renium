@@ -419,14 +419,22 @@ fn capture_for_reconcile(
             // The last sync tells of nothing Studio's switches hold back, and a
             // push needs all there is where the files changed something.
             let mut edited = Vec::new();
-            if HeldBack::told(studio_state).is_some() {
+            let switches = HeldBack::told(studio_state);
+            if switches.is_some() {
                 let read = project_compared_paths(context)?;
                 let editor = capture_snapshot(Path::new(&context.root), &read)?;
                 let moved = baseline.moved_paths(&editor).into_iter().collect();
                 edited = services_for_snapshot_paths(context, &moved);
                 files = Some((editor, read));
             }
-            selective_studio_services(context, checkpoint, studio_state, edited)?
+            let mut services =
+                selective_studio_services(context, checkpoint, studio_state, edited)?;
+            if let (Some(switches), Some(services)) = (switches, &mut services) {
+                let state = pull_state_path(Path::new(&context.root), &setup.key);
+                let known = services.iter().cloned().collect();
+                services.extend(switches.read_together(&state, &known));
+            }
+            services
         }
         _ => None,
     };

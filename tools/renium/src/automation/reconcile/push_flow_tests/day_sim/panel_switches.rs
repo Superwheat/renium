@@ -1068,6 +1068,35 @@ fn live_sync_keeps_what_moved_away_before_its_old_place_went() -> Result<()> {
 }
 
 #[test]
+fn a_start_keeps_what_moved_away_before_its_old_place_went() -> Result<()> {
+    let below = [
+        ("code", "Code", "ModuleScript", "root2"),
+        ("deco", "Deco", "Folder", "code"),
+        ("lamp", "Lamp", "Folder", "root2"),
+        ("seat", "Seat", "ModuleScript", "root2"),
+    ];
+    let moves = |day: &mut Day<'_>| {
+        day.run(KNOWN)?;
+        let mut studio = day.studio.borrow_mut();
+        studio.nodes.get_mut("deco").context("no deco")?.parent = Some("root".into());
+        drop(studio);
+        day.edit_row(json!({
+            "op": "set", "service": "ServerStorage", "path": "lamp", "attributes": {LIMITED: "on"},
+        }))
+    };
+    let goes = |day: &mut Day<'_>| {
+        day.studio.borrow_mut().nodes.remove("code");
+        Ok(())
+    };
+    for last in ["lon", LIVE] {
+        let steps: [Step<'_>; 3] = [("lon", &nothing), ("lon", &moves), (last, &goes)];
+        let [files, studio] = in_only_code_mode(true, &below, &steps)?;
+        assert_eq!(files, studio, "{last}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_script_the_files_move_keeps_what_only_code_mode_held_below_it() -> Result<()> {
     let below = [
         ("code", "Code", "ModuleScript", "root"),
