@@ -2811,6 +2811,10 @@ pub(crate) fn scripts_of_folder<T>(
     folder: &Path,
     mut files: Vec<(PathBuf, T)>,
 ) -> Result<Vec<(PathBuf, T)>> {
+    // Which folders are sources can take a listing of them all.
+    if files.is_empty() {
+        return Ok(files);
+    }
     let project = &loaded.project;
     let owners = projection::source_owners(loaded);
     let at = projection_path_key(folder);
