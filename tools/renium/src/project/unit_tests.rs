@@ -24,7 +24,8 @@ use crate::roblox::classes::newer_list;
 use crate::studio::automation::{nil_at, save_long_text, shown_luau_text};
 use crate::system::files::{canonical_path, path_key};
 
-const LONGEST_RUN: Duration = Duration::from_secs(120);
+/// How long the tests may work, whatever else the computer does meanwhile.
+const LONGEST_RUN: Duration = Duration::from_secs(if cfg!(test) { 6 } else { 120 });
 /// The lines of a failed run of all tests that are shown, the last ones.
 const PRINTED: usize = 20;
 /// The characters shown of what scripts asked for by name print and return.
@@ -163,7 +164,8 @@ fn chunk(
     is_native: bool,
 ) -> mlua::Result<mlua::Function> {
     let code = compiled.join().expect("the compiler ends")?;
-    unit_engine::load_code(lua, name, &code, &lua.globals(), is_native)
+    let name = format!("{}{name}", unit_engine::OWN);
+    unit_engine::load_code(lua, &name, &code, &lua.globals(), is_native)
 }
 
 fn number(value: impl Into<f64>) -> Value {
@@ -654,7 +656,8 @@ fn is_measuring(source: &[u8]) -> bool {
 
 pub(crate) fn run(asked: &[PathBuf], project: Option<&Path>) -> Result<()> {
     let own = ["tests", "instances", "services"].map(compiled);
-    let folder = config::load_project(project, None)?.root;
+    let (loaded, _taken) = config::load_project_or_files(project)?;
+    let folder = loaded.root;
     let root = canonical_path(&folder)?;
     let mut files = Vec::new();
     let mut given = None;
@@ -707,14 +710,27 @@ pub(crate) fn run(asked: &[PathBuf], project: Option<&Path>) -> Result<()> {
         tests.push(test);
     }
     let scripts = tests.len();
-    let _watch = unit_engine::Watch::over(&lua, LONGEST_RUN, !measures)?;
+    let watch = unit_engine::Watch::over(&lua, LONGEST_RUN, !measures)?;
     let [tests_code, instances, services] = own;
     let host = host(&lua, &Rc::new(RefCell::new(place)), !measures)?;
     host.set("instances", chunk(&lua, "instances", instances, false)?)?;
     host.set("services", chunk(&lua, "services", services, false)?)?;
     host.set("globals", lua.globals())?;
-    let code = chunk(&lua, "rbx test", tests_code, false)?;
-    let report: Table = code.call((host, tests))?;
+    let code = chunk(&lua, "test", tests_code, false)?;
+    let ended = code.call::<()>((&host, tests));
+    drop(watch);
+    let report = match (host.get::<Option<Table>>("report")?, ended) {
+        (Some(report), Ok(())) => report,
+        (Some(report), Err(error)) => {
+            let failure = lua.create_table()?;
+            failure.set("test", report.get::<String>("at")?)?;
+            let why = unit_engine::ended().unwrap_or_else(|| error.to_string());
+            failure.set("error", format!("{why}; no test after it ran"))?;
+            report.get::<Table>("failures")?.push(failure)?;
+            report
+        }
+        (None, ended) => return Err(ended.expect_err("a run that ends has a report").into()),
+    };
     let failures = (report.get::<Vec<Table>>("failures")?.iter())
         .map(|failure| {
             let error = failure.get::<String>("error")?;
