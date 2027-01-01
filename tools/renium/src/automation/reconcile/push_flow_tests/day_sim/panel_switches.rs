@@ -932,6 +932,68 @@ fn a_script_the_files_move_keeps_what_only_code_mode_held_below_it() -> Result<(
 }
 
 #[test]
+fn what_studio_has_of_its_own_stays_with_what_the_files_move() -> Result<()> {
+    let below = [
+        ("kit", "Kit", "Folder", "root"),
+        ("leaf", "Leaf", "Folder", "kit"),
+        ("lamp", "Lamp", "Folder", "root2"),
+        ("other", "Other", "ModuleScript", "root2"),
+    ];
+    let commands = [
+        ["lon", LIVE],
+        ["lon", "lon"],
+        ["lon", "ps"],
+        [LIVE, LIVE],
+        [LIVE, "lon"],
+        [LIVE, "ps"],
+        ["ps", "ps"],
+        ["ps", "lon"],
+    ];
+    let mut wrong = Vec::new();
+    for switches in SWITCHES {
+        for (known, commands) in commands.iter().flat_map(|it| [(true, it), (false, it)]) {
+            let what = format!("{switches:?}, known {known}, {commands:?}");
+            let fixture = day_fixture()?;
+            let day = day_of(&fixture, &below)?;
+            day.tracker.lock_recover().proves = known;
+            let mut work = Work::of(day, Rng(1), switches);
+            work.attempt("lon")?;
+            work.day.tracker.lock_recover().switches = switches;
+            {
+                let mut studio = work.day.studio.borrow_mut();
+                let leaf = studio.nodes.get_mut("leaf").context("no leaf")?;
+                leaf.attributes.insert("Own".into(), "studio".into());
+                let mut mine = leaf.clone();
+                (mine.name, mine.parent) = ("Mine".into(), Some("leaf".into()));
+                studio.nodes.insert("mine".into(), mine);
+            }
+            let services = ["ReplicatedStorage", "ServerStorage"];
+            work.day.move_row("kit", services, "lamp")?;
+            let mut went = work.attempt(commands[0]).map(|went| went.is_some());
+            if matches!(went, Ok(true)) {
+                work.day.edit_row(json!({
+                    "op": "rename", "service": services[1], "path": "leaf", "name": "Stem",
+                }))?;
+                went = work.attempt(commands[1]).map(|went| went.is_some());
+            }
+            let studio = work.day.studio.borrow();
+            let leaf = studio.nodes.get("leaf");
+            let own = leaf.and_then(|leaf| leaf.attributes.get("Own"));
+            let stands = leaf.map(|leaf| (&*leaf.name, leaf.parent.as_deref()));
+            if !matches!(went, Ok(true))
+                || own.is_none_or(|own| own != "studio")
+                || stands != Some(("Stem", Some("kit")))
+                || !studio.nodes.contains_key("mine")
+            {
+                wrong.push(format!("{what}: {went:?}, {:?}", studio.nodes));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    Ok(())
+}
+
+#[test]
 fn a_value_studio_does_not_keep_leaves_what_a_switch_holds_back() -> Result<()> {
     let below = [
         ("kit", "Kit", "Folder", "root"),

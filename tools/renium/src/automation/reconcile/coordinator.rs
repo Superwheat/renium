@@ -204,6 +204,11 @@ impl HeldAtStart {
             Some(SnapshotEntry::File(bytes)) => Some(bytes.clone()),
             _ => None,
         };
+        let mut studio = studio.clone();
+        // What the files moved took along what is held back of it.
+        for path in merged.unlike(now).filter(|path| is_store_path(path)) {
+            studio.or_insert_with(path.clone(), || None);
+        }
         let [mut own, now] = [merged, now].map(|side| {
             let held = studio.keys().filter_map(|path| {
                 let entry = side.entries.get(path)?;
@@ -215,7 +220,6 @@ impl HeldAtStart {
         });
         let ids = (|_: &Path| None, synced);
         let mut now = super::unlike_rows::with_the_files_ids(&own, &now, ids);
-        let mut studio = studio.clone();
         for (path, there) in &mut studio {
             let sides = [&mut own, &mut now].map(|side| side.entries.get_mut(path));
             if !take_ids_of(files.entries.get(path), sides)? {
