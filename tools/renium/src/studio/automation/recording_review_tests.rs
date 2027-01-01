@@ -18,6 +18,39 @@ fn review(
     super::review(&[video], &selection, Tell::Pictures)
 }
 
+#[test]
+fn a_film_goes_where_the_end_of_its_recording_says() {
+    let fixture = Fixture::new();
+    let film = fixture.video(5);
+    let bytes = fs::read(&film).unwrap();
+    let to = |path: PathBuf| ReviewSelection {
+        output: Some(path),
+        ..Default::default()
+    };
+    let place = fixture.0.join("a new folder").join("Film.MP4");
+    let mut selection = to(place.clone());
+    assert_eq!(
+        film_path(&mut selection, true).unwrap(),
+        Some(place.clone())
+    );
+    assert!(selection == ReviewSelection::default());
+    for place in [&place, &place, &film] {
+        let mut ended = json!({ "path": film });
+        put_film(&mut ended, place).unwrap();
+        assert_eq!(ended["path"], json!(place));
+        assert_eq!(fs::read(place).unwrap(), bytes);
+    }
+    assert!(put_film(&mut json!({ "path": film }), &film.join("below.mp4")).is_err());
+    assert!(put_film(&mut json!({ "video": false }), &place).is_err());
+    assert_eq!(film_path(&mut to("sheet.png".into()), false).unwrap(), None);
+    for (output, no_review) in [("sheet.png", true), ("film.mov", false), ("film", false)] {
+        assert!(
+            film_path(&mut to(output.into()), no_review).is_err(),
+            "{output}"
+        );
+    }
+}
+
 struct Fixture(PathBuf);
 
 impl Fixture {

@@ -99,6 +99,7 @@ Size small = baseplate fixture. All rows run on Windows, macOS and Linux.
 | FILM-107 | inputs | `inp --frames-ms --crop`, `--profile`, `--failure-shot`, `wait --result --shot` | before and after the press; frame times and what was hit; a picture of the failure; value and picture |
 | FILM-108 | sounds | three sounds in a film, two of them the same at once, `rs --no-audio` | each with its time; the two named; no sound track |
 | FILM-109 | animations | `rs --studio --look-at R15 --play` a KeyframeSequence, `re` | other poses half a second later; `motion`; nothing left in Workspace |
+| FILM-110 | where a film goes | `re -o clips/film.mp4` with and without `--no-review`, `re -o film.mov` | the film in a new folder, read by `rf` with its `gameTime`; refused, and the recording goes on |
 
 ## F. Tests and what is read from them (areas/sessions.py)
 

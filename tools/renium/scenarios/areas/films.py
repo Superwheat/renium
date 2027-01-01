@@ -323,6 +323,25 @@ def film_of_an_animation(ctx: Context):
     ctx.expect(ctx.luau(count) == before, "nothing of it stays in Workspace")
 
 
+def film_put_where_re_says(ctx: Context):
+    """FILM-110: re -o FILE.mp4 puts the film there, in a folder that is made for it, and rf reads it with the time
+    of its game; an ending that is no film and no picture is refused and the recording goes on."""
+    _played(ctx)
+    try:
+        for more in ((), ("--no-review",)):
+            film = ctx.root / "clips" / f"film{len(more)}.mp4"
+            ctx.rbx("rs", "-p", "1", "--size", "320x180", timeout=120)
+            time.sleep(1)
+            ctx.expect_in("goes on", ctx.rbx("re", "-o", str(film.with_suffix(".mov")), ok=False, timeout=60).error, "another ending")
+            ended = _ended(ctx, "-o", str(film), *more)
+            ctx.expect(film.is_file() and Path(ended.get("path")) == film and not ended.get("reviewError"), f"re -o: {ended.json}")
+            read = ctx.rbx("rf", str(film), timeout=60)
+            ctx.expect(read.get("gameTime") and read.get("gameTime") == ended.get("gameTime"), f"the film there: {read.json}")
+    finally:
+        ctx.rbx("re", "--no-review", ok=None, timeout=60)
+        _stop(ctx)
+
+
 SCENARIOS = [
     Scenario("FILM-101", "moments by the game's clock", "small", moments_by_the_game_clock),
     Scenario("FILM-102", "what changes at once", "small", what_changes_at_once),
@@ -333,4 +352,5 @@ SCENARIOS = [
     Scenario("FILM-107", "input and what it shows", "small", input_and_what_it_shows, exclusive=True),
     Scenario("FILM-108", "sounds of a film", "small", sounds_of_a_film),
     Scenario("FILM-109", "film of an animation", "small", film_of_an_animation),
+    Scenario("FILM-110", "film put where re says", "small", film_put_where_re_says),
 ]
