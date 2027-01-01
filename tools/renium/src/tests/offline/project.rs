@@ -4168,3 +4168,84 @@ fn a_new_script_goes_under_the_parent_that_only_studio_has() {
     );
     assert_eq!(unpushed, []);
 }
+
+/// A project places a part by Position and Orientation, of which Studio
+/// keeps one CFrame.
+#[test]
+fn a_part_that_a_project_places_stands_there_in_the_build() {
+    let fx = empty_folder("placed-parts");
+    write_files(
+        &fx,
+        &[
+            (
+                "renium.project.jsonc",
+                r#"{"schemaVersion": 1, "tree": {"$className": "DataModel", "Workspace": {
+                    "Set": {"$className": "Part", "$properties": {"Position": [4, 5, 6], "Orientation": [0, 90, 0]}},
+                    "Parts": {"$path": "src/parts"}
+                }}}"#,
+            ),
+            (
+                "src/parts/Told/init.meta.json",
+                r#"{"className": "Part", "properties": {"Position": [1, 2, 3], "Orientation": [0, 0, 90]}}"#,
+            ),
+        ],
+    );
+    for (name, stands) in [
+        (
+            "Set",
+            [4.0, 5.0, 6.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 0.0],
+        ),
+        (
+            "Told",
+            [1.0, 2.0, 3.0, 0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        ),
+    ] {
+        let part = built_instance(&fx, name, "CFrame");
+        let held = part["props"]["CFrame"]["components"].as_array();
+        let held = held.unwrap_or_else(|| panic!("{part}"));
+        for (held, stands) in held.iter().zip(stands) {
+            let apart = (held.as_f64().unwrap() - stands).abs();
+            assert!(apart < 1e-6, "{name}: {part}");
+        }
+    }
+}
+
+/// What Live Sync and the background process keep of a project is no part of
+/// it: Git sees it neither in a new project nor in one that was there.
+#[test]
+fn the_state_renium_keeps_of_a_project_is_not_in_git() {
+    let fx = empty_folder("state-ignored");
+    let root = fx.path("");
+    let git = |args: &[&str]| {
+        let mut command = crate::system::tools::git_command("git");
+        let ran = command.args(["-C", &root]).args(args).output().unwrap();
+        assert!(ran.status.success(), "{args:?}: {ran:?}");
+        String::from_utf8(ran.stdout).unwrap()
+    };
+    git(&["init", "-q"]);
+    write_files(&fx, &[("src/Workspace/Main.server.luau", "print(1)\n")]);
+    fx.text(&["init", &root]).ok();
+    let state = [
+        (".renium/live-sync.json", "{}"),
+        (".renium/daemon/log.txt", "x"),
+        (".renium/reconcile/base.bin", "x"),
+    ];
+    write_files(&fx, &state);
+    let seen = || git(&["status", "--porcelain", "--untracked-files=all"]);
+    let of_state = |seen: &str| {
+        (seen.lines())
+            .filter(|line| line.contains(".renium/"))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let new = seen();
+    assert!(new.contains("src/Workspace/Main.server.luau"), "{new}");
+    assert_eq!(of_state(&new), ["?? .renium/.gitignore"]);
+    // A project from before the folder had a .gitignore of its own.
+    fs::write(fx.root.join(".renium/.gitignore"), "# mine\n").unwrap();
+    assert_eq!(of_state(&seen()).len(), 1 + state.len());
+    crate::project::version_control::ensure_renium_local_state_ignored(&fx.root).unwrap();
+    assert_eq!(of_state(&seen()), ["?? .renium/.gitignore"]);
+    let kept = fs::read_to_string(fx.root.join(".renium/.gitignore")).unwrap();
+    assert!(kept.starts_with("# mine\n"), "{kept}");
+}

@@ -79,6 +79,7 @@ require("./path-snapshot-workloads")
 require("./reference-resolution-workloads")
 require("./pushed-identity-workloads")
 require("./imported-subtree-identity-workloads")
+require("./push-read-back-workloads")
 require("./separate-saves-workloads")
 require("./plugins-workloads")
 
