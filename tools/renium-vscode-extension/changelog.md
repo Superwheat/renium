@@ -11,6 +11,8 @@
 - **Values in `rbx test --offline`:** they now match Studio to the last digit where they were slightly off: seeded `Random` (`NextNumber` with limits, `NextUnitVector`), `Color3` (`ToHSV`, `fromHSV`, `Lerp`), `Vector2`, `UDim2:Lerp`, `BrickColor.new` of a color right between two, and, on a Mac, `math.noise`. `NextInteger` over more than 4 billion numbers was often one too high.
 - **`HttpService:UrlEncode` in `rbx test --offline`:** it encodes `-`, `_`, `.`, and `~` as well, as Studio does.
 - **Two gamepad buttons in one `rbx inp`:** in `down ButtonB key ButtonX up ButtonB` the game heard X before B, and the next button of `key DPadUp key DPadLeft` before the first was let go. Each now arrives in the order asked.
+- **A saved place after a test:** it stays saved. For each test Renium wrote notes on the place itself, and taking them off again counted as a change, so `rbx play -x` and `rbx status` called the place unsaved in Rodium.
+- **`rbx dev set` with a size that Studio does not show:** it says which size is shown instead. It reported success, for example for `4k` on a Mac without a window, where the screen stayed at 1920x1080.
 - **`rbx rs --quality` of 6 or less on an NVIDIA card:** it makes the smallest file. The card took the number for none at all, and the film came out larger than one at 95.
 - **`jumps` of a film:** the edge of something that moves slowly is no longer named as a change all at once. At low graphics levels Studio draws it in steps of two pixels.
 

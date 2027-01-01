@@ -391,24 +391,19 @@ function BridgePluginRuntime.start(context)
 	Config.bridgePorts = DEFAULT_PORTS
 	Config.bridgeChannels = {}
 
-	-- A play session's DataModels are copies of the Edit window's, so the ports
-	-- the Edit window was on at the start of the test travel with them: a Studio
-	-- redirected to another daemon's ports keeps its play server and clients on
-	-- that daemon instead of the saved ports.
+	-- The ports the Edit window was on at the start of the test travel with its
+	-- arguments: a Studio redirected to another daemon's ports keeps its play
+	-- server and clients on that daemon instead of the saved ports.
 	local function launchBridgePorts()
 		if not Config.startedInPlayMode then
 			return nil
 		end
 		local testArgs = (game:GetService("StudioTestService") :: any):GetTestArgs()
 		local launch = if type(testArgs) == "table" and type(testArgs.__renium) == "table" then testArgs.__renium else nil
-		if launch ~= nil and type(launch.bridgePorts) == "table" and #launch.bridgePorts > 0 then
-			return SettingsModule.parsePortsCsv(table.concat(launch.bridgePorts, ","))
-		end
-		local raw = game:GetAttribute("__ReniumBridgePorts")
-		if type(raw) ~= "string" then
+		if launch == nil or type(launch.bridgePorts) ~= "table" or #launch.bridgePorts == 0 then
 			return nil
 		end
-		return SettingsModule.parsePortsCsv(raw)
+		return SettingsModule.parsePortsCsv(table.concat(launch.bridgePorts, ","))
 	end
 
 	local ALLOWED_SERVICES = {
@@ -3804,8 +3799,8 @@ function BridgePluginRuntime.start(context)
 			else nil
 		return {
 			runtimeId = Config.bridgeRuntimeId,
-			launchNonce = if launch then launch.nonce else game:GetAttribute("__ReniumLaunchNonce"),
-			launchEditRuntimeId = if launch then launch.editRuntimeId else game:GetAttribute("__ReniumEditRuntimeId"),
+			launchNonce = if launch then launch.nonce else RuntimeApi.launchNonce(),
+			launchEditRuntimeId = if launch then launch.editRuntimeId else nil,
 			launchPlaceName = if launch then launch.placeName else nil,
 			playerName = playerName,
 			playerUserId = playerUserId,
