@@ -42,7 +42,7 @@ fn shown(name: &str, parameters: &Value, fx: &Fixture) -> String {
             fields.insert("code".to_owned(), code.into());
         }
     }
-    let line = normalize_text(&parameters.to_string(), &fx.root);
+    let line = normalize(parameters, &fx.root);
     format!("  {name} {line}")
 }
 
@@ -117,6 +117,8 @@ fn options_reach_studio() {
         };
         Some(answer.into())
     });
+    // A process that runs and is no Studio.
+    let own = std::process::id().to_string();
     let mut lines = include_str!("requests.txt").lines().peekable();
     let mut wrong = Vec::new();
     while let Some(line) = lines.next() {
@@ -127,7 +129,10 @@ fn options_reach_studio() {
         let root = fx.path("");
         let args = words(line)
             .iter()
-            .map(|word| word.replace("ROOT", root.trim_end_matches(['/', '\\'])))
+            .map(|word| {
+                word.replace("ROOT", root.trim_end_matches(['/', '\\']))
+                    .replace("SELF", &own)
+            })
             .collect::<Vec<_>>();
         let args = args.iter().map(String::as_str).collect::<Vec<_>>();
         let told = fx.json(&args);
@@ -136,7 +141,8 @@ fn options_reach_studio() {
             asked.push(shown(&name, &parameters, &fx));
         }
         if let Some(error) = told.error.filter(|_| asked.is_empty()) {
-            asked.push(format!("  ! {}", error.lines().next().unwrap_or_default()));
+            let error = error.lines().next().unwrap_or_default();
+            asked.push(format!("  ! {}", error.replace(&own, "SELF")));
         }
         // Some commands ask for two things at once.
         let sorted = |lines: &[String]| {
