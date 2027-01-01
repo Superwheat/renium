@@ -4351,6 +4351,13 @@ fn cancel_test_launch_best_effort(bridge: &BridgeServer, launch: &TestLaunch, wa
         &launch.edit_runtime_id,
         Some(Duration::from_secs(2)),
     );
+    // Studio ends a test whose windows are gone, and an engine may wait for them.
+    let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &launch.edit_runtime_id);
+    if let Some(engine) = edit.ok().and_then(crate::studio::headless::of)
+        && engine.in_test() == Some(true)
+    {
+        let _ = engine.stop_test();
+    }
     close_leftover_test_processes(
         bridge,
         &launch.edit_runtime_id,
