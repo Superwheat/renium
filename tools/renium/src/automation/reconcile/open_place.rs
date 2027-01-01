@@ -1785,7 +1785,7 @@ pub(crate) fn waits_alone(
 
 /// The digests of the files that a Studio opened its place without, as the
 /// sync before had them.
-pub(super) fn lost_digests(root: &Path) -> PathMap<String> {
+pub(crate) fn lost_digests(root: &Path) -> PathMap<String> {
     let notes = fs::read_dir(root.join(".renium").join(RECORD_DIR));
     let notes = notes
         .into_iter()

@@ -72,6 +72,7 @@
 - **Reference to something Studio renamed while its `instances` file was missing:** `rbx pl -s` of its service now gives the reference in another service the new path. It kept the old one, which led to the wrong instance when Studio had put another one there.
 - **Reference to a script that moved to a service whose `instances` file is missing:** after Studio opened an older save without the script, `rbx pl` no longer leaves the reference without its target. The next `rbx pl` took Studio's old one over it.
 - **Something added in Studio to a folder that the files had moved to another service, then an older save:** when Studio reopens that save and it is deleted there, `rbx lon` no longer puts it back.
+- **Reference with its target renamed or moved in Studio:** `rbx pl` gives the reference in the files the new path also when it was just set there (with `rbx ba`, for example), or when both sides changed something else in its service. It kept the old path, which a place built from the files could not find.
 
 ## 0.8.1 - 2026-12-31
 

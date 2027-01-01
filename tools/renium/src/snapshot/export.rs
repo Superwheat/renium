@@ -1208,6 +1208,7 @@ impl ExportProjectStage {
             if sought.is_empty() {
                 continue;
             }
+            let replaced = std::cell::LazyCell::new(|| taken.replaced());
             for current_path in stores.values() {
                 let relative = current_path.strip_prefix(project_root)?.to_path_buf();
                 let from_studio = self.publish_baseline.contains_key(&relative)
@@ -1229,14 +1230,19 @@ impl ExportProjectStage {
                 };
                 let by_id = NamedById::of(&document.instances, &taken.stores, &taken.placed);
                 let is_it = is_to_moved(&taken.stores);
+                // Studio can mean what stands at an old place now.
+                let is_it = |reference: &_, moved: &MovedReference| {
+                    is_it(reference, moved)
+                        && !(from_studio && replaced.contains(&moved.settings_id))
+                };
                 let mut changed = false;
                 for instance in &mut document.instances {
                     let mut instance_changed = false;
                     let is_link = instance.class_name == "PackageLink";
                     for values in [&mut instance.properties, &mut instance.attributes] {
                         instance_changed |= !is_link && by_id.refer(values);
-                        instance_changed |=
-                            !from_studio && rewrite_moved_references(values, &taken.moved, &is_it);
+                        instance_changed |= !(is_link && from_studio)
+                            && rewrite_moved_references(values, &taken.moved, is_it);
                     }
                     if instance_changed && is_link {
                         bail!(
@@ -1588,6 +1594,9 @@ impl ExportProjectStage {
         if repair_reference_paths || own_stores {
             settings_candidates
                 .retain(|path| !kept.contains(path) && current.get(path) != staged.get(path));
+            let reopened = std::cell::LazyCell::new(|| {
+                crate::automation::reconcile::lost_digests(project_root)
+            });
             let lost = (staged.iter())
                 .filter(|(path, state)| {
                     matches!(state, PublishEntryState::File { .. })
@@ -1596,7 +1605,11 @@ impl ExportProjectStage {
                         && !kept.contains(path)
                 })
                 .map(|(path, _)| {
-                    let last = self.last_sync.as_ref().and_then(|last| last.kept(path));
+                    let last = self.last_sync.as_ref().and_then(|last| {
+                        let before = reopened.get(path);
+                        (before.and_then(|digest| last.kept_as(path, digest)))
+                            .or_else(|| last.kept(path))
+                    });
                     (path.clone(), last)
                 })
                 .collect::<Vec<_>>();
@@ -2468,6 +2481,31 @@ impl PulledPlaces {
             .map(|path| path.split('\0').map(ToString::to_string).collect());
         let given_back = self.given_back.iter().map(|service| vec![service.clone()]);
         paths.chain(given_back).collect()
+    }
+
+    /// The instances that moved and have another one at their old place.
+    fn replaced(&self) -> HashSet<String> {
+        let name = |key: &str| {
+            let path = key.split('\u{1}').next()?;
+            path.rsplit('\0').next().map(str::to_string)
+        };
+        let names = self.moved.keys().filter_map(|key| name(key));
+        let names = names.collect::<HashSet<_>>();
+        let mut replaced = HashSet::new();
+        for (key, store) in &self.stores {
+            let rows = (store.instances.iter().enumerate())
+                .filter(|(_, row)| names.contains(&row.name))
+                .map(|(at, _)| at)
+                .collect::<Vec<_>>();
+            for place in self.placed.paths(store, key, &rows).into_values() {
+                let key = crate::bytecode::edit::instance_path_parts_key(
+                    &place.path_segments,
+                    &place.path_ordinals,
+                );
+                replaced.extend(self.moved.get(&key).map(|moved| moved.settings_id.clone()));
+            }
+        }
+        replaced
     }
 }
 

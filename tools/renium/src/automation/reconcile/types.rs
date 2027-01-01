@@ -1962,6 +1962,9 @@ pub(crate) fn pull_baseline<'a>(
             return Ok(Some(PullBaseline::Unchanged(unsent)));
         }
         match plan_scoped_pull(context, bridge, &mut held, (None, None), state) {
+            Ok(Some(scoped)) if scoped.is_named_in(&args.project_root, &unsent)? => {
+                held = Some(scoped.into_held());
+            }
             Ok(Some(mut scoped)) => {
                 scoped.edited = services_of(context, &unsent);
                 scoped.unsent = unsent;
@@ -2038,8 +2041,9 @@ fn pull_of_chosen<'a>(
         &Vec::from_iter(chosen.iter().cloned()),
     )?);
     let edited = services_of(context, &unsent);
-    let told = (unsent.into_iter())
+    let told = (unsent.iter())
         .filter(|path| files.contains(path))
+        .cloned()
         .collect::<BTreeSet<_>>();
     if args.replace_local && !told.is_empty() {
         return Ok(None);
@@ -2075,10 +2079,15 @@ fn pull_of_chosen<'a>(
         return Ok(None);
     }
     let scoped = plan_scoped_pull(context, bridge, held, (None, Some(chosen)), None)?;
-    Ok(scoped.map(|mut scoped| {
-        (scoped.unsent, scoped.edited) = (told, edited);
-        PullBaseline::Scoped(Box::new(scoped))
-    }))
+    let Some(mut scoped) = scoped else {
+        return Ok(None);
+    };
+    if scoped.is_named_in(&args.project_root, &unsent)? {
+        *held = Some(scoped.into_held());
+        return Ok(None);
+    }
+    (scoped.unsent, scoped.edited) = (told, edited);
+    Ok(Some(PullBaseline::Scoped(Box::new(scoped))))
 }
 
 impl PullLease<'_> {
@@ -2793,6 +2802,24 @@ impl ScopedPull {
             }
         }
         Ok(false)
+    }
+
+    /// Whether one of the stores among `edited`, as the project at `root` has
+    /// them, names something by its place that moved.
+    fn is_named_in(&self, root: &Path, edited: &BTreeSet<PathBuf>) -> Result<bool> {
+        if self.moved.paths_moved.is_empty() {
+            return Ok(false);
+        }
+        let mut stores = ProjectSnapshot::default();
+        for path in edited.iter().filter(|path| is_store_path(path)) {
+            let store = contents::read(&root.join(path))?;
+            stores
+                .entries
+                .insert(path.clone(), SnapshotEntry::File(store));
+        }
+        let moved = &self.moved;
+        let changes = structural_changes_from_touched(&moved.paths_moved, &moved.touched);
+        Ok(!referring_services_for_changes(&stores, &changes)?.is_empty())
     }
 
     /// The baseline the pull was planned over, for a pull that does not run.
