@@ -117,8 +117,9 @@ fn a_script_only_studio_has_gets_its_file_where_git_took_the_service_away() -> R
     Ok(())
 }
 
-/// A renamed script beside a conflict is no lost work that goes at once: sent
-/// without the decision it stood twice in Studio.
+/// Studio opens its place without what was last synced, beside a script that
+/// the files renamed since in a service whose store both sides changed. What Studio lost goes again at once, and the renamed one waits for
+/// the decision: sent without it, it stood twice in Studio.
 #[test]
 fn a_renamed_script_waits_for_the_decision_when_its_place_opens_again() -> Result<()> {
     for moved in [false, true] {
@@ -126,24 +127,41 @@ fn a_renamed_script_waits_for_the_decision_when_its_place_opens_again() -> Resul
         let below = [
             ("box", "Box", "Folder", "root"),
             ("tool", "Tool", "ModuleScript", "root"),
+            ("rest", "Rest", "ModuleScript", "root"),
             ("level", "Level", "StringValue", "root"),
+            ("other", "Other", "StringValue", "root2"),
         ];
         let mut day = day_of(&fixture, &below)?;
         day.set_in_studio("level", "studio");
         day.save()?;
-        day.set_in_files(HERE, "level", "files")?;
         let folder = day.root.join("src/ReplicatedStorage");
+        fs::write(folder.join("Rest.luau"), "return 'synced'\n")?;
+        day.set_in_files(THERE, "other", "synced")?;
+        day.run("ps")?;
+        day.set_in_files(HERE, "level", "files")?;
         let named = if moved { "Box/Tool.luau" } else { "Named.luau" };
         fs::create_dir_all(folder.join("Box"))?;
         fs::rename(folder.join("Tool.luau"), folder.join(named))?;
         day.reopen()?;
         let lost = super::super::open_place::lost_work(day.context, day.bridge)?;
-        assert!(lost.paths.is_empty(), "{:?}", lost.paths);
-        let answer = day.told("ps");
-        assert!(answer.contains("conflict"), "{answer}");
+        let gone = [
+            format!("src/{HERE}/Rest.luau"),
+            format!("instances/{THERE}.renium"),
+        ];
+        let paths = lost.paths.iter().collect::<BTreeSet<_>>();
+        assert_eq!(paths, gone.each_ref().map(PathBuf::from).iter().collect());
+        let mut args = automation_push_args(day.context, &json!({}), false)?;
+        args.changed_paths = gone.map(|path| day.root.join(path)).into();
+        day.arm();
+        let answer = day.push(args, None, true)?.text;
         let studio = day.studio.borrow().nodes.clone();
+        let text = studio["rest"].source.as_deref();
+        assert_eq!(text, Some("return 'synced'\n"), "{answer}");
+        assert_eq!(studio["other"].value.as_deref(), Some("synced"));
         let scripts = studio.values().filter(|node| node.source.is_some());
-        assert_eq!(scripts.count(), 1, "{answer}");
+        assert_eq!(scripts.count(), 2, "{answer}");
+        assert_eq!(studio["tool"].name, "Tool", "{answer}");
+        assert!(answer.contains(named), "{answer}");
         assert_eq!(studio["level"].value.as_deref(), Some("studio"));
         day.start_deciding(ConflictSide::Editor)?;
         let [files, studio] = day.stand()?;
@@ -233,9 +251,13 @@ fn a_conflict_of_a_project_never_synced_stays_one_after_studio_restarts() -> Res
     Ok(())
 }
 
+/// One side renamed or moved a script whose text the other one edited. A side
+/// that replaces the other has both its way, and one that is preferred leaves
+/// what is no conflict.
 #[test]
 fn a_side_that_replaces_the_other_tells_of_no_conflict_over_a_mere_rename() -> Result<()> {
-    for (by_studio, moved) in [(false, false), (false, true), (true, false), (true, true)] {
+    for case in 0..8 {
+        let [by_studio, moved, prefers] = [1, 2, 4].map(|bit| case & bit != 0);
         let fixture = day_fixture()?;
         let below = [
             ("box", "Box", "Folder", "root"),
@@ -244,33 +266,53 @@ fn a_side_that_replaces_the_other_tells_of_no_conflict_over_a_mere_rename() -> R
         ];
         let mut day = day_of(&fixture, &below)?;
         let folder = day.root.join("src/ReplicatedStorage");
-        let answer = if by_studio {
-            let named = if moved { "Box/Tool.luau" } else { "Named.luau" };
-            fs::rename(folder.join("Tool.luau"), folder.join(named))?;
-            day.arm();
-            let replace = json!({ "replaceLocal": true });
-            let pull = crate::automation::runtime::pull_into_files;
-            pull(day.context, &replace, day.bridge, false)?
-                .0
-                .to_string()
+        let edited = "return 'edited'\n";
+        let named = if moved { "Box/Tool" } else { "Named" };
+        let studio = day.studio.clone();
+        if by_studio {
+            let named = folder.join(format!("{named}.luau"));
+            fs::rename(folder.join("Tool.luau"), named)?;
+            studio.borrow_mut().nodes.get_mut("tool").unwrap().source = Some(edited.into());
         } else {
-            let mut studio = day.studio.borrow_mut();
+            fs::write(folder.join("Tool.luau"), edited)?;
+            let mut studio = studio.borrow_mut();
             let tool = studio.nodes.get_mut("tool").unwrap();
             if moved {
                 tool.parent = Some("box".into());
             } else {
                 tool.name = "Named".into();
             }
-            drop(studio);
+        }
+        day.arm();
+        let answer = if prefers {
+            let side = [ConflictPreference::Editor, ConflictPreference::Studio];
+            let mut configuration = writing_pair();
+            configuration.resolution_preference = Some(side[usize::from(by_studio)]);
+            let setup = day.start(configuration)?;
+            anyhow::ensure!(setup.error.is_none(), "{:?}", setup.error);
+            format!("{:?}", setup.note)
+        } else if by_studio {
+            let replace = json!({ "replaceLocal": true });
+            let pull = crate::automation::runtime::pull_into_files;
+            pull(day.context, &replace, day.bridge, false)?
+                .0
+                .to_string()
+        } else {
             day.run("ps --replace-studio")?
         };
+        let case = format!("{by_studio}, {moved}, {prefers}: {answer}");
+        assert!(!answer.contains("onflict"), "{case}");
+        let [files, there] = day.stand()?;
+        assert_eq!(files, there, "{case}");
+        let stands = if prefers { named } else { "Tool" };
         assert!(
-            !answer.contains("onflict"),
-            "{by_studio}, {moved}: {answer}"
+            files.contains(&format!("{HERE}/{stands}")),
+            "{case} {files:?}"
         );
-        let [files, studio] = day.stand()?;
-        assert_eq!(files, studio);
-        assert!(files.contains(&format!("{HERE}/Tool")), "{files:?}");
+        let text = fs::read_to_string(folder.join(format!("{stands}.luau")))?;
+        assert_eq!(text, edited, "{case}");
+        let source = studio.borrow().nodes["tool"].source.clone();
+        assert_eq!(source.as_deref(), Some(edited), "{case}");
     }
     Ok(())
 }
@@ -279,7 +321,11 @@ fn a_side_that_replaces_the_other_tells_of_no_conflict_over_a_mere_rename() -> R
 /// instance back, and what refers to it from another service still does.
 #[test]
 fn a_move_taken_back_in_the_files_keeps_the_instance_in_studio() -> Result<()> {
-    for renamed in [false, true] {
+    let by_file = format!("ps {STORE}");
+    for (renamed, command) in [false, true]
+        .into_iter()
+        .flat_map(|renamed| [(renamed, "ps"), (renamed, &*by_file)])
+    {
         let fixture = day_fixture()?;
         let below = [
             ("box", "Box", "Folder", "root"),
@@ -299,7 +345,7 @@ fn a_move_taken_back_in_the_files_keeps_the_instance_in_studio() -> Result<()> {
                 let parent = if target == "kit" { "box" } else { "root" };
                 day.move_row(target, [HERE, HERE], parent)?;
             }
-            day.run("ps")?;
+            day.run(command)?;
             day.check_out(&before)?;
             let answer = day.run("ps")?;
             let [files, studio] = day.stand()?;
