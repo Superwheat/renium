@@ -1148,18 +1148,6 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeConnectionStatus = "Disconnected"
 
 	local editorSyncStats = {
-		requests = 0,
-		lastMs = 0,
-		sourceCreated = 0,
-		sourceUpdated = 0,
-		sourceDeleted = 0,
-		instanceCreated = 0,
-		instanceReplaced = 0,
-		instanceDeleted = 0,
-		propertyUpdated = 0,
-		attributeUpdated = 0,
-		noops = 0,
-		errors = 0,
 		lastAtUnix = 0,
 		lastOk = true,
 	}
@@ -1317,18 +1305,10 @@ function BridgePluginRuntime.start(context)
 	function Config.updateStatusText()
 		if not ui.updateStatus then return end
 		local statusState = {
-			bridgeVersion = BRIDGE_VERSION,
-			bridgeBuildUnix = BRIDGE_BUILD_UNIX,
-			codecVersion = CODEC_VERSION,
-			host = Config.bridgeHost,
-			ports = Config.bridgePorts,
 			connectionStatus = Config.bridgeConnectionStatus,
 			connectRequested = Config.bridgeConnectRequested,
 			channels = Config.bridgeChannels,
 			editorSyncStats = editorSyncStats,
-			runtimeId = Config.bridgeRuntimeId,
-			target = if game.PlaceId > 0 then `{game.Name} ({game.PlaceId})` else game.Name,
-			pendingReviewCount = ui.pendingReviewCount(),
 			pendingEditCount = Config.studioChanges.pendingChangeCount(),
 		}
 		ui.updateStatus(StatusModule.view(statusState))
@@ -1493,9 +1473,6 @@ function BridgePluginRuntime.start(context)
 		readRootProperties = function(serviceName: string, state: ServiceState)
 			return Config.readEditorBinaryRootProperties(serviceName, state)
 		end,
-		captureRootProperties = function(serviceName: string)
-			return Config.captureEditorBinaryRootProperties(serviceName)
-		end,
 		assertSessionOwnership = function(generation)
 			-- A plain source read runs outside the exclusive queue with no bound
 			-- generation; it only needs the plugin to still own the session lock.
@@ -1558,7 +1535,6 @@ function BridgePluginRuntime.start(context)
 		describeJournalChange = Config.studioChanges.describeJournalChange,
 		isStudioChangeTracking = Config.studioChanges.isTracking,
 		hasNonArchivable = Config.studioChanges.hasNonArchivable,
-		trackedExportInstances = Config.studioChanges.exportInstances,
 		attributeObservation = Config.studioChanges.attributeObservation,
 	})
 
@@ -2319,21 +2295,6 @@ function BridgePluginRuntime.start(context)
 
 		state.servicePropertySchemaByClass = byClass
 		return byClass
-	end
-
-	function Config.captureEditorBinaryRootProperties(serviceName: string): { [string]: any }
-		local service = game:GetService(serviceName)
-		local properties = {}
-		for _, propertyName in ipairs(getClassPropertyCandidates(service.ClassName) or {}) do
-			local okRead, value = tryRead(service, propertyName)
-			if okRead then
-				properties[propertyName] = value
-			end
-		end
-		if serviceName == "Workspace" then
-			properties.CollisionGroupData = CollisionGroupsModule.read()
-		end
-		return properties
 	end
 
 	function Config.readEditorBinaryRootProperties(serviceName: string, state: ServiceState): { [string]: any }
@@ -5285,9 +5246,6 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.collectLuauRunner = RuntimeApi.collectLuauRunner
 	Config.bridgeMethodHandlers.startStopPlay = RuntimeApi.startStopPlay
 	Config.bridgeMethodHandlers.getStudioState = RuntimeApi.studioState
-	Config.bridgeMethodHandlers.getWatchdogReport = function()
-		return { ok = true, report = Config.watchdog.getReport() }
-	end
 	Config.bridgeMethodHandlers.getCreatorContext = Config.creatorApi.creatorContext
 	Config.bridgeMethodHandlers.cameraCapture = Config.view.cameraCapture
 	local picture = whenNeeded("BridgePicture", ChunkingModule, {

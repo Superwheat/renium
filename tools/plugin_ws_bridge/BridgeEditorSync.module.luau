@@ -7103,9 +7103,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			filterCandidateSnapshots[retained[index].id] = nil
 		end
 	end
-	api.stats = ctx.stats
-	ctx.stats.cleanupFailures = cleanupFailures
-	ctx.stats.transactionRecoveries = {}
 
 	local function beginTrackedOperation(kind: string)
 		local now = os.clock()
@@ -7283,7 +7280,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		outcome.recovery = summary
 		recoveryDiagnostics[transactionId] = outcome
 		transactionRecoveries[transactionId] = nil
-		ctx.stats.transactionRecoveries[transactionId] = nil
 		-- A delayed callback may still own the session table after waiting for
 		-- the gate. Leave only scalar diagnostics, not its snapshot or closures.
 		for key, value in pairs(session) do
@@ -7342,16 +7338,13 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					end)
 				end
 			end
-			ctx.stats.transactionRecoveries[transactionId] = TransactionState.recoverySummary(session)
 		end
 		if recovery.outcome.state ~= "abandoned" and next(session.cleanupPending or {}) == nil and not session.expectationPending then
 			transactionRecoveries[transactionId] = nil
-			ctx.stats.transactionRecoveries[transactionId] = nil
 			return
 		end
 		if session.recoveryTicks >= MAX_RECOVERY_ATTEMPTS then
 			session.recoveryStopped = true
-			ctx.stats.transactionRecoveries[transactionId] = TransactionState.recoverySummary(session)
 			recordCleanupFailure("recovery retry limit", `Transaction {transactionId}: automatic recovery stopped after {MAX_RECOVERY_ATTEMPTS} attempts; session-only recovery data expires after 30 minutes`)
 			return
 		end
@@ -7451,7 +7444,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				recordCleanupFailure("transaction recovery ownership", detail)
 			end
 		elseif next(session.cleanupPending or {}) ~= nil or session.expectationPending then
-			ctx.stats.transactionRecoveries[transactionId] = TransactionState.recoverySummary(session)
 			task.delay(SESSION_TTL_SECONDS, function()
 				scheduleTransactionExpiry(session, function()
 					retryTransactionRecovery(transactionId, recovery)
@@ -7535,7 +7527,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			response.retirementReason = session.retirementReason
 			local recovery = publishTerminalTransaction(session, state, response)
 			recovery.outcome.recovery = TransactionState.recoverySummary(session)
-			ctx.stats.transactionRecoveries[transactionId] = recovery.outcome.recovery
 			return true
 		end)
 	end
@@ -9228,12 +9219,9 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		end
 		session.commitFence = true
 		session.historyRecording = nil
-		if session.nativeStats ~= nil then
-			ctx.stats.requests += session.nativeStats.requests
-			ctx.stats.lastMs = session.nativeStats.lastMs
+		if session.nativeInserted then
 			ctx.stats.lastAtUnix = os.time()
 			ctx.stats.lastOk = true
-			ctx.stats.instanceCreated += session.nativeStats.instanceCreated
 			ctx.updateStatus()
 		end
 		session.changeJournal = nil
@@ -11042,9 +11030,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		end)
 		finishPhase("references")
 		transaction.state = "prepared"
-		transaction.nativeStats = {
-			requests = 1, instanceCreated = native.receivedCreated, lastMs = (os.clock() - native.started) * 1000,
-		}
+		transaction.nativeInserted = true
 		return { ok = true, requests = 1, instanceCreated = native.receivedCreated,
 			binaryBytes = session.totalBytes, nativeInserted = true, nativeCompleteTimings = timings }
 	end
@@ -11318,11 +11304,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				0,
 				session.instanceCount - retention.retainedDuplicateInstanceCount
 			)
-			transaction.nativeStats = {
-				requests = 1,
-				lastMs = elapsed,
-				instanceCreated = createdInstanceCount,
-			}
+			transaction.nativeInserted = true
 			local response = {
 				ok = true,
 				requests = 1,
@@ -11744,20 +11726,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		ctx.editorTransaction = previousEditorTransaction
 		ctx.assertEditorMutationActive = previousAssertEditorMutationActive
 		ctx.yieldForBudget = previousYieldForBudget
-		ctx.stats.requests += 1
-		ctx.stats.lastMs = stats.lastMs
 		ctx.stats.lastAtUnix = os.time()
 		ctx.stats.lastOk = stats.ok
-		ctx.stats.sourceCreated += stats.sourceCreated
-		ctx.stats.sourceUpdated += stats.sourceUpdated
-		ctx.stats.sourceDeleted += stats.sourceDeleted
-		ctx.stats.instanceCreated += stats.instanceCreated
-		ctx.stats.instanceReplaced += stats.instanceReplaced
-		ctx.stats.instanceDeleted += stats.instanceDeleted
-		ctx.stats.propertyUpdated += stats.propertyUpdated
-		ctx.stats.attributeUpdated += stats.attributeUpdated
-		ctx.stats.noops += stats.noops
-		ctx.stats.errors += stats.errors
 		if not aborted and outerTransaction.mutated then
 			outerTransaction.state = "prepared"
 		end
@@ -12928,13 +12898,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			stats.exactRetained = false
 		end
 		stats.lastMs = math.floor((os.clock() - started) * 1000 + 0.5)
-		ctx.stats.requests += 1
-		ctx.stats.lastMs = stats.lastMs
 		ctx.stats.lastAtUnix = os.time()
 		ctx.stats.lastOk = true
-		ctx.stats.propertyUpdated += stats.propertyUpdated
-		ctx.stats.attributeUpdated += stats.attributeUpdated
-		ctx.stats.noops += stats.noops
 		if session.mutated then
 			session.state = "prepared"
 		end

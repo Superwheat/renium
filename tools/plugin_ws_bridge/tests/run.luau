@@ -567,13 +567,9 @@ end
 
 do
 	local Status = require("../BridgeStatus.module")
-	local editor = { lastAtUnix = 0, requests = 0, lastMs = 0, sourceCreated = 0, sourceUpdated = 0,
-		sourceDeleted = 0, instanceCreated = 0, instanceReplaced = 0, instanceDeleted = 0,
-		propertyUpdated = 0, attributeUpdated = 0, noops = 0, errors = 0 }
+	local editor = { lastAtUnix = 0 }
 	local state = { channels = { { open = true, ready = true } }, editorSyncStats = editor,
-		connectionStatus = "Connected", connectRequested = true, pendingEditCount = 8, host = "localhost",
-		ports = { "34872" }, bridgeVersion = "test", bridgeBuildUnix = 0, target = "test", runtimeId = "edit",
-		codecVersion = 1, pendingReviewCount = 0 }
+		connectionStatus = "Connected", connectRequested = true, pendingEditCount = 8 }
 	equal(Status.view(state).title, "Connected", "older daemon status still works")
 	editor.liveSync = { running = true, error = "native snapshot count mismatch" }
 	local failed = Status.view(state)

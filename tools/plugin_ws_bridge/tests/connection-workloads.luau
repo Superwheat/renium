@@ -450,12 +450,8 @@ local Status = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeStatus.module
 })()
 local state = {
 	channels = { { open = true, ready = false } },
-	editorSyncStats = setmetatable({ lastAtUnix = 100, lastOk = true }, {
-		__index = function(_, key) return if key == "liveSync" then nil else 0 end,
-	}),
+	editorSyncStats = { lastAtUnix = 100, lastOk = true },
 	connectionStatus = "Registering Studio...", connectRequested = true, pendingEditCount = 42,
-	pendingReviewCount = 0, host = "127.0.0.1", ports = { 8781 },
-	bridgeVersion = "test", bridgeBuildUnix = 0, target = "Edit", runtimeId = "test", codecVersion = 1,
 }
 assert(Status.view(state).mode == "connecting")
 state.channels[1].ready = true

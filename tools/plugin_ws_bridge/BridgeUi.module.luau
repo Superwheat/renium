@@ -993,7 +993,6 @@ local function buildSettingsWidget(plugin)
 				paint()
 			end
 		end,
-		closeDropdowns = dropdownCtx.closeAll,
 		open = function()
 			dropdownCtx.closeAll()
 			widget.Enabled = true
