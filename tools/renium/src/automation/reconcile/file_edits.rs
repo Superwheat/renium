@@ -806,7 +806,14 @@ pub(super) fn edits_over_studio(
                 None => baseline.entries.remove(path),
             };
         }
+        let found = conflicts.into_iter().map(|conflict| conflict.id);
+        let found = found.collect::<HashSet<_>>();
         (merged, conflicts, changes) = merge(&baseline)?;
+        // What the files alone have in a store that stays behind was never
+        // removed in Studio.
+        conflicts.retain(|conflict| {
+            conflict.kind != ConflictKind::Reference || found.contains(&conflict.id)
+        });
         kept.extend(undecided.iter().chain(&placed).chain(&unnamed).cloned());
     }
     unnamed.extend(stayed);
