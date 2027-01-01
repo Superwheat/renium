@@ -403,7 +403,9 @@ fn refuse_alike(root: &Path, files: &ProjectSnapshot, studio: &ProjectSnapshot) 
             continue;
         }
         let source = match is_project {
-            true => source_of_project(files, path),
+            true => {
+                source_of_project(files, path).and_then(|(source, alone)| alone.then_some(source))
+            }
             false => Some(folder.to_path_buf()),
         };
         let script = source.and_then(|source| lone_script(files, &source));
@@ -477,8 +479,8 @@ fn scripts_beside(folder: &Path) -> impl Iterator<Item = (&'static str, PathBuf)
     })
 }
 
-/// What the project at `path` maps, where it puts nothing else below it.
-fn source_of_project(files: &ProjectSnapshot, path: &Path) -> Option<PathBuf> {
+/// What the project at `path` maps, and whether it puts nothing else below it.
+pub(super) fn source_of_project(files: &ProjectSnapshot, path: &Path) -> Option<(PathBuf, bool)> {
     let Some(SnapshotEntry::File(text)) = files.entries.get(path) else {
         return None;
     };
@@ -494,7 +496,7 @@ fn source_of_project(files: &ProjectSnapshot, path: &Path) -> Option<PathBuf> {
             part => place.push(part),
         }
     }
-    (tree.keys().all(|key| key.starts_with('$'))).then_some(place)
+    Some((place, tree.keys().all(|key| key.starts_with('$'))))
 }
 
 /// The script that the file or folder at `source` is with nothing in it, and its kind.

@@ -5456,7 +5456,10 @@ impl RojoPair {
                 for change in input.plan.instance_deletes.iter().chain(collected) {
                     let rows = change.instances.iter().map(|row| {
                         let name = row.path_segments.last().map_or("", String::as_str);
-                        format!("{} {name}", change.mode)
+                        let id = (change.service.clone(), row.settings_id.clone());
+                        let was = input.plan.previous_class_names.get(&id);
+                        let was = was.map_or(String::new(), |class| format!(" for a {class}"));
+                        format!("{} {name}{was}", change.mode)
                     });
                     seen.lock().unwrap().extend(rows);
                     let new = (change.instances.iter())
@@ -9259,6 +9262,64 @@ fn staged_push_keeps_undo_only_if_the_mutation_may_have_started() -> Result<()> 
             usize::from(result == "unknown outcome"),
             "{result}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_new_library_takes_the_place_of_what_studio_has_there_alone() -> Result<()> {
+    for case in 0..16 {
+        let [is_twin, stood, has_more, is_file] = [0, 1, 2, 3].map(|bit| case >> bit & 1 == 1);
+        let pair = RojoPair::new(RojoPair::SHAPES[0])?;
+        let write = |file: &str, text: &str| {
+            fs::create_dir_all(pair.file(file).parent().unwrap())?;
+            fs::write(pair.file(file), text)
+        };
+        write("A.luau", "return 1")?;
+        let mut held = vec![("A", "ModuleScript", None)];
+        if is_twin {
+            write(
+                "Twin/default.project.json",
+                r#"{"name":"Twin","tree":{"$path":"lib"}}"#,
+            )?;
+            write("Twin/lib/init.luau", "return 2")?;
+            write("Twin/lib/In.luau", "return 1")?;
+            write("Twin.luau", "return 1")?;
+            held.extend(["Twin/init", "Twin/In", "Twin"].map(|name| (name, "ModuleScript", None)));
+        }
+        if stood {
+            fs::create_dir(pair.file("Lib"))?;
+            held.push(("Lib", "Folder", None));
+        }
+        pair.push([&held; 2], false)?;
+        let source = if is_file { "main.luau" } else { "lib" };
+        let project = format!(r#"{{"name":"Lib","tree":{{"$path":"{source}"}}}}"#);
+        write("Lib/default.project.json", &project)?;
+        write(
+            if is_file {
+                "Lib/main.luau"
+            } else {
+                "Lib/lib/init.luau"
+            },
+            "return 1",
+        )?;
+        if has_more {
+            write("Lib/README.md", "x")?;
+        }
+        let mut after = held.clone();
+        after.retain(|(name, ..)| *name != "Lib");
+        after.push(("Lib", "ModuleScript", None));
+        let (sent, _) = pair.push([&held, &after], false)?;
+        let sent = sent
+            .iter()
+            .filter(|row| row.contains("Lib"))
+            .collect::<Vec<_>>();
+        let rows = match stood {
+            true if is_file && !is_twin => &["deleteInstances Lib", "upsertInstances Lib"][..],
+            true => &["upsertInstances Lib for a Folder"],
+            false => &["upsertInstances Lib"],
+        };
+        assert_eq!(sent, rows, "{is_twin} {stood} {has_more} {is_file}");
     }
     Ok(())
 }
