@@ -1681,6 +1681,7 @@ dependencies = [
  "mp4",
  "notify",
  "openh264",
+ "openh264-sys2",
  "oxideav-aac",
  "png",
  "pulldown-cmark",
