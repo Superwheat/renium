@@ -79,7 +79,7 @@ def an_engine_that_ends(ctx: Context):
 
 def a_place_nobody_uses(ctx: Context):
     """SESS-012: a place without a window that nobody uses for a while closes, and comes back with its unsaved changes
-    when it is opened again, and one stays open under a long command, a detached run and Live Sync. The program is
+    when it is opened again, and one stays open under a long run, a detached one and Live Sync. The program is
     asked for 20 seconds instead of 30 minutes, and for 100 under Live Sync, which asks Studio twice a minute."""
     pid = _windowless(ctx)
     ctx.rbx("sx", "--terminate", timeout=90)
@@ -104,9 +104,9 @@ def a_place_nobody_uses(ctx: Context):
         pid = back.get("pid")
         ctx.rbx("play", "-s", timeout=300)
         with concurrent.futures.ThreadPoolExecutor() as pool:
-            waiting = pool.submit(ctx.rbx, "wait", "false", "--server", "-t", "3000", ok=None, timeout=120)
+            waiting = pool.submit(ctx.rbx, "l", "--server", "task.wait(2900)", "-t", "3000", ok=None, timeout=120)
             time.sleep(30)
-            ctx.expect(_runs(pid), "a long command keeps its place open")
+            ctx.expect(_runs(pid), "a long run keeps its place open")
             _stop(ctx)
             waiting.result()
         ctx.rbx("play", "-s", timeout=300)

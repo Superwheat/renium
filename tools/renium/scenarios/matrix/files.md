@@ -123,7 +123,7 @@ Size small = baseplate fixture. All rows run on Windows, macOS and Linux.
 | SESS-009 | a place without a window | a second `so`, an undo, `fps`, `audio` | one Studio; no history; never held back or heard |
 | SESS-010 | an engine that ends | the process ended after unsaved changes, then a command; ended while one runs in a test | the place open again, the answer, that it ended and what became of its changes; the running one says so at once |
 | SESS-011 | many players without a window | `play -s -p 10`, `play -x` | each on a client of its own; all of them gone |
-| SESS-012 | a place nobody uses | a program asked for 20 s instead of 30 minutes, a wait, `so --headless`; then 30 s under `wait -t 3000` and under `l --detach`; 115 s of Live Sync with a program asked for 100 (not on Windows) | closed by itself; the unsaved change back, and told; open under all three |
+| SESS-012 | a place nobody uses | a program asked for 20 s instead of 30 minutes, a wait, `so --headless`; then 30 s under `l -t 3000` and under `l --detach`; 115 s of Live Sync with a program asked for 100 (not on Windows) | closed by itself; the unsaved change back, and told; open under all three |
 | SESS-013 | a process of a test that ends | `play -s -p 2`, then a player and the server ended from outside | `play -x` ends the rest; the log names that process alone; the next test starts |
 | SESS-014 | a place closed during its test | `sx --terminate` with a game that works in `BindToClose`, and with one that stands still | the game gets its time; the other one holds nothing up |
 | SESS-015 | graphics levels that are lent | a picture, two films, a test and a phone beside Studio's own level | that level meanwhile, the own one after it |
