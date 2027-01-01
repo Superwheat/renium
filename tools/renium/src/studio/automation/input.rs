@@ -680,7 +680,7 @@ fn parse_gamepad_step(action: &InputAction) -> Result<ParsedGamepadStep> {
         InputActionKind::KeyPress => Ok(ParsedGamepadStep::ButtonPress(
             spec.name,
             spec.key_code,
-            action.ms.unwrap_or(60).min(MAX_KEY_HOLD_MS),
+            action.ms.unwrap_or(PRESS_MS).min(MAX_KEY_HOLD_MS),
         )),
         InputActionKind::Stick => Ok(ParsedGamepadStep::Stick(
             spec.name,
@@ -1591,73 +1591,42 @@ fn run_gamepad_sequence(
     Ok(result)
 }
 
+/// How long a button is down, and the time before another one. What two of them
+/// do in one frame reaches the game in an order of its own.
+const PRESS_MS: u64 = 60;
+
 fn queue_gamepad_step(state: &mut GamepadSequenceState, index: usize, step: ParsedGamepadStep) {
-    match step {
-        ParsedGamepadStep::ButtonDown(name, key_code) => {
-            state.pending_gamepad.push((
-                index,
-                GamepadAction::Button {
-                    name,
-                    key_code,
-                    pressed: true,
-                },
-            ));
-        }
-        ParsedGamepadStep::ButtonUp(name, key_code) => {
-            state.pending_gamepad.push((
-                index,
-                GamepadAction::Button {
-                    name,
-                    key_code,
-                    pressed: false,
-                },
-            ));
-        }
-        ParsedGamepadStep::ButtonPress(name, key_code, hold_ms) => {
-            state.pending_gamepad.push((
-                index,
-                GamepadAction::Button {
-                    name,
-                    key_code,
-                    pressed: true,
-                },
-            ));
-            if hold_ms > 0 {
-                state
-                    .pending_gamepad
-                    .push((index, GamepadAction::Wait { ms: hold_ms }));
-            }
-            state.pending_gamepad.push((
-                index,
-                GamepadAction::Button {
-                    name,
-                    key_code,
-                    pressed: false,
-                },
-            ));
-        }
-        ParsedGamepadStep::Stick(name, key_code, x, y) => {
-            state.pending_gamepad.push((
-                index,
-                GamepadAction::Stick {
-                    name,
-                    key_code,
-                    x,
-                    y,
-                },
-            ));
-        }
-        ParsedGamepadStep::Trigger(name, key_code, value) => {
-            state.pending_gamepad.push((
-                index,
-                GamepadAction::Trigger {
-                    name,
-                    key_code,
-                    value,
-                },
-            ));
-        }
+    let wait = |ms| GamepadAction::Wait { ms };
+    let button = |name, key_code, pressed| GamepadAction::Button {
+        name,
+        key_code,
+        pressed,
+    };
+    let actions = match step {
+        ParsedGamepadStep::ButtonDown(name, key_code) => vec![button(name, key_code, true)],
+        ParsedGamepadStep::ButtonUp(name, key_code) => vec![button(name, key_code, false)],
+        ParsedGamepadStep::ButtonPress(name, key_code, ms) => vec![
+            button(name, key_code, true),
+            wait(ms),
+            button(name, key_code, false),
+        ],
+        ParsedGamepadStep::Stick(name, key_code, x, y) => vec![GamepadAction::Stick {
+            name,
+            key_code,
+            x,
+            y,
+        }],
+        ParsedGamepadStep::Trigger(name, key_code, value) => vec![GamepadAction::Trigger {
+            name,
+            key_code,
+            value,
+        }],
+    };
+    let queue = &mut state.pending_gamepad;
+    if (queue.last()).is_some_and(|(_, last)| last.control() != actions[0].control()) {
+        queue.push((index, wait(PRESS_MS)));
     }
+    queue.extend(actions.into_iter().map(|action| (index, action)));
 }
 
 pub(super) fn names_key(name: &str) -> bool {
@@ -2357,12 +2326,19 @@ mod tests {
         let mut tap = GamepadSequenceState::default();
         let press = ParsedGamepadStep::ButtonPress("DPadDown", 1018, 60);
         queue_gamepad_step(&mut tap, 0, press);
+        queue_gamepad_step(&mut tap, 1, press);
+        queue_gamepad_step(&mut tap, 2, ParsedGamepadStep::ButtonUp("ButtonR1", 1005));
         assert!(matches!(
             tap.pending_gamepad[..],
             [
-                (_, GamepadAction::Button { pressed: true, .. }),
-                (_, GamepadAction::Wait { ms: 60 }),
-                (_, GamepadAction::Button { pressed: false, .. }),
+                (0, GamepadAction::Button { pressed: true, .. }),
+                (0, GamepadAction::Wait { ms: 60 }),
+                (0, GamepadAction::Button { pressed: false, .. }),
+                (1, GamepadAction::Button { pressed: true, .. }),
+                (1, GamepadAction::Wait { ms: 60 }),
+                (1, GamepadAction::Button { pressed: false, .. }),
+                (2, GamepadAction::Wait { ms: 60 }),
+                (2, GamepadAction::Button { pressed: false, .. }),
             ]
         ));
     }

@@ -10,6 +10,7 @@
 - **A test window that stands still while it opens, without a window:** `rbx play -s` closes it and starts the test again there too. On Linux it said that a session with 0 clients was running.
 - **Values in `rbx test --offline`:** they now match Studio to the last digit where they were slightly off: seeded `Random` (`NextNumber` with limits, `NextUnitVector`), `Color3` (`ToHSV`, `fromHSV`, `Lerp`), `Vector2`, `UDim2:Lerp`, `BrickColor.new` of a color right between two, and, on a Mac, `math.noise`. `NextInteger` over more than 4 billion numbers was often one too high.
 - **`HttpService:UrlEncode` in `rbx test --offline`:** it encodes `-`, `_`, `.`, and `~` as well, as Studio does.
+- **Two gamepad buttons in one `rbx inp`:** in `down ButtonB key ButtonX up ButtonB` the game heard X before B, and the next button of `key DPadUp key DPadLeft` before the first was let go. Each now arrives in the order asked.
 
 ## 0.8.2 - 2027-01-01
 
