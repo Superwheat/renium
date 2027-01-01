@@ -2048,6 +2048,24 @@ mod platform {
             .unwrap_or_else(|| native.to_owned())
     }
 
+    #[test]
+    fn a_program_without_a_drive_letter_gets_the_one_of_its_volume() {
+        let drives = [
+            (r"\Device\HarddiskVolume1", "D:"),
+            (r"\Device\HarddiskVolume12", "C:"),
+        ];
+        let drives = drives.map(|(device, drive)| (device.to_owned(), drive.to_owned()));
+        for (native, path) in [
+            (r"\Device\HarddiskVolume12\Studio.exe", r"C:\Studio.exe"),
+            (
+                r"\Device\HarddiskVolume3\Studio.exe",
+                r"\Device\HarddiskVolume3\Studio.exe",
+            ),
+        ] {
+            assert_eq!(device_path_to_drive_path(native, &drives), path);
+        }
+    }
+
     pub fn studio_window_title(pid: u32) -> Result<String> {
         let titles = windows_for_pid(pid)
             .into_iter()

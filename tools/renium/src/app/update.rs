@@ -3458,3 +3458,81 @@ mod minimum_version_tests {
         );
     }
 }
+
+#[cfg(all(test, unix))]
+mod extension_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn an_editor_that_takes_no_extension_is_named_with_the_way_to_try_again() {
+        let (folder, _removed) = crate::tests::support::folder_for_programs("editors");
+        let editor = |name: &str, script: &str| {
+            let cli = folder.join(name);
+            fs::write(&cli, format!("#!/bin/sh\n{script}\n")).unwrap();
+            fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+            let root = folder.join(format!("{name} extensions"));
+            EditorExtensionInstall { cli, root }
+        };
+        let asked = folder.join("asked");
+        let editors = vec![
+            editor("codium", &format!("echo \"$@\" > '{}'", asked.display())),
+            editor(
+                "cursor",
+                "echo 'Error: no room left' >&2; echo '    at x.js:1' >&2; exit 1",
+            ),
+            editor(
+                "code",
+                "echo 'Please restart VS Code before reinstalling Renium.'; exit 1",
+            ),
+            EditorExtensionInstall {
+                cli: folder.join("gone"),
+                root: folder.clone(),
+            },
+        ];
+        let plan = UpdatePlan {
+            version: "9.8.7".to_string(),
+            target: PathBuf::new(),
+            stage: PathBuf::new(),
+            core_stage: None,
+            managed_studio_core_stage: None,
+            plugin: None,
+            extension_installs: vec![DeferredExtensionInstall {
+                source: folder.join("renium.vsix"),
+                editors,
+            }],
+            components: Vec::new(),
+            studio_reopen_targets: Vec::new(),
+            unattended: false,
+        };
+        let told = install_extensions(&plan);
+        let asked = fs::read_to_string(asked).unwrap();
+        let wanted = format!(
+            "--extensions-dir {0}/codium extensions --install-extension {0}/renium.vsix --force\n",
+            folder.display()
+        );
+        assert_eq!(asked, wanted);
+        let retry = "`rbx upd apply --component extension`";
+        let [notice] = &told.notices[..] else {
+            panic!("{:?}", told.notices);
+        };
+        assert!(notice.starts_with("VS Code must be restarted"), "{notice}");
+        assert!(
+            notice.contains("9.8.7") && notice.contains(retry),
+            "{notice}"
+        );
+        let [cursor, gone] = &told.failed[..] else {
+            panic!("{:?}", told.failed);
+        };
+        assert!(cursor.contains("extension of Cursor was not updated to 9.8.7"));
+        assert!(
+            cursor.contains("Error: no room left") && cursor.contains(retry),
+            "{cursor}"
+        );
+        assert!(
+            gone.contains("Failed to start") && gone.contains(retry),
+            "{gone}"
+        );
+    }
+}

@@ -2162,3 +2162,20 @@ fn set_property_takes_a_place_back_to_its_default() {
         json!({"_type": "Vector3", "x": 0.0, "y": 90.0, "z": 0.0})
     );
 }
+
+#[test]
+fn commands_without_studio_leave_its_sound_alone() {
+    for (line, resumes) in [
+        (&["rbx", "ck"][..], false),
+        (&["rbx", "report"], false),
+        (&["rbx", "some-plugin"], false),
+        (&["rbx", "status"], true),
+    ] {
+        let command = Cli::try_parse_from(line).unwrap().command;
+        assert_eq!(
+            crate::resumes_global_studio_controls(&command),
+            resumes,
+            "{line:?}"
+        );
+    }
+}

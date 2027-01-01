@@ -1218,6 +1218,22 @@ mod tests {
     }
 
     #[test]
+    fn decisions_name_one_side_for_each_conflict() {
+        let read = |texts: &[&str]| parse_conflict_decisions(texts.iter().copied());
+        let twice = read(&["0a1b2c3d=studio", "0a1b2c3d=studio", "4e5f6a7b=editor"]).unwrap();
+        let sides = [ConflictSide::Studio, ConflictSide::Editor];
+        assert!(twice.into_values().eq(sides));
+        for refused in [
+            &["0a1b2c3d=studio", "0a1b2c3d=editor"][..],
+            &["0a1b2c3d"],
+            &["0a1b2c3d=mine"],
+            &["door=studio"],
+        ] {
+            assert!(read(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
     fn a_decision_settles_only_its_own_conflict() {
         let id = id_of(property("Transparency"));
         let mut log = ConflictLog::new(ConflictDecisions {
