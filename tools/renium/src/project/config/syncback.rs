@@ -566,18 +566,20 @@ impl StagedServices {
         if loaded.project.filters.is_empty() {
             return Ok(());
         }
-        for service in self.documents.keys().cloned().collect::<Vec<_>>() {
-            self.sources(&service)?;
-            let document = self.documents.get_mut(&service);
-            let target = std::slice::from_ref(&service);
-            let baseline = made.documents.get(&service);
-            let left = document
-                .map(|document| apply_reverse_filters(loaded, target, document, baseline))
-                .transpose()?
-                .unwrap_or_default();
-            let sources = self.sources.get_mut(&service).and_then(OnceCell::get_mut);
-            if let Some(sources) = sources.filter(|_| !left.is_empty()) {
-                leave_sources(sources, &left, made.sources(&service)?);
+        for (service, document) in &mut self.documents {
+            let missing = || format!("Missing projected service {service}");
+            let sources = self.sources.get_mut(service).with_context(missing)?;
+            // The staged scripts stand where the instances do before that.
+            let read = |held: &SettingsBytecode| {
+                if sources.get().is_none() {
+                    *sources = OnceCell::from(projection_sources(&self.root, held)?);
+                }
+                Ok(())
+            };
+            let (target, baseline) = (std::slice::from_ref(service), made.documents.get(service));
+            let left = apply_reverse_filters(loaded, target, (document, baseline), read)?;
+            if let Some(sources) = sources.get_mut().filter(|_| !left.is_empty()) {
+                leave_sources(sources, &left, made.sources(service)?);
             }
         }
         Ok(())
@@ -1664,7 +1666,6 @@ fn reverse_parts(
         let baseline_output = baseline_document
             .map(|baseline| extract_projection_document(baseline, &target, &external_targets, None))
             .transpose()?;
-        apply_reverse_filters(loaded, &target, &mut output, baseline_output.as_ref())?;
         let place = ProjectPlace::of_service(loaded, service);
         restore_project_owned_fields(fields, &target, &place, &mut output)?;
         parts.push(ReversePart {
@@ -1709,7 +1710,6 @@ fn reverse_parts(
         let baseline_output = baseline_document
             .map(|baseline| extracted(baseline, &external_targets))
             .transpose()?;
-        apply_reverse_filters(loaded, &owner.target, &mut output, baseline_output.as_ref())?;
         if let Some(overlay) = overlay {
             output.instances[0] = overlay.root;
             output.instances[0].parent_index = None;
@@ -2124,7 +2124,8 @@ fn syncback_nested_owner(
             allowed.as_ref(),
         )
     })?;
-    let left = apply_reverse_filters(&filtered, &root_target, &mut output, Some(&baseline_output))?;
+    let sides = (&mut output, Some(&baseline_output));
+    let left = apply_reverse_filters(&filtered, &root_target, sides, |_| Ok(()))?;
     let mut own = Cow::Borrowed(sources);
     if !left.is_empty() {
         leave_sources(own.to_mut(), &left, baseline_sources);
@@ -2189,8 +2190,8 @@ fn syncback_nested_owner(
         let left = apply_reverse_filters(
             &filtered,
             &target.segments(),
-            &mut owner_output,
-            Some(&owner_baseline),
+            (&mut owner_output, Some(&owner_baseline)),
+            |_| Ok(()),
         )?;
         if !left.is_empty() {
             leave_sources(own.to_mut(), &left, baseline_sources);
@@ -2711,21 +2712,23 @@ fn projection_filter_path(target: &[String], path: &[String]) -> String {
     filter_path_segments(&segments)
 }
 
-fn restore_filtered_baseline_deletions(
+/// The instances of the `baseline` that Studio's `document` lacks and the
+/// `rules` leave there, each with the id of its parent, and whether it only
+/// holds others of them.
+fn filtered_baseline_deletions(
     rules: &[FilterRule],
-    document: &mut SettingsBytecode,
+    document: &SettingsBytecode,
     baseline: Option<&SettingsBytecode>,
     baseline_by_id: &HashMap<String, BaselineFilterEntry>,
-    parent_ids: &mut Vec<Option<String>>,
-    allowed: &mut Vec<bool>,
-) -> Result<()> {
+) -> Result<Vec<(SettingsBytecodeInstance, Option<String>, bool)>> {
+    let mut lacking = Vec::new();
     let Some(baseline) = baseline else {
-        return Ok(());
+        return Ok(lacking);
     };
     let present = document
         .instances
         .iter()
-        .map(|instance| instance.settings_id.clone())
+        .map(|instance| &instance.settings_id)
         .collect::<HashSet<_>>();
     let mut restore = HashSet::new();
     for instance in &baseline.instances {
@@ -2773,11 +2776,9 @@ fn restore_filtered_baseline_deletions(
             output.properties.clear();
             output.attributes.clear();
         }
-        document.instances.push(output);
-        parent_ids.push(parent_id.clone());
-        allowed.push(is_anchor);
+        lacking.push((output, parent_id.clone(), is_anchor));
     }
-    Ok(())
+    Ok(lacking)
 }
 
 #[derive(Clone, Copy)]
@@ -2829,12 +2830,13 @@ fn apply_reverse_field_filters(
 
 /// Takes the instances and values of `document` that the filters of the
 /// project leave in Studio as the `baseline` has them, and gives the ids of
-/// those whose scripts go by it too.
+/// those whose scripts go by it too. Where there are any, or instances go or
+/// come, `before` gets the document as its instances stood.
 fn apply_reverse_filters(
     loaded: &LoadedProject,
     target: &[String],
-    document: &mut SettingsBytecode,
-    baseline: Option<&SettingsBytecode>,
+    (document, baseline): (&mut SettingsBytecode, Option<&SettingsBytecode>),
+    before: impl FnOnce(&SettingsBytecode) -> Result<()>,
 ) -> Result<Vec<String>> {
     if loaded.project.filters.is_empty() {
         return Ok(Vec::new());
@@ -2926,15 +2928,21 @@ fn apply_reverse_filters(
             )?;
         }
     }
+    let restored =
+        filtered_baseline_deletions(&loaded.project.filters, document, baseline, &baseline_by_id)?;
+    let stands = restored.is_empty() && !allowed.contains(&false);
+    if !stands || !left.is_empty() {
+        before(document)?;
+    }
+    if stands {
+        return Ok(left);
+    }
     let held = document.instances.len();
-    restore_filtered_baseline_deletions(
-        &loaded.project.filters,
-        document,
-        baseline,
-        &baseline_by_id,
-        &mut parent_ids,
-        &mut allowed,
-    )?;
+    for (instance, parent, is_anchor) in restored {
+        document.instances.push(instance);
+        parent_ids.push(parent);
+        allowed.push(is_anchor);
+    }
     let restored = document.instances[held..].iter();
     left.extend(restored.map(|instance| instance.settings_id.clone()));
     let mut keep = allowed.clone();
