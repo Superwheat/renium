@@ -15,6 +15,7 @@
 - **A saved place after a test:** it stays saved. For each test Renium wrote notes on the place itself, and taking them off again counted as a change, so `rbx play -x` and `rbx status` called the place unsaved in Rodium.
 - **A place whose Studio without a window ended:** it opens without a window again also where a command from another project folder opens it. There it came back in an ordinary Studio.
 - **`rbx turn --copy --own` in a project open without a window:** the Studio of the turn opens without one too. It opened an ordinary Studio on the screen unless `studioHeadlessTurns` was set; `--window` still asks for one.
+- **A folder with the id of another service's script**, as projects from older versions have them: `rbx ps` and Live Sync leave it a folder. After a Studio that ended by itself, they could stop with "has different classes for ReplicatedStorage/Shared".
 - **`rbx tool` in a Studio without a window:** it says that Studio's own MCP program needs a window and how to open the place in one. On a Mac it looked for ten seconds and then told the user to press a button that is not there.
 - **`rbx dev set` with a size that Studio does not show:** it says which size is shown instead. It reported success, for example for `4k` on a Mac without a window, where the screen stayed at 1920x1080.
 - **3D thumbnails in `rbx oc`:** `asset thumbnail-3d`, `avatar avatar-3d` and `avatar outfit-3d` answer again; they asked an address where Roblox has none. `group status` and `matchmaking shutdown-all`, which Roblox no longer offers, are gone.
