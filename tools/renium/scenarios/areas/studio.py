@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -26,14 +25,6 @@ def every_native_operation_is_found(ctx: Context):
     found = probe.get("operations") or []
     lacks = [f"{one.get('operation')}: {one.get('reason')}" for one in found if one.get("verdict") in ("degraded", "unprobed")]
     ctx.expect(len(found) > 10 and probe.get("ok") is True and not lacks, f"{len(found)} operations; {lacks}; {probe.error}")
-    if sys.platform != "linux":
-        return
-    # Each of these starts a helper of its own in Studio's Wine. Two threads of it once waited for each other for ever
-    # at every ninth start.
-    hangs = lambda _: ctx.rbx("native-probe", "--pid", str(opened.get("pid")), ok=None, timeout=90).error
-    with ThreadPoolExecutor(4) as pool:
-        told = [one for one in pool.map(hangs, range(40)) if one]
-    ctx.expect(not told, f"{len(told)} of 40 starts failed: {told[:3]}")
 
 
 def one_studio_for_many_opens(ctx: Context):

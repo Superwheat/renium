@@ -318,6 +318,19 @@ fn cloud_keys_are_kept_by_name_without_showing_them() {
     let scratch = Scratch::new("keys");
     scratch.checked_for_updates();
     let home = scratch.0.clone();
+    // Without a keychain in this home macOS asks the person at the screen.
+    #[cfg(target_os = "macos")]
+    {
+        let keychains = home.join("Library/Keychains");
+        std::fs::create_dir_all(&keychains).unwrap();
+        let made = std::process::Command::new("security")
+            .args(["create-keychain", "-p", "scratch"])
+            .arg(keychains.join("login.keychain-db"))
+            .env("HOME", &home)
+            .status()
+            .unwrap();
+        assert!(made.success());
+    }
     for (name, secret) in [
         ("first", "secret-one-0123456789"),
         ("second", "secret-two-0123456789"),
