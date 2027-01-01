@@ -3813,6 +3813,21 @@ fn json_to_rbx_udim2(value: &Value) -> Option<RbxUDim2> {
     ))
 }
 
+#[test]
+fn a_color_is_read_however_it_is_written() {
+    let orange = json_to_rbx_color3(&json!("#ff8800"));
+    assert!(orange.is_some());
+    for form in [
+        json!("#f80"),
+        json!("rgb(255, 136, 0)"),
+        json!("255, 136, 0"),
+        json!([255, 136, 0]),
+    ] {
+        assert_eq!(json_to_rbx_color3(&form), orange, "{form}");
+    }
+    assert!(json_to_rbx_color3(&json!("rgb(255, 136)")).is_none());
+}
+
 /// `#rrggbb` or `#rgb`, or `[r, g, b]` as 0-1 floats, or as 0-255 bytes when any channel
 /// is above 1, so `[255, 170, 0]` and `[1, 0.667, 0]` name the same color, as
 /// does `rgb(255, 170, 0)`.
