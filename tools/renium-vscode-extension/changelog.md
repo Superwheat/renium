@@ -5,6 +5,7 @@
 ### Fixes
 
 - **Film of a moment in which Studio stood still:** it is as long as what it shows. The pictures drawn right after it were spread out, so the film could come out a second too long.
+- **Waits in a test on a Mac without a window:** the time in which Studio does nothing is left out there too. `rbx wait 20s` took 20 s.
 
 ## 0.8.2 - 2027-01-01
 
