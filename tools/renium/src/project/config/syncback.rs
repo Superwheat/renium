@@ -1681,12 +1681,17 @@ fn plan_composed_services(
     Ok(project_parts)
 }
 
-pub(super) fn is_nested_project_path(path: &Path) -> bool {
+pub(crate) fn is_nested_project_path(path: &Path) -> bool {
     path.file_name()
         .and_then(OsStr::to_str)
         .is_some_and(|name| {
-            let name = name.to_ascii_lowercase();
-            name.ends_with(".project.json") || name.ends_with(".project.jsonc")
+            let name = name.as_bytes();
+            [&b".project.json"[..], b".project.jsonc"]
+                .iter()
+                .any(|end| {
+                    let from = name.len().checked_sub(end.len());
+                    from.is_some_and(|from| name[from..].eq_ignore_ascii_case(end))
+                })
         })
 }
 

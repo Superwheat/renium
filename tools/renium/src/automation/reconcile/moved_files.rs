@@ -262,6 +262,8 @@ struct Store {
     children: Vec<Vec<usize>>,
     stems: HashMap<usize, HashMap<String, usize>>,
     named: HashMap<usize, Namesakes>,
+    /// Where `at` last found what is above a script.
+    above: Option<(Place, usize)>,
     rows: Arc<AHashMap<String, usize>>,
 }
 
@@ -1520,38 +1522,46 @@ impl Store {
             children: settings_children_by_parent(&document),
             stems: HashMap::new(),
             named: HashMap::new(),
+            above: None,
             document,
             rows,
         }
     }
 
     fn at(&mut self, place: &[String]) -> Option<usize> {
-        let mut row = editor_service_root_index(&self.document, place.first()?)?;
-        let mut folder = self.folder.clone();
-        for stem in &place[1..] {
-            if self.apart {
-                folder.push(name_in_place(stem));
-                if !self.named.contains_key(&row) {
-                    let named = twins::namesakes_of(&self.document, &self.children[row]);
-                    self.named.insert(row, named);
-                }
-                row = self.child_apart(&self.named[&row], stem, &folder)?;
-                continue;
-            }
-            let stems = self.stems.entry(row).or_insert_with(|| {
-                (editor_child_stems(&self.document, &self.children[row]).into_iter())
-                    .map(|(row, stem, _)| (normalized_child_stem_key(&stem), row))
-                    .collect()
-            });
-            row = *stems.get(&normalized_child_stem_key(stem))?;
+        let (part, above) = place.split_last()?;
+        if above.is_empty() {
+            return editor_service_root_index(&self.document, part);
         }
-        Some(row)
+        // Most scripts stand beside the one that was asked for before.
+        let row = match &self.above {
+            Some((known, row)) if known == above => *row,
+            _ => {
+                let row = self.at(above)?;
+                self.above = Some((above.to_vec(), row));
+                row
+            }
+        };
+        if self.apart {
+            if !self.named.contains_key(&row) {
+                let named = twins::namesakes_of(&self.document, &self.children[row]);
+                self.named.insert(row, named);
+            }
+            return self.child_apart(&self.named[&row], place);
+        }
+        let stems = self.stems.entry(row).or_insert_with(|| {
+            (editor_child_stems(&self.document, &self.children[row]).into_iter())
+                .map(|(row, stem, _)| (normalized_child_stem_key(&stem), row))
+                .collect()
+        });
+        stems.get(&normalized_child_stem_key(part)).copied()
     }
 
-    /// The one of the instances in a folder that `part` of a place names, where
-    /// each file of one name is an instance. Its `folder` tells whether a script
-    /// that holds nothing is the one of the folder.
-    fn child_apart(&self, namesakes: &Namesakes, part: &str, folder: &Path) -> Option<usize> {
+    /// The one of the instances in a folder that the last part of `place` names,
+    /// where each file of one name is an instance. The folder there tells whether
+    /// a script that holds nothing is its script.
+    fn child_apart(&self, namesakes: &Namesakes, place: &[String]) -> Option<usize> {
+        let part = place.last()?;
         let name = normalized_child_stem_key(name_in_place(part));
         let named = namesakes.named(&name).iter().map(|(row, _)| *row);
         let rows = named.chain(namesakes.numbered.get(&name).into_iter().flatten().copied());
@@ -1569,7 +1579,9 @@ impl Store {
             let found = (rows.iter().find(holds))
                 .or_else(|| rows.iter().find(|row| class_of(**row) == "Folder"));
             return found.copied().or_else(|| {
-                let class = twins::script_of_folder(folder);
+                let names = place[1..].iter().map(|part| name_in_place(part));
+                let folder = self.folder.join(names.collect::<PathBuf>());
+                let class = twins::script_of_folder(&folder);
                 let is_described = || folder.join("init.meta.json").is_file();
                 rows.into_iter().rfind(|row| match &class {
                     Some(class) => class_of(*row) == class,

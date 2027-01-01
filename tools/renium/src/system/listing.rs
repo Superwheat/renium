@@ -11,7 +11,6 @@ use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::SystemTime;
 
 use ahash::AHashSet;
 use anyhow::{Context, Result, bail};
@@ -131,9 +130,8 @@ pub(crate) fn link_refusal(link: &Path) -> Option<String> {
 
 /// What a walk of folders finds, each kind in the order of the paths, without
 /// what Renium keeps for itself in a project.
+#[derive(Default)]
 pub(crate) struct Listing {
-    /// When the walk began.
-    pub(crate) begun: SystemTime,
     files: Vec<PathBuf>,
     folders: Vec<PathBuf>,
     links: Vec<PathBuf>,
@@ -153,11 +151,28 @@ struct Held {
     answers: Answers,
     /// The same of `said_once`.
     said: Answers,
+    /// The project files in the folders that were listed so far.
+    projects: Vec<ListedProjects>,
     /// Whether this thread changes files by now (`stop_listing`).
     is_over: bool,
 }
 
 type Answers = Vec<Box<dyn Any>>;
+
+struct ListedProjects {
+    folders: Vec<PathBuf>,
+    /// The links in them that were not followed.
+    links: Vec<PathBuf>,
+    files: Vec<PathBuf>,
+}
+
+impl ListedProjects {
+    fn under(&self, source: &Path) -> Option<Vec<PathBuf>> {
+        let is_within = |folders: &[PathBuf]| folders.iter().any(|at| source.starts_with(at));
+        let is_listed = is_within(&self.folders) && !is_within(&self.links);
+        is_listed.then(|| below(&self.files, source).to_vec())
+    }
+}
 
 impl Held {
     fn answers(&mut self) -> Option<&mut Answers> {
@@ -166,6 +181,11 @@ impl Held {
 
     fn said(&mut self) -> Option<&mut Answers> {
         Some(&mut self.said)
+    }
+
+    fn ask_again(&mut self) {
+        self.said.clear();
+        self.projects.clear();
     }
 }
 
@@ -218,6 +238,16 @@ impl ListedOnce {
             of_this_thread: PhantomData,
         }
     }
+
+    /// Of a whole request, which may change files: holds what `said_once`
+    /// reads, and the listings only of each `begin` in it.
+    pub(crate) fn of_request() -> Self {
+        let held = Self::begin();
+        if matches!(held.around, Around::Nothing) {
+            stop_listing();
+        }
+        held
+    }
 }
 
 impl Drop for ListedOnce {
@@ -254,18 +284,21 @@ pub(crate) fn list_again() {
         if let Some(held) = held {
             held.listings.clear();
             held.answers.clear();
-            held.said.clear();
+            held.ask_again();
         }
     });
 }
 
-/// What `held_once` gave is read again from here on: this thread wrote files
-/// that were there before. The listings stand.
-pub(crate) fn read_again() {
+/// What `held_once` gave is read again from here on, and what `said_once` did
+/// where a project file is among the files that this thread wrote, all of them
+/// there before. The listings stand.
+pub(crate) fn read_again(with_projects: bool) {
     HELD.with_borrow_mut(|held| {
         if let Some(held) = held {
             held.answers.clear();
-            held.said.clear();
+            if with_projects {
+                held.ask_again();
+            }
         }
     });
 }
@@ -281,7 +314,7 @@ pub(crate) fn held_once<K: PartialEq + 'static, T: Clone + 'static>(
 }
 
 /// `held_once` for what the project files in the folders of a project say,
-/// which a whole push goes by, beyond `stop_listing` too.
+/// which a whole request goes by, beyond `stop_listing` too.
 pub(crate) fn said_once<K: PartialEq + 'static, T: Clone + 'static>(
     asked: K,
     stands: impl Fn(&T) -> bool,
@@ -412,19 +445,6 @@ fn among(paths: &[PathBuf], path: &Path) -> bool {
         .is_ok()
 }
 
-impl Default for Listing {
-    fn default() -> Self {
-        Self {
-            begun: SystemTime::now(),
-            files: Vec::new(),
-            folders: Vec::new(),
-            links: Vec::new(),
-            followed: Vec::new(),
-            unread: Vec::new(),
-        }
-    }
-}
-
 impl Listing {
     pub(crate) fn of(folder: &Path) -> Arc<Self> {
         Self::of_all([folder])
@@ -444,10 +464,20 @@ impl Listing {
         let read = Arc::new(Self::read(&folders));
         HELD.with_borrow_mut(|held| {
             if let Some(held) = held
-                && !held.is_over
                 && !(folders.iter()).any(|folder| is_private(folder) || is_kept_stage(folder))
             {
-                held.listings.push(Arc::clone(&read));
+                let files = read
+                    .files
+                    .iter()
+                    .filter(|file| config::is_nested_project_path(file));
+                held.projects.push(ListedProjects {
+                    files: files.cloned().collect(),
+                    links: read.links.clone(),
+                    folders,
+                });
+                if !held.is_over {
+                    held.listings.push(Arc::clone(&read));
+                }
             }
         });
         read
@@ -489,6 +519,19 @@ impl Listing {
             let lists = |listing: &&Arc<Self>| folders.iter().all(|at| listing.lists(at.as_ref()));
             held.find(lists).cloned()
         })
+    }
+
+    /// The project files that `source` is or holds, by what was listed since
+    /// the outermost `ListedOnce` began where that was there.
+    pub(crate) fn projects_under(source: &Path) -> Vec<PathBuf> {
+        let listed = HELD.with_borrow(|held| {
+            let mut listed = held.iter().flat_map(|held| held.projects.iter().rev());
+            listed.find_map(|projects| projects.under(source))
+        });
+        let listed = listed.or_else(|| source.is_file().then(|| vec![source.to_path_buf()]));
+        let mut files = listed.unwrap_or_else(|| Self::of(source).under(source).to_vec());
+        files.retain(|file| config::is_nested_project_path(file));
+        files
     }
 
     /// The files below `folder`, where this thread holds a listing of it.
@@ -789,26 +832,39 @@ mod tests {
         assert!(Listing::of(&copy).has(&copy.join("filled.luau")));
         list_again();
         assert!(Listing::of(&root).has(&root.join("a/later.luau")));
-        let said = |now: u8| said_once("said", |_| true, || Ok(now)).unwrap();
-        let held = |now: u8| held_once("held", |_| true, || Ok(now)).unwrap();
-        assert_eq!((said(1), held(1)), (1, 1));
-        stop_listing();
-        put("a/last.luau");
-        assert!(Listing::of(&root).has(&root.join("a/last.luau")));
-        assert_eq!((said(2), held(2), holding()), (1, 2, None));
-        {
-            let _inner = ListedOnce::begin();
-            assert_eq!((said(3), held(3), held(4)), (1, 3, 3));
-        }
-        assert_eq!((said(4), held(4)), (1, 4));
-        list_again();
-        assert_eq!(said(5), 5);
         drop(outer);
-        assert_eq!(said(6), 6);
         put("last.luau");
         assert!(Listing::of(&root).has(&root.join("last.luau")));
         assert!(Listing::of(&root.join("gone")).files.is_empty());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn what_project_files_say_is_asked_once_in_a_request() {
+        let said = |now: u8| said_once("said", |_| true, || Ok(now)).unwrap();
+        let held = |now: u8| held_once("held", |_| true, || Ok(now)).unwrap();
+        let outer = ListedOnce::begin();
+        assert_eq!((said(1), held(1)), (1, 1));
+        stop_listing();
+        assert_eq!((said(2), held(2), holding()), (1, 2, None));
+        let inner = ListedOnce::begin();
+        assert_eq!((said(3), held(3), held(4)), (1, 3, 3));
+        drop(inner);
+        assert_eq!((said(4), held(4)), (1, 4));
+        for (again, first) in [
+            ((|| read_again(false)) as fn(), 1),
+            (|| read_again(true), 5),
+            (list_again, 6),
+        ] {
+            again();
+            assert_eq!(said(if first == 1 { 4 } else { first }), first);
+        }
+        drop(outer);
+        assert_eq!(said(7), 7);
+        let request = ListedOnce::of_request();
+        assert_eq!((said(8), said(9), held(8), held(9)), (8, 8, 8, 9));
+        drop(request);
+        assert_eq!(said(9), 9);
     }
 
     #[test]

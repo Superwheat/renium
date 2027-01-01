@@ -91,10 +91,11 @@ pub use projection::{
 #[cfg(test)]
 pub(crate) use syncback::parts_of_mapped;
 pub(crate) use syncback::{
-    PushedServices, mirrored_store, projected_settings_writes, syncback_project_projection,
+    PushedServices, is_nested_project_path, mirrored_store, projected_settings_writes,
+    syncback_project_projection,
 };
 use syncback::{
-    build_adapters, is_nested_project_path, plan_adapter_syncback, projection_instance_paths,
+    build_adapters, plan_adapter_syncback, projection_instance_paths,
     stage_adapter_syncback_projection, watch_adapters,
 };
 pub use syncback::{syncback_project_adapters, syncback_project_adapters_from_root};
@@ -2151,25 +2152,11 @@ fn taken_elsewhere(loaded: &LoadedProject) -> Result<TakenElsewhere> {
     if !maps_folder_projects(loaded)? {
         return Ok(Arc::default());
     }
-    /// What was found for a project, with the sources it had and all that was
-    /// looked at: that is searched anew once some of it changed.
-    type Known = HashMap<PathBuf, (Vec<PathBuf>, Arc<Looks>, TakenElsewhere)>;
-    static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Mutex::default);
-    #[derive(PartialEq)]
-    struct Asked(PathBuf, Vec<PathBuf>);
     let mut searched = mapped_sources(loaded);
     searched.reverse();
-    let sources = searched.clone();
-    let asked = Asked(loaded.path.clone(), searched.clone());
+    let asked = (loaded.path.clone(), searched.clone());
     let search = || {
-        let known = KNOWN.lock_recover().get(&loaded.path).cloned();
-        if let Some((_, _, taken)) =
-            known.filter(|(then, looks, _)| *then == sources && looks.stand())
-        {
-            return Ok(taken);
-        }
         let (mut next, mut taken) = (0, Vec::new());
-        let mut looks = Looks::default();
         while let Some(source) = searched.get(next).cloned() {
             let is_known = searched[..next]
                 .iter()
@@ -2178,26 +2165,14 @@ fn taken_elsewhere(loaded: &LoadedProject) -> Result<TakenElsewhere> {
             if is_known {
                 continue;
             }
-            let listing = Listing::of(&source);
-            let files = match source.is_file() {
-                true => std::slice::from_ref(&source),
-                false => listing.under(&source),
-            };
-            let files = files.iter().filter(|file| is_nested_project_path(file));
-            let files = files.collect::<Vec<_>>();
-            for path in listing.folders_under(&source).iter().chain([&source]) {
-                looks.read_since(path, listing.begun);
-            }
-            let begun = SystemTime::now();
-            files.iter().for_each(|file| looks.read_since(file, begun));
-            let files = files.into_par_iter();
-            let leads_out = |file: &&PathBuf| {
+            let files = Listing::projects_under(&source).into_par_iter();
+            let leads_out = |file: &PathBuf| {
                 !file.file_name().is_some_and(is_default_project)
                     || fs::read(file).is_ok_and(|text| memchr::memmem::find(&text, b"..").is_some())
             };
             for file in files.filter(leads_out).collect::<Vec<_>>() {
                 // What is wrong with it is told where the project is put together.
-                let Ok((project, root)) = load_instance_project(file) else {
+                let Ok((project, root)) = load_instance_project(&file) else {
                     continue;
                 };
                 let nested = LoadedProject::new(file.clone(), root, project);
@@ -2207,12 +2182,7 @@ fn taken_elsewhere(loaded: &LoadedProject) -> Result<TakenElsewhere> {
                 }
             }
         }
-        let taken = TakenElsewhere::from(taken);
-        if !is_private(&loaded.path) {
-            let found = (sources, Arc::new(looks), Arc::clone(&taken));
-            KNOWN.lock_recover().insert(loaded.path.clone(), found);
-        }
-        Ok(taken)
+        Ok(TakenElsewhere::from(taken))
     };
     let stands = |taken: &TakenElsewhere| taken.iter().all(|(_, file)| file.is_file());
     said_once(asked, stands, search)
@@ -6602,8 +6572,6 @@ mod tests {
         Ok(())
     }
 
-    /// Files that a project in a mapped folder takes from outside of it are
-    /// watched, and a copy of them is not used again once they changed.
     #[test]
     fn what_projects_take_from_elsewhere_follows_their_files() -> Result<()> {
         let root = crate::tests::support::temp_dir("taken-elsewhere");
@@ -6618,24 +6586,28 @@ mod tests {
             fs::write(root.join("src/shared/In/Lib.project.json"), text)
         };
         let taken = || sources_elsewhere(&loaded);
-        // By then a later change of a folder is sure to show.
-        let settle = || std::thread::sleep(Duration::from_millis(150));
-        settle();
+        let one = [absolute_path(&root.join("one"))];
         assert!(taken()?.is_empty());
         lib("../../../one")?;
-        assert_eq!(taken()?, [absolute_path(&root.join("one"))]);
-        settle();
-        assert_eq!(taken()?, [absolute_path(&root.join("one"))]);
-        lib("../../../two")?;
-        assert_eq!(taken()?, [absolute_path(&root.join("two"))]);
-        settle();
-        taken()?;
-        fs::remove_file(root.join("src/shared/In/Lib.project.json"))?;
-        assert!(taken()?.is_empty());
+        assert_eq!(taken()?, one);
+        {
+            let _request = crate::system::listing::ListedOnce::of_request();
+            Listing::of(&root.join("src"));
+            fs::write(root.join("src/shared/Later.project.json"), "{}")?;
+            assert_eq!(taken()?, one);
+            lib("../../../two")?;
+            assert_eq!(taken()?, one);
+            crate::system::listing::list_again();
+            assert_eq!(taken()?, [absolute_path(&root.join("two"))]);
+            fs::remove_file(root.join("src/shared/In/Lib.project.json"))?;
+            assert!(taken()?.is_empty());
+        }
         fs::remove_dir_all(root)?;
         Ok(())
     }
 
+    /// Files that a project in a mapped folder takes from outside of it are
+    /// watched, and a copy of them is not used again once they changed.
     #[test]
     fn a_kept_copy_goes_with_a_file_from_elsewhere() -> Result<()> {
         let root = crate::tests::support::temp_dir("file-from-elsewhere");
