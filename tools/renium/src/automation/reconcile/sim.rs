@@ -166,7 +166,7 @@ impl Tree {
     }
 
     /// The names from a node's service down to it.
-    fn name_path(&self, id: &str) -> Vec<String> {
+    pub(super) fn name_path(&self, id: &str) -> Vec<String> {
         let mut names = self
             .ancestors(id)
             .iter()
@@ -178,7 +178,7 @@ impl Tree {
     }
 
     /// Which of its name each of these is below the one above it.
-    fn number_path(&self, id: &str) -> Vec<usize> {
+    pub(super) fn number_path(&self, id: &str) -> Vec<usize> {
         let mut path = self.ancestors(id);
         path.reverse();
         path.push(id.to_string());

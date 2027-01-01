@@ -550,8 +550,12 @@ fn sent_node(document: &SettingsBytecode, row: usize, service: &str, told: Optio
         let holder = value.get("pathSegments").and_then(|path| path[0].as_str());
         let target = target.map(|id| twin(id, holder.unwrap_or(service)));
         let names = value.get("pathSegments").and_then(Value::as_array);
-        let names = names.map(|names| names.iter().filter_map(Value::as_str).collect::<Vec<_>>());
-        let path = names.map(|names| format!("/{}", names.join("/")));
+        let path = names.map(|names| {
+            let names = names.iter().filter_map(Value::as_str).enumerate();
+            let number = |at: usize| value["pathOrdinals"][at].as_u64().unwrap_or(1);
+            let steps = names.map(|(at, name)| format!("/{name}:{}", number(at)));
+            steps.collect::<String>()
+        });
         let session = value.get("debugId").and_then(Value::as_str);
         let session = session.map(|id| format!("|{id}"));
         let target = [target, path, session].into_iter().flatten();
@@ -879,8 +883,15 @@ fn take_push(
         let known = [id, own]
             .into_iter()
             .find(|id| placed.nodes.contains_key(*id));
-        let path = path.split('/').map(str::to_string).collect::<Vec<_>>();
-        let there = || instance_at(&placed, &path).map(String::as_str);
+        let (path, numbers): (Vec<_>, Vec<_>) = (path.split('/'))
+            .map(|step| step.split_once(':').unwrap_or((step, "1")))
+            .map(|(name, number)| (name.to_string(), number.parse().unwrap_or(1)))
+            .unzip();
+        let there = || {
+            let is_it =
+                |id: &&String| placed.name_path(id) == path && placed.number_path(id) == numbers;
+            placed.nodes.keys().find(is_it).map(String::as_str)
+        };
         let session = session.strip_suffix(placed.session.as_str());
         let own = if own.is_empty() {
             session.unwrap_or_default()
@@ -1428,7 +1439,8 @@ impl<'a> Day<'a> {
                     }
                 }
                 let mut summary = summary(false);
-                let ends = releases && not_taken.is_empty();
+                let took_all = not_taken.is_empty();
+                let ends = releases && took_all;
                 summary.insert("protectedWrites".into(), not_taken.into());
                 crate::editor::sync::take_unretained_writes(&mut summary, true)?;
                 summary.remove("protectedWrites");
@@ -1447,7 +1459,7 @@ impl<'a> Day<'a> {
                     let told = tracker_reply(&tracker.lock_recover(), &release, "push-fixture");
                     summary.insert("_inlineReleaseResult".into(), told);
                 }
-                if receipts {
+                if receipts && took_all {
                     let studio = studio.borrow();
                     let limited = (studio.nodes.iter())
                         .filter(|(_, node)| node.attributes.contains_key(LIMITED))
@@ -9872,19 +9884,28 @@ fn a_script_put_under_what_the_other_side_removed_goes_back_where_it_was() -> Re
                 "{command} {side:?}"
             );
         }
-        let fixture = day_fixture()?;
-        let mut day = day_of(
-            &fixture,
-            &[
-                ("four", "Four", "Folder", "root2"),
-                ("six", "Six", "ModuleScript", "four"),
-                ("five", "Five", "Folder", "root"),
-            ],
-        )?;
-        day.move_row("six", ["ServerStorage", "ReplicatedStorage"], "five")?;
-        day.studio.borrow_mut().nodes.remove("five");
-        let expected = decided(&mut day, false, side)?;
-        assert_eq!(day.stand()?, [expected.clone(), expected], "{side:?}");
+        for emptied in [false, true] {
+            let fixture = day_fixture()?;
+            let mut day = day_of(
+                &fixture,
+                &[
+                    ("four", "Four", "Folder", "root2"),
+                    ("six", "Six", "ModuleScript", "four"),
+                    ("five", "Five", "Folder", "root"),
+                ],
+            )?;
+            day.move_row("six", ["ServerStorage", "ReplicatedStorage"], "five")?;
+            if emptied {
+                day.edit_row(json!({"op": "remove", "service": "ServerStorage", "path": "four"}))?;
+            }
+            day.studio.borrow_mut().nodes.remove("five");
+            let mut expected = decided(&mut day, false, side)?;
+            if emptied && side == ConflictSide::Editor {
+                expected.remove("ServerStorage/Four");
+            }
+            let expected = [expected.clone(), expected];
+            assert_eq!(day.stand()?, expected, "{side:?} {emptied}");
+        }
     }
     Ok(())
 }
