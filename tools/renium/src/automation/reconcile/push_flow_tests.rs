@@ -9392,7 +9392,7 @@ fn a_deleted_library_is_not_made_again() -> Result<()> {
         }
         pair.push([&[], &held], false)?;
         for name in ["One", "Two"] {
-            fs::remove_dir_all(pair.file(name))?;
+            crate::system::files::retry_denied(|| fs::remove_dir_all(pair.file(name)))?;
         }
         let (sent, _) = pair.push([&held, &held], edited)?;
         assert_eq!(sent, ["deleteInstances Data"; 2], "{edited}");
