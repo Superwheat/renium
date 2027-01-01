@@ -5264,7 +5264,7 @@ struct RojoPair {
 }
 
 /// An instance in the mapped folder: its name, its class and its attribute. That
-/// of a folder's script ends with `/init`.
+/// of a folder's script ends with `/init`, and one below it starts with its name.
 type Held = (&'static str, &'static str, Option<u8>);
 
 impl RojoPair {
@@ -5347,7 +5347,13 @@ impl RojoPair {
                                     _ => name.to_string(),
                                 }
                             );
+                            let text = match name {
+                                "Twin/init" => "return 2",
+                                _ => "return 1",
+                            };
                             let name = name.trim_end_matches("/init");
+                            let (folder, name) = name.rsplit_once('/').unwrap_or(("", name));
+                            let folder = rows.iter().rposition(|row| row.name == folder);
                             let beside = rows
                                 .iter()
                                 .filter(|row| row.name == name && row.class_name == class)
@@ -5357,8 +5363,8 @@ impl RojoPair {
                                 .iter()
                                 .filter(|(_, own, of)| own == name && of == class);
                             let id = given.nth(beside).map(|(id, ..)| id.clone());
-                            let id = id.unwrap_or_else(|| format!("{name} {class}"));
-                            let mut row = settings_instance(id, name, class, above);
+                            let id = id.unwrap_or_else(|| format!("{name} {class} {beside}"));
+                            let mut row = settings_instance(id, name, class, folder.or(above));
                             let attribute = attribute.map(|value| ("N".into(), json!(value)));
                             row.attributes.extend(attribute);
                             if class == "StringValue" {
@@ -5368,7 +5374,7 @@ impl RojoPair {
                             if class.ends_with("Script") {
                                 let file = below.join(file);
                                 fs::create_dir_all(file.parent().unwrap())?;
-                                fs::write(file, "return 1")?;
+                                fs::write(file, text)?;
                             }
                         }
                     }
@@ -5483,6 +5489,47 @@ fn a_push_of_a_value_makes_no_project_of_a_folder_again() -> Result<()> {
         assert!(pair.file("N/main.luau").is_file());
         let (sent, answer) = pair.push([&more; 2], true)?;
         assert_eq!(sent, [""; 0], "{shape:?} {answer:?}");
+    }
+    Ok(())
+}
+
+/// Studio has the scripts of one name as Rojo builds them, that of the folder
+/// first. A first push finds each where it is, so there is nothing to send.
+#[test]
+fn a_first_push_finds_the_scripts_that_rojo_built_beside_a_folder() -> Result<()> {
+    let library = (
+        "Twin/default.project.json",
+        r#"{"name":"Twin","tree":{"$path":"lib"}}"#,
+    );
+    let (own, below) = (("Twin/lib/init.luau", "return 2"), "Twin/lib/In.luau");
+    let (init, beside) = (("Twin/init.luau", "return 2"), "Twin/In.luau");
+    let kinds: [&[_]; 4] = [
+        &[library, own, (below, "return 1")],
+        &[library, own],
+        &[init, (beside, "return 1")],
+        &[init],
+    ];
+    let shapes = RojoPair::SHAPES.iter();
+    for (shape, files) in shapes.flat_map(|shape| kinds.map(|files| (*shape, files))) {
+        let pair = RojoPair::new(shape)?;
+        for (file, text) in files.iter().chain(&[("Twin.luau", "return 1")]) {
+            let file = pair.file(file);
+            fs::create_dir_all(file.parent().unwrap())?;
+            fs::write(file, text)?;
+        }
+        let has_child = files.iter().any(|(file, _)| file.ends_with("In.luau"));
+        let mut held = vec!["Twin/init", "Twin/In", "Twin"];
+        held.retain(|name| has_child || !name.ends_with("In"));
+        let held = held.iter().map(|name| (*name, "ModuleScript", None));
+        let held = held.collect::<Vec<_>>();
+        let (sent, answer) = pair.push([&held, &held], false)?;
+        assert_eq!(answer["ok"], json!(true), "{shape:?} {files:?} {answer:?}");
+        assert_eq!(sent, [""; 0], "{shape:?} {files:?} {answer:?}");
+        // Nor did Studio change anything.
+        assert!(
+            !answer.contains_key("note"),
+            "{shape:?} {files:?} {answer:?}"
+        );
     }
     Ok(())
 }

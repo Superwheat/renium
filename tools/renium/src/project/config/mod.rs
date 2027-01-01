@@ -7318,6 +7318,20 @@ mod tests {
         assert_eq!(beside.context("No other N")?.settings_id, "b");
         assert_eq!(held.len(), 5);
         assert_eq!(fs::read_to_string(root.join("lib/N/main.luau"))?, "N");
+
+        // A store that Studio makes anew says which of the two is the first.
+        fs::remove_file(&store)?;
+        let stage = stage_project(&loaded)?.dated();
+        let staged = service_settings_path(&stage.root().join("ReplicatedStorage"));
+        let mut document = SettingsBytecode::read_file(&staged)?;
+        let row = document.instances.iter_mut().find(|row| row.name == "A");
+        (row.context("No A")?.attributes).insert("New".to_string(), json!(1));
+        document.write_file(&staged)?;
+        syncback_project_projection(&loaded, &stage, None, &mut Default::default())?;
+        let held = SettingsBytecode::read_file(&store)?.instances;
+        let held = held.iter().filter(|row| row.name == "N");
+        let classes = held.map(|row| row.class_name.as_str()).collect::<Vec<_>>();
+        assert_eq!(classes, ["Folder", "ModuleScript"]);
         fs::remove_dir_all(root)?;
         Ok(())
     }

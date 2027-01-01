@@ -1696,7 +1696,9 @@ fn plan_composed_services(
 /// has what these projects make of them, so without the rows a merge takes the files
 /// as gone. The row of a project has the values it has in Studio, and those that
 /// Studio alone has where no other store takes them, as the project is one script:
-/// `files` has what the files make. `None` where the store has no such rows.
+/// `files` has what the files make. In a store that is not there yet a project
+/// beside a script of its name has a row alone, which says which of them is the
+/// first. `None` where the store has no such rows.
 fn with_rows_of_projects(
     place: &ProjectPlace,
     owners: &[ReverseOwner],
@@ -1709,11 +1711,17 @@ fn with_rows_of_projects(
         (below != Path::new("")).then_some((owner, folder, below))
     });
     let projects = projects.collect::<Vec<_>>();
-    if projects.is_empty() || !place.store.is_file() {
+    if projects.is_empty() || document.instances.is_empty() {
         return Ok(None);
     }
-    let held = SettingsBytecode::read_file(&place.store)?;
-    if held.instances.is_empty() || document.instances.is_empty() {
+    let held = match place.store.is_file() {
+        true => SettingsBytecode::read_file(&place.store)?,
+        false => SettingsBytecode {
+            version: document.version,
+            instances: vec![document.instances[0].bare()],
+        },
+    };
+    if held.instances.is_empty() {
         return Ok(None);
     }
     let children = settings_children_by_parent(&held);
@@ -1743,15 +1751,31 @@ fn with_rows_of_projects(
             .max_by_key(stands);
         let project = project
             .filter(|row| stands(row) != (false, false) || script_of_folder(folder).is_some());
-        let Some(project) = project else {
+        if project.is_none() && place.store.is_file() {
             continue;
-        };
+        }
         let made = find_document_target_optional(studio, &owner.target)?;
         let above = named(document, &there, below.parent().unwrap_or(below));
         let (Some(made_at), Some(&above)) = (made, above.first()) else {
             continue;
         };
         let made = &studio.instances[made_at];
+        let Some(project) = project else {
+            let is_named_so = |row: &usize| document.instances[*row].name == made.name;
+            if below.file_name() == Some(OsStr::new(&made.name))
+                && there[above].iter().any(is_named_so)
+            {
+                let whole = whole.get_or_insert_with(|| document.clone());
+                places.insert(made_at, whole.instances.len());
+                whole.instances.push(SettingsBytecodeInstance::new(
+                    made.settings_id.clone(),
+                    made.name.clone(),
+                    "Folder".to_string(),
+                    Some(above),
+                ));
+            }
+            continue;
+        };
         let row = &held.instances[project];
         let given = match files {
             Some(files) => find_document_target_optional(files, &owner.target)?

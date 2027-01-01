@@ -321,6 +321,24 @@ fn told_by_files(
             row = above.filter(|above| document.instances[*above].class_name == "Folder");
         }
     }
+    // A project beside a script of its name has a row, which only says where it is.
+    let is_project = |row: &usize| {
+        let instance = &document.instances[*row];
+        let is_beside = |other: &SettingsBytecodeInstance| {
+            (other.parent_index, &other.name) == (instance.parent_index, &instance.name)
+        };
+        let beside = (told.iter()).filter(|other| is_beside(&document.instances[**other]));
+        let mut beside = beside.filter_map(|other| files[*other].as_ref());
+        instance.class_name == "Folder"
+            && beside.any(|file| {
+                let folder = file.with_file_name(&instance.name);
+                let project = ["json", "jsonc"].map(|kind| format!("default.project.{kind}"));
+                project.iter().any(|name| has_file(&folder.join(name)))
+            })
+    };
+    let projects = (0..document.instances.len()).filter(|row| !told.contains(row));
+    let projects = projects.filter(is_project).collect::<Vec<_>>();
+    told.extend(projects);
     Ok((document.instances.iter().enumerate())
         .filter(|(row, _)| told.contains(row) || is_native_container(document, *row))
         .map(|(_, instance)| instance.settings_id.clone())
