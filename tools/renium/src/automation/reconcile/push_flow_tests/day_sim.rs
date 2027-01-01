@@ -4203,6 +4203,118 @@ fn what_goes_back_to_its_service_goes_above_what_it_holds_now() -> Result<()> {
     Ok(())
 }
 
+/// The files rename a folder, or move one into it, while Studio moves that
+/// folder to another service: both stand, and no side is asked.
+#[test]
+fn what_studio_moved_to_another_service_takes_the_files_edits_along() -> Result<()> {
+    let below = [
+        ("home", "Home", "Folder", "root"),
+        ("door", "Door", "Folder", "home"),
+        ("lamp", "Lamp", "Folder", "home"),
+        ("hall", "Hall", "Folder", "root2"),
+        ("pin", "Pin", "ModuleScript", "hall"),
+    ];
+    let mut wrong = Vec::new();
+    for command in ["ps", "lon"] {
+        for case in ["renamed", "renamed below", "moved into it"] {
+            let fixture = day_fixture()?;
+            let mut day = day_of(&fixture, &below)?;
+            let service = "ReplicatedStorage";
+            let rename =
+                |id: &str| json!({ "op": "rename", "service": service, "path": id, "name": "New" });
+            let places = match case {
+                "renamed" => {
+                    day.edit_row(rename("home"))?;
+                    ["Hall/New", "Hall/New/Door", "Hall/New/Lamp", "Hall/Pin"]
+                }
+                "renamed below" => {
+                    day.edit_row(rename("door"))?;
+                    ["Hall/Home", "Hall/Home/New", "Hall/Home/Lamp", "Hall/Pin"]
+                }
+                _ => {
+                    day.move_row("pin", ["ServerStorage", service], "door")?;
+                    [
+                        "Hall/Home",
+                        "Hall/Home/Door",
+                        "Hall/Home/Lamp",
+                        "Hall/Home/Door/Pin",
+                    ]
+                }
+            };
+            studio_moves(&day, &[["home", "hall"]]);
+            let mut answer = day.run_next(command)?;
+            if command == "ps" {
+                // A push leaves to the next pull what Studio did.
+                answer = day.run_next("pl")?;
+            }
+            let places = places.iter().chain(["Hall"].iter());
+            let expected = places
+                .map(|place| format!("ServerStorage/{place}"))
+                .collect::<BTreeSet<_>>();
+            let [files, studio] = day.stand()?;
+            let stands = |side: &BTreeSet<String>| *side == expected;
+            if !stands(&files) || !stands(&studio) {
+                wrong.push(format!(
+                    "{command}, {case}: {files:?}, {studio:?}, {answer}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+#[test]
+fn what_both_sides_moved_into_one_another_by_another_service_is_asked_about() -> Result<()> {
+    let below = [
+        ("home", "Home", "Folder", "root"),
+        ("door", "Door", "Folder", "home"),
+        ("room", "Room", "Folder", "root"),
+        ("pin", "Pin", "Folder", "root"),
+        ("hall", "Hall", "Folder", "root2"),
+        ("wall", "Wall", "Folder", "hall"),
+        ("junk", "Junk", "Folder", "root2"),
+    ];
+    let services = ["ReplicatedStorage", "ServerStorage"];
+    for other in [ConflictSide::Studio, ConflictSide::Editor] {
+        for command in ["pl", "ps"] {
+            let fixture = day_fixture()?;
+            let mut day = day_of(&fixture, &below)?;
+            match other {
+                ConflictSide::Studio => {
+                    studio_moves(&day, &[["room", "door"]]);
+                    day.move_row("door", services, "wall")?;
+                    day.move_row("hall", [services[1], services[0]], "room")?;
+                }
+                ConflictSide::Editor => {
+                    studio_moves(&day, &[["door", "wall"], ["hall", "room"], ["pin", "junk"]]);
+                    day.move_row("room", [services[0]; 2], "door")?;
+                    day.edit_row(
+                        json!({ "op": "remove", "service": services[1], "path": "junk" }),
+                    )?;
+                }
+            }
+            if command == "pl" {
+                let answer = day.run(command)?;
+                assert!(answer.contains(r#""ok":true"#), "{answer}");
+                continue;
+            }
+            let before = day.stand()?;
+            let answer = day.run(command)?;
+            assert!(answer.contains("cannot be chosen"), "{other:?}: {answer}");
+            assert_eq!(day.stand()?, before, "{other:?}");
+            day.start_deciding(other)?;
+            let [files, studio] = day.stand()?;
+            assert_eq!(files, studio, "{other:?}");
+            for name in ["/Home", "/Door", "/Room", "/Hall", "/Wall"] {
+                let stands = files.iter().filter(|place| place.ends_with(name));
+                assert_eq!(stands.count(), 1, "{other:?}: {files:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn what_studio_put_into_a_script_goes_with_it_to_another_service() -> Result<()> {
     let mut wrong = Vec::new();
