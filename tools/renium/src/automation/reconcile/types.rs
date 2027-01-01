@@ -3193,23 +3193,36 @@ impl ScopedPull {
         }
         let studio = studio.as_ref().unwrap_or(&self.held.project);
         let mut taken = self.touched_stores((bridge, runtime), args, (studio, &sent))?;
+        // What the switches of Studio's panel keep of a script that came or left
+        // is told beside all that its service holds.
+        let moves_script = |store: &TouchedStore| {
+            store.now.is_none() || !self.held.project.entries.contains_key(&store.path)
+        };
+        if (args.guard.as_ref()).is_some_and(|guard| guard.switches().is_some())
+            && taken.stores.iter().any(moves_script)
+        {
+            taken = TouchedStores::none(self.moved.captured());
+        }
         let read = taken.stores.iter().map(|store| store.path.clone());
         let mut read = read.collect::<Vec<_>>();
         // A push may have sent all of what Studio touched, or Studio has nothing
         // left there of what its switches held back.
         let (files, left) = (&self.held.project.entries, &mut self.held.left);
         (taken.stores).retain(|store| match files.get(&store.path) {
-            Some(SnapshotEntry::File(held)) if *held == store.now => {
+            Some(SnapshotEntry::File(held)) if Some(held) == store.now.as_ref() => {
                 left.told.remove(&store.path);
                 if let Some(there) = left.files.get_mut(&store.path) {
-                    *there = Some(SnapshotEntry::File(store.now.clone()));
+                    *there = Some(SnapshotEntry::File(held.clone()));
                 }
                 false
             }
             _ => true,
         });
         if let Some(known) = known {
-            (taken.stores).retain(|store| !known.is_there(&store.path, &store.now));
+            let is_there = |store: &TouchedStore| {
+                (store.now.as_ref()).is_some_and(|now| known.is_there(&store.path, now))
+            };
+            (taken.stores).retain(|store| !is_there(store));
         }
         let apart = args.guard.as_ref().map(PullGuard::stores_apart);
         let apart = self.moved.went_between(apart.unwrap_or_default());
@@ -3345,9 +3358,9 @@ impl ScopedPull {
             let is_synced = |files: &&FileBytes| {
                 last.is_some_and(|last| last.digest(&store.path) == Some(files.sha256()))
             };
-            match files.filter(is_synced) {
-                Some(files) if switches.leaves(files, &store.now)? => {
-                    studio.insert(store.path, Some(SnapshotEntry::File(store.now)));
+            match files.filter(is_synced).zip(store.now.as_ref()) {
+                Some((files, now)) if switches.leaves(files, now)? => {
+                    studio.insert(store.path, store.now.map(SnapshotEntry::File));
                 }
                 _ => stores.push(store),
             }
