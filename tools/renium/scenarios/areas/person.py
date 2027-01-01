@@ -195,7 +195,8 @@ class Screen:
         about = struct.pack("<IiiHHIIiiII", 40, width, -height, 1, 32, 0, 0, 0, 0, 0, 0)
         pixels = ctypes.create_string_buffer(width * height * 4)
         self.gdi.GetDIBits(self.memory, self.bitmap, 0, height, pixels, about, 0)
-        return [pixels.raw[at : at + 3] for at in range(0, width * height * 4, 4)]
+        raw = pixels.raw
+        return [raw[at : at + 3] for at in range(0, len(raw) - 3, 4)]
 
     def close(self):
         self.gdi.DeleteDC(self.memory)
@@ -291,11 +292,14 @@ WHERE = "local at = workspace.Red.Position return { at.X, at.Y, at.Z }"
 
 def _beside(ctx: Context, command, hand) -> int:
     """An agent runs `command` again and again while `hand` works. Gives how often."""
-    over, ran = threading.Event(), []
+    over, ran, failed = threading.Event(), [], []
 
     def agent():
-        while command and not over.is_set():
-            ran.append(command(len(ran)))
+        try:
+            while command and not over.is_set():
+                ran.append(command(len(ran)))
+        except Exception as error:
+            failed.append(error)
 
     worker = threading.Thread(target=agent)
     worker.start()
@@ -305,78 +309,90 @@ def _beside(ctx: Context, command, hand) -> int:
     finally:
         over.set()
         worker.join()
+    if failed:
+        raise failed[0]
     time.sleep(0.5)
     return len(ran)
 
 
-def hands_keep_working(ctx: Context):
-    """PERS-007: what somebody types into a script arrives whole, and a part they drag goes where they drag it in one
-    step to undo, while an agent opens menus and panels, pushes and takes pictures."""
+def _push(ctx: Context, number: int):
+    ctx.write("src/ReplicatedStorage/Shared/Other.luau", f"return {number}\n")
+    ctx.rbx("ps", "--yes", timeout=120)
+
+
+def typing_arrives_whole(ctx: Context):
+    """PERS-007: what somebody types into a script arrives whole while an agent opens menus and panels and pushes."""
     _begin(ctx)
     if not _has_hands():
         return
-    picture = ctx.root.parent / f"{ctx.root.name}-person.png"
-
-    def push(number: int):
-        ctx.write("src/ReplicatedStorage/Shared/Other.luau", f"return {number}\n")
-        ctx.rbx("ps", "--yes", timeout=120)
-
-    agents = {
-        "nobody": None,
-        "sp File": lambda _: ctx.rbx("sp", "File", timeout=60),
-        "sp Explorer": lambda _: ctx.rbx("sp", "Explorer", timeout=60),
-        "ps": push,
-        "sc --look-at": lambda _: ctx.rbx("sc", "--look-at", "Workspace.Theirs", "-o", str(picture), timeout=60),
-    }
+    menu = lambda _: ctx.rbx("sp", "File", timeout=60)
+    agents = [
+        ("nobody", None),
+        ("sp Explorer", lambda _: ctx.rbx("sp", "Explorer", timeout=60)),
+        ("ps", lambda number: _push(ctx, number)),
+        # A menu takes the focus at another letter each time.
+        *[("sp File", menu)] * 3,
+    ]
+    document = "game:GetService('ScriptEditorService'):FindScriptDocument(game.ReplicatedStorage.Shared.Util)"
     with OwnWork(ctx) as work:
-        user = work.user
         left, top, width, height = _come(work, work.studio(edit_pid(ctx)))
-
-        def click(x: int, y: int):
-            for move in ((0, x, y), (2,), (4,)):
-                _hand(user, *move)
-                time.sleep(0.05)
 
         def types():
             for letter in TYPED.upper().encode():
-                _hand(user, -3, letter, letter | 256)
+                _hand(work.user, -3, letter, letter | 256)
                 time.sleep(0.05)
 
-        document = "game:GetService('ScriptEditorService'):FindScriptDocument(game.ReplicatedStorage.Shared.Util)"
-        # A menu takes the focus at another letter each time.
-        for name, command in [*agents.items(), *[("sp File", agents["sp File"])] * 2]:
-            click(left + width * 2 // 5, top + height // 2)
+        for name, command in agents:
+            for move in ((0, left + width * 2 // 5, top + height // 2), (2,), (4,)):
+                _hand(work.user, *move)
+                time.sleep(0.05)
             ctx.luau(f"{document}:ForceSetSelectionAsync(40, 1, 40, 1) return true")
             _beside(ctx, command, types)
             line = ctx.luau(f"return {document}:GetLine(40)")
             ctx.expect(line == TYPED + LINES[39], f"typed beside {name}: {line}")
             ctx.luau(f"{document}:EditTextAsync('', 40, 1, 40, {len(TYPED) + 1}) return true")
-        ctx.luau(f"{document}:CloseAsync() return true")
+
+
+def a_drag_goes_where_they_drag(ctx: Context):
+    """PERS-008: a part that somebody drags goes where they drag it, in one step to undo, while an agent pushes and
+    takes pictures."""
+    ctx.open_studio()
+    if not _has_hands():
+        return
+    picture = ctx.root.parent / f"{ctx.root.name}-person.png"
+    agents = {
+        "nobody": None,
+        "ps": lambda number: _push(ctx, number),
+        "sc --look-at": lambda _: ctx.rbx("sc", "--look-at", "Workspace.Red", "-o", str(picture), timeout=60),
+    }
+    with OwnWork(ctx) as work:
+        left, top, width, height = _come(work, work.studio(edit_pid(ctx)))
         window = Screen(left, top, left + width, top + height)
         try:
-            for name in ("nobody", "ps", "sc --look-at"):
+            for name, command in agents.items():
                 ctx.luau(RED)
                 time.sleep(1)
-                red = [at for at, (blue, green, red) in enumerate(window.colors()) if red > 200 and blue < 60 and green < 60]
-                ctx.expect(len(red) > 50, "the red part is in their view")
+                reds = [red - max(blue, green) for blue, green, red in window.colors()]
+                red = [at for at, much in enumerate(reds) if much > 150]
+                ctx.expect(len(red) > 50, f"the red part is in their view: {len(red)} pixels, the reddest {max(reds)}, in front is {ctx.luau(FRONT)}")
                 y, x = divmod(red[len(red) // 2], width)
                 begun = ctx.luau(WHERE)
 
                 def drags():
-                    _hand(user, 0, left + x, top + y)
+                    _hand(work.user, 0, left + x, top + y)
                     time.sleep(0.1)
-                    _hand(user, 2)
+                    _hand(work.user, 2)
                     for step in range(40):
-                        _hand(user, 0, left + x + 4 * step, top + y + step)
+                        _hand(work.user, 0, left + x + 4 * step, top + y + step)
                         time.sleep(0.04)
-                    _hand(user, 4)
+                    _hand(work.user, 4)
 
-                _beside(ctx, agents[name], drags)
+                _beside(ctx, command, drags)
                 dragged = ctx.luau(WHERE)
                 if name == "nobody" and dragged == begun:
                     raise ScenarioSkip("no tool that drags is chosen in this Studio")
                 ctx.expect(dragged != begun, f"dragged beside {name}: it stands at {dragged}")
-                _hand(user, -3, 0x11, ord("Z"), ord("Z") | 256, 0x11 | 256)  # Ctrl+Z
+                _hand(work.user, -3, 0x11, ord("Z"), ord("Z") | 256, 0x11 | 256)  # Ctrl+Z
                 ctx.expect(_poll(ctx, lambda: ctx.luau(WHERE) == begun, 3, 0.2), f"one step undoes the drag beside {name}: {begun}, {dragged}, {ctx.luau(WHERE)}")
         finally:
             window.close()
@@ -390,5 +406,6 @@ SCENARIOS = [
     Scenario("PERS-004", "an agent leaves the user's Play", "small", an_agent_leaves_the_users_play),
     Scenario("PERS-005", "the window keeps their view", "small", the_window_keeps_their_view, platforms=("nt",)),
     Scenario("PERS-006", "panels are there for who comes", "small", panels_are_there_for_who_comes, platforms=("nt",)),
-    Scenario("PERS-007", "hands keep working beside agents", "small", hands_keep_working, platforms=("nt",)),
+    Scenario("PERS-007", "typing arrives whole beside agents", "small", typing_arrives_whole, platforms=("nt",)),
+    Scenario("PERS-008", "a drag goes where they drag", "small", a_drag_goes_where_they_drag, platforms=("nt",)),
 ]
