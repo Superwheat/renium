@@ -5,6 +5,11 @@
 ### Fixes
 
 - **Film of a moment in which Studio stood still:** it is as long as what it shows. The pictures drawn right after it were spread out, so the film could come out a second too long.
+- **Changes that Studio tells nobody of now come into the files.** The keys of a curve or a haptic effect, the entries of a `LocalizationTable`, the emotes of a `HumanoidDescription`, the attenuation of an `AudioEmitter` or `AudioListener`, the points of a `Path2D`, the values of a `StyleRule` or `StyleQuery`, and the materials of `MaterialService` were left out by `rbx pl` and Live Sync where nothing else of the instance had changed, and a push could write over them without a conflict. A push now also sets them in an instance that Studio has already; it used to say that nothing had changed.
+- **A push turns a `WeldConstraint` on again** that somebody turned off in Studio, and `rbx cmp` tells of one that is off on one side.
+- **Filters hold for pulls in every project.** In a project that maps no folders, a pull brought what `filters` in `renium.project.jsonc` keeps out of the files.
+- **Rigs stay as the files have them when a push changes their joints.** Parts that a `Motor6D` or `Weld` holds could end up moved, or the joint's `C0` and `C1` other than in the files, when one push changed both.
+- **Part colors arrive as the nearest color Studio can hold.** A color value of 0.3 became 76 of 255 in Studio where a push changed it, and is now 77 as everywhere else.
 
 ## 0.8.2 - 2027-01-01
 

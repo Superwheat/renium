@@ -15168,6 +15168,53 @@ mod named_script_tests {
         assert!(crate::cli::syntax::ensure_script_files_parse(&[marked]).is_ok());
     }
 
+    /// Lists of paths and of settings IDs count like those of the command, and
+    /// all of them from the folder that the command runs in.
+    #[test]
+    fn a_push_takes_its_paths_and_ids_from_lists() {
+        let root = crate::tests::support::project_dir("push-lists");
+        let (here, cache) = (root.join("here"), PathBuf::from("cache"));
+        fs::create_dir_all(&here).unwrap();
+        let pushed = |paths: &str, ids: &str| {
+            fs::write(here.join("paths.txt"), paths).unwrap();
+            fs::write(here.join("ids.txt"), ids).unwrap();
+            let project = ProjectSourceArgs {
+                project_root: root.clone(),
+                src_root: PathBuf::from("src"),
+            };
+            let mut args =
+                PushEditorChangesArgs::new(project, BridgeConnectionArgs::default_connection());
+            args.changed_paths = vec![PathBuf::from("own.luau")];
+            args.target_settings_ids = vec!["editor:1".to_string()];
+            args.changed_paths_files = vec![PathBuf::from("paths.txt")];
+            args.target_settings_id_files = vec![here.join("ids.txt")];
+            args.link_cache_dir = Some(cache.clone());
+            resolve_cli_push_paths(&mut args, &here).map(|()| args)
+        };
+        let args = pushed(
+            "# scripts\nsub/A.luau\r\n\n  B.luau  \n",
+            "editor:7\n# no\neditor:9",
+        )
+        .unwrap();
+        assert_eq!(
+            args.changed_paths,
+            ["own.luau", "sub/A.luau", "B.luau"].map(|path| here.join(path))
+        );
+        assert_eq!(
+            args.target_settings_ids,
+            ["editor:1", "editor:7", "editor:9"]
+        );
+        assert_eq!(args.link_cache_dir, Some(here.join("cache")));
+        assert!(args.changed_paths_files.is_empty() && args.target_settings_id_files.is_empty());
+        for (paths, ids) in [("# none\n", "editor:7"), ("B.luau", "\n")] {
+            let refused = pushed(paths, ids).map(|_| ()).unwrap_err().to_string();
+            assert!(
+                refused.ends_with("are empty; no push was performed"),
+                "{refused}"
+            );
+        }
+    }
+
     #[test]
     fn handle_bulk_fallback_capture_propagates_rollback_error() {
         let mut summary = Map::new();
