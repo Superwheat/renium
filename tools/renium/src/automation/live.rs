@@ -2776,7 +2776,7 @@ fn pull_studio_changes(
     (context, key): (&BoundContext, &str),
     (bridge, coordinator): (&BridgeServer, &Coordinator),
     control: &Control,
-    (pending_state, left_behind): (Option<Value>, &[String]),
+    pending_state: Option<Value>,
     guard: &PullGuard,
 ) -> Result<Option<PulledStudioChanges>> {
     let runtime_id = context
@@ -2801,10 +2801,8 @@ fn pull_studio_changes(
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .chain(left_behind.iter().map(String::as_str))
         .map(str::to_string)
-        .collect::<BTreeSet<_>>();
-    let services = services.into_iter().collect::<Vec<_>>();
+        .collect::<Vec<_>>();
     if services.is_empty() {
         return Ok(None);
     }
@@ -2830,7 +2828,7 @@ fn pull_studio_changes(
         services: &services,
         paths_moved: state["referencePathsMayChange"] == true,
     };
-    let published =
+    let (published, services) =
         coordinator.pull_live_changes((context, key), bridge, &info, &mut args, &changes)?;
     if !published.preserved.is_empty() {
         let mut kept = published
@@ -3010,8 +3008,6 @@ struct StudioEventState {
     pull_ready: bool,
     retry_delay: Duration,
     pending_payload: Option<Value>,
-    /// Services that hold what the last pull brought to another one.
-    left_behind: Vec<String>,
     /// Where Studio's changes stood at a pull that could not take all of them.
     pulled_seq: Option<u64>,
     /// Where they stood at the last pull. One that failed is not due again
@@ -4761,8 +4757,7 @@ impl LiveLoop {
         let pull = |payload| {
             let session = (&self.context, self.pair_key.as_str());
             let studio = (&*self.bridge, &*self.coordinator);
-            let what = (payload, &self.studio.left_behind[..]);
-            pull_studio_changes(session, studio, &self.control, what, &guard)
+            pull_studio_changes(session, studio, &self.control, payload, &guard)
         };
         match pull(payload) {
             Err(error) if automation_failure_ref(&error).0.rt == 1 => {
@@ -4921,12 +4916,6 @@ impl LiveLoop {
             // Studio edit to announce them.
             self.studio.pull_ready = true;
         }
-        let came_from = pulled.published.came_from.drain(..).collect::<HashSet<_>>();
-        self.studio.left_behind = match came_from.is_empty() {
-            true => Vec::new(),
-            false => super::reconcile::services_for_snapshot_paths(&self.context, &came_from),
-        };
-        self.studio.pull_ready |= !self.studio.left_behind.is_empty();
         let pulled_paths = pulled
             .published
             .expected
@@ -4948,7 +4937,6 @@ impl LiveLoop {
         }
         self.push_ready = !self.pending_push_paths().is_empty();
         self.studio.retry_delay = Duration::ZERO;
-        self.studio.left_behind.clear();
         self.finish_studio_wait();
     }
 

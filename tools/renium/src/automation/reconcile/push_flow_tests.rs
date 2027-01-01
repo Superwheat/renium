@@ -2989,7 +2989,7 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: Hold) -> 
             };
             let session = (context, setup.key.as_str());
             let mut published =
-                coordinator.pull_live_changes(session, bridge, &info, &mut args, &changes)?;
+                (coordinator.pull_live_changes(session, bridge, &info, &mut args, &changes)?).0;
             let pulled = published.take_pulled();
             coordinator.advance_pulled_baseline(context, bridge, &setup.key, pulled)?;
             let files = capture_snapshot(root, &paths)?;

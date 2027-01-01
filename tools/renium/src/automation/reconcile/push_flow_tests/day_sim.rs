@@ -570,6 +570,16 @@ fn sent_node(document: &SettingsBytecode, row: usize, service: &str, told: Optio
     }
 }
 
+/// The attribute for which Studio keeps another value than a push sends.
+const LIMITED: &str = "Limited";
+
+fn keep_limits(studio: &mut Tree) {
+    let held = studio.nodes.values_mut();
+    for value in held.filter_map(|node| node.attributes.get_mut(LIMITED)) {
+        *value = "most".into();
+    }
+}
+
 /// Clears the references of `studio` to instances it holds no more.
 fn clear_dangling_references(studio: &mut Tree) {
     let held = studio.nodes.keys().cloned().collect::<HashSet<_>>();
@@ -883,6 +893,7 @@ fn take_push(
         }
     }
     clear_dangling_references(studio);
+    keep_limits(studio);
     input.written(&mut changes)
 }
 
@@ -1393,7 +1404,14 @@ impl<'a> Day<'a> {
                     summary.insert("verifiedPushProof".into(), json!({"version": version}));
                 }
                 if receipts {
-                    let services = scopes.keys().collect::<Vec<_>>();
+                    let studio = studio.borrow();
+                    let limited = (studio.nodes.iter())
+                        .filter(|(_, node)| node.attributes.contains_key(LIMITED))
+                        .filter_map(|(id, _)| studio.service_of(id))
+                        .collect::<HashSet<_>>();
+                    let services = scopes.keys().map(String::as_str);
+                    let services = services.filter(|service| !limited.contains(service));
+                    let services = services.collect::<Vec<_>>();
                     summary.insert("fieldVerifiedServices".into(), json!(services));
                 }
                 Ok(StagedPushResult {
@@ -6170,7 +6188,8 @@ fn a_running_live_sync_leaves_out_what_a_switch_of_the_panel_holds_back() -> Res
             let session = (day.context, setup.key.as_str());
             let mut published = day
                 .coordinator
-                .pull_live_changes(session, day.bridge, &info, &mut args, &changes)?;
+                .pull_live_changes(session, day.bridge, &info, &mut args, &changes)?
+                .0;
             let pulled = published.take_pulled();
             day.coordinator
                 .advance_pulled_baseline(day.context, day.bridge, &setup.key, pulled)?;
