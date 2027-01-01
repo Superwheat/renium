@@ -4406,6 +4406,46 @@ fn a_reference_of_an_older_store_leads_to_no_other_of_the_old_name() -> Result<(
     Ok(())
 }
 
+/// A branch of Git without a service takes nothing out of that in Studio.
+#[test]
+fn a_copied_script_is_none_of_a_service_that_is_away() -> Result<()> {
+    for command in ["ps", "lon"] {
+        for class in ["Folder", "ModuleScript"] {
+            let what = format!("{command}, {class}");
+            let fixture = day_fixture()?;
+            let below = [
+                ("box", "Box", class, "root"),
+                ("code", "Code", "ModuleScript", "box"),
+                ("far", "Far", "Folder", "root2"),
+            ];
+            let mut day = day_of(&fixture, &below)?;
+            day.run("lon")?;
+            let source = day.root.join("src");
+            let [from, far, to] = [
+                "ReplicatedStorage/Box",
+                "ServerStorage/Far",
+                "ReplicatedStorage/Copy",
+            ]
+            .map(|place| source.join(place));
+            fs::create_dir_all(&far)?;
+            fs::copy(from.join("Code.luau"), far.join("Code.luau"))?;
+            day.run("ps")?;
+            fs::remove_file(day.root.join(&day.scopes["ServerStorage"][0]))?;
+            fs::remove_dir_all(source.join("ServerStorage"))?;
+            fs::create_dir_all(&to)?;
+            for file in fs::read_dir(&from)? {
+                let file = file?;
+                fs::copy(file.path(), to.join(file.file_name()))?;
+            }
+            day.run(command)?;
+            for place in ["ServerStorage/Far/Code", "ReplicatedStorage/Copy/Code"] {
+                assert!(day.places_there().contains(place), "{what}: {place}");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A pull of one service writes the name that the target of a reference has in
 /// Studio, and a push of the files gives the target its older name again.
 #[test]
@@ -8580,11 +8620,12 @@ fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
 /// place, so nothing but where they stand tells them apart.
 #[test]
 fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
-    const FAILED: [u64; 28] = [
+    const FAILED: [u64; 29] = [
         1910000418, 1900000536, 1680000480, 1670000253, 1660000451, 1660000052, 1660000181,
         1660000207, 1660000426, 1650000294, 1630000179, 1620000059, 1620000062, 1610000203,
         8600000457, 8600002152, 1540000567, 1540000163, 1550000351, 1560000067, 1560000534,
         1560000671, 1550001706, 1800070056, 1800090007, 1800130321, 1800150323, 1800150431,
+        1800140155,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, true, false], log).map_err(|error| told(&error))
