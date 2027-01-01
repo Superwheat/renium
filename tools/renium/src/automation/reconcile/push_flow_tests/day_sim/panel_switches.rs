@@ -340,6 +340,10 @@ impl<'a> Work<'a> {
         }
         for (mark, (id, held)) in &mut self.studio {
             anyhow::ensure!(studio.contains_key(mark), "Studio lost its {mark} at {id}");
+            // One that the files no longer had comes back with all it holds.
+            if *held == Held::Value && !known.contains(id) && files.contains_key(mark) {
+                *held = Held::Not;
+            }
             let is_held = match held {
                 Held::Value => self.switches[0],
                 Held::BesideCode => {
