@@ -15,6 +15,7 @@ from pathlib import Path
 from run import Context, Scenario, ScenarioSkip
 
 WORKSPACE = "instances/Workspace.renium"
+STORAGE = "instances/ReplicatedStorage.renium"
 
 # Every property Studio lets a script read, of all that stands below `Kept` in
 # the named containers, in the order Studio has it, and of the named services.
@@ -121,11 +122,12 @@ def _difference(one: dict, other: dict) -> str:
 
 
 def _store_changes(ctx: Context, before: str, store: str) -> str:
-    """What a store holds otherwise than it did before. Studio gives an instance that a push creates an ID of its own."""
+    """What a store holds otherwise than it did before. Studio gives an instance that a push creates an ID of its own,
+    which what refers to it names too."""
     compared = ctx.rbx("cmp", before, store, "--full", ok=None)
     if compared.get("matches") is not True:
         return compared.stdout[:3000] or str(compared.error)
-    texts = [re.sub(r"(?<= |\()[0-9a-f]{32}\b", "ID", ctx.rbx("vc-textconv", file, json_mode=False).stdout) for file in (before, store)]
+    texts = [re.sub(r"(?<= |\()(?:[0-9a-f]{32}|debug:0_\d+)\b|(?<=debugId: \")0_\d+", "ID", ctx.rbx("vc-textconv", file, json_mode=False).stdout) for file in (before, store)]
     texts = [[line for one in sorted(re.split(r"\n(?! )", text)) for line in one.splitlines()] for text in texts]
     return "\n".join(list(difflib.unified_diff(*texts, lineterm="", n=1))[:40])
 
@@ -537,6 +539,7 @@ POSES = {
     "a new weld that pulls a part over": "local weld = Instance.new('Weld') weld.Name, weld.Part0, weld.Part1, weld.C0 = 'New', rig.Root, rig.Free, CFrame.new(0, 3, 0) weld.Parent = rig.Root",
     "a weld gone and its part moved": "rig.Arm.Grip:Destroy() rig.Hand.CFrame *= CFrame.new(0, 0, 4)",
     "a motor turned and its part changed": "rig.Root.Waist.C0 *= CFrame.Angles(0, 1, 0) rig.Torso.CustomPhysicalProperties = PhysicalProperties.new(2, 0.5, 0.5) rig.Torso.PivotOffset = CFrame.new(0, 1, 0)",
+    "a motor turned and a weld that holds another part": "rig.Root.Waist.C0 *= CFrame.Angles(0, 1, 0) rig.Arm.Grip.Part1 = rig.Free",
 }
 
 
@@ -688,8 +691,8 @@ def what_studio_tells_nobody_goes_both_ways(ctx: Context):
 
 def the_plugin_alone_goes_both_ways(ctx: Context):
     """SYNC-420: where the native helper cannot work in a Studio, as on the day Studio updates, a pull, a push and Live
-    Sync still bring what scripts can read and set, through the plugin alone. The program stands in a folder without the
-    helper here."""
+    Sync still bring what scripts can read and set, through the plugin alone, and what it cannot read stays in the files:
+    the keys of a curve and emotes. The program stands in a folder without the helper here."""
     if sys.platform != "linux":
         raise ScenarioSkip("only on Linux is the helper a file of its own that can be left out")
     runner = sys.modules[type(ctx).__module__]
@@ -697,6 +700,20 @@ def the_plugin_alone_goes_both_ways(ctx: Context):
     package = Path(shutil.which(whole)).resolve().parent
     alone = ctx.root / ".alone" / "rbx"
     shutil.copytree(package, alone.parent, ignore=shutil.ignore_patterns("renium.exe"))
+    ctx.open_studio()
+    made = [f"do local one = Instance.new('{one}') one.Name = '{one}' {QUIET_FIRST[one]} one.Parent = game.ReplicatedStorage end" for one in ("FloatCurve", "HumanoidDescription")]
+    ctx.luau("local linear = Enum.KeyInterpolationMode.Linear " + " ".join(made) + " return true")
+    ctx.rbx("pl", timeout=180)
+    first = (ctx.root / STORAGE).read_bytes()
+    ctx.luau("game.ReplicatedStorage.FloatCurve:InsertKey(FloatCurveKey.new(3, 1, Enum.KeyInterpolationMode.Linear)) game.ReplicatedStorage.HumanoidDescription:SetEmotes({ Wave = { 507770453 } }) return true")
+    ctx.rbx("pl", timeout=180)
+    shutil.copyfile(ctx.root / STORAGE, ctx.root / ".read.renium")
+    (ctx.root / STORAGE).write_bytes(first)
+
+    def stored() -> list:
+        told = ctx.rbx("cmp", ".read.renium", STORAGE, "--full", ok=None)
+        return [told.get(key) for key in ("added", "removed", "changed")]
+
     ctx.close_studio()
     runner.RBX, os.environ["RENIUM_DAEMON_NAME"] = str(alone), os.environ.get("RENIUM_DAEMON_NAME", "rows") + "-alone"
     try:
@@ -704,6 +721,17 @@ def the_plugin_alone_goes_both_ways(ctx: Context):
         studio = next(client for client in ctx.rbx("status", timeout=60).get("clients") if client.get("role") == "edit")
         probed = ctx.rbx("native-probe", "--pid", str(studio["pid"]), ok=None)
         ctx.expect_in("is missing", probed.stdout + probed.stderr, "the helper cannot work here")
+        for want in ("2 keys, emote 507770239", "3 keys, emote 507770453"):
+            ctx.rbx("ps", "--yes", timeout=240)
+            held = ctx.luau(
+                "local storage = game.ReplicatedStorage "
+                "return #storage.FloatCurve:GetKeys() .. ' keys, emote ' .. tostring((storage.HumanoidDescription:GetEmotes().Wave or {})[1])"
+            )
+            ctx.expect(held == want, f"a push of the plugin alone left {held}, not {want}")
+            shutil.copyfile(ctx.root / ".read.renium", ctx.root / STORAGE)
+        ctx.luau("local one = Instance.new('IntValue') one.Name = 'Beside' one.Parent = game.ReplicatedStorage return true")
+        ctx.rbx("pl", timeout=180)
+        ctx.expect(stored() == [1, 0, 0], "a pull of the plugin alone: " + _store_changes(ctx, ".read.renium", STORAGE))
         _there_and_back(ctx, ["Workspace", "ServerScriptService"], r"""
 local model = make("Model", kept(workspace), {})
 local base = make("Part", model, { Name = "Base", Anchored = true, CFrame = CFrame.new(1, 20, 3) * CFrame.Angles(0.5, 1, 0), Size = Vector3.new(4, 1.5, 2), Color = Color3.fromRGB(12, 200, 90), Material = Enum.Material.Slate })
@@ -740,6 +768,9 @@ scripts.Run.Source, scripts.Outer.Inner.Source = 'print("two")', "return 2"
         _waited(ctx, lambda: ctx.luau("local one = game.ServerScriptService:FindFirstChild('Live') return one and one.Source") == "print('live')\n", "a file written with Live Sync on did not reach Studio")
         ctx.luau("workspace.Live.Value = 41 return true")
         _waited(ctx, lambda: ctx.rbx("bg", "-f", WORKSPACE, "Live", "Value", ok=None).json == 41, "a value changed in Studio with Live Sync on did not reach the files")
+        ctx.luau("game.ReplicatedStorage.Beside:Destroy() return true")
+        _waited(ctx, lambda: stored() != [1, 0, 0], "an instance that went with Live Sync on stayed in the files")
+        ctx.expect(stored() == [0, 0, 0], "Live Sync of the plugin alone: " + _store_changes(ctx, ".read.renium", STORAGE))
     finally:
         ctx.rbx("lof", ok=None)
         ctx.close_studio()

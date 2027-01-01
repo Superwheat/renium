@@ -9,7 +9,7 @@ import os
 import shutil
 import time
 
-from run import FIXTURES, Context, Scenario
+from run import FIXTURES, HEADLESS, Context, Scenario
 
 WORKSPACE = "instances/Workspace.renium"
 SERVER = "instances/ServerScriptService.renium"
@@ -187,6 +187,17 @@ def a_push_leaves_the_view_and_the_undo_of_studio(ctx: Context):
     """SYNC-409: whoever works in Studio keeps the view they have while a push comes in, also one that replaces all,
     and Undo there takes back what they did last, not the push."""
     ctx.open_studio()
+    history = "local history = game:GetService('ChangeHistoryService') history:SetEnabled(false) "
+    if not HEADLESS:
+        return _keeps_view_and_undo(ctx)
+    ctx.luau(history + "history:SetEnabled(true) return true")  # no Studio without a window keeps steps of itself
+    try:
+        _keeps_view_and_undo(ctx)
+    finally:
+        ctx.luau(history + "history:ResetWaypoints() return true")
+
+
+def _keeps_view_and_undo(ctx: Context):
     ctx.luau("workspace.CurrentCamera.CFrame = CFrame.lookAt(Vector3.new(11, 22, 33), Vector3.new(1, 2, 3)) return true")
     view = "local c = workspace.CurrentCamera local t = { c.CFrame:GetComponents() } for i, v in t do t[i] = math.round(v * 100) end return table.concat(t, ',') .. c.Name"
     before = ctx.luau(view)
@@ -222,19 +233,27 @@ def an_older_store_keeps_its_values(ctx: Context):
     store = ctx.root / WORKSPACE
     for copy in (store, ctx.root / ".before.renium"):
         shutil.copyfile(FIXTURES["small"] / WORKSPACE, copy)
-    ctx.expect(store.read_bytes()[:8] == b"RBSSET\0\x0b", "the stores of the fixture are no longer of the older format")
     ctx.rbx("lon", timeout=120)
+
+    def brings(step: str, where: str, name: str, comes: bool):
+        ctx.luau(step + " return true")
+        deadline = time.monotonic() + 30
+        while (name in ctx.rbx("tr", where, "--depth", "1", json_mode=False).stdout) != comes:
+            ctx.expect(time.monotonic() < deadline, f"Live Sync did not bring: {step}")
+            time.sleep(0.2)
+
     try:
+        # The first change of a session has its whole service read, the next ones name what changed.
+        brings("Instance.new('Folder', game.ServerStorage).Name = 'Ahead'", "ServerStorage", "Ahead", True)
+        shutil.copyfile(ctx.root / ".before.renium", store)
+        ctx.expect(store.read_bytes()[:8] == b"RBSSET\0\x0b", "the stores of the fixture are no longer of the older format")
+        time.sleep(1)
         for step, name, comes in (
-            ("Instance.new('Folder', workspace).Name = 'Came'", "Came", True),
-            ("workspace.Came.Name = 'Named'", "Named", True),
+            ("Instance.new('Folder', workspace).Name = 'Fresh'", "Fresh", True),
+            ("workspace.Fresh.Name = 'Named'", "Named", True),
             ("workspace.Named:Destroy()", "Named", False),
         ):
-            ctx.luau(step + " return true")
-            deadline = time.monotonic() + 30
-            while (name in ctx.rbx("tr", "Workspace", "--depth", "1", json_mode=False).stdout) != comes:
-                ctx.expect(time.monotonic() < deadline, f"Live Sync did not bring: {step}")
-                time.sleep(0.2)
+            brings(step, "Workspace", name, comes)
             told = ctx.rbx("cmp", ".before.renium", WORKSPACE, "--full", ok=None)
             counts = [told.get(key) for key in ("added", "removed", "changed")]
             ctx.expect(counts == [int(comes), 0, 0], f"after {step}: {told.stdout[:2500]}")

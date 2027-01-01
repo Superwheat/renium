@@ -1652,6 +1652,7 @@ fn rbx_serialized_property_descriptor<'db>(
 /// carry its zero count (four bytes), where the attribute writer emits
 /// nothing and Studio then refuses the place ("Failed to read StyleRule
 /// properties: Unexpected end of file"). Ordinary attribute maps accept both.
+/// The examples of a LocalizationTable it saves under a name it does not read.
 pub(crate) fn normalize_export_dom(
     dom: &mut RbxWeakDom,
     database: &ReflectionDatabase<'_>,
@@ -1680,6 +1681,18 @@ pub(crate) fn normalize_export_dom(
                     );
                 }
             }
+        }
+    }
+    for referent in (by_class.get(&rbx_dom_weak::Ustr::from("LocalizationTable")))
+        .into_iter()
+        .flatten()
+    {
+        let name = rbx_dom_weak::Ustr::from("Contents");
+        if let Some(instance) = dom.get_by_ref_mut(*referent)
+            && let Some(RbxVariant::String(contents)) = instance.properties.get_mut(&name)
+            && let Some(readable) = crate::project::localization::with_examples_to_read(contents)
+        {
+            *contents = readable;
         }
     }
     let scanned = by_class
@@ -5096,6 +5109,41 @@ mod tests {
                 .iter()
                 .all(|value| matches!(value, Some(RbxVariant::Attributes(_))))
         );
+    }
+
+    /// Studio loses the example of a LocalizationTable it loads under the name it
+    /// saves it with.
+    #[test]
+    fn a_table_goes_to_studio_with_the_examples_it_reads() {
+        use crate::tests::support::{settings_document, settings_instance};
+
+        let held = [
+            r#"[{"key":"Hi","examples":"a greeting","values":{"de":"Hallo"}},{"key":"Bye"}]"#,
+            r#"[{"example":"a greeting","key":"Hi","values":{}}]"#,
+            "no table",
+        ];
+        let tables = held.iter().enumerate().map(|(at, contents)| {
+            let id = format!("table{at}");
+            let mut table = settings_instance(&id, &id, "LocalizationTable", None);
+            table.properties.insert("Contents".into(), json!(contents));
+            table
+        });
+        let document = settings_document(tables.collect());
+        let bytes = crate::rbx::model::encode_settings_model(&document, true).unwrap();
+        let sent = rbx_binary::from_reader(bytes.as_slice()).unwrap();
+        let sent = (0..held.len()).map(|at| {
+            let table = (sent.descendants()).find(|held| held.name == format!("table{at}"));
+            match &table.unwrap().properties[&rbx_dom_weak::Ustr::from("Contents")] {
+                RbxVariant::String(contents) => contents.clone(),
+                other => panic!("{other:?}"),
+            }
+        });
+        let sent = sent.collect::<Vec<_>>();
+        let entries = serde_json::from_str::<Value>(&sent[0]).unwrap();
+        assert_eq!(entries[0]["example"], json!("a greeting"));
+        assert_eq!(entries[0]["examples"], Value::Null);
+        assert_eq!(entries[1], json!({"key": "Bye"}));
+        assert_eq!(sent[1..], held[1..]);
     }
 
     #[test]
