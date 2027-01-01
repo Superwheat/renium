@@ -9660,6 +9660,16 @@ mod play_state_tests {
             default_luau_run_timeout("workspace:WaitForChild('Map', 9e9)"),
             DEFAULT_LUAU_TIMEOUT_SECONDS
         );
+        for (code, seconds) in [
+            ("workspace:WaitForChild('Map', 15)", 25.0),
+            (
+                "local started = os.clock() while os.clock() - started < 40 do task.wait() end",
+                50.0,
+            ),
+            ("return 1 -- task.wait(90)", DEFAULT_LUAU_TIMEOUT_SECONDS),
+        ] {
+            assert_eq!(default_luau_run_timeout(code), seconds, "{code}");
+        }
         assert_eq!(result_run_seconds(400.0, 50.0), 350.0);
         assert_eq!(wait_probe_run_limit(5.0, 300.0, true), 300.0);
         assert_eq!(fixed_wait_seconds("5000s"), Some(5000.0));
@@ -10535,6 +10545,24 @@ mod play_state_tests {
             let plan = PlayLaunchPlan::Multi(2);
             let outcome = launch_status_outcome(&ended, &launch, plan, true, true);
             assert_eq!(matches!(outcome, Ok(None)), goes_on, "{nonce}");
+        }
+    }
+
+    #[test]
+    fn a_start_out_of_time_tells_how_far_studio_came_and_how_to_go_on() {
+        for (status, came) in [
+            (json!({ "error": "no place" }), "Edit controller: no place"),
+            (
+                json!({ "engineStarted": true }),
+                "Studio started the engine but",
+            ),
+            (json!({}), "Studio did not finish launching Play"),
+        ] {
+            let plan = PlayLaunchPlan::Multi(2);
+            let told = start_timeout_error(plan, (true, 1), &status).to_string();
+            assert!(told.contains(came), "{told}");
+            assert!(told.contains("clients connected: 1/2"), "{told}");
+            assert!(told.contains("`rbx play -x`"), "{told}");
         }
     }
 

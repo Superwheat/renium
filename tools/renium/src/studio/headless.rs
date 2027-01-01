@@ -1905,6 +1905,35 @@ mod tests {
     }
 
     #[test]
+    fn rodium_is_found_where_it_installs_itself_and_on_the_path() {
+        let test =
+            "studio::headless::tests::rodium_is_found_where_it_installs_itself_and_on_the_path";
+        if !crate::tests::support::runs_in_its_own_process(test) {
+            return;
+        }
+        let home = crate::tests::support::temp_dir("rodium-path");
+        let of_user = "HOME USERPROFILE APPDATA LOCALAPPDATA XDG_DATA_HOME XDG_CONFIG_HOME PATH";
+        for name in of_user.split(' ') {
+            // SAFETY: this process runs this test alone.
+            unsafe { std::env::set_var(name, &home) };
+        }
+        let missing = program().unwrap_err().to_string();
+        assert!(missing.contains("not installed here"), "{missing}");
+        let [now, before] = installed().unwrap();
+        let [name, older] = PROGRAMS;
+        for program_file in [
+            home.join(older),
+            home.join(name),
+            before.join(older),
+            now.join(name),
+        ] {
+            fs::create_dir_all(program_file.parent().unwrap()).unwrap();
+            fs::write(&program_file, "").unwrap();
+            assert_eq!(program().unwrap(), program_file);
+        }
+    }
+
+    #[test]
     fn a_place_opens_in_the_engine_and_is_found_by_its_process() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
