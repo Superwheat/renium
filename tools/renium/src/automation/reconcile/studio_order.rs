@@ -390,16 +390,11 @@ fn refuse_alike(files: &ProjectSnapshot, studio: &ProjectSnapshot) -> Result<()>
         let Some((folder, name)) = path.parent().and_then(|it| Some((it, name_of(it)?))) else {
             continue;
         };
-        let beside = KINDS.iter().flat_map(|kind| {
-            let file = |end| (kind, folder.with_file_name(format!("{name}{kind}.{end}")));
-            ["luau", "lua"].map(file)
-        });
         let is_apart = |file: &PathBuf| {
             files.entries.contains_key(file) && studio.entries.contains_key(file) == is_new
         };
-        let beside = beside
-            .filter(|(_, file)| is_apart(file))
-            .collect::<Vec<_>>();
+        let beside = scripts_beside(folder).filter(|(_, file)| is_apart(file));
+        let beside = beside.collect::<Vec<_>>();
         if beside.is_empty() {
             continue;
         }
@@ -411,7 +406,7 @@ fn refuse_alike(files: &ProjectSnapshot, studio: &ProjectSnapshot) -> Result<()>
             is_new || matches!(files.entries.get(source), Some(SnapshotEntry::File(_)))
         });
         let kind = source.and_then(|source| kind_of_lone_script(files, &source));
-        if let Some((_, beside)) = beside.iter().find(|(it, _)| Some(**it) == kind) {
+        if let Some((_, beside)) = beside.iter().find(|(it, _)| Some(*it) == kind) {
             bail!(
                 "{} and {} are alike in Studio, two scripts {name} of one kind with nothing in them, and Studio has only one of them yet. Rename one or delete one; nothing was sent",
                 beside.display(),
@@ -422,8 +417,57 @@ fn refuse_alike(files: &ProjectSnapshot, studio: &ProjectSnapshot) -> Result<()>
     Ok(())
 }
 
+/// `refuse_alike` for a push of the files `sent` alone, where Studio has what both
+/// sides held at the last sync.
+pub(super) fn refuse_alike_sent<'a>(
+    root: &Path,
+    sent: impl Iterator<Item = &'a PathBuf>,
+    synced: &SyncedFiles,
+) -> Result<()> {
+    let mut near = HashSet::new();
+    for path in sent.filter(|path| !synced.hashes.contains_key(*path)) {
+        let is_project = path.file_name().is_some_and(config::is_default_project);
+        let Some(name) = name_of(path).filter(|_| is_project || is_source_path(path)) else {
+            continue;
+        };
+        let folder = match is_project || name.starts_with("init.") {
+            true => path.parent().map(Path::to_path_buf),
+            false => name.rsplit_once('.').map(|(stem, _)| {
+                let kind = KINDS.into_iter().find(|kind| stem.ends_with(kind));
+                path.with_file_name(&stem[..stem.len() - kind.map_or(0, str::len)])
+            }),
+        };
+        let Some(folder) = folder.filter(|it| !near.contains(it) && root.join(it).is_dir()) else {
+            continue;
+        };
+        let beside = scripts_beside(&folder).map(|(_, file)| file);
+        let beside = beside.filter(|file| root.join(file).is_file());
+        let beside = beside.collect::<Vec<_>>();
+        if !beside.is_empty() {
+            near.extend(beside);
+            near.insert(folder);
+        }
+    }
+    if near.is_empty() {
+        return Ok(());
+    }
+    let files = capture_snapshot(root, &Vec::from_iter(near))?;
+    let mut studio = files.clone();
+    (studio.entries).retain(|path, _| synced.hashes.contains_key(path));
+    refuse_alike(&files, &studio)
+}
+
 fn name_of(path: &Path) -> Option<&str> {
     path.file_name()?.to_str()
+}
+
+/// The files that a script named as `folder` can have beside it, by their kinds.
+fn scripts_beside(folder: &Path) -> impl Iterator<Item = (&'static str, PathBuf)> {
+    let name = name_of(folder).unwrap_or_default();
+    KINDS.into_iter().flat_map(move |kind| {
+        let file = |end| (kind, folder.with_file_name(format!("{name}{kind}.{end}")));
+        ["luau", "lua"].map(file)
+    })
 }
 
 /// What the project at `path` maps, where it puts nothing else below it.
@@ -1844,8 +1888,29 @@ fn a_script_that_studio_cannot_tell_from_the_one_beside_it_is_refused() {
         (&[alone, folder, lib], &[folder, lib], false),
         (&[alone, folder, lib, "src/T/lib/In.luau"], &[alone], false),
     ] {
-        let found = refuse_alike(&holds(files), &holds(studio));
-        assert_eq!(found.is_err(), is_refused, "{files:?} {studio:?}");
+        let case = format!("{files:?} {studio:?}");
+        let (files, studio) = (holds(files), holds(studio));
+        assert_eq!(refuse_alike(&files, &studio).is_err(), is_refused, "{case}");
+        let root = crate::tests::support::temp_dir("alike-sent");
+        for (path, entry) in &files.entries {
+            if let SnapshotEntry::File(text) = entry {
+                fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+                fs::write(root.join(path), &text[..]).unwrap();
+            }
+        }
+        let synced = SyncedFiles {
+            hashes: (studio
+                .entries
+                .keys()
+                .cloned()
+                .map(|path| (path, String::new())))
+            .collect::<PathMap<_>>()
+            .into(),
+            ..Default::default()
+        };
+        let found = refuse_alike_sent(&root, files.entries.keys(), &synced);
+        assert_eq!(found.is_err(), is_refused, "{case}");
+        fs::remove_dir_all(root).unwrap();
     }
 }
 
