@@ -1025,7 +1025,8 @@ pub(super) fn settle_references_between_stores(
 /// moved in the files too and is found by the id it has on that side. A target
 /// in a store that is no part of the merge stands where that is `beside` it,
 /// and one that came into the store of the reference has no path. What the
-/// merge took from Studio leads to what stands there in Studio.
+/// merge took from Studio leads to what stands there in Studio, as does what
+/// names the same instance where another stands by now.
 pub(super) fn refer_to_where_it_stands(
     sides: &SnapshotSides<'_>,
     merged: &mut PathMap<SnapshotEntry>,
@@ -1070,6 +1071,24 @@ pub(super) fn refer_to_where_it_stands(
                 && let Some(place) = place_of(target, taken, &trees)
             {
                 leading.push((by_path(place), taken.clone(), named.at()));
+            }
+            // Another one took the place its target had when Studio's session
+            // named that, and Studio still leads to the target.
+            let named_there = |other: &Value| {
+                let session = other.get("debugId").filter(|session| session.is_string());
+                session.is_some() && named.held.get("debugId") == session
+            };
+            if let Some(Some(other)) = named.others.last()
+                && id.is_none()
+                && named_there(other)
+                && let Some(target) = standing_at(other, &studio.entries, &mut studio_trees)?
+                && standing_at(&named.held, merged, &mut trees)?.is_some_and(|now| now != target)
+                && standing_at(other, merged, &mut trees)?.is_some()
+                && let Some(place) = place_of(target, other, &trees)
+            {
+                let at = named.at();
+                leading.push((by_path(place), named.held, at));
+                continue;
             }
             let mut leads = |reference: &Value| {
                 let there = standing_at(reference, merged, &mut trees)?;

@@ -1775,21 +1775,28 @@ impl<'a> Day<'a> {
                 place = from.components().chain(below.components()).collect();
             }
         }
-        let place = names_of(&place);
-        for [store, _] in self.scopes.clone().values() {
-            if !self.root.join(store).is_file() {
-                continue;
-            }
-            let document = SettingsBytecode::read_file(&self.root.join(store))?;
-            let paths = source_paths_by_settings_index(&document, store)?;
-            for (instance, _) in (document.instances.iter().zip(&paths))
-                .filter(|(_, held)| held.as_deref().is_some_and(|held| names_of(held) == place))
-            {
-                self.leaving.insert(instance.name.clone());
-                if whole {
-                    let attributes = instance.attributes.values().filter_map(text);
-                    self.leaving.extend(attributes.map(str::to_string));
+        // One that is back where its store still has it stands at neither move.
+        for place in [names_of(&place), names_of(path)] {
+            let mut found = false;
+            for [store, _] in self.scopes.clone().values() {
+                if !self.root.join(store).is_file() {
+                    continue;
                 }
+                let document = SettingsBytecode::read_file(&self.root.join(store))?;
+                let paths = source_paths_by_settings_index(&document, store)?;
+                for (instance, _) in (document.instances.iter().zip(&paths))
+                    .filter(|(_, held)| held.as_deref().is_some_and(|held| names_of(held) == place))
+                {
+                    found = true;
+                    self.leaving.insert(instance.name.clone());
+                    if whole {
+                        let attributes = instance.attributes.values().filter_map(text);
+                        self.leaving.extend(attributes.map(str::to_string));
+                    }
+                }
+            }
+            if found {
+                break;
             }
         }
         Ok(())
@@ -2057,6 +2064,12 @@ impl<'a> Day<'a> {
                             return Ok("files: something refers to the row".into());
                         }
                         let parent = document.instances[row].parent_index.unwrap_or_default();
+                        // Only a command gives the folder of the other its name back.
+                        let name = &document.instances[row].name;
+                        let named = |other: &&usize| document.instances[**other].name == *name;
+                        if children[parent].iter().filter(named).count() > 1 {
+                            return Ok("files: another has its name".into());
+                        }
                         if children[parent].len() == 1
                             && let Some(file) =
                                 &source_paths_by_settings_index(&document, &store)?[parent]
@@ -2179,6 +2192,11 @@ impl<'a> Day<'a> {
                 }
                 for (there, after) in ["the files", "Studio"].iter().zip(&after) {
                     let now = after[holder].as_ref();
+                    // One that Git brought back is settled by the next sync of both
+                    // sides, though a push made another where its target stood.
+                    if *there == "the files" && !answer.live && self.meant(holder)? == *target {
+                        continue;
+                    }
                     anyhow::ensure!(
                         now == Some(target),
                         "{holder} refers to {now:?} in {there}, not to {target} as before; it answered {}",
@@ -2188,6 +2206,24 @@ impl<'a> Day<'a> {
             }
         }
         Ok(())
+    }
+
+    /// What `holder` refers to in the files by the number Studio's session gave
+    /// that.
+    fn meant(&self, holder: &String) -> Result<String> {
+        for [store, _] in self.scopes.values() {
+            if self.root.join(store).is_file() {
+                let document = SettingsBytecode::read_file(&self.root.join(store))?;
+                let mut rows = document.instances.iter();
+                let row = rows.find(|row| row.settings_id == *holder);
+                let value = row.and_then(|row| row.properties.get("Value")?.get("debugId"));
+                let session = &self.studio.borrow().session;
+                if let Some(id) = value.and_then(Value::as_str) {
+                    return Ok(id.strip_suffix(session.as_str()).unwrap_or(id).to_string());
+                }
+            }
+        }
+        Ok(String::new())
     }
 
     fn referred_to(&self, ids: &[&String]) -> Result<bool> {
@@ -4415,6 +4451,82 @@ fn a_reference_of_an_older_store_leads_to_its_target() -> Result<()> {
             Some("tool"),
             "{pushes}"
         );
+    }
+    Ok(())
+}
+
+/// Git brought the store with the reference back from before Studio renamed the
+/// target, and a file that was not sent yet stands in a folder of the old name.
+#[test]
+fn a_reference_of_an_older_store_leads_to_no_other_of_the_old_name() -> Result<()> {
+    for commands in [&["lon"][..], &["ps", "pl"], &["ps", "lon"]] {
+        for pull in ["pl", "pl ReplicatedStorage"] {
+            let what = format!("{commands:?}, {pull}");
+            let fixture = day_fixture()?;
+            let below = [
+                ("kit", "Kit", "Folder", "root"),
+                ("tool", "Tool", "ModuleScript", "kit"),
+                ("link", "Link", "ObjectValue", "root2"),
+            ];
+            let mut day = day_of(&fixture, &below)?;
+            (day.studio.borrow_mut().nodes.get_mut("link").unwrap()).value = Some("kit".into());
+            day.run("lon")?;
+            let store = day.root.join(&day.scopes["ServerStorage"][0]);
+            let older = fs::read(&store)?;
+            let new = day.root.join("src/ReplicatedStorage/Kit/New.luau");
+            fs::write(&new, "return 'new'\n")?;
+            (day.studio.borrow_mut().nodes.get_mut("kit").unwrap()).name = "Box".into();
+            day.run(pull)?;
+            assert!(new.is_file(), "{what}");
+            fs::write(&store, older)?;
+            for command in commands {
+                day.run(command)?;
+            }
+            let path = path_of_reference(&day, "Link")?;
+            assert_eq!(path, ["ReplicatedStorage", "Box"], "{what}");
+            let value = day.studio.borrow().nodes["link"].value.clone();
+            assert_eq!(value.as_deref(), Some("kit"), "{what}");
+        }
+    }
+    Ok(())
+}
+
+/// A branch of Git without a service takes nothing out of that in Studio.
+#[test]
+fn a_copied_script_is_none_of_a_service_that_is_away() -> Result<()> {
+    for command in ["ps", "lon"] {
+        for class in ["Folder", "ModuleScript"] {
+            let what = format!("{command}, {class}");
+            let fixture = day_fixture()?;
+            let below = [
+                ("box", "Box", class, "root"),
+                ("code", "Code", "ModuleScript", "box"),
+                ("far", "Far", "Folder", "root2"),
+            ];
+            let mut day = day_of(&fixture, &below)?;
+            day.run("lon")?;
+            let source = day.root.join("src");
+            let [from, far, to] = [
+                "ReplicatedStorage/Box",
+                "ServerStorage/Far",
+                "ReplicatedStorage/Copy",
+            ]
+            .map(|place| source.join(place));
+            fs::create_dir_all(&far)?;
+            fs::copy(from.join("Code.luau"), far.join("Code.luau"))?;
+            day.run("ps")?;
+            fs::remove_file(day.root.join(&day.scopes["ServerStorage"][0]))?;
+            fs::remove_dir_all(source.join("ServerStorage"))?;
+            fs::create_dir_all(&to)?;
+            for file in fs::read_dir(&from)? {
+                let file = file?;
+                fs::copy(file.path(), to.join(file.file_name()))?;
+            }
+            day.run(command)?;
+            for place in ["ServerStorage/Far/Code", "ReplicatedStorage/Copy/Code"] {
+                assert!(day.places_there().contains(place), "{what}: {place}");
+            }
+        }
     }
     Ok(())
 }
@@ -9350,11 +9462,12 @@ fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
 /// place, so nothing but where they stand tells them apart.
 #[test]
 fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
-    const FAILED: [u64; 26] = [
+    const FAILED: [u64; 30] = [
         1910000418, 1900000536, 1680000480, 1670000253, 1660000451, 1660000052, 1660000181,
         1660000207, 1660000426, 1650000294, 1630000179, 1620000059, 1620000062, 1610000203,
         8600000457, 8600002152, 1540000567, 1540000163, 1550000351, 1560000067, 1560000534,
-        1560000671, 1550001706, 1800070056, 1800090007, 1800130321,
+        1560000671, 1550001706, 1800070056, 1800090007, 1800130321, 1800150323, 1800150431,
+        1800140155, 1800160291,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, true, false], log).map_err(|error| told(&error))
