@@ -1229,7 +1229,6 @@ pub(super) mod transaction_recovery_tests {
                 .map(|row| (&*row.settings_id, &*row.class_name))
                 .collect::<Vec<_>>();
             assert_eq!(kinds, [("left", "ModuleScript"), ("t", is)], "{files:?}");
-            fs::remove_dir_all(root).unwrap();
         }
     }
 
@@ -4982,25 +4981,35 @@ fn collect_project_editor_changes_with_documents(
     Ok((changes, Some(projection)))
 }
 
-/// Adds the stores of the project that hold what a push changed in services
-/// that the project composes. They take a while, so Studio has the changes
-/// before.
+/// The stores of the project that hold what a push changed in services that
+/// the project composes.
+fn stores_of_pushed(
+    pushed: config::PushedServices,
+    projection: Option<&config::ProjectionStage>,
+    lost_stores: &[PathBuf],
+) -> Result<Vec<EditorSettingsWrite>> {
+    let phase_started = Instant::now();
+    let projection = projection.context("The pushed services have no staged copy")?;
+    let stores = config::projected_settings_writes(pushed, projection)?.into_iter();
+    let stores = stores.filter(|store| !lost_stores.contains(&store.path));
+    let stores = stores.map(|store| {
+        EditorSettingsWrite::whole(store.path, store.staged_hash, Arc::new(store.document))
+    });
+    let stores = stores.collect();
+    log_editor_collection_timing("stores of the project", phase_started);
+    Ok(stores)
+}
+
+/// Adds the `stores_of_pushed` to what a push writes.
 fn write_pushed_services(
     changes: &mut EditorChangeSet,
     projection: Option<&config::ProjectionStage>,
     lost_stores: &[PathBuf],
 ) -> Result<()> {
-    let Some(pushed) = changes.pushed_services.take() else {
-        return Ok(());
-    };
-    let phase_started = Instant::now();
-    let projection = projection.context("The pushed services have no staged copy")?;
-    let stores = config::projected_settings_writes(pushed, projection)?.into_iter();
-    let stores = stores.filter(|store| !lost_stores.contains(&store.path));
-    (changes.settings_writes).extend(stores.map(|store| {
-        EditorSettingsWrite::whole(store.path, store.staged_hash, Arc::new(store.document))
-    }));
-    log_editor_collection_timing("stores of the project", phase_started);
+    if let Some(pushed) = changes.pushed_services.take() {
+        let stores = stores_of_pushed(pushed, projection, lost_stores)?;
+        changes.settings_writes.extend(stores);
+    }
     Ok(())
 }
 
@@ -7161,15 +7170,29 @@ fn push_with_reader_platform(
         if let Some(history) = history_transaction.as_mut().filter(|_| ends_with_a_change) {
             history.publish()?;
         }
-        let phase_started = Instant::now();
-        let sent = send_changes(
-            bridge,
-            transaction.as_mut(),
-            &changes,
-            binary_import.as_mut(),
-            ends_with_a_change.then_some(ending),
-        );
-        log_timing("native editor change batches", phase_started);
+        // The stores take a while and ask nothing of Studio, which makes the
+        // changes meanwhile.
+        let pushed = changes.pushed_services.take();
+        let (sent, pushed_stores) = std::thread::scope(|scope| {
+            let stores = pushed.map(|pushed| {
+                scope.spawn(crate::studio::bridge::for_request(|| {
+                    stores_of_pushed(pushed, projection, &args.lost_stores)
+                }))
+            });
+            let phase_started = Instant::now();
+            let sent = send_changes(
+                bridge,
+                transaction.as_mut(),
+                &changes,
+                binary_import.as_mut(),
+                ends_with_a_change.then_some(ending),
+            );
+            log_timing("native editor change batches", phase_started);
+            let stores = stores.map(|stores| {
+                (stores.join()).unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            });
+            (sent, stores)
+        });
         let sent = sent?;
         let (mut summary, mut unchecked) = (sent.summary, sent.unchecked);
         if handle_bulk_fallback_capture(&summary, transaction.as_mut())? {
@@ -7219,7 +7242,9 @@ fn push_with_reader_platform(
         let phase_started = Instant::now();
         {
             let transaction_id = transaction.as_ref().map(|value| value.id.as_str());
-            write_pushed_services(&mut changes, projection, &args.lost_stores)?;
+            if let Some(stores) = pushed_stores {
+                changes.settings_writes.extend(stores?);
+            }
             super::native_geometry::capture_generated(
                 bridge,
                 &mut changes,
@@ -15089,7 +15114,6 @@ mod named_script_tests {
         let marked = root.join("src").join("Server").join("Marked.server.luau");
         fs::write(&marked, "\u{feff}return 1\n").unwrap();
         assert!(crate::cli::syntax::ensure_script_files_parse(&[marked]).is_ok());
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

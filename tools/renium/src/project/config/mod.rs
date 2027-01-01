@@ -6586,7 +6586,6 @@ mod tests {
             fs::write(file, "return 1")?;
             assert!(!stage_pushed(&loaded, &root, None)?.is_temporary());
         }
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -6620,7 +6619,6 @@ mod tests {
             fs::remove_file(root.join("src/shared/In/Lib.project.json"))?;
             assert!(taken()?.is_empty());
         }
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -6662,7 +6660,6 @@ mod tests {
         );
         let watched = project_watch_inputs(&loaded)?.directories;
         assert!(watched.contains(&absolute_path(&vendor)), "{watched:?}");
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -6708,7 +6705,6 @@ mod tests {
         assert_eq!(id_of("U")?, id);
         let ids = rows()?.into_iter().map(|row| row.0).collect::<Vec<_>>();
         assert_eq!(ids.iter().collect::<HashSet<_>>().len(), ids.len());
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -6838,7 +6834,6 @@ mod tests {
             let mut rows = rows.collect::<Vec<_>>();
             rows.sort_unstable();
             assert_eq!(rows, wanted, "{files:?} {held:?}");
-            fs::remove_dir_all(root)?;
         }
         Ok(())
     }
@@ -6915,7 +6910,6 @@ mod tests {
                 assert_eq!(rows, wanted, "{tree} {files:?} {folders:?}");
                 let own = OwnFiles::of(&load_project(None, Some(&root))?)?;
                 assert!(!own.hold("ReplicatedStorage"));
-                fs::remove_dir_all(root)?;
             }
         }
         Ok(())
@@ -6985,7 +6979,6 @@ mod tests {
                     let wanted = format!("return {:?}", Path::new(staged).file_name());
                     assert_eq!(fs::read_to_string(file)?, wanted, "{tree} {path}");
                 }
-                fs::remove_dir_all(root)?;
             }
         }
         Ok(())
@@ -7024,7 +7017,6 @@ mod tests {
             assert_eq!(classes()?.len(), 3, "{tree}");
             fs::remove_dir_all(source.join("V"))?;
             assert_eq!(classes()?, ["LocalScript"], "{tree}");
-            fs::remove_dir_all(root)?;
         }
         Ok(())
     }
@@ -7056,7 +7048,6 @@ mod tests {
         assert!(own(&first).is_some());
         first.write_file(&crate::system::files::service_settings_path(&source))?;
         assert_eq!(own(&rows()?["ReplicatedStorage"]), own(&first));
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -7123,7 +7114,6 @@ mod tests {
         let copied = empty.loaded.as_ref().context("No copy")?;
         assert!(project_requires_temporary_stage(copied)?);
         drop((full, empty));
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -7173,7 +7163,7 @@ mod tests {
             }
             let stage = stage_project(&loaded)?.dated();
             let [from, to] = [&studio, &stage].map(|stage| stage.root().join("ReplicatedStorage"));
-            fs::remove_dir_all(&to)?;
+            crate::system::files::retry_denied(|| fs::remove_dir_all(&to))?;
             projection::copy_directory_tree(&from, &to)?;
             let last = SyncedFiles {
                 path: root.join(".renium/last"),
@@ -7199,7 +7189,6 @@ mod tests {
                     );
                 }
             }
-            fs::remove_dir_all(root)?;
         }
         Ok(())
     }

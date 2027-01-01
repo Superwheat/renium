@@ -1404,6 +1404,7 @@ impl<'a> Day<'a> {
         let (sent, tracker) = (self.sent.clone(), self.tracker.clone());
         let proved = !self.counter.is_multiple_of(4);
         let receipts = self.counter.is_multiple_of(2);
+        let releases = !self.counter.is_multiple_of(3);
         MUTATION.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move |_, mut input| {
                 sent.set(true);
@@ -1427,6 +1428,7 @@ impl<'a> Day<'a> {
                     }
                 }
                 let mut summary = summary(false);
+                let ends = releases && not_taken.is_empty();
                 summary.insert("protectedWrites".into(), not_taken.into());
                 crate::editor::sync::take_unretained_writes(&mut summary, true)?;
                 summary.remove("protectedWrites");
@@ -1437,6 +1439,13 @@ impl<'a> Day<'a> {
                 if proves {
                     let version = tracker.lock_recover().studio.len();
                     summary.insert("verifiedPushProof".into(), json!({"version": version}));
+                }
+                let release = input.args.inline_release_tracking.as_ref();
+                if let Some(mut release) = release.filter(|_| ends).cloned() {
+                    let proof = summary.get("verifiedPushProof").cloned();
+                    release["retainPushProof"] = proof.unwrap_or_default();
+                    let told = tracker_reply(&tracker.lock_recover(), &release, "push-fixture");
+                    summary.insert("_inlineReleaseResult".into(), told);
                 }
                 if receipts {
                     let studio = studio.borrow();
@@ -3302,7 +3311,8 @@ impl Day<'_> {
     /// may stand.
     fn run(&mut self, command: &str) -> Result<String> {
         if command == KNOWN {
-            self.tracker.lock_recover().proves = true;
+            let mut tracker = self.tracker.lock_recover();
+            (tracker.proves, tracker.checkpoint) = (true, true);
             return Ok(String::new());
         }
         if !self.tracker.lock_recover().proves {
@@ -6453,6 +6463,82 @@ fn a_pull_takes_back_what_was_sent_beside_what_a_switch_of_the_panel_holds_back(
 }
 
 #[test]
+fn a_start_that_read_some_services_forgets_nothing_a_switch_of_the_panel_held_back() -> Result<()> {
+    let mut wrong = Vec::new();
+    for switches in [[true, false], [false, true], [true, true]] {
+        for way in [
+            &["lon"][..],
+            &["ps"],
+            &["pl", "ps"],
+            &["lon", "lon"],
+            &["pl", "lon"],
+        ] {
+            let what = format!("{switches:?}, {way:?}");
+            let fixture = day_fixture()?;
+            let mut day = day_held_back(&fixture, switches, |nodes| {
+                nodes.get_mut("mark").unwrap().value = Some("studio".into());
+            })?;
+            day.run(KNOWN)?;
+            day.run("lon")?;
+            // Renium starts anew beside the same Studio.
+            day.bridge.verified_full_pushes.lock_recover().clear();
+            let edit = |day: &Day<'_>, service: &str, id: &str| {
+                day.edit_row(json!({
+                    "op": "set", "service": service, "path": id, "attributes": {"Mine": "files"},
+                }))
+            };
+            edit(&day, "ServerStorage", "other")?;
+            day.run("lon")?;
+            edit(&day, "ReplicatedStorage", "mark")?;
+            for command in way {
+                if let Err(error) = day.run(command) {
+                    wrong.push(format!("{what}: {command}: {error:#}"));
+                }
+            }
+            let (value, attributes, _) =
+                row_in_files(&day, "ReplicatedStorage", "Mark")?.context("no mark")?;
+            let studio = day.studio.borrow().nodes["mark"].clone();
+            let there = studio.value.as_deref();
+            let sent = studio.attributes.contains_key("Mine");
+            if (value != json!("studio"), there, sent) != (true, Some("studio"), true) {
+                wrong.push(format!(
+                    "{what}: the files have {value} {attributes}, Studio {there:?}, sent {sent}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    Ok(())
+}
+
+#[test]
+fn a_pull_knows_when_studio_has_no_longer_what_a_switch_of_the_panel_held_back() -> Result<()> {
+    for switches in [[true, false], [false, true], [true, true]] {
+        let what = format!("{switches:?}");
+        let fixture = day_fixture()?;
+        let mut day = day_held_back(&fixture, switches, |_| ())?;
+        day.run(KNOWN)?;
+        day.run("pl")?;
+        let set = |day: &Day<'_>, value: Option<String>| {
+            let mut studio = day.studio.borrow_mut();
+            std::mem::replace(&mut studio.nodes.get_mut("mark").unwrap().value, value)
+        };
+        let was = set(&day, Some("studio".into()));
+        day.run("pl")?;
+        set(&day, was);
+        day.run("pl")?;
+        day.edit_row(json!({
+            "op": "set", "service": "ReplicatedStorage", "path": "mark",
+            "properties": {"Value": "files"},
+        }))?;
+        let told = day.run("ps")?;
+        let there = day.studio.borrow().nodes["mark"].value.clone();
+        assert_eq!(there.as_deref(), Some("files"), "{what}: {told}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_pull_after_a_push_knows_what_a_switch_of_the_panel_holds_back() -> Result<()> {
     for switches in [[false; 2], [true, false], [false, true], [true, true]] {
         for edited in ["store", "script"] {
@@ -6774,6 +6860,81 @@ fn live_sync_knows_what_the_start_that_sent_edits_read() -> Result<()> {
         let known = usize::from(way == "made anew");
         let compared = super::COMPARED.get();
         assert_eq!(compared, known, "{switches:?}, {way}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_start_that_takes_changes_of_studio_knows_what_it_leaves_there() -> Result<()> {
+    let ways = [false, true].map(|known| [false, true].map(|sends| (known, sends)));
+    for switches in [[true, false], [false, true], [true, true]] {
+        for (known, sends) in ways.into_iter().flatten() {
+            let what = format!("{switches:?}, known {known}, sends {sends}");
+            let fixture = day_fixture()?;
+            let mut day = day_of(
+                &fixture,
+                &[
+                    ("kit", "Kit", "Folder", "root"),
+                    ("code", "Code", "ModuleScript", "kit"),
+                    ("mark", "Mark", "StringValue", "root"),
+                    ("other", "Other", "ModuleScript", "root2"),
+                ],
+            )?;
+            day.run("lon")?;
+            day.run(KNOWN)?;
+            day.tracker.lock_recover().switches = switches;
+            let edit = |day: &Day<'_>, value: &str| {
+                let mut studio = day.studio.borrow_mut();
+                studio.nodes.get_mut("mark").unwrap().value = Some(format!("own {value}"));
+                studio.nodes.get_mut("code").unwrap().source = Some(format!("return '{value}'\n"));
+            };
+            edit(&day, "one");
+            let kit =
+                |tree: &mut Tree| tree.nodes.get_mut("kit").unwrap().parent = Some("root2".into());
+            kit(&mut day.studio.borrow_mut());
+            if sends {
+                for (service, path) in [("ServerStorage", "other"), ("ReplicatedStorage", "mark")] {
+                    day.edit_row(json!({
+                        "op": "set", "service": service, "path": path,
+                        "attributes": {"Mine": "files"},
+                    }))?;
+                }
+            }
+            if !known {
+                day.bridge.verified_full_pushes.lock_recover().clear();
+            }
+            day.run("lon")?;
+            for value in ["one", "two"] {
+                edit(&day, value);
+                // Studio tells what it touched by the instances.
+                day.counter = 1;
+                EXPORTS.set(0);
+                day.run("pl")?;
+                assert_eq!(EXPORTS.get(), 0, "{what}, {value}: read whole services");
+                let text = format!("return '{value}'\n");
+                let has_text = |path: &PathBuf| {
+                    fs::read_to_string(day.root.join(path)).ok() == Some(text.clone())
+                };
+                assert!(day.scripts()?.iter().any(has_text), "{what}, {value}");
+                let (held, mine, _) = row_in_files(&day, "ReplicatedStorage", "Mark")?.unwrap();
+                assert_ne!(held, json!(format!("own {value}")), "{what}, {value}");
+                assert_eq!(
+                    mine,
+                    if sends {
+                        json!({"Mine": "files"})
+                    } else {
+                        json!({})
+                    },
+                    "{what}"
+                );
+                let [files, studio] = day.stand()?;
+                assert_eq!(files, studio, "{what}, {value}");
+            }
+            let studio = day.studio.borrow();
+            let mark = &studio.nodes["mark"];
+            assert_eq!(mark.value.as_deref(), Some("own two"), "{what}");
+            assert_eq!(mark.attributes.contains_key("Mine"), sends, "{what}");
+        }
     }
     Ok(())
 }

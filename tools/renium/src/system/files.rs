@@ -1823,7 +1823,6 @@ mod reach_tests {
         replace_file(&next, &file, false).unwrap();
         reader.join().unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "new");
-        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

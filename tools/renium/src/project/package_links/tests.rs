@@ -217,7 +217,6 @@ fn package_check_status_and_push_agree_on_external_sources_and_references() {
         },
     )
     .unwrap();
-    fs::remove_dir_all(dir).unwrap();
 }
 
 fn write_link_lock(project_root: &Path, lock: &LinkLock) -> Result<()> {
@@ -306,7 +305,6 @@ fn link_add_rejects_target_owned_by_another_link() {
 
     assert!(error.contains("already a renium-link target"));
     assert_eq!(read_link_manifest(&manifest_path).unwrap().links.len(), 1);
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -364,8 +362,6 @@ fn link_apply_writable_package_target_preserves_local_edits() {
         "local edit inside writable package target must survive link-apply"
     );
     assert_eq!(fs::read_to_string(&code).unwrap(), "return 2");
-
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1092,7 +1088,6 @@ fn a_renamed_copy_of_a_script_keeps_its_link() {
     );
     assert_eq!(targets(), (vec!["Logger".to_string()], 1));
     assert_eq!(fs::read_to_string(&other).unwrap(), "return 'mine'");
-    fs::remove_dir_all(dir).unwrap();
 }
 
 /// The id a lock holds for a target can come to stand on another instance (a
@@ -1232,7 +1227,6 @@ fn link_apply_follows_a_locked_id_only_to_its_target() {
     link_apply(test_link_apply_args(&dir)).unwrap();
     assert_eq!(target(), ["Pkg"]);
     assert!(names().contains(&("Unrelated".to_string(), "Own".to_string())));
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1294,7 +1288,6 @@ fn link_apply_package_refuses_removing_instance_referenced_by_unloaded_v12_store
     let err = link_apply(test_link_apply_args(&dir)).unwrap_err();
     let msg = format!("{err:#}");
     assert!(msg.contains("Workspace") && msg.contains("Holder"), "{msg}");
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1361,7 +1354,6 @@ fn link_add_unbreaks_matching_target() {
     let manifest = read_link_manifest(&manifest_path).unwrap();
     assert_eq!(manifest.links[0].targets.len(), 1);
     assert!(manifest.broken.is_empty());
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1429,7 +1421,6 @@ fn link_apply_strict_fails_on_warnings() {
     strict_args.strict = true;
     let error = link_apply(strict_args).unwrap_err();
     assert!(error.to_string().contains("--strict"));
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1512,7 +1503,6 @@ fn link_apply_file_target_respects_write_policy() {
             assert_eq!(fs::read_to_string(&mirror).unwrap(), "return 2\n");
         }
         set_path_readonly(&mirror, false).unwrap();
-        fs::remove_dir_all(dir).unwrap();
     }
 }
 

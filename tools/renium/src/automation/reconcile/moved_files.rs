@@ -3137,7 +3137,6 @@ mod tests {
             fs::remove_file(&twin)?;
             let _ = fs::remove_dir(source.join("ReplicatedStorage/Box"));
         }
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -3252,7 +3251,6 @@ mod tests {
             "{server:?}"
         );
         assert_eq!(server[1], "Deep Deep2");
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -3375,7 +3373,6 @@ mod tests {
             for (stood, now) in files.iter().filter(|(_, now)| !now.is_empty()) {
                 assert_eq!(fs::read_to_string(root.join(place(now)))?, *stood);
             }
-            fs::remove_dir_all(root)?;
         }
         Ok(())
     }
@@ -3448,7 +3445,6 @@ mod tests {
                 names.by_ref().collect::<BTreeSet<_>>(),
                 wanted.by_ref().collect()
             );
-            fs::remove_dir_all(root)?;
         }
         Ok(())
     }
@@ -3512,7 +3508,6 @@ mod tests {
                 let text = fs::read_to_string(root.join(format!("{service}/{file}.luau")))?;
                 assert_eq!(text, id, "{file}");
             }
-            fs::remove_dir_all(root)?;
         }
         Ok(())
     }
@@ -3536,7 +3531,6 @@ mod tests {
         assert_eq!(cannot, BTreeSet::from_iter(paths[2..].iter().cloned()));
         let refused = join_forms(&root, &SyncedFiles::default(), paths[3..4].iter()).unwrap_err();
         assert!(refused.to_string().contains("files of the same script"));
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -3562,7 +3556,6 @@ mod tests {
         assert_eq!(waits, BTreeSet::from([beside]));
         fs::write(&half, r#"{"speed": 16}"#)?;
         assert!(files_beside_unreadable(&loaded, &paths, [].iter()).is_empty());
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -3600,7 +3593,6 @@ mod tests {
                 [b"return 1", b"return 2"]
             );
         }
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -3665,7 +3657,6 @@ mod tests {
             held.sort();
             left.sort_unstable();
             assert_eq!(held, left);
-            fs::remove_dir_all(root)?;
         }
         Ok(())
     }
@@ -3709,7 +3700,6 @@ mod tests {
         assert_eq!(held, SettingsBytecode::read_file(&store)?);
         assert_eq!(held.instances[1].attributes["Of"], json!("Shop"));
         assert_eq!(held.instances[2].class_name, "Script");
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -3890,7 +3880,6 @@ mod tests {
             let document = SettingsBytecode::read_file(&store)?;
             let names = document.instances[1..].iter().map(|row| &*row.name);
             assert_eq!(names.collect::<Vec<_>>(), left);
-            fs::remove_dir_all(root)?;
         }
         Ok(())
     }

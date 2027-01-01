@@ -139,5 +139,4 @@ fn a_command_is_answered_as_the_last_time_and_no_other_one_is() {
     }
     begin(&words("oc key"));
     assert!(last().is_none());
-    fs::remove_dir_all(home).unwrap();
 }

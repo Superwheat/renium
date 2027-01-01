@@ -5440,7 +5440,6 @@ mod tests {
             );
             assert_eq!(pending, [&left, &gone].map(PathBuf::clone).into(), "{full}");
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -5506,7 +5505,6 @@ mod tests {
             missing.is_empty() || cfg!(windows) && told,
             "told: {told}, {missing:?}"
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -5572,7 +5570,6 @@ mod tests {
                 assert!(!queued.contains(&companion), "{name}, {moved}");
             }
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -5890,7 +5887,6 @@ mod tests {
         queue_scan_changes(&project, &baseline, &current, &mut pending, &mut blocked);
         assert_eq!(pending, BTreeSet::new());
         assert!(blocked == PathMap::from([(store, None)]));
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

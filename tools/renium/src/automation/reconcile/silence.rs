@@ -51,7 +51,7 @@ pub(super) fn leave_unsaid(studio: &mut ProjectSnapshot, unsaid: &Unsaid) -> Res
 /// defaults, and the stores that got one. `studio` gets its own, which the
 /// last answer tells.
 pub(super) fn with_defaults_told<'a>(
-    (context, bridge): (&BoundContext, &BridgeServer),
+    synced: &SyncedFiles,
     (files, mut compared): (&ProjectSnapshot, Cow<'a, ProjectSnapshot>),
     studio: &mut ProjectSnapshot,
 ) -> Result<(Cow<'a, ProjectSnapshot>, Vec<PathBuf>, Unsaid)> {
@@ -67,7 +67,6 @@ pub(super) fn with_defaults_told<'a>(
     if stores.is_empty() {
         return Ok((compared, Vec::new(), Unsaid::new()));
     }
-    let synced = synced_files(context, bridge)?;
     let told = (stores.into_par_iter())
         .filter_map(|(path, stores, held)| {
             let last = SnapshotEntry::file(synced.kept(path)?);

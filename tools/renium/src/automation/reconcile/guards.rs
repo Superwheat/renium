@@ -202,6 +202,11 @@ impl Drop for StudioTrackingGuardRelease<'_> {
     }
 }
 
+/// What tells Studio that the files have its changes of `services` up to `guard`.
+pub(crate) fn acknowledgment(services: &[String], guard: &StudioChangeGuard) -> Value {
+    json!({"services": services, "ackSeq": guard.change_seq, "runtimeId": guard.runtime_id})
+}
+
 pub(crate) fn acknowledge_verified_push(
     bridge: &BridgeServer,
     services: &[String],
@@ -212,7 +217,7 @@ pub(crate) fn acknowledge_verified_push(
         bridge,
         guard,
         tracking_release,
-        json!({"services": services, "ackSeq": guard.change_seq, "runtimeId": guard.runtime_id}),
+        acknowledgment(services, guard),
     )
 }
 
@@ -718,6 +723,8 @@ pub(crate) fn is_transient_studio_capture_change(error: &anyhow::Error) -> bool 
     message.contains("Studio changed ") && message.contains("retry the sync")
 }
 
+/// The services Studio changed since `checkpoint`, with those `edited` in the
+/// files. `None` where a start reads all of Studio, which tells it more.
 pub(crate) fn selective_studio_services(
     context: &BoundContext,
     checkpoint: &StudioCheckpoint,
@@ -727,10 +734,13 @@ pub(crate) fn selective_studio_services(
     let Some(mut services) = checkpoint.changed_services(context, state) else {
         return Ok(None);
     };
+    if services.is_empty() {
+        return Ok(None);
+    }
     services.extend(edited);
     services.sort();
     services.dedup();
-    if services.is_empty() || services.len() == sync_services().len() {
+    if services.len() == sync_services().len() {
         return Ok(None);
     }
     let root = Path::new(&context.root);

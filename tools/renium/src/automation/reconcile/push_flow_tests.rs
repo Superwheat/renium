@@ -464,12 +464,22 @@ fn tracker_reply(tracker: &Tracker, params: &Value, runtime: &str) -> Value {
         reply["keptForPull"] = json!(true);
     }
     if tracker.checkpoint {
-        let generations = unmoved();
+        let mut generations = unmoved();
+        for (at, sides) in tracker.studio.windows(2).enumerate() {
+            for service in sides[0].services_unlike(&sides[1]) {
+                generations.insert(service.to_string(), json!(at + 1));
+            }
+        }
         reply["trackedServices"] = json!(generations.len());
         reply["dirtyServices"] = json!(tracker.dirty);
         reply["fullSyncServices"] = json!([]);
         reply["changeTrackerVersion"] = json!(1);
         reply["checkpointGenerations"] = Value::Object(generations);
+    }
+    if params["includeGenerations"] != true {
+        for told in ["serviceGenerations", "checkpointGenerations"] {
+            reply.as_object_mut().unwrap().remove(told);
+        }
     }
     reply
 }
@@ -2926,7 +2936,11 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: Hold) -> 
         let state = {
             let mut tracker = fixture.tracker.lock().unwrap();
             tracker.checkpoint = true;
-            tracker_reply(&tracker, &json!({}), "push-fixture")
+            tracker_reply(
+                &tracker,
+                &json!({"includeGenerations": true}),
+                "push-fixture",
+            )
         };
         coordinator.record_studio_checkpoint(context, &setup.key, (&state, false))?;
         let mut stop = || {
@@ -4769,7 +4783,11 @@ fn a_start_before_renium_leaves_every_store_unwritten() -> Result<()> {
         if studio_known {
             let mut tracker = fixture.tracker.lock().unwrap();
             tracker.checkpoint = true;
-            let state = tracker_reply(&tracker, &json!({}), "push-fixture");
+            let state = tracker_reply(
+                &tracker,
+                &json!({"includeGenerations": true}),
+                "push-fixture",
+            );
             drop(tracker);
             coordinator.record_studio_checkpoint(context, &setup.key, (&state, false))?;
             setup.requires_reconcile = false;
@@ -7186,7 +7204,6 @@ fn a_sent_script_is_known_though_its_file_was_edited_right_after() -> Result<()>
     let paths = [PathBuf::from("src")];
     assert_eq!(files_after((&root, &paths), syncs, sent.clone())?, sent);
     assert!(files_after((&root, &paths), syncs, HashMap::new())?.is_empty());
-    fs::remove_dir_all(root)?;
     Ok(())
 }
 

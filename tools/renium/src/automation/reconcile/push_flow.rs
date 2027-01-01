@@ -1107,11 +1107,10 @@ fn drop_promoted_bulk_patches(
 }
 
 /// What ends the tracking lease with the commit of a push of values or scripts
-/// alone.
-fn inline_release_tracking(
+/// alone, beside what `request` asks of Studio then.
+pub(super) fn inline_release_tracking(
     plan: &ReconcilePushPlan,
-    services: &[String],
-    guard: &StudioChangeGuard,
+    request: Value,
     tracking_release: &StudioTrackingGuardRelease<'_>,
     transforms_files: bool,
     has_link_enforcement: bool,
@@ -1129,11 +1128,7 @@ fn inline_release_tracking(
     {
         return None;
     }
-    Some(tracking_release.request(json!({
-        "services": services,
-        "ackSeq": guard.change_seq,
-        "runtimeId": guard.runtime_id,
-    })))
+    Some(tracking_release.request(request))
 }
 
 pub(super) struct ZeroCaptureContext<'a> {
@@ -1709,8 +1704,7 @@ pub(super) fn try_zero_capture_bulk_restore(
     args.inline_release_tracking = if extracted.extra_mutation_paths.is_empty() {
         inline_release_tracking(
             &extracted.plan,
-            zctx.services,
-            zctx.guard,
+            acknowledgment(zctx.services, zctx.guard),
             tracking_release,
             false,
             false,
@@ -2449,14 +2443,17 @@ fn hold_studio(
     studio: RetainedPushScope,
     native_relay: &mut Option<NativeRelay>,
 ) -> Result<()> {
-    if cache_input.is_none() || tracking_release.guard_id.is_none() {
+    let is_leased = tracking_release.guard_id.is_some();
+    if cache_input.is_none() || !is_leased && tracking_release.retained_proof.is_none() {
         return Ok(());
     }
-    tracking_release.proof = match proof {
-        Some(proof) => Some(proof),
-        None => capture_push_proof(bridge, guard)?,
-    };
-    release_tracking_lease(bridge, guard, tracking_release, json!({}))?;
+    if is_leased {
+        tracking_release.proof = match proof {
+            Some(proof) => Some(proof),
+            None => capture_push_proof(bridge, guard)?,
+        };
+        release_tracking_lease(bridge, guard, tracking_release, json!({}))?;
+    }
     retain_full_push(
         bridge,
         cache_input,
@@ -3081,7 +3078,7 @@ fn push_compared_project(
         .flatten();
     let (mut left, compared) = still_left(context, (&project, &studio), left)?;
     let (compared, told, unsaid) =
-        super::silence::with_defaults_told((context, bridge), (&project, compared), &mut studio)?;
+        super::silence::with_defaults_told(&last, (&project, compared), &mut studio)?;
     log_reconcile_timing("full push capture", phase);
     let phase = Instant::now();
     let before = |path: &Path| {
@@ -3180,7 +3177,7 @@ fn push_compared_project(
     let edits = differs.then(|| {
         super::file_edits::edits_over_studio(
             context,
-            bridge,
+            &last,
             [&project, &compared, &studio, &aligned],
             &differences,
             &mut prepared_settings,
@@ -3213,6 +3210,8 @@ fn push_compared_project(
             guard: &guard,
             link_enforcement: link_enforcement.as_ref(),
             bulk_stores: &bulk_stores,
+            takes_as_held: replace || stores_read == StoresRead::ChangedOfBoth,
+            composed: requires_stage,
             args: push_args,
         };
         return push_edits_over_studio(
@@ -3315,8 +3314,7 @@ fn push_compared_project(
     let can_settle_in_background = replace && import_settle::can_continue(&stage, requires_stage);
     push_args.inline_release_tracking = inline_release_tracking(
         &plan,
-        services,
-        &guard,
+        acknowledgment(services, &guard),
         &tracking_release,
         requires_stage && has_adapters,
         link_enforcement.is_some(),
@@ -6659,7 +6657,7 @@ mod stores_read_tests {
                     &context,
                     (&project, [&studio; 2], &merged),
                     &mut changes,
-                    (None, &BulkStores::All),
+                    (None, &BulkStores::All, false),
                     &mut HashMap::new(),
                     &mut PushEditorChangesArgs::new(
                         crate::cli::ProjectSourceArgs {
@@ -6732,7 +6730,7 @@ mod stores_read_tests {
                 &context,
                 (&project, [&other; 2], &project),
                 &mut changes,
-                (None, &BulkStores::None),
+                (None, &BulkStores::None, false),
                 &mut prepared,
                 &mut PushEditorChangesArgs::new(source, bridge),
                 None,

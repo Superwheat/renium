@@ -5,7 +5,10 @@ use super::*;
 use crate::automation::live::joined;
 use crate::editor::twins::init_files;
 use crate::editor::types::EditedValues;
-use crate::settings::bytecode::blocks::{instance_count, reads_in_blocks, same_structure_frame};
+use crate::settings::bytecode::blocks::{
+    instance_count, reads_in_blocks, same_structure_frame, values_unlike,
+};
+use crate::settings::bytecode::for_each_reference;
 use crate::snapshot::export::is_store_path;
 
 /// A failed push can leave the pair record holding its conflicts; the next
@@ -107,6 +110,9 @@ struct ReconcileCapture {
     link_enforcement: Option<crate::project::package_links::LinkEnforcement>,
     publish_paths: Vec<PathBuf>,
     held_back: Option<HeldAtStart>,
+    /// Whether this is what Studio holds in every service, and not the last
+    /// sync in some, which tells of nothing that is held back there.
+    tells_studio: bool,
 }
 
 /// A capture with the paths at which its sides differ, and the stores compared
@@ -137,8 +143,9 @@ impl HeldAtStart {
         decisions: ConflictDecisions,
         changes: &mut MergeChanges,
     ) -> Result<(ProjectSnapshot, ProjectSnapshot, Vec<Conflict>)> {
+        let _span = crate::app::profile::span("what is held back beside what is sent");
         let held = studio.unlike(&self.there).cloned();
-        let held = held.collect::<HashSet<_>>();
+        let mut held = held.collect::<HashSet<_>>();
         // A merge names all instances as its last sync does, and what was read
         // of Studio has ids of that read.
         let files = |path: &Path| match merged.entries.get(path) {
@@ -147,48 +154,91 @@ impl HeldAtStart {
         };
         let under_ids =
             |side| super::unlike_rows::with_the_files_ids(merged, side, (|_: &Path| None, files));
-        let (last, there) = rayon::join(|| under_ids(studio), || under_ids(&self.there));
-        if let Some(values) = values_beside(&held, [&last, merged, &there])? {
-            let (mut sent, mut named) = (merged.clone(), self.there.clone());
-            for (path, [now, there]) in values {
-                changes.aligned_studio.remove(&path);
-                match now == there {
-                    true => changes.studio.remove(&path),
-                    false => changes.studio.insert(path.clone()),
-                };
-                sent.entries.insert(path.clone(), now);
-                named.entries.insert(path, there);
-            }
+        let (mut last, there) = rayon::join(|| under_ids(studio), || under_ids(&self.there));
+        let (mut sent, mut named) = (merged.clone(), self.there.clone());
+        for (path, [now, there]) in values_beside(&held, [&last, merged, &there])? {
+            changes.let_go_of(&path);
+            match now == there {
+                true => changes.studio.remove(&path),
+                false => changes.studio.insert(path.clone()),
+            };
+            held.remove(&path);
+            last.entries.insert(path.clone(), there.clone());
+            sent.entries.insert(path.clone(), now);
+            named.entries.insert(path, there);
+        }
+        if held.is_empty() {
             return Ok((sent, named, Vec::new()));
         }
         let sides = SnapshotSides {
             baseline: Some(&last),
-            editor: merged,
-            studio: &self.there,
+            editor: &sent,
+            studio: &named,
             paired: None,
             aligned: None,
             lost: &[],
             beside: None,
         };
         let (sent, conflicts, now) = merge_snapshot_sides(&sides, decisions, Some(&held))?;
-        changes.studio.retain(|path| !held.contains(path));
+        for path in &held {
+            changes.studio.remove(path);
+            changes.let_go_of(path);
+        }
         changes.studio.extend(now.studio);
-        (changes.aligned_studio).retain(|path, _| !held.contains(path));
         changes.aligned_studio.extend(now.aligned_studio);
-        Ok((sent, self.there.clone(), conflicts))
+        Ok((sent, named, conflicts))
+    }
+
+    /// What is held back once Studio has all that is `now`, under the ids of the
+    /// `files` that the start left, which it `merged`. `None` where the stores
+    /// do not tell it.
+    fn left_there(
+        &self,
+        now: &ProjectSnapshot,
+        [merged, files]: [&ProjectSnapshot; 2],
+    ) -> Result<Option<HeldAtPull>> {
+        let Some(HeldAtPull { switches, studio }) = &self.in_stores else {
+            return Ok(None);
+        };
+        let synced = |path: &Path| match merged.entries.get(path) {
+            Some(SnapshotEntry::File(bytes)) => Some(bytes.clone()),
+            _ => None,
+        };
+        let [mut own, now] = [merged, now].map(|side| {
+            let held = studio.keys().filter_map(|path| {
+                let entry = side.entries.get(path)?;
+                Some((path.clone(), entry.clone()))
+            });
+            ProjectSnapshot {
+                entries: held.collect(),
+            }
+        });
+        let ids = (|_: &Path| None, synced);
+        let mut now = super::unlike_rows::with_the_files_ids(&own, &now, ids);
+        let mut studio = studio.clone();
+        for (path, there) in &mut studio {
+            let sides = [&mut own, &mut now].map(|side| side.entries.get_mut(path));
+            if !take_ids_of(files.entries.get(path), sides)? {
+                return Ok(None);
+            }
+            *there = now.entries.remove(path);
+        }
+        let switches = *switches;
+        Ok(Some(HeldAtPull { switches, studio }))
     }
 }
 
 /// A store that took edits, and what Studio has there.
 type StoreBeside = (PathBuf, [SnapshotEntry; 2]);
 
-/// What Studio has at `paths` once it took the edits that made `now` of `was`,
-/// with what it has `there`, where all of them are stores of the same instances
-/// and the edits gave these other values alone.
+/// What Studio has at those of `paths` once it took the edits that made `now`
+/// of `was`, with what it has `there`, which are stores of the same instances
+/// whose edits gave these other values alone. Beside what takes a merge these
+/// are the ones where no such value leads to an instance, which may move in it.
 fn values_beside(
     paths: &HashSet<PathBuf>,
     sides: [&ProjectSnapshot; 3],
-) -> Result<Option<Vec<StoreBeside>>> {
+) -> Result<Vec<StoreBeside>> {
     let beside = |path: &PathBuf| {
         let stores = sides.map(|side| match side.entries.get(path) {
             Some(SnapshotEntry::File(bytes)) if is_store_path(path) => Some(bytes),
@@ -203,7 +253,55 @@ fn values_beside(
             (path.clone(), [SnapshotEntry::file(after), there])
         }))
     };
-    paths.par_iter().map(beside).collect()
+    let told = paths.par_iter().filter_map(|path| beside(path).transpose());
+    let told = told.collect::<Result<Vec<_>>>()?;
+    if told.len() == paths.len() {
+        return Ok(told);
+    }
+    let leads_nowhere = |store: StoreBeside| {
+        let [was, now, there] = sides.map(|side| side.entries.get(&store.0));
+        let leads = values_lead_on([was, now])? || values_lead_on([was, there])?;
+        Ok((!leads).then_some(store))
+    };
+    let alone = (told.into_iter()).filter_map(|store| leads_nowhere(store).transpose());
+    alone.collect()
+}
+
+/// Drops the documents of `prepared` on all cores.
+fn let_go_of_all(prepared: HashMap<PathBuf, PreparedEditorSettingsChange>) {
+    for change in prepared.into_values() {
+        drop_settings_documents(change.previous, change.current);
+    }
+}
+
+/// Whether a value that two stores of the same instances hold otherwise leads
+/// to an instance.
+fn values_lead_on(sides: [Option<&SnapshotEntry>; 2]) -> Result<bool> {
+    let [
+        Some(SnapshotEntry::File(was)),
+        Some(SnapshotEntry::File(is)),
+    ] = sides
+    else {
+        return Ok(true);
+    };
+    let Some(unlike) = values_unlike(was, is)? else {
+        return Ok(true);
+    };
+    let rows = unlike.into_keys().collect::<Vec<_>>();
+    let structure = SettingsBytecode::held_structure(was)?;
+    let read = |side| super::unlike_rows::instances_at(side, &structure.instances, &rows);
+    let (was, is) = (read(was)?, read(is)?);
+    let mut leads = false;
+    for [one, other] in (was.iter().zip(&is)).flat_map(|(was, is)| [[was, is], [is, was]]) {
+        let properties = (one.properties.iter())
+            .filter(|(name, value)| other.properties.get(*name) != Some(*value));
+        let attributes = (one.attributes.iter())
+            .filter(|(name, value)| other.attributes.get(*name) != Some(*value));
+        for (_, value) in properties.chain(attributes) {
+            for_each_reference(value, &mut |_| leads = true);
+        }
+    }
+    Ok(leads)
 }
 
 /// What the files get of what Studio holds `now` after a push: what that made
@@ -276,6 +374,7 @@ impl ReconcileCapture {
             loaded_baseline: None,
             link_enforcement: None,
             held_back: None,
+            tells_studio: false,
         }
     }
 
@@ -335,6 +434,7 @@ fn capture_for_reconcile(
     } else {
         None
     };
+    let tells_studio = selective_capture.is_none();
     let (stage, mut studio, editor) = if let Some(captured) = selective_capture {
         captured
     } else {
@@ -365,6 +465,7 @@ fn capture_for_reconcile(
         link_enforcement,
         publish_paths,
         held_back: None,
+        tells_studio,
     })
 }
 
@@ -776,12 +877,12 @@ fn proved_capture(
     };
     let proved = match (&start, HeldBack::told(studio_state)) {
         (HeldStart::NotHeld | HeldStart::Moved { .. }, Some(switches)) => {
-            prove_before_start(bridge, runtime, since.as_ref())?.map(|proof| (proof, switches))
+            prove_start(bridge, runtime, since.as_ref(), |_| true)?.map(|proof| (proof, switches))
         }
         _ => None,
     };
     let compared = compared_capture(context, bridge, pair, studio_state, start)?;
-    let Some((proof, switches)) = proved else {
+    let Some((proof, switches)) = proved.filter(|_| compared.0.tells_studio) else {
         return Ok((compared, None));
     };
     if since.is_some() && !keep_as_read(bridge, runtime, &proof)? {
@@ -1244,24 +1345,86 @@ pub(crate) fn stores_held_back(
     stores.filter(pulled).cloned().collect()
 }
 
-/// Studio's proof from before a start reads it, which it keeps as it keeps
-/// that of a pull. Where a baseline is held, `since` is the proof that what is
-/// read counts from: Studio keeps that one until `keep_as_read`.
-fn prove_before_start(
+/// Studio's proof from before a start reads it or after its push, which it
+/// keeps as it keeps that of a pull where its state then `stands`. Where a
+/// baseline is held, `since` is the proof that what is read counts from: Studio
+/// keeps that one until `keep_as_read`.
+fn prove_start(
     bridge: &BridgeServer,
     runtime: &str,
     since: Option<&Value>,
+    stands: impl FnOnce(&Value) -> bool,
 ) -> Result<Option<Value>> {
     let asked = json!({
         "start": false,
         "capturePushProof": true,
         "captureLocalPushProof": true,
+        "includeGenerations": true,
         "pulledPushProof": since,
         "keepForPull": since.is_none(),
     });
     let state = studio_change_state(bridge, runtime, asked)?;
     let is_kept = since.is_some() || state["keptForPull"] == true;
-    Ok(super::types::told_proof(&state).filter(|_| is_kept))
+    Ok(super::types::told_proof(&state).filter(|_| is_kept && stands(&state)))
+}
+
+/// Studio's proof from a start and what its switches held back then, with the
+/// files that the start gave Studio after it, as the last sync had them.
+type KnownFromStart = ((Value, HeldAtPull), HeldEntries);
+
+/// What a start that read all of Studio tells the commands after it once it is
+/// through: Studio's proof of then, and what is held back beside the files it
+/// left, which it `merged`. What it `sent` is all that Studio has, and where it
+/// `sends` without that nothing tells what Studio has. Nor does anything where
+/// it read some services alone, or Studio has something in another order or out
+/// of its stores (`is_told`).
+fn left_by_start(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    (record, studio_state): (&PairRecord, &Value),
+    (is_told, sends): (bool, bool),
+    (held_back, sent, [merged, files]): (
+        Option<&HeldAtStart>,
+        Option<&ProjectSnapshot>,
+        [&ProjectSnapshot; 2],
+    ),
+) -> Result<Option<KnownFromStart>> {
+    let (Some(switches), Some(runtime)) =
+        (HeldBack::told(studio_state), context.runtime_id.as_deref())
+    else {
+        return Ok(None);
+    };
+    let not_kept = |reason: &str| {
+        log_global(
+            5,
+            format_args!("[renium] baseline: not kept as the start left it: {reason}"),
+        );
+        Ok(None)
+    };
+    let (true, Some(checkpoint)) = (is_told, &record.studio_checkpoint) else {
+        return not_kept(match is_told {
+            true => "Studio changed meanwhile",
+            false => "it did not read all of Studio, or the files stand otherwise there",
+        });
+    };
+    let left = match held_back {
+        Some(held) => match sent.or((!sends).then_some(&held.there)) {
+            Some(now) => held.left_there(now, [merged, files])?,
+            None => None,
+        },
+        None => Some(HeldAtPull {
+            switches,
+            studio: HeldEntries::new(),
+        }),
+    };
+    let Some(left) = left else {
+        return not_kept("the stores do not tell what is held back");
+    };
+    let stands = |state: &Value| checkpoint.matches_state(context, state);
+    match prove_start(bridge, runtime, None, stands)? {
+        Some(proof) => Ok(Some(((proof, left), HeldEntries::new()))),
+        None => not_kept("Studio gave no proof of what it was left with"),
+    }
 }
 
 /// Has Studio keep its `proof` from before all of it was read, and answers
@@ -1322,8 +1485,38 @@ fn known_from_start(
         ..nothing_held(context, bridge, input)?
     };
     let studio = now;
-    known.hold_back(HeldAtPull { switches, studio })?;
+    known.hold_back(HeldAtPull { switches, studio }, PathMap::new());
     Ok(Ok(known))
+}
+
+/// Has the commands after a start go by what it told (`known_from_start`).
+fn keep_from_start(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    runtime: &str,
+    known: Option<KnownFromStart>,
+    files: &ProjectSnapshot,
+) -> Result<()> {
+    let Some((known, before)) = known else {
+        return Ok(());
+    };
+    match known_from_start(context, bridge, known, (&before, files))? {
+        Ok(mut entry) => {
+            log_global(
+                5,
+                format_args!("[renium] baseline: kept as the start read it"),
+            );
+            // Its proof counts from what the relay of the one before observes.
+            let before = bridge.verified_full_pushes.lock_recover().remove(runtime);
+            entry.relay = before.and_then(|held| held.relay);
+            hold_again(bridge, runtime, entry);
+        }
+        Err(reason) => log_global(
+            5,
+            format_args!("[renium] baseline: not kept as the start read it: {reason}"),
+        ),
+    }
+    Ok(())
 }
 
 /// Gives the store that the last sync has as `was` and Studio's `there` of it
@@ -1607,7 +1800,7 @@ fn hold_last_sync_in(
         .map(|held_back| held.told_still(&held_back.studio, |path| !before.contains_key(path)));
     held.left = LeftAlone::default();
     if let Some(held_back) = held_back {
-        held.hold_back_beside(held_back, told.unwrap_or_default());
+        held.hold_back(held_back, told.unwrap_or_default());
     }
     Ok(moved_stores)
 }
@@ -1790,7 +1983,10 @@ fn capture_moved_services_of(
         crate::project::sourcemap::stage_restructured_stores(&stores, root, &stage.project_root)?;
     }
     log_reconcile_timing("capture of what Studio moved", phase);
-    Ok(Some(ReconcileCapture::of((stage, studio, editor))))
+    Ok(Some(ReconcileCapture {
+        tells_studio: true,
+        ..ReconcileCapture::of((stage, studio, editor))
+    }))
 }
 
 fn finish_same_reconcile(
@@ -1935,6 +2131,28 @@ fn reads_more_than(document: &SettingsBytecode, instances: usize) -> bool {
 
 type BuiltReconcilePushPlan = (ReconcilePushPlan, HashMap<String, Arc<SettingsBytecode>>);
 
+/// The changes of those `stores` that hold the same instances in the merged
+/// files and in Studio, under the same ids, read by the ones with other values.
+fn other_values_alone(
+    stores: &HashSet<PathBuf>,
+    sides: [&ProjectSnapshot; 2],
+) -> Vec<(PathBuf, PreparedEditorSettingsChange)> {
+    let change = |path: &PathBuf| {
+        let sides = sides.map(|side| side.entries.get(path));
+        let [
+            Some(SnapshotEntry::File(files)),
+            Some(SnapshotEntry::File(held)),
+        ] = sides
+        else {
+            return None;
+        };
+        let is_alike = same_structure_frame(files, held);
+        let change = is_alike.then(|| super::replacement::edited_store_alone(sides[0], sides[1]));
+        Some((path.clone(), change??))
+    };
+    stores.par_iter().filter_map(change).collect()
+}
+
 /// `studio` is Studio's copy, under the ids of the files' where it took them,
 /// and `captured` the same copy as it came.
 pub(super) fn build_reconcile_push_plan(
@@ -1945,9 +2163,10 @@ pub(super) fn build_reconcile_push_plan(
         &ProjectSnapshot,
     ),
     changes: &mut MergeChanges,
-    (link_enforcement, bulk_stores): (
+    (link_enforcement, bulk_stores, takes_as_held): (
         Option<&crate::project::package_links::LinkEnforcement>,
         &super::push_flow::BulkStores,
+        bool,
     ),
     side_prepared: &mut HashMap<PathBuf, PreparedEditorSettingsChange>,
     args: &mut PushEditorChangesArgs,
@@ -1961,7 +2180,7 @@ pub(super) fn build_reconcile_push_plan(
     let stores_read =
         match super::push_flow::stores_read_of(ro_untouched, &changes.studio, merged, studio) {
             StoresRead::ChangedOfBoth
-                if crate::editor::sync::project_pushes_stores_as_held(args)? =>
+                if takes_as_held || crate::editor::sync::project_pushes_stores_as_held(args)? =>
             {
                 StoresRead::ChangedOfBoth
             }
@@ -2014,6 +2233,12 @@ pub(super) fn build_reconcile_push_plan(
         })
         .cloned()
         .collect::<HashSet<_>>();
+    if stores_read == StoresRead::ChangedOfBoth {
+        for (path, change) in other_values_alone(&unprepared, [merged, studio]) {
+            unprepared.remove(&path);
+            prepared.insert(path, change);
+        }
+    }
     if !unprepared.is_empty() {
         if stores_read == StoresRead::ChangedOfBoth && !side_prepared.is_empty() {
             unprepared.retain(|path| {
@@ -2631,31 +2856,10 @@ impl Coordinator {
             link_enforcement,
             publish_paths,
             held_back,
+            tells_studio,
         } = capture;
-        let keep_known = |known: Option<(Value, HeldAtPull)>,
-                          sent: &HeldEntries,
-                          files: &ProjectSnapshot|
-         -> Result<()> {
-            let Some(known) = known else {
-                return Ok(());
-            };
-            match known_from_start(context, bridge, known, (sent, files))? {
-                Ok(mut entry) => {
-                    log_global(
-                        5,
-                        format_args!("[renium] baseline: kept as the start read it"),
-                    );
-                    // Its proof counts from what the relay of the one before observes.
-                    let before = bridge.verified_full_pushes.lock_recover().remove(&runtime);
-                    entry.relay = before.and_then(|held| held.relay);
-                    hold_again(bridge, &runtime, entry);
-                }
-                Err(reason) => log_global(
-                    5,
-                    format_args!("[renium] baseline: not kept as the start read it: {reason}"),
-                ),
-            }
-            Ok(())
+        let keep_known = |known, files: &ProjectSnapshot| {
+            keep_from_start(context, bridge, &runtime, known, files)
         };
         let standing = apart.as_ref().map_or(&editor, |(_, files)| files);
         setup.unheld = stage.unheld();
@@ -2705,7 +2909,8 @@ impl Coordinator {
                     (&publish_paths, &editor),
                     (&studio_state, &studio_guard),
                 )?;
-                return keep_known(proved, &HeldEntries::new(), &editor);
+                let known = proved.map(|proved| (proved, HeldEntries::new()));
+                return keep_known(known, &editor);
             }
         };
         log_reconcile_merge_paths(conflicts.len(), &changes);
@@ -2728,6 +2933,7 @@ impl Coordinator {
             record.baseline.as_ref(),
             (root, &setup.key),
         )?;
+        let tells_left = tells_studio && apart.is_none() && left_out.is_none();
         // A folder is published with all it holds.
         let holds_stores = (left_out.iter())
             .flat_map(|left_out| left_out.entries.keys().chain(merged.entries.keys()))
@@ -2820,19 +3026,20 @@ impl Coordinator {
                 whole.as_ref().map_or(&merged, |(sent, _)| sent),
             ),
             &mut changes,
-            (link_enforcement.as_ref(), &bulk_stores),
+            (link_enforcement.as_ref(), &bulk_stores, false),
             &mut side_prepared,
             &mut args,
             Some(&studio_guard),
         )?;
         (push_plan.changed_paths).extend(stage.lacked_folders(&studio, &merged)?);
-        drop(side_prepared);
+        let_go_of_all(side_prepared);
         let state = pull_state_path(root, &setup.key);
         let order = match push_plan.is_empty() {
             true => studios_order(&merged, &studio, &HashMap::new())?,
             false => push_plan.order.clone(),
         };
         log_reconcile_timing("push plan", phase);
+        let sends = !push_plan.is_empty();
         let readback = if push_plan.is_empty() {
             studio_order::keep_order_taken(&state, order, [&merged, &studio], Took::PUSH)?;
             drop(prepared_documents);
@@ -2984,12 +3191,13 @@ impl Coordinator {
                     &pending,
                 )?;
                 unkept::settle(context, bridge, &mut pushed.summary, unkept)?;
-                if let Some((sent, _)) = &whole {
+                if let Some((sent, _)) = &mut whole {
                     let mut now = sent.clone();
                     now.entries.retain(|path, _| !scopes.contains(path));
                     now.entries.extend(captured.entries);
                     captured = beside_held([sent, &merged], &now)?;
                     captured.entries.retain(|path, _| scopes.contains(path));
+                    *sent = now;
                 }
                 overlay_snapshot_paths(&mut readback, &merged, &synced);
                 let read = within(&synced);
@@ -3095,16 +3303,17 @@ impl Coordinator {
         write_full_record(context, &setup.key, &record, &publish_paths)?;
         learned.keep(context, bridge)?;
         log_reconcile_timing("final baseline write", phase);
-        if proved.is_some() && before.len() != changes.studio.len() {
-            log_global(
-                5,
-                format_args!(
-                    "[renium] baseline: not kept as the start read it: its push made files"
-                ),
-            );
-            return Ok(());
-        }
-        keep_known(proved, &before, &baseline)
+        let known = proved
+            .filter(|_| before.len() == changes.studio.len())
+            .map(|proved| (proved, before));
+        let left = || {
+            let sent = whole.as_ref().map(|(sent, _)| sent);
+            let sides = (held_back.as_ref(), sent, [&merged, &baseline]);
+            let (told, tells) = ((&record, &studio_state), (tells_left, sends));
+            left_by_start(context, bridge, told, tells, sides)
+        };
+        let known = known.map_or_else(left, |known| Ok(Some(known)))?;
+        keep_known(known, &baseline)
     }
 
     pub(crate) fn reconcile_current(
