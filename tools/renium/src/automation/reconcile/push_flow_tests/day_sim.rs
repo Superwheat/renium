@@ -676,6 +676,10 @@ fn take_push(
             Some((at, change.properties.get("Value")?.clone()))
         })
         .collect::<HashMap<_, _>>();
+    let lost = (references.iter())
+        .filter(|(_, value)| value["lost"] == true)
+        .map(|((service, id), _)| twin(id, service))
+        .collect::<HashSet<_>>();
     let deleted = (input.plan.instance_deletes.iter())
         .chain(&changes.instance_changes)
         .filter(|change| change.mode == "deleteInstances")
@@ -879,10 +883,16 @@ fn take_push(
             || value_of.starts_with('/') && there() == Some(target);
         let target =
             (found_by_place.get(target).filter(|_| !stands)).map_or(target, String::as_str);
-        // The plugin leaves a reference as it is where its new target is missing.
+        // The plugin leaves a reference as it is where its new target is missing,
+        // unless the files lack it too.
         let held = before.nodes.get(at).and_then(|node| node.value.as_deref());
-        let held =
-            held.filter(|_| node.class == "ObjectValue" && !placed.nodes.contains_key(target));
+        let held = held.filter(|_| {
+            let own = at.split('~').next().unwrap_or(at);
+            let service = placed.service_of(at).unwrap_or_default();
+            node.class == "ObjectValue"
+                && !placed.nodes.contains_key(target)
+                && !lost.contains(&twin(own, service))
+        });
         *value = held.unwrap_or(target).to_string();
     }
     for ((service, id), (source, path)) in sources {
@@ -6381,6 +6391,43 @@ fn what_both_sides_changed_beside_a_switch_of_the_panel_is_asked_about() -> Resu
 }
 
 #[test]
+fn a_pull_takes_back_what_was_sent_beside_what_a_switch_of_the_panel_holds_back() -> Result<()> {
+    for live in [false, true] {
+        for turn in 0..2 {
+            let what = format!("live {live}, {turn}");
+            let fixture = day_fixture()?;
+            let mut day = day_held_back(&fixture, [false, true], |nodes| {
+                nodes.get_mut("mark").unwrap().value = Some("studio".into());
+            })?;
+            day.counter = turn;
+            day.run(KNOWN)?;
+            day.run("pl")?;
+            day.edit_row(json!({
+                "op": "set", "service": "ReplicatedStorage", "path": "kit",
+                "attributes": {"Mine": "files"},
+            }))?;
+            if live {
+                let key = (day.coordinator).pair_key(day.context, day.bridge)?;
+                let store = PathBuf::from(&day.scopes["ReplicatedStorage"][0]);
+                assert_eq!(push_live(&day, &key, &[store])?, None, "{what}");
+            } else {
+                day.run("ps")?;
+            }
+            let taken = (day.studio.borrow_mut().nodes.get_mut("kit").unwrap())
+                .attributes
+                .remove("Mine");
+            assert!(taken.is_some(), "{what}");
+            day.run("pl")?;
+            let (_, attributes, _) = row_in_files(&day, "ReplicatedStorage", "Kit")?.unwrap();
+            assert_eq!(attributes, json!({}), "{what}");
+            let (value, ..) = row_in_files(&day, "ReplicatedStorage", "Mark")?.unwrap();
+            assert_ne!(value, json!("studio"), "{what}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_pull_after_a_push_knows_what_a_switch_of_the_panel_holds_back() -> Result<()> {
     for switches in [[false; 2], [true, false], [false, true], [true, true]] {
         for edited in ["store", "script"] {
@@ -9910,5 +9957,42 @@ fn a_reference_into_a_lost_store_follows_its_target_to_an_older_save() -> Result
     let target = refer.properties["Value"]["instanceIndex"].as_u64();
     let target = target.context("It leads out of its store")?;
     assert_eq!(store.instances[usize::try_from(target)? - 1].name, "Thing");
+    Ok(())
+}
+
+#[test]
+fn a_replacing_push_empties_a_reference_to_a_script_that_the_files_deleted() -> Result<()> {
+    let fixture = day_fixture()?;
+    let below = [
+        ("thing", "Thing", "ModuleScript", "root"),
+        ("second", "Second", "StringValue", "root"),
+        ("refer", "Refer", "ObjectValue", "root2"),
+    ];
+    let mut day = day_of(&fixture, &below)?;
+    let points = |day: &Day, target: &str| {
+        let mut studio = day.studio.borrow_mut();
+        studio.nodes.get_mut("refer").unwrap().value = Some(target.into());
+    };
+    points(&day, "thing");
+    day.pull(&[])?;
+    fs::remove_file(day.root.join("src/ReplicatedStorage/Thing.luau"))?;
+    let renamed = json!({
+        "op": "rename", "service": "ReplicatedStorage", "path": "second", "name": "Named",
+    });
+    day.edit_row(renamed)?;
+    points(&day, "refer");
+    let said = day.run_next("ps --replace-studio")?;
+    assert!(!said.contains("unsupportedProperties"), "{said}");
+    assert_eq!(day.studio.borrow().nodes["refer"].value, None);
+    day.run_next("pl")?;
+    assert_eq!(day.studio.borrow().nodes["refer"].value, None);
+    let store = SettingsBytecode::read_file(&day.root.join(&day.scopes["ServerStorage"][0]))?;
+    let holder = store.instances.iter().find(|row| row.name == "Refer");
+    assert!(
+        !holder
+            .context("no holder")?
+            .properties
+            .contains_key("Value")
+    );
     Ok(())
 }

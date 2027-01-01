@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use ahash::AHashSet;
 use rayon::prelude::*;
 use rbx_reflection::ReflectionDatabase;
 use serde_json::{Map, Value};
@@ -454,10 +455,18 @@ pub(crate) fn editor_target_indices(
     filter: &EditorPropertyFilter,
     untold: &[bool],
 ) -> (HashSet<usize>, HashSet<usize>) {
+    let scoped = filter.service_settings_ids.get(service);
+    let named = (filter
+        .settings_ids
+        .iter()
+        .chain(scoped.into_iter().flatten()))
+    .map(String::as_str)
+    .collect::<AHashSet<_>>();
+    let all = !filter.has_target_ids();
     let target_indices = (document.instances.par_iter().enumerate())
         .filter(|(index, instance)| {
             !untold.get(*index).is_some_and(|untold| *untold)
-                && filter.includes_instance_in(service, &instance.settings_id)
+                && (all || named.contains(instance.settings_id.as_str()))
                 && instance.class_name != "PackageLink"
         })
         .map(|(index, _)| index)
@@ -492,8 +501,13 @@ pub(crate) fn expand_ambiguous_editor_siblings<'a>(
             let instance = &document.instances[*index];
             (instance.parent_index, instance.name.as_str())
         })
-        .collect::<HashSet<_>>();
+        .collect::<AHashSet<_>>();
+    let mut holds_selected = vec![false; document.instances.len() + 1];
+    for (parent, _) in &selected_groups {
+        holds_selected[parent.map_or(0, |parent| parent + 1)] = true;
+    }
     let siblings = (document.instances.par_iter().enumerate())
+        .filter(|(_, instance)| holds_selected[instance.parent_index.map_or(0, |at| at + 1)])
         .map(|(index, instance)| ((instance.parent_index, instance.name.as_str()), index))
         .filter(|(group, _)| selected_groups.contains(group))
         .collect::<Vec<_>>();

@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use super::context as bound_context;
 use super::reconcile::{
     AppliedEditorChanges, BaselineSide, ComparedInstead, Conflict, Coordinator, HeldBack,
-    HeldEntries, HoldsLastSync, LiveChanges, PairConfiguration, PairIdentity, PairMode, PairSetup,
+    HoldsLastSync, LiveChanges, PairConfiguration, PairIdentity, PairMode, PairSetup, StudioBeside,
     deferred_fields_error, edited_aside, files_beside_unreadable, files_that_cannot_go,
     held_pull_proof, is_source_path, lost_with_a_store, make_ready_to_send, more_than_texts,
     push_project_delta, retry_where_studio_changed, sent_again, services_to_make_ready,
@@ -3674,7 +3674,7 @@ struct LiveLoop {
     /// Whether a switch of Studio's panel held something back when a push last
     /// asked, and the stores that Studio holds otherwise for it.
     holds_back: bool,
-    beside: Option<HeldEntries>,
+    beside: Option<StudioBeside>,
     shared_links_due: Option<Instant>,
     shared_links_error: Option<String>,
 }

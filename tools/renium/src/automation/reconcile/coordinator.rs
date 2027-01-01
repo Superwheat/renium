@@ -1,4 +1,4 @@
-use super::common_state::PlacesTaken;
+use super::common_state::{PlacesTaken, values_beside_own_changes};
 use super::lost_stores::with_stores_never_had;
 use super::unlike_rows::{ids_under, with_ids};
 use super::*;
@@ -128,14 +128,15 @@ struct HeldAtStart {
 
 impl HeldAtStart {
     /// What a push sends for Studio to have the `merged` files beside what is
-    /// held back of it, which `studio` is without, and what takes a decision.
-    /// The `changes` of Studio are then those to all it holds.
+    /// held back of it, which `studio` is without, with Studio's side of that
+    /// push, and what takes a decision. The `changes` of Studio are then those
+    /// to all it holds.
     fn sent_beside(
         &self,
         [merged, studio]: [&ProjectSnapshot; 2],
         decisions: ConflictDecisions,
         changes: &mut MergeChanges,
-    ) -> Result<(ProjectSnapshot, Vec<Conflict>)> {
+    ) -> Result<(ProjectSnapshot, ProjectSnapshot, Vec<Conflict>)> {
         let held = studio.unlike(&self.there).cloned();
         let held = held.collect::<HashSet<_>>();
         // A merge names all instances as its last sync does, and what was read
@@ -144,7 +145,22 @@ impl HeldAtStart {
             Some(SnapshotEntry::File(bytes)) => Some(bytes.clone()),
             _ => None,
         };
-        let last = super::unlike_rows::with_the_files_ids(merged, studio, (|_: &Path| None, files));
+        let under_ids =
+            |side| super::unlike_rows::with_the_files_ids(merged, side, (|_: &Path| None, files));
+        let (last, there) = rayon::join(|| under_ids(studio), || under_ids(&self.there));
+        if let Some(values) = values_beside(&held, [&last, merged, &there])? {
+            let (mut sent, mut named) = (merged.clone(), self.there.clone());
+            for (path, [now, there]) in values {
+                changes.aligned_studio.remove(&path);
+                match now == there {
+                    true => changes.studio.remove(&path),
+                    false => changes.studio.insert(path.clone()),
+                };
+                sent.entries.insert(path.clone(), now);
+                named.entries.insert(path, there);
+            }
+            return Ok((sent, named, Vec::new()));
+        }
         let sides = SnapshotSides {
             baseline: Some(&last),
             editor: merged,
@@ -159,8 +175,35 @@ impl HeldAtStart {
         changes.studio.extend(now.studio);
         (changes.aligned_studio).retain(|path, _| !held.contains(path));
         changes.aligned_studio.extend(now.aligned_studio);
-        Ok((sent, conflicts))
+        Ok((sent, self.there.clone(), conflicts))
     }
+}
+
+/// A store that took edits, and what Studio has there.
+type StoreBeside = (PathBuf, [SnapshotEntry; 2]);
+
+/// What Studio has at `paths` once it took the edits that made `now` of `was`,
+/// with what it has `there`, where all of them are stores of the same instances
+/// and the edits gave these other values alone.
+fn values_beside(
+    paths: &HashSet<PathBuf>,
+    sides: [&ProjectSnapshot; 3],
+) -> Result<Option<Vec<StoreBeside>>> {
+    let beside = |path: &PathBuf| {
+        let stores = sides.map(|side| match side.entries.get(path) {
+            Some(SnapshotEntry::File(bytes)) if is_store_path(path) => Some(bytes),
+            _ => None,
+        });
+        let [Some(was), Some(now), Some(there)] = stores else {
+            return Ok(None);
+        };
+        let after = values_beside_own_changes([was, now, there])?.flatten();
+        Ok(after.map(|after| {
+            let there = SnapshotEntry::File(there.clone());
+            (path.clone(), [SnapshotEntry::file(after), there])
+        }))
+    };
+    paths.par_iter().map(beside).collect()
 }
 
 /// What the files get of what Studio holds `now` after a push: what that made
@@ -1450,6 +1493,42 @@ fn edited_in_studio(
     Ok(edits_beside_own_changes([was, now, there])?.map(SnapshotEntry::file))
 }
 
+/// The stores that Studio holds otherwise than the last sync, for a push of the
+/// files' edits beside that.
+#[derive(Default)]
+pub(crate) struct StudioBeside {
+    stores: HeldEntries,
+    /// Some with what an edit made of the last sync's, and Studio's with it.
+    edited: PathMap<[SnapshotEntry; 3]>,
+}
+
+impl From<HeldEntries> for StudioBeside {
+    fn from(stores: HeldEntries) -> Self {
+        Self {
+            stores,
+            ..Default::default()
+        }
+    }
+}
+
+impl StudioBeside {
+    /// What Studio holds at `path` once it took what made `files` of the last
+    /// sync's.
+    fn with_edits(
+        &self,
+        path: &Path,
+        files: [Option<&SnapshotEntry>; 2],
+    ) -> Result<Option<SnapshotEntry>> {
+        if let Some([was, now, after]) = self.edited.get(path)
+            && files == [Some(was), Some(now)]
+        {
+            return Ok(Some(after.clone()));
+        }
+        let there = self.stores.get(path).and_then(Option::as_ref);
+        edited_in_studio([files[0], files[1], there])
+    }
+}
+
 /// What Studio holds otherwise than the files since a push or a start, which
 /// know these as its own changes, for `switches` that hold them back.
 fn left_beside(
@@ -2308,7 +2387,7 @@ impl Coordinator {
             record.studio_checkpoint = None;
             log_reconcile_timing("held baseline as the last sync", phase);
         }
-        let there = beside.then(|| entry.left.files.clone());
+        let there = beside.then(|| StudioBeside::from(entry.left.files.clone()));
         if beside {
             entry.exchange_left();
         }
@@ -2719,16 +2798,17 @@ impl Coordinator {
         // An instance is sent with all its values: those Studio's switches hold
         // back go there as Studio has them. A script can have another file there
         // than in the project then.
-        let mut whole = None;
+        let (mut whole, mut named_there) = (None, None);
         let mut in_files = HashSet::new();
         if let Some(held) = held_back.as_ref().filter(|_| !changes.studio.is_empty()) {
             let decisions = comparison_decisions(setup, &record);
             in_files.clone_from(&changes.studio);
-            let (sent, conflicts) =
+            let (sent, there, conflicts) =
                 held.sent_beside([&merged, &studio], decisions, &mut changes)?;
             if !conflicts.is_empty() {
                 return hold_for_conflicts(context, setup, &mut record, &studio_state, conflicts);
             }
+            named_there = Some(there);
             whole = Some((sent, &held.there));
         }
         let there = whole.as_ref().map_or(&studio, |(_, there)| there);
@@ -2736,7 +2816,7 @@ impl Coordinator {
             context,
             (
                 standing,
-                [there; 2],
+                [named_there.as_ref().unwrap_or(there), there],
                 whole.as_ref().map_or(&merged, |(sent, _)| sent),
             ),
             &mut changes,
@@ -3265,9 +3345,10 @@ impl Coordinator {
             }
         }
         let mut services = changes.services.to_vec();
-        if let Some(switches) = switches {
+        if let Some(switches) = switches.filter(|_| changes.paths_moved) {
             let state = pull_state_path(Path::new(&context.root), key);
-            services.extend(switches.read_together(&state, &services));
+            let moved = services.iter().cloned().collect();
+            services.extend(switches.read_together(&state, &moved));
         }
         let changes = &LiveChanges {
             services: &services,
@@ -3429,7 +3510,7 @@ impl Coordinator {
         (context, key): (&BoundContext, &str),
         bridge: &BridgeServer,
         paths: &[PathBuf],
-    ) -> Result<Option<HeldEntries>> {
+    ) -> Result<Option<StudioBeside>> {
         let root = Path::new(&context.root);
         let (Some(runtime), true) = (
             context.runtime_id.as_deref(),
@@ -3464,6 +3545,7 @@ impl Coordinator {
             else {
                 return Ok(None);
             };
+            let mut edited = PathMap::default();
             for path in paths {
                 let path = absolutize_under(root, path);
                 let path = path.strip_prefix(root)?;
@@ -3480,16 +3562,21 @@ impl Coordinator {
                 };
                 let was = known.or_else(|| stored.entries.get(path));
                 let now = capture_snapshot(root, &scope)?;
-                let sides = [
-                    was,
-                    now.entries.get(path),
-                    there.get(path).map_or(was, Option::as_ref),
-                ];
-                if !is_store_path(path) || edited_in_studio(sides)?.is_none() {
+                let now = now.entries.get(path);
+                let sides = [was, now, there.get(path).map_or(was, Option::as_ref)];
+                if !is_store_path(path) {
                     return Ok(None);
                 }
+                let after = edited_in_studio(sides)?;
+                let (Some(was), Some(now), Some(after)) = (was, now, after) else {
+                    return Ok(None);
+                };
+                edited.insert(path.to_path_buf(), [was.clone(), now.clone(), after]);
             }
-            Ok(Some(there))
+            Ok(Some(StudioBeside {
+                stores: there,
+                edited,
+            }))
         })();
         hold_again(bridge, runtime, held);
         there
@@ -3581,7 +3668,7 @@ impl Coordinator {
         key: &str,
         bridge: &BridgeServer,
         paths: &[PathBuf],
-        (guard, there): (Option<&StudioChangeGuard>, Option<&HeldEntries>),
+        (guard, there): (Option<&StudioChangeGuard>, Option<&StudioBeside>),
     ) -> Result<AppliedEditorChanges> {
         if paths.is_empty() {
             return Ok(AppliedEditorChanges {
@@ -3609,7 +3696,7 @@ impl Coordinator {
         key: &str,
         bridge: &BridgeServer,
         paths: &[PathBuf],
-        (guard, there): (Option<&StudioChangeGuard>, Option<&HeldEntries>),
+        (guard, there): (Option<&StudioChangeGuard>, Option<&StudioBeside>),
         record: &mut PairRecord,
     ) -> Result<AppliedEditorChanges> {
         if record.mode != PairMode::Reconcile {
@@ -3735,13 +3822,13 @@ impl Coordinator {
         let mut sides = None;
         if let Some(there) = there.filter(|_| !changed.is_empty()) {
             let (mut studio, mut desired) = (previous.clone(), current.clone());
-            for (path, there) in there {
+            for (path, stands) in &there.stores {
                 let files = [&previous, &current].map(|side| side.entries.get(path));
                 if files == [None; 2] {
                     continue;
                 }
-                let after = edited_in_studio([files[0], files[1], there.as_ref()])?;
-                let (Some(there), Some(after)) = (there.clone(), after) else {
+                let after = there.with_edits(path, files)?;
+                let (Some(there), Some(after)) = (stands.clone(), after) else {
                     bail!(ComparedInstead);
                 };
                 studio.entries.insert(path.clone(), there);

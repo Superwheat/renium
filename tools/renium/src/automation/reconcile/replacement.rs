@@ -1055,12 +1055,17 @@ pub(super) fn instances_read(
             )
         })
         .collect::<AHashSet<_>>();
+    let mut holds_read = vec![false; count + 1];
+    for (parent, _) in &namesakes {
+        holds_read[parent.map_or(0, |parent| parent + 1)] = true;
+    }
     (0..count)
         .filter(|&index| {
-            namesakes.contains(&(
-                instances[index].parent_index,
-                instances[index].name.as_str(),
-            ))
+            holds_read[instances[index].parent_index.map_or(0, |at| at + 1)]
+                && namesakes.contains(&(
+                    instances[index].parent_index,
+                    instances[index].name.as_str(),
+                ))
         })
         .collect()
 }
@@ -2405,12 +2410,21 @@ pub(crate) fn edited_store_alone(
         }
         instances_read(&structure.instances, (&wanted, &[]), (true, true))
     };
-    let mut synced_read = read_with(&synced, synced_apart);
-    let of_files = (synced_read.iter()).filter_map(|row| in_files[*row]);
-    let files_read = read_with(&files, files_apart.into_iter().chain(of_files).collect());
-    synced_read.extend(files_read.iter().filter_map(|row| in_synced[*row]));
-    synced_read.sort_unstable();
-    synced_read.dedup();
+    let (files_read, synced_read) = if Arc::ptr_eq(&files, &synced) {
+        let read = read_with(
+            &files,
+            files_apart.into_iter().chain(synced_apart).collect(),
+        );
+        (read.clone(), read)
+    } else {
+        let mut synced_read = read_with(&synced, synced_apart);
+        let of_files = (synced_read.iter()).filter_map(|row| in_files[*row]);
+        let files_read = read_with(&files, files_apart.into_iter().chain(of_files).collect());
+        synced_read.extend(files_read.iter().filter_map(|row| in_synced[*row]));
+        synced_read.sort_unstable();
+        synced_read.dedup();
+        (files_read, synced_read)
+    };
     if files_read.len().max(synced_read.len()) > MAX_CHANGED_INSTANCES {
         return None;
     }

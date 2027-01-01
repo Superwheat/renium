@@ -340,6 +340,10 @@ impl<'a> Work<'a> {
         }
         for (mark, (id, held)) in &mut self.studio {
             anyhow::ensure!(studio.contains_key(mark), "Studio lost its {mark} at {id}");
+            // One that the files no longer had comes back with all it holds.
+            if *held == Held::Value && !known.contains(id) && files.contains_key(mark) {
+                *held = Held::Not;
+            }
             let is_held = match held {
                 Held::Value => self.switches[0],
                 Held::BesideCode => {
@@ -442,7 +446,9 @@ impl<'a> Work<'a> {
                 .is_none()
                 .then_some(true),
             (false, true) => {
-                self.pull_live(&key, &services)?;
+                let mut still = services.iter();
+                let still = still.all(|service| studio.places_as(&there, service));
+                self.pull_live(&key, (&services, !still))?;
                 Some(false)
             }
             (false, false) => {
@@ -461,7 +467,7 @@ impl<'a> Work<'a> {
         Ok(sent)
     }
 
-    fn pull_live(&self, key: &str, services: &[String]) -> Result<()> {
+    fn pull_live(&self, key: &str, (services, paths_moved): (&[String], bool)) -> Result<()> {
         let day = &self.day;
         day.arm();
         let told = json!({
@@ -479,7 +485,7 @@ impl<'a> Work<'a> {
             .cached_bridge_info_for_target(BridgeTarget::Edit)?;
         let changes = LiveChanges {
             services,
-            paths_moved: false,
+            paths_moved,
         };
         let session = (day.context, key);
         let (mut published, _) =
@@ -713,6 +719,56 @@ fn only_code_mode_leaves_nothing_in_the_service_it_moved_from_once_both_are_read
             let [files, studio] = day.stand()?;
             if files != studio {
                 wrong.push(format!("{first} {takes:?}: {files:?}, Studio {studio:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    Ok(())
+}
+
+#[test]
+fn what_only_code_mode_left_behind_goes_once_a_script_comes_below_it() -> Result<()> {
+    let below = [
+        ("deco", "Deco", "Folder", "root2"),
+        ("kit", "Kit", "Folder", "root"),
+        ("code", "Code", "ModuleScript", "root"),
+    ];
+    let moves = |day: &mut Day<'_>| {
+        let mut studio = day.studio.borrow_mut();
+        studio.nodes.get_mut("deco").context("no deco")?.parent = Some("root".into());
+        Ok(())
+    };
+    let comes = |day: &mut Day<'_>| {
+        let mut studio = day.studio.borrow_mut();
+        studio.nodes.get_mut("code").context("no code")?.parent = Some("deco".into());
+        Ok(())
+    };
+    let edits = |day: &mut Day<'_>| {
+        day.edit_row(json!({
+            "op": "set", "service": "ReplicatedStorage", "path": "kit",
+            "attributes": {"Mine": "files"},
+        }))
+    };
+    let steps: [&[Step<'_>]; 6] = [
+        &[("pl", &moves), ("pl", &comes)],
+        &[("pl", &moves), ("ps", &edits), ("pl", &comes)],
+        &[("pl", &moves), ("pl", &code_changes), ("pl", &comes)],
+        &[("lon", &moves), ("pl", &comes)],
+        &[("lon", &moves), (LIVE, &comes)],
+        &[("lon", &moves), (LIVE, &code_changes), (LIVE, &comes)],
+    ];
+    let mut wrong = Vec::new();
+    for known in [false, true] {
+        for steps in steps {
+            let commands = steps
+                .iter()
+                .map(|(command, _)| *command)
+                .collect::<Vec<_>>();
+            let what = format!("known {known}, {commands:?}");
+            match in_only_code_mode(known, &below, steps) {
+                Ok([files, studio]) if files == studio => {}
+                Ok([files, studio]) => wrong.push(format!("{what}: {files:?}, Studio {studio:?}")),
+                Err(error) => wrong.push(format!("{what}: {error:#}")),
             }
         }
     }

@@ -9,7 +9,7 @@ use crate::project::version_control::{
 use crate::settings::bytecode::blocks::bulk_diff::ids_in_the_same_tree;
 use crate::settings::bytecode::blocks::{
     BlockStore, EditedStore, decode_rows_with_structure, instance_count, reads_in_blocks,
-    rows_referring, same_structure_frame,
+    rows_referring, same_structure_frame, values_unlike,
 };
 use crate::settings::bytecode::{for_each_reference, reindex_store_reference_indices};
 use crate::settings::equivalence::{
@@ -799,9 +799,17 @@ pub(super) fn instances_apart(
         });
         parents.collect::<Vec<_>>()
     };
+    let apart = |files: &FileBytes, other: &FileBytes| {
+        let Some(unlike) = values_unlike(files, other)? else {
+            return rows_apart(files, other);
+        };
+        let tree = SettingsBytecode::held_structure(files)?;
+        let rows = unlike.into_keys().collect::<Vec<_>>();
+        anyhow::Ok(Some([(Arc::clone(&tree), rows.clone()), (tree, rows)]))
+    };
     if let (Some(SnapshotEntry::File(files)), SnapshotEntry::File(other)) = (files, other)
         && [files, other].iter().all(|store| reads_in_blocks(store))
-        && let Some([of_files, of_other]) = rows_apart(files, other)?
+        && let Some([of_files, of_other]) = apart(files, other)?
     {
         let read = |store, (structure, rows): (Arc<SettingsBytecode>, Vec<usize>)| {
             let read = decode_rows_with_structure(store, &structure.instances, &rows)?;

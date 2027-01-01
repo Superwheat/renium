@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use super::EXTERNAL_SOURCE_MARKER;
 use super::bytecode::blocks::bulk_diff::{Unlike, unlike_pairs};
-use super::bytecode::blocks::{BlockStore, reads_in_blocks};
+use super::bytecode::blocks::{BlockStore, decode_rows_with_structure, reads_in_blocks};
 use super::bytecode::property_edit::names_an_instance_by_id;
 use super::bytecode::{
     SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance, decode_settings_bytecode,
@@ -2662,13 +2662,30 @@ pub(crate) fn a_pull_changes(service: &str, files: &[u8], studio: &[u8]) -> Resu
         return Ok(Some("another number of instances".into()));
     }
     let _span = crate::app::profile::span("what a pull of a captured store changes");
+    let sides = [files, studio];
     let [files, studio] = [BlockStore::open(files)?, BlockStore::open(studio)?];
     let [files, studio] = [files, studio].map(BlockStore::holding);
     let one_tree = files.holds_structure_of(&studio);
     let in_place = one_tree.then(|| rows_unlike((&files, &studio), &[]));
     let in_place = in_place.transpose()?;
-    if in_place.as_ref().is_some_and(BTreeMap::is_empty) {
-        return Ok(None);
+    if let Some(unlike) = &in_place {
+        if unlike.is_empty() {
+            return Ok(None);
+        }
+        let tree = files.held_structure()?;
+        let instances = &tree.instances;
+        // Which camera is the viewport's takes what the root says.
+        let is_camera = |(row, _): &(usize, usize)| instances[*row].class_name == "Camera";
+        if !unlike.keys().any(is_camera) {
+            let read = |side: &[u8], rows: &[usize]| {
+                let read = decode_rows_with_structure(side, instances, rows)?;
+                let read = crate::automation::reconcile::rows_as_whole(instances, read, true)?;
+                anyhow::Ok(rows.iter().copied().zip(read).collect())
+            };
+            let unlike = Vec::from_iter(unlike);
+            let [files, studio] = sides.map(|side| move |rows: &[usize]| read(side, rows));
+            return values_a_pull_changes(service, &unlike, [&files, &studio]);
+        }
     }
     let (files, studio) = rayon::join(|| BareCopy::of(files), || BareCopy::of(studio));
     let (files, studio) = (files?, studio?);
@@ -2684,16 +2701,29 @@ pub(crate) fn a_pull_changes(service: &str, files: &[u8], studio: &[u8]) -> Resu
     };
     let camera = workspace_current_camera_index(&files.document)
         .zip(workspace_current_camera_index(&studio.document));
-    let unlike = (unlike.into_iter())
-        .filter(|(rows, _)| Some(*rows) != camera)
+    let unlike = (unlike.iter())
+        .filter(|(rows, _)| Some(**rows) != camera)
         .collect::<Vec<_>>();
+    values_a_pull_changes(
+        service,
+        &unlike,
+        [&|rows| files.rows(&held_ids, rows), &|rows| {
+            studio.rows(&ids, rows)
+        }],
+    )
+}
+
+/// What a pull changes in the rows of the files' store and Studio's that are
+/// `unlike`, each pair with the names of its values, as `a_pull_changes` says.
+fn values_a_pull_changes(
+    service: &str,
+    unlike: &[(&(usize, usize), &BTreeSet<String>)],
+    [read_files, read_studio]: [HydrateRowsFn<'_>; 2],
+) -> Result<Option<String>> {
     let (mut as_held, mut as_named) = (true, true);
     for unlike in unlike.chunks(COMPACT_HYDRATE_BATCH) {
-        let (held_rows, rows): (Vec<_>, Vec<_>) = unlike.iter().map(|(rows, _)| *rows).unzip();
-        let (held, now) = rayon::join(
-            || files.rows(&held_ids, &held_rows),
-            || studio.rows(&ids, &rows),
-        );
+        let (held_rows, rows): (Vec<_>, Vec<_>) = unlike.iter().map(|(rows, _)| **rows).unzip();
+        let (held, now) = rayon::join(|| read_files(&held_rows), || read_studio(&rows));
         let held = held?.into_iter().collect::<HydratedRows>();
         let now = now?.into_iter().collect::<HydratedRows>();
         let same = (unlike.par_iter())

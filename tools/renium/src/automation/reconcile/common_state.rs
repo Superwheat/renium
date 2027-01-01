@@ -2190,7 +2190,9 @@ fn store_after(
 
 /// `edits_beside_own_changes` where all three hold the same instances at the
 /// same places, by those the edits gave other values alone.
-fn values_beside_own_changes([was, now, held]: [&[u8]; 3]) -> Result<Option<Option<Vec<u8>>>> {
+pub(super) fn values_beside_own_changes(
+    [was, now, held]: [&[u8]; 3],
+) -> Result<Option<Option<Vec<u8>>>> {
     if ![was, now, held].iter().all(|side| reads_in_blocks(side))
         || !same_structure_frame(was, held)
     {
