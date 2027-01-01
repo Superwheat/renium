@@ -1973,6 +1973,31 @@ fn a_folder_is_made_while_another_command_removes_the_empty_parent() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// A background thread removes the folder while nothing is in it.
+#[test]
+fn the_first_command_of_a_project_has_its_folder_though_another_clears_it() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let root = temp_dir("folder-cleared");
+    let folder = root.join(".renium");
+    let ends = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !ends.load(Ordering::Relaxed) {
+                let _ = fs::remove_dir(&folder);
+                std::thread::sleep(std::time::Duration::from_micros(50));
+            }
+        });
+        let made = (0..300).try_for_each(|_| {
+            crate::project::version_control::ensure_renium_local_state_ignored(&root)?;
+            // A scanner that has it open keeps it there, which is fine for the next round.
+            let _ = fs::remove_file(folder.join(".gitignore"));
+            Ok::<_, anyhow::Error>(())
+        });
+        ends.store(true, Ordering::Relaxed);
+        made.unwrap();
+    });
+}
+
 /// Whoever reads a file of a project while Renium replaces it finds the old
 /// one or the new one, and whoever lists its folder, as Git does, no other.
 /// NTFS itself takes the old name away for up to 200 ms where its log is full

@@ -359,6 +359,7 @@ pub(super) fn studios_order(
     prepared: &HashMap<PathBuf, PreparedEditorSettingsChange>,
 ) -> Result<StudiosOrder> {
     let _span = crate::app::profile::span("order of Studio's stores");
+    refuse_alike(files, studio)?;
     (files.unlike_stores(studio).into_par_iter())
         .filter_map(|(path, [files, studio])| {
             let order = match prepared.get(path) {
@@ -368,6 +369,145 @@ pub(super) fn studios_order(
             Some(order.transpose()?.map(|order| (path.clone(), order)))
         })
         .collect()
+}
+
+/// What a script's file has behind its name, but for the extension.
+const KINDS: [&str; 5] = [".server", ".client", ".plugin", ".run-client", ""];
+
+/// Refuses a folder `Shop` that is one script with nothing in it beside a script
+/// `Shop.luau` of its kind, where `studio` has only that one yet. Order alone tells
+/// the two, and Studio would have the new one behind the other, not before it as
+/// Rojo builds it.
+fn refuse_alike(files: &ProjectSnapshot, studio: &ProjectSnapshot) -> Result<()> {
+    let is_held = |file: &PathBuf| {
+        [files, studio]
+            .iter()
+            .all(|it| it.entries.contains_key(file))
+    };
+    for path in files.entries.keys() {
+        let is_project = path.file_name().is_some_and(config::is_default_project);
+        let is_new_init = || {
+            name_of(path).is_some_and(|name| name.starts_with("init."))
+                && !studio.entries.contains_key(path)
+        };
+        let Some(folder) = path.parent().filter(|_| is_project || is_new_init()) else {
+            continue;
+        };
+        let beside = scripts_beside(folder).filter(|(_, file)| is_held(file));
+        let beside = beside.collect::<Vec<_>>();
+        if beside.is_empty() {
+            continue;
+        }
+        let source = match is_project {
+            true => source_of_project(files, path),
+            false => Some(folder.to_path_buf()),
+        };
+        let script = source.and_then(|source| lone_script(files, &source));
+        let Some((_, kind)) = script.filter(|(script, _)| !studio.entries.contains_key(script))
+        else {
+            continue;
+        };
+        if let Some((_, beside)) = beside.iter().find(|(it, _)| *it == kind) {
+            bail!(
+                "{} and {} are alike in Studio, two scripts {} of one kind with nothing in them, and Studio has only the first yet. Rename one or delete one; nothing was sent",
+                beside.display(),
+                path.display(),
+                name_of(folder).unwrap_or_default(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `refuse_alike` for a push of the files `sent` alone, where Studio has those that
+/// are `held`.
+pub(super) fn refuse_alike_sent<'a>(
+    root: &Path,
+    sent: impl Iterator<Item = &'a Path>,
+    held: impl Fn(&Path) -> bool,
+) -> Result<()> {
+    let (mut seen, mut near) = (HashSet::new(), Vec::new());
+    for path in sent.filter(|path| !held(path)) {
+        let is_project = path.file_name().is_some_and(config::is_default_project);
+        let Some(name) = name_of(path).filter(|_| is_project || is_source_path(path)) else {
+            continue;
+        };
+        let is_of_folder = is_project || name.starts_with("init.");
+        for (at, folder) in path.ancestors().skip(1).take(2).enumerate() {
+            let is_it = || {
+                at == 0 && is_of_folder || config::default_project_in(&root.join(folder)).is_some()
+            };
+            if !seen.insert(folder.to_path_buf()) || !is_it() {
+                continue;
+            }
+            let beside = scripts_beside(folder).map(|(_, file)| file);
+            let beside = beside.filter(|file| root.join(file).is_file());
+            let known = near.len();
+            near.extend(beside);
+            if near.len() > known {
+                near.push(folder.to_path_buf());
+            }
+        }
+    }
+    if near.is_empty() {
+        return Ok(());
+    }
+    let files = capture_snapshot(root, &near)?;
+    let mut studio = files.clone();
+    studio.entries.retain(|path, _| held(path));
+    refuse_alike(&files, &studio)
+}
+
+fn name_of(path: &Path) -> Option<&str> {
+    path.file_name()?.to_str()
+}
+
+/// The files that a script named as `folder` can have beside it, by their kinds.
+fn scripts_beside(folder: &Path) -> impl Iterator<Item = (&'static str, PathBuf)> {
+    let name = name_of(folder).unwrap_or_default();
+    KINDS.into_iter().flat_map(move |kind| {
+        let file = |end| (kind, folder.with_file_name(format!("{name}{kind}.{end}")));
+        ["luau", "lua"].map(file)
+    })
+}
+
+/// What the project at `path` maps, where it puts nothing else below it.
+fn source_of_project(files: &ProjectSnapshot, path: &Path) -> Option<PathBuf> {
+    let Some(SnapshotEntry::File(text)) = files.entries.get(path) else {
+        return None;
+    };
+    let project = config::parse_jsonc_value(std::str::from_utf8(text).ok()?).ok()?;
+    let tree = project["tree"].as_object()?;
+    let source = &tree.get("$path")?;
+    let source = source.as_str().or(source["optional"].as_str())?;
+    let mut place = path.parent()?.to_path_buf();
+    for part in Path::new(source).components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => drop(place.pop()),
+            part => place.push(part),
+        }
+    }
+    (tree.keys().all(|key| key.starts_with('$'))).then_some(place)
+}
+
+/// The script that the file or folder at `source` is with nothing in it, and its kind.
+fn lone_script(files: &ProjectSnapshot, source: &Path) -> Option<(PathBuf, &'static str)> {
+    let mut script = None;
+    for (path, entry) in files.entries.at_and_below(source) {
+        if *entry == SnapshotEntry::Directory {
+            continue;
+        }
+        if path != source && !name_of(path)?.starts_with("init.") {
+            return None;
+        }
+        if is_source_path(path) {
+            let stem = path.file_stem()?.to_str()?;
+            let kind = KINDS.into_iter().find(|kind| stem.ends_with(kind))?;
+            script = Some((path.clone(), kind));
+        }
+    }
+    script
 }
 
 /// Whether Studio's copy of a store has same-named siblings in another order
@@ -1708,6 +1848,63 @@ fn restood(store: &SettingsBytecode, stands: &[usize]) -> SettingsBytecode {
         };
     }
     restood
+}
+
+/// Only their order tells two scripts of one name and kind without anything in
+/// them, and Studio puts a new one behind.
+#[test]
+fn a_script_that_studio_cannot_tell_from_the_one_beside_it_is_refused() {
+    let holds = |files: &[&str]| {
+        let mut held = ProjectSnapshot::default();
+        for file in files {
+            let text = match *file {
+                "src/T/default.project.json" => r#"{"tree":{"$path":"main.luau"}}"#,
+                "src/T/default.project.jsonc" => r#"{"tree":{"$path":"./x/../lib"}}"#,
+                _ => "return 1",
+            };
+            let text = SnapshotEntry::file(text.as_bytes().to_vec());
+            held.entries.insert(PathBuf::from(file), text);
+        }
+        held
+    };
+    let (alone, own, below) = ("src/T.luau", "src/T/init.luau", "src/T/In.luau");
+    let (one, main) = ("src/T/default.project.json", "src/T/main.luau");
+    let (folder, lib) = ("src/T/default.project.jsonc", "src/T/lib/init.luau");
+    for (files, studio, is_refused) in [
+        (&[alone, own][..], &[alone][..], true),
+        (&["src/T.lua", own], &["src/T.lua"], true),
+        (&[alone, own], &[alone, own], false),
+        (&[alone, own], &[own], false),
+        (&[alone, own], &[], false),
+        (&[alone, own, below], &[alone], false),
+        (&[alone, "src/T/init.server.luau"], &[alone], false),
+        (&[own], &[alone], false),
+        (&[alone, one, main], &[alone], true),
+        (&[alone, one, main], &[one, main], false),
+        (&[alone, one, main], &[alone, one], true),
+        (&[alone, one, main], &[], false),
+        (&[alone, one, main], &[alone, one, main], false),
+        (&["src/T.server.luau", one, main], &[one, main], false),
+        (&[one, main], &[], false),
+        (&[alone, folder, lib], &[alone], true),
+        (&[alone, folder, lib], &[folder, lib], false),
+        (&[alone, folder, lib, "src/T/lib/In.luau"], &[alone], false),
+    ] {
+        let case = format!("{files:?} {studio:?}");
+        let (files, studio) = (holds(files), holds(studio));
+        assert_eq!(refuse_alike(&files, &studio).is_err(), is_refused, "{case}");
+        let root = crate::tests::support::temp_dir("alike-sent");
+        for (path, entry) in &files.entries {
+            if let SnapshotEntry::File(text) = entry {
+                fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+                fs::write(root.join(path), &text[..]).unwrap();
+            }
+        }
+        let sent = files.entries.keys().map(PathBuf::as_path);
+        let found = refuse_alike_sent(&root, sent, |path| studio.entries.contains_key(path));
+        assert_eq!(found.is_err(), is_refused, "{case}");
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[test]

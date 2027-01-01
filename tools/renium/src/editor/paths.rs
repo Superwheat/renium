@@ -513,6 +513,27 @@ pub(crate) fn editor_directory_target(
     })
 }
 
+/// Gives `document`, the store of `service_dir`, a row for each script file in the
+/// `folders` below that.
+pub(crate) fn take_in_folders(
+    document: &mut SettingsBytecode,
+    service_dir: &Path,
+    folders: &[&Path],
+) -> Result<()> {
+    let service = document.instances[0].name.clone();
+    let mut index = EditorDocumentIndex::new(document);
+    for folder in folders {
+        for file in Listing::of(folder).all_under(folder)? {
+            let spec = infer_editor_source_path_spec_in_service(service_dir, &service, file);
+            if let Some(spec) = spec {
+                let index = &mut index;
+                ensure_editor_source_target_with_index(document, &spec, &|_| false, index)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn merge_editor_source_files_into_document(
     document: &mut SettingsBytecode,
     service: &str,

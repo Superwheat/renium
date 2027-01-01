@@ -138,15 +138,22 @@ pub(super) fn append_missing_lines<'a>(
 }
 
 pub(crate) fn ensure_renium_local_state_ignored(project_root: &Path) -> Result<()> {
+    const LIMIT: Duration = Duration::from_millis(200);
     let renium_dir = project_root.join(".renium");
-    fs::create_dir_all(&renium_dir)
-        .with_context(|| format!("Failed to create {}", renium_dir.display()))?;
-    append_missing_lines(
-        &renium_dir.join(".gitignore"),
-        None,
-        RENIUM_DIR_GITIGNORE.lines(),
-    )?;
-    Ok(())
+    let started = Instant::now();
+    loop {
+        let written = fs::create_dir_all(&renium_dir)
+            .with_context(|| format!("Failed to create {}", renium_dir.display()))
+            .and_then(|()| {
+                let lines = RENIUM_DIR_GITIGNORE.lines();
+                append_missing_lines(&renium_dir.join(".gitignore"), None, lines)
+            });
+        // Who discards the last staged copy removes the folder while it is empty.
+        if written.is_ok() || started.elapsed() > LIMIT {
+            return written.map(drop);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// Where Git keeps what it does in the working tree `root` is in.

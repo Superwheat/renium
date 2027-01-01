@@ -112,6 +112,9 @@ pub(crate) struct EditorDocumentIndex {
     /// The children of a parent by their names, where each file of one name is
     /// an instance.
     by_name: RefCell<HashMap<usize, Namesakes>>,
+    /// The instances made for the script of a folder, which has the others of the
+    /// folder below it once they are made too.
+    in_folder: HashSet<usize>,
     /// Which files were looked for, and whether they are there.
     stood: RefCell<HashMap<PathBuf, bool>>,
     /// The files of a stage that is not on disk.
@@ -269,7 +272,9 @@ impl EditorDocumentIndex {
 
     fn sibling<'a>(&self, document: &'a SettingsBytecode, row: usize, asked: bool) -> Sibling<'a> {
         let context = self.contexts.get(&row).and_then(Option::as_deref);
-        Sibling::of(document, row, &self.children, context, asked)
+        let mut sibling = Sibling::of(document, row, &self.children, context, asked);
+        sibling.has_children |= self.in_folder.contains(&row);
+        sibling
     }
 
     fn stands(&self, path: &Path) -> bool {
@@ -637,13 +642,17 @@ pub(crate) fn ensure_editor_source_target_with_index(
         child_index
     } else {
         changed = true;
-        index.add(
+        let made = index.add(
             document,
             spec.instance_name.clone(),
             spec.class_name.clone(),
             current_index,
             reserved,
-        )?
+        )?;
+        if spec.is_init {
+            index.in_folder.insert(made);
+        }
+        made
     };
 
     if document.instances[target_index].class_name == "Script" {

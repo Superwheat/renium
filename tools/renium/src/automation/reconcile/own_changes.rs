@@ -310,8 +310,12 @@ fn told_by_files(
     has_file: impl Fn(&PathBuf) -> bool,
 ) -> Result<HashSet<String>> {
     let files = source_paths_by_settings_index(document, path)?;
+    // Without children the file can still stand in a folder of its own.
+    let has_file = |file: &PathBuf| {
+        has_file(file) || other_file_form(file).is_some_and(|other| has_file(&other))
+    };
     let scripts = (files.iter().enumerate())
-        .filter(|(_, file)| file.as_ref().is_some_and(&has_file))
+        .filter(|(_, file)| file.as_ref().is_some_and(has_file))
         .map(|(row, _)| row);
     let mut told = HashSet::new();
     for script in scripts {

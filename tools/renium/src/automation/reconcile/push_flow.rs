@@ -4022,6 +4022,9 @@ fn push_named(
         .cloned()
         .collect::<Vec<_>>();
     let synced = synced_files(context, bridge)?;
+    studio_order::refuse_alike_sent(root, sent.keys().map(PathBuf::as_path), |path| {
+        synced.hashes.contains_key(path)
+    })?;
     let written = Arc::default();
     args.written_stores = Some(Arc::clone(&written));
     let replaced = Arc::default();
