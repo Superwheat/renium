@@ -2968,6 +2968,8 @@ impl<'a> Day<'a> {
                     && !was[side]
                     && dropped[side]
                     && !self.revived.contains(mark)
+                    // What a script had in a store that is away goes with its file.
+                    && !(side == 0 && was[1] && away.contains_key(mark))
                     && !(side == 1 && (named || !self.away.is_empty()) && twins.contains(mark))
                     // A push of the service the files moved it to alone.
                     && !(side == 1 && was[0] && answer.one.is_some())
