@@ -630,6 +630,7 @@ pub(crate) fn watch_and_protect_children(
         loop {
             let running = processes::running().unwrap_or_default();
             for pid in new_child_studio_pids(&running, &mut known) {
+                crate::studio::input::answer_start_of(pid);
                 if let Some(guard) = guard.clone() {
                     std::thread::spawn(move || arm_started(pid, &guard));
                 }

@@ -2650,8 +2650,9 @@ impl BridgeServer {
                                     }
                                     if role == BRIDGE_ROLE_EDIT
                                         && let Some(pid) = connection.studio_pid
+                                        && input_inject::is_started_here(pid)
                                     {
-                                        input_inject::watch_auto_recovery_dialog_for_pid(pid);
+                                        input_inject::answer_start_of(pid);
                                     }
                                     if let Some(runtime_id) = device_runtime {
                                         let channels = all_channels.lock_recover().clone();

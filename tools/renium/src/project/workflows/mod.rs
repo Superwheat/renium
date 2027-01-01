@@ -1804,7 +1804,7 @@ pub(crate) fn open_with(
     crate::daemon::shortage::before_studio();
     let mut result = json!({ "ok": true, "executable": executable, "studio": studio });
     let left = headless::left_behind(target);
-    let mut back = None;
+    let (mut back, mut aside) = (None, None);
     let pid = if matches!(studio, Kind::Headless | Kind::Renium) {
         refuse_test_launch()?;
         // Its engine takes turns at the sign-in by itself, elsewhere also with
@@ -1834,19 +1834,27 @@ pub(crate) fn open_with(
             &game,
         ]
         .map(OsStr::new);
+        refuse_test_launch()?;
         let pid = match target.file.as_deref() {
             Some(file) => {
                 let name = file.file_stem().and_then(OsStr::to_str);
-                spawn_studio(&executable, &[file.as_os_str()], name)?
+                let saved = fs::metadata(file).and_then(|file| file.modified()).ok();
+                aside = name.and_then(|name| set_aside_recovery_files(name, saved));
+                spawn_studio(&executable, &[file.as_os_str()])?
             }
-            None => spawn_studio(&executable, &published, Some(&place))?,
+            None => {
+                aside = set_aside_recovery_files(&place, None);
+                spawn_studio(&executable, &published)?
+            }
         };
         expect_launched_studio(pid);
         pid
     };
     result["pid"] = json!(pid);
-    if let Some(left) = left.tell(back) {
-        result["note"] = json!(left);
+    let told = left.tell(back).into_iter().chain(aside);
+    let told = told.collect::<Vec<_>>().join(" ");
+    if !told.is_empty() {
+        result["note"] = json!(told);
     }
     Ok(result)
 }
@@ -2502,20 +2510,12 @@ pub(crate) fn refuse_test_launch() -> Result<()> {
     Ok(())
 }
 
-/// Starts Studio, after a test build is refused and the recovery files of
-/// the place named `place` are set aside.
-pub(crate) fn spawn_studio(
-    executable: &Path,
-    arguments: &[&OsStr],
-    place: Option<&str>,
-) -> Result<u32> {
+/// Starts Studio, after a test build is refused.
+pub(crate) fn spawn_studio(executable: &Path, arguments: &[&OsStr]) -> Result<u32> {
     refuse_test_launch()?;
     #[cfg(target_os = "macos")]
     if let Some(reason) = crate::studio::diagnosis::blocked_launch() {
         bail!(reason);
-    }
-    if let Some(place) = place {
-        set_aside_recovery_files(place);
     }
     let _turn = launch_turn()?;
     #[cfg(not(target_os = "linux"))]
@@ -2523,7 +2523,7 @@ pub(crate) fn spawn_studio(
     #[cfg(windows)]
     {
         let pid = windows_launch::spawn(executable, arguments)?;
-        crate::studio::input::watch_auto_recovery_dialog_for_pid(pid);
+        crate::studio::input::answer_start_of(pid);
         Ok(pid)
     }
     #[cfg(target_os = "macos")]
@@ -2565,7 +2565,7 @@ pub(crate) fn spawn_studio(
                 .into_iter()
                 .find(|pid| !existing.contains(pid))
             {
-                crate::studio::input::watch_auto_recovery_dialog_for_pid(pid);
+                crate::studio::input::answer_start_of(pid);
                 return Ok(pid);
             }
             thread::sleep(Duration::from_millis(25));
@@ -2586,7 +2586,7 @@ pub(crate) fn spawn_studio(
                 );
             }
         });
-        crate::studio::input::watch_auto_recovery_dialog_for_pid(pid);
+        crate::studio::input::answer_start_of(pid);
         Ok(pid)
     }
 }

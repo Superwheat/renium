@@ -178,7 +178,7 @@ fn end_with(pid: u32) -> Result<()> {
 }
 
 fn watch_auto_recovery_dialog(pid: u32) -> Result<()> {
-    crate::studio::input::watch_auto_recovery_dialog_for_pid(pid);
+    crate::studio::input::answer_start_of(pid);
     Ok(())
 }
 

@@ -1,3 +1,4 @@
+use crate::system::LockRecover;
 use anyhow::{Context, Result, bail};
 #[cfg(any(windows, target_os = "macos"))]
 use std::sync::{
@@ -553,8 +554,27 @@ pub fn watch_studio_windows() {
     platform::watch_studio_windows();
 }
 
-pub fn watch_auto_recovery_dialog_for_pid(pid: u32) {
+/// The Studios that Renium started, each held so that no other program gets its
+/// number. What another Studio asks, as whether to recover a place, its user
+/// answers.
+static STARTED: std::sync::Mutex<Vec<(u32, super::ending::Process)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Answers what this Studio, which Renium started, asks before it opens.
+pub(crate) fn answer_start_of(pid: u32) {
+    {
+        let mut started = STARTED.lock_recover();
+        started.retain(|(other, process)| *other != pid && process.why().is_none());
+        started.push((pid, super::ending::Process::of(pid)));
+    }
     platform::watch_auto_recovery_dialog_for_pid(pid);
+}
+
+pub(crate) fn is_started_here(pid: u32) -> bool {
+    STARTED
+        .lock_recover()
+        .iter()
+        .any(|(other, _)| *other == pid)
 }
 
 #[cfg(windows)]
@@ -1141,7 +1161,7 @@ mod platform {
     fn startup_notice_candidate(hwnd: HWND) -> bool {
         startup_notice_window(hwnd).is_some_and(|(title, owned)| {
             startup_dialog_button(&title).is_some() || owned && title == "Roblox Studio"
-        }) && studio_window_pid(hwnd).is_some()
+        }) && studio_window_pid(hwnd).is_some_and(super::is_started_here)
     }
 
     fn startup_notice(hwnd: HWND) -> Option<(u32, &'static str)> {
@@ -1360,7 +1380,7 @@ mod platform {
         let dialogs = modal_dialogs(top as isize);
         if let Some((dialog, _)) = dialogs
             .iter()
-            .find(|(_, title)| startup_dialog_button(title).is_some())
+            .find(|(dialog, _)| startup_notice_candidate(*dialog as HWND))
         {
             dismiss_auto_recovery_until_closed(*dialog as HWND);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
@@ -3811,6 +3831,17 @@ mod platform {
     pub(super) fn rendered(pid: u32, place: &Place) -> Result<Pixels> {
         crate::studio::film::whole(pid, place)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn what_a_studio_of_somebody_else_asks_is_left_to_its_user() {
+    let pid = std::process::id();
+    assert!(!is_started_here(pid));
+    answer_start_of(pid);
+    assert!(is_started_here(pid));
+    STARTED.lock_recover().retain(|(other, _)| *other != pid);
+    assert!(!is_started_here(pid));
 }
 
 #[cfg(test)]
