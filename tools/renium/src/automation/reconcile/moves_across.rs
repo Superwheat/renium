@@ -27,14 +27,38 @@ struct Away {
     /// The folder's name for the merge, and the mark's.
     folder: String,
     mark: String,
-    /// The parent each instance had at the last sync, by its id.
-    parents: Vec<(String, String)>,
+    /// What each instance stood below at the last sync, its parent first, by
+    /// its id.
+    above: Vec<(String, Vec<String>)>,
     /// The names from the service to the folder that took them, and that of
     /// one of them.
     to: Vec<String>,
     first: String,
     /// The names to the parent that one had.
     was: Vec<String>,
+}
+
+impl Away {
+    /// Where each of `ids` goes back to in `store`: below what it stood in, or,
+    /// where that stands in it now, what was above that.
+    fn parents(&self, store: &mut SettingsBytecode, ids: &[String]) -> Vec<(&str, &str)> {
+        let mut parents = Vec::new();
+        for (id, above) in self.above.iter().filter(|(id, _)| ids.contains(id)) {
+            let own = row_of(store, id);
+            let holds = |place: &&String| {
+                let above = |row: &usize| store.instances[*row].parent_index;
+                std::iter::successors(row_of(store, place), above).any(|row| Some(row) == own)
+            };
+            let Some(parent) = above.iter().find(|place| !holds(place)) else {
+                continue;
+            };
+            if let (Some(own), Some(row)) = (own, row_of(store, parent)) {
+                store.instances[own].parent_index = Some(row);
+            }
+            parents.push((id.as_str(), parent.as_str()));
+        }
+        parents
+    }
 }
 
 /// The files' side of a merge, with such instances back in their service.
@@ -586,15 +610,16 @@ impl MovedAcross {
         let row = |document: &SettingsBytecode, id: &str| {
             row_of(document, id).context("A moved instance has a row")
         };
-        let parents = taken.iter().map(|id| {
-            let above = last.instances[row(last, id)?].parent_index;
-            let above = above.context("A service does not move")?;
-            Ok((id.clone(), last.instances[above].settings_id.clone()))
+        let above = taken.iter().map(|id| {
+            let above = |row: &usize| last.instances[*row].parent_index;
+            let above = std::iter::successors(above(&row(last, id)?), above);
+            let above = above.map(|row| last.instances[row].settings_id.clone());
+            Ok((id.clone(), above.collect::<Vec<_>>()))
         });
         let mut was = names_to(last, row(last, &taken[0])?);
         was.pop();
         self.away.push(Away {
-            parents: parents.collect::<Result<_>>()?,
+            above: above.collect::<Result<_>>()?,
             was,
             to: names_to(now, row(now, &parent)?),
             first: now.instances[row(now, &taken[0])?].name.clone(),
@@ -690,12 +715,13 @@ impl MovedAcross {
                 ops.extend([remove(service, folder), remove(service, mark.clone())]);
                 bench.change(&json!(ops))?;
             } else {
-                let mut last = bench.read(from)?;
-                if (away.parents.iter()).any(|(_, parent)| row_of(&last, parent).is_none()) {
+                let mut parents = away.parents(&mut bench.read(from)?, &held);
+                let last = bench.read(from)?;
+                if (parents.iter()).any(|(_, parent)| row_of(&last, parent).is_none()) {
                     let store = &bench.stores[from];
                     let other = other_store(sides, store)?;
                     let paths = source_paths_by_settings_index(&other, store)?;
-                    for (_, parent) in away.parents.iter().filter(|(id, _)| held.contains(id)) {
+                    for (_, parent) in &parents {
                         let Some(row) = row_of(&other, parent) else {
                             continue;
                         };
@@ -710,11 +736,12 @@ impl MovedAcross {
                             }
                         }
                     }
-                    last = bench.read(from)?;
+                    let mut now = bench.read(from)?;
+                    parents = away.parents(&mut now, &held);
+                    parents.retain(|(_, parent)| row_of(&now, parent).is_some());
                 }
-                let mut ops = (away.parents.iter())
-                    .filter(|(id, parent)| held.contains(id) && row_of(&last, parent).is_some())
-                    .map(|(id, parent)| to(from, id.clone(), parent.clone()))
+                let mut ops = (parents.into_iter())
+                    .map(|(id, parent)| to(from, id.to_string(), parent.to_string()))
                     .collect::<Vec<_>>();
                 ops.push(remove(from, folder));
                 bench.change(&json!(ops))?;
@@ -732,7 +759,7 @@ impl MovedAcross {
         }
         // The last first here too: it may have taken from what an earlier one holds.
         for away in self.away.iter().rev() {
-            let parent = &away.parents[0].1;
+            let parent = &away.above[0].1[0];
             let goes_back = row_of(&bench.read(&away.from)?, parent).is_some()
                 || row_of(&other_store(sides, &bench.stores[&away.from])?, parent).is_some();
             let back = format!("puts it back under {}", away.was.join("/"));
