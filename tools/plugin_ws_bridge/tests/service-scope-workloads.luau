@@ -355,6 +355,9 @@ for _, inGame in { true, false } do
 	applyProperty(holder, "Value", { _type = "Ref", pathSegments = { "Workspace", "Unsent" } }, {}, {}, stats)
 	assert(holder.held == (if inGame then old else nil) and stats.protectedWrites[1].stays == (inGame or nil),
 		"a reference keeps its old target while Studio has that and lacks the new one")
+	stats.protectedWrites = {}
+	applyProperty(holder, "Value", { _type = "Ref", pathSegments = { "Workspace", "Unsent" }, lost = true }, {}, {}, stats)
+	assert(holder.held == nil and #stats.protectedWrites == 0, "a reference to what the files lack too is emptied")
 end
 local moved = { GetFullName = function() return "StarterGui.Overlay" end }
 local reparented, reparentError = pcall(applyProperty, moved, "Parent", { _type = "Ref", pathSegments = { "CoreGui" } }, {}, {}, { noops = 0 })
