@@ -8775,7 +8775,8 @@ pub(crate) fn record_start_command(args: RecordStartArgs) -> Result<()> {
     print_json_output(&result, false)
 }
 
-pub(crate) fn record_end_command(args: RecordEndArgs) -> Result<()> {
+pub(crate) fn record_end_command(mut args: RecordEndArgs) -> Result<()> {
+    let kept = recording_review::film_path(&mut args.review, args.no_review)?;
     let mut result = try_daemon_control_request(
         op::RECORD_END,
         json!({
@@ -8783,11 +8784,13 @@ pub(crate) fn record_end_command(args: RecordEndArgs) -> Result<()> {
         }),
     )?
     .context("No Renium recording is active")?;
+    let put = kept.map(|kept| recording_review::put_film(&mut result, &kept));
     if result["video"] != false {
         let review = (!args.no_review).then_some(&args.review);
         recording_review::attach_review(&mut result, review);
     }
-    print_tables(&result)
+    print_tables(&result)?;
+    put.unwrap_or(Ok(()))
 }
 
 pub(crate) fn list_clients_command(args: ListClientsArgs) -> Result<()> {

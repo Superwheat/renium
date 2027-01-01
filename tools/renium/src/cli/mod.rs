@@ -4173,7 +4173,7 @@ pub(super) struct RecordEndArgs {
     #[arg(
         help = "Skip the review image",
         long,
-        conflicts_with = "ReviewSelection"
+        conflicts_with_all = ["page", "frame", "frames", "at_ms", "at_game", "jumps", "crop"]
     )]
     pub(super) no_review: bool,
     #[command(flatten)]
@@ -4215,7 +4215,11 @@ pub(super) struct ReviewSelection {
         help = "Show only this part, as large as fits: in pixels of the film, or as shares of it (0.25,0,0.5,1)"
     )]
     pub(super) crop: Option<String>,
-    #[arg(help = "PNG path to write; only to keep the image", short, long)]
+    #[arg(
+        help = "PNG path to write; only to keep the image. With re a .mp4 path puts the film there",
+        short,
+        long
+    )]
     pub(super) output: Option<PathBuf>,
 }
 

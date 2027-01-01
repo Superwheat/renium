@@ -947,6 +947,45 @@ fn samples_follow_variable_frame_times() {
     assert_eq!(at, [1, 2, 2, 3]);
 }
 
+/// Where `re -o` wants the film itself, and not a picture of it.
+pub(super) fn film_path(
+    selection: &mut ReviewSelection,
+    no_review: bool,
+) -> Result<Option<PathBuf>> {
+    let ends_with = |end: &str| {
+        let output = selection.output.as_ref().and_then(|path| path.extension());
+        output.is_some_and(|found| found.eq_ignore_ascii_case(end))
+    };
+    if ends_with("mp4") {
+        return Ok(selection.output.take().map(super::absolute_from_cwd));
+    }
+    ensure!(
+        selection.output.is_none() || ends_with("png") && !no_review,
+        "The recording goes on: `rbx re -o film.mp4` ends it and puts the film there, `rbx re -o sheet.png` the picture of it"
+    );
+    Ok(None)
+}
+
+/// Puts the film that just ended at `to`.
+pub(super) fn put_film(recording: &mut Value, to: &Path) -> Result<()> {
+    let from = (recording["path"].as_str().map(PathBuf::from))
+        .with_context(|| format!("This recording has no film to put at {}", to.display()))?;
+    let is_there = (fs::canonicalize(&from).ok())
+        .zip(fs::canonicalize(to).ok())
+        .is_some_and(|(from, to)| from == to);
+    if !is_there {
+        to.parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| fs::copy(&from, to))
+            .with_context(|| {
+                let (from, to) = (from.display(), to.display());
+                format!("The film is at {from} and could not be put at {to}")
+            })?;
+        recording["path"] = json!(to);
+    }
+    Ok(())
+}
+
 /// Tells of what was just recorded, with a picture of it unless there is none
 /// asked for.
 pub(super) fn attach_review(recording: &mut Value, selection: Option<&ReviewSelection>) {
