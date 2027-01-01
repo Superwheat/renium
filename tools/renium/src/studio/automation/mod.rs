@@ -10766,6 +10766,38 @@ mod compact_result_tests {
     use super::*;
 
     #[test]
+    fn a_run_is_told_how_to_spend_less_and_which_line_failed() {
+        let mut advice = TokenAdvice::default();
+        let line = "workspace:FindFirstChild(name).Position += Vector3.new(1, speed, 3)\n";
+        let chunk = |speed: u32| {
+            format!("local name, speed = 'Crate{speed}', {speed} -- {speed}\n") + &line.repeat(4)
+        };
+        let told = (1..=12).map(|speed| advice.resent(&chunk(speed)).unwrap_or_default());
+        assert_eq!(
+            told.collect::<Vec<_>>(),
+            [0, 0, 3, 0, 0, 6, 0, 0, 0, 0, 0, 12]
+        );
+        assert!((0..9).all(|_| advice.resent("return 1").is_none()));
+
+        let values = json!({ "results": [1.23456789, r#"{"a":1.2345678,"b":2.3456789,"c":3.4567891,"d":4.5678912}"#] });
+        let text = json!({
+            "results": ["1.2345678 2.3456789 3.4567891"],
+            "output": [{ "message": "4.5678912" }],
+        });
+        assert!((0..4).all(|_| !advice.long_floats(&values)));
+        assert_eq!(
+            [(); 4].map(|()| advice.long_floats(&text)),
+            [false, true, false, true]
+        );
+
+        let error = "__ReniumServerRunner_12:2: attempt to index nil with 'Name'\nstack";
+        let mut failed = json!({ "error": error });
+        quote_own_line(&mut failed, "local part = nil\n  print(part.Name)\n");
+        let told = error.replace("\nstack", "\n  2 | print(part.Name)\nstack");
+        assert_eq!(failed["error"], told);
+    }
+
+    #[test]
     fn a_push_that_was_not_applied_keeps_play_from_starting() {
         let held = json!({ "ok": false, "heldForReview": true, "review": [] });
         let refusal = play_push_refusal(&held).unwrap();
