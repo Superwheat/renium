@@ -8058,7 +8058,13 @@ pub(crate) fn apply_editor_property_with_warm_bridge(
         return Ok(summary);
     }
     let verify_sources = !changes.source_changes.is_empty();
-    push_editor_changes_with_collected(
+    let unreadable = (changes.property_changes.first())
+        .filter(|change| {
+            let fields = super::native_roots::capture_properties(&change.class_name);
+            (change.properties.keys()).any(|name| fields.contains(&name.as_str()))
+        })
+        .cloned();
+    let summary = push_editor_changes_with_collected(
         PushEditorChangesArgs {
             no_review: args.no_review,
             yes: args.yes || global_yes(),
@@ -8076,7 +8082,25 @@ pub(crate) fn apply_editor_property_with_warm_bridge(
             guard: None,
             finalize_settings: None,
         },
-    )
+    )?;
+    if let Some(change) = unreadable
+        && direct_editor_summary_changed(&summary)
+    {
+        note_unreadable_property(bridge, &change)?;
+    }
+    Ok(summary)
+}
+
+/// Studio signals no change of a property that plugins cannot read, so the
+/// plugin learns of it here and the next pull reads it.
+fn note_unreadable_property(bridge: &BridgeServer, change: &EditorPropertyChange) -> Result<()> {
+    let noted = bridge.call_for_target(
+        "sampleStudioProperty",
+        json!({ "pathSegments": change.path_segments, "pathOrdinals": change.path_ordinals,
+            "className": change.class_name, "property": change.properties.keys().next(), "closed": true }),
+        BridgeTarget::Edit,
+    )?;
+    crate::app::output::ensure_plugin_api_ok(&noted)
 }
 
 fn resolve_editor_property_source_file(args: &mut ApplyEditorPropertyArgs) -> Result<()> {
@@ -8155,15 +8179,7 @@ fn apply_direct_saved_field(
     summary.insert("ok".to_string(), Value::Bool(true));
     summary.insert("propertyUpdated".to_string(), json!(u64::from(written)));
     if written {
-        let noted = bridge.call_for_runtime_with_timeout(
-            "sampleStudioProperty",
-            json!({ "pathSegments": change.path_segments, "pathOrdinals": change.path_ordinals,
-                "className": change.class_name, "property": name, "closed": true }),
-            BridgeTarget::Edit,
-            &runtime,
-            Some(Duration::from_secs(2)),
-        )?;
-        crate::app::output::ensure_plugin_api_ok(&noted)?;
+        note_unreadable_property(bridge, change)?;
         summary.insert("savedFieldsApplied".to_string(), json!(1));
     }
     Ok(Some(summary))
