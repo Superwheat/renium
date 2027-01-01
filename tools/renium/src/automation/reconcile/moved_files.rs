@@ -2504,16 +2504,24 @@ impl Stores<'_> {
     }
 
     /// Removes the scripts that hold nothing but such as `rbx rm` does: what
-    /// refers to one refers to nothing then, or to where it is `standing`.
+    /// refers to one refers to nothing then, or to where it is `standing`. One
+    /// whose folder has a new file stays for that.
     fn remove_with_references(
         &mut self,
         gone: &BTreeMap<String, (Vec<&NewFile>, Vec<String>)>,
         standing: &HashMap<String, PathBuf>,
     ) -> Result<()> {
         let mut ops = Vec::new();
-        for (service, (_, gone)) in gone {
+        for (service, (files, gone)) in gone {
             let store = self.store(service)?;
-            let rows = gone.iter().map(|id| store.rows[id]).collect::<HashSet<_>>();
+            let mut rows = gone.iter().map(|id| store.rows[id]).collect::<HashSet<_>>();
+            for file in files.iter().filter(|_| !gone.is_empty()) {
+                for end in 2..file.at.len() {
+                    if let Some(row) = store.at(&file.at[..end]) {
+                        rows.remove(&row);
+                    }
+                }
+            }
             let goes = |row: usize| rows.contains(&row) && store.holds_only(row, &rows, false);
             let tops = gone.iter().filter(|id| {
                 let row = store.rows[*id];

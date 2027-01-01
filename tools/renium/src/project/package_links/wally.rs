@@ -1801,6 +1801,31 @@ mod tests {
         assert_eq!(changes.told(true)["added"], json!(["c/two 2.0.0"]));
     }
 
+    /// Wally fails while another install holds the index all projects share.
+    #[cfg(unix)]
+    #[test]
+    fn an_install_waits_for_another_one_that_holds_the_index() {
+        let root = temp_dir("wally-index");
+        let run = |fails: &str| {
+            let text = format!(
+                "echo x >> runs\n[ $(wc -l < runs) -gt 2 ] || {{ echo '{fails}' >&2; exit 1; }}\n"
+            );
+            // `sh install` runs this in the place of `wally install`.
+            fs::write(root.join("install"), text).unwrap();
+            let _ = fs::remove_file(root.join("runs"));
+            let told = install_packages("sh", &root);
+            let runs = fs::read_to_string(root.join("runs")).unwrap();
+            (told.map(drop), runs.lines().count())
+        };
+        let (told, runs) = run("the package index is locked; class=Os (2); code=Locked (-14)");
+        told.unwrap();
+        assert_eq!(runs, 3);
+        let (told, runs) = run("no such package");
+        let told = told.unwrap_err().to_string();
+        assert!(told.contains("no such package"), "{told}");
+        assert_eq!(runs, 1);
+    }
+
     #[test]
     fn an_update_frees_the_packages_named_or_all() {
         let root = temp_dir("wally-update");

@@ -2683,6 +2683,7 @@ pub(crate) fn push_project(
     if guard.is_none() && !push_args.replace_studio {
         refuse_unmapped(bridge, (root, &state), services)?;
     }
+    let mapped = config::mapped_places(root)?;
     let unkept = unkept::before_push(context, bridge, (&key, services))?;
     let mut push = |services: &[String], push_args| {
         push_compared_project(
@@ -2705,7 +2706,7 @@ pub(crate) fn push_project(
     let mut summary = pushed?;
     if summary.get("ok") != Some(&Value::Bool(false)) && !push_applied_nothing(&summary) {
         learned.keep_synced(context, bridge)?;
-        remember_mapped(root, &state, services)?;
+        remember_mapped((root, mapped), &state, services)?;
     }
     if let Some(unkept) = unkept {
         unkept::after_push(unkept, services, &mut summary)?;

@@ -296,7 +296,7 @@ impl Tree {
         };
         let service_dir = Path::new("src").join(service);
         entries.insert(service_dir.clone(), SnapshotEntry::Directory);
-        let paths = build_editor_source_paths_by_index(&document, service, &service_dir);
+        let paths = named_source_paths_by_index(&document, service, &service_dir);
         for (id, path) in order.iter().zip(paths) {
             let Some(path) = path else { continue };
             for ancestor in path.ancestors().skip(1) {

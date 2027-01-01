@@ -1125,7 +1125,7 @@ fn scripts_of_other_names(
         .collect::<ahash::AHashSet<_>>();
     let is_file = |path: &Path| there.contains(path);
     let by_name =
-        crate::editor::paths::source_paths_among(document, service, folder, &rows, &is_file);
+        crate::editor::paths::source_paths_among(document, service, folder, &rows, &is_file, false);
     let has_another_context = |row: usize, file: &Path| {
         let held = document.instances[row].properties.get("RunContext");
         held.and_then(run_context_name).is_some_and(|held| {
@@ -2501,8 +2501,14 @@ fn script_path_in_stage(
     let row = find_document_target(document, target)?;
     let folder = stage.join(service);
     let is_file = |path: &Path| lent::stands(path);
-    let paths =
-        crate::editor::paths::source_paths_among(document, service, &folder, &[row], &is_file);
+    let paths = crate::editor::paths::source_paths_among(
+        document,
+        service,
+        &folder,
+        &[row],
+        &is_file,
+        false,
+    );
     let path = paths.into_iter().next().flatten();
     path.with_context(|| format!("{} has no file", names_of(target).join(".")))
 }
@@ -2884,6 +2890,7 @@ fn import_model_at_target(stage: &Path, target: &[String], model: &Path) -> Resu
         &service_dir,
         &of_scripts,
         &is_file,
+        false,
     );
     let mut made = HashSet::new();
     for ((index, bytes), source_path) in scripts.into_iter().zip(source_paths) {
@@ -3656,6 +3663,12 @@ fn stage_nested_project(
                 nested.project.root.tags.as_deref(),
             )?;
         }
+        // The tree says more of what a mapped file makes, which is there first.
+        for mount in &nested.project.mounts {
+            let mut mounted = mount.clone();
+            mounted.target = mount.target.with_prefix(target);
+            stage_mount(nested, stage, &mounted)?;
+        }
         for (name, node) in &nested.project.tree {
             let mut child_target = target.to_vec();
             child_target.push(name.clone());
@@ -3668,11 +3681,6 @@ fn stage_nested_project(
                 continue;
             }
             stage_tree_node(nested, stage, &child_target, node)?;
-        }
-        for mount in &nested.project.mounts {
-            let mut mounted = mount.clone();
-            mounted.target = mount.target.with_prefix(target);
-            stage_mount(nested, stage, &mounted)?;
         }
         for adapter in &nested.project.adapters {
             if adapter.direction == AdapterDirection::FromProject {

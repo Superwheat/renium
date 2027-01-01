@@ -389,6 +389,30 @@ def break_and_remove_targets(ctx: Context):
     ctx.expect_in("No link is called nope", unknown.error, "unknown link id")
 
 
+def moved_target(ctx: Context):
+    """SYNC-522: lkm names a target by its new path, `lk` writes the mirror there and takes the old one away, and a path
+    that is no target or belongs to another link changes nothing."""
+    _mirror_link(ctx)
+    old, new = '["ReplicatedStorage","Logger"]', '["ReplicatedStorage","Shared","Log"]'
+    moved = ctx.rbx("lkm", "--old-path", old, "--new-path", new, timeout=60)
+    ctx.expect(moved.get("links") == ["logger"], f"lkm: {moved.json}")
+    ctx.expect([target["path"] for target in _manifest(ctx)["links"][0]["targets"]] == [[RS, "Shared", "Log"]], f"manifest: {_manifest(ctx)}")
+    ctx.write("links/Logger.luau", 'return "v2"\n')
+    ctx.rbx("lk", timeout=60)
+    ctx.expect(ctx.read("src/ReplicatedStorage/Shared/Log.luau") == 'return "v2"\n', "the mirror at its new place")
+    ctx.expect(not (ctx.root / LOGGER_MIRROR).exists(), "the mirror left its old place")
+    again = ctx.rbx("lk", timeout=60)
+    ctx.expect(not again.get("changedFiles"), f"nothing is left: {again.json}")
+    gone = ctx.rbx("lkm", "--old-path", old, "--new-path", '["ReplicatedStorage","Else"]', ok=False, timeout=60)
+    ctx.expect_in("Logger is not a renium-link target; nothing to move.", gone.error, "a path that is no target")
+    ctx.write("links/Other.luau", "return 1\n")
+    ctx.rbx("lka", "--id", "other", "--source", "links/Other.luau", "--service", RS, "--path", '["ReplicatedStorage","Other"]', timeout=60)
+    held = ctx.read("renium-link.json")
+    taken = ctx.rbx("lkm", "--old-path", new, "--new-path", '["ReplicatedStorage","Other"]', ok=False, timeout=60)
+    ctx.expect_in("is already a renium-link target owned by link other", taken.error, "another link's target")
+    ctx.expect(ctx.read("renium-link.json") == held, "a refused move changes nothing")
+
+
 def git_source_offline(ctx: Context):
     """LINK-026/027: a git link from a local repository resolves to the commit sha without network; offline
     before the first fetch warns, and --strict turns the warning into a failure."""
@@ -1084,6 +1108,7 @@ SCENARIOS = [
     Scenario("LINK-021", "force one target", "small", force_target_recreates_one_target, needs_studio=False),
     Scenario("LINK-022", "unowned file under a target", "small", unowned_file_under_a_target, needs_studio=False),
     Scenario("LINK-023", "break and remove targets", "small", break_and_remove_targets, needs_studio=False),
+    Scenario("SYNC-522", "a link target moves", "small", moved_target, needs_studio=False),
     Scenario("LINK-026", "git source offline", "small", git_source_offline, needs_studio=False),
     Scenario("LINK-028", "wally link source", "small", wally_link_source, needs_studio=False),
     Scenario("LINK-029", "lk under Live Sync", "small", apply_under_live_sync),

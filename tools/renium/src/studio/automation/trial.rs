@@ -308,6 +308,20 @@ impl Project {
         for asked in with {
             self.take(asked, cwd, &mut tried)?;
         }
+        // A script that moves into a folder of its own, or out of it, leaves
+        // the file it had.
+        let is_new = |file: &str| !self.scripts.files.contains_key(&file.to_lowercase());
+        let new = (tried.iter()).filter(|(file, from)| from.is_some() && is_new(file));
+        let new = new
+            .map(|(file, _)| without_form(file))
+            .collect::<HashSet<_>>();
+        if !new.is_empty() {
+            for (file, _) in self.scripts.files.values() {
+                if new.contains(&without_form(file)) {
+                    tried.entry(file.clone()).or_insert(None);
+                }
+            }
+        }
         let (mut scripts, mut same) = (Vec::new(), 0);
         let (mut changed, mut added, mut gone) = (vec![], vec![], vec![]);
         for (file, from) in tried {
@@ -350,10 +364,13 @@ impl Project {
         let known = self.scripts.files.contains_key(&file.to_lowercase());
         let run_context = self.kind(file).and_then(|(_, _, context)| context);
         let run_context = run_context.filter(|_| !known);
+        let name = file.rsplit('/').next().unwrap_or_default();
+        let holds = name.to_lowercase().starts_with("init.");
         let swaps = self.places(file).into_iter().map(|placed| Swap {
             path: placed.path,
             class: placed.class,
             run_context: run_context.map(str::to_string),
+            holds,
             length: change.project.as_ref().map(String::len),
             source: change.tried.clone(),
             patches: match change.tried {
@@ -372,6 +389,21 @@ pub(super) fn with_cause(error: anyhow::Error, tried: &Result<()>) -> anyhow::Er
             format!("The scripts to try did not get into the test: {cause:#}"),
         ),
         _ => error,
+    }
+}
+
+/// A script's file without what says whether it has a folder of its own:
+/// `Shop/init.server.luau` and `Shop.server.luau` are one.
+pub(crate) fn without_form(file: &str) -> String {
+    let file = file.to_lowercase();
+    let file = file
+        .strip_suffix(".luau")
+        .or(file.strip_suffix(".lua"))
+        .unwrap_or(&file);
+    match file.rsplit_once('/') {
+        Some((folder, "init")) => folder.to_string(),
+        Some((folder, name)) if name.starts_with("init.") => format!("{folder}{}", &name[4..]),
+        _ => file.to_string(),
     }
 }
 
@@ -492,13 +524,29 @@ impl Trial {
             said.push(trial.fix_random(seed, &project, &mut changes)?);
         }
         trial.said = said.join("; ");
+        let goes = |change: &Change| change.tried.is_none() && change.patches.is_empty();
+        let gone = (changes.iter())
+            .filter(|(_, change)| goes(change))
+            .map(|(file, _)| (without_form(file), file.clone()))
+            .collect::<HashMap<_, _>>();
+        let moved = (changes.iter())
+            .filter(|(_, change)| change.project.is_none())
+            .filter_map(|(file, _)| Some((gone.get(&without_form(file))?.clone(), file.clone())))
+            .collect::<Vec<_>>();
+        for (old, new) in moved {
+            let before = changes.remove(&old).and_then(|change| change.project);
+            changes.entry(new).or_default().project = before;
+        }
         let swaps = changes.iter();
         trial.swaps = swaps
             .flat_map(|(file, change)| project.swaps(file, change))
             .collect();
-        // What goes takes its children with it, so those go first.
-        let depth = |swap: &Swap| swap.goes().then_some(std::cmp::Reverse(swap.path.len()));
-        trial.swaps.sort_by_key(depth);
+        // What comes needs what it stands in first; what goes takes its
+        // children with it, so those go first.
+        trial.swaps.sort_by_key(|swap| {
+            let depth = swap.path.len() as isize;
+            (swap.goes(), if swap.goes() { -depth } else { depth })
+        });
         Ok(Some(trial))
     }
 
@@ -651,10 +699,10 @@ mod tests {
         assert_eq!(
             told(&trial),
             [
-                "ModuleScript ReplicatedStorage.Shop.Price 9: return 6",
-                "ModuleScript ReplicatedStorage.Shop.Tax.Rate new: return 7",
                 "Script ServerScriptService.Main 9: print(2)",
                 "Script ServerScriptService.New new: print(3)",
+                "ModuleScript ReplicatedStorage.Shop.Price 9: return 6",
+                "ModuleScript ReplicatedStorage.Shop.Tax.Rate new: return 7",
             ]
         );
         assert_eq!(
@@ -697,6 +745,41 @@ mod tests {
                 "ModuleScript ReplicatedStorage.Shop 21: out",
                 "Script ServerScriptService.Round 7: out",
             ]
+        );
+    }
+
+    #[test]
+    fn a_new_module_comes_before_the_scripts_it_holds() {
+        let root = project();
+        let files = [
+            ("try/ReplicatedStorage/Kits/Packed.luau", "return 2\n"),
+            ("try/ReplicatedStorage/Kits/init.luau", "return 1\n"),
+            ("try/ReplicatedStorage/Kits/Art/Hat.luau", "return 4\n"),
+            ("try/ReplicatedStorage/Kits/Art/init.luau", "return 3\n"),
+            (
+                "try/ServerScriptService/Main/init.server.luau",
+                "print(9)\n",
+            ),
+            ("try/ServerScriptService/Main/Part.luau", "return 5\n"),
+        ];
+        write(&root, &files);
+        let trial = start(&root, &["try"], None).unwrap();
+        assert_eq!(
+            told(&trial),
+            [
+                "ModuleScript ReplicatedStorage.Kits new: return 1",
+                // The project has it as a file without a folder.
+                "Script ServerScriptService.Main 9: print(9)",
+                "ModuleScript ReplicatedStorage.Kits.Art new: return 3",
+                "ModuleScript ReplicatedStorage.Kits.Packed new: return 2",
+                "ModuleScript ServerScriptService.Main.Part new: return 5",
+                "ModuleScript ReplicatedStorage.Kits.Art.Hat new: return 4",
+            ]
+        );
+        let holds = trial.swaps.iter().map(|swap| swap.holds);
+        assert_eq!(
+            holds.collect::<Vec<_>>(),
+            [true, true, true, false, false, false]
         );
     }
 

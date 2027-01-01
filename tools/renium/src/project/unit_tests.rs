@@ -1,13 +1,13 @@
 //! `rbx test --offline`: the project's test scripts, run by rbx itself.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use mlua::{Lua, MultiValue, Table, Value};
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::{InstanceBuilder, Ustr, WeakDom};
@@ -15,12 +15,14 @@ use rbx_reflection::ReflectionDatabase;
 use regex::Regex;
 use serde_json::json;
 
+use super::config::LoadedProject;
 use super::sourcemap::{SourcemapNode, build_project_sourcemap_with_loaded};
 use super::{config, unit_data, unit_engine, unit_kinds, unit_world};
 use crate::app::output::{ReportedFailure, print_json_output, prints_text};
 use crate::cli::syntax::is_luau_source;
 use crate::rbx::encode::{rbx_property_descriptor, rbx_serialized_property_name_for_logical};
 use crate::roblox::classes::newer_list;
+use crate::studio::automation::trial::{self, Changed};
 use crate::studio::automation::{nil_at, save_long_text, shown_luau_text};
 use crate::system::files::{canonical_path, path_key};
 
@@ -125,6 +127,103 @@ impl Place {
         self.row(made)
     }
 
+    /// Has the scripts `changed` in place of the project's.
+    fn take(&mut self, changed: &[Changed]) -> Result<()> {
+        let mut left = HashMap::new();
+        for script in changed.iter().filter(|script| script.now.is_none()) {
+            let key = path_key(&self.root.join(&script.file));
+            let row = self.scripts.remove(&key);
+            let referents = self.of_file(&script.file);
+            for referent in &referents {
+                self.files.remove(referent);
+            }
+            left.insert(trial::without_form(&script.file), (row, referents));
+        }
+        let mut coming = (changed.iter())
+            .filter_map(|script| Some((script, script.now.as_ref()?)))
+            .collect::<Vec<_>>();
+        // What a script stands in is there before it.
+        coming.sort_by_key(|(script, _)| script.places.first().map(|(path, _)| path.len()));
+        for (script, text) in coming {
+            let mut referents = self.of_file(&script.file);
+            if script.before.is_none() {
+                referents = match left.remove(&trial::without_form(&script.file)) {
+                    Some((_, referents)) => referents,
+                    None => (script.places.iter())
+                        .map(|(path, class)| self.arrive(path, class, is_init(&script.file)))
+                        .collect::<Result<_>>()?,
+                };
+            }
+            for referent in &referents {
+                let instance = self.dom.get_by_ref_mut(*referent);
+                let instance = instance.context("a script of the project is gone")?;
+                (instance.properties).insert(Ustr::from("Source"), Variant::String(text.clone()));
+                self.files.insert(*referent, script.file.clone());
+            }
+            if let Some(row) = referents.first().and_then(|first| self.row(*first)) {
+                let key = path_key(&self.root.join(&script.file));
+                self.scripts.insert(key, row);
+            }
+        }
+        for referent in left.into_values().flat_map(|(_, referents)| referents) {
+            let Some(instance) = self.dom.get_by_ref_mut(referent) else {
+                continue;
+            };
+            if instance.children().is_empty() {
+                self.dom.destroy(referent);
+            } else {
+                instance.class = Ustr::from("Folder");
+                instance.properties.remove(&Ustr::from("Source"));
+            }
+        }
+        Ok(())
+    }
+
+    fn of_file(&self, file: &str) -> Vec<Ref> {
+        let files = self.files.iter().filter(|(_, known)| *known == file);
+        files.map(|(referent, _)| *referent).collect()
+    }
+
+    /// A new script at `path`, in the folders it needs. One that `holds` what
+    /// lies in its folder takes the place of that.
+    fn arrive(&mut self, path: &[String], class: &str, holds: bool) -> Result<Ref> {
+        let [service, folders @ .., name] = path else {
+            bail!("a new script has no place");
+        };
+        let database = rbx_reflection_database::get()?;
+        let row = self.service(service, database);
+        let mut under = self.refs[row.with_context(|| format!("There is no {service}"))? - 1];
+        for folder in folders {
+            under = match self.child(under, |child| child.name == *folder) {
+                Some(child) => child,
+                None => self.make("Folder", folder, under),
+            };
+        }
+        let folder = self.child(under, |child| {
+            child.name == *name && child.class == "Folder"
+        });
+        Ok(match folder.filter(|_| holds) {
+            Some(folder) => {
+                let instance = self.dom.get_by_ref_mut(folder);
+                instance.context("a folder of the project is gone")?.class = Ustr::from(class);
+                folder
+            }
+            None => self.make(class, name, under),
+        })
+    }
+
+    fn child(&self, of: Ref, is: impl Fn(&rbx_dom_weak::Instance) -> bool) -> Option<Ref> {
+        let mut children = self.dom.get_by_ref(of)?.children().iter().copied();
+        children.find(|child| self.dom.get_by_ref(*child).is_some_and(&is))
+    }
+
+    fn make(&mut self, class: &str, name: &str, under: Ref) -> Ref {
+        let made = InstanceBuilder::new(class).with_name(name);
+        let made = self.dom.insert(under, made);
+        self.add(made);
+        made
+    }
+
     /// The script file `target` leads to from beside the file `from`.
     fn beside(&self, from: &str, target: &str) -> Option<usize> {
         let folder = self.root.join(from);
@@ -134,9 +233,31 @@ impl Place {
             file.push(format!(".{extension}"));
             [PathBuf::from(file), named.join(format!("init.{extension}"))]
         });
-        let tried = tried.filter_map(|file| canonical_path(&file).ok());
+        // A script that is only tried has no file there.
+        let tried = tried.map(|file| canonical_path(&file).unwrap_or_else(|_| straight(&file)));
         (tried.map(|file| path_key(&file))).find_map(|key| self.scripts.get(&key).copied())
     }
+}
+
+fn is_init(file: &str) -> bool {
+    let name = file.rsplit('/').next().unwrap_or_default();
+    name.to_lowercase().starts_with("init.")
+}
+
+/// A path without its `.` and `..`.
+fn straight(path: &Path) -> PathBuf {
+    path.components()
+        .fold(PathBuf::new(), |mut made, part| match part {
+            Component::CurDir => made,
+            Component::ParentDir => {
+                made.pop();
+                made
+            }
+            part => {
+                made.push(part);
+                made
+            }
+        })
 }
 
 type Compiled = std::thread::JoinHandle<mlua::Result<Vec<u8>>>;
@@ -625,17 +746,16 @@ fn print_lines(result: &mut serde_json::Value) {
 }
 
 /// A failure with the expression that was nil where it happened.
-fn with_the_nil(error: &str, root: &Path, given: Option<&str>) -> String {
+fn with_the_nil(error: &str, source: impl Fn(&str) -> Option<String>) -> String {
     static PLACE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^([^\n]+?):(\d+): attempt to [^\n;]*").expect("valid pattern of an error")
     });
     let nil = PLACE.captures(error).and_then(|place| {
         let end = place.get(0)?.end();
-        let source = match (&place[1], given) {
-            ("stdin", Some(given)) => given.to_string(),
-            (file, _) => std::fs::read_to_string(root.join(file)).ok()?,
-        };
-        Some((end, nil_at(&source, &error[..end], place[2].parse().ok()?)?))
+        Some((
+            end,
+            nil_at(&source(&place[1])?, &error[..end], place[2].parse().ok()?)?,
+        ))
     });
     let Some((end, nil)) = nil else {
         return error.to_string();
@@ -654,35 +774,139 @@ fn is_measuring(source: &[u8]) -> bool {
     source.windows(5).any(|part| part == b"took(")
 }
 
-pub(crate) fn run(asked: &[PathBuf], project: Option<&Path>) -> Result<()> {
-    let own = ["tests", "instances", "services"].map(compiled);
-    let (loaded, _taken) = config::load_project_or_files(project)?;
-    let folder = loaded.root;
-    let root = canonical_path(&folder)?;
-    let mut files = Vec::new();
-    let mut given = None;
-    for path in asked {
-        if path == Path::new("-") {
-            given = Some(crate::app::context::read_stdin_to_string()?);
-            continue;
+/// What a run is asked for: the files to run, and the scripts it has in place
+/// of the project's.
+struct Asked {
+    root: PathBuf,
+    files: Vec<PathBuf>,
+    reads_stdin: bool,
+    changed: Vec<Changed>,
+    said: String,
+    /// The folders tried, whose files are those of the project they stand for.
+    folders: Vec<PathBuf>,
+    source: PathBuf,
+}
+
+impl Asked {
+    fn of(asked: &[PathBuf], with: &[String], loaded: &LoadedProject) -> Result<Self> {
+        let root = canonical_path(&loaded.root)?;
+        let here = std::env::current_dir()?;
+        let (changed, said) = match with.is_empty() {
+            true => Default::default(),
+            false => trial::changed_by(with, loaded, &here)?,
+        };
+        let folders = with.iter().map(|with| here.join(with));
+        let folders = folders.filter(|with| with.is_dir());
+        let mut run = Self {
+            folders: (folders.map(|folder| canonical_path(&folder))).collect::<Result<_, _>>()?,
+            source: root.join(&loaded.project.source_root),
+            root,
+            files: Vec::new(),
+            reads_stdin: false,
+            changed,
+            said,
+        };
+        let mut files = Vec::new();
+        for path in asked {
+            if path == Path::new("-") {
+                run.reads_stdin = true;
+                continue;
+            }
+            let full = [std::path::absolute(path)?, run.root.join(path)];
+            let found = full.iter().find(|path| path.exists() || run.brings(path));
+            let found = found.with_context(|| format!("There is no {}", path.display()))?;
+            ensure!(
+                !run.takes_out(found),
+                "{} is not there with these --with",
+                path.display()
+            );
+            match found.is_dir() {
+                true => files.extend(run.tests_under(found)),
+                false => files.push(run.meant(found)),
+            }
         }
-        let full = [std::path::absolute(path)?, root.join(path)];
-        let found = full.iter().find(|path| path.exists());
-        let found = found.with_context(|| format!("There is no {}", path.display()))?;
-        match found.is_dir() {
-            true => files.extend(tests_under(found)),
-            false => files.push(found.clone()),
+        if asked.is_empty() {
+            files = run.tests_under(&run.root);
         }
-    }
-    if asked.is_empty() {
-        files = tests_under(&root);
-    }
-    if files.is_empty() && given.is_none() {
-        bail!(
+        ensure!(
+            !files.is_empty() || run.reads_stdin,
             "No tests here: write NAME.spec.luau beside the module it tests, with describe, it and expect, or name any script, in `src` or not (`rbx test --offline tests/Shop.luau`)"
         );
+        let mut seen = HashSet::new();
+        files.retain(|file| seen.insert(path_key(file)));
+        run.files = files;
+        Ok(run)
     }
-    let place = Place::read(&root)?;
+
+    fn changes(&self, file: &Path, is: impl Fn(&Changed) -> bool) -> bool {
+        let mut changed = self.changed.iter().filter(|script| is(script));
+        changed.any(|script| self.root.join(&script.file) == file)
+    }
+
+    fn brings(&self, file: &Path) -> bool {
+        self.changes(file, |script| script.now.is_some())
+    }
+
+    fn takes_out(&self, file: &Path) -> bool {
+        self.changes(file, |script| script.now.is_none())
+    }
+
+    /// The project's file that `file` is tried in place of, or `file`.
+    fn meant(&self, file: &Path) -> PathBuf {
+        let file = canonical_path(file).unwrap_or_else(|_| file.to_path_buf());
+        let from = |script: &&Changed| {
+            let from = script.from.as_deref().map(canonical_path);
+            from.is_some_and(|from| from.is_ok_and(|from| from == file))
+        };
+        if let Some(script) = self.changed.iter().find(from) {
+            return self.root.join(&script.file);
+        }
+        let mut below = self
+            .folders
+            .iter()
+            .filter_map(|it| file.strip_prefix(it).ok());
+        let stands = below.find_map(|below| {
+            let both = [self.root.join(below), self.source.join(below)];
+            both.into_iter().find(|file| file.is_file())
+        });
+        stands.unwrap_or(file)
+    }
+
+    /// The tests in a folder, as they are with the scripts tried.
+    fn tests_under(&self, folder: &Path) -> Vec<PathBuf> {
+        let folder = canonical_path(folder).unwrap_or_else(|_| folder.to_path_buf());
+        let tried = |file: &Path| {
+            (self.folders.iter()).any(|it| !folder.starts_with(it) && file.starts_with(it))
+        };
+        let standing = tests_under(&folder).into_iter().filter(|file| !tried(file));
+        let mut files = standing
+            .map(|file| self.meant(&file))
+            .filter(|file| !self.takes_out(file))
+            .collect::<Vec<_>>();
+        let new = self.changed.iter().filter(|script| script.now.is_some());
+        let new = new.map(|script| self.root.join(&script.file));
+        files.extend(new.filter(|file| file.starts_with(&folder) && is_test(file)));
+        files
+    }
+}
+
+/// Whether `run` has what it is asked for.
+pub(crate) fn check(asked: &[PathBuf], with: &[String], loaded: &LoadedProject) -> Result<()> {
+    Asked::of(asked, with, loaded).map(drop)
+}
+
+pub(crate) fn run(asked: &[PathBuf], with: &[String], project: Option<&Path>) -> Result<()> {
+    let own = ["tests", "instances", "services"].map(compiled);
+    let (loaded, _taken) = config::load_project_or_files(project)?;
+    let folder = loaded.root.clone();
+    let wanted = Asked::of(asked, with, &loaded)?;
+    let (root, files) = (&wanted.root, &wanted.files);
+    let given = wanted
+        .reads_stdin
+        .then(crate::app::context::read_stdin_to_string);
+    let given = given.transpose()?;
+    let mut place = Place::read(root)?;
+    place.take(&wanted.changed)?;
     let lua = Lua::new();
     // The engine decides what becomes machine code.
     lua.enable_jit(false);
@@ -690,16 +914,18 @@ pub(crate) fn run(asked: &[PathBuf], project: Option<&Path>) -> Result<()> {
         .as_ref()
         .is_some_and(|text| is_measuring(text.as_bytes()));
     let mut tests = Vec::new();
-    for file in &files {
-        let file = canonical_path(file)?;
+    for file in files {
         let test = lua.create_table()?;
-        let name = file.strip_prefix(&root).unwrap_or(&file);
-        let source = std::fs::read(&file)?;
-        measures |= is_measuring(&source);
+        let name = file.strip_prefix(root).unwrap_or(file);
         test.set("name", name.to_string_lossy().replace('\\', "/"))?;
-        match place.scripts.get(&path_key(&file)) {
-            Some(row) => test.set("id", *row)?,
-            None => test.set("source", lua.create_string(source)?)?,
+        if let Some(row) = place.scripts.get(&path_key(file)) {
+            test.set("id", *row)?;
+            let source = place.at(*row)?.properties.get(&Ustr::from("Source"));
+            measures |= matches!(source, Some(Variant::String(it)) if is_measuring(it.as_bytes()));
+        } else {
+            let source = std::fs::read(file)?;
+            measures |= is_measuring(&source);
+            test.set("source", lua.create_string(source)?)?;
         }
         tests.push(test);
     }
@@ -731,10 +957,18 @@ pub(crate) fn run(asked: &[PathBuf], project: Option<&Path>) -> Result<()> {
         }
         (None, ended) => return Err(ended.expect_err("a run that ends has a report").into()),
     };
+    let source = |file: &str| {
+        let mut changed = wanted.changed.iter();
+        match changed.find(|script| script.file == file) {
+            Some(script) => script.now.clone(),
+            None if file == "stdin" => given.clone(),
+            None => std::fs::read_to_string(root.join(file)).ok(),
+        }
+    };
     let failures = (report.get::<Vec<Table>>("failures")?.iter())
         .map(|failure| {
             let error = failure.get::<String>("error")?;
-            let error = with_the_nil(&error, &root, given.as_deref());
+            let error = with_the_nil(&error, source);
             Ok([failure.get::<String>("test")?, error])
         })
         .collect::<mlua::Result<Vec<_>>>()?;
@@ -748,6 +982,9 @@ pub(crate) fn run(asked: &[PathBuf], project: Option<&Path>) -> Result<()> {
         "passed": report.get::<usize>("passed")?,
         "files": scripts,
     });
+    if !wanted.said.is_empty() {
+        result["trial"] = json!(wanted.said);
+    }
     if skipped > 0 {
         result["skipped"] = json!(skipped);
     }

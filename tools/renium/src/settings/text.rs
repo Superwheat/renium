@@ -47,13 +47,15 @@ use sha2::{Digest, Sha256};
 
 use super::EXTERNAL_SOURCE_MARKER;
 use super::bytecode::{
-    SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance,
+    SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance, blocks,
     decode_settings_bytecode_holding, encode_settings_bytecode_owned_over, for_each_reference_mut,
 };
 use super::equivalence::drop_settings_document;
 use super::held;
+use super::held::same_properties;
 use super::tree::settings_children_by_parent;
 use crate::app::profile;
+use crate::project::package_links::COPY_IDENTITY_PROPERTIES;
 
 const FIRST_LINE: &str = "# Renium store";
 const DATA: &str = "$data ";
@@ -91,28 +93,63 @@ fn document_of_store(bytes: &[u8]) -> Result<SettingsBytecode> {
     Ok(in_tree_order(decode_settings_bytecode_holding(bytes)?))
 }
 
-fn gives(text: &str, document: &SettingsBytecode, find_data: FindData) -> Result<bool> {
-    let read = document_of_text(text, find_data)?.document;
+type Compared = fn(&SettingsBytecodeInstance, &SettingsBytecodeInstance) -> bool;
+
+fn same_rows(one: SettingsBytecode, other: &SettingsBytecode, same: Compared) -> bool {
     let _span = profile::span("text compared");
-    let same = read.instances.len() == document.instances.len()
-        && (read.instances.par_iter())
-            .zip(&document.instances)
-            .all(|(read, held)| read == held);
-    drop_settings_document(read);
-    Ok(same)
+    let all = one.instances.len() == other.instances.len()
+        && (one.instances.par_iter())
+            .zip(&other.instances)
+            .all(|(one, other)| same(one, other));
+    drop_settings_document(one);
+    all
 }
 
-/// Whether a text says what a store file holds, in whatever way a merge of
-/// lines left it.
-pub(crate) fn says_the_same(text: &[u8], store: &[u8], find_data: FindData) -> bool {
-    let told = || {
-        let text = std::str::from_utf8(text).ok()?;
-        let document = document_of_store(store).ok()?;
-        let same = gives(text, &document, find_data);
+fn same_values_but_for_ids(one: &Map<String, Value>, other: &Map<String, Value>) -> bool {
+    same_properties(one, other) || {
+        let [one, other] = [one, other].map(|values| {
+            let mut values = values.clone();
+            values.retain(|name, _| !COPY_IDENTITY_PROPERTIES.contains(&&**name));
+            values
+        });
+        same_properties(&one, &other)
+    }
+}
+
+fn same_but_for_ids(one: &SettingsBytecodeInstance, other: &SettingsBytecodeInstance) -> bool {
+    let [rest, others] = [one, other].map(|instance| {
+        let about = (&instance.settings_id, &instance.name, &instance.class_name);
+        (about, instance.parent_index, &instance.attributes)
+    });
+    rest == others && same_values_but_for_ids(&one.properties, &other.properties)
+}
+
+/// Whether two store files differ by nothing but the ids that Studio gives.
+pub(crate) fn differ_by_ids_alone(one: &[u8], other: &[u8]) -> Result<bool> {
+    let unlike = blocks::rows_unlike(one, other)?;
+    Ok(unlike.is_some_and(|rows| {
+        rows.iter().all(|(_, one, other)| {
+            one.attributes == other.attributes
+                && same_values_but_for_ids(&one.properties, &other.properties)
+        })
+    }))
+}
+
+/// Whether what Git holds, a text in whatever way a merge of lines left it or
+/// a store file, says what a store file does but for the ids that Studio gives
+/// what a push makes.
+pub(crate) fn says_the_same(held: &[u8], store: &[u8], find_data: FindData) -> bool {
+    let told = || -> Result<bool> {
+        if !is_text_store(held) {
+            return differ_by_ids_alone(held, store);
+        }
+        let read = document_of_text(std::str::from_utf8(held)?, find_data)?;
+        let document = document_of_store(store)?;
+        let same = same_rows(read.document, &document, same_but_for_ids);
         drop_settings_document(document);
-        same.ok()
+        Ok(same)
     };
-    told() == Some(true)
+    told().unwrap_or(false)
 }
 
 /// The text of a store file, from which `store_of_text` surely gives the same
@@ -120,7 +157,8 @@ pub(crate) fn says_the_same(text: &[u8], store: &[u8], find_data: FindData) -> b
 pub(crate) fn text_of_store(bytes: &[u8]) -> Result<String> {
     let document = document_of_store(bytes)?;
     let text = written(&document);
-    let same = gives(&text, &document, &|keys| vec![None; keys.len()]);
+    let read = document_of_text(&text, &|keys| vec![None; keys.len()]);
+    let same = read.map(|read| same_rows(read.document, &document, PartialEq::eq));
     drop_settings_document(document);
     ensure!(same?, "The text of the store does not give the store back");
     Ok(text)

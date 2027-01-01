@@ -4917,6 +4917,20 @@ pub(crate) fn same_structure_frame(left: &[u8], right: &[u8]) -> bool {
 /// The rows that two v12 files of one tree hold other values in, each with the
 /// names of those of its properties; `None` where the trees differ.
 pub(crate) fn values_unlike(left: &[u8], right: &[u8]) -> Result<Option<UnlikeValues>> {
+    let unlike = |(row, left, right): UnlikeRow| {
+        let names = (left.properties.keys().chain(right.properties.keys()))
+            .filter(|name| left.properties.get(*name) != right.properties.get(*name))
+            .cloned()
+            .collect();
+        (row, names)
+    };
+    Ok(rows_unlike(left, right)?.map(|rows| rows.into_iter().map(unlike).collect()))
+}
+
+type UnlikeRow = (usize, DecodedRowValues, DecodedRowValues);
+
+/// The rows that `values_unlike` names, as each of the files has them.
+pub(crate) fn rows_unlike(left: &[u8], right: &[u8]) -> Result<Option<Vec<UnlikeRow>>> {
     let (left, right) = (BlockStore::open(left)?, BlockStore::open(right)?);
     if !left.holds_structure_of(&right) {
         return Ok(None);
@@ -4928,13 +4942,7 @@ pub(crate) fn values_unlike(left: &[u8], right: &[u8]) -> Result<Option<UnlikeVa
         .filter(|((_, left), (_, right))| {
             left.properties != right.properties || left.attributes != right.attributes
         })
-        .map(|((row, left), (_, right))| {
-            let names = (left.properties.keys().chain(right.properties.keys()))
-                .filter(|name| left.properties.get(*name) != right.properties.get(*name))
-                .cloned()
-                .collect();
-            (row, names)
-        });
+        .map(|((row, left), (_, right))| (row, left, right));
     Ok(Some(unlike.collect()))
 }
 
