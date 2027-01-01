@@ -6546,7 +6546,7 @@ fn staged_project(
         fs::create_dir_all(config::remembered_files(staged_root))?;
     }
     if (sync_services().iter()).any(|service| !services.contains(service)) {
-        config::note_some_services(staged_root)?;
+        config::note_some_services(staged_root, services)?;
     }
     config::load_project(Some(&staged), None)
 }
