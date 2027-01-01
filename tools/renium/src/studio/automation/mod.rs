@@ -1702,6 +1702,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         "seed": args.seed,
         "coverSeconds": args.cover_seconds,
         "blockHttp": args.block_http,
+        "failOnErrors": args.fail_on_errors,
         "net": args.net,
         "device": args.device,
         "orientation": args.orientation,
@@ -3630,6 +3631,9 @@ fn validate_play_args(args: &StartStopPlayArgs) -> Result<()> {
     {
         bail!("--with and --random go with a start: rbx play -r --with ../old");
     }
+    if args.fail_on_errors && !args.start && !args.restart && args.players.is_none() {
+        bail!("--fail-on-errors goes with a start: rbx play -r --fail-on-errors");
+    }
     if (!args.with.is_empty() || args.random.is_some()) && args.mode.as_deref() == Some("run") {
         bail!("--with and --random need a player: leave --mode run out");
     }
@@ -5052,6 +5056,11 @@ fn ensure_same_session(
             trial.asked
         );
     }
+    if args.fail_on_errors && !sessions::failed_on_errors(edit_runtime_id) {
+        bail!(
+            "--fail-on-errors goes with a start, and {session}: `rbx play -r --fail-on-errors` restarts it so"
+        );
+    }
     Ok(())
 }
 
@@ -5120,6 +5129,9 @@ fn start_attempt(
             saves,
             launch.net,
         );
+        if args.fail_on_errors {
+            sessions::fail_on_errors(&launch.edit_runtime_id);
+        }
     };
     match launched {
         Ok(LaunchOutcome::Started(mut result)) => {
@@ -5917,7 +5929,7 @@ fn restart_plan(
 }
 
 fn restart_play_result(
-    args: StartStopPlayArgs,
+    mut args: StartStopPlayArgs,
     bridge: &BridgeServer,
     wait: PollWait<'_>,
 ) -> Result<Value> {
@@ -5946,6 +5958,7 @@ fn restart_play_result(
             .unwrap_or(SavesMode::Real),
         block_http: args.block_http || kept.is_some_and(|saves| saves.block_http),
     };
+    args.fail_on_errors |= !args.plain && sessions::failed_on_errors(&edit_runtime_id);
     let tried = sessions::tried(&edit_runtime_id).filter(|_| args.trial.is_none());
     let previous = match previous {
         // The one player had a server of its own only for those scripts.

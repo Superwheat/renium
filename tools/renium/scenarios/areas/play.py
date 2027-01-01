@@ -890,6 +890,48 @@ def luau_from_file_and_stdin(ctx: Context):
     ctx.expect_in("Failed to read", ctx.rbx("l", "-f", "nope.luau", ok=False, timeout=60).error, "l -f missing file")
 
 
+def a_play_fails_its_commands_once_the_game_raised_an_error(ctx: Context):
+    """PLAY-601: with --fail-on-errors every command in the Play answers and exits with 1 once a script of the
+    game raised an error, and with 0 before that, whatever Roblox's own scripts and the caller's chunks raise;
+    a restart keeps it, and a start without it does not."""
+    ctx.open_studio()
+    ctx.write("src/ServerScriptService/Breaks.server.luau",
+              'workspace:GetAttributeChangedSignal("Breaks"):Wait()\nerror("broken on purpose")\n')
+    ctx.rbx("ps", "--yes", timeout=120)
+
+    def answers():
+        told = ctx.rbx("l", "--server", "return 6 * 7", ok=None, timeout=60)
+        ctx.expect("42" in told.stdout, f"it answers: {told.stdout} {told.stderr}")
+        return told
+
+    def breaks():
+        ctx.rbx("l", "--server", 'workspace:SetAttribute("Breaks", true) return true', ok=None, timeout=60)
+        time.sleep(1)
+
+    try:
+        ctx.rbx("play", "-s", "--fail-on-errors", timeout=180)
+        ctx.rbx("l", "--server", 'error("of a chunk")', ok=None, timeout=60)
+        ctx.rbx("l", "--server", 'task.spawn(function() error("of a chunk") end) return 1', ok=None, timeout=60)
+        ctx.expect(answers().code == 0, "nothing of the game failed yet")
+        breaks()
+        told = answers()
+        ctx.expect(told.code == 1, "the error fails a command")
+        ctx.expect_in("broken on purpose", told.stderr, "which says why")
+        ctx.expect(ctx.rbx("play", "-x", ok=None, timeout=120).code == 1, "the end tells it too")
+        ctx.rbx("play", "-s", "--fail-on-errors", timeout=180)
+        breaks()
+        ctx.expect(ctx.rbx("play", "-r", timeout=180).code == 0, "the next Play begins clean")
+        ctx.expect(answers().code == 0, "and so do its commands")
+        breaks()
+        ctx.expect(answers().code == 1, "a restart keeps it")
+        ctx.rbx("play", "-x", ok=None, timeout=120)
+        ctx.rbx("play", "-s", timeout=180)
+        breaks()
+        ctx.expect(answers().code == 0, "a start without it")
+    finally:
+        ctx.rbx("play", "-x", ok=None, timeout=120)
+
+
 def luau_errors(ctx: Context):
     """PLAY-051: a syntax error is refused without a console entry; runtime errors name the runtime they
     ran in (Edit window, play server, client 1)."""
@@ -2271,6 +2313,7 @@ def approval_expiry_and_revocation(ctx: Context):
 
 SCENARIOS = [
     Scenario("PLAY-001", "solo play starts and stops", "small", solo_play_starts_and_stops),
+    Scenario("PLAY-601", "a Play fails its commands once the game raised an error", "small", a_play_fails_its_commands_once_the_game_raised_an_error),
     Scenario("PLAY-002", "second start reports the running session", "small", second_start_reports_the_running_session),
     Scenario("PLAY-003", "--mode run and server", "small", run_and_server_modes),
     Scenario("PLAY-004", "play refusals before Studio", "small", play_refusals_before_studio),

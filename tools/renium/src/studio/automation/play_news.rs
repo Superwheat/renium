@@ -311,6 +311,39 @@ const NOT_OF_THE_GAME: [&str; 2] = [
     "Failed to load installed plugins from cloud",
 ];
 
+/// Why a command in the Play of `servers`, whose commands are to fail once the
+/// game raised an error, fails.
+pub(crate) fn why_it_fails(
+    bridge: &BridgeServer,
+    window: &str,
+    servers: &[String],
+) -> Option<String> {
+    bridge.play_runtimes(BridgeTarget::Server, Some(window));
+    note_missed(window, crate::studio::diagnosis::errors_before);
+    errors_in(window, servers)
+}
+
+fn errors_in(window: &str, servers: &[String]) -> Option<String> {
+    let heard = HEARD.lock_recover();
+    let server = (heard.iter()).find(|runtime| servers.contains(&runtime.id))?;
+    let play = (heard.iter())
+        .filter(|runtime| runtime.window == window && runtime.launch == server.launch);
+    let mut errors = play.flat_map(|runtime| &runtime.items).filter(|item| {
+        let says = |text: &&str| item.message.contains(*text);
+        item.kind == Kind::Error
+            && item.sender("").is_none()
+            && !NOT_OF_THE_GAME.iter().any(says)
+            && !console::is_robloxs(&item.message)
+    });
+    let first = errors.next()?.short();
+    // Studio logs what one side raised on the other too.
+    let more = errors.any(|other| other.short() != first);
+    Some(format!(
+        "The game raised errors in this Play, which was started with --fail-on-errors, so this command fails: {first}{}",
+        if more { ", and others" } else { "" }
+    ))
+}
+
 fn untold(
     window: &str,
     plays: bool,
@@ -630,6 +663,33 @@ mod tests {
             json!([error(1, "ServerScriptService.Main:3: broken", 1)]),
         );
         assert!(hears(window, "a").is_empty(), "The other side logs it too");
+    }
+
+    #[test]
+    fn only_an_error_of_the_game_fails_the_commands_of_a_play() {
+        let _turn = TURN.lock_recover();
+        let window = "news-fails";
+        let servers = [format!("{window}-server")];
+        let fails = || errors_in(window, &servers);
+        assert_eq!(fails(), None);
+        let chunk = json!({ "id": 4, "kind": "error", "message": "[string \"Renium try.luau\"]:1: mine", "by": "a" });
+        assert!(own_lines::chunk_file("[string \"Renium try.luau\"]:1: mine").is_some());
+        server(
+            window,
+            json!([
+                { "id": 1, "kind": "player", "message": "Player1 died" },
+                error(2, "Server Kick Message: rbx play --leave", 1),
+                error(3, "SetCore: CoreGuiChatConnections has not been registered by the CoreScripts", 1),
+                chunk,
+            ]),
+        );
+        assert_eq!(fails(), None);
+        server(window, json!([error(5, "Main:3: broken", 2)]));
+        let why = "The game raised errors in this Play, which was started with --fail-on-errors, so this command fails: Main:3: broken (x2)";
+        assert_eq!(fails().as_deref(), Some(why));
+        server(window, json!([error(6, "Shop:9: gone", 1)]));
+        assert_eq!(fails(), Some(format!("{why}, and others")));
+        assert_eq!(errors_in(window, &["another Play".to_string()]), None);
     }
 
     #[test]

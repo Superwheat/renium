@@ -66,6 +66,7 @@ rbx play -x
 - `--server`, `--client`, `--read`, `--console` and `--shot` are not repeated.
 - `play -x` returns when `BindToClose` and the saves have finished, with the errors they raised, and `play -s` can follow at once.
 - A reply holds the errors you have not been told yet, and `earlierErrors` names the most frequent of the others with how often they came. `rbx co -e` lists all of them while Play runs.
+- A script that filters replies loses these errors. Have it start with `rbx play -s --fail-on-errors`: once the game's scripts raise an error, the start and every later command in this session still answer but exit with 1, so nothing measured in a broken version passes. Roblox's own errors and those of your chunks do not count.
 
 ## Try other scripts in one test
 

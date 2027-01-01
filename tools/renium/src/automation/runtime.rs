@@ -6930,6 +6930,14 @@ fn execute_gated(
             crate::daemon::emit_request_notice(&news);
         }
     }
+    let plays = in_play || acts_in_play(request.op);
+    // The Play that a restart starts begins without the errors of the last.
+    let restarts = request.op == op::PLAY_STOP && request.p["restart"] == true;
+    let failing = || {
+        let window = window.as_deref().filter(|_| plays && !restarts)?;
+        sessions::failing_on_errors(window)
+    };
+    let fails = failing();
     crate::daemon::memory::request_phase("queued for project", None);
     let _project_access = request_project_access(request, request_lease.map(Arc::as_ref))
         .map_err(automation_failure)?;
@@ -6951,7 +6959,11 @@ fn execute_gated(
         failure.0.m = format!("{ended}, and what this command ran there ended with it");
     }
     if let Some(window) = &window {
-        let plays = in_play || acts_in_play(request.op);
+        if let Some(servers) = failing().or(fails)
+            && let Some(why) = play_news::why_it_fails(bridge, window, &servers)
+        {
+            crate::daemon::emit_failure(&why);
+        }
         let project = request.cx.and_then(|id| state.context(id));
         let project = project.as_ref().map(|context| Path::new(&context.root));
         play_news::tell(bridge, window, plays, project, &result);

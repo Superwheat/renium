@@ -72,6 +72,8 @@ struct Session {
     trial: Option<(String, String)>,
     /// The other agents that were told of them, and when they last were.
     told_trial: HashMap<String, Instant>,
+    /// Whether every command in it fails once the game raised an error.
+    fails_on_errors: bool,
     /// The agents in it, each with how many of `changed` it was told of.
     agents: HashMap<String, usize>,
     /// The agents that were not told yet that the session they worked in, the
@@ -121,6 +123,7 @@ pub(super) fn began(
             changed: Vec::new(),
             trial: None,
             told_trial: HashMap::new(),
+            fails_on_errors: false,
             lost,
         },
     );
@@ -132,6 +135,27 @@ pub(super) fn tries(edit_runtime_id: &str, asked: &str, said: &str) {
     if let Some(session) = SESSIONS.lock_recover().get_mut(edit_runtime_id) {
         session.trial = Some((asked.to_string(), said.to_string()));
     }
+}
+
+/// Has every command in the session that began last fail once an error of the
+/// game came.
+pub(super) fn fail_on_errors(edit_runtime_id: &str) {
+    if let Some(session) = SESSIONS.lock_recover().get_mut(edit_runtime_id) {
+        session.fails_on_errors = true;
+    }
+}
+
+/// Whether the last session was started so, and a restart does the same.
+pub(super) fn failed_on_errors(edit_runtime_id: &str) -> bool {
+    let sessions = SESSIONS.lock_recover();
+    (sessions.get(edit_runtime_id)).is_some_and(|session| session.fails_on_errors)
+}
+
+/// The servers of a running session whose commands fail once an error came.
+pub(crate) fn failing_on_errors(edit_runtime_id: &str) -> Option<Vec<String>> {
+    let sessions = SESSIONS.lock_recover();
+    let session = sessions.get(edit_runtime_id)?;
+    (session.fails_on_errors && session.ended.is_none()).then(|| session.servers.clone())
 }
 
 /// What a start says of the session that is in its way.

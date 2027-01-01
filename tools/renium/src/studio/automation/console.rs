@@ -481,6 +481,11 @@ pub(super) fn drop_chat_start(errors: &mut Value) {
 /// How the engine begins a message of a script of its own.
 const ROBLOX_SCRIPT: &str = "[Roblox][";
 
+/// Whether an error is one of Roblox's own scripts.
+pub(super) fn is_robloxs(message: &str) -> bool {
+    message.contains(CHAT_START) || message.starts_with(ROBLOX_SCRIPT)
+}
+
 /// Console entries as text, and whether some names are left out.
 #[derive(Default)]
 pub(super) struct ConsoleLines {
