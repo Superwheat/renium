@@ -219,13 +219,13 @@ fn services_told_by_the_copy(
         let folders = folders.flat_map(|listing| listing.folders_under(source_root));
         for folder in folders.filter(|folder| folder.parent() == Some(source_root)) {
             // Whether a name is a service's can take the whole class database,
-            // and a look into the folder all of its files.
+            // and a look into a folder that is not listed all of its files.
             let holds_service = || crate::project::storage::holds_service(folder);
-            let is_mapped = mapped.contains(&absolute_path(folder));
+            let by_name = listing.is_none() || mapped.contains(&absolute_path(folder));
             if let Some(service) = folder.file_name().and_then(OsStr::to_str)
-                && (!is_mapped || holds_service())
+                && (!by_name || holds_service())
                 && is_told_by_the_copy(loaded, folder, listing)?
-                && (is_mapped || holds_service())
+                && (by_name || holds_service())
             {
                 told.push(service.to_string());
             }
