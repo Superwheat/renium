@@ -3,7 +3,9 @@
 use super::*;
 use crate::editor::types::EditorPropertyChange;
 use crate::rbx::decode::rbx_variant_to_settings_json;
-use crate::rbx::encode::rbx_canonical_property_descriptor_for_serialized_name;
+use crate::rbx::encode::{
+    rbx_canonical_property_descriptor_for_serialized_name, rbx_property_descriptor,
+};
 use ahash::AHashMap;
 use rbx_dom_weak::Ustr;
 use rbx_reflection::{PropertyKind, PropertySerialization};
@@ -76,8 +78,10 @@ pub(super) fn extremes(
         let (referent, instance) = instances[at];
         let class = instance.class.as_str();
         let properties = names.into_iter().filter_map(|name| {
+            // Values stand by the name a place saves them with, or a project's.
             let descriptor =
-                rbx_canonical_property_descriptor_for_serialized_name(database, class, &name)?;
+                rbx_canonical_property_descriptor_for_serialized_name(database, class, &name)
+                    .or_else(|| rbx_property_descriptor(database, class, &name))?;
             let as_declared = matches!(
                 &descriptor.kind,
                 PropertyKind::Canonical {
@@ -113,10 +117,16 @@ mod tests {
     /// largest numbers alone, by the names a project gives their values.
     #[test]
     fn the_outermost_values_of_new_instances_are_asked_for() {
+        for name in ["size", "Size"] {
+            asks_for_the_outermost(name);
+        }
+    }
+
+    fn asks_for_the_outermost(name: &str) {
         let part = |n: u8, size: Vector3| {
             RbxInstanceBuilder::new("Part")
                 .with_name(format!("P{n}"))
-                .with_property("size", size)
+                .with_property(name, size)
                 .with_property("Transparency", 0.5_f32)
                 .with_property("Anchored", true)
                 .with_property("Odd", RbxVariant::Vector3int16(Vector3int16::new(1, 2, 3)))

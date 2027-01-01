@@ -13,6 +13,7 @@
 - **Pull filters in model, metadata, script and project files:** what `filters` or a Rojo project's `syncbackRules` leave in Studio no longer goes into a `.model.json`, `.meta.json` or project file, and a script among it keeps its file and text. They held for the stores alone.
 - **Markdown files mapped with an adapter:** a text that begins with a heading or a list no longer starts with an empty line, and a quote or a list item whose text is a paragraph stands behind its mark instead of on the line below.
 - **Ctrl+C on `rbx build --watch` in a roblox-ts project:** the compiler it started ends too. It stayed running and went on writing `out` until its next message.
+- **`rbx lkm` for a target that still stands at its old path:** the next `rbx lk` moves the script there. It went back to the old path, and the command did nothing.
 - **Filter with `isA` alone:** `renium.project.jsonc` refused it with "has no matching condition". It matches the class and every class that inherits from it.
 
 ## 0.8.2 - 2027-01-01

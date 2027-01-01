@@ -495,7 +495,7 @@ def mounts_links_and_what_a_pull_leaves(ctx: Context, project: Project):
 
 
 def files_that_cannot_be_read_yet(ctx: Context, project: Project):
-    """SYNC-519: a project file caught in the middle of its save holds nothing up, one that stays broken and two files for one instance are told by their names, and Live Sync goes on by itself once they are right."""
+    """SYNC-519: a project file caught in the middle of its save holds nothing up, one that stays broken is told by its name and Live Sync goes on by itself once it is right, and of two `init` files the module counts, as with Rojo, while all else goes on."""
     project.rbx("lon", "--wait", "60", timeout=200)
     project.in_studio("the first sync", f"{PAD}.Size.Z", 6)
     project.settled()
@@ -523,7 +523,9 @@ def files_that_cannot_be_read_yet(ctx: Context, project: Project):
     project.write("default.project.json", whole)
     project.in_studio("the repaired project file", f"{PAD}.Size.Z", 6)
     project.write("src/kit/Shop/init.server.luau", "print('second')\n")
-    told("two files for one instance", "src/kit/Shop/init.luau", "init.server.luau")
+    project.write("src/kit/Tool.luau", "return 'beside two files'\n")
+    project.in_studio("an edit beside two files for one instance", f"{KIT}.Tool.Source", "return 'beside two files'\n")
+    project.in_studio("the first of the two", f"{KIT}.Shop.ClassName .. {KIT}.Shop.Source", "ModuleScriptreturn 'shop 1'\n")
     (project.root / "src/kit/Shop/init.server.luau").unlink()
     project.write("src/kit/Shop/init.luau", "return 'shop 2'\n")
     project.in_studio("after the second file went", f"{KIT}.Shop.Source", "return 'shop 2'\n")

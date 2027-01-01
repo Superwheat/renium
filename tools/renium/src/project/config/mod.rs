@@ -8124,6 +8124,85 @@ mod tests {
         Ok(())
     }
 
+    /// What Studio changed goes back into the file of a two-way adapter in the
+    /// form the file has, a lost file comes back, and a change on both sides
+    /// stops with the file as it is.
+    #[test]
+    fn a_two_way_adapter_writes_studio_edits_into_its_file() -> Result<()> {
+        let lamps = r#"{"schemaVersion": 1, "instances": [
+            {"id": "m:1", "name": "Row", "className": "Folder"},
+            {"id": "m:2", "name": "Lamp", "className": "PointLight", "parentId": "m:1",
+             "properties": {"Range": 5}, "tags": ["Lit"]}]}"#;
+        let tree = r#"{"className": "Folder", "children": [
+            {"name": "Lamp", "className": "PointLight", "properties": {"Range": 5}}]}"#;
+        for (format, file, text, holds) in [
+            (
+                "csv",
+                "words.csv",
+                "Key,Source,es\nhi,Hello,Hola\n",
+                "Buenas",
+            ),
+            ("model-json", "flat.model.json", lamps, "\"parentId\": "),
+            ("model-json", "tree.model.json", tree, "\"children\": "),
+        ] {
+            let root = crate::tests::support::temp_dir("adapter-two-way");
+            fs::create_dir_all(root.join("src/ReplicatedStorage"))?;
+            let source = root.join(file);
+            fs::write(&source, text)?;
+            let project = json!({"schemaVersion": 1, "adapters": [{
+                "source": file, "target": "ReplicatedStorage.Made",
+                "format": format, "direction": "two-way",
+            }]});
+            fs::write(root.join("renium.project.jsonc"), project.to_string())?;
+            let loaded = load_project(None, Some(&root))?;
+            build_adapters(&loaded, false)?;
+            let stage = stage_project(&loaded)?;
+            let store = service_settings_path(&stage.root().join("ReplicatedStorage"));
+            let edit = |range: f64, word: &str| -> Result<()> {
+                let mut document = SettingsBytecode::read_file(&store)?;
+                for instance in &mut document.instances {
+                    if let Some(held) = instance.properties.get_mut("Range") {
+                        *held = json!(range);
+                    }
+                    if let Some(Value::String(held)) = instance.properties.get_mut("Contents") {
+                        *held = held.replace("Hola", word).replace("Buenas", word);
+                    }
+                }
+                document.write_file(&store)
+            };
+            let take = || syncback_project_adapters_from_root(&loaded, stage.root(), false);
+            let held = || fs::read_to_string(&source).unwrap_or_default();
+
+            edit(7.5, "Buenas")?;
+            take().with_context(|| file.to_string())?;
+            let taken = held();
+            assert!(taken.contains(holds), "{file}: {taken}");
+            assert!(format == "csv" || taken.contains("7.5"), "{file}: {taken}");
+            assert_eq!(take()?, 0, "{file}");
+            let again = stage_project(&loaded)?;
+            let again = service_settings_path(&again.root().join("ReplicatedStorage"));
+            let values = |store: &Path| -> Result<Vec<_>> {
+                let document = SettingsBytecode::read_file(store)?;
+                let rows = document.instances.into_iter();
+                Ok(rows
+                    .map(|row| (row.name, row.class_name, row.properties))
+                    .collect())
+            };
+            assert_eq!(values(&again)?, values(&store)?, "{file}");
+
+            fs::remove_file(&source)?;
+            take()?;
+            assert_eq!(held(), taken, "{file}");
+            let mine = taken.replace("7.5", "8.5").replace("Buenas", "Saludos");
+            fs::write(&source, &mine)?;
+            edit(9.0, "Hey")?;
+            let both = format!("{:#}", take().unwrap_err());
+            assert!(both.contains("both") && both.contains(file), "{both}");
+            assert_eq!(held(), mine);
+        }
+        Ok(())
+    }
+
     /// An edit in Studio goes into the mapped file its script came from. What
     /// is new there comes in none below an overlay, and in none where the
     /// project ignores what it does not know.
