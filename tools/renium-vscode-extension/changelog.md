@@ -57,6 +57,7 @@
 - **`filters` that keep whole instances from Studio:** `rbx ps` failed with "was not deleted from Studio" or its like when the files removed, added or changed what such a filter names. It now leaves that in Studio as it is and in the files as they have it, and sends the rest.
 - **Live Sync beside such `filters`:** Live Sync took what a filter keeps from Studio for sent. After the next change in Studio it could bring an instance back into the files that they had removed. The files now keep their version, also over a restart of Live Sync.
 - **A class that Roblox does not have:** `rbx ps` said "Native reader class is absent from reflection metadata". It now names the instance and its class, and the class too where Studio knows it but cannot make one.
+- **Values Studio limits, under Live Sync:** Live Sync did not say that Studio took a smaller value than the files have, such as a `Sound.Volume` of 50, where it came with a new instance, and a later pull could put Studio's value into the files. After the files renamed an instance with such a value, the next `rbx ps` stopped with a conflict that nobody had caused. Live Sync now names the value with `rbx lst`, and it stays known when its instance is renamed or moved.
 
 ## 0.8.2 - 2027-01-01
 
