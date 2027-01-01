@@ -21,6 +21,7 @@ use crate::automation::chunk_names::{self, Chunk, Side};
 use crate::automation::luau_types::check_chunks;
 use crate::automation::turn;
 use crate::project::config::{self, LoadedProject};
+use crate::project::unit_tests;
 use crate::studio::automation::trial::changed_by;
 use crate::studio::automation::{
     condition_client, read_luau_file, returning_luau_body, screen_condition, take_inline_luau,
@@ -170,6 +171,16 @@ pub(super) fn plain(command: Commands) -> Result<Commands> {
 
 type Problems = Vec<(&'static str, Vec<String>)>;
 
+/// What a command itself asks to run in place of the project's scripts.
+fn tried(command: &Commands) -> &[String] {
+    match command {
+        Commands::StartStopPlay(play) => &play.with,
+        Commands::Test(test) => &test.with,
+        Commands::Do(asked) => &asked.with,
+        _ => &[],
+    }
+}
+
 /// What is wrong with a command of Renium: the error it would end with, or
 /// what its Luau names that is not there.
 fn problems(words: &[String], manner: &Manner) -> Result<Problems> {
@@ -190,18 +201,30 @@ fn problems(words: &[String], manner: &Manner) -> Result<Problems> {
             checks::find(root.as_deref(), &name).map_err(anyhow::Error::msg)?;
         }
     }
+    if let Commands::Test(test) = &command
+        && let (Some(asked), Some(loaded)) = (&test.offline, &project)
+    {
+        unit_tests::check(asked, &test.with, loaded)?;
+    }
     let chunks = chunks(&mut command)?;
+    let tried = tried(&command).to_vec();
     queue::check(command)?;
     for Chunk { of, text, .. } in &chunks {
         validate_luau_syntax(text).with_context(|| of.clone())?;
     }
-    let Some(loaded) = project.filter(|_| !chunks.is_empty()) else {
+    let Some(loaded) = project.filter(|_| !chunks.is_empty() || !tried.is_empty()) else {
         return Ok(Vec::new());
     };
-    let (changed, _) = match manner.with.is_empty() {
-        true => Default::default(),
-        false => changed_by(&manner.with, &loaded, &manner.folder)?,
+    let (changed, _) = match (tried.is_empty(), manner.with.is_empty()) {
+        (false, _) => changed_by(&tried, &loaded, &std::env::current_dir()?)?,
+        (true, false) => changed_by(&manner.with, &loaded, &manner.folder)?,
+        (true, true) => Default::default(),
     };
+    for script in changed.iter().filter(|_| !tried.is_empty()) {
+        if let (Some(from), Some(text)) = (&script.from, &script.now) {
+            validate_luau_syntax(text).with_context(|| from.display().to_string())?;
+        }
+    }
     check_chunks(&loaded, &changed, &chunks, manner.types)
 }
 

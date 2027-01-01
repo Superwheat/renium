@@ -1064,10 +1064,22 @@ do
 end
 
 do
-	local w = world({ fakes = WS, names = { "Transparency", "Reflectance", "MaxHealth", "Health" }, dataType = "Float32" })
+	local w = world({ fakes = WS, names = { "Transparency", "Reflectance", "MaxHealth", "Health", "TimeOfDay", "ClockTime" }, dataType = "Float32" })
 	local ws = w.roots.Workspace
 	local coupled: any
 	local rider: any
+	local light: any
+	local lit = tracked("dbg-light")
+	lit.Changed = nil
+	light = fake({ Name = "Light", ClassName = "Lighting", Parent = ws, TimeOfDay = "14:00:00", ClockTime = 14, Archivable = true }, lit, function(props, key, value)
+		if key == "TimeOfDay" then
+			props.TimeOfDay, props.ClockTime = value, tonumber(string.sub(value, 1, 2))
+		else
+			props.TimeOfDay, props.ClockTime = string.format("%02d:00:00", value), value
+		end
+		w.itemChanged.fire(light, "ClockTime")
+		w.itemChanged.fire(light, "TimeOfDay")
+	end)
 	local riding = tracked("dbg-rider")
 	riding.Changed = nil
 	rider = fake({ Name = "Rider", ClassName = "Humanoid", Parent = ws, MaxHealth = 100, Health = 100, Archivable = true }, riding, function(props, key, value)
@@ -1104,7 +1116,7 @@ do
 		end
 	end))
 	local solid = fake({ Name = "Solid", ClassName = "UnionOperation", Parent = ws, Archivable = true, CollisionFidelity = roblox.Enum.CollisionFidelity.Box }, tracked("dbg-solid"))
-	ws.children[1], ws.children[2], ws.children[3], ws.children[4] = coupled, attributed, solid, rider
+	ws.children[1], ws.children[2], ws.children[3], ws.children[4], ws.children[5] = coupled, attributed, solid, rider, light
 
 	local tracker = track(w, { Workspace = true }, EDITING)
 	relayed(w, tracker, "p3p5-guard", WS, LAZY_RELAY, { "lazyTracking" })
@@ -1172,6 +1184,26 @@ do
 	)
 	call("commitTransaction")
 
+	-- Lighting's two names of the time of day are one value.
+	light.ClockTime = 13 -- what Studio signalled once is known from then on
+	before = tracker.serviceGeneration("Workspace")
+	call = transaction(api, "tx-time-of-day")
+	later = {}
+	w.env.task.defer = function(fn)
+		table.insert(later, fn)
+	end
+	result = bulk(call, tree({ "Light", "Lighting" }, { { 0, 1, 0, 1 } }), { column("TimeOfDay", "indexed", { 1 }, "03:00:00") })
+	w.env.task.defer = defer
+	for _, fn in later do
+		fn()
+	end
+	assert(light.ClockTime == 3 and result.verified == 1, `P3d: {light.TimeOfDay}, {light.ClockTime}, {result.verified} proven`)
+	assert(tracker.serviceGeneration("Workspace") == before, "P3d: the other name of the time a push writes is no edit in Studio")
+	call("commitTransaction")
+	before = tracker.serviceGeneration("Workspace")
+	light.ClockTime = 5
+	assert(tracker.serviceGeneration("Workspace") > before, "P3d: an edit of the time after the push still counts")
+
 	for _, case in { { "Default", true }, { "Hull", false } } do
 		before = tracker.serviceGeneration("Workspace")
 		call = transaction(api, "tx-solid-" .. case[1])
@@ -1203,6 +1235,52 @@ do
 	solid.TopSurface = roblox.Enum.SurfaceType.Studs
 	local decoded, surface = api.decodeReviewValue({ _type = "EnumItem", name = "Studs" }, "TopSurface", "Workspace", nil, solid)
 	assert(decoded and surface == solid.TopSurface, `TopSurface was read as {surface}`)
+end
+
+do
+	-- The time of day of the service itself, which has a watcher of its own.
+	local lighting = { "Lighting" }
+	local w = world({ fakes = lighting, names = { "TimeOfDay", "ClockTime" }, dataType = "Float32" })
+	local held, changed = w.roots.Lighting, signal()
+	held.Changed, held.TimeOfDay, held.ClockTime = changed, "14:00:00", 14
+	w.roots.Lighting = setmetatable({}, {
+		__index = held,
+		__newindex = function(_, key, value)
+			held.ClockTime = if key == "TimeOfDay" then tonumber(string.sub(value, 1, 2)) else value
+			held.TimeOfDay = string.format("%02d:00:00", held.ClockTime)
+			changed.fire("ClockTime")
+			changed.fire("TimeOfDay")
+		end,
+	})
+	local tracker = track(w, { Lighting = true }, EDITING)
+	relayed(w, tracker, "service-time", lighting, LAZY_RELAY, { "lazyTracking" })
+	local api = editorSync(w, {
+		allowedServices = { Lighting = true },
+		setBulkExpectedProperties = tracker.setBulkExpectedProperties,
+		setBulkPropertySignalPaused = tracker.setBulkPropertySignalPaused,
+		hasBulkSideEffectObserved = tracker.hasBulkSideEffectObserved,
+		isItemChangedActive = tracker.isItemChangedActive,
+		noteWriting = tracker.noteWriting,
+	})
+	local before = tracker.serviceGeneration("Lighting")
+	local call = transaction(api, "tx-service-time", lighting)
+	local later, defer = {}, w.env.task.defer
+	w.env.task.defer = function(fn)
+		table.insert(later, fn)
+	end
+	local result = bulk(call, tree({}, {}), { column("TimeOfDay", "indexed", { 0 }, "03:00:00") }, { service = "Lighting" })
+	w.env.task.defer = defer
+	for _, fn in later do
+		fn()
+	end
+	assert(result.ok and held.ClockTime == 3, `{result.ok}, {held.ClockTime}`)
+	assert(result.sideEffectObserved ~= true, "the other name of the time on Lighting is no side effect")
+	assert(tracker.serviceGeneration("Lighting") == before, "the other name of the time a push writes on Lighting is no edit in Studio")
+	call("commitTransaction")
+	before = tracker.serviceGeneration("Lighting")
+	w.roots.Lighting.ClockTime = 5
+	assert(tracker.serviceGeneration("Lighting") > before, "an edit of Lighting's time after the push still counts")
+	tracker.stop()
 end
 
 do

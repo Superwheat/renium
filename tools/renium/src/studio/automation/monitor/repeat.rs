@@ -43,7 +43,8 @@ struct Side {
     times: Amounts,
 }
 
-pub(super) fn command(args: &MonitorArgs, runs: &str, code: &str) -> Result<Value> {
+/// How often to run `code`, if it can be.
+pub(super) fn runs(args: &MonitorArgs, runs: &str, code: &str) -> Result<u64> {
     let runs = runs.parse().ok().filter(|runs| RUNS.contains(runs));
     let runs = runs.with_context(|| {
         format!(
@@ -58,6 +59,10 @@ pub(super) fn command(args: &MonitorArgs, runs: &str, code: &str) -> Result<Valu
         );
     }
     validate_luau_syntax(code)?;
+    Ok(runs)
+}
+
+pub(super) fn command(args: &MonitorArgs, runs: u64, code: &str) -> Result<Value> {
     let first = FIRST_RUNS.min(runs / 3);
     let first = first + (runs - first) % 2;
     let half = (runs - first) / 2;

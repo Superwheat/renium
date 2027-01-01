@@ -34,6 +34,7 @@ Enumerated 2026-11-01 from the code, the guides (links.md, projects.md, plugins.
 | LINK-023 | lkb retains; lka unbreaks | L3 | `rbx lkb RS[Logger]`; `rbx lk`; `rbx lks`; L3 lka again | `targetsRetained:true`, `unlockedFiles` 1, manifest `broken` lists it; lk skips it; lks `broken:true`; lka clears it | plk/commands.rs:1248, 1424, 1911 | runner LINK-023; `link_add_unbreaks_matching_target` | small |
 | LINK-024 | lkb --remove | L3 | `rbx lkb --link logger --remove` | `manifestRemoved:true`; mirror kept, writable | plk/commands.rs:1248 | runner LINK-023; `link_break_remove_drops_manifest_target_and_keeps_mirror` | small |
 | LINK-025 | lkb refusals | L3, no Studio | `rbx lkb`; `rbx lkb RS[Nope]`; `--link nope` | "Say which: --link ID..."; "...Nope is not a renium-link target; nothing to break."; "No link with id nope..." | plk/commands.rs:1266, 1274, 1282 | runner LINK-023 | small |
+| SYNC-522 | lkm moves a target | L3 | `rbx lkm --old-path RS[Logger] --new-path RS[Shared, Log]`; `rbx lk` twice; `rbx lkm` from a path that is no target, and onto that of another link | the mirror stands at the new path alone, the second lk changes nothing; "nothing to move", "already a renium-link target owned by link other", manifest as it was | package_links/commands.rs `link_move_target` | runner SYNC-522 | small |
 | LINK-026 | git source, local repository | L4, no Studio | `rbx lk`; commit `return "g2"`; `rbx lk` | GitLogger mirror written, resolved ref = commit sha; then g2 with the new sha; no network | plk/mod.rs:668, 909 | runner LINK-026 | small |
 | LINK-027 | git offline uncached; --strict | L4 before any lk | `rbx lk --offline`; add `--strict` | `ok:true`, `warnings[0]` "...is not cached yet..."; then `ok:false`, exit ≠ 0 "...--strict is set" | plk/mod.rs:684; plk/commands.rs:937 | runner LINK-026; `link_apply_strict_fails_on_warnings` | small |
 | LINK-028 | wally link source | L5 full; `rbx lka --id promise --source-type wally --source evaera/promise --ref '^4' RS[Promise]` | `rbx lk --offline`; delete Packages/_Index; repeat | resolved ref `evaera/promise@4.0.0`; then warning "Wally package index not found..." | plk/mod.rs:795, 808 | runner LINK-028 | small |
@@ -175,7 +176,7 @@ Enumerated 2026-11-01 from the code, the guides (links.md, projects.md, plugins.
 - N8: `pp` "requires user authorization" (projects.md) is agent policy; no code gate (studio/automation/mod.rs:354).
 - N9: a restored `--local` host relaunches with a fresh port and token (col/mod.rs:311), so guest invites go stale after a daemon restart.
 - N10: L6 is written by hand (`rbx pa` is a daemon op bound to a project); a failed Studio binding inside the experience with `placeId` 0 is a LINK-044..046 finding.
-- N11: the brief's `rbx plugin create` is `rbx plugin new` (plg/mod.rs:33); hidden `lkm` has no row.
+- N11: the brief's `rbx plugin create` is `rbx plugin new` (plg/mod.rs:33).
 
 ## Suspected defects
 

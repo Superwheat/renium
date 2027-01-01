@@ -171,7 +171,9 @@ for side, answers in { server = true, client = false } do
 	local began, ended = measured.recorder.began, measured.recorder.ended
 	assert(began.from == 500 and began.longestMs == 30 and math.abs(ended.from - 500.52) < 0.001 and ended.longestMs >= 70 and measured.recorder.read >= ended.from, `and how long the recorder held frames up around it: {serde.encode("json", measured.recorder)}`)
 	assert(result.bytes == 4 * 1024 * 1024 and buffer.len(result.data) == 3 * 1024 * 1024 and result.nextPage == 2)
-	assert(measured.again == nil and string.find(api.stop({}).measured.again, "^an earlier stop"), "an old recording is not taken for a new one")
+	local taken, why = pcall(api.stop, {})
+	assert(not taken and string.find(why, "no recording has started since", 1, true) and string.find(why, "--capture one", 1, true), why)
+	assert(api.stop({ captureId = "one" }).bytes == result.bytes, "it is read again by its name")
 	local last = api.page({ captureId = "one", page = 2 })
 	assert(buffer.len(last.data) == 1024 * 1024 and last.nextPage == nil and not pcall(api.page, { captureId = "one", page = 3 }))
 	assert(string.find(calls[#calls], "Stop$"), "the profiler ends with the capture")

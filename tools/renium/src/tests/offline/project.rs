@@ -693,6 +693,214 @@ return buffer.readu32(drawn, 0), buffer.readu32(drawn, 4), buffer.readu32(drawn,
     );
 }
 
+/// A copy of a game's files, as a tool puts one somewhere: no project file.
+#[test]
+fn test_scripts_run_in_a_folder_of_files_and_tell_why_they_ended() {
+    let fx = empty_folder("unit-tests-folder");
+    write_files(
+        &fx,
+        &[
+            (
+                "src/ReplicatedStorage/Bank.luau",
+                "return { coins = function() return 5 end }\n",
+            ),
+            (
+                "src/ReplicatedStorage/Shop.luau",
+                "local Bank = require(script.Parent.Bank)\nreturn { left = function() return Bank.coins() - 1 end }\n",
+            ),
+            (
+                "checks/Faked.luau",
+                "local Storage = game:GetService(\"ReplicatedStorage\")\nfake(Storage.Bank, { coins = function() return 90 end })\nreturn require(Storage.Shop).left()\n",
+            ),
+            (
+                "checks/Real.luau",
+                "return game.Players.ClassName, Shop.left()\n",
+            ),
+            (
+                "checks/Members.client.luau",
+                r#"local holder, bone = Instance.new("Part", workspace), Instance.new("Bone")
+holder.Position = Vector3.new(0, 10, 0)
+bone.CFrame, bone.Transform, bone.Parent = CFrame.new(1, 0, 0), CFrame.Angles(0, math.pi, 0), holder
+local tip = Instance.new("Bone", bone)
+tip.CFrame, tip.Transform = CFrame.new(1, 0, 0), CFrame.new(0, 2, 0)
+assert(tip.TransformedWorldCFrame.Position:FuzzyEq(Vector3.new(0, 12, 0), 0.001))
+assert(tip.WorldPosition:FuzzyEq(Vector3.new(2, 10, 0), 0.001))
+local Stats = game:GetService("Stats")
+assert(Stats.SceneTriangleCount + Stats.ShadowsDrawcallCount + Stats.FrameTime == 0)
+assert(Stats.InstanceCount == #game:GetDescendants() + 1)
+local Materials = game:GetService("MaterialService")
+Materials:SetBaseMaterialOverride(Enum.Material.Grass, "Lawn")
+assert(Materials:GetBaseMaterialOverride(Enum.Material.Grass) == "Lawn")
+assert(game:GetService("ContentProvider"):GetAssetFetchStatus("rbxassetid://1") == Enum.AssetFetchStatus.None)
+local map = Content.fromUri("rbxassetid://1")
+local look = game:GetService("AssetService"):CreateSurfaceAppearanceAsync({ ColorMap = map })
+assert(look.ColorMapContent == map)
+local model = Instance.new("Model", workspace)
+model:AddPersistentPlayer(me)
+assert(model:GetPersistentPlayers()[1] == me)
+me.Character = nil
+assert(root() == nil and hum(me) == nil)
+local function frames()
+    local count, since = 0, time()
+    while time() - since < 0.999 do
+        assert(math.abs(game:GetService("RunService").PreRender:Wait() * 120 - 1) < 0.001)
+        count += 1
+    end
+    return count
+end
+fps(120)
+return frames()
+"#,
+            ),
+            (
+                "checks/Waits.luau",
+                "local lamp = Instance.new(\"Part\")\nwhile not lamp:GetAttribute(\"On\") do\n\tgame:GetService(\"RunService\").Heartbeat:Wait()\nend\n",
+            ),
+            (
+                "checks/Never.luau",
+                "local lamp = Instance.new(\"Part\")\n\nlamp.Touched:Wait()\n",
+            ),
+            (
+                "checks/Long.luau",
+                r#"local function turn()
+    while true do end
+end
+return function()
+    it("is quick", function() print("quick") end)
+    it("goes on", function()
+        pcall(turn)
+    end)
+    it("comes after", print)
+end
+"#,
+            ),
+        ],
+    );
+    let _named = crate::app::context::name_root_for_thread(fx.root.clone());
+    let run = |files: &[&str]| fx.text(&[&["test", "--offline"], files].concat());
+    // What one test stands in for is there again in the next one.
+    let values = run(&["checks/Faked.luau", "checks/Real.luau"]).ok();
+    let returned = values["returned"].to_string();
+    assert!(
+        returned.contains("89") && returned.contains(r#"Players\", 4"#),
+        "{values}"
+    );
+    let members = run(&["checks/Members.client.luau"]).ok();
+    assert_eq!(members["returned"], "120", "{members}");
+    let note = members["notes"].to_string();
+    assert!(note.contains("Nothing is drawn offline"), "{members}");
+    let failure = |file: &str| run(&[file]).value["failures"][0].to_string();
+    for (file, told) in [
+        (
+            "checks/Waits.luau",
+            "checks/Waits.luau:3 still waits after 1 h of the test's time, in which every frame came",
+        ),
+        (
+            "checks/Never.luau",
+            "checks/Never.luau:3 waits for something that never happens offline",
+        ),
+    ] {
+        let failure = failure(file);
+        assert!(failure.contains(told), "{failure}");
+    }
+    let long = run(&["checks/Long.luau"]).value;
+    assert_eq!(
+        [&long["passed"], &long["failed"]],
+        [&json!(1), &json!(1)],
+        "{long}"
+    );
+    assert_eq!(long["printed"], json!(["quick"]));
+    let told = "checks/Long.luau > goes on: the tests ran for 6 s and were at checks/Long.luau:2, called from checks/Long.luau:7; no test after it ran";
+    assert_eq!(long["failures"], json!([told]));
+    assert!(!fx.root.join("renium.project.jsonc").exists());
+    assert!(run(&["checks/None.luau"]).error.is_some());
+}
+
+#[test]
+fn offline_tests_run_with_the_scripts_tried() {
+    let root = temp_dir("offline-with");
+    let fx = Fixture { root };
+    write_files(
+        &fx,
+        &[
+            (
+                "renium.project.jsonc",
+                "{ \"schemaVersion\": 1, \"tree\": {} }",
+            ),
+            ("src/ReplicatedStorage/Price.luau", "return 5\n"),
+            ("src/ReplicatedStorage/Kit/Part.luau", "return 1\n"),
+            (
+                "src/ReplicatedStorage/Price.spec.luau",
+                "it(\"costs\", function() expect(require(script.Parent.Price)).to.equal(5) end)\n",
+            ),
+            (
+                "src/ReplicatedStorage/Gone.spec.luau",
+                "it(\"is there\", function() error(\"it ran\") end)\n",
+            ),
+            (
+                "try/src/ReplicatedStorage/Price.luau",
+                "return require(script.Parent.Kit).base + 1\n",
+            ),
+            (
+                "try/src/ReplicatedStorage/Kit/init.luau",
+                "return { base = require(\"./Kit/Part\") + require(script.Wide.Deep) }\n",
+            ),
+            ("try/src/ReplicatedStorage/Kit/Wide/Deep.luau", "return 3\n"),
+            (
+                "try/src/ReplicatedStorage/Kit/Kit.spec.luau",
+                "it(\"holds\", function() expect(#script.Parent:GetChildren()).to.equal(3) end)\n",
+            ),
+            ("bad.luau", "local lamp = {}\nreturn lamp.on()\n"),
+        ],
+    );
+    let project = fx.path("renium.project.jsonc");
+    let folder = fx.path("try");
+    let run = |words: &[&str]| {
+        fx.text(&[&["test", "--offline"], words, &["--project", &project]].concat())
+    };
+    let gone = ["--with", "Gone.spec="];
+    let all = run(&["--with", &folder, gone[0], gone[1]]).ok();
+    assert_eq!([&all["passed"], &all["files"]], [2, 2], "{all}");
+    let said = all["trial"].as_str().unwrap();
+    for part in ["Price.luau", "new: ", "Kit/init.luau", "taken out: "] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    // The project's own run is as it was.
+    let own = run(&[]);
+    assert_eq!(own.value["passed"], 1, "{}", own.value);
+    assert!(own.value["failures"].to_string().contains("it ran"));
+    // One script, by its path in the project or in the folder tried.
+    for script in [
+        "src/ReplicatedStorage/Kit/Kit.spec.luau".to_string(),
+        fx.path("try/src/ReplicatedStorage/Kit/Kit.spec.luau"),
+    ] {
+        let one = run(&[&script, "--with", &folder]).ok();
+        assert_eq!([&one["passed"], &one["files"]], [1, 1], "{script}: {one}");
+    }
+    let bad = format!("Price={}", fx.path("bad.luau"));
+    let spec = "src/ReplicatedStorage/Price.spec.luau";
+    let told = run(&[spec, "--with", &bad]).value["failures"].to_string();
+    assert!(
+        told.contains("Price.luau:2: ") && told.contains("`lamp.on` is nil"),
+        "{told}"
+    );
+    for (words, why) in [
+        (&["--with", "Nobody="][..], "no script Nobody"),
+        (&["--with", "missing"], "no such folder or file"),
+        (
+            &[
+                "src/ReplicatedStorage/Gone.spec.luau",
+                "--with",
+                "Gone.spec=",
+            ],
+            "is not there with these --with",
+        ),
+    ] {
+        let error = run(words).error.unwrap();
+        assert!(error.contains(why), "{words:?}: {error}");
+    }
+}
+
 /// The commits of two branches that change a script below a mapped folder,
 /// more than one list holds.
 fn the_history_of_a_mapped_script(fx: &Fixture, project: &str) {
@@ -981,9 +1189,14 @@ fn import_rojo_and_init_convert_the_stock_rojo_place_project() {
         })
     );
     assert_eq!(converted["tree"]["Lighting"].get("$className"), None);
+    let scripts = &converted["tree"]["StarterPlayer"]["StarterPlayerScripts"];
+    assert_eq!(scripts["$className"], "StarterPlayerScripts", "{scripts}");
     let created = fx.text(&["init", &fx.path("")]);
     assert_eq!(created.error, None);
     let files = "created AGENTS.md, RENIUM.md, CLAUDE.md, renium.project.jsonc, .renium/.gitignore, RENIUM/\nGoes by default.project.json, which Rojo reads too: change the tree there";
+    // The project file names no class for the folder that players' scripts run from.
+    let scripts = built_instance(&fx, "StarterPlayerScripts", "Name");
+    assert_eq!(scripts["className"], "StarterPlayerScripts");
     assert!(created.stdout.contains(files), "{}", created.stdout);
     assert_eq!(
         built_instance(&fx, "Baseplate", "Anchored,CFrame,Size")["props"],
@@ -1703,6 +1916,115 @@ fn a_package_keeps_the_run_context_of_its_scripts() {
     assert!(stands("init.luau") && stands("Work.run-client.luau") && !stands("In"));
 }
 
+/// What a package's own project file maps comes along whole: a model, a text,
+/// data, and the tags and properties it gives.
+#[test]
+fn a_package_comes_with_its_models_texts_and_tags() {
+    let fx = empty_folder("wally-whole");
+    fx.json(&["init", &fx.path("")]).ok();
+    let folder = "Packages/_Index/a_kit@1.0.0/kit";
+    let project = r#"{"name": "kit", "tree": {
+  "$path": "src",
+  "$properties": {"Tags": ["Kit"]},
+  "Model": {"$path": "Kit.rbxm", "$properties": {"Tags": ["Made", "Whole"]}},
+  "License": {"$path": "LICENSE.txt"}
+}}"#;
+    let file = |name: &str| format!("{folder}/{name}");
+    let plain = |name: &str| format!("Packages/_Index/b_plain@1.0.0/plain/{name}");
+    write_files(
+        &fx,
+        &[
+            (
+                "wally.toml",
+                "[package]\nname = \"a/b\"\nversion = \"0.1.0\"\nregistry = \"r\"\nrealm = \"shared\"\n",
+            ),
+            (&file("default.project.json"), project),
+            (&file("LICENSE.txt"), "Free for all\n"),
+            (&file("src/init.luau"), "return 1\n"),
+            (&file("src/Data.json"), r#"{"rounds": 3}"#),
+            (&plain("init.luau"), "return 2\n"),
+        ],
+    );
+    write_model_file(&fx.root.join(file("Kit.rbxm")), &sample_model_dom());
+    fx.json(&["wally", "--project-root", &fx.path(""), "--skip-install"])
+        .ok();
+    let told = |name: &str, props: &str| built_instance(&fx, name, props);
+    assert_eq!(told("License", "Value")["props"]["Value"], "Free for all\n");
+    let data = told("Data", "Source");
+    assert!(data["props"]["Source"].as_str().unwrap().contains("rounds"));
+    assert_eq!(told("kit", "Tags")["props"]["Tags"], json!(["Kit"]));
+    let model = told("Model", "Tags");
+    assert_eq!(model["className"], "Model");
+    assert_eq!(model["props"]["Tags"], json!(["Made", "Whole"]));
+    assert_eq!(told("Base", "Transparency")["props"]["Transparency"], 0.5);
+    assert_eq!(told("plain", "Source")["props"]["Source"], "return 2\n");
+}
+
+/// Packages go over nothing that Wally did not put there, and its install
+/// empties no folder that holds something else.
+#[test]
+fn packages_replace_nothing_of_the_project() {
+    let fx = empty_folder("wally-own");
+    fx.json(&["init", &fx.path("")]).ok();
+    let manifest =
+        "[package]\nname = \"a/b\"\nversion = \"0.1.0\"\nregistry = \"r\"\nrealm = \"shared\"\n";
+    let own = "src/ReplicatedStorage/Packages/Mine.luau";
+    write_files(
+        &fx,
+        &[
+            ("wally.toml", manifest),
+            ("Packages/_Index/a_kit@1.0.0/kit/init.luau", "return 1\n"),
+            (own, "return 'mine'\n"),
+        ],
+    );
+    let root = fx.path("");
+    let import = ["wally", "--project-root", &root, "--skip-install"];
+    let refused = fx.json(&import).err();
+    assert!(refused.contains("Mine"), "{refused}");
+    assert!(refused.contains("--target-name"), "{refused}");
+    assert_eq!(fs::read_to_string(fx.path(own)).unwrap(), "return 'mine'\n");
+    fs::remove_file(fx.path(own)).unwrap();
+    fx.json(&import).ok();
+
+    write_files(
+        &fx,
+        &[
+            ("Packages/Notes.luau", "return 'mine'\n"),
+            (
+                "renium.project.jsonc",
+                r#"{"schemaVersion": 1, "mounts": [{"source": "Packages", "target": "ReplicatedStorage.Packages"}]}"#,
+            ),
+        ],
+    );
+    let refused = fx
+        .json(&[
+            "wally",
+            "--project-root",
+            &root,
+            "--wally-path",
+            "no-such-wally",
+        ])
+        .err();
+    assert!(refused.contains("Notes"), "{refused}");
+    assert!(fx.exists("Packages/Notes.luau"));
+}
+
+/// The sourcemap of every project in the repository stays out of Git.
+#[test]
+fn vci_leaves_the_sourcemaps_of_all_projects_out_of_git() {
+    let fx = Fixture::new("vci-sourcemaps");
+    fx.json(&["vci", "-r", &fx.path("")]).ok();
+    let maps = [
+        "sourcemap.json",
+        "places/lobby/sourcemap.json",
+        "tools/kit/sourcemap.json",
+    ];
+    let args = ["check-ignore"].iter().chain(&maps);
+    let args = args.map(ToString::to_string).collect::<Vec<_>>();
+    let ignored = crate::system::tools::run_git_checked("git", &args, &fx.root).unwrap();
+    assert_eq!(ignored.lines().collect::<Vec<_>>(), maps);
+}
+
 /// Copies of one file give the same id, and Rojo takes both.
 const SAME_IDS: &str = r#"{"className": "Folder", "children": [
   {"name": "Twin", "className": "Part", "id": "twin"},
@@ -1966,6 +2288,7 @@ fn a_pull_into_a_folder_further_up_writes_nowhere_else() {
         "games/places/lobby",
         &["default.project.json", "src", "instances", ".renium"],
     );
+    crate::system::files::wait_for_discards();
     let left = walkdir::WalkDir::new(fx.path("games/places/lobby/.renium"));
     for entry in left {
         let entry = entry.unwrap();
@@ -4054,6 +4377,31 @@ fn an_edit_changes_the_one_script_its_target_names() {
     assert_eq!(fs::read_to_string(&copy).unwrap(), "return 1\n");
 }
 
+#[test]
+fn links_that_are_up_to_date_are_neither_named_nor_written() {
+    let fx = Fixture::new("links-up-to-date");
+    let root = fx.path("");
+    let run = |args: &[&str]| fx.json(&[args, &["-r", &root]].concat()).ok();
+    let shared = "ReplicatedStorage.Shared";
+    let folder = ["--link-folder", "links", "--id", "shared", "--path", shared];
+    run(&[&["lkp", "--service", "ReplicatedStorage"], &folder[..]].concat());
+    let copy = ["--id", "shared", "--path", "ReplicatedStorage.Copy"];
+    run(&[&["lka", "--service", "ReplicatedStorage"], &copy[..]].concat());
+    let first = run(&["lk"]);
+    assert_ne!(first["changedPaths"], json!([]), "{first}");
+    let store = fx.store("ReplicatedStorage");
+    let held = || {
+        let written = fs::metadata(&store).unwrap().modified().unwrap();
+        (fs::read(&store).unwrap(), written)
+    };
+    let before = held();
+    let again = run(&["lk"]);
+    assert_eq!(again["processedTargets"], json!(2), "{again}");
+    let changed = again["changedPaths"].as_array().map_or(0, Vec::len);
+    assert_eq!(changed, 0, "{again}");
+    assert!(held() == before);
+}
+
 /// A metadata file describes its instance by name, so it has to go where that
 /// goes. Of two instances with the name it describes the first.
 #[test]
@@ -4405,4 +4753,37 @@ fn a_mounted_folder_takes_what_changed_where_it_may() {
     project("exclusive", "return 1\n");
     taken().ok();
     assert_eq!(held(), "return 2\n");
+}
+
+/// Only the files that took a value of the store count as written back.
+#[test]
+fn adapters_write_back_only_what_was_changed() {
+    let fx = empty_folder("adapter-syncback");
+    let adapters = ["one", "two"].map(|name| {
+        json!({
+            "source": format!("data/{name}.txt"),
+            "target": format!("ReplicatedStorage.{name}"),
+            "format": "txt",
+            "direction": "two-way",
+        })
+    });
+    let project = json!({"schemaVersion": 1, "adapters": adapters}).to_string();
+    write_files(
+        &fx,
+        &[
+            ("renium.project.jsonc", project.as_str()),
+            ("data/one.txt", "one"),
+            ("data/two.txt", "two"),
+        ],
+    );
+    let root = fx.path("");
+    let run = |args: &[&str]| fx.json(&[args, &["--project", &root]].concat()).ok();
+    run(&["ad", "build"]);
+    let changed = || run(&["ad", "syncback"])["changed"].clone();
+    assert_eq!(changed(), 0);
+    let value = ["-p", "Value", "--str", "zwei"];
+    run(&[&["bs", "ReplicatedStorage", "two"][..], &value].concat());
+    assert_eq!([changed(), changed()], [1, 0]);
+    let text = |name: &str| fs::read_to_string(fx.path(&format!("data/{name}.txt"))).unwrap();
+    assert_eq!([text("one"), text("two")], ["one", "zwei"]);
 }

@@ -106,6 +106,15 @@ fn pretty_prints_the_same_answer_over_several_lines() {
             mode.out
         );
     }
+    // This one has no --pretty of its own.
+    let preview = |mode: &str| {
+        let args = ["--output-mode", mode, "ad", "syncback", "--preview"];
+        let told = run(&scratch, &game, &args);
+        assert_eq!(told.json()["ok"], true, "{}", told.out);
+        told.out.trim_end().lines().count()
+    };
+    assert_eq!(preview("json"), 1);
+    assert!(preview("pretty") > 1);
 }
 
 #[test]
@@ -309,6 +318,19 @@ fn cloud_keys_are_kept_by_name_without_showing_them() {
     let scratch = Scratch::new("keys");
     scratch.checked_for_updates();
     let home = scratch.0.clone();
+    // Without a keychain in this home macOS asks the person at the screen.
+    #[cfg(target_os = "macos")]
+    {
+        let keychains = home.join("Library/Keychains");
+        std::fs::create_dir_all(&keychains).unwrap();
+        let made = std::process::Command::new("security")
+            .args(["create-keychain", "-p", "scratch"])
+            .arg(keychains.join("login.keychain-db"))
+            .env("HOME", &home)
+            .status()
+            .unwrap();
+        assert!(made.success());
+    }
     for (name, secret) in [
         ("first", "secret-one-0123456789"),
         ("second", "secret-two-0123456789"),
@@ -338,6 +360,94 @@ fn cloud_keys_are_kept_by_name_without_showing_them() {
     let left = run(&scratch, &home, &["oc", "key", "list"]).out;
     assert!(!left.contains("first") && left.contains("second"), "{left}");
     assert!(!run(&scratch, &home, &["oc", "key", "remove", "first"]).ok);
+}
+
+#[test]
+fn help_and_other_names_lead_to_the_command() {
+    let scratch = Scratch::new("help");
+    scratch.checked_for_updates();
+    let home = scratch.0.clone();
+    let shown = |line: &str| {
+        let told = run(&scratch, &home, &line.split(' ').collect::<Vec<_>>());
+        told.success();
+        let program = format!("Usage: renium{} ", std::env::consts::EXE_SUFFIX);
+        told.out.replace(&program, "Usage: rbx ")
+    };
+    for (line, same) in [
+        ("help co", "co --help"),
+        ("help oc key", "oc key --help"),
+        ("log --help", "co --help"),
+        ("loff --help", "lof --help"),
+    ] {
+        let help = shown(line);
+        assert!(help.len() > 100, "{line}: {help}");
+        assert_eq!(help, shown(same), "{line}");
+    }
+    assert!(shown("lof --help").contains("Usage: rbx lof"));
+    for (name, told) in [
+        ("statsu", &["Did you mean `rbx status` ("][..]),
+        (
+            "qqqqqq",
+            &["`rbx --help`", "`rbx docs ", "`rbx plugin list`"],
+        ),
+    ] {
+        let refused = run(&scratch, &home, &[name]);
+        assert!(!refused.ok, "{name}");
+        for part in told {
+            assert!(refused.err.contains(part), "{name}: {}", refused.err);
+        }
+    }
+}
+
+/// A person at a terminal reads it; a program that reads stderr does not
+/// expect it.
+#[cfg(unix)]
+#[test]
+fn a_newer_renium_is_told_on_a_terminal_alone_and_once_an_hour() {
+    use std::io::Read;
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    let (scratch, game) = project("terminal");
+    let record = scratch.state().join("update-check.json");
+    let mut checked: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    checked.as_object_mut().unwrap().remove("error");
+    checked["latestVersion"] = "99.0.0".into();
+    fs::write(&record, checked.to_string()).unwrap();
+    let command = |mode: &str| {
+        let mut command = scratch.command(&["--output-mode", mode, "f", "Workspace", "-n", "Door"]);
+        command.current_dir(&game).env("RENIUM_AGENT_CLI", "1");
+        command
+    };
+    let at_a_terminal = |mode: &str| {
+        let (mut terminal, mut inside) = (0, 0);
+        let none = std::ptr::null_mut();
+        // SAFETY: both numbers are written to, and the two files are this test's own.
+        let (mut terminal, inside) = unsafe {
+            let made = libc::openpty(&mut terminal, &mut inside, none, none.cast(), none.cast());
+            assert_eq!(made, 0, "{}", std::io::Error::last_os_error());
+            // Nothing said is an empty answer then instead of a wait for it.
+            libc::fcntl(terminal, libc::F_SETFL, libc::O_NONBLOCK);
+            (
+                fs::File::from_raw_fd(terminal),
+                OwnedFd::from_raw_fd(inside),
+            )
+        };
+        // A Mac forgets what was said once nobody has the inside open.
+        let _open = inside.try_clone().unwrap();
+        let done = command(mode).stderr(inside).output().unwrap();
+        assert!(done.status.success());
+        let mut told = [0; 4096];
+        let length = terminal.read(&mut told).unwrap_or(0);
+        String::from_utf8_lossy(&told[..length]).into_owned()
+    };
+    let notice = "99.0.0 is available";
+    let piped = command("text").output().unwrap();
+    assert!(piped.status.success());
+    assert!(!String::from_utf8_lossy(&piped.stderr).contains(notice));
+    assert!(!at_a_terminal("json").contains(notice));
+    let first = at_a_terminal("text");
+    assert!(first.contains(notice), "{first}");
+    assert!(!at_a_terminal("text").contains(notice));
 }
 
 #[test]
@@ -415,6 +525,70 @@ fn a_check_goes_as_far_as_its_options_say() {
         told.success();
         assert!(told.out.contains("seven"), "{}", told.out);
         assert!(told.out.contains("\"commands\":2"), "{}", told.out);
+    }
+}
+
+/// An offline test runs in throwaway copies of a project too.
+#[test]
+fn an_offline_test_leaves_the_guides_of_a_project_alone() {
+    let (scratch, game) = project("offline-guides");
+    let guide = game.join("RENIUM.md");
+    let old = "<!-- renium-version: 0.1.0 -->\nof another day\n";
+    fs::write(&guide, old).unwrap();
+    fs::write(game.join("one.spec.luau"), "print(\"ran\")\n").unwrap();
+
+    let told = run(&scratch, &game, &["test", "--offline", "one.spec.luau"]);
+
+    assert!(
+        told.ok && told.out.contains("ran"),
+        "{}{}",
+        told.out,
+        told.err
+    );
+    assert!(!told.err.contains("guides"), "{}", told.err);
+    assert_eq!(fs::read_to_string(&guide).unwrap(), old);
+    let told = run(&scratch, &game, &["tr", "Workspace"]);
+    assert!(told.err.contains("reread RENIUM.md"), "{}", told.err);
+    assert_ne!(fs::read_to_string(&guide).unwrap(), old);
+}
+
+/// A start that would refuse its `--with` is refused by the check before it.
+#[test]
+fn a_check_reads_what_a_start_tries_in_place_of_the_projects_scripts() {
+    let (scratch, game) = project("check-with");
+    let main = "Workspace/Main.server.luau";
+    for (folder, file, text) in [
+        ("laid", main, "print(1)\n"),
+        ("odd", "base/Main.server.luau", "print(1)\n"),
+        ("broken", main, "print(\n"),
+    ] {
+        let file = game.join("try").join(folder).join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+    fs::write(game.join("src").join(main), "print(0)\n").unwrap();
+
+    for (line, wrong) in [
+        ("play -s --with try/laid", ""),
+        ("play -s --with try/odd", "has no place in the project"),
+        ("play -r --with try/none", "try/none"),
+        ("test --until true --with try/broken", "Main.server.luau"),
+    ] {
+        let words = line.split(' ');
+        let told = run(
+            &scratch,
+            &game,
+            &["ck", "--"].into_iter().chain(words).collect::<Vec<_>>(),
+        );
+        let said = format!("{}{}", told.out, told.err).replace('\\', "/");
+        assert_eq!(told.ok, wrong.is_empty(), "{line}: {said}");
+        assert!(said.contains(wrong), "{line}: {said}");
+        if cfg!(unix) {
+            fs::write(game.join("turn.sh"), format!("rbx {line}\n")).unwrap();
+            let told = run(&scratch, &game, &["ck", "--", "bash", "turn.sh"]);
+            assert_eq!(told.ok, wrong.is_empty(), "{line}: {}", told.out);
+            assert!(told.out.contains(wrong), "{line}: {}", told.out);
+        }
     }
 }
 
@@ -599,8 +773,9 @@ fn an_update_replaces_the_installed_renium_or_leaves_it_as_it_was() {
     script(
         &editor,
         &format!(
-            "echo \"$@\" >> {}/asked\nprintf '1.90.0\\nabc\\nx64\\n'\n",
-            home.display()
+            "echo \"$@\" >> {}/asked\nprintf '1.90.0\\nabc\\n{}\\n'\n",
+            home.display(),
+            std::env::consts::ARCH
         ),
     );
     let extensions = home.join("extensions");

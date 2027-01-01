@@ -49,6 +49,12 @@ local BESIDE: { [string]: { [string]: string } } = {
 	VelocityConstraintMode = { LinearVelocity = "ForceLimitMode" },
 }
 
+-- Two names of one value: a write to either signals both.
+local OTHER_NAME: { [string]: { [string]: string } } = {
+	ClockTime = { Lighting = "TimeOfDay" },
+	TimeOfDay = { Lighting = "ClockTime" },
+}
+
 local PLACE = { "CFrame" }
 local JOINT = { "C0", "C1" }
 local MOVED = { CFrame = true }
@@ -130,6 +136,12 @@ function BridgeFollowers.beside(instance: Instance, name: string, read): (string
 		return nil, nil
 	end
 	return beside, select(2, read(instance, beside))
+end
+
+-- The other name that a write of `name` signals too.
+function BridgeFollowers.otherName(instance: Instance, name: string): string?
+	local classes = OTHER_NAME[name]
+	return if classes ~= nil then classes[instance.ClassName] else nil
 end
 
 -- Whether the value `name` goes ahead of those that it can change.

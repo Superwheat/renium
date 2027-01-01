@@ -1780,7 +1780,7 @@ pub(crate) fn append_aligned_settings_push_plan(
                 reset_properties,
                 attributes: Map::new(),
                 deleted_attributes,
-                attributes_complete: false,
+                ..Default::default()
             });
         }
     }

@@ -144,7 +144,7 @@ impl<'f> PushedStore<'f> {
             let properties = &mut document.instances[row].properties;
             properties.extend(value.map(|value| (context.to_string(), value)));
         }
-        let held = build_editor_source_paths_by_index(&document, service, Path::new(""));
+        let held = named_source_paths_by_index(&document, service, Path::new(""));
         Ok(in_files
             .iter()
             .zip(paths)
@@ -1219,7 +1219,7 @@ impl<'t> StructurePull<'t> {
 
     /// The file of each script of the store.
     fn script_paths(&self) -> Vec<Option<PathBuf>> {
-        build_editor_source_paths_by_index(&self.document, self.service, Path::new(""))
+        named_source_paths_by_index(&self.document, self.service, Path::new(""))
     }
 
     /// Refuses what a change of instances does beside them: a package takes

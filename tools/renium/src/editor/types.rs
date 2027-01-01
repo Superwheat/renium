@@ -103,6 +103,10 @@ pub(crate) struct EditorPropertyChange {
     /// `attributes` is the whole map; Studio drops attributes absent from it.
     #[serde(skip_serializing_if = "is_false")]
     pub(crate) attributes_complete: bool,
+    /// Values of a new instance that Studio is only asked whether it kept
+    /// them: what it did not is read back.
+    #[serde(skip_serializing_if = "is_false")]
+    pub(crate) extremes: bool,
 }
 
 // Font.new cannot carry the serializer's cached face, and even a missing cache
@@ -1409,6 +1413,8 @@ pub(crate) struct EditorBinaryImport {
     pub(crate) post_apply_properties_by_path: HashMap<String, HashSet<String>>,
     pub(crate) external_references_post_applied: bool,
     pub(crate) viewport_references_post_applied: bool,
+    /// The outermost values of the new instances.
+    pub(crate) extremes: Vec<EditorPropertyChange>,
     pub(crate) imported: OnceLock<ImportedPlaces>,
 }
 

@@ -59,6 +59,9 @@ fn studio_that_sends(operation: u16, parameters: &Value) -> Value {
         parameters["tool"].as_str(),
         endpoint.map(|path| path.trim_end_matches('?')),
     ) {
+        (Some("get_permissions"), _) if arguments["experience_id"] != 10 => json!({
+            "daemonRefuses": "The open place isn't published. Publish it first, or pass the experience_id of another experience",
+        }),
         (Some("get_permissions"), _) => json!({ "result": { "experience": {
             "preset": "Custom",
             "permissions": [
@@ -97,6 +100,11 @@ fn without_a_key_the_open_studio_sends_what_its_user_allows() {
     let may = without(&["key"]).unwrap();
     assert_eq!(may["allowed"], 1);
     assert_eq!(may["notAllowed"], json!(["universe.place:write"]));
+    let of_no_game = refused(keyless(&["key"]));
+    assert!(
+        of_no_game.ends_with("or name another game with `--universe ID`"),
+        "{of_no_game}"
+    );
     let games = without(&["games"]).unwrap();
     assert_eq!(games["count"], 2, "{games}");
     let found = without(&["games", "anns obby"]).unwrap();

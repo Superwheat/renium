@@ -407,20 +407,6 @@ pub(crate) fn is_wine() -> bool {
     false
 }
 
-/// A new folder that programs can be run from, which the temporary one is not
-/// everywhere, and what removes it at the end.
-#[cfg(unix)]
-pub(crate) fn folder_for_programs(tag: &str) -> (PathBuf, impl Drop) {
-    struct Removed(PathBuf);
-    impl Drop for Removed {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    let folder = crate::system::files::create_unique_directory(&built(""), tag).unwrap();
-    (folder.clone(), Removed(folder))
-}
-
 /// Whether this is the process that runs only `test`, the full name of the
 /// calling test. If not, starts it, and the test passed there.
 pub(crate) fn runs_in_its_own_process(test: &str) -> bool {

@@ -154,7 +154,7 @@ fn run(command: Commands, project: Option<&Path>) -> Result<()> {
             })
         }
         Commands::Test(args) => match &args.offline {
-            Some(asked) => crate::project::unit_tests::run(asked, project),
+            Some(asked) => crate::project::unit_tests::run(asked, &args.with, project),
             None => start_stop_play_command(args.into_play_args()),
         },
         Commands::ListClients(args) => list_clients_command(args),

@@ -6464,6 +6464,9 @@ pub(crate) fn send_editor_change_batches_with_options(
         rows.extend(property_changes.iter().cloned());
         if import.native_replacement.is_none() {
             rows.extend(pre_import_changes);
+        }
+        rows.extend(import.extremes.iter().cloned());
+        if import.native_replacement.is_none() {
             rows.retain(|row| payload_verified_services.contains(&row.service));
         }
         let verified_fields = verify_native_property_rows(
@@ -7169,9 +7172,13 @@ fn written_fields<'c>(
         };
         let by_plugin = binary_import.is_some_and(|import| import.native_replacement.is_none());
         let beside = after_import.iter().filter(|_| by_plugin).filter(imported);
+        let extremes = binary_import
+            .into_iter()
+            .flat_map(|import| &import.extremes);
         let rows = (changes.property_changes.iter())
             .filter(|row| !imported(row))
             .chain(beside)
+            .chain(extremes)
             .filter(|row| row.service == service)
             .cloned();
         WrittenFields {
@@ -7416,6 +7423,11 @@ impl PropertyCheck {
             "Studio did not retain native supplemental properties: {}",
             mismatches.join(", ")
         );
+        // Values nothing can read say nothing of a range.
+        unread.retain(|(row, _): &(usize, String)| {
+            verified += u64::from(rows[*row].extremes);
+            !rows[*row].extremes
+        });
         // What a new instance holds is the plugin's to read.
         let (mut unread, resets) = (unread.into_iter())
             .partition::<Vec<_>, _>(|(row, name)| rows[*row].properties.contains_key(name));
@@ -7758,6 +7770,77 @@ mod source_change_tests {
         assert_eq!(sent(&changes), [folder]);
     }
 
+    /// An outermost value of a new instance that Studio did not keep fails no
+    /// push: its service is not noted as verified, so that it is read back.
+    #[test]
+    fn a_new_instance_whose_value_studio_did_not_keep_is_read_back() {
+        let mut import = crate::editor::sync::sync_tests::replacement_fixture();
+        import.groups[0].additive = true;
+        import.groups[0].instance_identities = Some(crate::editor::types::EditorBinaryStructure {
+            strings: Vec::new(),
+            nodes: String::new(),
+        });
+        let service = import.groups[0].service.clone();
+        let path = vec![service.clone(), "Wide".to_string()];
+        let root = crate::editor::types::EditorBinaryRootPath {
+            path_segments: path.clone(),
+            path_ordinals: vec![1, 1],
+        };
+        import.groups[0].root_paths.push(root);
+        import.extremes.push(EditorPropertyChange {
+            service: service.clone(),
+            path_segments: path.clone(),
+            path_ordinals: vec![1, 1],
+            class_name: "Part".into(),
+            properties: Map::from_iter([
+                (
+                    "Size".into(),
+                    json!({"_type": "Vector3", "x": 5000, "y": 1, "z": 1}),
+                ),
+                ("Hidden".into(), json!(4)),
+            ]),
+            extremes: true,
+            ..Default::default()
+        });
+        let mut changes = EditorChangeSet::default();
+        changes.instance_changes.push(EditorInstanceChange {
+            mode: "upsertInstances".into(),
+            service: service.clone(),
+            allow_deletes: false,
+            instances: vec![EditorInstanceDescriptor {
+                class_name: "Part".into(),
+                path_segments: path,
+                path_ordinals: vec![1, 1],
+                ..Default::default()
+            }],
+            preserve_instances: Vec::new(),
+        });
+        for kept in [true, false] {
+            let bridge = crate::studio::bridge::routing_tests::fixture();
+            let mut summary = Map::from_iter([("instancesVerified".into(), json!({&service: 0}))]);
+            let check = verify_in_place_editor_fields(
+                &bridge,
+                &changes,
+                (Some(&import), &[]),
+                Some("push"),
+                &Default::default(),
+                &Default::default(),
+                &mut summary,
+            );
+            let check = check.unwrap().unwrap();
+            let request = check.request();
+            assert_eq!(request["propertyChanges"][0]["extremes"], true);
+            let answer = json!({
+                "ok": true, "verifyOnly": true, "errors": 0, "verifyMismatches": [],
+                "verified": u8::from(kept), "unverifiedProperties": [{"row": 1, "name": "Hidden"}],
+            });
+            check.take_in(&bridge, vec![answer], &mut summary).unwrap();
+            let verified = summary.get("fieldVerifiedServices");
+            assert_eq!(verified, kept.then(|| json!([&service])).as_ref());
+            assert!(!summary.contains_key(UNPROVEN));
+        }
+    }
+
     #[test]
     fn property_rows_fill_the_requests_the_plugin_takes() {
         let row = |value: &str| EditorPropertyChange {
@@ -7770,7 +7853,7 @@ mod source_change_tests {
             reset_properties: Vec::new(),
             attributes: Map::new(),
             deleted_attributes: Vec::new(),
-            attributes_complete: false,
+            ..Default::default()
         };
         let long = "x".repeat(MAX_BRIDGE_CHUNK_BYTES / 2);
         for (values, sizes) in [
