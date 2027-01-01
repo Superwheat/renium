@@ -81,7 +81,7 @@ Size small = baseplate fixture. All rows run on Windows, macOS and Linux.
 | LOOK-008 | places of a running game | `sc -p 1 --visit` with an attribute, a tag and a path that is not there; `go tag:Shop --tp` | both places in one picture; the third in `missing`; the player where it was before; at the shop after `go` |
 | LOOK-101 | states | `sc --states` with two states, `--levels`, a folder for `-o`; a state without a name | each picture in its color and in a file of its own; the last state stays; the form that works |
 | LOOK-102 | how much it shows | `sc --fov --level` at two widths | the same share of the height; camera and level as before |
-| LOOK-103 | light and eyes | `sc --lit` in a closed dark room, `--from spawn` | much brighter; Lighting as before; eyes above the spawn |
+| LOOK-103 | light and eyes | `sc --lit` in a closed dark room, `--from spawn` with one spawn and with two | much brighter; Lighting as before; eyes above the spawn, of two the one beside what it looks at |
 | LOOK-104 | maps | `sc --look-at` a map with a table that floats, `bs --ground --push` | the table by name; table and cup lower in Studio; nothing floats |
 | LOOK-105 | animations | `--look-at R15 --play` of two KeyframeSequences | poses and `motion`; the loop that jumps; nothing left in Workspace |
 | LOOK-106 | a player's screen | `sc -p 1 --crop` with two forms of a path, `--annotate`, `--no-ui --wait-assets`, `inp click X,Y@480` | the element alone; no interface and no wait for its pictures; the click lands |
@@ -89,6 +89,7 @@ Size small = baseplate fixture. All rows run on Windows, macOS and Linux.
 | LOOK-108 | levels in Play | `gfx auto`, `gfx set --play` to neighbors, `sc --level`, `--size`, `rs --size`, a far `--look-at` | the level set a second later and after each |
 | LOOK-109 | designs and languages | `mip` from HTML, `sc --like` before and after a move, `--language de` | nothing, then the move in pixels; the text that German cuts off |
 | LOOK-110 | a screen at rest | `sc` with and without `--no-settle` while a screen moves, `dev set --preview --orientation --details --result` | the end of the move; the screen as it is; the device turned |
+| LOOK-111 | characters | `sc --look-at` an R15 built right, then with an anchored arm, a loose part and a wrong HipHeight | nothing; the three by name |
 | FILM-101 | the game's clock | `re --at-ms`, `rf --at-game` right before and after a change, `--frames`, four films, five | the colors of before and after; length and `gameTime` of what passed |
 | FILM-102 | jumps and gaps | films of a swarm that moves, one that vanishes piece by piece, a client that stands still, one still standing at `re` | nothing; 8 and the next page; `gaps` and the true length; ended at once |
 | FILM-103 | films and their Play | `play -x` during a film, `re`; `rs` in the next Play without `re` | the film; where the last one is; no conflict |
@@ -97,6 +98,7 @@ Size small = baseplate fixture. All rows run on Windows, macOS and Linux.
 | FILM-106 | following | `rs --look-at` a runner `--size 1080x1920 --no-ui`, `--quality 5` and 95 | the runner in the middle; the player's camera as it was; a smaller file |
 | FILM-107 | inputs | `inp --frames-ms --crop`, `--profile`, `--failure-shot`, `wait --result --shot` | before and after the press; frame times and what was hit; a picture of the failure; value and picture |
 | FILM-108 | sounds | three sounds in a film, two of them the same at once, `rs --no-audio` | each with its time; the two named; no sound track |
+| FILM-109 | animations | `rs --studio --look-at R15 --play` a KeyframeSequence, `re` | other poses half a second later; `motion`; nothing left in Workspace |
 
 ## F. Tests and what is read from them (areas/sessions.py)
 

@@ -325,6 +325,10 @@ def how_much_a_picture_shows(ctx: Context):
         rows = _pixels(picture)
         high = sum(_red(row[len(row) // 2]) for row in rows)
         ctx.expect(56 <= high <= 64, f"half the height at 53.13 degrees in {size}: {high} of 120 rows")
+    narrow = ctx.root / "narrow.png"
+    ctx.rbx("sc", "--look-at", "Workspace.Sign", "--size", "80x320", "-o", str(narrow), timeout=120)
+    across = _pixels(narrow)[160]
+    ctx.expect(_red(across[40]) and not _red(across[1]) and not _red(across[-2]), f"all of a thing in a narrow picture: {across[1]} {across[40]} {across[-2]}")
     ctx.expect(ctx.luau(camera) == before, f"the camera and the level as before: {before} {ctx.luau(camera)}")
 
 
@@ -349,6 +353,9 @@ def dark_places_and_eyes(ctx: Context):
     ctx.expect(ctx.luau(light) == before, f"the light as before: {before} {ctx.luau(light)}")
     eyes = ctx.rbx("sc", "--from", "spawn", "-o", str(ctx.root / "eyes.png"), timeout=120).pointer("/view/from")
     ctx.expect(abs(eyes[0] - 200) < 3 and 303 < eyes[1] < 308 and abs(eyes[2]) < 3, f"a player's eyes on the spawn: {eyes}")
+    ctx.luau("local s = workspace:FindFirstChildWhichIsA('SpawnLocation', true):Clone() s.Name = 'Second' s.Position = Vector3.new(30, 600, 0) s.Parent = workspace return true")
+    near = ctx.rbx("sc", "--from", "spawn", "--look-at", "0,603,0", "-o", str(ctx.root / "near.png"), timeout=120)
+    ctx.expect(abs(near.pointer("/view/from")[0] - 30) < 3 and "Workspace.Second, the nearest of 2 spawns" in str(near.json), f"the spawn beside what it looks at: {near.json}")
 
 
 def map_judged_and_set_down(ctx: Context):
@@ -400,6 +407,27 @@ SCREEN = (
     "local late = Instance.new('ImageLabel') late.Name = 'Late' late.Image = 'rbxassetid://1' late.Size = UDim2.fromOffset(40, 40) late.Position = UDim2.fromScale(0.5, 0.2) late.Parent = s s.Parent = game.StarterGui "
     "local c = Instance.new('LocalScript') c.Name = 'Count' c.Source = [[script.Parent.Corner.Activated:Connect(function() script.Parent:SetAttribute('Hits', (script.Parent:GetAttribute('Hits') or 0) + 1) end)]] c.Parent = s return true"
 )
+
+
+def faults_of_a_character(ctx: Context):
+    """LOOK-111: a look at a character names the limb that is Anchored, the part that is joined to nothing and a
+    HipHeight that does not fit its legs, and nothing of the kind where it is built right."""
+    ctx.open_studio()
+    ctx.luau(
+        "local m = game.Players:CreateHumanoidModelFromDescription(Instance.new('HumanoidDescription'), Enum.HumanoidRigType.R15) m.Name = 'Guard' m.HumanoidRootPart.Anchored = true m:PivotTo(CFrame.new(0, 500, 0)) m.Parent = workspace return true"
+    )
+    faults = ("LeftUpperArm is Anchored, so no animation moves it", "Hat is joined to nothing", "HipHeight")
+
+    def told(name: str) -> str:
+        return str(ctx.rbx("sc", "--look-at", "Workspace.Guard", "-o", str(ctx.root / f"{name}.png"), timeout=180).get("looksWrong"))
+
+    good = told("good")
+    ctx.expect(not any(fault in good for fault in faults), f"a character built right: {good}")
+    ctx.luau(
+        "local m = workspace.Guard m.LeftUpperArm.Anchored = true m.Humanoid.HipHeight += 2 local h = Instance.new('Part') h.Name = 'Hat' h.Size = Vector3.one h.Anchored = true h.Position = m.Head.Position + Vector3.yAxis h.Parent = m return true"
+    )
+    bad = told("bad")
+    ctx.expect(all(fault in bad for fault in faults) and "floats" in bad, f"its three faults: {bad}")
 
 
 def screen_of_a_player(ctx: Context):
@@ -528,7 +556,7 @@ def a_screen_that_comes_to_rest(ctx: Context):
     ctx.open_studio()
     ctx.luau(
         "local s = Instance.new('ScreenGui') s.Name = 'Slide' s.ResetOnSpawn = false s.IgnoreGuiInset = true local f = Instance.new('Frame') f.Name = 'Cover' f.BorderSizePixel = 0 f.Size = UDim2.fromScale(1, 1) f.BackgroundColor3 = Color3.new(1, 0, 0) f.Parent = s "
-        "local c = Instance.new('LocalScript') c.Source = [[local f = script.Parent.Cover script.Parent:GetAttributeChangedSignal('Go'):Connect(function() f.BackgroundColor3 = Color3.new(1, 0, 0) for i = 1, 60 do f.Position = UDim2.fromOffset(i, 0) task.wait() end f.Position = UDim2.new() f.BackgroundColor3 = Color3.new(0, 0, 1) end)]] c.Parent = s s.Parent = game.StarterGui return true"
+        "local c = Instance.new('LocalScript') c.Source = [[local f = script.Parent.Cover script.Parent:GetAttributeChangedSignal('Go'):Connect(function() f.BackgroundColor3 = Color3.new(1, 0, 0) local began = os.clock() while os.clock() - began < 1 do f.Position = UDim2.fromOffset((os.clock() - began) * 60, 0) task.wait() end f.Position = UDim2.new() f.BackgroundColor3 = Color3.new(0, 0, 1) end)]] c.Parent = s s.Parent = game.StarterGui return true"
     )
     shown = ctx.rbx("dev", "set", "iPad 10th Generation", "off", "--preview", "StarterGui.Slide", "--shot", str(ctx.root / "closed.png"), timeout=120).get("devices") or []
     ctx.expect(len(shown) == 2 and all(_size(Path(entry["shot"]))[0] > 400 for entry in shown), f"the closed screen on each: {shown}")
@@ -542,6 +570,7 @@ def a_screen_that_comes_to_rest(ctx: Context):
             ctx.rbx("sc", "-p", "1", *words, "--size", "64x36", "-o", str(picture), timeout=60)
             pixel = _pixels(picture)[18][32]
             ctx.expect(right(pixel), f"sc {' '.join(words)}: {pixel}")
+            time.sleep(1.5)
         told = ctx.rbx("dev", "set", "iPad 10th Generation", "--orientation", "portrait", "--details", "--result", "local s = workspace.CurrentCamera.ViewportSize return s.Y > s.X", timeout=120)
         ctx.expect("True" in str(told.json) and "Portrait" in str(told.json) and len(str(told.json)) > 500, f"--orientation, --details and --result: {told.json}")
         ctx.rbx("dev", "off", timeout=60)
@@ -568,6 +597,7 @@ SCENARIOS = [
     Scenario("LOOK-108", "levels that stay", "small", levels_that_stay, exclusive=True),
     Scenario("LOOK-109", "screen beside its design", "small", screen_beside_its_design),
     Scenario("LOOK-110", "a screen that comes to rest", "small", a_screen_that_comes_to_rest, exclusive=True),
+    Scenario("LOOK-111", "faults of a character", "small", faults_of_a_character),
     Scenario("TOOL-009", "saves of a test are a copy", "small", saves_of_a_test_are_a_copy),
     Scenario("TOOL-010", "variants measured in turns", "small", variants_measured_in_turns),
     Scenario("TOOL-011", "way planned in Edit", "small", way_planned_in_edit),

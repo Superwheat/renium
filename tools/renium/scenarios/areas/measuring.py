@@ -138,7 +138,7 @@ def a_slow_player_and_errors(ctx: Context):
         plain = ctx.rbx("perf", "-p", "1", "--seconds", "2", timeout=120)
         ctx.rbx("pf", "use", "4x", "-p", "1", timeout=60)
         slowed = ctx.rbx("perf", "-p", "1", "--seconds", "3", timeout=120)
-        ctx.expect("4" in str(slowed.get("slowed") or slowed.get("weak") or slowed.get("note")), f"marked as slowed: {str(slowed.json)[:1100]}")
+        ctx.expect("works 4 times slower" in str(slowed.json) and "times slower" not in str(plain.json), f"marked as slowed: {str(slowed.json)[:1100]}")
         ctx.expect("the round has no map" in str(slowed.get("errors")), f"the game's errors: {slowed.get('errors')}")
         times = [found.pointer("/splitMs/scripts") or 0 for found in (plain, slowed)]
         ctx.expect(2.5 * times[0] < times[1] < 6 * times[0], f"the same work at a quarter of the speed: {times}")
@@ -155,7 +155,8 @@ def what_a_join_waits_for(ctx: Context):
     ctx.luau("local s = Instance.new('LocalScript') s.Name = 'SlowStart' s.Source = [[local t = os.clock() while os.clock() - t < 0.5 do end]] s.Parent = game.ReplicatedFirst return true")
     try:
         joined = ctx.rbx("play", "-s", "--join", timeout=300)
-        ctx.expect(joined.get("join") and "SlowStart" in str(joined.get("join")), f"--join: {str(joined.json)[:1500]}")
+        told = joined.get("join") or {}
+        ctx.expect(all("SlowStart" in str(told.get(part)) for part in ("scripts", "frozen")) and "ready" in str(told.get("phases")), f"--join: {str(joined.json)[:1500]}")
     finally:
         _stop(ctx)
 

@@ -10,7 +10,7 @@ from pathlib import Path
 
 from run import Context, Scenario
 
-from areas.looks import _blue, _pixels, _played, _red, _size, _stop
+from areas.looks import WALK, _blue, _pixels, _played, _red, _size, _stop
 
 # A wall in front of the camera that fills the picture, and the camera on it.
 WALL = (
@@ -194,9 +194,10 @@ def film_through_a_play(ctx: Context):
     time.sleep(1)
     _stop(ctx)
     time.sleep(1)
-    ended = _ended(ctx)
     took = 1000 * (time.monotonic() - began)
-    ctx.expect(took - 4000 < ended.get("durationMs") < took + 600 and ended.get("frames") > 30, f"{took:.0f} ms passed: {ended.json}")
+    ended = _ended(ctx)
+    most = 1000 * (time.monotonic() - began)
+    ctx.expect(took - 2000 < ended.get("durationMs") < most + 600 and ended.get("frames") > 30, f"{took:.0f} ms passed: {ended.json}")
     for at in (200, ended.get("durationMs") - 300):
         pixel = _middle(ctx, film, "--at-ms", str(at))
         ctx.expect(_red(pixel), f"at {at} ms: {pixel}")
@@ -296,6 +297,27 @@ def sounds_of_a_film(ctx: Context):
         _stop(ctx)
 
 
+def film_of_an_animation(ctx: Context):
+    """FILM-109: rs --look-at R15 --play films an animation that was never uploaded as it runs, from its begin, re
+    tells how it moves, and nothing of the rig stays."""
+    ctx.open_studio()
+    count = "return #workspace:GetChildren()"
+    ctx.luau(WALK.replace("{end}", "30"))
+    before, film = ctx.luau(count), ctx.root / "walk.mp4"
+    ctx.rbx("rs", "--studio", "--look-at", "R15", "--play", "ServerStorage.Walk", "--size", "640x360", "-o", str(film), timeout=180)
+    time.sleep(2.2)
+    ended = _ended(ctx)
+    ctx.expect(ended.get("motion"), f"how it moves: {str(ended.json)[:900]}")
+    poses = []
+    for at in ("100", "600"):
+        picture = ctx.root / f"pose{at}.png"
+        ctx.rbx("rf", str(film), "--at-ms", at, "-o", str(picture), timeout=60)
+        poses.append([pixel for row in _pixels(picture) for pixel in row])
+    other = sum(max(abs(a - b) for a, b in zip(*pair)) > 40 for pair in zip(*poses)) / len(poses[0])
+    ctx.expect(other > 0.002, f"share of the picture that differs half a second later: {other:.4f}")
+    ctx.expect(ctx.luau(count) == before, "nothing of it stays in Workspace")
+
+
 SCENARIOS = [
     Scenario("FILM-101", "moments by the game's clock", "small", moments_by_the_game_clock),
     Scenario("FILM-102", "what changes at once", "small", what_changes_at_once),
@@ -305,4 +327,5 @@ SCENARIOS = [
     Scenario("FILM-106", "film that follows", "small", film_that_follows),
     Scenario("FILM-107", "input and what it shows", "small", input_and_what_it_shows, exclusive=True),
     Scenario("FILM-108", "sounds of a film", "small", sounds_of_a_film),
+    Scenario("FILM-109", "film of an animation", "small", film_of_an_animation),
 ]

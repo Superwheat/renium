@@ -2117,7 +2117,7 @@ fn set_property_takes_a_place_back_to_its_default() {
 fn commands_without_studio_leave_its_sound_alone() {
     for (line, resumes) in [
         (&["rbx", "ck"][..], false),
-        (&["rbx", "report", "x"], false),
+        (&["rbx", "report"], false),
         (&["rbx", "some-plugin"], false),
         (&["rbx", "status"], true),
     ] {
