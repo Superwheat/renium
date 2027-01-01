@@ -1731,13 +1731,14 @@ fn with_rows_of_projects(
         .collect::<AHashSet<_>>();
     let mut whole = None;
     for (owner, folder, below) in projects {
-        // A script beside the folder has a row of this name too.
+        // A script beside the folder has a row of this name too, after its own.
         let stands = |row: &usize| {
             let is_folder = !is_lua_source_class(&held.instances[*row].class_name);
             (is_folder, !children[*row].is_empty())
         };
         let project = named(&held, &children, below)
             .into_iter()
+            .rev()
             .max_by_key(stands);
         let project = project
             .filter(|row| stands(row) != (false, false) || script_of_folder(folder).is_some());

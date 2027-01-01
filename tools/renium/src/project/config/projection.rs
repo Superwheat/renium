@@ -3078,11 +3078,8 @@ fn merge_settings_document_at_target(
             let child = held.get_mut(parent).and_then(|children| {
                 let mut found = None;
                 for (at, child) in children.iter().enumerate() {
-                    // Of several files, the one whose instance this is not comes
-                    // anew behind the others, so it is the last.
                     if let Some(far) = unlike(*child)
-                        && found
-                            .is_none_or(|(held, _)| far < held || of_files && far == held && far.1)
+                        && found.is_none_or(|(held, _)| far < held)
                     {
                         found = Some((far, at));
                         if far == (false, false, false, false) {
@@ -4430,6 +4427,11 @@ fn stage_standing(
             counts.get(place).is_some_and(|count| *count > 1) && !made.contains(place)
         };
         let projects = projects_with_folders(&folder_projects, &transformed, is_beside_files)?;
+        // Rojo builds what a folder is before the scripts of its name.
+        let first = projects.iter().filter(|(_, is_last)| !**is_last);
+        first
+            .into_iter()
+            .try_for_each(|(place, _)| make_folder(place))?;
         merge_source_store(stage, source, target, store.take())?;
         let below = (!target.is_empty()).then_some(target);
         let rest = (counts, projects);
@@ -4753,11 +4755,9 @@ impl SharedPlaces {
     ) -> Result<Self> {
         let folder = stage.join(service);
         fs::create_dir_all(&folder)?;
-        let (last, first) = (projects.iter()).partition::<Vec<_>, _>(|(_, is_last)| **is_last);
-        first.iter().try_for_each(|(place, _)| make_folder(place))?;
-        if !last.is_empty() {
+        if projects.values().any(|is_last| *is_last) {
             stage_rows(&folder, service, below)?;
-            for (place, _) in last {
+            for (place, _) in projects.iter().filter(|(_, is_last)| **is_last) {
                 make_folder(place)?;
                 // It would be the first where it stands the next time.
                 note_made(stage, place);

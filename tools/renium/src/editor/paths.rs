@@ -744,41 +744,8 @@ fn service_source_files(service: &str, service_dir: &Path) -> Result<SourceFiles
         }
     }
     twins::luau_first(&mut scripts, |(file, _)| file);
-    files_before_folders(&mut scripts);
     let listed = ListedFiles::of(&listing, service_dir);
     Ok(SourceFiles { scripts, listed })
-}
-
-/// Puts each of the sorted `scripts` that is an instance beside the folder of its
-/// name before what that holds, as the composed copy does (`folders_last`): an edit
-/// of a store counts them as `rbx tr` shows them.
-fn files_before_folders(scripts: &mut [SourceFile]) {
-    for at in 1..scripts.len() {
-        let (file, spec) = &scripts[at];
-        let Some(above) = (file.parent()).filter(|_| spec.apart.is_some() && !spec.is_init) else {
-            continue;
-        };
-        let (start, name) = (above.as_os_str().len() + 1, spec.instance_name.as_bytes());
-        // Before it stand those below the folder, and others whose names begin so.
-        let begins_so = |(other, _): &&SourceFile| {
-            let named = other.as_os_str().as_encoded_bytes().get(start..);
-            let named = named.and_then(|named| named.get(..name.len()));
-            named.is_some_and(|named| named.eq_ignore_ascii_case(name)) && other.starts_with(above)
-        };
-        let before = scripts[..at].iter().rev().take_while(begins_so);
-        let is_below = |(other, _): &SourceFile| {
-            let rest = &other.as_os_str().as_encoded_bytes()[start + name.len()..];
-            rest.first()
-                .is_some_and(|next| std::path::is_separator(char::from(*next)))
-        };
-        let first = before
-            .enumerate()
-            .filter(|(_, other)| is_below(other))
-            .last();
-        if let Some((back, _)) = first {
-            scripts[at - 1 - back..=at].rotate_right(1);
-        }
-    }
 }
 
 /// Gives `document` the scripts that `files` hold, as a push does: a file it

@@ -7242,6 +7242,12 @@ mod tests {
             let (ids, classes) = shown()?;
             assert_eq!(ids.len(), 4, "{tree} {kind:?} {held:?}");
             assert_eq!(ids, of_name(&store)?.0, "{tree} {kind:?} {held:?}");
+            if held.is_empty() {
+                // As Rojo builds them.
+                let own = ["Folder", "ModuleScript"][usize::from(kind.len() > 1)];
+                let wanted = [own, "LocalScript", "ModuleScript", "Script"];
+                assert_eq!(classes, wanted, "{tree} {kind:?}");
+            }
             // A service without other sources has its files only once it is read.
             if before.len() == classes.len() {
                 assert_eq!(classes, before, "{tree} {kind:?} {held:?}");
