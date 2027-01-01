@@ -204,7 +204,7 @@ fn default_key_env() -> String {
 }
 
 fn agent_builder() -> ureq::AgentBuilder {
-    ureq::AgentBuilder::new()
+    crate::system::tools::web()
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(30))
         .timeout_write(Duration::from_secs(30))
@@ -572,10 +572,9 @@ fn execute_request(
         return Err(bad_request(format!("Unsupported method {method}")));
     }
     let (host, path) = address(identity, request)?;
-    // Only Open Cloud itself is sent the credential.
-    let auth = match host {
-        API_ROOT => auth,
-        _ => &CloudAuth::Anonymous,
+    let auth = match takes_credential(host, &path) {
+        true => auth,
+        false => &CloudAuth::Anonymous,
     };
     let mut url = url::Url::parse(&format!("{host}{path}"))
         .map_err(|error| bad_request(format!("Invalid path: {error}")))?;
@@ -1321,6 +1320,19 @@ fn split_host(address: &str) -> (&str, &str) {
         plain.then_some("https://".len() + name.len() + DOMAIN.len())
     });
     host.map_or((API_ROOT, address), |end| address.split_at(end))
+}
+
+/// Whether Roblox reads the credential there: Open Cloud does, and so do the
+/// 3D thumbnails, which only their own host has.
+fn takes_credential(host: &str, path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or(path);
+    host == API_ROOT || host == "https://thumbnails.roblox.com" && path.ends_with("-3d")
+}
+
+/// Whether anybody is answered there, without a credential.
+pub(super) fn is_public(address: &str) -> bool {
+    let (host, path) = split_host(address.trim());
+    !takes_credential(host, path)
 }
 
 /// The host that a request goes to and the path on it.

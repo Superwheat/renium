@@ -521,7 +521,7 @@ fn upload_report(zip_path: &Path, id: &str) -> Result<Value> {
     let url = format!("{}/v1/reports", base.trim_end_matches('/'));
     let bytes =
         fs::read(zip_path).with_context(|| format!("Failed to read {}", zip_path.display()))?;
-    let agent = ureq::AgentBuilder::new()
+    let agent = crate::system::tools::web()
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(60))
         .timeout_write(Duration::from_secs(120))

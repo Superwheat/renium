@@ -1515,21 +1515,7 @@ fn install_studio_patch(studio: &Path, state: &StudioPatchState) -> Result<()> {
                 .arg(studio_patched_engine(studio)),
             "Roblox Studio executable signing",
         )?;
-        run_command(
-            Command::new("codesign")
-                .args([
-                    "--force",
-                    "--sign",
-                    "-",
-                    "--options",
-                    "runtime",
-                    STUDIO_REQUIREMENT,
-                    "--entitlements",
-                ])
-                .arg(&entitlements)
-                .arg(studio),
-            "Roblox Studio app signing",
-        )?;
+        sign_studio_app(studio, &entitlements)?;
         run_command(
             Command::new("codesign")
                 .args(["--verify", "--deep", "--strict"])
@@ -1672,6 +1658,24 @@ fn name_missing_permission(error: anyhow::Error) -> anyhow::Error {
     )
 }
 
+fn sign_studio_app(studio: &Path, entitlements: &Path) -> Result<()> {
+    run_command(
+        Command::new("codesign")
+            .args([
+                "--force",
+                "--sign",
+                "-",
+                "--options",
+                "runtime",
+                STUDIO_REQUIREMENT,
+                "--entitlements",
+            ])
+            .arg(entitlements)
+            .arg(studio),
+        "Roblox Studio app signing",
+    )
+}
+
 pub fn setup_studio_patch(dry_run: bool) -> Result<PathBuf> {
     install_current_patch(dry_run).map_err(name_missing_permission)
 }
@@ -1745,6 +1749,17 @@ mod patch_tests {
     }
 
     #[test]
+    fn a_studio_macos_keeps_from_being_changed_names_the_permission() {
+        let told = |code: i32| {
+            let refused = std::io::Error::from_raw_os_error(code);
+            let error = anyhow::Error::new(refused).context("Could not replace the launcher");
+            format!("{:#}", name_missing_permission(error))
+        };
+        assert!(told(libc::EPERM).contains("Privacy & Security > App Management"));
+        assert!(!told(libc::EACCES).contains("App Management"));
+    }
+
+    #[test]
     fn a_patch_of_another_home_is_no_leftover_of_an_update() -> Result<()> {
         let root = crate::tests::support::temp_dir("studio-patch");
         let studio = root.join("RobloxStudio.app");
@@ -1784,14 +1799,28 @@ mod patch_tests {
         fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755))?;
         let marker = studio_patch_marker(&studio);
         fs::write(&marker, expected_patch_signature(&other_home))?;
-        for code in [&engine, &studio] {
-            run_command(
-                Command::new("codesign")
-                    .args(["--force", "--sign", "-"])
-                    .arg(code),
-                "test signing",
-            )?;
-        }
+        run_command(
+            Command::new("codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(&engine),
+            "test signing",
+        )?;
+        let entitlements = root.join("entitlements.plist");
+        fs::write(
+            &entitlements,
+            r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict/></plist>"#,
+        )?;
+        sign_studio_app(&studio, &entitlements)?;
+        let signed = Command::new("codesign")
+            .args(["--display", "-r-"])
+            .arg(&studio)
+            .output()?;
+        let signed = String::from_utf8_lossy(&signed.stdout);
+        // The same for every version, so macOS keeps what the user allowed it.
+        assert!(
+            signed.contains("designated => identifier \"com.Roblox.RobloxStudio\"\n"),
+            "{signed}"
+        );
 
         assert!(!starts_with_signed_original(&studio)?);
         assert!(!remove_stale_patch_from_updated_studio(&before_update)?);
