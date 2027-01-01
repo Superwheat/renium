@@ -70,6 +70,7 @@ Size small = baseplate fixture. All rows run on Windows, macOS and Linux.
 | TOOL-102 | a Studio that ends | `l` for 100 s, `sx --terminate` meanwhile | an answer within 10 s that names `rbx ro` |
 | TOOL-103 | checks and watchers | `ck --strict --all`, `se --modernize`, `sm --watch --interval-ms`, `ad watch --interval-ms`; no Studio | what may be nil; `task.wait`; each output follows its file within 3 s |
 | TOOL-104 | a turn of its own | `turn NAME 5 --copy --own -- rbx l …` | the command ran in a second Studio; the first one is unchanged |
+| TOOL-105 | an update beside an open place | `upd apply --component plugin --manifest FILE` with a place that is only a file open | a refusal that names the choices of `--local-places`; Studio and the plugin as they were |
 
 ## E. Pictures and films (areas/looks.py)
 
