@@ -572,6 +572,18 @@ struct Kept {
     note: PathBuf,
 }
 
+/// Whether the place was open without a window, whichever project opened it, and
+/// nobody closed it.
+pub(crate) fn had_open(target: &StudioReopenTarget) -> bool {
+    let sessions = folder().and_then(|folder| Ok(fs::read_dir(folder)?));
+    let sessions = sessions.into_iter().flatten().flatten();
+    sessions
+        .map(|entry| Session(entry.path()))
+        .filter(|session| session.0 == session.place_file())
+        .filter_map(|session| session.place())
+        .any(|place| same_place(&place, target))
+}
+
 pub(crate) fn left_behind(target: &StudioReopenTarget) -> Left {
     let left = folder().map(|sessions| {
         let windows = super::renium::windows();

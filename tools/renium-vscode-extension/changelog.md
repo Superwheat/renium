@@ -13,6 +13,7 @@
 - **`HttpService:UrlEncode` in `rbx test --offline`:** it encodes `-`, `_`, `.`, and `~` as well, as Studio does.
 - **Two gamepad buttons in one `rbx inp`:** in `down ButtonB key ButtonX up ButtonB` the game heard X before B, and the next button of `key DPadUp key DPadLeft` before the first was let go. Each now arrives in the order asked.
 - **A saved place after a test:** it stays saved. For each test Renium wrote notes on the place itself, and taking them off again counted as a change, so `rbx play -x` and `rbx status` called the place unsaved in Rodium.
+- **A place whose Studio without a window ended:** it opens without a window again also where a command from another project folder opens it. There it came back in an ordinary Studio.
 - **`rbx dev set` with a size that Studio does not show:** it says which size is shown instead. It reported success, for example for `4k` on a Mac without a window, where the screen stayed at 1920x1080.
 - **3D thumbnails in `rbx oc`:** `asset thumbnail-3d`, `avatar avatar-3d` and `avatar outfit-3d` answer again; they asked an address where Roblox has none. `group status` and `matchmaking shutdown-all`, which Roblox no longer offers, are gone.
 - **`rbx rs --quality` of 6 or less on an NVIDIA card:** it makes the smallest file. The card took the number for none at all, and the film came out larger than one at 95.
