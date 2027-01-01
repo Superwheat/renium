@@ -1237,16 +1237,18 @@ impl<'a> Paired<'a> {
     }
 
     /// The likest first, and of those as like the one that kept the most of
-    /// its path and moved the least.
+    /// its path, moved the least and stands as deep as it did.
     fn likest(&mut self, alike: impl Iterator<Item = (usize, usize, usize)>) {
         let mut alike = alike
             .map(|(score, script, file)| {
-                let ends = same_ends(&self.scripts[script].at, &self.files[file].at);
-                (std::cmp::Reverse((score, ends)), script, file)
+                let (from, to) = (&self.scripts[script].at, &self.files[file].at);
+                let deeper = from.len().abs_diff(to.len());
+                let likest = std::cmp::Reverse((score, same_ends(from, to)));
+                (likest, deeper, script, file)
             })
             .collect::<Vec<_>>();
         alike.sort_unstable();
-        for (_, script, file) in alike {
+        for (_, _, script, file) in alike {
             self.pair(script, file);
         }
     }

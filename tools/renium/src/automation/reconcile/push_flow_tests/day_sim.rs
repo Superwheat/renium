@@ -3619,6 +3619,35 @@ fn a_script_that_moved_to_a_service_without_its_store_keeps_its_references() -> 
 }
 
 #[test]
+fn of_two_scripts_alike_in_a_renamed_folder_the_deleted_one_goes() -> Result<()> {
+    for (above, command) in [("Folder", "ps"), ("ModuleScript", "ps"), ("Folder", "lon")] {
+        let fixture = day_fixture()?;
+        let rows = [
+            ("b1", "Twin", above, "root"),
+            ("b2", "Twin", above, "b1"),
+            ("b3", "Zero", "ModuleScript", "b1"),
+            ("b4", "Zero", "ModuleScript", "b2"),
+        ];
+        let mut day = day_of(&fixture, &rows)?;
+        for (id, like) in [("b2", "b1"), ("b4", "b3")] {
+            let nodes = &mut day.studio.borrow_mut().nodes;
+            let source = nodes[like].source.clone();
+            nodes.get_mut(id).unwrap().source = source;
+        }
+        day.pull(&[])?;
+        let src = day.root.join("src/ReplicatedStorage");
+        fs::remove_file(src.join("Twin/Twin/Zero.luau"))?;
+        fs::rename(src.join("Twin"), src.join("Zoo"))?;
+        day.run_next(command)?;
+        let nodes = &day.studio.borrow().nodes;
+        assert!(nodes.contains_key("b3"), "{above}, {command}");
+        assert!(!nodes.contains_key("b4"), "{above}, {command}");
+        assert!(src.join("Zoo/Zero.luau").exists(), "{above}, {command}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_script_that_a_decision_keeps_keeps_its_references() -> Result<()> {
     // Studio edited the script the files removed, or refers to it anew.
     for edited in [true, false] {

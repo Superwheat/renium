@@ -601,7 +601,9 @@ fn seeded_work_beside_the_switches_and_values_studio_does_not_keep_stays_too() {
 
 fn run_all(limited: bool) {
     let decided = AtomicUsize::new(0);
-    let seeds = run_seeds_and(120, &[], |seed, log| {
+    // Each of these lost something of Studio's or had it twice once.
+    let named = [120_744, 120_766, 160_028, 160_914, 160_921];
+    let seeds = run_seeds_and(120, &named, |seed, log| {
         let ended = run(seed, log, limited);
         let ended = ended.map_err(|error| format!("{}\n{}", log.join("\n"), told(&error)))?;
         decided.fetch_add(usize::from(!ended), Ordering::Relaxed);

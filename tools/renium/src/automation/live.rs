@@ -41,7 +41,9 @@ use crate::system::contents;
 use crate::system::files::{
     OnDrop, atomic_write_file, is_spelled_otherwise, read_file_if_present, sha256_hex, unless_gone,
 };
-use crate::system::listing::{Kind, ListedOnce, Listing, is_apple_double, is_folder, list_again};
+use crate::system::listing::{
+    Kind, ListedOnce, Listing, is_apple_double, is_folder, list_again, stop_listing,
+};
 use crate::system::path_map::PathMap;
 use crate::system::watch::{FileWatcher, Waker, watch_error};
 
@@ -4398,10 +4400,12 @@ impl LiveLoop {
         let result = match push_changes() {
             Err(error) if automation_failure_ref(&error).0.rt == 1 => {
                 thread::sleep(Duration::from_millis(100));
+                stop_listing();
                 push_changes()
             }
             result => result,
         };
+        stop_listing();
         if result.is_ok() && !push.refresh_project {
             let studio = (&self.context, &*self.bridge);
             let how = (None, self.holds_back, left_by_push.as_ref());
@@ -4664,6 +4668,8 @@ impl LiveLoop {
             self.block_unreadable_push(paths, &error);
             return Ok(true);
         }
+        // The look at what Studio has and the push list the folders once.
+        let _listed = ListedOnce::begin();
         let conflicts = &self.studio_conflicts;
         let guard = if compares || paths.iter().any(|path| conflicts.contains(path)) {
             self.reconcile_concurrent_changes()?

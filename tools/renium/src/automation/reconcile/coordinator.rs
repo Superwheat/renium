@@ -204,6 +204,11 @@ impl HeldAtStart {
             Some(SnapshotEntry::File(bytes)) => Some(bytes.clone()),
             _ => None,
         };
+        let mut studio = studio.clone();
+        // What the files moved took along what is held back of it.
+        for path in merged.unlike(now).filter(|path| is_store_path(path)) {
+            studio.or_insert_with(path.clone(), || None);
+        }
         let [mut own, now] = [merged, now].map(|side| {
             let held = studio.keys().filter_map(|path| {
                 let entry = side.entries.get(path)?;
@@ -215,7 +220,6 @@ impl HeldAtStart {
         });
         let ids = (|_: &Path| None, synced);
         let mut now = super::unlike_rows::with_the_files_ids(&own, &now, ids);
-        let mut studio = studio.clone();
         for (path, there) in &mut studio {
             let sides = [&mut own, &mut now].map(|side| side.entries.get_mut(path));
             if !take_ids_of(files.entries.get(path), sides)? {
@@ -1587,22 +1591,26 @@ fn nothing_held(
     })
 }
 
+/// Whether Studio holds the proof of `held` itself, where that is another one
+/// than what Studio moved counts from.
+fn stands_as_held(
+    (bridge, runtime): (&BridgeServer, &str),
+    held: &VerifiedFullPush,
+) -> Result<bool> {
+    Ok(held.proof != *held.since()
+        && studio_change_state(bridge, runtime, moved_since_request(&held.proof))?["pushProofMatches"]
+            == true)
+}
+
 /// What Studio holds now of the stores that it or a push changed since the
 /// pull that `held` goes back to, or why only a capture tells. `scope` says
-/// where Studio moved since then; without it Studio is asked, and where it
-/// holds the proof of `held` itself, that tells them all.
+/// where Studio moved since then; without it Studio is asked.
 fn stores_moved_since(
     context: &BoundContext,
     studio: (&BridgeServer, &str),
     held: &mut VerifiedFullPush,
     scope: Option<ProofScope>,
 ) -> Result<std::result::Result<HeldEntries, String>> {
-    if scope.is_none() && held.proof != *held.since() {
-        let own = studio_change_state(studio.0, studio.1, moved_since_request(&held.proof))?;
-        if own["pushProofMatches"] == true {
-            return Ok(Ok(HeldEntries::new()));
-        }
-    }
     held.exchange_left();
     let stores = stores_moved_since_of(context, studio, held, scope);
     held.exchange_left();
@@ -1735,6 +1743,110 @@ fn left_beside(
     let there = left.keys().filter(|path| is_store_path(path));
     let there = there.map(|path| (path.clone(), held.project.entries.get(path).cloned()));
     Some((switches?, there.collect()))
+}
+
+/// The last sync with Studio at it, of a pair that has nothing to decide.
+fn synced_alone(record: &PairRecord) -> Option<(&StoredSnapshot, &StudioCheckpoint)> {
+    let is_settled = record.mode == PairMode::Reconcile
+        && !record.has_open_review()
+        && !record.resolution_required;
+    (record.baseline.as_ref())
+        .zip(record.synced_checkpoint())
+        .filter(|_| is_settled)
+}
+
+/// `Coordinator::hold_last_sync` of a baseline that was taken. False where it is
+/// left as it was.
+fn hold_as_synced(
+    held: &mut VerifiedFullPush,
+    (context, key, (bridge, runtime)): (&BoundContext, &str, (&BridgeServer, &str)),
+    (baseline, checkpoint): (&StoredSnapshot, &StudioCheckpoint),
+    (stop, asks, left): HoldsLastSync<'_, '_>,
+) -> Result<bool> {
+    let at_hand = left.map(|left| &left.synced);
+    let left = left.filter(|_| asks && !held.proof.is_null());
+    let from = match left {
+        Some(_) => &held.proof,
+        None => held.since(),
+    };
+    let from = Some(from.clone()).filter(|proof| asks && !proof.is_null());
+    let was = left.map_or(&held.proof, |left| &left.proof);
+    let was = Some(was).filter(|proof| asks && !proof.is_null());
+    let state = studio_change_state(
+        bridge,
+        runtime,
+        json!({
+            "start": false,
+            "includeGenerations": true,
+            "capturePushProof": true,
+            "captureLocalPushProof": true,
+            "pulledPushProof": held.pulled_proof(),
+            "verifyPushProof": was,
+            "scopeFrom": from,
+            "keepForSettlement": asks,
+        }),
+    )?;
+    let not_kept = |reason: &str| {
+        log_global(
+            5,
+            format_args!("[renium] baseline: not kept as Live Sync leaves it: {reason}"),
+        );
+        Ok(false)
+    };
+    let proof = &state["verifiedPushProof"];
+    if proof.is_null() {
+        return not_kept("Studio gave no proof");
+    }
+    if !checkpoint.matches_state(context, &state) {
+        return not_kept("Studio moved since the last sync");
+    }
+    let there = match HeldBack::told(&state) {
+        None => None,
+        Some(switches) => {
+            let studio = (bridge, runtime);
+            let scope = ProofScope::parse(&state["pushProofScope"]);
+            let is_as_left = state["pushProofMatches"] == true;
+            let there = match left.filter(|_| is_as_left) {
+                _ if !asks || held.since().is_null() => Err("nothing was held before".to_string()),
+                None if is_as_left && held.left.files.is_empty() => Ok(HeldEntries::new()),
+                Some(left) if super::instance_pull::is_of_push(&scope, &left.stores)? => {
+                    let stores = left.stores.iter();
+                    Ok(stores
+                        .map(|(path, [_, now])| (path.clone(), Some(now.clone())))
+                        .collect())
+                }
+                _ => {
+                    let scope = Some(scope).filter(|_| from.as_ref() == Some(held.since()));
+                    stores_moved_since(context, studio, held, scope)?
+                }
+            };
+            match there {
+                Ok(there) => Some((switches, there)),
+                Err(reason) => {
+                    return not_kept(&format!(
+                        "what a switch of its panel holds back is not known: {reason}"
+                    ));
+                }
+            }
+        }
+    };
+    if let Some(stop) = stop {
+        let live_relay = bridge.live_attribute_relays.lock_recover().remove(runtime);
+        let kept = stop()?;
+        if kept["retainedPushProof"] != *proof {
+            return not_kept("Studio changed meanwhile");
+        }
+        held.relay = live_relay.or(held.relay.take());
+        if held.relay.is_none() && kept["retainedPushProofLocal"] != true {
+            return not_kept("no native attribute guard");
+        }
+    }
+    let root = Path::new(&context.root);
+    hold_last_sync_in(held, (root, key), (baseline, at_hand), there)?;
+    held.left.stands = studio_order::kept_namesakes(&pull_state_path(root, key))?;
+    held.proof = proof.clone();
+    held.renew();
+    Ok(true)
 }
 
 /// Has `held` take what the pair `key` synced since: its files become the last
@@ -3606,15 +3718,7 @@ impl Coordinator {
         let pair_lock = self.pair_lock(key);
         let _pair = pair_lock.lock_recover();
         let record = load_record(context, key)?;
-        let Some((baseline, checkpoint)) = record
-            .as_ref()
-            .filter(|record| {
-                record.mode == PairMode::Reconcile
-                    && !record.has_open_review()
-                    && !record.resolution_required
-            })
-            .and_then(|record| record.baseline.as_ref().zip(record.synced_checkpoint()))
-        else {
+        let Some(synced) = record.as_ref().and_then(synced_alone) else {
             return Ok(());
         };
         let before = take_baseline_before_sync(context, bridge, &input);
@@ -3623,95 +3727,11 @@ impl Coordinator {
             Some(held) => held,
             None => nothing_held(context, bridge, input)?,
         };
-        let synced = (|| {
+        let synced = {
             let _span = crate::app::profile::span("held state: as Live Sync leaves it");
-            let at_hand = left.map(|left| &left.synced);
-            let left = left.filter(|_| asks && !held.proof.is_null());
-            let from = match left {
-                Some(_) => &held.proof,
-                None => held.since(),
-            };
-            let from = Some(from.clone()).filter(|proof| asks && !proof.is_null());
-            let was = left.map_or(&held.proof, |left| &left.proof);
-            let was = Some(was).filter(|proof| asks && !proof.is_null());
-            let state = studio_change_state(
-                bridge,
-                runtime,
-                json!({
-                    "start": false,
-                    "includeGenerations": true,
-                    "capturePushProof": true,
-                    "captureLocalPushProof": true,
-                    "pulledPushProof": held.pulled_proof(),
-                    "verifyPushProof": was,
-                    "scopeFrom": from,
-                    "keepForSettlement": asks,
-                }),
-            )?;
-            let not_kept = |reason: &str| {
-                log_global(
-                    5,
-                    format_args!("[renium] baseline: not kept as Live Sync leaves it: {reason}"),
-                );
-                Ok(false)
-            };
-            let proof = &state["verifiedPushProof"];
-            if proof.is_null() {
-                return not_kept("Studio gave no proof");
-            }
-            if !checkpoint.matches_state(context, &state) {
-                return not_kept("Studio moved since the last sync");
-            }
-            let there = match HeldBack::told(&state) {
-                None => None,
-                Some(switches) => {
-                    let studio = (bridge, runtime);
-                    let scope = ProofScope::parse(&state["pushProofScope"]);
-                    let is_as_left = state["pushProofMatches"] == true;
-                    let there = match left.filter(|_| is_as_left) {
-                        _ if !asks || held.since().is_null() => {
-                            Err("nothing was held before".to_string())
-                        }
-                        None if is_as_left && held.left.files.is_empty() => Ok(HeldEntries::new()),
-                        Some(left) if super::instance_pull::is_of_push(&scope, &left.stores)? => {
-                            let stores = left.stores.iter();
-                            Ok(stores
-                                .map(|(path, [_, now])| (path.clone(), Some(now.clone())))
-                                .collect())
-                        }
-                        _ => {
-                            let scope = Some(scope).filter(|_| from.as_ref() == Some(held.since()));
-                            stores_moved_since(context, studio, &mut held, scope)?
-                        }
-                    };
-                    match there {
-                        Ok(there) => Some((switches, there)),
-                        Err(reason) => {
-                            return not_kept(&format!(
-                                "what a switch of its panel holds back is not known: {reason}"
-                            ));
-                        }
-                    }
-                }
-            };
-            if let Some(stop) = stop {
-                let live_relay = bridge.live_attribute_relays.lock_recover().remove(runtime);
-                let kept = stop()?;
-                if kept["retainedPushProof"] != *proof {
-                    return not_kept("Studio changed meanwhile");
-                }
-                held.relay = live_relay.or(held.relay.take());
-                if held.relay.is_none() && kept["retainedPushProofLocal"] != true {
-                    return not_kept("no native attribute guard");
-                }
-            }
-            let root = Path::new(&context.root);
-            hold_last_sync_in(&mut held, (root, key), (baseline, at_hand), there)?;
-            held.left.stands = studio_order::kept_namesakes(&pull_state_path(root, key))?;
-            held.proof = proof.clone();
-            held.renew();
-            Ok(true)
-        })();
+            let pair = (context, key, (bridge, runtime));
+            hold_as_synced(&mut held, pair, synced, (stop, asks, left))
+        };
         if known || matches!(synced, Ok(true)) {
             hold_again(bridge, runtime, held);
         }
@@ -3738,12 +3758,29 @@ impl Coordinator {
         let Some(mut held) = take_baseline_before_sync(context, bridge, &input) else {
             return Ok(None);
         };
+        let pair_lock = self.pair_lock(key);
+        let _pair = pair_lock.lock_recover();
         let there = (|| {
             let _span = crate::app::profile::span("held state: what Studio has beside the edits");
             if held.since().is_null() {
                 return Ok(None);
             }
-            let there = stores_moved_since(context, (bridge, runtime), &mut held, None)?;
+            let record = load_record(context, key)?;
+            let studio = (bridge, runtime);
+            // What Studio has now is held as it is, so that only what moves from
+            // here on is looked for after the push.
+            let is_held = stands_as_held(studio, &held)?
+                || match record.as_ref().and_then(synced_alone) {
+                    Some(synced) => {
+                        let pair = (context, key, studio);
+                        hold_as_synced(&mut held, pair, synced, (None, true, None))?
+                    }
+                    None => false,
+                };
+            let there = match is_held {
+                true => Ok(HeldEntries::new()),
+                false => stores_moved_since(context, studio, &mut held, None)?,
+            };
             let mut there = match there {
                 Ok(there) => there,
                 Err(reason) => {
@@ -3757,8 +3794,7 @@ impl Coordinator {
             for path in held.left.files.keys().filter(|path| is_store_path(path)) {
                 there.or_insert_with(path.clone(), || held.project.entries.get(path).cloned());
             }
-            let Some(last_sync) = load_record(context, key)?.and_then(|record| record.baseline)
-            else {
+            let Some(last_sync) = record.and_then(|record| record.baseline) else {
                 return Ok(None);
             };
             let mut edited = PathMap::default();
