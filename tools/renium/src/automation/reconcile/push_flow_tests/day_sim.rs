@@ -816,6 +816,7 @@ fn take_push(
                 .map(|parent| &document.instances[parent].settings_id)
                 .map(|parent| {
                     instance_of(studio, service, &id_there(parent))
+                        .or_else(|| instance_of(studio, service, parent))
                         .unwrap_or_else(|| parent.clone())
                 });
             if node.source.is_some() {
