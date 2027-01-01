@@ -351,6 +351,8 @@ inline void See(void* object, void* event) {
     }
     if (hidden.empty() && now - ours > kOpensWithin) {
         installed = false;
+        // An agent that was ended in its work has not done so.
+        if (focus::lent) focus::GiveBack();
         Qt<void(void*, void*)>(
             RENIUM_QT("Core", "?removeEventFilter@QObject@@QEAAXPEAV1@@Z", "_ZN7QObject17removeEventFilterEPS_"),
             Application(), filter);
@@ -399,6 +401,8 @@ inline bool SeesInput(void*, const void*, void* message, long*) {
     theirs = Clock::now();
     try {
         CloseMenus();
+        // What they type is for what they type in, also while an agent works.
+        if (press == Press::Key && focus::lent) focus::GiveBack();
         if (theirs - ours > kOpensWithin) ShowAll();
     } catch (...) {}
     return false;
