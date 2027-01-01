@@ -643,12 +643,9 @@ pub(super) fn edits_over_studio(
             settled.insert(path.clone(), part);
         }
     }
-    let mut out = KeptOut::default();
-    if let Some(rules) = &rules {
-        let sides = [&baseline, project, aligned];
-        out = KeptOut::of(context, rules, sides, (&settled, differences))?;
-        settled.append(&mut out.stores);
-    }
+    let sides = [&baseline, project, aligned];
+    let mut out = KeptOut::of(context, rules.as_deref(), sides, (&settled, differences))?;
+    settled.append(&mut out.stores);
     let mut both = Cow::Borrowed(project);
     let mut scripts = SettledFiles::new();
     if !settled.is_empty() {
@@ -667,18 +664,8 @@ pub(super) fn edits_over_studio(
         let store = SnapshotEntry::file(store.clone());
         both.to_mut().entries.insert(path.clone(), store);
     }
-    for path in out
-        .scripts
-        .iter()
-        .filter(|path| !scripts.contains_key(*path))
-    {
-        match baseline.entries.get(path) {
-            Some(last) => both.to_mut().entries.insert(path.clone(), last.clone()),
-            None => both.to_mut().entries.remove(path),
-        };
-        kept.push(path.clone());
-        stayed.push(path.clone());
-    }
+    stayed.extend(out.put_back(&mut both, &baseline, |path| scripts.contains_key(path)));
+    kept.extend_from_slice(&stayed);
     let sent = (differences.iter()).filter(|path| !out.scripts.contains(*path));
     for path in sent.filter(|path| is_source_path(path)) {
         // The removal of a script is no part of the push.
