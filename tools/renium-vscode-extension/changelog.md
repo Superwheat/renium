@@ -2,9 +2,23 @@
 
 ## Unreleased
 
+### New
+
+- **`rbx play -s --fail-on-errors`.** Once the game's scripts raise an error, the start and every later command in that session still answer but exit with 1, so a script that filters or discards replies no longer measures a broken version.
+
 ### Fixes
 
+- **`rbx test --offline` on a busy computer:** a run ends once it has worked for 120 s itself, whatever else the computer does meanwhile. What came until then is kept: results, prints, the test it was in and the line it was at. Before, all of it was lost.
+- **Waits that never end in `rbx test --offline`:** the error names the line that waits, and says whether frames came meanwhile.
+- **More members in `rbx test --offline`:** `Bone.TransformedCFrame` and `TransformedWorldCFrame`, the counts and times of `Stats` (0, with a note that nothing is drawn), base material overrides, persistent players, `GetAssetFetchStatus` and `CreateSurfaceAppearanceAsync`.
+- **`rbx test --offline` takes a folder of a project's files without a project file**, such as a copy to try things in. `fake(module, value)` stands in for a module that others require, and `fps(120)` sets how many frames come in a second.
+- **Test with players that ended as it started.** A start right after the last test could end after about 10 s with "The window of a player ended while it started". It now waits for a test server that is still closing, and a player window that Studio replaces no longer counts as a crash.
+- **Working in another agent's trial.** Commands in a Play that another agent started with `--with` keep saying so. The note came once and counted as told even where a script had discarded it. A start that is refused because of another agent's Play now names the command that started it.
+- **`rbx ck -- bash turn.sh` checks `--with`.** It refuses the folder or script that `rbx play --with` would refuse, and checks the syntax of the scripts it names.
+- **"updated 18 agent guides" in copies of a project.** `rbx test --offline` leaves the guides alone.
 - **Your mouse stays yours when you look at a test.** In a test that an agent started, a first-person game took the mouse to the middle of its view as soon as you switched to Studio. Now it takes the mouse only once you click into the game, and lets go when you leave. A test you start in Studio yourself behaves as before. Since 0.8.1 this happened more often, because tests with `--with` and `--random` run in the Studio you have open. Applies on Windows, macOS and Linux.
+- **Even motion in films:** while a recording runs, the game draws in step with it, so its pictures are equally far apart in the game. With a game at 100 to 170 FPS they were 10 to 24 ms apart instead of 16.7, and a film looked as if it had a low frame rate. In a Studio without a window, films at `--fps 30` were uneven too, 14 to 54 ms instead of 33. Where the computer draws too slowly for that, `uneven` in the answer of `rbx re` says so.
+- **`jumps` names motion that does not run on.** `rbx re` and `rbx rf` follow small things and the view through the film and say, with second and area, where something jerks back for a moment, turns round at once, stands and goes by turns, or where many things that stood start in the same frame. Before, `jumps` named only what appears, vanishes or changes at once, so a swarm that jerked back and forth passed as good. It also names a flash of a single frame over a larger part of the picture while smoke rolls through it, which it missed.
 - **Film of a moment in which Studio stood still:** it is as long as what it shows. The pictures drawn right after it were spread out, so the film could come out a second too long.
 - **3D thumbnails in `rbx oc`:** `asset thumbnail-3d`, `avatar avatar-3d` and `avatar outfit-3d` answer again; they asked an address where Roblox has none. `group status` and `matchmaking shutdown-all`, which Roblox no longer offers, are gone.
 - **`rbx rs --quality` of 6 or less on an NVIDIA card:** it makes the smallest file. The card took the number for none at all, and the film came out larger than one at 95.

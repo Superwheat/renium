@@ -2776,6 +2776,12 @@ pub(super) struct StartStopPlayArgs {
     #[arg(help = BLOCK_HTTP_HELP, long)]
     pub(super) block_http: bool,
     #[arg(
+        help = "Once the game's scripts raise an error, end this start and every later command in the session with exit code 1. They still answer. For scripts that do not read the errors; a restart keeps it, --plain drops it",
+        long,
+        conflicts_with_all = ["stop", "add_players", "leave", "kill_orphans"]
+    )]
+    pub(super) fail_on_errors: bool,
+    #[arg(
         help = NET_HELP,
         long,
         value_name = "PRESET",
@@ -3165,6 +3171,7 @@ impl TestPlayArgs {
             random: self.random,
             trial: None,
             block_http: self.block_http,
+            fail_on_errors: false,
             net: self.net,
             until: self.until,
             client_until: self.client_until,
@@ -4209,7 +4216,7 @@ pub(super) struct ReviewSelection {
     #[arg(long,value_delimiter=',',value_name="SECONDS",conflicts_with_all=["page","frame"],help="Contact sheet at these times of the game, as workspace:GetServerTimeNow() told them")]
     pub(super) at_game: Vec<f64>,
     /// What does not fit its neighbors: the largest on page 1.
-    #[arg(long,value_name="PAGE",conflicts_with_all=["page","frame","frames","at_ms","at_game"],num_args=0..=1,default_missing_value="1",value_parser = clap::value_parser!(u32).range(1..),help="What changes at once or shows for a moment, 8 on a page, the largest first: each before, at and after")]
+    #[arg(long,value_name="PAGE",conflicts_with_all=["page","frame","frames","at_ms","at_game"],num_args=0..=1,default_missing_value="1",value_parser = clap::value_parser!(u32).range(1..),help="What changes at once, shows for a moment or moves in jerks, 8 on a page, the largest first: each before, at and after")]
     pub(super) jumps: Option<u32>,
     #[arg(
         long,

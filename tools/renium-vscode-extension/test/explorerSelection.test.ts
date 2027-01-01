@@ -12,6 +12,7 @@ const workspace: { workspaceFolders?: { uri: { fsPath: string } }[] } = {};
 const vscode = { workspace, window: undefined, TabInputText: undefined, Uri: undefined };
 loader._load = (request, parent, isMain) => request === "vscode" ? vscode : original.call(loader, request, parent, isMain);
 const { ExplorerBackendClient } = require("../src/explorerBackendClient");
+const { historyOf } = require("../src/fileExplorerCore");
 const { FileExplorerViewProvider } = require("../src/fileExplorerView");
 const { syncHistoryGroups, syncHistoryTarget } = require("../src/syncHistory");
 const { FilePropertiesViewProvider } = require("../src/filePropertiesView");
@@ -59,6 +60,34 @@ test("The history shows each change once, by what it did", () => {
   assert.deepEqual(groups[2].items.map((item: { wholeOnly: boolean }) => item.wholeOnly), [true, false]);
   assert.deepEqual(syncHistoryTarget(groups[2].items[1].id), { entry: "1000", file: "src/A.luau" });
   assert.equal(syncHistoryTarget("1000-1-Workspace-Size"), undefined);
+});
+
+test("The history of an instance begins with what is not committed yet", async () => {
+  const folder = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "renium-history-")));
+  const script = path.join(folder, "rbx.js");
+  const supervisor = require("../src/processSupervisor");
+  const spawn = supervisor.spawnTrackedProcess;
+  supervisor.spawnTrackedProcess = (_program: string, args: string[], cwd: string) => spawn(process.execPath, [script, ...args], cwd);
+  try {
+    const answers = (now: string, log: string) => {
+      fs.writeFileSync(script, `
+        const asked = process.argv.slice(2).join(" ").replace("--output-mode text cmp HEAD --path Workspace.Door", "door");
+        const answer = { door: ${JSON.stringify(now)}, "door --log": ${JSON.stringify(log)} }[asked];
+        const bytes = Buffer.from(answer ?? "");
+        const inside = bytes.indexOf(0xc3) + 1;
+        if (answer) { process.stdout.write(bytes.subarray(0, inside)); setTimeout(() => process.stdout.write(bytes.subarray(inside)), 50); } else { process.stderr.write("no history for " + asked); process.exitCode = 1; }`);
+      return historyOf({ cliPath: "rbx", projectRoot: folder }, "Workspace.Door");
+    };
+    const log = "a1b2c3 Jürgen, 2 days ago\n  Door.Size 4, 8, 1 -> 4, 9, 1\n";
+    assert.equal(await answers("HEAD to the files\nDoor.Color red -> blue\nEverything else is the same\n", log),
+      `Not committed yet\n  Door.Color red -> blue\n${log}`);
+    assert.equal(await answers("HEAD to the files\nEverything else is the same\n", log), log);
+    assert.equal(await answers("HEAD to the files\nDoor added\n", ""), "Not committed yet\n  Door added\n", "an instance that is new has no commit");
+    await assert.rejects(answers("", ""), /no history for/);
+  } finally {
+    supervisor.spawnTrackedProcess = spawn;
+    fs.rmSync(folder, { recursive: true, force: true, maxRetries: 5 });
+  }
 });
 
 test("Explorer message boundary rejects malformed payloads while retaining optional defaults", () => {
