@@ -1498,6 +1498,91 @@ fn a_new_or_renamed_instance_copies_the_other_blocks() {
     );
 }
 
+/// The stores of a project can be of an older version, or text, until
+/// something in them changes: what was there keeps its values beside an
+/// instance that came, went or took another name.
+#[test]
+fn a_store_of_any_version_keeps_its_values_as_instances_come_and_go() {
+    use crate::automation::reconcile::structure_pull::{CapturedRows, StructurePull};
+    use crate::settings::bytecode::{decode_settings_bytecode, encode_settings_bytecode_v11};
+    let instance = |number: usize, name: &str, class: &str, values: Value| {
+        let mut values = values;
+        values["UniqueId"] = unique_id(&format!("u{number}"));
+        let parent = (number > 1).then_some(0);
+        row(&number.to_string(), name, class, parent, values)
+    };
+    let place = json!({"_type": "Vector3", "x": 1.5, "y": 2.0, "z": -3.0});
+    let rows = [
+        instance(
+            1,
+            "Workspace",
+            "Workspace",
+            json!({"Gravity": 55.5, "GlobalWind": place}),
+        ),
+        instance(2, "Sign", "StringValue", json!({"Value": "hello"})),
+        instance(3, "Old", "Part", json!({"Anchored": true, "Size": place})),
+        instance(4, "Last", "IntValue", json!({"Value": 7})),
+    ];
+    let document = settings_document(rows.to_vec());
+    let stored = encoded(&document);
+    let text = crate::settings::text::text_of_store(&stored).unwrap();
+    let known = |numbers: &[u64]| numbers.iter().map(|n| Some(format!("u{n}"))).collect();
+    let told = |kind: &str, number: usize| TouchedInstance {
+        kind: kind.into(),
+        fields: None,
+        debug_ids: vec![format!("0_{number}")],
+        ..touched("", &["Workspace"], &[])
+    };
+    let stands = |name: &str, number: usize, arrived| TouchedInstance {
+        kind: "subtree".into(),
+        fields: None,
+        place: Some(TouchedPlace {
+            debug_id: format!("0_{number}"),
+            parent_debug_id: "0_1".into(),
+            arrived,
+        }),
+        ..touched("", &["Workspace", name], &[])
+    };
+    let target = ["Workspace".to_string()];
+    for held in [
+        stored,
+        encode_settings_bytecode_v11(&document).unwrap(),
+        text.into_bytes(),
+    ] {
+        for (entries, captured) in [
+            (
+                vec![told("came", 9), stands("New", 9, Some(1))],
+                Some((9, "New")),
+            ),
+            (vec![told("gone", 3)], None),
+            (vec![stands("Other", 3, None)], Some((3, "Other"))),
+        ] {
+            let mut plan = StructurePull::plan(&target, &held, &entries, &known).unwrap();
+            let references = plan.references().unwrap();
+            let captured = CapturedRows {
+                rows: (captured.into_iter())
+                    .map(|(number, name)| {
+                        (
+                            number as u64,
+                            None,
+                            instance(number, name, "Part", json!({})),
+                        )
+                    })
+                    .collect(),
+                outside: Vec::new(),
+                texts: Vec::new(),
+                alone: Vec::new(),
+            };
+            let taken = plan.apply(captured, &known, (&references, None, true), None);
+            let now = decode_settings_bytecode(&taken.unwrap().store.unwrap().0).unwrap();
+            for was in rows.iter().filter(|row| row.name != "Old") {
+                let kept = (now.instances.iter()).find(|row| row.settings_id == was.settings_id);
+                assert_eq!(kept.unwrap().properties, was.properties, "{}", was.name);
+            }
+        }
+    }
+}
+
 /// Studio says of a script that took a new place only where it stands, also
 /// where that is the place it had.
 #[test]
