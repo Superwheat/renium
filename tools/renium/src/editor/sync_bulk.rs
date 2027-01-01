@@ -1058,6 +1058,10 @@ pub(super) fn remove_gone_folders(
     let mut topmost = (gone.iter().copied())
         .filter(|row| !std::iter::successors(above(row), above).any(|row| gone.contains(&row)))
         .collect::<Vec<_>>();
+    // The push can have removed them with a file of theirs in its other form.
+    if topmost.is_empty() {
+        return Ok(());
+    }
     topmost.sort_unstable();
     let hits = (ids.iter())
         .flat_map(|id| referrers.hits(document, service, &children, id))
