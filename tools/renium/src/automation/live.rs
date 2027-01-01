@@ -4593,10 +4593,8 @@ impl LiveLoop {
         {
             return;
         }
-        let done = match &mut self.unready {
-            Some(services) => (services.pop()).map_or(Ok(()), |service| {
-                make_ready_to_send(&self.context, &service)
-            }),
+        let done = match self.unready.as_mut().map(Vec::pop) {
+            Some(service) => service.map_or(Ok(()), |service| self.make_service_ready(service)),
             None => services_to_make_ready(&self.context, self.baseline.keys())
                 .map(|services| self.unready = Some(services)),
         };
@@ -4606,6 +4604,26 @@ impl LiveLoop {
             self.unready = Some(Vec::new());
         }
         crate::daemon::memory::after_background_work();
+    }
+
+    /// Waits for the copies of `service`, but not past the end of the session:
+    /// whoever ends it has no use for them, and they take a while in a large
+    /// project.
+    fn make_service_ready(&self, service: String) -> Result<()> {
+        let context = self.context.clone();
+        let (done, made) = mpsc::channel();
+        thread::spawn(move || {
+            let _selection = bound_context::select_for_thread(&context);
+            let _ = done.send(make_ready_to_send(&context, &service));
+            crate::daemon::memory::after_background_work();
+        });
+        while self.running() {
+            match made.recv_timeout(EVENT_DEBOUNCE) {
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                made => return made.context("It was not finished")?,
+            }
+        }
+        Ok(())
     }
 
     fn pull_due(&self) -> bool {
