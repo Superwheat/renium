@@ -430,14 +430,14 @@ do
 	settings.displayPrompts = "never"
 	assert(ask(9).required == false)
 	settings.displayPrompts = "always"
-	assert(ui.pendingReviewCount() == 0 and plugin.widgets.ReniumReview == nil)
+	assert(plugin.widgets.ReniumReview == nil)
 
 	local told = ask(9, { report = true })
-	assert(told.required and told.report and #told.lines > 0 and ui.pendingReviewCount() == 0, "a report waits for nobody")
+	assert(told.required and told.report and #told.lines > 0 and plugin.widgets.ReniumReview == nil, "a report waits for nobody")
 
 	local asked = ask(9)
 	local window = plugin.widgets.ReniumReview
-	assert(asked.required and seen(window) and ui.pendingReviewCount() == 1)
+	assert(asked.required and seen(window))
 	assert(string.find(find(window, "Subtitle").Text, `{asked.effectiveCount} changes across`, 1, true))
 	assert(seen(find(plugin.widgets.ReniumStatus, "Notification")))
 	assert(not pcall(ask, 9), "one review at a time")
@@ -469,7 +469,7 @@ do
 	local function decided() return ui.getEditorPushReviewDecision({ reviewId = asked.reviewId }) end
 	assert(decided().decided == false)
 	press(find(window, "Apply"))
-	assert(not seen(window) and ui.pendingReviewCount() == 0)
+	assert(not seen(window))
 	assert(not seen(find(plugin.widgets.ReniumStatus, "Notification")), "its notice goes with it")
 	local answer = decided()
 	assert(answer.decided and answer.decision == "apply")

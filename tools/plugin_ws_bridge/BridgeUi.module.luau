@@ -2423,10 +2423,6 @@ function BridgeUi.create(plugin, bridgeInfo)
 		return { decided = true, decision = "skip", error = "Review id was not found" }
 	end
 
-	function ui.pendingReviewCount()
-		return if reviewState ~= nil and reviewState.decision == nil then 1 else 0
-	end
-
 	ui.actions.review.Triggered:Connect(function()
 		if reviewUi and reviewState and not reviewState.decision then
 			reviewUi.widget.Enabled = true

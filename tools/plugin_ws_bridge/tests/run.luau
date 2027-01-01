@@ -87,6 +87,7 @@ require("./pushed-identity-workloads")
 require("./imported-subtree-identity-workloads")
 require("./separate-saves-workloads")
 require("./plugins-workloads")
+require("./settings-rollback-workloads")
 
 local function equal(actual, expected, label)
 	if actual ~= expected then
