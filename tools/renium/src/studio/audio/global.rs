@@ -351,6 +351,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sound_that_goes_on_is_no_news_and_a_muted_session_is() {
+        let state = |output_buffers, muted_sessions| {
+            let status = Status {
+                output_buffers,
+                muted_sessions,
+                ..Status::default()
+            };
+            let processes = vec![Process {
+                pid: 1,
+                identity: "first".into(),
+                revision: "enabled".into(),
+                status,
+            }];
+            state_without_counters(&Snapshot {
+                processes,
+                ..Snapshot::default()
+            })
+            .unwrap()
+        };
+        assert_eq!(state(10, 0), state(900, 0));
+        assert_ne!(state(10, 0), state(10, 1));
+    }
+
+    #[test]
     fn global_modes_adopt_new_processes_and_preserve_local_overrides_until_changed() {
         let mut process = Process {
             pid: 1,
