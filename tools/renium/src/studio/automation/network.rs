@@ -914,6 +914,24 @@ mod tests {
     }
 
     #[test]
+    fn a_value_beside_a_preset_replaces_only_its_own() {
+        let mut request: NetworkRequest = serde_json::from_value(
+            json!({ "action": "set", "preset": "high", "values": { "inDelay": 7.0, "outRate": 2.0 } }),
+        )
+        .unwrap();
+        request.resolve_preset();
+        let mut wanted = json!(Preset::High.values());
+        let plain = json!({ "settings": wanted });
+        wanted["inDelay"] = json!(7.0);
+        wanted["outRate"] = json!(2.0);
+        let given = json!(request.values);
+        assert_eq!(given, wanted);
+        assert_eq!(told(&plain), "high");
+        assert_eq!(told(&json!({ "settings": given })), given);
+        assert_eq!(told(&json!({ "settings": Preset::Off.values() })), "off");
+    }
+
+    #[test]
     fn network_scope_never_broadcasts_or_retargets_another_client() {
         let clients = vec![
             json!({"pid":1,"role":"edit","runtimeId":"edit"}),

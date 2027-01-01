@@ -9,7 +9,7 @@ use crate::tests::web::{Asked, Web};
 static ASKED: Mutex<Vec<(String, Value)>> = Mutex::new(Vec::new());
 
 /// The words of a command line; what stands in single quotes is one.
-fn words(line: &str) -> Vec<String> {
+pub(super) fn words(line: &str) -> Vec<String> {
     let mut words = Vec::new();
     for (at, part) in line.split('\'').enumerate() {
         match at % 2 {

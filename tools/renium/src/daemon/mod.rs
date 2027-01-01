@@ -1837,6 +1837,17 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
+/// `TEST_DAEMON` for every thread of a test that has its process to itself.
+#[cfg(test)]
+pub(crate) static TEST_DAEMON_OF_ALL: std::sync::OnceLock<TestAnswer> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn test_daemon() -> Option<TestAnswer> {
+    TEST_DAEMON
+        .get()
+        .or_else(|| TEST_DAEMON_OF_ALL.get().copied())
+}
+
 #[cfg(not(test))]
 pub(crate) fn can_ask_daemon(start: bool) -> bool {
     start || shared_daemon_available()
@@ -1844,7 +1855,7 @@ pub(crate) fn can_ask_daemon(start: bool) -> bool {
 
 #[cfg(test)]
 pub(crate) fn can_ask_daemon(_: bool) -> bool {
-    TEST_DAEMON.get().is_some()
+    test_daemon().is_some()
 }
 
 pub(crate) fn daemon_control_request(
@@ -1924,7 +1935,7 @@ fn ask_daemon(
     begun: &mut bool,
 ) -> Result<Option<Value>> {
     #[cfg(test)]
-    if let Some(answer) = TEST_DAEMON.get() {
+    if let Some(answer) = test_daemon() {
         TEST_APPROVED.set(approved);
         let answer = answer(operation, &parameters);
         if let Some(reason) = answer["daemonRefuses"].as_str() {

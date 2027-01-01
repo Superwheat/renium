@@ -893,25 +893,6 @@ fn user_luau_request(
     Ok(request)
 }
 
-/// What a Play run says when its Studio's plugin predates kept runners.
-const LISTENERS_ENDED: &str = "ended with the chunk: this Studio runs an older Renium plugin; restart Studio to load the installed one";
-
-/// Drops what the plugin says about a kept runner (`background`): the caller
-/// has nothing to do with it, and a text result would print it as a note on
-/// every Play run. A Play runner that was asked to stay and did not says so as
-/// `listeners`, since whatever the chunk connected is gone.
-fn strip_kept_runner_fields(result: &mut Value) {
-    let Some(map) = result.as_object_mut() else {
-        return;
-    };
-    let kept = map.remove("background") == Some(Value::Bool(true));
-    let ran_in_play =
-        map.get("runner") == Some(&Value::Bool(true)) && map.get("ok") == Some(&Value::Bool(true));
-    if ran_in_play && !kept {
-        map.insert("listeners".to_string(), json!(LISTENERS_ENDED));
-    }
-}
-
 /// The run limit `rbx l` and `rbx lc` use when `-t` is not given.
 pub(crate) const DEFAULT_LUAU_TIMEOUT_SECONDS: f64 = 10.0;
 
@@ -1062,6 +1043,23 @@ fn quote_own_line(result: &mut Value, written: &str) {
     }
 }
 
+#[test]
+fn an_error_in_a_file_shows_its_line() {
+    let written = "local shop = {}\n\tshop.open.door = 1\n";
+    for (error, shown) in [
+        (
+            "[string \"Renium\"]:2: attempt to index nil\nStack Begin",
+            "[string \"Renium\"]:2: attempt to index nil\n  2 | shop.open.door = 1\nStack Begin",
+        ),
+        ("[string \"Renium\"]:9: gone", "[string \"Renium\"]:9: gone"),
+        ("no line at all", "no line at all"),
+    ] {
+        let mut result = json!({ "error": error });
+        quote_own_line(&mut result, written);
+        assert_eq!(result["error"], shown);
+    }
+}
+
 pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) -> Result<Value> {
     let client = args.client || args.player.is_some();
     let explicit_context = args.server || args.edit || client;
@@ -1155,11 +1153,11 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
     }
     own_lines::name_own_lines(&mut result);
     ensure_luau_ok_in_context(&result, player, Some(&code))?;
-    if args.runner.detach.is_some() && result.get("detached").is_none() {
-        bail!("The Studio plugin predates detached runners; run rbx setup and restart Studio");
-    }
-    if kept.is_some() {
-        strip_kept_runner_fields(&mut result);
+    // That its runner stays for a while is nothing the caller has to act on.
+    if kept.is_some()
+        && let Some(map) = result.as_object_mut()
+    {
+        map.remove("background");
     }
     if let Some(lift) = lift {
         match args.runner.detach.as_deref() {
@@ -1429,6 +1427,34 @@ fn resent_chunk_hint(runs: u32, client: bool) -> String {
     format!(
         "this chunk has now been sent {runs} times with only its values changed; put it in a file once and send the values: `{command}`"
     )
+}
+
+#[test]
+fn what_costs_tokens_is_said_now_and_then() {
+    let mut advice = TokenAdvice::default();
+    let probe = |run: u32| {
+        format!(
+            "local door = workspace.Lobby.Door -- {run}\nlocal shop = game.Players.LocalPlayer.PlayerGui.Shop\n\
+             if door.Position.X > {run} then shop.Title.Text = 'run {run}' shop.Enabled = not shop.Enabled end\n\
+             return door.Name, shop.Title.Text, shop.Enabled, door.Transparency + {run}"
+        )
+    };
+    let told = (1..=24).filter(|run| advice.resent(&probe(*run)) == Some(*run));
+    assert_eq!(told.collect::<Vec<_>>(), [3, 6, 12, 24]);
+    assert!((0..9).all(|_| advice.resent("return 1").is_none()));
+
+    let digits = "1.2345678 2.3456789 3.4567891 4.5678912";
+    for (result, told) in [
+        (json!({ "results": ["1.5", 1.234_567_8] }), [false; 3]),
+        (json!({ "results": [format!("[{digits}]")] }), [false; 3]),
+        (json!({ "results": [digits] }), [false, true, false]),
+        (
+            json!({ "output": [{ "message": digits }] }),
+            [true, false, false],
+        ),
+    ] {
+        assert_eq!([(); 3].map(|()| advice.long_floats(&result)), told);
+    }
 }
 
 pub(crate) fn package_action_command(
@@ -5891,6 +5917,38 @@ fn running_session_plan(
     }
 }
 
+#[test]
+fn a_session_goes_on_as_it_was_launched() {
+    let clients =
+        [BRIDGE_ROLE_PLAY_SERVER, BRIDGE_ROLE_PLAY_CLIENT].map(|role| json!({ "role": role }));
+    let two = Some(PlayLaunchPlan::Multi(2));
+    for (status, remembered, plan) in [
+        (json!({ "mode": "play" }), two, Some(PlayLaunchPlan::Play)),
+        (json!({ "mode": "run" }), two, Some(PlayLaunchPlan::Run)),
+        (
+            json!({ "mode": "multi", "players": 3 }),
+            two,
+            Some(PlayLaunchPlan::Multi(3)),
+        ),
+        (json!({ "mode": "multi" }), two, two),
+        (
+            json!({ "mode": "multi" }),
+            None,
+            Some(PlayLaunchPlan::Multi(1)),
+        ),
+        (json!({ "mode": "other" }), two, None),
+    ] {
+        let mut ours = status.clone();
+        ours["launchNonce"] = json!("n1");
+        assert_eq!(
+            running_session_plan(&ours, &clients, remembered),
+            plan,
+            "{status}"
+        );
+        assert_eq!(running_session_plan(&status, &clients, remembered), None);
+    }
+}
+
 const RESTART_OUTSIDE_RENIUM: &str = "The running session was not started by Renium, so its mode and player count are unknown; it restarted as ordinary Play (add -p N or --mode to choose)";
 const RESTART_NOTHING_KNOWN: &str = "No session was running and none started by this Renium daemon is known for this Edit window; it started ordinary Play (add -p N, --mode or --saves to choose)";
 
@@ -6388,6 +6446,45 @@ fn predates_input(batch: &[Value], message: &str) -> bool {
 
 const CLICKABLE_NOW_PATHS: usize = 12;
 const CLICKABLE_NOW_CHARS: usize = 600;
+
+#[test]
+fn a_refused_click_tells_what_can_be_clicked() {
+    let failed = |batch: Value, mut result: Value| {
+        result["ok"] = json!(false);
+        let batch = batch.as_array().unwrap();
+        let failure = virtual_input_failure(batch, &result).unwrap();
+        (failure.message, failure.step)
+    };
+    let hidden = json!({ "error": "Shop.Buy is hidden", "failedStep": 2, "clickable": ["Shop.Open", "Bag.Close"] });
+    let told = "Shop.Buy is hidden. Clickable now: Shop.Open, Bag.Close";
+    assert_eq!(failed(json!([]), hidden.clone()), (told.into(), Some(2)));
+    let mut menu = hidden;
+    menu["open"] = json!("Roblox's menu is open");
+    assert_eq!(
+        failed(json!([]), menu).0,
+        "Shop.Buy is hidden. Roblox's menu is open"
+    );
+    let missing = json!({ "error": "Path segment 'Escape' matched nothing under PlayerGui" });
+    assert_eq!(
+        failed(json!([{ "path": "Escape" }]), missing).0,
+        "Path segment 'Escape' matched nothing under PlayerGui. `inp key Escape` presses the key"
+    );
+    assert!(virtual_input_failure(&[], &json!({ "ok": true })).is_none());
+
+    let many = Vec::from_iter((0..40).map(|at| format!("Shop.Shelf.Item{at}")));
+    let listed = |paths: &[String]| {
+        let told = with_clickable_now("gone", &json!({ "clickable": paths }));
+        let (_, listed) = told.split_once(": ").unwrap();
+        (listed.len(), listed.split(", ").count())
+    };
+    assert_eq!(listed(&many).1, CLICKABLE_NOW_PATHS);
+    let long = Vec::from_iter(many.iter().map(|path| path.repeat(10)));
+    let (length, count) = listed(&long);
+    assert!(
+        length <= CLICKABLE_NOW_CHARS && count == 3,
+        "{length} {count}"
+    );
+}
 
 /// `message` followed by the GUI paths the client says take a click now
 /// (`source.clickable`, nearest to the refused target first), so a retry

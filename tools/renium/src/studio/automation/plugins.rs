@@ -1498,6 +1498,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_name_nothing_has_is_answered_with_those_there_are() {
+        let told = |shown: Value, name: &str| {
+            let panel = Panel {
+                name: "Tags".into(),
+                ..Panel::default()
+            };
+            let state = State {
+                shown: Some(serde_json::from_value(shown).unwrap()),
+                panels: vec![panel],
+            };
+            ensure_known(&state, None, name).map_err(|error| error.to_string())
+        };
+        let shown = json!({
+            "buttons": [
+                { "id": "user_Fruit.lua_Tools_open", "text": "Fruit" },
+                { "id": "fileSaveAction", "text": "Save to File" },
+            ],
+            "menu": [{ "id": "menu:0", "text": "Sort" }],
+        });
+        assert_eq!(told(shown.clone(), "tags"), Ok(()));
+        assert_eq!(
+            told(shown.clone(), "Friut").unwrap_err(),
+            "No plugin shows a button, menu item or panel \"Friut\". There are: Sort, Fruit, Tags"
+        );
+        assert_eq!(
+            told(shown, CANCEL).unwrap_err(),
+            "No menu and no dialog is open"
+        );
+        let asks = json!({ "question": { "title": "Sign in" } });
+        assert_eq!(
+            told(asks, "Friut").unwrap_err(),
+            format!("Studio asks: Sign in. {ONLY_A_PERSON}, and nothing else is called \"Friut\"")
+        );
+    }
+
+    #[test]
     fn a_name_is_what_a_person_sees_of_it_first() {
         let shown = json!({
             "buttons": [
