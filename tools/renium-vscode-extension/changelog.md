@@ -80,6 +80,8 @@
 - **Reference to something Studio renamed while its `instances` file was missing:** `rbx pl -s` of its service now gives the reference in another service the new path. It kept the old one, which led to the wrong instance when Studio had put another one there.
 - **Reference to a script that moved to a service whose `instances` file is missing:** after Studio opened an older save without the script, `rbx pl` no longer leaves the reference without its target. The next `rbx pl` took Studio's old one over it.
 - **Copied script in a folder renamed on disk, then an older save:** when the script it was copied from had moved too and Studio opened a save from before the copy, the next `rbx ps` or `rbx lon` could take the copy's file for the other script's and delete it. Each keeps its own file now.
+- **Reference in an older `instances` file that Git brought back:** when Studio had renamed the target since and the files had something new under the old name, `rbx lon` left the reference in the files on the new instance. It gets the target's new name now.
+- **Script copied on a Git branch that lacks a service:** when that service has a script with the same text in Studio, `rbx ps` and `rbx lon` took it out of there and into the copy's place. The copy is a new script now, and the service keeps its own.
 
 ## 0.8.1 - 2026-12-31
 

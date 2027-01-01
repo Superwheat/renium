@@ -1959,6 +1959,11 @@ impl Stores<'_> {
         let away = (unknown.into_iter().enumerate())
             .filter(|(script, gone)| away.contains(script) && self.away.contains(&gone.at[0]));
         let away = away.map(|(_, script)| script).collect::<Vec<_>>();
+        let copies = if away.is_empty() {
+            Vec::new()
+        } else {
+            self.copies(&mut new, on_disk)?
+        };
         let paired = self.paired(&away, &new, bridge)?;
         if whole {
             let file_of = paired.file_of;
@@ -1968,8 +1973,25 @@ impl Stores<'_> {
                 self.follow_file(script.from.clone(), file, whole)?;
             }
         }
+        new.extend(copies);
         new.extend(over_folders);
         Ok((moves, new, gone.collect()))
+    }
+
+    /// Takes those of the `new` files out that have the text of a script that
+    /// stands where the last sync left it.
+    fn copies(&self, new: &mut Vec<NewFile>, on_disk: &[PathBuf]) -> Result<Vec<NewFile>> {
+        let standing = (on_disk.iter())
+            .filter_map(|path| self.synced.hashes.get(path.strip_prefix(self.root).ok()?))
+            .collect::<HashSet<_>>();
+        let (mut copies, mut others) = (Vec::new(), Vec::new());
+        for file in new.drain(..) {
+            let text = fs::read(&file.path)?;
+            let is_copy = digests_of(&file.path, &text).any(|digest| standing.contains(&digest));
+            if is_copy { &mut copies } else { &mut others }.push(file);
+        }
+        *new = others;
+        Ok(copies)
     }
 
     /// Notes in the `new` files which of the scripts of stores that are gone
