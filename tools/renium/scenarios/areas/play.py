@@ -412,14 +412,14 @@ def a_trial_runs_in_one_test_alone(ctx: Context):
             ctx.expect_in("Main.server.luau", ctx.rbx("play", "-s", "--with", other, ok=False, timeout=300).error, "a script with a mistake")
             ctx.expect(ctx.rbx("status", timeout=60).get("availableDataModels") == ["Edit"], "a script with a mistake starts nothing")
             (tried / "Main.server.luau").write_text('print("tried")\n', encoding="utf-8")
-            _trial(ctx, ctx.rbx("play", "-s", "-p", "2", "--with", other, timeout=300), "multi")
-            joined = ctx.rbx("l", "--server", "return #game:GetService('Players'):GetPlayers()", timeout=60)
-            ctx.expect(joined.get("results") == [2], f"two players with other scripts: {joined.json}")
-            _stop(ctx)
             for file, text in {"Kits/Art.luau": 'return "part"', "Kits/init.luau": "return { speed = 1, part = require(script.Art) }", "Crate/init.luau": "return require(script.Lid)"}.items():
                 module = Path(other) / "src/ReplicatedStorage" / file
                 module.parent.mkdir(parents=True, exist_ok=True)
                 module.write_text(text + "\n", encoding="utf-8")
+            _trial(ctx, ctx.rbx("play", "-s", "-p", "2", "--with", other, timeout=300), "multi")
+            joined = ctx.rbx("l", "--server", "return #game:GetService('Players'):GetPlayers()", timeout=60)
+            ctx.expect(joined.get("results") == [2], f"two players with other scripts: {joined.json}")
+            _stop(ctx)
             started = ctx.rbx("play", "-s", "--with", other, timeout=300)
             _trial(ctx, started, "play")
             apart = ctx.rbx("play", "-r", "-p", "1", "--mode", "play", "--with", other, timeout=300)
