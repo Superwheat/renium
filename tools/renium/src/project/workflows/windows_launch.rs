@@ -197,7 +197,7 @@ fn launch_module_path_in_with_bytes(base: &Path, bytes: &[u8]) -> Result<PathBuf
     Ok(path)
 }
 
-fn launch_module_path_for(studio_executable: Option<&Path>) -> Result<PathBuf> {
+pub(crate) fn launch_module_path_for(studio_executable: Option<&Path>) -> Result<PathBuf> {
     let base = crate::app::update::user_data_dir()
         .map(|dir| dir.join("native"))
         .unwrap_or_else(|_| std::env::temp_dir().join("renium-native"));
@@ -207,12 +207,15 @@ fn launch_module_path_for(studio_executable: Option<&Path>) -> Result<PathBuf> {
 
 /// The launch guard, loaded before a Studio starts: its first window comes
 /// as soon as the process has read its settings.
-struct LaunchModule(usize);
+pub(crate) struct LaunchModule(usize);
 
 impl LaunchModule {
     fn load(studio_executable: Option<&Path>) -> Result<Self> {
-        let path = launch_module_path_for(studio_executable)?;
-        Ok(Self(load_launch_module(&path)? as usize))
+        Self::at(&launch_module_path_for(studio_executable)?)
+    }
+
+    pub(crate) fn at(path: &Path) -> Result<Self> {
+        Ok(Self(load_launch_module(path)? as usize))
     }
 
     fn handle(&self) -> HMODULE {

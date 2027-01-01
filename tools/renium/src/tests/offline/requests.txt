@@ -186,13 +186,15 @@ iu ROOT/icon.png --user 5 --name Shop --description Hi --login --moderation-wait
 iu ROOT/icon.png --group 9 --upload-wait-seconds 4 --login
   image-upload {"description":"","groupId":9,"images":["<root>/icon.png"],"keyEnv":"ROBLOX_API_KEY","via":"login","waitSeconds":4.0}
 play -s
-  play-start {"blockHttp":false,"coverSeconds":30,"leave":false,"noReady":false,"plain":false,"restart":false,"shot":false,"untilTimeout":120.0}
+  play-start {"blockHttp":false,"coverSeconds":30,"failOnErrors":false,"leave":false,"noReady":false,"plain":false,"restart":false,"shot":false,"untilTimeout":120.0}
+play -s --fail-on-errors
+  play-start {"blockHttp":false,"coverSeconds":30,"failOnErrors":true,"leave":false,"noReady":false,"plain":false,"restart":false,"shot":false,"untilTimeout":120.0}
 play -s --mode run
-  play-start {"blockHttp":false,"coverSeconds":30,"leave":false,"mode":"run","noReady":false,"plain":false,"restart":false,"shot":false,"untilTimeout":120.0}
+  play-start {"blockHttp":false,"coverSeconds":30,"failOnErrors":false,"leave":false,"mode":"run","noReady":false,"plain":false,"restart":false,"shot":false,"untilTimeout":120.0}
 play -s -p 2 --device 'iPhone 7' --orientation landscape --scaling fit --net high
-  play-start {"blockHttp":false,"coverSeconds":30,"device":"iPhone 7","leave":false,"net":"high","noReady":false,"orientation":"landscape","plain":true,"players":2,"restart":false,"scalingMode":"fit","shot":false,"untilTimeout":120.0}
+  play-start {"blockHttp":false,"coverSeconds":30,"device":"iPhone 7","failOnErrors":false,"leave":false,"net":"high","noReady":false,"orientation":"landscape","plain":true,"players":2,"restart":false,"scalingMode":"fit","shot":false,"untilTimeout":120.0}
 play -s --until 'shared.Ready' --client-until 'Shop.Window' -t 90 --result 'return 1' --client-result 'return 2' --at 1,2,3 --console 5
-  play-start {"blockHttp":false,"coverSeconds":0,"leave":false,"noReady":false,"plain":false,"restart":false,"shot":false,"untilTimeout":90.0}
+  play-start {"blockHttp":false,"coverSeconds":0,"failOnErrors":false,"leave":false,"noReady":false,"plain":false,"restart":false,"shot":false,"untilTimeout":90.0}
   luau {"code":"till(function() return me.Character and me.Character:FindFirstChild('HumanoidRoo","server":true,"timeout":60.0}
   wait {"condition":"shared.Ready","interval":0.1,"server":true,"timeout":90.0}
   wait {"client":true,"condition":"Shop.Window","interval":0.1,"player":1,"timeout":90.0}
@@ -200,26 +202,26 @@ play -s --until 'shared.Ready' --client-until 'Shop.Window' -t 90 --result 'retu
   luau {"client":true,"code":"return 2","player":1,"timeout":90.0}
   console {"clear":false,"fromOldest":false,"limit":5,"server":true,"sinceSeq":0}
 play -s --no-ready
-  play-start {"blockHttp":false,"coverSeconds":30,"leave":false,"noReady":true,"plain":false,"restart":false,"shot":false,"untilTimeout":120.0}
+  play-start {"blockHttp":false,"coverSeconds":30,"failOnErrors":false,"leave":false,"noReady":true,"plain":false,"restart":false,"shot":false,"untilTimeout":120.0}
 play -s --setup 'a()' --teardown 'b()' --saves fresh --seed 'Coins/{id}=5' --random 7 --block-http --plain
   cap {"restart":false}
 play -r
   play-stop {"restart":true}
   live-status {"settleWaitSeconds":30.0}
-  play-start {"blockHttp":false,"coverSeconds":30,"leave":false,"noReady":false,"plain":false,"restart":true,"shot":false,"untilTimeout":120.0}
+  play-start {"blockHttp":false,"coverSeconds":30,"failOnErrors":false,"leave":false,"noReady":false,"plain":false,"restart":true,"shot":false,"untilTimeout":120.0}
 play -x --errors
   console {"all":true,"clear":false,"client":false,"fromOldest":false,"level":["error","stuck"],"limit":50,"server":false,"sinceSeq":0,"untold":true}
-  play-stop {"blockHttp":false,"coverSeconds":30,"leave":false,"noReady":false,"plain":false,"restart":false,"shot":false,"untilTimeout":120.0}
+  play-stop {"blockHttp":false,"coverSeconds":30,"failOnErrors":false,"leave":false,"noReady":false,"plain":false,"restart":false,"shot":false,"untilTimeout":120.0}
 play --leave -p 2
-  play-start {"blockHttp":false,"coverSeconds":30,"leave":true,"noReady":false,"plain":false,"players":2,"restart":false,"shot":false,"untilTimeout":120.0}
+  play-start {"blockHttp":false,"coverSeconds":30,"failOnErrors":false,"leave":true,"noReady":false,"plain":false,"players":2,"restart":false,"shot":false,"untilTimeout":120.0}
 play --add-players 1
-  play-start {"addPlayers":1,"blockHttp":false,"coverSeconds":30,"leave":false,"noReady":false,"plain":false,"restart":false,"shot":false,"untilTimeout":120.0}
+  play-start {"addPlayers":1,"blockHttp":false,"coverSeconds":30,"failOnErrors":false,"leave":false,"noReady":false,"plain":false,"restart":false,"shot":false,"untilTimeout":120.0}
 play --kill-orphans
   studios {"killOrphans":true}
 play
-  play-start {"blockHttp":false,"coverSeconds":30,"leave":false,"noReady":false,"plain":false,"restart":false,"shot":false,"untilTimeout":120.0}
+  play-start {"blockHttp":false,"coverSeconds":30,"failOnErrors":false,"leave":false,"noReady":false,"plain":false,"restart":false,"shot":false,"untilTimeout":120.0}
 test --until 'shared.Ready' --server 'return 1' --device 'iPhone 7' --orientation portrait --scaling actual --keep-open
-  play-start {"blockHttp":false,"coverSeconds":10,"device":"iPhone 7","leave":false,"noReady":false,"orientation":"portrait","plain":false,"restart":false,"scalingMode":"actual","shot":false,"untilTimeout":120.0}
+  play-start {"blockHttp":false,"coverSeconds":10,"device":"iPhone 7","failOnErrors":false,"leave":false,"noReady":false,"orientation":"portrait","plain":false,"restart":false,"scalingMode":"actual","shot":false,"untilTimeout":120.0}
   wait {"condition":"shared.Ready","interval":0.1,"result":"return 1","server":true,"timeout":120.0}
 pr Shop.Buy -p 1
   press {"hold":30,"path":"Shop.Buy","player":"1","right":false,"world":false}
@@ -264,7 +266,7 @@ sc --look-at Workspace.Lobby.Door --from 1,2,3 --fov 40
 sc --look-at Workspace.Lobby.Door --around
   shot {"around":1,"client":false,"noSettle":false,"still":false,"studio":false,"view":{"clear":false,"fov":null,"from":null,"level":null,"lit":false,"lookAt":"Workspace.Lobby.Door","noUi":false,"play":[]}}
 sc -p 1 --run 'boom()' --frames-ms 0,100
-  record-start {"audio":true,"client":false,"maxSeconds":120,"play":false,"player":"1","studio":false,"view":{"clear":false,"fov":null,"from":null,"level":null,"lit":false,"lookAt":null,"noUi":false,"play":[]}}
+  record-start {"audio":NOT_ON_A_MAC,"client":false,"maxSeconds":120,"play":false,"player":"1","studio":false,"view":{"clear":false,"fov":null,"from":null,"level":null,"lit":false,"lookAt":null,"noUi":false,"play":[]}}
 sc -p 1 --levels 1,21
   shot {"client":false,"noSettle":false,"player":"1","still":false,"studio":false,"view":{"clear":false,"fov":null,"from":null,"level":1,"lit":false,"lookAt":null,"noUi":false,"play":[]}}
 rs -p 1 --size 1280x720 --fps 30 --max-seconds 5 --quality 60 --no-audio -o ROOT/a.mp4

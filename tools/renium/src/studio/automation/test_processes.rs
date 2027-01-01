@@ -74,6 +74,17 @@ pub(crate) fn test_role_from_command_line(command_line: &str) -> Option<&'static
     None
 }
 
+/// Whether a server of a test learned that a script started it: Studio leaves
+/// this out where it took the test for ended before its server ran, and then
+/// the script never hears of the server.
+pub(crate) fn knows_its_test(command_line: &str) -> bool {
+    let mut tokens = command_line.split_whitespace();
+    tokens.any(|token| {
+        let token = token.trim_matches('"');
+        token.eq_ignore_ascii_case("-studiotestservicemode")
+    })
+}
+
 #[cfg(windows)]
 pub(crate) fn studio_process_table() -> Vec<StudioProcess> {
     let Ok(entries) = crate::system::processes::running() else {
@@ -571,6 +582,12 @@ mod tests {
             ),
             Some(BRIDGE_ROLE_PLAY_CLIENT)
         );
+        assert!(knows_its_test(
+            "RobloxStudioBeta.exe -task StartServer -studiotestservicemode -port 1"
+        ));
+        assert!(!knows_its_test(
+            "RobloxStudioBeta.exe -task StartServer -port 1"
+        ));
         for edit in [
             r#""C:\Roblox\RobloxStudioBeta.exe" -task EditFile -localPlaceFile "E:\a b\x.rbxl""#,
             "RobloxStudioBeta.exe",

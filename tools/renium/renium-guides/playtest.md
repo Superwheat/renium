@@ -66,6 +66,7 @@ rbx play -x
 - `--server`, `--client`, `--read`, `--console` and `--shot` are not repeated.
 - `play -x` returns when `BindToClose` and the saves have finished, with the errors they raised, and `play -s` can follow at once.
 - A reply holds the errors you have not been told yet, and `earlierErrors` names the most frequent of the others with how often they came. `rbx co -e` lists all of them while Play runs.
+- A script that filters replies loses these errors. Have it start with `rbx play -s --fail-on-errors`: once the game's scripts raise an error, the start and every later command in this session still answer but exit with 1, so nothing measured in a broken version passes. Roblox's own errors and those of your chunks do not count.
 
 ## Try other scripts in one test
 
@@ -85,6 +86,8 @@ rbx test --with ../old --random 7 --server 'return shared.score'
 - To compare old and new give both the same `--random`, and one of them `--with`.
 - With one player it is an ordinary Play in the open Studio, whose player has the saves of your account. `--saves copy` keeps what the scripts tried write out of them. `-p 2` and `-p 1 --mode play` start servers of their own as ever. An older Studio without a window does so with one player too, who is then Player1 without your saves.
 - `play -r` starts the project's scripts, also after a trial; give `--with` and `--random` again to keep them.
+- Whoever works in a trial that another agent started is told so, and by which command, until it ends.
+- `rbx ck -- rbx play -s --with ../try`, or `rbx ck -- bash turn.sh` for a whole script, tells before the start whether the folder fits the project.
 
 ## Several players, late joins and leaving
 

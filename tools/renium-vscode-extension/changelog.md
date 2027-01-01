@@ -2,12 +2,20 @@
 
 ## Unreleased
 
+### New
+
+- **`rbx play -s --fail-on-errors`.** Once the game's scripts raise an error, the start and every later command in that session still answer but exit with 1, so a script that filters or discards replies no longer measures a broken version.
+
 ### Fixes
 
 - **`rbx test --offline` on a busy computer:** a run ends once it has worked for 120 s itself, whatever else the computer does meanwhile. What came until then is kept: results, prints, the test it was in and the line it was at. Before, all of it was lost.
 - **Waits that never end in `rbx test --offline`:** the error names the line that waits, and says whether frames came meanwhile.
 - **More members in `rbx test --offline`:** `Bone.TransformedCFrame` and `TransformedWorldCFrame`, the counts and times of `Stats` (0, with a note that nothing is drawn), base material overrides, persistent players, `GetAssetFetchStatus` and `CreateSurfaceAppearanceAsync`.
 - **`rbx test --offline` takes a folder of a project's files without a project file**, such as a copy to try things in. `fake(module, value)` stands in for a module that others require, and `fps(120)` sets how many frames come in a second.
+- **Test with players that ended as it started.** A start right after the last test could end after about 10 s with "The window of a player ended while it started". It now waits for a test server that is still closing, and a player window that Studio replaces no longer counts as a crash.
+- **Working in another agent's trial.** Commands in a Play that another agent started with `--with` keep saying so. The note came once and counted as told even where a script had discarded it. A start that is refused because of another agent's Play now names the command that started it.
+- **`rbx ck -- bash turn.sh` checks `--with`.** It refuses the folder or script that `rbx play --with` would refuse, and checks the syntax of the scripts it names.
+- **"updated 18 agent guides" in copies of a project.** `rbx test --offline` leaves the guides alone.
 - **Your mouse stays yours when you look at a test.** In a test that an agent started, a first-person game took the mouse to the middle of its view as soon as you switched to Studio. Now it takes the mouse only once you click into the game, and lets go when you leave. A test you start in Studio yourself behaves as before. Since 0.8.1 this happened more often, because tests with `--with` and `--random` run in the Studio you have open. Applies on Windows, macOS and Linux.
 - **A Play you started is yours.** `rbx play -x`, `play -r` and `test --push` of an agent ended it. They leave it running now and say so; `--users-play` ends it where you asked for that.
 - **Studio goes on showing your view while an agent takes pictures.** `rbx sc` with `--look-at`, `--around`, `--size` or another view of its own showed that view in your window for some frames, and a part you dragged jumped with it. Applies on Windows, macOS and Linux.

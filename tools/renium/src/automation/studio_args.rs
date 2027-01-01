@@ -242,6 +242,7 @@ pub(super) fn play(operation: u16, parameters: &Value) -> Result<StartStopPlayAr
             .transpose()?
             .flatten(),
         block_http: boolean(object, "blockHttp")?,
+        fail_on_errors: boolean(object, "failOnErrors")?,
         net: object
             .get("net")
             .map(Option::<Preset>::deserialize)
@@ -494,5 +495,7 @@ mod tests {
         assert!(play(op::PLAY_START, &json!({"saves": "cpoy"})).is_err());
         let blocked = json!({"saves": "copy", "blockHttp": true});
         assert!(play(op::PLAY_START, &blocked).unwrap().block_http);
+        let strict = json!({"failOnErrors": true});
+        assert!(play(op::PLAY_START, &strict).unwrap().fail_on_errors);
     }
 }
