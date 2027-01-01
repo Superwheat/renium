@@ -4781,6 +4781,28 @@ struct Saves {
 /// Starts a test in the Edit window the request selected. That window is
 /// resolved once, before the first wait; everything after it addresses the
 /// window by that runtime id.
+/// While the result lives, Studio leaves the panels out of a test that only a
+/// person looks at. It loads them once one comes after that.
+#[cfg(windows)]
+fn hold_panels(edit: Option<u32>) -> Option<impl Sized + use<>> {
+    edit.map(crate::project::workflows::windows_launch::without_panels)
+}
+
+#[cfg(unix)]
+fn hold_panels(edit: Option<u32>) -> Option<impl Sized + use<>> {
+    use crate::studio::native::serializer::hold_panels;
+    let edit = edit.filter(|edit| crate::studio::headless::of(*edit).is_none())?;
+    #[cfg(target_os = "macos")]
+    return hold_panels(edit).ok();
+    #[cfg(target_os = "linux")]
+    {
+        hold_panels(edit, true).ok()?;
+        Some(crate::system::files::OnDrop::new(move || {
+            let _ = hold_panels(edit, false);
+        }))
+    }
+}
+
 fn start_play_with_retries(
     bridge: &BridgeServer,
     plan: PlayLaunchPlan,
@@ -4811,6 +4833,7 @@ fn start_play_with_retries(
     };
     let windows = plan.players().map(|players| u64::from(players) + 1);
     shortage::before_play(edit.as_ref().ok().copied(), windows);
+    let _panels = hold_panels(edit.as_ref().ok().copied());
     if plan.players().is_none()
         && args.trial.is_none()
         && let Some(engine) = edit.ok().and_then(crate::studio::headless::of)
@@ -5416,32 +5439,6 @@ impl LaunchWatch {
         }))
     }
 
-    /// While the result lives, Studio leaves the panels out of a test that
-    /// only a person looks at, and loads them once one uses its window.
-    #[cfg(windows)]
-    fn hold_panels(&self) -> Option<impl Sized + use<>> {
-        self.edit_pid
-            .map(crate::project::workflows::windows_launch::without_panels)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn hold_panels(&self) -> Option<impl Sized + use<>> {
-        use crate::studio::native::serializer::hold_panels;
-        let has_window = |edit: &u32| crate::studio::headless::of(*edit).is_none();
-        let edit = self.edit_pid.filter(has_window)?;
-        hold_panels(edit, true).ok()?;
-        Some(crate::system::files::OnDrop::new(move || {
-            let _ = hold_panels(edit, false);
-        }))
-    }
-
-    #[cfg(target_os = "macos")]
-    fn hold_panels(&self) -> Option<impl Sized + use<>> {
-        let has_window = |edit: &u32| crate::studio::headless::of(*edit).is_none();
-        let edit = self.edit_pid.filter(has_window)?;
-        crate::studio::native::serializer::hold_panels(edit).ok()
-    }
-
     fn observe(&mut self, status: Option<&Value>, clients: &[Value]) {
         self.begun = self.begun
             || !clients.is_empty()
@@ -5618,7 +5615,6 @@ fn launch_play_session(
     let mut watch = LaunchWatch::new(bridge, &launch.edit_runtime_id);
     #[cfg(any(windows, target_os = "linux"))]
     let _child_guard = own_windows.then(|| watch.protect_children(together));
-    let _panels = watch.hold_panels();
     if own_windows {
         watch.hold_last_test();
     }

@@ -333,7 +333,7 @@ static void watch()
             usleep(250'000);
             @autoreleasepool
             {
-                whole = complete(isUsed(wasFront) || wanted || (lacksTools() && hasTools()));
+                whole = complete(isLookedAt(wasFront) || wanted || (lacksTools() && hasTools()));
             }
         }
         watching = false;
@@ -345,9 +345,10 @@ static void watch()
 static void start(const std::string& task)
 {
     install();
+    cameWithTest = isTestWindow(task);
     if (!getenv(kHeld))
         return;
-    if (task == "StartServer" || task == "StartClient")
+    if (cameWithTest)
         hold();
     else
         unsetenv(kHeld);
