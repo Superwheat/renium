@@ -3608,6 +3608,9 @@ pub(crate) struct SnapshotSides<'a> {
     pub(crate) aligned: Option<&'a ProjectSnapshot>,
     /// The stores the files lost, which `editor` has as `with_lost_stores`.
     pub(crate) lost: &'a [PathBuf],
+    /// What the files and Studio moved into one another by way of another
+    /// service.
+    pub(crate) circles: &'a [Conflict],
     /// The store of a service that is no part of the merge, as the files have it
     /// and as it stands after.
     pub(crate) beside: Option<&'a StoreBeside<'a>>,
