@@ -646,8 +646,8 @@ fn run_all(how: [bool; 2]) {
     let decided = AtomicUsize::new(0);
     // Each of these lost something of Studio's or had it twice once.
     let named = [
-        120_744, 120_766, 160_028, 160_914, 160_921, 170_570, 412_128, 416_924, 418_540, 429_415,
-        434_747, 435_087, 445_176,
+        120_744, 120_766, 160_028, 160_914, 160_921, 170_570, 304_471, 412_128, 416_924, 417_433,
+        418_540, 429_415, 434_747, 435_087, 445_176, 485_616,
     ];
     let seeds = run_seeds_and(120, &named, |seed, log| {
         let ended = run(seed, log, how);

@@ -4097,6 +4097,45 @@ fn what_studio_put_into_a_folder_the_files_moved_stands_once() -> Result<()> {
     Ok(())
 }
 
+/// Puts each of `moves` below its second in Studio.
+fn studio_moves(day: &Day<'_>, moves: &[[&str; 2]]) {
+    let mut studio = day.studio.borrow_mut();
+    for [id, parent] in moves {
+        studio.nodes.get_mut(*id).unwrap().parent = Some(parent.to_string());
+    }
+}
+
+#[test]
+fn what_goes_back_to_its_service_goes_above_what_it_holds_now() -> Result<()> {
+    let below = [
+        ("kit", "Kit", "Folder", "root"),
+        ("bag", "Bag", "Folder", "kit"),
+        ("box", "Box", "Folder", "bag"),
+        ("shelf", "Shelf", "Folder", "root2"),
+    ];
+    for side in [None, Some(ConflictSide::Studio), Some(ConflictSide::Editor)] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(&fixture, &below)?;
+        studio_moves(&day, &[["box", "shelf"], ["kit", "box"]]);
+        day.edit_row(json!({ "op": "remove", "service": "ServerStorage", "path": "shelf" }))?;
+        let Some(side) = side else {
+            let answer = day.run("pl")?;
+            assert!(answer.contains(r#""ok":true"#), "{answer}");
+            continue;
+        };
+        let answer = day.run("ps")?;
+        assert!(answer.contains("puts it back under"), "{answer}");
+        day.start_deciding(side)?;
+        let [files, studio] = day.stand()?;
+        assert_eq!(files, studio, "{side:?}");
+        for name in ["/Kit", "/Bag", "/Box"] {
+            let stands = files.iter().filter(|place| place.ends_with(name));
+            assert_eq!(stands.count(), 1, "{side:?}: {files:?}");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn what_studio_put_into_a_script_goes_with_it_to_another_service() -> Result<()> {
     let mut wrong = Vec::new();

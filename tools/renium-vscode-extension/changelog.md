@@ -104,6 +104,7 @@
 - **Something added in Studio to a folder that the files had moved to another service, then an older save:** when Studio reopens that save and it is deleted there, `rbx lon` no longer puts it back.
 - **Reference in the files to something renamed or moved in Studio:** `rbx pl` writes the new path also where the reference was not sent yet (just set with `rbx ba`, for example), or where both sides changed something else in its service. It kept the old path, so a place built from the files had the reference empty.
 - **Scripts with one text, moved on disk before Studio opens an older save:** the next `rbx ps` or `rbx lon` could take the file of a script sent after that save for another's, and its attributes were lost. Renium goes by the text each script had last now.
+- **Folder moved in Studio into something it holds, by way of another service:** when what was inside went to another service first, the folder followed into it, and the files had deleted that place, `rbx pl`, `rbx ps` and `rbx lon` stopped with "Cannot set Parent to the instance itself or one of its descendants". It goes back to its own service now, with what it holds.
 
 ## 0.8.1 - 2026-12-31
 
