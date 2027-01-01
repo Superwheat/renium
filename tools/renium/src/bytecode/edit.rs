@@ -1286,12 +1286,8 @@ fn script_files_of(
 ) -> Vec<PathBuf> {
     let service = bytecode_service_name(document, settings_file, "");
     let service_dir = crate::project::storage::source_directory(settings_file);
-    let paths = crate::editor::paths::selected_editor_source_paths(
-        document,
-        &service,
-        &service_dir,
-        scripts,
-    );
+    let paths =
+        crate::editor::paths::standing_source_paths(document, &service, &service_dir, scripts);
     let paths = paths.into_iter().flatten();
     paths.filter(|path| path.is_file()).collect()
 }

@@ -128,8 +128,9 @@ pub(crate) fn default_script_extension(policy: config::ScriptExtensionPolicy) ->
     }
 }
 
-/// The file of a script whose form (`stem/init` with children, a leaf file
-/// without) follows the document, or the disk where the project keeps folders.
+/// The file of a script: `stem/init` with children and a leaf file without, or
+/// `stem/init` without too where the script `keeps` the folder it has.
+#[allow(clippy::too_many_arguments)]
 fn named_script_path(
     naming: &config::ProjectScriptNaming,
     parent_dir: &Path,
@@ -138,8 +139,10 @@ fn named_script_path(
     class_name: &str,
     properties: &Map<String, Value>,
     is_file: &dyn Fn(&Path) -> bool,
+    keeps: bool,
 ) -> Option<PathBuf> {
     let suffix = project_script_suffix(naming, class_name, properties)?;
+    let keeps = keeps || naming.keeps_folders;
     let in_form = |in_folder: bool, extension: &str| match in_folder {
         true => {
             let mut path = parent_dir.join(fs_stem);
@@ -148,26 +151,51 @@ fn named_script_path(
         }
         false => parent_dir.join(format!("{fs_stem}{suffix}.{extension}")),
     };
-    let stands = |in_folder: bool| match naming.extension {
-        config::ScriptExtensionPolicy::Preserve => {
-            is_file(&in_form(in_folder, "luau")) || is_file(&in_form(in_folder, "lua"))
-        }
-        policy => is_file(&in_form(in_folder, default_script_extension(policy))),
+    let extensions: &[&str] = match naming.extension {
+        config::ScriptExtensionPolicy::Lua => &["lua"],
+        config::ScriptExtensionPolicy::Luau => &["luau"],
+        config::ScriptExtensionPolicy::Preserve => &["luau", "lua"],
     };
-    let in_folder = has_children || naming.keeps_folders && !stands(false) && stands(true);
-    let path = |extension: &str| in_form(in_folder, extension);
-    if naming.extension != config::ScriptExtensionPolicy::Preserve {
-        return Some(path(default_script_extension(naming.extension)));
+    if extensions.len() == 1 && (has_children || !keeps) {
+        return Some(in_form(has_children, extensions[0]));
     }
-    let first = path("luau");
-    if is_file(&first) {
-        return Some(first);
-    }
-    Some(
-        Some(path("lua"))
-            .filter(|path| is_file(path))
-            .unwrap_or(first),
-    )
+    let standing = |in_folder: bool| {
+        let mut files = (extensions.iter()).map(|extension| in_form(in_folder, extension));
+        files.find(|file| is_file(file))
+    };
+    let leaf = if has_children { None } else { standing(false) };
+    let standing = leaf.or_else(|| (has_children || keeps).then(|| standing(true))?);
+    Some(standing.unwrap_or_else(|| in_form(has_children, extensions[0])))
+}
+
+/// The file of a script in the other form than `path`: a leaf file of
+/// `stem/init` and the other way around.
+pub(crate) fn in_other_form(
+    path: &Path,
+    class_name: &str,
+    properties: &Map<String, Value>,
+) -> Option<PathBuf> {
+    let folder = path.parent()?;
+    let naming = config::cached_script_naming(folder);
+    let suffix = project_script_suffix(&naming, class_name, properties)?;
+    let ending = format!("{suffix}.{}", path.extension()?.to_str()?);
+    let stem = path.file_name()?.to_str()?.strip_suffix(&ending)?;
+    Some(if stem == "init" {
+        folder.with_file_name(format!("{}{ending}", folder.file_name()?.to_str()?))
+    } else {
+        folder.join(stem).join(format!("init{ending}"))
+    })
+}
+
+/// Whether a script's file is the `init` of a folder.
+pub(crate) fn is_folder_form(path: &Path) -> bool {
+    let file = path.file_name().and_then(|file| file.to_str());
+    file.filter(|file| file.starts_with("init"))
+        .zip(path.parent())
+        .is_some_and(|(file, folder)| {
+            let naming = config::cached_script_naming(folder);
+            infer_source_script(file, &naming).is_some_and(|(_, name, _)| name.is_none())
+        })
 }
 
 /// The names and form a captured script takes in the project: an existing
@@ -302,6 +330,7 @@ pub(crate) fn project_script_path(
         class_name,
         properties,
         is_file,
+        false,
     )
 }
 
@@ -627,7 +656,7 @@ impl ServiceScripts {
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
         let is_file = |path: &Path| files.listed.has(path);
-        let places = source_paths_among(document, &service, &service_dir, &scripts, &is_file);
+        let places = source_paths_among(document, &service, &service_dir, &scripts, &is_file, true);
         let mut missing = (files.scripts.iter())
             .map(|(path, _)| path_key(path))
             .collect::<AHashSet<_>>();
@@ -949,17 +978,37 @@ pub(crate) fn packed_link_scripts(
         .collect()
 }
 
+/// The file of each instance that is a script, where the files have it.
 pub(crate) fn build_editor_source_paths_by_index(
     document: &SettingsBytecode,
     service: &str,
     service_dir: &Path,
+) -> Vec<Option<PathBuf>> {
+    source_paths_by_index(document, service, service_dir, true)
+}
+
+/// The file of each instance that is a script, named after the document alone:
+/// the files may still be those of other instances.
+pub(crate) fn named_source_paths_by_index(
+    document: &SettingsBytecode,
+    service: &str,
+    service_dir: &Path,
+) -> Vec<Option<PathBuf>> {
+    source_paths_by_index(document, service, service_dir, false)
+}
+
+fn source_paths_by_index(
+    document: &SettingsBytecode,
+    service: &str,
+    service_dir: &Path,
+    keeps: bool,
 ) -> Vec<Option<PathBuf>> {
     let scripts = (document.instances.iter().enumerate())
         .filter(|(_, instance)| is_lua_source_class(&instance.class_name))
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
     let mut paths = vec![None; document.instances.len()];
-    let of_scripts = selected_editor_source_paths(document, service, service_dir, &scripts);
+    let of_scripts = selected_source_paths(document, service, service_dir, &scripts, keeps);
     for (index, path) in scripts.into_iter().zip(of_scripts) {
         paths[index] = path;
     }
@@ -988,13 +1037,33 @@ pub(crate) fn selected_editor_source_paths(
     service_dir: &Path,
     selected: &[usize],
 ) -> Vec<Option<PathBuf>> {
+    selected_source_paths(document, service, service_dir, selected, false)
+}
+
+/// `selected_editor_source_paths` where the files have the scripts.
+pub(crate) fn standing_source_paths(
+    document: &SettingsBytecode,
+    service: &str,
+    service_dir: &Path,
+    selected: &[usize],
+) -> Vec<Option<PathBuf>> {
+    selected_source_paths(document, service, service_dir, selected, true)
+}
+
+fn selected_source_paths(
+    document: &SettingsBytecode,
+    service: &str,
+    service_dir: &Path,
+    selected: &[usize],
+    keeps: bool,
+) -> Vec<Option<PathBuf>> {
     const ASKED_ALONE: usize = 8;
     let listed = AskedFiles::of(service_dir);
     let is_file: &dyn Fn(&Path) -> bool = match selected.len() > ASKED_ALONE {
         true => &|path| listed.has(path),
         false => &config::lent::stands,
     };
-    source_paths_among(document, service, service_dir, selected, is_file)
+    source_paths_among(document, service, service_dir, selected, is_file, keeps)
 }
 
 /// `selected_editor_source_paths` where files also stand at the places
@@ -1008,16 +1077,18 @@ pub(crate) fn source_paths_with_moved(
 ) -> Vec<Option<PathBuf>> {
     let listed = AskedFiles::of(service_dir);
     let is_file = |path: &Path| moved.contains_key(path) || listed.has(path);
-    source_paths_among(document, service, service_dir, selected, &is_file)
+    source_paths_among(document, service, service_dir, selected, &is_file, true)
 }
 
-/// `selected_editor_source_paths` where `is_file` says which files exist.
+/// `selected_editor_source_paths` where `is_file` says which files exist, and
+/// a script without children `keeps` the folder it has.
 pub(crate) fn source_paths_among(
     document: &SettingsBytecode,
     service: &str,
     service_dir: &Path,
     selected: &[usize],
     is_file: &dyn Fn(&Path) -> bool,
+    keeps: bool,
 ) -> Vec<Option<PathBuf>> {
     if !selected
         .iter()
@@ -1043,6 +1114,7 @@ pub(crate) fn source_paths_among(
         children: &|index| children.get(&index).map_or(&[][..], Vec::as_slice),
         contains_source: &contains_source,
         is_file,
+        keeps,
         out: &mut |index, path| {
             paths.insert(index, path);
         },
@@ -1073,6 +1145,7 @@ fn source_paths_for_rows(
         },
         contains_source: &contains_source,
         is_file: &|path| listed.has(path),
+        keeps: false,
         out: &mut |index, path| out[index] = Some(path),
     };
     walk.append_service(service, service_dir);
@@ -1129,6 +1202,8 @@ struct EditorSourcePathWalk<'a> {
     children: &'a dyn Fn(usize) -> &'a [usize],
     contains_source: &'a [bool],
     is_file: &'a dyn Fn(&Path) -> bool,
+    /// Whether a script without children stays in the folder it has.
+    keeps: bool,
     out: &'a mut dyn FnMut(usize, PathBuf),
 }
 
@@ -1186,6 +1261,7 @@ impl EditorSourcePathWalk<'_> {
                     &instance.class_name,
                     &instance.properties,
                     self.is_file,
+                    self.keeps,
                 )
             })
         });

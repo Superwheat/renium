@@ -2030,6 +2030,51 @@ fn the_first_command_of_a_project_has_its_folder_though_another_clears_it() {
     });
 }
 
+#[test]
+fn git_gets_the_settings_of_a_project_and_nothing_of_one_machines_sync() -> anyhow::Result<()> {
+    let root = temp_dir("local-state-ignored");
+    let git = |args: &[&str]| {
+        let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        crate::system::tools::run_git_checked("git", &args, &root)
+    };
+    git(&["init", "-q"])?;
+    let state = root.join(".renium");
+    fs::create_dir(&state)?;
+    fs::write(state.join(".gitignore"), "/cache/\n")?;
+    crate::project::version_control::ensure_renium_local_state_ignored(&root)?;
+    for local in [
+        "cache/a",
+        "reconcile/a",
+        "import-settlement/a",
+        "store-migration/a",
+        "reports/a",
+        "editor-history/a",
+        "import-base.json",
+        "map-cache.json",
+        "studio-target.json",
+        "config.json",
+        "link.lock.json",
+        "uploads.json",
+    ] {
+        let file = state.join(local);
+        fs::create_dir_all(file.parent().unwrap())?;
+        fs::write(file, "{}")?;
+    }
+    git(&["add", "-A"])?;
+    let held = git(&["ls-files"])?;
+    assert_eq!(
+        held.lines().collect::<Vec<_>>(),
+        [
+            ".renium/.gitignore",
+            ".renium/config.json",
+            ".renium/link.lock.json",
+            ".renium/uploads.json"
+        ]
+    );
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
 /// Whoever reads a file of a project while Renium replaces it finds the old
 /// one or the new one, and whoever lists its folder, as Git does, no other.
 /// NTFS itself takes the old name away for up to 200 ms where its log is full

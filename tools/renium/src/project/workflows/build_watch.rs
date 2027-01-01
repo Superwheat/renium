@@ -99,6 +99,9 @@ pub(super) fn roblox_ts_command(
 
 struct RobloxTsWatch {
     child: Child,
+    /// Ends the compiler with this process, however that ends.
+    #[cfg(windows)]
+    job: Option<crate::app::mcp::CommandJob>,
     output_threads: Vec<thread::JoinHandle<()>>,
     output: mpsc::Receiver<String>,
     output_dropped: Arc<AtomicBool>,
@@ -157,6 +160,38 @@ fn roblox_ts_error_line(line: &str) -> bool {
 }
 
 #[cfg(unix)]
+static WATCHED_GROUP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// The compiler has a process group of its own, so Ctrl+C reaches only this process.
+#[cfg(unix)]
+extern "C" fn end_watched_group(signal: libc::c_int) {
+    let group = WATCHED_GROUP.load(Ordering::Relaxed);
+    // SAFETY: all three calls are allowed in a signal handler.
+    unsafe {
+        if group > 0 {
+            libc::kill(-group, libc::SIGTERM);
+        }
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+}
+
+#[cfg(unix)]
+fn end_with_this_process(child: &Child) {
+    WATCHED_GROUP.store(child.id() as i32, Ordering::Relaxed);
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        let handler = end_watched_group as extern "C" fn(libc::c_int);
+        // SAFETY: the handler only makes calls allowed in one.
+        unsafe {
+            // nohup ignores SIGHUP, and that stays so.
+            if libc::signal(signal, handler as libc::sighandler_t) == libc::SIG_IGN {
+                libc::signal(signal, libc::SIG_IGN);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
 fn configure_watched_process(command: &mut Command) {
     use std::os::unix::process::CommandExt;
 
@@ -181,6 +216,7 @@ fn configure_watched_process(command: &mut Command) {
 #[cfg(unix)]
 fn terminate_watched_process(child: &mut Child) {
     let pid = child.id() as i32;
+    WATCHED_GROUP.store(0, Ordering::Relaxed);
     unsafe {
         libc::kill(-pid, libc::SIGTERM);
     }
@@ -235,6 +271,14 @@ impl RobloxTsWatch {
             .stderr(Stdio::piped());
         configure_watched_process(&mut command);
         let mut child = command.spawn().context("Failed to start roblox-ts watch")?;
+        #[cfg(unix)]
+        end_with_this_process(&child);
+        #[cfg(windows)]
+        let job = crate::app::mcp::CommandJob::whole().ok();
+        #[cfg(windows)]
+        if let Some(job) = &job {
+            job.adopt(&child);
+        }
         let (sender, output) = mpsc::sync_channel(1_024);
         let output_dropped = Arc::new(AtomicBool::new(false));
         let mut output_threads = Vec::new();
@@ -254,6 +298,8 @@ impl RobloxTsWatch {
         }
         Ok(Some(Self {
             child,
+            #[cfg(windows)]
+            job,
             output_threads,
             output,
             output_dropped,
@@ -641,6 +687,8 @@ fn build_after_roblox_ts(loaded: &LoadedProject, args: &BuildArgs, output: &Path
 impl Drop for RobloxTsWatch {
     fn drop(&mut self) {
         terminate_watched_process(&mut self.child);
+        #[cfg(windows)]
+        drop(self.job.take());
         for handle in self.output_threads.drain(..) {
             let _ = handle.join();
         }
@@ -1159,5 +1207,159 @@ pub(super) fn watch_build(
         } else {
             typescript.projection_pending = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(root: &Path, files: &[(&str, &str)]) {
+        for (path, text) in files {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_watched_build_follows_all_that_its_project_leads_to() {
+        let root = absolute_path(&crate::tests::support::temp_dir("build-watch-inputs"));
+        write(
+            &root,
+            &[
+                (
+                    "renium.project.jsonc",
+                    r#"{"schemaVersion": 1, "mounts": [
+                        {"source": "game", "target": "ReplicatedStorage.Game"},
+                        {"source": "lib/default.project.json", "target": "ReplicatedStorage.Lib"}
+                    ], "adapters": [{"source": "data/note.txt", "target": "ReplicatedStorage.Note", "format": "txt"}]}"#,
+                ),
+                ("game/A.luau", "return 1"),
+                (
+                    "lib/default.project.json",
+                    r#"{"name": "Lib", "tree": {"$path": "code"}}"#,
+                ),
+                ("lib/code/B.luau", "return 2"),
+                ("data/note.txt", "one"),
+            ],
+        );
+        let loaded = config::load_project(Some(&root), None).unwrap();
+        let output = root.join("build/place.rbxl");
+        let args = BuildArgs::of(&loaded, &output);
+        let inputs = project_watch_inputs(&loaded, &args).unwrap();
+        let counts =
+            |path: &str| build_watch_event_is_relevant(&[root.join(path)], &output, &inputs);
+        for path in [
+            "renium.project.jsonc",
+            "game/A.luau",
+            "game/New.luau",
+            "src/ServerScriptService/Main.server.luau",
+            "lib/default.project.json",
+            "lib/code/B.luau",
+            "data/note.txt",
+            "wally.toml",
+        ] {
+            assert!(counts(path), "{path} asks for a build");
+        }
+        for path in [
+            "build/place.rbxl",
+            "build/.place.1.tmp.rbxl",
+            "build/.place.rbxl.1.previous",
+            "sourcemap.json",
+            "game/node_modules/x/A.luau",
+            "game/.git/index",
+            "README.md",
+        ] {
+            assert!(!counts(path), "{path} asks for none");
+        }
+
+        let tools = |path: &str| {
+            let paths = [root.join(path)];
+            let files = BTreeSet::from([root.join("tsconfig.json")]);
+            let args = build_args_for_watch_event(&args, &loaded, &paths, &files);
+            [args.wally, args.typescript].map(|tool| tool == ToolPolicy::Auto)
+        };
+        assert_eq!(tools("game/A.luau"), [false, false]);
+        assert_eq!(tools("wally.toml"), [true, false]);
+        assert_eq!(tools("game/A.ts"), [false, true]);
+        assert_eq!(tools("tsconfig.json"), [false, true]);
+        assert_eq!(tools("renium.project.jsonc"), [true, true]);
+    }
+
+    #[test]
+    fn a_watched_roblox_ts_project_knows_its_configurations_and_outputs() {
+        let root = absolute_path(&crate::tests::support::temp_dir("build-watch-tsconfig"));
+        write(
+            &root,
+            &[
+                (
+                    "package.json",
+                    r#"{"scripts": {"dev": "rbxtsc -w", "build": "rbxtsc"}, "devDependencies": {"roblox-ts": "3"}}"#,
+                ),
+                (
+                    "tsconfig.json",
+                    r#"{"extends": ["./base", "@team/ts"], "references": [{"path": "shared"}]} // ours"#,
+                ),
+                ("base.json", r#"{"compilerOptions": {"outDir": "out"}}"#),
+                (
+                    "node_modules/@team/ts/package.json",
+                    r#"{"tsconfig": "strict.json"}"#,
+                ),
+                ("node_modules/@team/ts/strict.json", "{}"),
+                (
+                    "shared/tsconfig.json",
+                    r#"{"compilerOptions": {"outDir": "../lib"}}"#,
+                ),
+            ],
+        );
+        let graph = roblox_ts_config_graph(&root).unwrap();
+        let all = |paths: &[&str]| {
+            paths
+                .iter()
+                .map(|path| root.join(path))
+                .collect::<BTreeSet<_>>()
+        };
+        let normal = |paths: &BTreeSet<PathBuf>| {
+            paths
+                .iter()
+                .map(|path| path.components().collect())
+                .collect::<BTreeSet<PathBuf>>()
+        };
+        assert_eq!(
+            normal(&graph.files),
+            all(&[
+                "package.json",
+                "tsconfig.json",
+                "base.json",
+                "node_modules/@team/ts/package.json",
+                "node_modules/@team/ts/strict.json",
+                "shared/tsconfig.json",
+            ])
+        );
+        assert_eq!(normal(&graph.output_roots), all(&["out", "lib"]));
+        let outputs = graph.output_roots.iter().cloned().collect::<Vec<_>>();
+        let related = |path: &str| roblox_ts_event_is_related(&[root.join(path)], &outputs);
+        assert!(related("out/main.server.luau") && related("src/main.server.ts"));
+        assert!(!related("src/Other.luau"));
+        assert!(package_uses_roblox_ts(&root.join("package.json")).unwrap());
+        let script = |watch| roblox_ts_package_script(&root, watch).unwrap();
+        assert_eq!(script(true).as_deref(), Some("dev"));
+        assert_eq!(script(false).as_deref(), Some("build"));
+
+        let errors = [
+            "Found 2 errors. Watching",
+            "found 2 errors.",
+            "found 0 errors",
+        ];
+        assert_eq!(
+            errors.map(|line| roblox_ts_error_count(&line.to_ascii_lowercase())),
+            [Some(2), Some(2), Some(0)]
+        );
+        assert!(roblox_ts_error_count("found nothing").is_none());
+
+        write(&root, &[("base.json", r#"{"extends": "./tsconfig.json"}"#)]);
+        let circle = roblox_ts_config_graph(&root).err().unwrap();
+        assert!(format!("{circle:#}").contains("cycle"), "{circle:#}");
     }
 }

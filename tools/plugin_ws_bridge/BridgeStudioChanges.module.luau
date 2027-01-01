@@ -5022,6 +5022,20 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		return if canUndo and name ~= "rbx (read)" then (string.gsub(name, " %(read%)$", "")) else nil
 	end
 
+	-- Whether a signal of the whole game tells of something a save writes: the
+	-- plugins' own windows signal there too.
+	function api.isSavedChange(instance: any, property: string?): boolean
+		if typeof(instance) ~= "Instance" or proofServiceOf(instance) == nil or shouldIgnoreInstance(instance) then
+			return false
+		end
+		-- Studio adds the services a place file lacks after it has opened.
+		if property == nil and instance.Parent == game then
+			return false
+		end
+		local descriptor = property and RbxDomModule.findCanonicalPropertyDescriptor(instance.ClassName, property)
+		return not descriptor or descriptor.serialization ~= "DoesNotSerialize"
+	end
+
 	-- After a change they look away for a moment, so a push of thousands of
 	-- instances costs what one costs.
 	local function watchItems()
@@ -5038,15 +5052,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			task.delay(0.1, watchItems)
 		end
 		local function noteItem(instance: any, property: string?)
-			if typeof(instance) ~= "Instance" or proofServiceOf(instance) == nil or shouldIgnoreInstance(instance) then
-				return
-			end
-			-- Studio adds the services a place file lacks after it has opened.
-			if property == nil and instance.Parent == game then
-				return
-			end
-			local descriptor = property and RbxDomModule.findCanonicalPropertyDescriptor(instance.ClassName, property)
-			if not descriptor or descriptor.serialization ~= "DoesNotSerialize" then
+			if api.isSavedChange(instance, property) then
 				note()
 			end
 		end
@@ -5460,12 +5466,14 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		local connections: { RBXScriptConnection } = {
 			service.Changed:Connect(function(propertyName: string)
 				local property = tostring(propertyName)
+				local besides = state.written[service]
+				local isBeside = besides ~= nil and besides[property] == true
 				if bulkExpectedProperties ~= nil then
 					if activeBulkWrite ~= nil and activeBulkWrite[1] == service then
 						if activeBulkWrite[2] == property then
 							updateExpectedPropertyCache(service, property, activeBulkWrite[3])
 							return
-						elseif not shouldIgnoreRootProperty(service, serviceName, property) then
+						elseif not isBeside and not shouldIgnoreRootProperty(service, serviceName, property) then
 							bulkSideEffectObserved = true
 						end
 					end
@@ -5495,6 +5503,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 							nil
 						)
 					then
+						return
+					end
+					if isBeside then
 						return
 					end
 					if

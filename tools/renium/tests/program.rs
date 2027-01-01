@@ -695,8 +695,9 @@ fn an_update_replaces_the_installed_renium_or_leaves_it_as_it_was() {
     script(
         &editor,
         &format!(
-            "echo \"$@\" >> {}/asked\nprintf '1.90.0\\nabc\\nx64\\n'\n",
-            home.display()
+            "echo \"$@\" >> {}/asked\nprintf '1.90.0\\nabc\\n{}\\n'\n",
+            home.display(),
+            std::env::consts::ARCH
         ),
     );
     let extensions = home.join("extensions");

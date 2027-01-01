@@ -60,11 +60,13 @@ def one_scope_over_time(ctx: Context):
         ctx.expect("A B A B" in str(once.json), f"one of each proves nothing: {str(once.json)[:900]}")
         means = str(ctx.rbx("perf", "means", "updatePerform", timeout=60).get("means"))
         ctx.expect("updatePerform" in means and len(means) > 60, f"means: {means}")
-        ctx.rbx("perf", "start", "-p", "1", "--seconds", "1", timeout=60)
+        started = ctx.rbx("perf", "start", "-p", "1", "--seconds", "1", timeout=60)
         time.sleep(2)
         first = ctx.rbx("perf", "stop", "-p", "1", timeout=60)
-        again = ctx.rbx("perf", "stop", "-p", "1", timeout=60)
-        ctx.expect(not first.get("again") and again.get("again") and again.get("frames") == first.get("frames"), f"the same recording twice: {first.get('again')} {again.get('again')}")
+        twice = ctx.rbx("perf", "stop", "-p", "1", ok=False, timeout=60)
+        ctx.expect("no recording has started since" in twice.stdout + twice.stderr, f"a stop without a start: {twice.stdout} {twice.stderr}")
+        again = ctx.rbx("perf", "stop", "-p", "1", "--capture", str(started.get("captureId")), timeout=60)
+        ctx.expect(first.get("frames") and again.get("frames") == first.get("frames"), f"read again by its name: {str(again.json)[:400]}")
     finally:
         _stop(ctx)
 

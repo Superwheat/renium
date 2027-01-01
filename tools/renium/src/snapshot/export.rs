@@ -34,6 +34,7 @@ use crate::cli::PullArgs;
 use crate::daemon::daemon_control_request;
 use crate::editor::types::StoreWrite;
 use crate::project::config;
+use crate::project::git_filter;
 use crate::project::layout::apply_configured_project_layout;
 use crate::project::package_links::{PullLinkRestore, StudioOverrides};
 use crate::project::sourcemap::{generate_project_sourcemap, is_left_to_rojo};
@@ -1925,6 +1926,8 @@ impl ExportProjectStage {
         }
         begun.into_iter().for_each(history::Unfinished::done);
         log_phase("file swaps", phase);
+        // Without Git, or with one that fails, there is nothing to tell it.
+        let _ = git_filter::look_again(project_root, &backup_root, &settings_candidates);
         drop(swapping);
         self.active = false;
         // Backups live under the container, so discarding it removes them too.
@@ -6765,6 +6768,37 @@ mod publication_tests {
         assert_eq!(told, [true, false]);
     }
 
+    /// An editor that shows a file is told of its new text, also where the
+    /// whole folder changed places with another one.
+    #[test]
+    fn who_watches_a_file_is_told_when_its_folder_is_replaced() {
+        use notify::Watcher;
+        let mut fixture = Fixture::new();
+        let stage = fixture.stage.take().unwrap();
+        fs::write(stage.project_root.join(SOURCE), "return 'new'\n").unwrap();
+        let root = crate::system::files::canonical_path(&fixture.root).unwrap();
+        let (send, events) = std::sync::mpsc::channel();
+        let mut watcher = notify::recommended_watcher(move |event| drop(send.send(event))).unwrap();
+        let all = notify::RecursiveMode::Recursive;
+        watcher.watch(&root.join("src"), all).unwrap();
+        let swapped = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = swapped.clone();
+        let _hook = hook_publication_steps(move |step| {
+            let folder = Path::new(SOURCE).parent().unwrap();
+            seen.set(seen.get() || *step == PublicationStep::PublishedIn(folder.into()));
+        });
+        stage.publish(&fixture.root, false).unwrap();
+        assert!(swapped.get(), "the folder went as one");
+        let source = root.join(SOURCE);
+        loop {
+            let event = events.recv_timeout(std::time::Duration::from_secs(10));
+            let event = event.expect("the file is told").unwrap();
+            if event.kind.is_modify() && event.paths.contains(&source) {
+                break;
+            }
+        }
+    }
+
     /// What the project maps since and Studio never had is not taken as synced by a
     /// pull that merges what both sides changed.
     #[test]
@@ -9441,17 +9475,26 @@ mod publication_tests {
     }
 
     /// A value that a file gave at the last sync and Studio still holds is no
-    /// change of Studio, also where the file no longer gives it.
+    /// change of Studio, also where the file no longer gives it, and neither is
+    /// what Studio keeps in place of one that the file has otherwise since.
     #[test]
     fn what_a_file_no_longer_gives_is_no_change_of_studio() -> Result<()> {
         let service = "Lighting".to_string();
         let services = std::slice::from_ref(&service);
         let source = Path::new("src");
         for own in [None, Some(3.0)] {
-            for [before, after] in [
-                [r#"{"Brightness":1.5}"#, "{}"],
-                [r#"{"Brightness":1.5,"FogEnd":9}"#, r#"{"FogEnd":9}"#],
-                [r#"{"Brightness":1.5,"FogEnd":9}"#, r#"{"FogEnd":8}"#],
+            for ([before, after], kept) in [
+                ([r#"{"Brightness":1.5}"#, "{}"], None),
+                (
+                    [r#"{"Brightness":1.5,"FogEnd":9}"#, r#"{"FogEnd":9}"#],
+                    None,
+                ),
+                (
+                    [r#"{"Brightness":1.5,"FogEnd":9}"#, r#"{"FogEnd":8}"#],
+                    None,
+                ),
+                ([r#"{"Brightness":50}"#, r#"{"Brightness":51}"#], Some(10)),
+                ([r#"{"Brightness":50}"#, r#"{"Brightness":51}"#], Some(11)),
             ] {
                 let mut fixture = Fixture::new();
                 drop(fixture.stage.take());
@@ -9496,15 +9539,27 @@ mod publication_tests {
                 let copied = crate::system::files::service_settings_path(&copy);
                 let mut document = SettingsBytecode::read_file(&copied)?;
                 (document.instances[0].properties).insert("GlobalShadows".into(), json!(true));
+                let mut held: Value = serde_json::from_str(before)?;
+                if let Some(kept) = kept {
+                    (document.instances[0].properties).insert("Brightness".into(), json!(kept));
+                    if kept != 10 {
+                        held["Brightness"] = json!(kept);
+                    }
+                }
                 document.write_file(&copied)?;
+                let known = json!([{
+                    "pathSegments": [service], "className": service, "name": "Brightness",
+                    "value": 50, "holds": 10, "described": true,
+                }]);
+                fs::write(files.unkept_path(), known.to_string())?;
+                let known = KnownUnkept::read(files.unkept_path())?;
                 stage.pull_guard = Some(files.guard());
                 stage.last_sync = Some(files);
-                stage.unkept = Mutex::new(UnkeptValues::Changed);
+                stage.unkept = Mutex::new(UnkeptValues::Known(known));
                 stage.finish_projection(false)?;
                 let part = Path::new("renium.project.jsonc").join(&service);
                 let part = config::ProjectParts::default().read(&stage.project_root, &part)?;
                 let part: Value = serde_json::from_slice(&part.context("No part")?)?;
-                let held: Value = serde_json::from_str(before)?;
                 assert_eq!(part, json!({ "$properties": held }), "{own:?} {after}");
                 let store = stage.project_root.join(store.strip_prefix(root)?);
                 let store = SettingsBytecode::read_file(&store)?;

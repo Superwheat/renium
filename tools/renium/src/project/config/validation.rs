@@ -397,6 +397,7 @@ fn validate_sync_rules_and_filters(loaded: &LoadedProject) -> Result<()> {
         if rule.glob.is_none()
             && rule.name.is_none()
             && rule.class.is_none()
+            && rule.is_a.is_none()
             && rule.tag.is_none()
             && rule.attribute.is_none()
             && rule.property.is_none()

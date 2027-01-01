@@ -11,12 +11,38 @@
 - **`jumps` of a film:** the edge of something that moves slowly is no longer named as a change all at once. At low graphics levels Studio draws it in steps of two pixels.
 - **Keeping an instance whose contents the other side deleted.** When a decision (`rbx lon --resolve`, `rbx vcm --prefer`) keeps an instance that the other side deleted, it now keeps everything inside it, and references between those instances no longer ask again. It could come back empty.
 - **Instance deleted in the files and moved elsewhere in Studio.** `rbx pl` and `rbx ps` now report it as one conflict and both decisions work. A pull could undo the deletion or lose the moved instance after the decision.
+- **`git stash pop` and `git checkout` after Git brought an instance back.** Studio gives such an instance a new id, and the next pull wrote it into the store, which Git then took for a change and refused to touch. New ids alone are no longer a change to Git.
 - **`rbx init --with git` when Git refuses.** It no longer leaves a `.gitattributes` in the folder.
 - **VS Code warning about `studioHeadlessTurns`.** After `rbx cfg set studioHeadlessTurns true`, the extension no longer calls it an unknown setting.
 - **`rbx re -o film.mp4`** puts the film there. It ended the recording and wrote nothing at that path. With an ending that is neither `.mp4` nor `.png` it now refuses and the recording goes on.
 - **Settings of older versions in the editor.** The extension no longer refuses a settings file that still holds one that is gone, such as `playTeleportNative`.
 - **Commit & Push in the editor works in a project without an `instances` folder.** It ended with "pathspec 'instances' did not match any files".
+- **New modules with children in `rbx play --with`.** A module and the scripts below it, new or taken into a folder of its own, stand as in the project. The children could land in a folder of the same name beside it, so `require` found nothing in the module.
+- **`rbx test --offline --with`** runs the tests with the scripts tried. It left the option out and answered for the project's. Options that only a Play has, such as `--setup` or `--net`, are refused instead of ignored.
+- **Chunks that begin with a bracket**, such as `(require(me.Kit) :: any).SPEED = 2`, run in Play. They ended with "Expected identifier when parsing expression".
+- **A kept check no longer fails over an error of Roblox's own scripts**, such as the chat or the player list.
+- **`rbx play -r` after a start with `--with`** keeps the process of its own that `-p 1 --mode play` asked for, and with it the slowness of `rbx pf use` and the connection of `rbx net set`. It came back as an ordinary Play at full speed.
+- **`rbx ck -- rbx perf ...` finds options that do not go together.** It called them right, and the command was refused afterwards.
+- **A script in a folder of its own stays there.** Adding, renaming or removing something elsewhere turned `Touch/init.luau` into `Touch.luau` when nothing lay below it.
 - **`rbx bb SERVICE --project-root FOLDER` is taken**, and a read with `--src` of a folder in another project finds that project.
+- **Reference to a script whose `init.luau` is deleted while its folder stays:** when the folder holds a new script, `rbx ps` and `rbx lon` keep the reference on the folder. They emptied it in the files and in Studio without a word.
+- **Model file with properties in a nested Rojo project:** a `$path` to a `.rbxm` or `.rbxmx` file beside `$properties` or `$attributes` made an empty folder of that name too, and a reference inside the model failed `rbx build` and `rbx wally` ("Reference selectors do not identify the same instance"). It is one instance now, as in Rojo.
+- **New instances with a value that Studio clamps** (such as a new part 5,000 studs long): the push that brings them names the value, as a push of an edit does. It said nothing, and the next push or Live Sync start took it for a change of Studio and stopped with a conflict.
+- **Another value in a file for one that Studio clamps:** a push or Live Sync sends it when a project, model or metadata file gives the value, as when a store gives it. They stopped with a conflict between it and the clamped value.
+- **Project file edited twice in a row under Live Sync:** Live Sync compares again when the project changes while it notes what it sent. It stopped with "Project file ... changed while Studio changes were being applied" until the next start. A folder that one edit takes out and the next maps again comes back to Studio.
+- **Redo after an undo in Studio:** `rbx l` and other commands that only read no longer take away the steps you can redo. They did whenever one of Studio's own panels changed meanwhile, as Renium's does after each sync.
+- **"Open scripts externally" after no editor opened a script:** the script goes to the editor again once it was closed in Studio, also when no other script was open there.
+- **Pull filters in model, metadata, script and project files:** what `filters` or a Rojo project's `syncbackRules` leave in Studio no longer goes into a `.model.json`, `.meta.json` or project file, and a script among it keeps its file and text. They held for the stores alone.
+- **Markdown files mapped with an adapter:** a text that begins with a heading or a list no longer starts with an empty line, and a quote or a list item whose text is a paragraph stands behind its mark instead of on the line below.
+- **Ctrl+C on `rbx build --watch` in a roblox-ts project:** the compiler it started ends too. It stayed running and went on writing `out` until its next message.
+- **`rbx lkm` for a target that still stands at its old path:** the next `rbx lk` moves the script there. It went back to the old path, and the command did nothing.
+- **New reference in Studio to an instance that `filters` or `syncbackRules` leave there:** `rbx pl` and Live Sync keep it, and it leads to that instance again. The pull failed with "no safe baseline value exists", or `rbx build` and `rbx cmp` failed after it with "Reference selectors do not identify the same instance".
+- **Filter with `isA` alone:** `renium.project.jsonc` refused it with "has no matching condition". It matches the class and every class that inherits from it.
+- **Time of day beside new instances in one push:** `rbx ps` no longer sends a new time of day and then says that nothing was sent because Studio changed it. It takes Lighting's two names of the time for one value again.
+- **Removing what Studio did not take whole:** when Studio had not taken a value of an instance, for example one that the project's `filters` hold back, removing or renaming that instance in the files no longer ends in "Studio changed it and the files removed it".
+- **`filters` that keep whole instances from Studio:** `rbx ps` failed with "was not deleted from Studio" or its like when the files removed, added or changed what such a filter names. It now leaves that in Studio as it is and in the files as they have it, and sends the rest.
+- **Live Sync beside such `filters`:** Live Sync took what a filter keeps from Studio for sent. After the next change in Studio it could bring an instance back into the files that they had removed. The files now keep their version, also over a restart of Live Sync.
+- **A class that Roblox does not have:** `rbx ps` said "Native reader class is absent from reflection metadata". It now names the instance and its class, and the class too where Studio knows it but cannot make one.
 
 ## 0.8.2 - 2027-01-01
 
@@ -62,7 +88,7 @@ This release opens all of Studio's own UI to `rbx sp`, updates Renium to Studio 
 - **`rbx ps A B C` sends existing files.** Missing files are listed in `notFound` instead of aborting the push.
 - **`rbx pl` notes when Live Sync beat it.** When a pull finds nothing new, `note` names the files Live Sync just wrote.
 - **Function scopes, longer lists, and `--each second` in `rbx perf analyze --scope`.** `--scope Pets.step` measures a script function, and Renium's own chunks no longer appear beside game scopes. `--scope` now accepts lists up to 4,096 characters (was 256, with longer ones refused), and `--each second` prints one line per second (previously only a number of seconds was accepted).
-- **`rbx perf stop` marks repeat reads.** When no recording started since the last read, `again` states the numbers are from that prior recording.
+- **`rbx perf stop` refuses to answer twice.** When no recording started since the last stop, it is an error instead of the old numbers; `--capture ID` reads that recording again.
 - **Report unreachable Roblox assets during tests.** When Roblox cannot be reached, the next answer reports how many meshes, pictures, and sounds are missing (previously only console warnings).
 - **Richer `jumps` and `gaps` in film reviews.** `jumps` now detects disappearing or appearing items inside moving groups (such as swarms) and color-only changes, even at low FPS on slow machines. Lists the largest 8 first (was 4 total), and `rbx rf FILM --jumps 2` pages to the next ones. `rbx re` and `rbx rf` report unusual picture pauses under `gaps`.
 
