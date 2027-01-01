@@ -118,6 +118,22 @@ def pictures_leave_the_view(ctx: Context):
     _same(ctx, before, ctx.luau(HOW), "after the pictures", "selected", "step", "camera")
 
 
+def first_pictures_leave_the_undo(ctx: Context):
+    """PERS-009: pictures add nothing to what somebody can undo, also in a Studio that nothing was pushed to yet."""
+    ctx.open_studio()
+    if HEADLESS:
+        return
+    ctx.reopen_studio()
+    ctx.luau("""local part = Instance.new("Part") part.Name = "Theirs" part.Anchored = true part.Position = Vector3.new(0, 503, 0) part.Parent = workspace
+game.ChangeHistoryService:SetWaypoint("theirs") return true""")
+    step = "local undo, step = game.ChangeHistoryService:GetCanUndo() return `{undo} {step}`"
+    before, picture = ctx.luau(step), str(ctx.root.parent / f"{ctx.root.name}-person.png")
+    ctx.expect(before == "true theirs", f"a step to undo: {before}")
+    for asked in ([], ["--around"]):
+        ctx.rbx("sc", "--look-at", "Workspace.Theirs", *asked, "-o", picture, timeout=180)
+        ctx.expect(ctx.luau(step) == before, f"sc --look-at {' '.join(asked)}: {ctx.luau(step)}, before {before}")
+
+
 def a_test_gives_the_script_back(ctx: Context):
     """PERS-003: after a test that an agent ends, starts again or that ends by itself, the script somebody
     was in is in front again, with the cursor where it was."""
@@ -408,4 +424,5 @@ SCENARIOS = [
     Scenario("PERS-006", "panels are there for who comes", "small", panels_are_there_for_who_comes, platforms=("nt",)),
     Scenario("PERS-007", "typing arrives whole beside agents", "small", typing_arrives_whole, platforms=("nt",)),
     Scenario("PERS-008", "a drag goes where they drag", "small", a_drag_goes_where_they_drag, platforms=("nt",)),
+    Scenario("PERS-009", "first pictures leave the undo", "small", first_pictures_leave_the_undo),
 ]
