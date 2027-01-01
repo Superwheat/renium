@@ -146,6 +146,7 @@ local services = {
 	UserInputService = {},
 }
 local stoodIn = nil
+local sent = {}
 harvest.clicked:Connect(function()
 	stoodIn = services.StarterGui.ProcessUserInput and layer.Parent
 end)
@@ -161,8 +162,11 @@ function services.UserInputService:CreateVirtualInput(target)
 		end
 		return nil
 	end
-	function input:SendMousePosition() end
-	function input:SendMouseButton(at, _, down)
+	function input:SendMousePosition(at) table.insert(sent, `to {at.X},{at.Y}`) end
+	function input:SendPointerAction(at, action) table.insert(sent, `wheel {action.Wheel} at {at.X},{at.Y}`) end
+	function input:SendKey(down, key) table.insert(sent, `{key.Name} {if down then "down" else "up"}`) end
+	function input:SendMouseButton(at, button, down)
+		table.insert(sent, `{button.Name} {if down then "down" else "up"}`)
 		local object = under(at)
 		if not object or object.deaf then
 			return
@@ -181,11 +185,23 @@ function services.UserInputService:CreateVirtualInput(target)
 	return input
 end
 
+-- A thing in the 3D view.
+local door = { pivot = Vector2.new(300, 200), inView = true }
+function door:IsA(className) return className == "PVInstance" end
+function door:GetPivot() return { Position = self } end
+
 local BridgePlugins = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgePlugins.module.luau"), {
 	debugName = "BridgePlugins",
 	environment = {
 		Enum = roblox.Enum,
 		Vector2 = Vector2,
+		workspace = {
+			CurrentCamera = {
+				WorldToViewportPoint = function(_, place) return place.pivot, place.inView end,
+				ViewportPointToRay = function(_, x, y) return { Origin = Vector2.new(x, y), Direction = Vector2.new(0, 0) } end,
+			},
+			Raycast = function(_, from) return if from == door.pivot then { Instance = "Door" } else nil end,
+		},
 		game = {
 			GetService = function(_, name)
 				return services[name]
@@ -208,6 +224,11 @@ local BridgePlugins = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgePlugin
 })()
 
 local plugins = BridgePlugins.create({
+	world = function(wanted)
+		if wanted == "Workspace.Door" then return door end
+		return nil, `{wanted} is not there`
+	end,
+	pathOf = function(instance) return `Workspace.{instance}` end,
 	area = function()
 		return 0, 0, Vector2.new(800, 600)
 	end,
@@ -298,5 +319,40 @@ act("FruitHud", { { type = "click", path = "Harvest" } })
 assert(stoodIn == services.StarterGui, "Studio takes no virtual input in CoreGui")
 refused("FruitHud", { { type = "click", path = "Pear" } })
 assert(layer.Parent == services.CoreGui and layer.DisplayOrder == 3 and not services.StarterGui.ProcessUserInput, "the layer is back as it was")
+
+local function sends(name, actions)
+	table.clear(sent)
+	act(name, actions)
+	return table.concat(sent, ", ")
+end
+same("a wheel over a name", sends("Fruit Panel", { { type = "scroll", path = "Said", delta = -2 } }), "to 50,70, wheel -2 at 50,70")
+same("a place by numbers", sends("Fruit Panel", { { type = "move", x = 7, y = 9 } }), "to 7,9")
+same(
+	"a button held while a key is pressed",
+	sends("Fruit Panel", {
+		{ type = "button", x = 7, y = 9, button = "right", down = true },
+		{ type = "key", key = "A", down = true },
+		{ type = "key", key = "A", down = false },
+		{ type = "button", x = 7, y = 9, button = "right", down = false },
+	}),
+	"to 7,9, MouseButton2 down, A down, A up, to 7,9, MouseButton2 up"
+)
+local started = clock
+local dragged = sends("Fruit Panel", { { type = "drag", path = "Heading", toX = 50, toY = 110, ms = 100 } })
+assert(clock - started >= 0.1, "a drag takes its time")
+assert(string.find(dragged, "^to 50,10, MouseButton1 down, to ") and string.find(dragged, "to 50,110, MouseButton1 up$"), dragged)
+assert(#string.split(dragged, "to 50,") > 5, "and passes what lies between")
+started = clock
+act("Fruit Panel", { { type = "wait", ms = 1500 }, { type = "click", path = "Pear", optional = true } })
+assert(clock - started >= 1.5, "a click that may be missing is left out")
+assert(string.find(refused("Fruit Panel", { { type = "move" } }), "Say where", 1, true))
+assert(string.find(refused("Fruit Panel", { { type = "wait", ms = 1 }, { type = "text", text = "s" } }), "^Action 2: "))
+
+-- The 3D view: a click says what stands there.
+local looked = act("view", { { type = "click", path = "Workspace.Door" }, { type = "click", x = 5, y = 6 } })
+same("what was hit", table.concat(looked.hits, ", "), "Workspace.Door, nothing")
+assert(string.find(refused("view", { { type = "click", path = "Workspace.Gone" } }), "Workspace.Gone is not there", 1, true))
+door.inView = false
+assert(string.find(refused("view", { { type = "click", path = "Workspace.Door" } }), "out of view: rbx l --edit", 1, true))
 
 assert(plugins.panel({ panel = "Fruit Panel", close = true }).closed and not panel.Enabled)

@@ -776,12 +776,24 @@ impl ExportProjectStage {
         let Some(loaded) = loaded else {
             return Ok(());
         };
+        let project_file = loaded.tree_file();
+        let read = ScopeSet::new(&published);
+        if self.sent_as.is_none() {
+            let sent = SentStage::of(project_root, services);
+            if let Some(left) = sent.take() {
+                let tree_file = project_file.strip_prefix(project_root)?;
+                let stays = |path: &Path, is_folder: bool| {
+                    let entry = project.entries.get(path).filter(|_| read.contains(path));
+                    entry.is_some_and(|entry| (*entry == SnapshotEntry::Directory) == is_folder)
+                };
+                self.go_on_in(left, (project_root, tree_file), stays)?;
+            }
+            self.sent_as = Some(sent);
+        }
         let folders = (project_root, self.project_root.as_path());
         self.loaded = Some(staged_project(folders, &loaded, services, &published)?);
-        let read = ScopeSet::new(&published);
         let held = (project.entries.keys()).filter(|path| read.contains(path));
         apply_snapshot_paths(&self.project_root, &held.cloned().collect(), project)?;
-        let project_file = loaded.tree_file();
         for path in copied {
             let source = project_root.join(&path);
             if source != project_file && !read.contains(&path) && source.symlink_metadata().is_ok()
@@ -793,6 +805,50 @@ impl ExportProjectStage {
         (self.loaded.as_ref()).map_or(Ok(()), |loaded| {
             crate::project::storage::prepare(loaded, false)
         })
+    }
+
+    /// Takes the container that the last push of the same services `left` in
+    /// place of its own, which has nothing but the project file yet, with what
+    /// `stays` of it: a path, and whether it is a folder.
+    fn go_on_in(
+        &mut self,
+        left: PathBuf,
+        (project_root, tree_file): (&Path, &Path),
+        stays: impl Fn(&Path, bool) -> bool,
+    ) -> Result<()> {
+        let is_own = |path: &Path| path.as_os_str().is_empty() || path == tree_file;
+        let below = |root: &Path| {
+            let found = config::plain_stamps_below(root)?.into_iter();
+            let found = found.map(|(path, stamp)| {
+                let path = path.strip_prefix(root).ok()?.to_path_buf();
+                Some((path, stamp.is_none()))
+            });
+            found.collect::<Option<Vec<_>>>()
+        };
+        let place = staged_root(&left, project_root)?;
+        let is_new = self.copy.is_none()
+            && self.projection.is_none()
+            && below(&self.project_root)
+                .is_some_and(|found| found.iter().all(|(path, _)| is_own(path)));
+        let Some(found) = is_new.then(|| below(&place)).flatten() else {
+            crate::system::files::discard_directory(&left);
+            return Ok(());
+        };
+        let own = std::mem::replace(&mut self.container, left);
+        crate::system::files::discard_directory(&own);
+        self.import_project_root.clone_from(&place);
+        self.project_root = place;
+        clear_notes(&self.project_root)?;
+        // What is in a folder comes after it.
+        for (path, is_folder) in found.iter().rev() {
+            let at = self.project_root.join(path);
+            match is_folder {
+                _ if is_own(path) || stays(path, *is_folder) => {}
+                true => remove_empty(&at)?,
+                false => fs::remove_file(&at)?,
+            }
+        }
+        Ok(())
     }
 
     /// The project's source root a capture into this stage keeps the script
@@ -3141,19 +3197,7 @@ fn bring_up_to_date(
         return Ok(false);
     };
     let held = relative(staged_root, held)?;
-    let notes = fs::read_dir(staged_root.join(".renium"))
-        .into_iter()
-        .flatten();
-    for note in notes {
-        let note = note?;
-        let name = note.file_name();
-        if !["project-file", "some-services", "reconcile"]
-            .iter()
-            .any(|own| name == *own)
-        {
-            remove_path(&note.path())?;
-        }
-    }
+    clear_notes(staged_root)?;
     let is_own = |path: &Path| path.as_os_str().is_empty() || Some(path) == tree_file;
     for (path, stamp) in held.iter().rev().filter(|(path, _)| !is_own(path)) {
         let at = staged_root.join(path);
@@ -3181,6 +3225,31 @@ fn bring_up_to_date(
         copy_isolated_path(&project_root.join(path), &staged_root.join(path))?;
     }
     Ok(true)
+}
+
+/// Removes what a push left in the private folder of its stage but for what
+/// tells how the stage is read.
+fn clear_notes(staged_root: &Path) -> Result<()> {
+    let notes = fs::read_dir(staged_root.join(".renium"));
+    for note in notes.into_iter().flatten() {
+        let note = note?;
+        let name = note.file_name();
+        if !["project-file", "some-services", "reconcile"]
+            .iter()
+            .any(|own| name == *own)
+        {
+            remove_path(&note.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes a folder that the project has not, unless something in it stays.
+fn remove_empty(folder: &Path) -> Result<()> {
+    match fs::remove_dir(folder) {
+        Err(error) if error.kind() != std::io::ErrorKind::DirectoryNotEmpty => Err(error.into()),
+        _ => Ok(()),
+    }
 }
 
 /// `bring_up_to_date`, or an empty stage where that cannot be.
@@ -7067,6 +7136,83 @@ mod publication_tests {
         drop_sent_stages();
         crate::system::files::wait_for_discards();
         assert!(!place.exists());
+    }
+
+    /// The stage that a comparison left holds for the next one what a new stage
+    /// does: the project as that one read it.
+    #[test]
+    fn a_comparison_goes_on_in_the_stage_of_the_last_one() {
+        let container = crate::tests::support::temp_dir("held-stage");
+        let root = container.join("project");
+        let write = |root: &Path, path: &str, text: &str| {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        };
+        let project = r#"{"name":"P","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"shared"}}}"#;
+        write(&root, "default.project.json", project);
+        for (path, text) in [
+            ("shared/A.luau", "return 1"),
+            ("shared/Same/S.luau", "return 's'"),
+            ("shared/Gone/Deep/B.luau", "return 2"),
+            ("shared/Turns/init.luau", "return 4"),
+            ("shared/Back", "a file"),
+        ] {
+            write(&root, path, text);
+        }
+        let (src, services) = (Path::new("src"), ["ReplicatedStorage".to_string()]);
+        let read = || {
+            let (_, _, published) = export_paths(&root, src, &services, true).unwrap();
+            capture_snapshot(&root, &published).unwrap()
+        };
+        let hold = |project: &ProjectSnapshot| {
+            let mut stage =
+                ExportProjectStage::create_for_comparison(&root, src, &services).unwrap();
+            stage.hold((&root, src), &services, project).unwrap();
+            stage
+        };
+        let holds = |stage: &ExportProjectStage| {
+            let files = config::plain_stamps_below(&stage.project_root).unwrap();
+            let files = files.into_iter().map(|(path, stamp)| {
+                let text = stamp.map(|_| fs::read_to_string(&path).unwrap());
+                let below = path.strip_prefix(&stage.project_root).unwrap();
+                (below.to_path_buf(), text)
+            });
+            files.collect::<BTreeMap<_, _>>()
+        };
+        let first = hold(&read());
+        let place = first.container.clone();
+        for (path, text) in [
+            ("shared/A.luau", "return 9"),
+            ("shared/Made/New.luau", ""),
+            ("instances/ReplicatedStorage.renium", "store"),
+            (".renium/aside-1/A.luau", ""),
+        ] {
+            write(&first.project_root, path, text);
+        }
+        drop(first);
+        fs::remove_dir_all(root.join("shared/Gone")).unwrap();
+        fs::remove_dir_all(root.join("shared/Turns")).unwrap();
+        fs::remove_file(root.join("shared/Back")).unwrap();
+        write(&root, "shared/Turns", "a file now");
+        write(&root, "shared/Back/C.luau", "return 5");
+        let now = read();
+        // What is written after the project was read is not in its stage.
+        write(&root, "shared/Same/S.luau", "return 'l'");
+        let next = hold(&now);
+        assert_eq!(next.container, place);
+        assert!(!next.project_root.join(".renium/aside-1").exists());
+        let beside = hold(&now);
+        assert_ne!(beside.container, place);
+        assert_eq!(holds(&next), holds(&beside));
+        let same = fs::read_to_string(next.project_root.join("shared/Same/S.luau"));
+        assert_eq!(same.unwrap(), "return 's'");
+        assert_eq!(next.import_project_root, next.project_root);
+        drop((next, beside));
+        drop_sent_stages();
+        crate::system::files::wait_for_discards();
+        assert!(!place.exists());
+        fs::remove_dir_all(container).unwrap();
     }
 
     impl Fixture {

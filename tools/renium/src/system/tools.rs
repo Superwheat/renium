@@ -91,8 +91,16 @@ pub(crate) fn download(url: &str) -> Result<Vec<u8>> {
     download_within(url, Duration::from_secs(120))
 }
 
+/// Whatever asks for something on the web begins with this.
+pub(crate) fn web() -> ureq::AgentBuilder {
+    let web = ureq::AgentBuilder::new();
+    #[cfg(test)]
+    let web = crate::tests::web::instead_of(web);
+    web
+}
+
 pub(crate) fn download_within(url: &str, limit: Duration) -> Result<Vec<u8>> {
-    let agent = ureq::AgentBuilder::new().timeout(limit).build();
+    let agent = web().timeout(limit).build();
     let response = agent
         .get(url)
         .set("User-Agent", "Renium")

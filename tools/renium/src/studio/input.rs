@@ -984,7 +984,9 @@ mod platform {
         PROCESS_SUSPEND_RESUME, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW,
         TerminateProcess, WaitForSingleObject,
     };
-    use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
+    use windows_sys::Win32::UI::Accessibility::{
+        HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent, WINEVENTPROC,
+    };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         EnableWindow, MAPVK_VK_TO_VSC, MapVirtualKeyW,
     };
@@ -1133,7 +1135,7 @@ mod platform {
         // Studio raises these while it starts or loads a place, before any
         // command is watching for them, and they block the plugin until answered.
         (owned && title == "Roblox Studio")
-            .then(|| generic_notice_button(hwnd))
+            .then(|| generic_notice_button(hwnd).ok().flatten())
             .flatten()
             .map(|button| (pid, button))
     }
@@ -1147,30 +1149,85 @@ mod platform {
         ("Low System Resources", "Continue"),
     ];
 
-    fn generic_notice_button(hwnd: HWND) -> Option<&'static str> {
-        (|| -> Result<Option<&'static str>> {
-            let _com = ComGuard::initialize()?;
-            let automation: IUIAutomation =
-                unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
-                    .context("Could not start Windows UI Automation")?;
-            let root = unsafe { automation.ElementFromHandle(AutomationHwnd(hwnd)) }
-                .context("Could not inspect a Studio dialog")?;
-            for (text, button) in GENERIC_NOTICES {
-                let condition = unsafe {
-                    automation.CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from(text))
-                }
-                .context("Could not create the Studio notice text query")?;
-                let Ok(message) = (unsafe { root.FindFirst(TreeScope_Descendants, &condition) })
-                else {
-                    continue;
-                };
-                if unsafe { message.CurrentName() }.is_ok_and(|name| name == text) {
-                    return Ok(Some(button));
-                }
+    fn generic_notice_button(hwnd: HWND) -> Result<Option<&'static str>> {
+        let _com = ComGuard::initialize()?;
+        let automation: IUIAutomation =
+            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
+                .context("Could not start Windows UI Automation")?;
+        let root = unsafe { automation.ElementFromHandle(AutomationHwnd(hwnd)) }
+            .context("Could not inspect a Studio dialog")?;
+        for (text, button) in GENERIC_NOTICES {
+            let condition = unsafe {
+                automation.CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from(text))
             }
-            Ok(None)
-        })()
-        .unwrap_or(None)
+            .context("Could not create the Studio notice text query")?;
+            let Ok(message) = (unsafe { root.FindFirst(TreeScope_Descendants, &condition) }) else {
+                continue;
+            };
+            if unsafe { message.CurrentName() }.is_ok_and(|name| name == text) {
+                return Ok(Some(button));
+            }
+        }
+        Ok(None)
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[ignore = "a_notice_under_studio_s_own_name_is_told_by_its_text runs it as the notice"]
+    fn a_notice_stands_open() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_OK, MessageBoxW};
+
+        let text = std::env::args().next_back().unwrap() + "\0";
+        let text = text.encode_utf16().collect::<Vec<_>>();
+        let title = windows_sys::w!("Roblox Studio");
+        // SAFETY: both texts end with a zero and outlive the call.
+        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title, MB_OK) };
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_notice_under_studio_s_own_name_is_told_by_its_text() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowExW;
+
+        let none = std::ptr::null_mut();
+        for (text, button) in [
+            ("Low System Resources", Some("Continue")),
+            (PACKAGE_CHANGES_MESSAGE, Some("OK")),
+            ("Do you want to save your changes?", None),
+        ] {
+            let program = std::env::current_exe().unwrap();
+            let mut studio = crate::system::tools::hidden_command(program)
+                .args(["studio::input::platform::a_notice_stands_open", "--exact"])
+                .args(["--ignored", text])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let started = std::time::Instant::now();
+            let notice = loop {
+                let mut window = none;
+                let mut pid = 0;
+                // SAFETY: the title ends with a zero, and `pid` outlives the call.
+                unsafe {
+                    while pid != studio.id() {
+                        let title = windows_sys::w!("Roblox Studio");
+                        window = FindWindowExW(none, window, std::ptr::null(), title);
+                        if window.is_null() {
+                            break;
+                        }
+                        GetWindowThreadProcessId(window, &mut pid);
+                    }
+                }
+                if !window.is_null() && unsafe { IsWindowVisible(window) } != 0 {
+                    break window;
+                }
+                assert!(started.elapsed() < std::time::Duration::from_secs(20));
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            let told = generic_notice_button(notice);
+            studio.kill().unwrap();
+            studio.wait().unwrap();
+            assert_eq!(told.unwrap(), button, "{text}");
+        }
     }
 
     const STARTUP_NOTICE_POLL_STEP: std::time::Duration = std::time::Duration::from_millis(25);
@@ -1302,19 +1359,26 @@ mod platform {
         });
     }
 
+    /// Tells `hear` of windows that are shown or renamed, and of nothing else: of
+    /// each event it asks for, Windows wakes this process for the whole desktop,
+    /// also while somebody only moves the pointer.
+    pub(super) fn window_events(hear: WINEVENTPROC) -> [HWINEVENTHOOK; 2] {
+        [EVENT_OBJECT_SHOW, EVENT_OBJECT_NAMECHANGE].map(|event| unsafe {
+            SetWinEventHook(
+                event,
+                event,
+                std::ptr::null_mut(),
+                hear,
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        })
+    }
+
     pub fn watch_studio_windows() {
         std::thread::spawn(|| {
-            let hooks = [EVENT_OBJECT_SHOW, EVENT_OBJECT_NAMECHANGE].map(|event| unsafe {
-                SetWinEventHook(
-                    event,
-                    event,
-                    std::ptr::null_mut(),
-                    Some(recovery_event_proc),
-                    0,
-                    0,
-                    WINEVENT_OUTOFCONTEXT,
-                )
-            });
+            let hooks = window_events(Some(recovery_event_proc));
             if hooks.iter().all(|hook| hook.is_null()) {
                 return;
             }
@@ -3827,5 +3891,146 @@ fn startup_dialogs_only_acknowledge_known_notices() {
         "Lighting Technology Migration - Confirm",
     ] {
         assert_eq!(startup_dialog_button(title), None);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_of_studio {
+    use super::platform;
+    use std::ptr::{null, null_mut};
+    use std::sync::{LazyLock, Mutex};
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, UnhookWinEvent};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetActiveWindow, IsWindowEnabled, SetActiveWindow,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain([0]).collect()
+    }
+
+    /// The windows of Studio leave a new title to Windows, which tells of it. Of
+    /// one of a `STATIC` it does not.
+    static STUDIO: LazyLock<Vec<u16>> = LazyLock::new(|| {
+        let class = wide("QtReniumTest");
+        let mut described: WNDCLASSW = unsafe { std::mem::zeroed() };
+        described.lpfnWndProc = Some(DefWindowProcW);
+        described.lpszClassName = class.as_ptr();
+        assert_ne!(unsafe { RegisterClassW(&described) }, 0);
+        class
+    });
+
+    /// A window outside of every screen that never takes the focus by itself.
+    /// None where nobody could see one: on a service's desktop, or in Wine
+    /// without a display.
+    fn window(class: &[u16], title: &str) -> Option<HWND> {
+        let handle = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class.as_ptr(),
+                wide(title).as_ptr(),
+                WS_POPUP | WS_MINIMIZEBOX,
+                -30000,
+                -30000,
+                400,
+                300,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        };
+        if handle.is_null() || unsafe { IsWindowVisible(GetDesktopWindow()) } == 0 {
+            return None;
+        }
+        // Whoever started this program hidden has its first ShowWindow do nothing.
+        place(handle, null_mut(), SWP_SHOWWINDOW);
+        Some(handle)
+    }
+
+    fn place(window: HWND, after: HWND, also: SET_WINDOW_POS_FLAGS) {
+        let keep = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        unsafe { SetWindowPos(window, after, 0, 0, 0, 0, keep | also) };
+        assert_ne!(unsafe { IsWindowVisible(window) }, 0);
+    }
+
+    fn is_below(window: HWND, other: HWND) -> bool {
+        std::iter::successors(Some(other), |at| {
+            Some(unsafe { GetWindow(*at, GW_HWNDNEXT) }).filter(|next| !next.is_null())
+        })
+        .any(|at| at == window)
+    }
+
+    #[test]
+    fn a_minimized_studio_comes_back_behind_the_window_in_use_without_the_focus() {
+        let Some(own) = window(&wide("STATIC"), "own work") else {
+            return;
+        };
+        let studio = window(&STUDIO, "Place - Roblox Studio").unwrap();
+        unsafe { SetActiveWindow(own) };
+        let pid = std::process::id();
+        let ways: [fn(u32) -> anyhow::Result<()>; 2] = [
+            platform::restore_minimized,
+            platform::recover_stalled_window_for_pid,
+        ];
+        // In Wine only the first one runs.
+        let count = 2 - usize::from(crate::tests::support::is_wine());
+        for restore in &ways[..count] {
+            unsafe { ShowWindow(studio, SW_SHOWMINNOACTIVE) };
+            place(studio, null_mut(), 0);
+            assert_ne!(unsafe { IsIconic(studio) }, 0);
+            assert!(!is_below(studio, own));
+            restore(pid).unwrap();
+            assert_eq!(unsafe { IsIconic(studio) }, 0);
+            assert!(is_below(studio, own), "it came in front of the own work");
+            assert_eq!(unsafe { GetActiveWindow() }, own, "it took the focus");
+            assert_ne!(unsafe { IsWindowEnabled(studio) }, 0);
+        }
+        unsafe { DestroyWindow(studio) };
+        unsafe { DestroyWindow(own) };
+    }
+
+    #[test]
+    fn the_background_process_hears_of_shown_and_renamed_windows_only() {
+        static HEARD: Mutex<Vec<(u32, isize)>> = Mutex::new(Vec::new());
+        unsafe extern "system" fn hear(
+            _: HWINEVENTHOOK,
+            event: u32,
+            window: HWND,
+            _: i32,
+            _: i32,
+            _: u32,
+            _: u32,
+        ) {
+            HEARD.lock().unwrap().push((event, window as isize));
+        }
+        let hooks = platform::window_events(Some(hear));
+        let Some(moved) = window(&STUDIO, "before") else {
+            return;
+        };
+        for x in 0..20 {
+            unsafe { MoveWindow(moved, x - 30000, -30000, 400, 300 + x, 0) };
+        }
+        unsafe { SetWindowTextW(moved, wide("after").as_ptr()) };
+        unsafe { ShowWindow(moved, SW_HIDE) };
+        let heard = || {
+            let all = HEARD.lock().unwrap();
+            let of_it = all.iter().filter(|(_, window)| *window == moved as isize);
+            of_it.map(|(event, _)| *event).collect::<Vec<_>>()
+        };
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !heard().contains(&EVENT_OBJECT_NAMECHANGE) && std::time::Instant::now() < end {
+            let mut message = unsafe { std::mem::zeroed::<MSG>() };
+            while unsafe { PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                unsafe { DispatchMessageW(&message) };
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(heard(), [EVENT_OBJECT_SHOW, EVENT_OBJECT_NAMECHANGE]);
+        for hook in hooks {
+            unsafe { UnhookWinEvent(hook) };
+        }
+        unsafe { DestroyWindow(moved) };
     }
 }

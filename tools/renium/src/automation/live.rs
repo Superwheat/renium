@@ -14,11 +14,11 @@ use serde_json::{Value, json};
 use super::context as bound_context;
 use super::reconcile::{
     AppliedEditorChanges, BaselineSide, ComparedInstead, Conflict, Coordinator, HeldBack,
-    HoldsLastSync, LiveChanges, PairConfiguration, PairIdentity, PairMode, PairSetup, StudioBeside,
-    deferred_fields_error, edited_aside, files_beside_unreadable, files_that_cannot_go,
-    held_pull_proof, is_source_path, lost_with_a_store, make_ready_to_send, more_than_texts,
-    push_project_delta, retry_where_studio_changed, sent_again, services_to_make_ready,
-    settle_aside, studio_change_guard_from_state, unkept_note,
+    HoldsLastSync, LiveChanges, LiveRelay, PairConfiguration, PairIdentity, PairMode, PairSetup,
+    StudioBeside, deferred_fields_error, edited_aside, files_beside_unreadable,
+    files_that_cannot_go, held_pull_proof, is_source_path, lost_with_a_store, make_ready_to_send,
+    more_than_texts, push_project_delta, retry_where_studio_changed, sent_again,
+    services_to_make_ready, settle_aside, studio_change_guard_from_state, unkept_note,
 };
 use super::runtime::{
     acknowledge_pulled_changes, automation_failure_ref, automation_pull_args, automation_push_args,
@@ -4357,6 +4357,8 @@ impl LiveLoop {
             return None;
         }
         let push_started = Instant::now();
+        // A whole push hands the observer on itself.
+        let relay = (!push.refresh_project).then(|| self.held_relay());
         let mut left_by_push = None;
         let mut push_changes = || {
             if push.refresh_project {
@@ -4411,6 +4413,7 @@ impl LiveLoop {
             let how = (None, self.holds_back, left_by_push.as_ref());
             hold_last_sync(&self.coordinator, studio, &self.pair_key, how);
         }
+        drop(relay);
         drop(gate);
         log_global(
             5,
@@ -4784,6 +4787,7 @@ impl LiveLoop {
         let (project, baseline) = (&self.project, &self.baseline);
         let aside = edited_aside(&project.root, &self.pair_key)?;
         let guard = unpushed_edits_guard(project, baseline, unpushed, aside, &self.pair_key);
+        let _relay = self.held_relay();
         let pull = |payload| {
             let session = (&self.context, self.pair_key.as_str());
             let studio = (&*self.bridge, &*self.coordinator);
@@ -4796,6 +4800,11 @@ impl LiveLoop {
             }
             result => result,
         }
+    }
+
+    fn held_relay(&self) -> Option<LiveRelay<'_>> {
+        let runtime = self.context.runtime_id.as_deref()?;
+        Some(LiveRelay::hold(&self.bridge, runtime))
     }
 
     fn finish_studio_wait(&mut self) {

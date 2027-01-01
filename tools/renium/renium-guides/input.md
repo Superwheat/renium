@@ -1,6 +1,6 @@
 # UI and input
 
-`inp` plays a list of clicks, keys and waits in a play client and answers what they did. It goes to the game itself: Studio may stand behind other windows or be minimized, and nothing moves the user's mouse or takes the focus. How a saved UI is laid out needs no Play: `rbx ui StarterGui.Shop`.
+`inp` plays a list of clicks, keys and waits in a play client and answers what they did. It goes to the game itself: Studio may stand behind other windows or be minimized, and nothing moves the user's mouse or takes the focus. In a test you start, a game that locks the mouse, such as one in first person, gets the user's only once they click into it, and again each time they come back to that test. How a saved UI is laid out needs no Play: `rbx ui StarterGui.Shop`.
 
 ## Click, press and read the answer
 

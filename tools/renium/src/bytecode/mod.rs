@@ -6694,6 +6694,31 @@ pub(super) fn acquire_settings_file_lock(settings_file: &Path) -> Result<Setting
 mod case_move_tests {
     use super::*;
 
+    #[test]
+    fn a_store_waits_for_whoever_holds_it_and_not_for_a_lock_left_behind() {
+        let root = crate::tests::support::project_dir("left-lock");
+        for store in [
+            root.join("instances/Workspace.renium"),
+            root.join("x.renium"),
+        ] {
+            let left = settings_lock_path(&store);
+            fs::create_dir_all(left.parent().unwrap()).unwrap();
+            fs::write(&left, "4242\n").unwrap();
+            let held = acquire_settings_file_lock(&store).unwrap();
+            let (got, next) = std::sync::mpsc::channel();
+            let waits = std::thread::spawn(move || {
+                let lock = acquire_settings_file_lock(&store).unwrap();
+                got.send(()).unwrap();
+                drop(lock);
+            });
+            let early = next.recv_timeout(std::time::Duration::from_millis(200));
+            assert!(early.is_err(), "two held {}", left.display());
+            drop(held);
+            waits.join().unwrap();
+            next.recv().unwrap();
+        }
+    }
+
     /// A case-only move put back gives its file the bytes it held even where
     /// the rename back fails, and says that it failed. Only Windows lets a
     /// test hold a file so that its rename fails; here the rename fails for a
