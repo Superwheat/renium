@@ -19,7 +19,7 @@ def a_test_goes_on_as_its_setup_began_it(ctx: Context):
     ctx.open_studio()
     ctx.luau(
         "local shop, window, buy = Instance.new('ScreenGui'), Instance.new('Frame'), Instance.new('TextButton') "
-        "shop.Name = 'Shop' window.Name = 'Window' window.Size = UDim2.fromScale(0.5, 0.5) buy.Name = 'Buy' buy.Size = UDim2.fromScale(1, 1) "
+        "shop.Name = 'Shop' window.Name = 'Window' window.Size, window.Position = UDim2.fromScale(0.5, 0.5), UDim2.fromScale(0.5, 0.5) buy.Name = 'Buy' buy.Size = UDim2.fromScale(1, 1) "
         "buy.Parent = window window.Parent = shop shop.Parent = game.StarterGui"
     )
     setup = """
