@@ -370,7 +370,8 @@ fn help_and_other_names_lead_to_the_command() {
     let shown = |line: &str| {
         let told = run(&scratch, &home, &line.split(' ').collect::<Vec<_>>());
         told.success();
-        told.out.replace("Usage: renium ", "Usage: rbx ")
+        let program = format!("Usage: renium{} ", std::env::consts::EXE_SUFFIX);
+        told.out.replace(&program, "Usage: rbx ")
     };
     for (line, same) in [
         ("help co", "co --help"),
