@@ -9884,19 +9884,28 @@ fn a_script_put_under_what_the_other_side_removed_goes_back_where_it_was() -> Re
                 "{command} {side:?}"
             );
         }
-        let fixture = day_fixture()?;
-        let mut day = day_of(
-            &fixture,
-            &[
-                ("four", "Four", "Folder", "root2"),
-                ("six", "Six", "ModuleScript", "four"),
-                ("five", "Five", "Folder", "root"),
-            ],
-        )?;
-        day.move_row("six", ["ServerStorage", "ReplicatedStorage"], "five")?;
-        day.studio.borrow_mut().nodes.remove("five");
-        let expected = decided(&mut day, false, side)?;
-        assert_eq!(day.stand()?, [expected.clone(), expected], "{side:?}");
+        for emptied in [false, true] {
+            let fixture = day_fixture()?;
+            let mut day = day_of(
+                &fixture,
+                &[
+                    ("four", "Four", "Folder", "root2"),
+                    ("six", "Six", "ModuleScript", "four"),
+                    ("five", "Five", "Folder", "root"),
+                ],
+            )?;
+            day.move_row("six", ["ServerStorage", "ReplicatedStorage"], "five")?;
+            if emptied {
+                day.edit_row(json!({"op": "remove", "service": "ServerStorage", "path": "four"}))?;
+            }
+            day.studio.borrow_mut().nodes.remove("five");
+            let mut expected = decided(&mut day, false, side)?;
+            if emptied && side == ConflictSide::Editor {
+                expected.remove("ServerStorage/Four");
+            }
+            let expected = [expected.clone(), expected];
+            assert_eq!(day.stand()?, expected, "{side:?} {emptied}");
+        }
     }
     Ok(())
 }

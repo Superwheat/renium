@@ -151,6 +151,25 @@ impl Bench {
         }))
     }
 
+    /// Brings the instance at `row` of `held` back into the store of `service`
+    /// with those above it that are gone too, and answers their rows.
+    fn bring_back(&self, service: &str, held: &SettingsBytecode, row: usize) -> Result<Vec<usize>> {
+        let mut store = SettingsBytecode::read_file(&self.file(service))?;
+        let above = |row: &usize| held.instances[*row].parent_index;
+        let mut back = std::iter::successors(Some(row), above)
+            .take_while(|row| row_of(&store, &held.instances[*row].settings_id).is_none())
+            .collect::<Vec<_>>();
+        back.reverse();
+        for row in &back {
+            let mut instance = held.instances[*row].clone();
+            instance.parent_index =
+                above(row).and_then(|above| row_of(&store, &held.instances[above].settings_id));
+            store.instances.push(instance);
+        }
+        store.write_file(&self.file(service))?;
+        Ok(back)
+    }
+
     fn children(&self, service: &str, id: &str) -> Result<Vec<String>> {
         let document = self.read(service)?;
         let parent = row_of(&document, id);
@@ -199,6 +218,20 @@ fn script_taken(project: &mut ProjectSnapshot, path: PathBuf) -> Option<(PathBuf
     };
     let source = project.entries.remove(&path)?;
     Some((path, source))
+}
+
+/// The store at `path` as the side that did not move has it, under the ids of
+/// the last sync.
+fn other_store(sides: &SnapshotSides<'_>, path: &Path) -> Result<SettingsBytecode> {
+    let last = sides.baseline.and_then(|last| last.entries.get(path));
+    let mut held = settings_document(sides.studio.entries.get(path))?;
+    crate::settings::equivalence::stabilize_settings_reference_ids(&mut held);
+    Ok(
+        match align_settings_ids_to_reference(&settings_document(last)?, &mut held) {
+            true => held,
+            false => SettingsBytecode::default(),
+        },
+    )
 }
 
 fn ids(document: &SettingsBytecode) -> impl Iterator<Item = &str> {
@@ -615,7 +648,8 @@ impl MovedAcross {
 
     /// Moves what still stands in those folders of the merged project to
     /// where the marks are, and names it by that in the conflicts. Where the
-    /// folder that took them is gone, they are back where they were.
+    /// folder that took them is gone, they are back where they were, with what
+    /// the other side still has there.
     pub(super) fn settle(
         self,
         sides: &SnapshotSides<'_>,
@@ -656,7 +690,28 @@ impl MovedAcross {
                 ops.extend([remove(service, folder), remove(service, mark.clone())]);
                 bench.change(&json!(ops))?;
             } else {
-                let last = bench.read(from)?;
+                let mut last = bench.read(from)?;
+                if (away.parents.iter()).any(|(_, parent)| row_of(&last, parent).is_none()) {
+                    let store = &bench.stores[from];
+                    let other = other_store(sides, store)?;
+                    let paths = source_paths_by_settings_index(&other, store)?;
+                    for (_, parent) in away.parents.iter().filter(|(id, _)| held.contains(id)) {
+                        let Some(row) = row_of(&other, parent) else {
+                            continue;
+                        };
+                        let back = bench.bring_back(from, &other, row)?;
+                        for path in back.iter().filter_map(|row| paths[*row].as_ref()) {
+                            let forms = [Some(path.clone()), other_file_form(path)];
+                            let source = (forms.into_iter().flatten())
+                                .find_map(|path| sides.studio.entries.get(&path));
+                            if let Some(source) = source {
+                                merged.entries.insert(path.clone(), source.clone());
+                                placed.push(path.clone());
+                            }
+                        }
+                    }
+                    last = bench.read(from)?;
+                }
                 let mut ops = (away.parents.iter())
                     .filter(|(id, parent)| held.contains(id) && row_of(&last, parent).is_some())
                     .map(|(id, parent)| to(from, id.clone(), parent.clone()))
@@ -677,8 +732,9 @@ impl MovedAcross {
         }
         // The last first here too: it may have taken from what an earlier one holds.
         for away in self.away.iter().rev() {
-            let last = bench.read(&away.from)?;
-            let goes_back = row_of(&last, &away.parents[0].1).is_some();
+            let parent = &away.parents[0].1;
+            let goes_back = row_of(&bench.read(&away.from)?, parent).is_some()
+                || row_of(&other_store(sides, &bench.stores[&away.from])?, parent).is_some();
             let back = format!("puts it back under {}", away.was.join("/"));
             let stays = |path: &PathBuf| !holds(path, &away.folder);
             merged.entries.retain(|path, _| stays(path));
