@@ -210,7 +210,6 @@ fn services_told_by_the_copy(
     }
     let look = || {
         let mut told = Vec::new();
-        let mapped = mapped_sources(loaded);
         let level = match listing {
             Some(_) => None,
             None => Some(Listing::level(source_root)?),
@@ -218,12 +217,14 @@ fn services_told_by_the_copy(
         let folders = listing.or(level.as_ref()).into_iter();
         let folders = folders.flat_map(|listing| listing.folders_under(source_root));
         for folder in folders.filter(|folder| folder.parent() == Some(source_root)) {
-            // Whether a name is a service's can take the whole class database,
-            // and a look into a folder that is not listed all of its files.
+            let Some(service) = folder.file_name().and_then(OsStr::to_str) else {
+                continue;
+            };
+            // To know a class can take the whole database of them, and a look
+            // into a folder that is not listed all of its files.
             let holds_service = || crate::project::storage::holds_service(folder);
-            let by_name = listing.is_none() || mapped.contains(&absolute_path(folder));
-            if let Some(service) = folder.file_name().and_then(OsStr::to_str)
-                && (!by_name || holds_service())
+            let by_name = listing.is_none() || !service.starts_with(char::is_uppercase);
+            if (!by_name || holds_service())
                 && is_told_by_the_copy(loaded, folder, listing)?
                 && (by_name || holds_service())
             {
