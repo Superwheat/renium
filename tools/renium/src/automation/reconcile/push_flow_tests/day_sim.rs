@@ -285,9 +285,8 @@ fn captured(
 }
 
 thread_local! {
-    /// The instance that each id of a read of the day names, by its id in the
-    /// model.
-    static READ_AS: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The UniqueId of the instance that each id of a read of the day names.
+    static READ_AS: std::cell::RefCell<Vec<(String, Option<Value>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Gives the instances of a capture ids that no other read of Studio gave them.
@@ -300,14 +299,21 @@ fn renumber(captured: &mut ProjectSnapshot) -> Result<()> {
             stores.push((path.clone(), decode_settings_bytecode(bytes)?));
         }
     }
-    let ids = stores.iter().flat_map(|(_, store)| &store.instances);
-    let ids = ids.map(|row| row.settings_id.clone()).collect::<Vec<_>>();
+    let rows = stores.iter().flat_map(|(_, store)| &store.instances);
+    let own = |row: &SettingsBytecodeInstance| {
+        let own = row.properties.get("UniqueId").cloned();
+        (row.settings_id.clone(), own)
+    };
+    let (ids, own): (Vec<_>, Vec<_>) = rows.map(own).unzip();
     let first = 1000 + READ_AS.with_borrow(Vec::len);
     let anew = |id: &str| {
         let at = ids.iter().position(|known| known == id)?;
         Some(format!("debug:7_{}", first + at))
     };
-    let named = ids.iter().filter_map(|id| Some((anew(id)?, id.clone())));
+    let named = ids
+        .iter()
+        .zip(own)
+        .filter_map(|(id, own)| Some((anew(id)?, own)));
     READ_AS.with_borrow_mut(|read| read.extend(named.collect::<Vec<_>>()));
     for (path, mut store) in stores {
         for row in store
@@ -512,8 +518,12 @@ fn held_in(studio: &Tree, service: &str, id: &str) -> Option<String> {
 fn instance_of(studio: &Tree, service: &str, id: &str) -> Option<String> {
     held_in(studio, service, id).or_else(|| {
         READ_AS.with_borrow(|read| {
-            let (_, known) = read.iter().find(|(named, _)| named == id)?;
-            held_in(studio, service, known)
+            let (_, own) = read.iter().find(|(named, _)| named == id)?;
+            let is_it = |id: &&String| {
+                Some(super::super::sim::unique_id(id)) == *own
+                    && studio.service_of(id) == Some(service)
+            };
+            studio.nodes.keys().find(is_it).cloned()
         })
     })
 }

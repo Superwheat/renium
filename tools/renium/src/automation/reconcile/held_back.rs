@@ -1030,6 +1030,7 @@ fn as_it_stays([was, files, now]: [&SettingsBytecodeInstance; 3]) -> SettingsByt
 #[derive(Default)]
 struct Came<'a> {
     told: HashMap<(&'a str, &'a str), Vec<New<'a>>>,
+    named: HashMap<(&'a str, &'a str), Vec<New<'a>>>,
     below: HashMap<(&'a Path, usize), Vec<New<'a>>>,
     found: HashSet<(&'a Path, usize)>,
 }
@@ -1038,6 +1039,8 @@ impl<'a> Came<'a> {
     fn add(&mut self, new: New<'a>) {
         let instance = new.instance();
         self.told.entry(told_by(instance)).or_default().push(new);
+        let named = self.named.entry((&instance.name, &instance.class_name));
+        named.or_default().push(new);
         if let Some(above) = instance.parent_index {
             let below = self.below.entry((new.store.path, above));
             below.or_default().push(new);
@@ -1065,6 +1068,21 @@ impl<'a> Came<'a> {
             below.find(|new| is_it(new) && new.instance().name == row.name)
         };
         let new = by_id.or_else(by_place).copied()?;
+        self.found.insert((new.store.path, new.at));
+        Some(new)
+    }
+
+    /// The only one of its name and class that is new in another store than that
+    /// at `path`, for a `row` that the files made and that has no UniqueId yet.
+    fn take_named(&mut self, path: &Path, row: &SettingsBytecodeInstance) -> Option<New<'a>> {
+        if persistent_identity(row).is_some() {
+            return None;
+        }
+        let named = self.named.get(&(&*row.name, &*row.class_name))?.iter();
+        let mut named = named.filter(|new| {
+            new.store.path != path && !self.found.contains(&(new.store.path, new.at))
+        });
+        let new = *named.next().filter(|_| named.next().is_none())?;
         self.found.insert((new.store.path, new.at));
         Some(new)
     }
@@ -1097,13 +1115,19 @@ fn with_rows<T>(
 }
 
 /// What the `files` have in another store since the `last` sync of what these
-/// held then, by where that was.
+/// held then, by where that was, and what of it is in a store that is not in
+/// `scope`.
+#[allow(clippy::type_complexity)]
 fn moved_in_files<'a>(
     stores: &'a [Store<'a>],
-    last: LastHeld<'_>,
+    (last, scope): (LastHeld<'_>, &ScopeSet),
     files: &dyn Fn(&Path) -> Result<Option<FileBytes>>,
-) -> Result<HashMap<(&'a Path, usize), SettingsBytecodeInstance>> {
+) -> Result<(
+    HashMap<(&'a Path, usize), SettingsBytecodeInstance>,
+    HashSet<(&'a Path, usize)>,
+)> {
     let (mut gone, mut moved) = (HashMap::new(), HashMap::new());
+    let mut unread = HashSet::new();
     for store in stores {
         let held = rows_by_id(&store.files);
         let rows = store.was.instances.iter().enumerate();
@@ -1112,7 +1136,7 @@ fn moved_in_files<'a>(
         }
     }
     if gone.is_empty() {
-        return Ok(moved);
+        return Ok((moved, unread));
     }
     for (path, digest) in last.files.hashes.iter() {
         if !is_store_path(path) {
@@ -1132,11 +1156,14 @@ fn moved_in_files<'a>(
             for (at, row) in rows.iter().zip(store.read(&rows)?) {
                 let (from, was, _) = gone[&told[*at]];
                 moved.insert((from, was), row);
+                if !scope.contains(path) {
+                    unread.insert((from, was));
+                }
             }
             Ok(())
         })?;
     }
-    Ok(moved)
+    Ok((moved, unread))
 }
 
 /// The instances beside code that Studio no longer has in a store, while the
@@ -1182,14 +1209,14 @@ fn from_other_services<'a>(
     files: &dyn Fn(&Path) -> Result<Option<FileBytes>>,
     beside_code: bool,
 ) -> Result<Elsewhere<'a>> {
+    let (moved, mut gone) = moved_in_files(stores, (last, scope), files)?;
     let mut found = Elsewhere {
-        files: moved_in_files(stores, last, files)?,
+        files: moved,
         ..Elsewhere::default()
     };
-    let gone = match beside_code {
-        true => synced_elsewhere(stores, last)?,
-        false => HashSet::new(),
-    };
+    if beside_code {
+        gone.extend(synced_elsewhere(stores, last)?);
+    }
     (found.stays).extend(gone.iter().map(|at| (*at, None)));
     let (mut came, mut left) = (Came::default(), Vec::new());
     for store in stores {
@@ -1208,10 +1235,32 @@ fn from_other_services<'a>(
     }
     let is_code =
         |store: &Store<'_>, side: usize, at: usize| store.code[side].get(at) == Some(&true);
+    let mut came_as = HashMap::new();
+    for by_name in [false, true] {
+        for store in stores {
+            let now = rows_by_id(&store.now);
+            for (at, row) in store.was.instances.iter().enumerate() {
+                let at = (store.path, at);
+                if now.contains_key(&*row.settings_id) || came_as.contains_key(&at) {
+                    continue;
+                }
+                let above = row
+                    .parent_index
+                    .and_then(|parent| came_as.get(&(store.path, parent)));
+                let new = came.take(store.path, (row, told_by(row)), above.copied());
+                let new = new.or_else(|| match by_name {
+                    true => came.take_named(store.path, row),
+                    false => None,
+                });
+                if let Some(new) = new {
+                    came_as.insert(at, new);
+                }
+            }
+        }
+    }
     for store in stores {
         let [files, now] = [&store.files, &store.now].map(rows_by_id);
         let mut stays = Vec::with_capacity(store.was.instances.len());
-        let mut came_as = vec![None; store.was.instances.len()];
         for (at, row) in store.was.instances.iter().enumerate() {
             if now.contains_key(&*row.settings_id) {
                 stays.push(true);
@@ -1222,14 +1271,12 @@ fn from_other_services<'a>(
             let files = files.get(&*row.settings_id);
             let files = files.map(|at| &store.files.instances[*at]);
             let files = files.or_else(|| found.files.get(&(store.path, at)));
-            let parent = row.parent_index.and_then(|parent| came_as[parent]);
-            let Some(new) = came.take(store.path, (row, told_by(row)), parent) else {
+            let Some(new) = came_as.get(&(store.path, at)).copied() else {
                 let is_left = !gone.contains(&(store.path, at))
                     && files.is_some_and(|files| is_as_it_was(files, row));
                 stays.push(beside_code && above && !was_code && is_left);
                 continue;
             };
-            came_as[at] = Some(new);
             let code = !beside_code || was_code || is_code(new.store, 1, new.at);
             let is_left = above && !code && new.files.is_none();
             stays.push(is_left);
