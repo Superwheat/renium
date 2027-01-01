@@ -670,7 +670,8 @@ fn run_all(how: [bool; 2]) {
     let named = [
         120_744, 120_766, 160_028, 160_914, 160_921, 170_570, 304_471, 412_128, 416_924, 417_433,
         418_540, 428_424, 429_415, 434_747, 435_087, 445_176, 462_669, 485_616, 489_759, 500_324,
-        502_824, 509_279, 514_828,
+        502_824, 509_279, 514_828, 407_591, 460_315, 462_794, 467_461, 482_583, 483_764, 484_294,
+        501_102, 505_994, 515_395, 519_567, 603_389, 605_553, 609_673, 616_701, 620_586,
     ];
     let seeds = run_seeds_and(120, &named, |seed, log| {
         let ended = run(seed, log, how);
@@ -790,6 +791,53 @@ fn only_code_mode_leaves_nothing_in_the_service_it_moved_from_once_both_are_read
             let [files, studio] = day.stand()?;
             if files != studio {
                 wrong.push(format!("{first} {takes:?}: {files:?}, Studio {studio:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    Ok(())
+}
+
+#[test]
+fn what_the_files_made_goes_with_the_script_that_studio_put_below_it_elsewhere() -> Result<()> {
+    let mut wrong = Vec::new();
+    for switches in [[false, true], [true, true]] {
+        let before: [&[&str]; 3] = [&["lon"], &["lon", "pl"], &["pl", "lon"]];
+        for (before, takes) in (before.iter()).flat_map(|before| [(before, "pl"), (before, "lon")])
+        {
+            let fixture = day_fixture()?;
+            let below = [
+                ("box", "Box", "Folder", "root2"),
+                ("code", "Code", "ModuleScript", "root"),
+            ];
+            let mut day = day_of(&fixture, &below)?;
+            day.tracker.lock_recover().switches = switches;
+            day.edit_row(json!({
+                "op": "add", "service": "ServerStorage", "parent": "box",
+                "name": "Made", "class": "Folder", "id": "made",
+            }))?;
+            day.run("ps")?;
+            let made = (day.studio.borrow().nodes.iter())
+                .find(|(_, node)| node.name == "Made")
+                .map(|(id, _)| id.clone())
+                .context("Studio did not get it")?;
+            (day.studio.borrow_mut().nodes.get_mut(&made).unwrap()).parent = Some("root".into());
+            day.tracker.lock_recover().checkpoint = true;
+            for command in *before {
+                day.run(command)?;
+            }
+            let code = Node {
+                parent: Some(made),
+                name: "New".into(),
+                ..day.studio.borrow().nodes["code"].clone()
+            };
+            day.studio.borrow_mut().nodes.insert("new".into(), code);
+            let took = day.run(takes);
+            let [files, studio] = day.stand()?;
+            if files != studio || took.is_err() {
+                wrong.push(format!(
+                    "{switches:?} {before:?} {takes}: {took:?} {files:?}, Studio {studio:?}"
+                ));
             }
         }
     }

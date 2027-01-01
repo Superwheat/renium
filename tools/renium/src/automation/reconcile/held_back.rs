@@ -135,7 +135,7 @@ type Given = (Option<FileBytes>, bool);
 /// What stands in place of Studio's files, `None` for nothing.
 #[derive(Default)]
 pub(crate) struct Stood {
-    files: PathMap<Option<FileBytes>>,
+    pub(crate) files: PathMap<Option<FileBytes>>,
     /// What Studio has there, where these are stores alone.
     studio: HeldEntries,
     beside_stores: bool,
@@ -1163,6 +1163,11 @@ impl<'a> Came<'a> {
         if persistent_identity(row).is_some() {
             return None;
         }
+        self.take_only(path, row)
+    }
+
+    /// `take_named` of a `row` that is known to have none.
+    fn take_only(&mut self, path: &Path, row: &SettingsBytecodeInstance) -> Option<New<'a>> {
         let named = self.named.get(&(&*row.name, &*row.class_name))?.iter();
         let mut named = named.filter(|new| {
             new.store.path != path && !self.found.contains(&(new.store.path, new.at))
@@ -1379,6 +1384,7 @@ fn from_other_services<'a>(
         }
     }
     let stored = last.hashes.keys();
+    let mut unnamed = Vec::new();
     for path in stored.filter(|path| is_store_path(path) && !scope.contains(path)) {
         if came.told.is_empty() {
             break;
@@ -1392,6 +1398,17 @@ fn from_other_services<'a>(
             for (at, row) in structure.iter().enumerate() {
                 let parent = row.parent_index.and_then(|parent| came_as[parent]);
                 came_as[at] = came.take(path, (row, told[at]), parent);
+            }
+            let is_alike = |at: &usize| {
+                let (row, (_, name)) = (&structure[*at], told[*at]);
+                let named = (&*row.name, &*row.class_name);
+                came_as[*at].is_none() && !name.is_empty() && came.named.contains_key(&named)
+            };
+            let alike = (0..structure.len()).filter(is_alike).collect::<Vec<_>>();
+            if !alike.is_empty() {
+                let code = has_code(structure);
+                let alike = alike.into_iter();
+                unnamed.extend(alike.map(|at| (path, structure[at].clone(), code[at])));
             }
             let rows = (0..structure.len()).filter(|at| came_as[*at].is_some());
             let rows = rows.collect::<Vec<_>>();
@@ -1429,6 +1446,18 @@ fn from_other_services<'a>(
             }
             Ok(())
         })?;
+    }
+    for (path, row, was_code) in unnamed {
+        let Some(new) = came.take_only(path, &row) else {
+            continue;
+        };
+        if !beside_code || was_code || is_code(new.store, 1, new.at) {
+            found.unread.insert(path.clone());
+        } else {
+            let apart = [path, new.store.path].map(Path::to_path_buf);
+            found.apart.insert(apart);
+            found.new.insert(new.key(), Before::Stays);
+        }
     }
     Ok(found)
 }

@@ -3294,6 +3294,11 @@ fn with_change(
                 continue;
             };
             let place = parent.and_then(|parent| both.at.get(parent)).copied();
+            let rows = &both.document.instances;
+            let mut above = std::iter::successors(place, |above| rows[*above].parent_index);
+            // `base` may still have below it what it moved into.
+            let moves =
+                place.is_some() && then.parent(id) != parent && above.all(|above| above != row);
             let held = &mut both.document_mut().instances[row];
             if was.is_none_or(|was| was.name != instance.name) {
                 held.name.clone_from(&instance.name);
@@ -3301,7 +3306,7 @@ fn with_change(
             if was.is_none_or(|was| was.class_name != instance.class_name) {
                 held.class_name.clone_from(&instance.class_name);
             }
-            if place.is_some() && then.parent(id) != parent {
+            if moves {
                 held.parent_index = place;
             }
             if let Some(named) = sent_row(id) {

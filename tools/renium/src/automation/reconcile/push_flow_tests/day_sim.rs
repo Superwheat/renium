@@ -348,11 +348,12 @@ fn note_studio(tracker: &Mutex<super::Tracker>, now: &Tree) {
 
 /// What Studio `moved` as it tells by instance: the stores and scripts of the
 /// services whose script files stay the same ones, unless one moved as a whole.
+/// The stores that pushes `sent` something of are read where Studio is back at
+/// what it held before them too.
 fn touched(
-    context: &BoundContext,
-    scopes: &BTreeMap<String, [PathBuf; 2]>,
+    (context, scopes): (&BoundContext, &BTreeMap<String, [PathBuf; 2]>),
     (files, studio): (&ProjectSnapshot, &Tree),
-    moved: &StudioMoved,
+    (moved, sent): (&StudioMoved, &BTreeSet<&PathBuf>),
 ) -> Result<TouchedStores> {
     let studio = laid_out(context, &studio.snapshot(None))?;
     let mut taken = TouchedStores::none(BTreeSet::new());
@@ -377,7 +378,7 @@ fn touched(
             else {
                 continue;
             };
-            if *was != now {
+            if *was != now || sent.contains(&path) {
                 let held = (crate::snapshot::export::is_store_path(&path))
                     .then(|| crate::settings::bytecode::decode_settings_bytecode(&now))
                     .transpose()?;
@@ -642,6 +643,20 @@ fn take_patches(studio: &mut Tree, patches: &[EditorBulkPropertyPatch]) -> Resul
     Ok(())
 }
 
+/// Leaves in Studio what it had `before` and `is_left` there, and nothing below
+/// an instance that is gone.
+fn leave_unnamed(studio: &mut Tree, before: &Tree, is_left: impl Fn(&String) -> bool) {
+    for (id, node) in &before.nodes {
+        let above = (node.parent.as_ref()).is_some_and(|above| before.nodes.contains_key(above));
+        if above && is_left(id) && !studio.nodes.contains_key(id) {
+            studio.nodes.insert(id.clone(), node.clone());
+        }
+    }
+    let there = studio.nodes.keys().cloned().collect::<HashSet<_>>();
+    let stands = |node: &Node| (node.parent.as_ref()).is_none_or(|above| there.contains(above));
+    studio.nodes.retain(|_, node| stands(node));
+}
+
 /// Takes a push into Studio as the plugin does: the instances its plan names in
 /// the stores it sends whole, and else those it creates, replaces and deletes,
 /// and the sources. `not_taken` gets the references it lacks a target for, as
@@ -735,8 +750,8 @@ fn take_push(
             || (changes.instance_changes.iter())
                 .any(|change| change.service == service && change.mode == "reconcileService")
     };
-    // Of a store that changed, Studio takes what the push names, and the rest
-    // stays; of a service sent whole it keeps nothing else.
+    // Of a store that changed, Studio makes and takes away only what the push
+    // names; of a service sent whole it keeps nothing else.
     let by_rows = |service: &str| {
         !input.plan.initial_native_services.contains(service)
             && !(changes.instance_changes.iter())
@@ -746,23 +761,12 @@ fn take_push(
         .filter(|change| change.mode != "deleteInstances")
         .flat_map(|change| {
             let rows = change.instances.iter().filter(|row| !row.anchor_only);
-            rows.map(|row| format!("{}/{}", change.service, row.settings_id))
+            rows.map(|row| (change.service.as_str(), row.settings_id.as_str()))
         })
-        .collect::<HashSet<_>>();
-    let told = (named.iter().cloned())
-        .chain((changes.property_changes.iter()).filter_map(|change| {
-            Some(format!(
-                "{}/{}",
-                change.service,
-                change.settings_id.as_ref()?
-            ))
-        }))
-        .chain((sources.keys()).map(|(service, id)| format!("{service}/{id}")))
         .collect::<HashSet<_>>();
     let replaced = |id: &String| {
         let service = before.service_of(id).unwrap_or_default();
-        let is_whole = (scopes.get(service)).is_some_and(|[store, _]| whole(service, store));
-        is_whole && !by_rows(service)
+        (scopes.get(service)).is_some_and(|[store, _]| whole(service, store))
     };
     studio.nodes.retain(|id, _| !replaced(id));
     let mut found_by_place = HashMap::new();
@@ -851,12 +855,6 @@ fn take_push(
             });
             if let Some(there) = there {
                 found_by_place.insert(there.clone(), id.clone());
-                if *there != id && studio.nodes.remove(there).is_some() {
-                    let below = studio.nodes.values_mut();
-                    for node in below.filter(|node| node.parent.as_ref() == Some(there)) {
-                        node.parent = Some(id.clone());
-                    }
-                }
             }
             let is_named = !is_whole
                 || input.plan.initial_native_services.contains(service)
@@ -868,19 +866,21 @@ fn take_push(
             studio.nodes.insert(id, node);
         };
         if is_whole {
-            let is_told = |row: &usize| {
-                let id = format!("{service}/{}", document.instances[*row].settings_id);
-                let is_there = || {
-                    let id = id_there(&document.instances[*row].settings_id);
-                    let at = names_down_to(&document, *row);
-                    instance_of(&before, service, &id).is_some()
-                        || instance_at(&before, &at).is_some()
+            let mut left_out = HashSet::new();
+            for (row, instance) in document.instances.iter().enumerate() {
+                let is_known = || {
+                    instance_of(&before, service, &id_there(&instance.settings_id)).is_some()
+                        || instance_at(&before, &names_down_to(&document, row)).is_some()
                 };
-                !by_rows(service) || made.contains(&id) || told.contains(&id) && is_there()
-            };
-            (0..document.instances.len())
-                .filter(is_told)
-                .for_each(place);
+                let above = (instance.parent_index).is_some_and(|above| left_out.contains(&above));
+                let is_named = made.contains(&(service.as_str(), instance.settings_id.as_str()))
+                    || sources.contains_key(&(service.clone(), instance.settings_id.clone()));
+                if by_rows(service) && !is_named && (above || !is_known()) {
+                    left_out.insert(row);
+                    continue;
+                }
+                place(row);
+            }
             continue;
         }
         let within = ScopeSet::new([folder]);
@@ -903,6 +903,12 @@ fn take_push(
             }
         }
     }
+    leave_unnamed(studio, &before, |id| {
+        replaced(id)
+            && by_rows(before.service_of(id).unwrap_or_default())
+            && !gone.contains(id)
+            && !found_by_place.contains_key(id)
+    });
     // What leads to one that was destroyed does not find the one made for it.
     for (id, node) in studio.nodes.clone() {
         let service = studio.service_of(&id).unwrap_or_default();
@@ -1410,8 +1416,12 @@ impl<'a> Day<'a> {
         );
         let in_parts = !self.counter.is_multiple_of(3);
         super::TOUCHED.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move |files, moved| match in_parts {
-                true => touched(&context, &by_service, (files, &held.borrow()), moved),
+            *slot.borrow_mut() = Some(Box::new(move |files, moved, sent| match in_parts {
+                true => touched(
+                    (&context, &by_service),
+                    (files, &held.borrow()),
+                    (moved, sent),
+                ),
                 false => Ok(TouchedStores::none(moved.captured())),
             }));
         });
@@ -9760,6 +9770,40 @@ fn a_pull_leaves_a_removed_script_that_studio_moved_to_be_decided() -> Result<()
     day.start_deciding(ConflictSide::Editor)?;
     let left = ["ReplicatedStorage/Rest", "ServerStorage/Box"].map(String::from);
     let left = BTreeSet::from(left);
+    assert_eq!(day.stand()?, [left.clone(), left]);
+    Ok(())
+}
+
+/// The files took a folder out of the one it stood in, and Studio put it
+/// elsewhere and that one below it.
+#[test]
+fn a_pull_leaves_a_folder_to_be_decided_that_came_above_the_one_it_was_in() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(
+        &fixture,
+        &[
+            ("box", "Box", "Folder", "root"),
+            ("outer", "Outer", "Folder", "box"),
+            ("inner", "Inner", "Folder", "outer"),
+            ("rest", "Rest", "Folder", "root"),
+        ],
+    )?;
+    day.edit_row(json!({
+        "op": "move", "service": "ReplicatedStorage", "path": "inner", "parent": "box",
+    }))?;
+    {
+        let mut studio = day.studio.borrow_mut();
+        studio.nodes.get_mut("inner").unwrap().parent = Some("rest".into());
+        studio.nodes.get_mut("outer").unwrap().parent = Some("inner".into());
+    }
+    for _ in 0..2 {
+        let answer = day.run("pl")?;
+        assert!(answer.contains("onflict"), "{answer}");
+        assert!(day.stand()?[0].contains("ReplicatedStorage/Box/Inner/Outer"));
+    }
+    day.start_deciding(ConflictSide::Editor)?;
+    let left = ["Box", "Box/Inner", "Box/Inner/Outer", "Rest"];
+    let left = BTreeSet::from(left.map(|name| format!("ReplicatedStorage/{name}")));
     assert_eq!(day.stand()?, [left.clone(), left]);
     Ok(())
 }

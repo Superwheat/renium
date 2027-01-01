@@ -128,7 +128,8 @@ fn a_push_holds_its_scripts_in_memory_unless_they_are_read_from_its_stage() -> R
 type Mutation = Box<dyn FnOnce(&BoundContext, MutationInput<'_>) -> Result<StagedPushResult>>;
 type Published = crate::snapshot::export::PublishedProjectChanges;
 type Export = Box<dyn FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<Published>>;
-type Touched = Box<dyn Fn(&ProjectSnapshot, &StudioMoved) -> Result<TouchedStores>>;
+type Touched =
+    Box<dyn Fn(&ProjectSnapshot, &StudioMoved, &BTreeSet<&PathBuf>) -> Result<TouchedStores>>;
 thread_local! {
     static CAPTURES: RefCell<VecDeque<Capture>> = RefCell::new(VecDeque::new());
     static MUTATION: RefCell<Option<Mutation>> = RefCell::new(None);
@@ -161,7 +162,11 @@ pub(super) fn touched(
         }
     }
     CAPTURED_TOUCHED.set(CAPTURED_TOUCHED.get() + 1);
-    TOUCHED.with(|slot| slot.borrow().as_ref().map(|answer| answer(files, moved)))
+    let sent = sent.stores.keys().chain(sent.values.keys()).collect();
+    TOUCHED.with(|slot| {
+        let slot = slot.borrow();
+        slot.as_ref().map(|answer| answer(files, moved, &sent))
+    })
 }
 
 /// Answers the capture and publish of a scoped pull's services, which runs
@@ -406,12 +411,23 @@ fn tracker_reply(tracker: &Tracker, params: &Value, runtime: &str) -> Value {
         }
         if let Some(now) = tracker.studio.last() {
             let since = [&params["scopeFrom"], verify].into_iter().find_map(version);
-            let since = since.and_then(|version| tracker.studio.get(version - 1));
-            return match since {
-                Some(since) => {
-                    let services = since.services_unlike(now);
+            let since = since.and_then(|version| tracker.studio.get(version - 1..));
+            return match since.and_then(|held| Some((held.first()?, held))) {
+                Some((since, held)) => {
+                    // What came and went again in between counts too.
+                    let steps = held.windows(2).map(|step| (&step[0], &step[1]));
+                    let steps = steps.chain([(since, now)]).collect::<Vec<_>>();
+                    let services = (steps.iter())
+                        .flat_map(|(was, now)| was.services_unlike(now))
+                        .collect::<BTreeSet<_>>();
                     let values_only = (services.iter())
-                        .map(|service| (*service, since.places_as(now, service)))
+                        .map(|service| {
+                            let mut steps = steps.iter();
+                            (
+                                *service,
+                                steps.all(|(was, now)| was.places_as(now, service)),
+                            )
+                        })
                         .collect::<BTreeMap<_, _>>();
                     let around = verify.is_object() && params["scopeFrom"].is_object();
                     let touched = (values_only.iter().filter(|(_, only)| around && **only))
