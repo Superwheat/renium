@@ -5243,7 +5243,7 @@ fn live_sync_takes_away_the_instances_of_deleted_files_of_one_name() -> Result<(
             });
             let paths = gone.iter().map(|path| Path::new(source).join(path));
             let paths = paths.collect::<Vec<_>>();
-            coordinator.push_editor_changes(context, &setup.key, bridge, &paths, None)?;
+            coordinator.push_editor_changes(context, &setup.key, bridge, &paths, (None, None))?;
             let mut sent = sent.take();
             sent.sort();
             let wanted = wanted.iter().map(|row| format!("deleteInstances {row}"));
