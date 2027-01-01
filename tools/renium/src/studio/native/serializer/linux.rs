@@ -1155,6 +1155,12 @@ pub(crate) fn hear(pid: u32) -> Result<Heard> {
     Ok(Heard(kept))
 }
 
+pub(crate) fn hold_mouse(pid: u32, starts: bool) -> Result<crate::studio::game_mouse::Held> {
+    let (kept, told) = Desk::open(pid)?.prepare("mouse", starts)?;
+    let _by = Box::new(kept);
+    Ok(crate::studio::game_mouse::Held { told, _by })
+}
+
 pub(crate) struct AudioTap {
     kept: Kept,
     state: TapState,

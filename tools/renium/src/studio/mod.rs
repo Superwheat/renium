@@ -13,6 +13,7 @@ pub(crate) mod diagnosis;
 pub(crate) mod ending;
 pub(crate) mod film;
 pub(crate) mod fps;
+pub(crate) mod game_mouse;
 pub(crate) mod hang_box;
 pub(crate) mod headless;
 pub(crate) mod input;

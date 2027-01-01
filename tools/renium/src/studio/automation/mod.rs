@@ -5618,6 +5618,8 @@ fn launch_play_session(
     let mut watch = LaunchWatch::new(bridge, &launch.edit_runtime_id);
     #[cfg(any(windows, target_os = "linux"))]
     let _child_guard = own_windows.then(|| watch.protect_children(together));
+    let own_game = watch.edit_pid.filter(|_| !own_windows);
+    let mouse = own_game.and_then(crate::studio::game_mouse::start);
     let _panels = watch.hold_panels();
     if own_windows {
         watch.hold_last_test();
@@ -5660,6 +5662,7 @@ fn launch_play_session(
             .filter(|entry| entry["role"] == BRIDGE_ROLE_PLAY_CLIENT)
             .count();
         if server_ready && client_count >= plan.clients_needed() {
+            crate::studio::game_mouse::hand_over(mouse);
             let result = started_result(bridge, launch, plan, clients);
             return Ok(LaunchOutcome::Started(result));
         }
