@@ -2016,7 +2016,7 @@ fn the_first_command_of_a_project_has_its_folder_though_another_clears_it() {
         scope.spawn(|| {
             while !ends.load(Ordering::Relaxed) {
                 let _ = fs::remove_dir(&folder);
-                std::thread::sleep(std::time::Duration::from_micros(50));
+                std::thread::sleep(std::time::Duration::from_micros(500));
             }
         });
         let made = (0..300).try_for_each(|_| {

@@ -181,6 +181,7 @@ impl HeldAtStart {
             paired: None,
             aligned: None,
             lost: &[],
+            circles: &[],
             beside: None,
         };
         let (sent, conflicts, now) = merge_snapshot_sides(&sides, decisions, Some(&held))?;
@@ -349,6 +350,7 @@ fn beside_held(
         paired: None,
         aligned: None,
         lost: &[],
+        circles: &[],
         beside: None,
     };
     let decisions = ConflictPreference::Editor.into();
