@@ -856,11 +856,13 @@ def _test_windows(task: str) -> dict[int, str]:
 
 
 def _hold_the_next(task: str, session: str, before: dict) -> int | None:
-    """Stops the next window that `session` opens for `task`, as soon as it is there."""
+    """Stops the next window that `session` opens for `task`, half a second after its start: Wine lets whoever starts a
+    program wait until that runs."""
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         for pid, opener in _test_windows(task).items():
             if pid not in before and opener == session:
+                time.sleep(0.5)
                 os.kill(pid, signal.SIGSTOP)
                 return pid
         time.sleep(0.05)
