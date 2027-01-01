@@ -2416,7 +2416,6 @@ mod tests {
             revert_sync(&root, source, &id)?;
             let now = capture_snapshot(&root, &[PathBuf::from(store)])?;
             assert!(now.entries == before.entries, "{known}");
-            fs::remove_dir_all(root)?;
         }
         // Studio's copy has the volume of a mesh that the files leave out, and
         // the push gave them the hull it made.
@@ -2456,7 +2455,6 @@ mod tests {
             revert_sync(&root, source, &id)?;
             let now = capture_snapshot(&root, &[PathBuf::from(store)])?;
             assert!(now.entries == before.entries, "the volume of a mesh");
-            fs::remove_dir_all(root)?;
         }
         // A place opened again has them in its own order, with the volume of
         // each mesh.
@@ -2499,7 +2497,6 @@ mod tests {
             let [now_ids, ids]: [Result<Vec<_>>; 2] = ids;
             assert_eq!(now_ids?, ids?, "{known}");
             assert!(!known || now.entries == before.entries);
-            fs::remove_dir_all(root)?;
         }
         // Studio lists them otherwise, and `ps` gave the store the row of a new
         // script before the push.
@@ -2520,7 +2517,6 @@ mod tests {
         revert_sync(&root, source, &id)?;
         let now = capture_snapshot(&root, &[PathBuf::from(store)])?;
         assert!(now.entries == before.entries);
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -2576,7 +2572,6 @@ mod tests {
             }
             id = undone.replaced.unwrap();
         }
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -2629,7 +2624,6 @@ mod tests {
             Ok::<_, anyhow::Error>(rows.collect::<BTreeSet<_>>())
         };
         assert_eq!(rows(&now)?, rows(&wanted)?);
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -2718,7 +2712,6 @@ mod tests {
         let mut entries = committed_entries(&root)?;
         entries[0].record.carries = true;
         assert_eq!([0, 1].map(|at| in_force(&entries, at)), [false, true]);
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -2876,7 +2869,6 @@ mod tests {
                 assert!(fs::read(&store)? == pushed);
             }
         }
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -2920,7 +2912,6 @@ mod tests {
             assert!(whole.as_ref() == Some(step));
         }
         assert_eq!(kept.others.borrow().len(), 1);
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 

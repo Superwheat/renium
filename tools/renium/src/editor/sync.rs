@@ -1229,7 +1229,6 @@ pub(super) mod transaction_recovery_tests {
                 .map(|row| (&*row.settings_id, &*row.class_name))
                 .collect::<Vec<_>>();
             assert_eq!(kinds, [("left", "ModuleScript"), ("t", is)], "{files:?}");
-            fs::remove_dir_all(root).unwrap();
         }
     }
 
@@ -14980,7 +14979,6 @@ mod named_script_tests {
         let marked = root.join("src").join("Server").join("Marked.server.luau");
         fs::write(&marked, "\u{feff}return 1\n").unwrap();
         assert!(crate::cli::syntax::ensure_script_files_parse(&[marked]).is_ok());
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

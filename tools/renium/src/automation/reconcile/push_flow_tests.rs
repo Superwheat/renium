@@ -7053,7 +7053,6 @@ fn a_sent_script_is_known_though_its_file_was_edited_right_after() -> Result<()>
     let paths = [PathBuf::from("src")];
     assert_eq!(files_after((&root, &paths), syncs, sent.clone())?, sent);
     assert!(files_after((&root, &paths), syncs, HashMap::new())?.is_empty());
-    fs::remove_dir_all(root)?;
     Ok(())
 }
 

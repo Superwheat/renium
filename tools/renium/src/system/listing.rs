@@ -876,7 +876,6 @@ mod tests {
         let standing = standing.map(|(at, _)| at).collect::<Vec<_>>();
         let expected = ["src/New.txt", "src/New/In.luau", "src/New"];
         assert_eq!(standing, expected.map(PathBuf::from));
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 

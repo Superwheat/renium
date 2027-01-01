@@ -6877,7 +6877,6 @@ mod publication_tests {
                 if held != (Some(own.to_string()), Some(file.to_string()), 2) {
                     wrong.push(format!("{path} {first} {twice} {own} {file}: {held:?}"));
                 }
-                fs::remove_dir_all(root)?;
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
