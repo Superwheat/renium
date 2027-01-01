@@ -810,17 +810,21 @@ impl Control {
         Some(SyncActivity { control: self })
     }
 
-    /// Waits until nothing is left to sync and nothing went on for the quiet
-    /// period, which begins when it was `asked` at the earliest.
+    /// Waits until the files saved by now are read, nothing is left to sync
+    /// and nothing went on for the quiet period, which begins when it was
+    /// `asked` at the earliest.
     fn wait_settled(&self, asked: Instant, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
+        let mark = self.mark();
         let mut active = self.sync_active.lock_recover();
         loop {
+            let is_read = self.saved.lock_recover().read >= mark;
             let status = self.status.lock_recover();
             let plugin = self.plugin_state.lock_recover();
             let plugin_pending = studio_has_pending_changes(&plugin)
                 && !waits_for_stores(status.left_for_stores, &plugin);
-            let settled = !*active
+            let settled = is_read
+                && !*active
                 && !status.paused
                 && status.pending_paths.is_empty()
                 && !plugin_pending
@@ -906,6 +910,7 @@ impl Control {
             saved.read = mark;
             drop(saved);
             self.saved_settled.notify_all();
+            self.sync_idle.notify_all();
         }
     }
 
@@ -5206,6 +5211,17 @@ mod tests {
             *control.last_activity.lock_recover() = asked;
             assert_eq!((settled(), unsettled().is_none()), (waits, waits), "{left}");
         }
+        let watcher = crate::system::watch::FileWatcher::new(8).unwrap();
+        control.waker.set(watcher.waker()).unwrap();
+        let limit = Duration::from_secs(10);
+        thread::scope(|scope| {
+            let wait = scope.spawn(|| control.wait_settled(asked, limit));
+            let news = watcher.receiver().recv_timeout(limit).unwrap().unwrap();
+            thread::sleep(SETTLE_QUIET_PERIOD * 2);
+            assert!(!wait.is_finished(), "a file just saved may be unread");
+            control.has_read(news.tracker().unwrap());
+            assert!(wait.join().unwrap());
+        });
     }
 
     #[test]
