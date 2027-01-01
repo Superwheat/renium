@@ -41,7 +41,7 @@ use crate::system::contents;
 use crate::system::files::{
     OnDrop, atomic_write_file, is_spelled_otherwise, read_file_if_present, sha256_hex, unless_gone,
 };
-use crate::system::listing::{Kind, ListedOnce, Listing, is_apple_double, is_folder};
+use crate::system::listing::{Kind, ListedOnce, Listing, is_apple_double, is_folder, list_again};
 use crate::system::path_map::PathMap;
 use crate::system::watch::{FileWatcher, Waker, watch_error};
 
@@ -1425,6 +1425,7 @@ impl Manager {
         configuration: PairConfiguration,
         begun: Value,
     ) -> Result<StartResult> {
+        let _listed = ListedOnce::of_request();
         let phase = Instant::now();
         if !configuration.decisions.is_empty() && self.attach(&context)? {
             let key = self.coordinator.pair_key(&context, &bridge)?;
@@ -1515,6 +1516,7 @@ impl Manager {
             }
             drop(sessions);
             control.stop_and_wait();
+            list_again();
             if begun.is_some()
                 && let Some(runtime) = &context.runtime_id
             {
