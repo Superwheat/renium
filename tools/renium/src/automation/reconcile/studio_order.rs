@@ -359,6 +359,7 @@ pub(super) fn studios_order(
     prepared: &HashMap<PathBuf, PreparedEditorSettingsChange>,
 ) -> Result<StudiosOrder> {
     let _span = crate::app::profile::span("order of Studio's stores");
+    refuse_alike(files, studio)?;
     (files.unlike_stores(studio).into_par_iter())
         .filter_map(|(path, [files, studio])| {
             let order = match prepared.get(path) {
@@ -368,6 +369,50 @@ pub(super) fn studios_order(
             Some(order.transpose()?.map(|order| (path.clone(), order)))
         })
         .collect()
+}
+
+/// Refuses `Shop/init.luau` that `studio` lacks beside the script `Shop.luau` that
+/// it has, where nothing else is in the folder. Order alone tells the two, and
+/// Studio would have the new one behind the other, not before it as Rojo builds it.
+fn refuse_alike(files: &ProjectSnapshot, studio: &ProjectSnapshot) -> Result<()> {
+    for path in files.entries.keys() {
+        let named = |path: &Path| Some(path.file_name()?.to_str()?.to_string());
+        let ending = named(path).and_then(|name| Some(name.strip_prefix("init")?.to_string()));
+        let Some((ending, folder)) = ending
+            .filter(|ending| ending.starts_with('.') && super::merge::is_source_path(path))
+            .filter(|_| !studio.entries.contains_key(path))
+            .zip(path.parent())
+        else {
+            continue;
+        };
+        let Some(name) = named(folder) else {
+            continue;
+        };
+        let kind = ending.trim_end_matches(".luau").trim_end_matches(".lua");
+        let beside = ["luau", "lua"].map(|extension| {
+            let file = folder.with_file_name(format!("{name}{kind}.{extension}"));
+            [files, studio]
+                .iter()
+                .all(|side| side.entries.contains_key(&file))
+                .then_some(file)
+        });
+        let Some(beside) = beside.into_iter().flatten().next() else {
+            continue;
+        };
+        let is_in_it = |(other, entry): (&PathBuf, &SnapshotEntry)| {
+            other.starts_with(folder)
+                && *entry != SnapshotEntry::Directory
+                && !named(other).is_some_and(|name| name.starts_with("init."))
+        };
+        if !files.entries.iter().any(is_in_it) {
+            bail!(
+                "{} and {} are alike in Studio, two scripts {name} of one kind with nothing in them, and Studio has only the first yet. Put something into the folder, rename one or delete one; nothing was sent",
+                beside.display(),
+                path.display(),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Whether Studio's copy of a store has same-named siblings in another order
@@ -1708,6 +1753,34 @@ fn restood(store: &SettingsBytecode, stands: &[usize]) -> SettingsBytecode {
         };
     }
     restood
+}
+
+/// Only their order tells two scripts of one name and kind without anything in
+/// them, and Studio puts a new one behind.
+#[test]
+fn a_script_that_studio_cannot_tell_from_the_one_beside_it_is_refused() {
+    let holds = |files: &[&str]| {
+        let mut held = ProjectSnapshot::default();
+        for file in files {
+            let text = SnapshotEntry::file(b"return 1".to_vec());
+            held.entries.insert(PathBuf::from(file), text);
+        }
+        held
+    };
+    let (alone, own, below) = ("src/T.luau", "src/T/init.luau", "src/T/In.luau");
+    for (files, studio, is_refused) in [
+        (&[alone, own][..], &[alone][..], true),
+        (&["src/T.lua", own], &["src/T.lua"], true),
+        (&[alone, own], &[alone, own], false),
+        (&[alone, own], &[own], false),
+        (&[alone, own], &[], false),
+        (&[alone, own, below], &[alone], false),
+        (&[alone, "src/T/init.server.luau"], &[alone], false),
+        (&[own], &[alone], false),
+    ] {
+        let found = refuse_alike(&holds(files), &holds(studio));
+        assert_eq!(found.is_err(), is_refused, "{files:?} {studio:?}");
+    }
 }
 
 #[test]
