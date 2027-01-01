@@ -1,4 +1,4 @@
-local BridgeEditorSync = {}
+local BridgeEditorSync = { _quietValues = require(script.Parent.BridgeQuietValues) }
 
 local BridgeCandidateMatch = require(script.Parent.BridgeCandidateMatch)
 local BridgeConnection = require(script.Parent.BridgeConnection)
@@ -1736,6 +1736,18 @@ local function decodePropertyValue(
 	serviceName: string
 ): (boolean, any)
 	if type(rawValue) == "table" and rawValue._type == nil then
+		local descriptor = RbxDomModule.findCanonicalPropertyDescriptor(instance.ClassName, propertyName)
+		if descriptor ~= nil and descriptor.dataType == "Attributes" then
+			local values = {}
+			for name, value in rawValue do
+				local ok, decoded = decodeValue(value, nil, ctx, serviceName)
+				if not ok then
+					return false, decoded
+				end
+				values[name] = decoded
+			end
+			return true, values
+		end
 		local okCurrent, current = pcall(function()
 			return (instance :: any)[propertyName]
 		end)
@@ -1744,7 +1756,11 @@ local function decodePropertyValue(
 			rawValue._type = "NumberRange"
 		end
 	end
-	return decodeValue(rawValue, enumHintForProperty(instance, propertyName), ctx, serviceName)
+	local ok, value = decodeValue(rawValue, enumHintForProperty(instance, propertyName), ctx, serviceName)
+	if ok and type(value) == "string" and BridgeEditorSync._quietValues.isPacked(instance, propertyName) then
+		return pcall(BridgeEditorSync._quietValues.unpack, instance, propertyName, value)
+	end
+	return ok, value
 end
 
 local valuesEqual = BridgeValueEquality.valuesEqual
@@ -1873,6 +1889,9 @@ local function readProperty(instance: Instance, propertyName: string): (boolean,
 	local isMaterialOverride, materialOverride = BridgeMaterialService.readOverride(instance, propertyName)
 	if isMaterialOverride then
 		return true, materialOverride
+	end
+	if BridgeEditorSync._quietValues.isPacked(instance, propertyName) then
+		return pcall(BridgeEditorSync._quietValues.get, instance, propertyName)
 	end
 	local okCall, okRead, value = pcall(RbxDomModule.readProperty, instance, propertyName)
 	if okCall and okRead then
@@ -2236,6 +2255,9 @@ local function writeProperty(instance: Instance, propertyName: string, value: an
 		return true, nil
 	elseif materialOverrideError ~= nil then
 		return false, materialOverrideError
+	end
+	if BridgeEditorSync._quietValues.isPacked(instance, propertyName) then
+		return pcall(BridgeEditorSync._quietValues.set, instance, propertyName, value)
 	end
 	local okCall, okDomWrite = pcall(RbxDomModule.writeProperty, instance, propertyName, value)
 	if okCall and okDomWrite then

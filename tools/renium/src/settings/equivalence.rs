@@ -10450,6 +10450,26 @@ pub(crate) fn plugin_accesses_property_natively(
             || crate::rbx::decode::rbx_reflection_class_is_a(database, class_name, "AudioListener"))
 }
 
+/// Values that the plugin sets through functions of the class, as the keys of a
+/// curve, and reads back there. They are saved in a form of Studio's own, and no
+/// plugin's capture has them.
+pub(crate) fn plugin_unpacks_property(class_name: &str, name: &str) -> bool {
+    matches!(
+        (class_name, name),
+        (
+            "FloatCurve" | "MarkerCurve" | "RotationCurve" | "ValueCurve",
+            "ValuesAndTimes"
+        ) | ("HapticEffect", "WaveformData")
+            | (
+                "HumanoidDescription",
+                "EmotesDataInternal" | "EquippedEmotesDataInternal"
+            )
+            | ("Path2D", "PropertiesSerialize")
+            | ("StyleQuery", "ConditionsSerialize")
+            | ("StyleRule", "PropertyTransitionsSerialize")
+    )
+}
+
 pub(crate) fn reconciliation_property_is_unreadable(
     database: &rbx_reflection::ReflectionDatabase<'_>,
     class_name: &str,

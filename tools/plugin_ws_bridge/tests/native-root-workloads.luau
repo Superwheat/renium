@@ -868,6 +868,7 @@ local commit = extract("local function commitTransactionUnsafe(", "function api.
 	setTrackedOperationPhase = function(_, phase) commitPhase = phase end,
 	TransactionState = {
 		drainJournal = function() return {} end,
+		fastenLeft = function() end,
 		finishJournal = function() return {} end,
 		replayJournal = function() end,
 	},

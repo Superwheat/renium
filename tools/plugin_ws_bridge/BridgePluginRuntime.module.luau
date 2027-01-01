@@ -496,6 +496,7 @@ function BridgePluginRuntime.start(context)
 		return epoch
 	end
 	Config.collisionGroups = CollisionGroupsModule
+	Config.quietValues = requireChildModule("BridgeQuietValues")
 	Config.terrainProof = requireChildModule("BridgeTerrainProof").create(ConnectionModule.profileStep)
 	Config.studioChanges = forEditing("BridgeStudioChanges", Config, ALLOWED_SERVICES)
 	pause()
@@ -4816,6 +4817,7 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.setEditorPushReviewDecision = ui.setEditorPushReviewDecision
 
 	Config.bridgeMethodHandlers.beginEditorBinaryExport = function(p)
+		Config.studioChanges.quiet.look()
 		return editorSync.beginBinaryExport(p)
 	end
 	Config.bridgeMethodHandlers.awaitEditorBinaryExport = editorSync.awaitBinaryExport
