@@ -11771,6 +11771,38 @@ mod tests {
     }
 
     #[test]
+    fn a_script_is_as_disabled_as_it_is_not_enabled() {
+        let script = |class: &str, name: &str, value: bool| {
+            let mut script =
+                SettingsBytecodeInstance::new("main".into(), "Main".into(), class.into(), None);
+            script.properties.insert(name.into(), json!(value));
+            let mut scripts = [script];
+            canonicalize_instances(&mut scripts).unwrap();
+            scripts[0].properties.clone()
+        };
+        for class in ["Script", "LocalScript"] {
+            for disabled in [false, true] {
+                let files = script(class, "Disabled", disabled);
+                assert_eq!(files, script(class, "Enabled", !disabled));
+                assert_eq!(files["Enabled"], json!(!disabled));
+            }
+        }
+    }
+
+    #[test]
+    fn a_property_unknown_yet_counts_only_where_both_sides_have_it() {
+        let database = rbx_reflection_database::get().ok();
+        let counts = |left, right| {
+            let value = json!(1);
+            reconciliation_property_compares(database, "Part", "NewHere", &value, left, right)
+        };
+        assert_eq!(
+            [counts(true, false), counts(false, true), counts(true, true)],
+            [false, false, true]
+        );
+    }
+
+    #[test]
     fn legacy_migrated_properties_canonicalize_to_their_replacements() {
         let corner = |properties: Map<String, Value>| SettingsBytecode {
             version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
