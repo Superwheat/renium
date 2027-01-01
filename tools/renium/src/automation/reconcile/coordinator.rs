@@ -179,13 +179,16 @@ impl HeldAtStart {
     }
 }
 
+/// A store that took edits, and what Studio has there.
+type StoreBeside = (PathBuf, [SnapshotEntry; 2]);
+
 /// What Studio has at `paths` once it took the edits that made `now` of `was`,
 /// with what it has `there`, where all of them are stores of the same instances
 /// and the edits gave these other values alone.
 fn values_beside(
     paths: &HashSet<PathBuf>,
     sides: [&ProjectSnapshot; 3],
-) -> Result<Option<Vec<(PathBuf, [SnapshotEntry; 2])>>> {
+) -> Result<Option<Vec<StoreBeside>>> {
     let beside = |path: &PathBuf| {
         let stores = sides.map(|side| match side.entries.get(path) {
             Some(SnapshotEntry::File(bytes)) if is_store_path(path) => Some(bytes),
