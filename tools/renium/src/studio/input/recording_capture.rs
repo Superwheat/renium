@@ -12,11 +12,11 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GW_HWNDPREV, GetAncestor, GetClientRect, GetParent, GetPropW, GetWindow,
-    GetWindowThreadProcessId, IsWindowVisible,
+    GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
 };
 
 use super::ThreadDpiAwareness;
-use super::view::{Pixels, Place};
+use super::view::{Frame, Pixels, Place};
 
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -280,17 +280,19 @@ pub(super) fn scale(window: HWND) -> f64 {
 /// knows. Wine asks its server about every window around a view, which
 /// takes longer than a frame of a recording, but only once about the
 /// region the view draws in, which leaves out what lies over it.
-pub(crate) fn on_desktop(pid: u32, view: i64) -> Result<Option<Place>> {
+pub(crate) fn on_desktop(pid: u32, view: i64) -> Result<Option<(Place, Frame)>> {
     let _dpi = ThreadDpiAwareness::per_monitor_v2();
     let target = view as isize as HWND;
     let mut owner = 0;
     let mut region: RECT = unsafe { std::mem::zeroed() };
+    let mut framed: RECT = unsafe { std::mem::zeroed() };
     let (root, kind, known_as) = unsafe {
         GetWindowThreadProcessId(target, &mut owner);
         let dc = GetDCEx(target, null_mut(), DCX_CACHE | DCX_CLIPSIBLINGS);
         let kind = GetClipBox(dc, &mut region);
         ReleaseDC(target, dc);
         let root = GetAncestor(target, GA_ROOT);
+        GetWindowRect(root, &mut framed);
         let known_as = windows_sys::core::w!("__wine_x11_whole_window");
         (root, kind, GetPropW(root, known_as))
     };
@@ -298,17 +300,21 @@ pub(crate) fn on_desktop(pid: u32, view: i64) -> Result<Option<Place>> {
         return Ok(None);
     }
     let place = screen_client_rect(target).zip(screen_client_rect(root));
-    Ok(place.map(|((left, top, right, bottom), (x, y, ..))| Place {
-        view,
-        window: known_as as i64,
-        size: (right - left, bottom - top),
-        scale: scale(target),
-        shown: (
-            left - x + region.left,
-            top - y + region.top,
-            region.right - region.left,
-            region.bottom - region.top,
-        ),
+    Ok(place.map(|((left, top, right, bottom), (x, y, ..))| {
+        let place = Place {
+            view,
+            window: known_as as i64,
+            size: (right - left, bottom - top),
+            scale: scale(target),
+            shown: (
+                left - x + region.left,
+                top - y + region.top,
+                region.right - region.left,
+                region.bottom - region.top,
+            ),
+        };
+        let size = (framed.right - framed.left, framed.bottom - framed.top);
+        (place, [(x - framed.left, y - framed.top), size])
     }))
 }
 
