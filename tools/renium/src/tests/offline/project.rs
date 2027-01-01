@@ -828,6 +828,129 @@ return table.concat(told, "; ")
     assert_eq!(returned_by("unit-shapes", script), told.join("; "));
 }
 
+/// A copy of a game's files, as a tool puts one somewhere: no project file.
+#[test]
+fn test_scripts_run_in_a_folder_of_files_and_tell_why_they_ended() {
+    let fx = empty_folder("unit-tests-folder");
+    write_files(
+        &fx,
+        &[
+            (
+                "src/ReplicatedStorage/Bank.luau",
+                "return { coins = function() return 5 end }\n",
+            ),
+            (
+                "src/ReplicatedStorage/Shop.luau",
+                "local Bank = require(script.Parent.Bank)\nreturn { left = function() return Bank.coins() - 1 end }\n",
+            ),
+            (
+                "checks/Faked.luau",
+                "local Storage = game:GetService(\"ReplicatedStorage\")\nfake(Storage.Bank, { coins = function() return 90 end })\nreturn require(Storage.Shop).left()\n",
+            ),
+            (
+                "checks/Real.luau",
+                "return game.Players.ClassName, Shop.left()\n",
+            ),
+            (
+                "checks/Members.client.luau",
+                r#"local holder, bone = Instance.new("Part", workspace), Instance.new("Bone")
+holder.Position = Vector3.new(0, 10, 0)
+bone.CFrame, bone.Transform, bone.Parent = CFrame.new(1, 0, 0), CFrame.Angles(0, math.pi, 0), holder
+local tip = Instance.new("Bone", bone)
+tip.CFrame, tip.Transform = CFrame.new(1, 0, 0), CFrame.new(0, 2, 0)
+assert(tip.TransformedWorldCFrame.Position:FuzzyEq(Vector3.new(0, 12, 0), 0.001))
+assert(tip.WorldPosition:FuzzyEq(Vector3.new(2, 10, 0), 0.001))
+local Stats = game:GetService("Stats")
+assert(Stats.SceneTriangleCount + Stats.ShadowsDrawcallCount + Stats.FrameTime == 0)
+assert(Stats.InstanceCount == #game:GetDescendants() + 1)
+local Materials = game:GetService("MaterialService")
+Materials:SetBaseMaterialOverride(Enum.Material.Grass, "Lawn")
+assert(Materials:GetBaseMaterialOverride(Enum.Material.Grass) == "Lawn")
+assert(game:GetService("ContentProvider"):GetAssetFetchStatus("rbxassetid://1") == Enum.AssetFetchStatus.None)
+local map = Content.fromUri("rbxassetid://1")
+local look = game:GetService("AssetService"):CreateSurfaceAppearanceAsync({ ColorMap = map })
+assert(look.ColorMapContent == map)
+local model = Instance.new("Model", workspace)
+model:AddPersistentPlayer(me)
+assert(model:GetPersistentPlayers()[1] == me)
+me.Character = nil
+assert(root() == nil and hum(me) == nil)
+local function frames()
+    local count, since = 0, time()
+    while time() - since < 0.999 do
+        assert(math.abs(game:GetService("RunService").PreRender:Wait() * 120 - 1) < 0.001)
+        count += 1
+    end
+    return count
+end
+fps(120)
+return frames()
+"#,
+            ),
+            (
+                "checks/Waits.luau",
+                "local lamp = Instance.new(\"Part\")\nwhile not lamp:GetAttribute(\"On\") do\n\tgame:GetService(\"RunService\").Heartbeat:Wait()\nend\n",
+            ),
+            (
+                "checks/Never.luau",
+                "local lamp = Instance.new(\"Part\")\n\nlamp.Touched:Wait()\n",
+            ),
+            (
+                "checks/Long.luau",
+                r#"local function turn()
+    while true do end
+end
+return function()
+    it("is quick", function() print("quick") end)
+    it("goes on", function()
+        pcall(turn)
+    end)
+    it("comes after", print)
+end
+"#,
+            ),
+        ],
+    );
+    let _named = crate::app::context::name_root_for_thread(fx.root.clone());
+    let run = |files: &[&str]| fx.text(&[&["test", "--offline"], files].concat());
+    // What one test stands in for is there again in the next one.
+    let values = run(&["checks/Faked.luau", "checks/Real.luau"]).ok();
+    let returned = values["returned"].to_string();
+    assert!(
+        returned.contains("89") && returned.contains(r#"Players\", 4"#),
+        "{values}"
+    );
+    let members = run(&["checks/Members.client.luau"]).ok();
+    assert_eq!(members["returned"], "120", "{members}");
+    let note = members["notes"].to_string();
+    assert!(note.contains("Nothing is drawn offline"), "{members}");
+    let failure = |file: &str| run(&[file]).value["failures"][0].to_string();
+    for (file, told) in [
+        (
+            "checks/Waits.luau",
+            "checks/Waits.luau:3 still waits after 1 h of the test's time, in which every frame came",
+        ),
+        (
+            "checks/Never.luau",
+            "checks/Never.luau:3 waits for something that never happens offline",
+        ),
+    ] {
+        let failure = failure(file);
+        assert!(failure.contains(told), "{failure}");
+    }
+    let long = run(&["checks/Long.luau"]).value;
+    assert_eq!(
+        [&long["passed"], &long["failed"]],
+        [&json!(1), &json!(1)],
+        "{long}"
+    );
+    assert_eq!(long["printed"], json!(["quick"]));
+    let told = "checks/Long.luau > goes on: the tests ran for 6 s and were at checks/Long.luau:2, called from checks/Long.luau:7; no test after it ran";
+    assert_eq!(long["failures"], json!([told]));
+    assert!(!fx.root.join("renium.project.jsonc").exists());
+    assert!(run(&["checks/None.luau"]).error.is_some());
+}
+
 #[test]
 fn offline_tests_run_with_the_scripts_tried() {
     let root = temp_dir("offline-with");
@@ -1201,9 +1324,14 @@ fn import_rojo_and_init_convert_the_stock_rojo_place_project() {
         })
     );
     assert_eq!(converted["tree"]["Lighting"].get("$className"), None);
+    let scripts = &converted["tree"]["StarterPlayer"]["StarterPlayerScripts"];
+    assert_eq!(scripts["$className"], "StarterPlayerScripts", "{scripts}");
     let created = fx.text(&["init", &fx.path("")]);
     assert_eq!(created.error, None);
     let files = "created AGENTS.md, RENIUM.md, CLAUDE.md, renium.project.jsonc, .renium/.gitignore, RENIUM/\nGoes by default.project.json, which Rojo reads too: change the tree there";
+    // The project file names no class for the folder that players' scripts run from.
+    let scripts = built_instance(&fx, "StarterPlayerScripts", "Name");
+    assert_eq!(scripts["className"], "StarterPlayerScripts");
     assert!(created.stdout.contains(files), "{}", created.stdout);
     assert_eq!(
         built_instance(&fx, "Baseplate", "Anchored,CFrame,Size")["props"],
@@ -2295,6 +2423,7 @@ fn a_pull_into_a_folder_further_up_writes_nowhere_else() {
         "games/places/lobby",
         &["default.project.json", "src", "instances", ".renium"],
     );
+    crate::system::files::wait_for_discards();
     let left = walkdir::WalkDir::new(fx.path("games/places/lobby/.renium"));
     for entry in left {
         let entry = entry.unwrap();

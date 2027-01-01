@@ -186,6 +186,9 @@ fn send_on_stream_with_timeout(
             if let Some(text) = response.notice_text() {
                 crate::daemon::say_last(text);
             }
+            if response.is_failing() {
+                crate::daemon::fail_last();
+            }
             continue;
         }
         if response.is_notice() {

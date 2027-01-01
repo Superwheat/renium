@@ -374,6 +374,7 @@ local STARTS = {
 	ProximityPrompt = "CollisionGroup=Default",
 	Smoke = "LocalTransparencyModifier=0",
 	Sparkles = "LocalTransparencyModifier=0",
+	Stats = "MemoryTrackingEnabled=true DataReceiveKbps=0 DataSendKbps=0 HeartbeatTime=0 HeartbeatTimeMs=0 PhysicsReceiveKbps=0 PhysicsSendKbps=0 PhysicsStepTime=0 PhysicsStepTimeMs=0",
 	TeleportOptions = "ForcePublicServer=false",
 	TextBox = "CursorPosition=1 SelectionStart=-1",
 	TextChatMessageProperties = "PrefixText= Text= Translation=",
@@ -524,7 +525,9 @@ function instanceMeta.__index(node, key)
 		end
 	end
 	local child = childNamed(node, key)
-	if child == nil then
+	if child == nil and node == game and host.service(key) then
+		return game:GetService(key)
+	elseif child == nil then
 		error(`{key} is not a valid member of {state.class.name} "{pathOf(node)}"`, 2)
 	end
 	return child
@@ -1629,6 +1632,15 @@ end
 function AttachmentSet.WorldCFrame(node, value)
 	put(node, "CFrame", frameAbove(node):ToObjectSpace(value))
 end
+local BoneGet = of(getters, "Bone")
+function BoneGet.TransformedCFrame(node)
+	return get(node, "CFrame") * get(node, "Transform")
+end
+function BoneGet.TransformedWorldCFrame(node)
+	local parent = parentOf(node[HELD])
+	local above = if parent and isA(parent, "Bone") then BoneGet.TransformedWorldCFrame(parent) else frameAbove(node)
+	return above * BoneGet.TransformedCFrame(node)
+end
 function AttachmentGet.WorldPosition(node)
 	return AttachmentGet.WorldCFrame(node).Position
 end
@@ -1762,6 +1774,21 @@ end
 function Model.SetPrimaryPartCFrame(node, target)
 	local primary = get(node, "PrimaryPart") or error("Model:SetPrimaryPartCFrame() failed because no PrimaryPart has been set, or the PrimaryPart no longer exists.", 2)
 	Pivot.PivotTo(node, target * get(primary, "PivotOffset"))
+end
+function Model.GetPersistentPlayers(node)
+	return table.clone(node[HELD].persistent or {})
+end
+function Model.AddPersistentPlayer(node, player)
+	local players = Model.GetPersistentPlayers(node)
+	if not table.find(players, player) then
+		table.insert(players, player)
+	end
+	node[HELD].persistent = players
+end
+function Model.RemovePersistentPlayer(node, player)
+	local players = Model.GetPersistentPlayers(node)
+	table.remove(players, table.find(players, player) or 0)
+	node[HELD].persistent = players
 end
 function Model.TranslateBy(node, by)
 	Pivot.PivotTo(node, pivotOf(node) + by)

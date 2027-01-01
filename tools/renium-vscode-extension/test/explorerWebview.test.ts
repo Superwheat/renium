@@ -216,6 +216,38 @@ test("A large search loads ahead of a fast scroll, and nothing that is there alr
   assert.equal(context.flatRows.length, 40, "rows that load hold their place");
 });
 
+test("An ended search shows the tree again, also when its matches still arrive", () => {
+  const posted: Record<string, unknown>[] = [];
+  const handlers = new Map<string, (event: unknown) => void>();
+  const painted: string[] = [];
+  const nothing = () => undefined;
+  const context = functionsOf(["decodeRow", "rememberRows", "resetRowCache", "pruneRowCache", "cachedWindow", "firstMissingRow", "renderFlatRows"], {
+    vscode: { postMessage: (message: Record<string, unknown>) => { posted.push(message); } },
+    window: { addEventListener: (_type: string, run: (event: unknown) => void) => { handlers.set("message", run); } },
+    search: { value: "", addEventListener: (type: string, run: (event: unknown) => void) => { handlers.set(type, run); } },
+    document: { activeElement: null }, tree: { scrollTop: 400 }, nodes: {}, loadingIds: {}, rowCache: {}, rowCacheCount: 0, flatRows: [],
+    filter: "door", searchRevision: 4, searchLoading: true, searchInitialLoading: true, searchRequested: true, searchRevealId: "door",
+    prefetchTimer: null, searchDebounce: null, selectTimer: 0, selectionRevision: 0, selectedId: null, lastRequestedCount: 0,
+    rowCacheSnapshotVersion: null, rowCacheViewVersion: null, ROW_HEIGHT: 22, ROW_SERVICE: 1, ROW_HAS_CHILDREN: 2,
+    visibleStart: () => 0, visibleCount: () => 2, rowHtml: (row: Row) => `<${row.id}>`, paintRows: (text: string) => { painted.push(text); },
+    hideSearchSuggestions: nothing, updateSearchMeta: nothing, clearTimeout: nothing, save: nothing, syncSelectionToHost: nothing,
+    captureScrollAnchor: () => null, requestRows: nothing, schedulePrefetch: nothing, render: () => vm.runInContext("renderFlatRows()", context),
+  });
+  for (const begin of ["window.addEventListener('message'", "search.addEventListener('input'"]) {
+    vm.runInContext(listeners.find(listener => listener.startsWith(begin))!, context);
+  }
+  const rows = (mode: string, ids: string[]) => handlers.get("message")!({ data: {
+    type: "rowsWindow", mode, start: 0, totalRows: ids.length, rows: ids.map(id => ({ id })), ...mode === "search" ? { revision: 4 } : {},
+  } });
+  handlers.get("input")!({});
+  assert.deepEqual(posted.map(({ type, mode, revealId }) => [type, mode, revealId]), [["clearSearch", "normal", "door"]]);
+  rows("search", ["door"]);
+  assert.match(painted.at(-1)!, /Loading/, "matches of the search that ended are no tree");
+  rows("normal", ["Workspace", "Lighting"]);
+  assert.equal(painted.at(-1), "<Workspace><Lighting>");
+  assert.deepEqual([context.searchLoading, context.searchInitialLoading, context.searchMatchCount], [false, false, 0]);
+});
+
 test("The filters are suggested when a search starts, and once", () => {
   const shown = new Set<string>();
   const context = functionsOf(["canShowSearchSuggestions", "showSearchSuggestionsOnce", "hideSearchSuggestions"], {

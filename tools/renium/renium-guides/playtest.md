@@ -66,6 +66,7 @@ rbx play -x
 - `--server`, `--client`, `--read`, `--console` and `--shot` are not repeated.
 - `play -x` returns when `BindToClose` and the saves have finished, with the errors they raised, and `play -s` can follow at once.
 - A reply holds the errors you have not been told yet, and `earlierErrors` names the most frequent of the others with how often they came. `rbx co -e` lists all of them while Play runs.
+- A script that filters replies loses these errors. Have it start with `rbx play -s --fail-on-errors`: once the game's scripts raise an error, the start and every later command in this session still answer but exit with 1, so nothing measured in a broken version passes. Roblox's own errors and those of your chunks do not count.
 
 ## Try other scripts in one test
 
@@ -85,6 +86,8 @@ rbx test --with ../old --random 7 --server 'return shared.score'
 - To compare old and new give both the same `--random`, and one of them `--with`.
 - With one player it is an ordinary Play in the open Studio, whose player has the saves of your account. `--saves copy` keeps what the scripts tried write out of them. `-p 2` and `-p 1 --mode play` start servers of their own as ever. An older Studio without a window does so with one player too, who is then Player1 without your saves.
 - `play -r` starts the project's scripts, also after a trial; give `--with` and `--random` again to keep them.
+- Whoever works in a trial that another agent started is told so, and by which command, until it ends.
+- `rbx ck -- rbx play -s --with ../try`, or `rbx ck -- bash turn.sh` for a whole script, tells before the start whether the folder fits the project.
 
 ## Several players, late joins and leaving
 
@@ -182,6 +185,10 @@ Most game code is tried this way in a second, also while Studio is busy: `return
 - A test is the server's. Name it `Camera.client.spec.luau`, or keep it below StarterPlayer or StarterGui, and it is a client's: with `LocalPlayer`, `PlayerGui` and `RenderStepped`. Remotes reach whoever listens in the test, on both sides.
 - `fire(signal, ...)` sets off any event: `fire(part.Touched, root())`, `fire(remote.OnServerEvent, me, "buy")`, `fire(UserInputService.InputBegan, { KeyCode = Enum.KeyCode.E }, false)`.
 - `fake(instance, { Member = value })` stands in for what only a running game or Roblox has: `fake(MarketplaceService, { UserOwnsGamePassAsync = function() return true end })`. Without it such a member fails and says so. Physics, pathfinding, animations and the layout of UI are tested in Play.
+- `fake(module, value)` does it for a ModuleScript: whoever requires it after that gets `value`, until the next test file.
+- Every frame event comes 60 times a second of the test's time; `fps(120)` changes that from there on. A wait of the script itself that never ends is told with its line: mostly it looks at another instance of that name, or for a value nobody sets.
+- A folder with the files of a project is enough, without `renium.project.jsonc`: a copy to try things in.
+- A run ends when it has worked for 120 s, not counting what other programs take, and the answer has what came until then and the line it was at.
 - `model("map.rbxm")` gives the instances of a model file, to put into `workspace`. `rbx mep Workspace.Map -o map.rbxm --server` writes one out of the test that runs, with what scripts built there.
 - Scripts of the game do not run by themselves: require the module you test.
 - Waits take no time, and the clock moves only with them, `os.clock` too. `took(function() Path.find(a, b) end)` measures code by the real one: it runs it often enough, prints the milliseconds with their noise and returns them. `took({ old = function() ... end, new = function() ... end })` lets several take turns for a second and says how many times as long the slower ones take. That decides between two ways to write something; what it takes of a frame is measured in Play ([live Luau](runtime.md)). As in Roblox, only scripts with `--!native` run as machine code there. A run without `took` makes machine code of all that takes long, so that it ends sooner.

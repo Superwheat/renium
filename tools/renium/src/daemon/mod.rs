@@ -531,15 +531,30 @@ pub(crate) fn hears(hears: bool) -> impl Drop {
 }
 
 pub(crate) fn say_last(text: &str) {
-    LAST_WORDS.lock_recover().push(text.to_string());
+    let mut words = LAST_WORDS.lock_recover();
+    if !words.iter().any(|known| known == text) {
+        words.push(text.to_string());
+    }
 }
 
-/// Tells what `say_last` kept, once the command has printed its answer.
-pub(crate) fn tell_last() {
+/// Has the command fail once it has printed its answer.
+pub(crate) fn fail_last() {
+    FAILS.store(true, Ordering::Relaxed);
+}
+
+static FAILS: AtomicBool = AtomicBool::new(false);
+
+/// Tells what `say_last` kept, once the command has printed its answer, and
+/// fails where `fail_last` asked for it.
+pub(crate) fn tell_last() -> Result<()> {
     let words = std::mem::take(&mut *LAST_WORDS.lock_recover());
     if !words.is_empty() {
         let _ = io::stdout().flush();
         eprintln!("{}", words.join("\n"));
+    }
+    match FAILS.swap(false, Ordering::Relaxed) {
+        true => Err(crate::app::output::ReportedFailure.into()),
+        false => Ok(()),
     }
 }
 
@@ -747,6 +762,11 @@ pub(crate) fn emit_request_notice(text: &str) {
 /// Sends a notice that the caller tells after the answer.
 pub(crate) fn emit_last_notice(text: &str) {
     send_notice(|id| automation::Response::last_notice(id, text));
+}
+
+/// Has the caller's command fail after its answer, and tells it why.
+pub(crate) fn emit_failure(text: &str) {
+    send_notice(|id| automation::Response::failing(id, text));
 }
 
 fn send_notice(notice: impl FnOnce(u64) -> automation::Response) {

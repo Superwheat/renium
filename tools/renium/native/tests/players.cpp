@@ -235,9 +235,14 @@ static int plays(const Arguments& server)
     for (int number = 0; number < kPlayers; ++number)
     {
         const auto left = players;
-        const auto player = run({"-task", "StartClient", "-token", value(server, "-token"), "-port", port, "-rbxTransportPort", transport,
-            "-emulator", "{\"a b\":" + value(server, "-emulated") + "}", "-parentPid", std::to_string(self()), kSession, "server",
-            kInstance, "StudioPlayer_" + std::to_string(number)});
+        Arguments launched{"-task", "StartClient", "-token", value(server, "-token")};
+        if (std::find(server.begin(), server.end(), kOfScript) != server.end())
+            launched.push_back(kOfScript);
+        for (const auto& argument : Arguments{"-port", port, "-rbxTransportPort", transport,
+                 "-emulator", "{\"a b\":" + value(server, "-emulated") + "}", "-parentPid", std::to_string(self()), kSession, "server",
+                 kInstance, "StudioPlayer_" + std::to_string(number)})
+            launched.push_back(argument);
+        const auto player = run(launched);
         if (!runs(player))
             return kFailed;
         early += std::any_of(left.begin(), left.end(), [&](const Player& started) {
@@ -325,6 +330,10 @@ static const Case cases[] = {
     {"the next of that Studio", {"-token", "19", "-emulated", "23", "-place", "old"}, true, 2},
     {"and one more of it", {"-token", "20", "-emulated", "23", "-place", "old"}, true, 2},
     {"another emulated player of it", {"-token", "21", "-emulated", "24", "-place", "old"}, true, 0},
+    {"the first after that", {"-token", "22", "-emulated", "24", "-number", "12"}, true, 0},
+    {"a test that a script started", {"-token", "23", "-emulated", "24", "-number", "12", kOfScript}, true, 2},
+    {"another one of a script", {"-token", "24", "-emulated", "24", "-number", "12", kOfScript}, true, 4},
+    {"a test that no script started", {"-token", "25", "-emulated", "24", "-number", "12"}, true, 4},
 };
 
 int main(int count, char** texts)

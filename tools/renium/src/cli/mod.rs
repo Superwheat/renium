@@ -2776,6 +2776,12 @@ pub(super) struct StartStopPlayArgs {
     #[arg(help = BLOCK_HTTP_HELP, long)]
     pub(super) block_http: bool,
     #[arg(
+        help = "Once the game's scripts raise an error, end this start and every later command in the session with exit code 1. They still answer. For scripts that do not read the errors; a restart keeps it, --plain drops it",
+        long,
+        conflicts_with_all = ["stop", "add_players", "leave", "kill_orphans"]
+    )]
+    pub(super) fail_on_errors: bool,
+    #[arg(
         help = NET_HELP,
         long,
         value_name = "PRESET",
@@ -3165,6 +3171,7 @@ impl TestPlayArgs {
             random: self.random,
             trial: None,
             block_http: self.block_http,
+            fail_on_errors: false,
             net: self.net,
             until: self.until,
             client_until: self.client_until,
