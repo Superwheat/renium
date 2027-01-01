@@ -169,6 +169,9 @@ fn markdown_to_roblox_rich_text(markdown: &str) -> String {
     }
 
     fn block_break(output: &mut String, lines: usize) {
+        if output.is_empty() {
+            return;
+        }
         let existing = output
             .chars()
             .rev()
@@ -198,8 +201,11 @@ fn markdown_to_roblox_rich_text(markdown: &str) -> String {
     let mut output = String::new();
     let mut links = Vec::new();
     let mut lists = Vec::<Option<u64>>::new();
+    // Where the mark of a quote or an item ends, whose text goes on behind it.
+    let mut marked = None;
     for event in Parser::new_ext(markdown, options) {
         match event {
+            Event::Start(Tag::Paragraph) if marked == Some(output.len()) => {}
             Event::End(TagEnd::Paragraph | TagEnd::BlockQuote(_)) => {
                 block_break(&mut output, 2);
             }
@@ -235,6 +241,7 @@ fn markdown_to_roblox_rich_text(markdown: &str) -> String {
             Event::Start(Tag::BlockQuote(_)) => {
                 block_break(&mut output, 1);
                 output.push_str("&gt; ");
+                marked = Some(output.len());
             }
             Event::Start(Tag::List(start)) => {
                 block_break(&mut output, 1);
@@ -255,6 +262,7 @@ fn markdown_to_roblox_rich_text(markdown: &str) -> String {
                 } else {
                     output.push_str("• ");
                 }
+                marked = Some(output.len());
             }
             Event::Start(Tag::Paragraph | Tag::Table(_) | Tag::TableHead | Tag::TableRow)
             | Event::End(TagEnd::Item | TagEnd::Table | TagEnd::TableHead | TagEnd::TableRow) => {
@@ -732,6 +740,56 @@ mod luau_writer_tests {
             ),
             "return {\n\tzeta = 1,\n\talpha = {1, 2},\n\tt = {\n\t\tb = \"yes\",\n\t\ta = nil,\n\t},\n\
              \t[2] = \"two\",\n\t[true] = \"x\",\n}"
+        );
+    }
+
+    #[test]
+    fn markdown_becomes_the_rich_text_a_label_shows() {
+        for (markdown, rich) in [
+            (
+                "# A & B\n\nOne\n",
+                "<font size=\"28\"><b>A &amp; B</b></font>\n\nOne",
+            ),
+            (
+                "*a* **b** ~~c~~ `x<y`\nnext [at](https://a.b)",
+                "<i>a</i> <b>b</b> <s>c</s> <font face=\"RobotoMono\">x&lt;y</font>\nnext at (https://a.b)",
+            ),
+            ("3. one\n4. two\n   - in\n", "3. one\n4. two\n  • in"),
+            ("- [x] done\n- [ ] open\n", "• ☑ done\n• ☐ open"),
+            ("- one\n\n- two\n", "• one\n\n• two"),
+            ("> said\n\nafter", "&gt; said\n\nafter"),
+            (
+                "```lua\nprint(1)\n```\n",
+                "<font face=\"RobotoMono\">[lua]\nprint(1)\n</font>",
+            ),
+            ("| H | I |\n|---|---|\n| a | b |\n", "H | I\na | b"),
+            (
+                "a\n\n---\n\n<i>b</i>",
+                "a\n\n────────\n\n&lt;i&gt;b&lt;/i&gt;",
+            ),
+        ] {
+            assert_eq!(markdown_to_roblox_rich_text(markdown), rich, "{markdown}");
+        }
+    }
+
+    #[test]
+    fn a_table_of_an_adapter_becomes_a_row_per_line() {
+        let file = crate::tests::support::temp_dir("csv-text").join("t.csv");
+        let render = |text: &str| {
+            fs::write(&file, text).unwrap();
+            render_adapter(&file, AdapterFormat::Csv)
+                .map(|bytes| String::from_utf8(bytes).unwrap())
+                .map_err(|error| format!("{error:#}"))
+        };
+        assert_eq!(
+            render("id,say\n1,\"a, \"\"b\"\"\"\n").unwrap(),
+            "return {{\n\tid = \"1\",\n\tsay = \"a, \\\"b\\\"\",\n}}"
+        );
+        assert_eq!(render("").unwrap(), "return {}");
+        let refused = render("a,b\n1\n").unwrap_err();
+        assert!(
+            refused.contains("CSV row 2 has 1 columns; expected 2"),
+            "{refused}"
         );
     }
 }

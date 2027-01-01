@@ -44,6 +44,9 @@ pub(crate) struct Unkept {
     /// Whether Studio held its own value when it was last compared.
     #[serde(default)]
     differs: bool,
+    /// Whether the files had another value to send by then.
+    #[serde(default)]
+    edited: bool,
     /// Whether a file beside the stores gives it, so that no store tells of it.
     #[serde(default)]
     pub(crate) described: bool,
@@ -101,6 +104,7 @@ impl Unkept {
             studio: None,
             reason: String::new(),
             differs: true,
+            edited: false,
             described: false,
         };
         unkept.files = unkept.held(wanted);
@@ -204,6 +208,11 @@ impl Unkept {
         Some(self.held(&document.instances[row]))
     }
 
+    /// Whether an answer tells of it: an edit of the files is sent first.
+    fn is_named(&self) -> bool {
+        self.differs && !self.edited
+    }
+
     fn is_stored_in(&self, target: &[String]) -> bool {
         !self.described && self.path_segments.starts_with(target)
     }
@@ -280,7 +289,7 @@ impl Known {
         }
         let files = decoded_settings_document(Some(&SnapshotEntry::file(files)))?;
         let mut studio = decoded_settings_document(Some(&SnapshotEntry::file(studio)))?;
-        let given = self.give(&target, (&files, Some(&|| synced.as_ref())), &mut studio);
+        let given = self.give(&target, (&files, true), &|| synced.as_ref(), &mut studio);
         given.then(|| encode_settings_bytecode(&studio)).transpose()
     }
 
@@ -430,38 +439,39 @@ impl Known {
 
     /// `stand_in` for the instance at `target` and those below it, and
     /// whether that changed `studio`. A value that the `files` changed since
-    /// stands as the last sync has it. Only a store has a `synced` one.
+    /// stands as the last sync has it, which is `synced`. The files of a store
+    /// have the values of its own instances alone.
     pub(crate) fn give<'a>(
         &mut self,
         target: &[String],
-        (files, synced): (
-            &SettingsBytecode,
-            Option<&dyn Fn() -> Option<&'a SettingsBytecode>>,
-        ),
+        (files, is_store): (&SettingsBytecode, bool),
+        synced: &dyn Fn() -> Option<&'a SettingsBytecode>,
         studio: &mut SettingsBytecode,
     ) -> bool {
         let mut given = false;
-        for row in (self.rows.iter_mut()).filter(|row| match synced {
-            Some(_) => row.is_stored_in(target),
-            None => row.path_segments.starts_with(target),
-        }) {
+        for row in (self.rows.iter_mut())
+            .filter(|row| row.path_segments.starts_with(target) && !(is_store && row.described))
+        {
             let (Some(wanted), Some(place)) =
                 (row.value_in(files, target), row.row_in(studio, target))
             else {
                 continue;
             };
             let held = row.held(&studio.instances[place]);
+            let edited = !row.same(&wanted, &row.files);
             let sent = || {
-                row.same(&wanted, &row.files)
-                    || (synced.and_then(|synced| synced()))
+                !edited
+                    || synced()
                         .and_then(|synced| row.value_in(synced, target))
                         .is_some_and(|was| row.same(&was, &row.files))
             };
             let differs = !row.same(&wanted, &held)
-                && sent()
-                && (row.studio.as_ref()).is_none_or(|known| row.same(known, &held));
-            self.changed |= differs != row.differs || differs && row.studio.is_none();
-            row.differs = differs;
+                && (row.studio.as_ref()).is_none_or(|known| row.same(known, &held))
+                && sent();
+            let edited = differs && edited;
+            self.changed |=
+                (differs, edited) != (row.differs, row.edited) || differs && row.studio.is_none();
+            (row.differs, row.edited) = (differs, edited);
             if differs {
                 row.studio.get_or_insert(held);
                 row.give(&mut studio.instances[place]);
@@ -526,7 +536,7 @@ pub(super) fn after_push(
     summary: &mut Map<String, Value>,
 ) -> Result<()> {
     let mut known = Known::read(known)?;
-    let differs = (known.rows.iter()).filter(|row| row.is_of(services) && row.differs);
+    let differs = (known.rows.iter()).filter(|row| row.is_of(services) && row.is_named());
     crate::editor::sync::record_unsupported_properties(summary, differs.map(Unkept::label));
     let done = summary.get("ok") != Some(&Value::Bool(false))
         && summary.get("verified") != Some(&Value::Bool(false))
@@ -816,7 +826,7 @@ pub(crate) fn settle(
 /// What a session says of the files' values that Studio does not hold.
 pub(crate) fn unkept_note(root: &Path, key: &str) -> Result<Option<String>> {
     let known = Known::read(unkept_path(root, key))?;
-    let named = (known.rows.iter().filter(|row| row.differs))
+    let named = (known.rows.iter().filter(|row| row.is_named()))
         .map(Unkept::label)
         .collect::<Vec<_>>();
     Ok((!named.is_empty()).then(|| {

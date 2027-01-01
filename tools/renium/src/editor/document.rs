@@ -378,7 +378,7 @@ impl EditorDocumentIndex {
         rows.retain(|alike| *alike != row);
         let folder = src_root.join(service);
         let is_file = |path: &Path| self.stands(path);
-        let files = source_paths_among(document, service, &folder, &rows, &is_file);
+        let files = source_paths_among(document, service, &folder, &rows, &is_file, false);
         files.into_iter().flatten().collect()
     }
 

@@ -596,7 +596,7 @@ pub(super) mod transaction_recovery_tests {
                 reset_properties: Vec::new(),
                 attributes: Map::new(),
                 deleted_attributes: Vec::new(),
-                attributes_complete: false,
+                ..Default::default()
             }],
             ..Default::default()
         }
@@ -8281,7 +8281,7 @@ fn collect_direct_editor_property_change(
         reset_properties: Vec::new(),
         attributes,
         deleted_attributes,
-        attributes_complete: false,
+        ..Default::default()
     });
     Ok(changes)
 }
@@ -9735,7 +9735,7 @@ fn append_editor_reference_repairs_from(
             reset_properties,
             attributes,
             deleted_attributes,
-            attributes_complete: false,
+            ..Default::default()
         });
     }
 }
@@ -10799,7 +10799,7 @@ fn record_ensured_source_changes(
             reset_properties: Vec::new(),
             attributes: Map::new(),
             deleted_attributes: Vec::new(),
-            attributes_complete: false,
+            ..Default::default()
         });
     }
     changed_services.dirty.insert(service.to_string());
@@ -11975,6 +11975,7 @@ pub(crate) mod sync_tests {
             post_apply_properties_by_path: HashMap::new(),
             external_references_post_applied: false,
             viewport_references_post_applied: false,
+            extremes: Vec::new(),
             imported: std::sync::OnceLock::new(),
         }
     }
@@ -12036,7 +12037,7 @@ pub(crate) mod sync_tests {
             reset_properties: Vec::new(),
             attributes: Map::new(),
             deleted_attributes: Vec::new(),
-            attributes_complete: false,
+            ..Default::default()
         }
     }
 
@@ -12321,7 +12322,7 @@ pub(crate) mod sync_tests {
                     .push(format!("id{}", 1 + rng.below(count - 1)));
             }
             args.exact_target_ids = rng.below(2) == 0;
-            let files = crate::editor::paths::build_editor_source_paths_by_index(
+            let files = crate::editor::paths::named_source_paths_by_index(
                 &document,
                 service,
                 &root.join("src").join(service),
@@ -13439,7 +13440,7 @@ pub(crate) mod sync_tests {
                 reset_properties: Vec::new(),
                 attributes: Map::new(),
                 deleted_attributes: Vec::new(),
-                attributes_complete: false,
+                ..Default::default()
             }
         };
         let mut changes = EditorChangeSet {

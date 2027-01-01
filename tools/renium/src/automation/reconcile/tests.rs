@@ -847,7 +847,7 @@ fn full_push_reuses_populated_instances_and_plans_only_the_delta() {
         reset_properties: Vec::new(),
         attributes: Map::from_iter([("Keep".into(), json!(false))]),
         deleted_attributes: vec!["Removed".into()],
-        attributes_complete: false,
+        ..Default::default()
     });
     amend_reconciled_changes(&mut changes, plan).unwrap();
     assert_eq!(changes.instance_changes[0].mode, "deleteInstances");
@@ -1151,6 +1151,7 @@ fn retention_checks_distinguish_editor_state_and_authored_attributes() {
         ("GuiObject", "AbsoluteSize"),
         ("Sound", "TimeLength"),
         ("ScrollingFrame", "CanvasPosition"),
+        ("Part", "CollisionGroupId"),
     ] {
         let instance = SettingsBytecodeInstance::new("id".into(), class.into(), class.into(), None);
         let values = |value| Map::from_iter([(name.to_string(), json!(value))]);

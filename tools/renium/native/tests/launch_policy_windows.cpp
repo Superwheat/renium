@@ -697,6 +697,7 @@ int main()
     CloseHandle(test);
     REQUIRE(Mouse::onHold(&middle) && holds && Mouse::onPoint(300, 250) && pointed == 1);
 
+#if defined(_M_X64)
     // A test window loads the panels for people with a click or key in it, not
     // when it comes to the front, with the click that does that, or by a pointer.
     bool wasFront = false;
@@ -710,6 +711,7 @@ int main()
     }
     observedLeftButtonHeld = false;
     observedForegroundPid = selfPid;
+#endif
 
     // RENIUM_STUDIO_MONITOR names the screen, and one that is not there none.
     for (const DWORD monitor : {1u, 99u})

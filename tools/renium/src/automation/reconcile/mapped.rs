@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::editor::sync::studio_service_instances;
-use crate::snapshot::export::{SettledFiles, service_publish_paths};
+use crate::snapshot::export::{SettledFiles, is_store_path, service_publish_paths};
 use crate::system::files::{atomic_write_note, exact_path_key, read_file_if_present};
 
 /// What the project maps, by the places of the instances.
@@ -20,12 +20,16 @@ fn last_mapped(path: &Path) -> Result<Mapped> {
     Ok((bytes.and_then(|bytes| rmp_serde::from_slice(&bytes).ok())).unwrap_or_default())
 }
 
-/// Keeps where the project maps its files of the `services` both sides now
-/// hold alike, which the `state` of their last sync tells.
-pub(crate) fn remember_mapped(root: &Path, state: &Path, services: &[String]) -> Result<()> {
+/// Keeps where the project mapped its files of the `services` both sides now
+/// hold alike, which the `state` of their last sync tells. It is `now` what
+/// the project mapped as that sync began: it can map others since.
+pub(crate) fn remember_mapped(
+    (root, mut now): (&Path, Mapped),
+    state: &Path,
+    services: &[String],
+) -> Result<()> {
     let path = mapped_path(state);
     let last = last_mapped(&path)?;
-    let mut now = config::mapped_places(root)?;
     let sources = now.values().cloned().collect::<HashSet<_>>();
     let mut others = last.clone();
     now.retain(|target, _| services.contains(&target[0]));
@@ -37,24 +41,43 @@ pub(crate) fn remember_mapped(root: &Path, state: &Path, services: &[String]) ->
             .filter(|(target, _)| services.contains(&target[0]) && !now.contains_key(*target))
             // Mapped to another place, they are no less synced.
             .filter(|(_, source)| !sources.contains(*source))
-            .map(|(_, source)| config::files_of(Path::new(source)).to_path_buf())
             .collect::<Vec<_>>();
-        forget_unmapped(root, state, &given_up)?;
+        forget_unmapped((root, state), &given_up, &now)?;
         atomic_write_note(&path, &rmp_serde::to_vec(&now)?)?;
     }
     Ok(())
 }
 
-/// Takes the files at `sources` that the project does not sync any more out of
-/// the last sync, so that they are new once it maps them again.
-fn forget_unmapped(root: &Path, state: &Path, sources: &[PathBuf]) -> Result<()> {
-    if sources.is_empty() {
+/// Takes the folders `given_up`, which the project does not sync any more, out
+/// of the last sync with their stores, so that they are new once it maps them
+/// again. What it maps `now` stays.
+fn forget_unmapped(
+    (root, state): (&Path, &Path),
+    given_up: &[(&Vec<String>, &String)],
+    now: &Mapped,
+) -> Result<()> {
+    if given_up.is_empty() {
         return Ok(());
     }
     super::common_state::wait_until_settled(state);
     if let Some(files) = SyncedFiles::read(state.to_path_buf())? {
-        let synced = service_publish_paths(root, Path::new("src"), &sync_services())?;
-        files.remember(sources, &synced, &PathMap::new(), SettledFiles::new())?;
+        let mut synced = service_publish_paths(root, Path::new("src"), &sync_services())?;
+        let is_given_up = |place: &[String]| {
+            given_up.iter().any(|(target, _)| place.starts_with(target))
+                && !now.keys().any(|target| place.starts_with(target))
+        };
+        let stores = files.hashes.keys().filter(|path| is_store_path(path));
+        let of = crate::project::storage::store_target;
+        let stores = stores.filter(|path| of(path).is_some_and(|it| is_given_up(&it)));
+        let mut gone = stores.cloned().collect::<Vec<_>>();
+        // The folder of a service's stores has the others too.
+        synced.retain(|path| !gone.iter().any(|store| store.starts_with(path)));
+        let sources = given_up.iter().map(|(_, source)| Path::new(source));
+        let sources = sources.map(|source| config::files_of(source).to_path_buf());
+        let sources = sources.collect::<Vec<_>>();
+        synced.retain(|path| !sources.contains(path));
+        gone.extend(sources);
+        files.remember(&gone, &synced, &PathMap::new(), SettledFiles::new())?;
     }
     Ok(())
 }
@@ -145,7 +168,13 @@ mod tests {
         let state = pull_state_path(&root, "pair");
         fs::create_dir_all(state.parent().context("A state has a folder")?)?;
         let services = ["ReplicatedStorage".to_string()];
-        let held = ["box", "extra"].map(|name| PathBuf::from(format!("src/{name}/A.luau")));
+        let held = [
+            "instances/ReplicatedStorage/box.renium",
+            "src/box/A.luau",
+            "instances/ReplicatedStorage/extra.renium",
+            "src/extra/A.luau",
+        ]
+        .map(PathBuf::from);
         for name in ["box", "extra"] {
             fs::create_dir_all(root.join("src").join(name))?;
         }
@@ -157,14 +186,21 @@ mod tests {
         let hashes = held.iter().map(|path| (path.clone(), "digest".into()));
         files.advance(&held, &[], hashes, SettledFiles::new())?;
         for (sources, known) in [
+            (&["box", "extra"][..], 4),
+            (&["box"][..], 2),
             (&["box", "extra"][..], 2),
-            (&["box"][..], 1),
-            (&["box", "extra"][..], 1),
         ] {
             maps(sources)?;
-            remember_mapped(&root, &state, &services)?;
+            let now = config::mapped_places(&root)?;
+            // The project maps all of them again before the sync is noted.
+            maps(&["box", "extra"])?;
+            remember_mapped((&root, now), &state, &services)?;
             let files = SyncedFiles::read(state.clone())?.context("The last sync is noted")?;
-            assert!(files.hashes.keys().eq(&held[..known]), "{sources:?}");
+            let known = BTreeSet::from_iter(&held[..known]);
+            assert!(
+                files.hashes.keys().collect::<BTreeSet<_>>() == known,
+                "{sources:?}"
+            );
         }
         // Of the places that are new, one has files the last sync had elsewhere.
         assert!(mapped_anew(&root, &state)?.is_empty());
@@ -184,7 +220,7 @@ mod tests {
             let project = json!({"schemaVersion": 1, "mounts": mounts});
             fs::write(root.join("renium.project.jsonc"), project.to_string())?;
             assert_eq!(mapped_anew(&root, &state)?.len(), 1, "{place}");
-            remember_mapped(&root, &state, &services)?;
+            remember_mapped((&root, config::mapped_places(&root)?), &state, &services)?;
         }
         Ok(())
     }

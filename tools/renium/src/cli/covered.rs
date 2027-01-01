@@ -195,6 +195,23 @@ fn every_command_and_option_is_used_by_a_test() {
     assert!(found.is_empty(), "used by no test:\n{}", found.join("\n"));
 }
 
+/// An option that a run without Studio has no use for is refused: whoever gives
+/// one takes the answer for one with it.
+#[test]
+fn an_offline_test_takes_no_option_it_leaves_out() {
+    let commands = crate::cli::command();
+    let test = commands.find_subcommand("test").unwrap();
+    let offline = (test.get_arguments())
+        .find(|one| one.get_id() == "offline")
+        .unwrap();
+    let refused = test.get_arg_conflicts_with(offline);
+    let taken = (test.get_arguments())
+        .filter(|one| !one.is_hide_set() && !refused.contains(one))
+        .map(|one| one.get_id().as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(taken, ["offline", "with"]);
+}
+
 #[test]
 fn every_command_has_an_example() {
     let commands = crate::cli::command();

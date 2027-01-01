@@ -132,6 +132,12 @@ fn show_summary(result: &Value) -> Value {
     summary
 }
 
+/// Whether a player's settings give it a slower connection or processor.
+pub(super) fn slows(settings: &Value) -> bool {
+    show_summary(&json!({ "settings": settings }))["active"] == true
+        || (settings["slower"].as_f64()).is_some_and(|times| times > 1.0)
+}
+
 #[derive(Args, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct NetworkValues {

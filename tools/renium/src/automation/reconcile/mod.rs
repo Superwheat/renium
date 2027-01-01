@@ -21,9 +21,7 @@ use crate::app::timing::elapsed_ms;
 use crate::cli::PushEditorChangesArgs;
 use crate::editor::diff::{editor_instance_descriptor_from_path, editor_sibling_group_counts};
 use crate::editor::document::is_protected_engine_container;
-use crate::editor::paths::{
-    build_editor_instance_paths_for_indices, build_editor_source_paths_by_index,
-};
+use crate::editor::paths::{build_editor_instance_paths_for_indices, named_source_paths_by_index};
 use crate::editor::review::{is_externally_managed_editor_property, local_place_path_for_runtime};
 use crate::editor::sync::{
     StudioChangeGuard, expand_editor_changed_paths, is_lua_source_class,

@@ -211,7 +211,7 @@ pub(crate) fn pack_read_only_link_scripts_with(
             .with_context(|| format!("Could not read Studio's copy of {}", path.display()))?;
         let studio_paths = crate::editor::paths::build_editor_instance_paths(&studio_doc, &service);
         let service_dir = crate::project::storage::source_directory(&root.join(&path));
-        let source_paths = build_editor_source_paths_by_index(&studio_doc, &service, &service_dir);
+        let source_paths = named_source_paths_by_index(&studio_doc, &service, &service_dir);
         let mut folded = false;
         for (index, instance_path) in studio_paths.iter().enumerate() {
             let Some(instance_path) = instance_path else {

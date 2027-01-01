@@ -2,11 +2,9 @@
 //! that agents go by, and settings of files that only Studio or GitHub reads.
 
 use std::fs;
-use std::path::Path;
 
 fn read(path: &str) -> String {
-    let tools = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let path = tools.join(path);
+    let path = super::support::source_dir().with_file_name(path);
     let text =
         fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
     text.replace("\r\n", "\n")

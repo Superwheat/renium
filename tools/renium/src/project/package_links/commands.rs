@@ -2850,6 +2850,11 @@ pub(crate) fn link_move_target(mut args: LinkMoveTargetArgs) -> Result<()> {
                 &new_segments,
                 &link_target_ordinals(&new_target),
             );
+            // The path counts from here on: `lk` would follow the id back to
+            // an instance that still stands at the old one.
+            if let Some(target) = entry.targets.get_mut(&new_key) {
+                lock_changed |= target.settings_id.take().is_some();
+            }
         }
     }
     let mut writes = BTreeMap::from([(

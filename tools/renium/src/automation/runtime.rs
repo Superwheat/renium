@@ -1085,6 +1085,7 @@ fn pull_once(
     let reading = crate::app::profile::span("pull arguments read");
     let mut args = automation_pull_args(context, parameters)?;
     drop(reading);
+    let mapped = crate::project::config::mapped_places(Path::new(&context.root))?;
     let synced = crate::automation::reconcile::synced_files(context, bridge)?;
     let mut parsed_services = parse_services(&args.services)?;
     let mut followed = Vec::new();
@@ -1143,7 +1144,8 @@ fn pull_once(
         published.both.clone(),
     )?;
     drop(remembering);
-    remember_mapped(Path::new(&context.root), &last.path, &parsed_services)?;
+    let root = Path::new(&context.root);
+    remember_mapped((root, mapped), &last.path, &parsed_services)?;
     if !live {
         told_aside(&last.path, Path::new(&context.root), &published.unheld)?;
     }
@@ -8521,6 +8523,7 @@ mod tests {
                     edit_runtime_id: "gate-a".into(),
                     net: None,
                     first: true,
+                    lent: false,
                 };
                 crate::studio::automation::start_fixture_launch(
                     &self.bridge,

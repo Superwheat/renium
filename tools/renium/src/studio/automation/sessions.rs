@@ -70,6 +70,8 @@ struct Session {
     changed: Vec<String>,
     /// The scripts it tries in place of the project's.
     trial: Option<(String, String)>,
+    /// Whether its one player has a server of its own for these alone.
+    lent: bool,
     /// The agents that know of them.
     told_trial: HashSet<String>,
     /// The agents in it, each with how many of `changed` it was told of.
@@ -120,6 +122,7 @@ pub(super) fn began(
             outdated: false,
             changed: Vec::new(),
             trial: None,
+            lent: false,
             told_trial: HashSet::new(),
             lost,
         },
@@ -127,10 +130,12 @@ pub(super) fn began(
 }
 
 /// Notes what the session that began last tries: what was `asked` for and the
-/// scripts it is.
-pub(super) fn tries(edit_runtime_id: &str, asked: &str, said: &str) {
+/// scripts it is. An ordinary Play that needs a server of its own for them is
+/// `lent` one.
+pub(super) fn tries(edit_runtime_id: &str, asked: &str, said: &str, lent: bool) {
     if let Some(session) = SESSIONS.lock_recover().get_mut(edit_runtime_id) {
         session.trial = Some((asked.to_string(), said.to_string()));
+        session.lent = lent;
         session.told_trial.insert(session.began.by.agent.clone());
     }
 }
@@ -140,6 +145,11 @@ pub(super) fn tried(edit_runtime_id: &str) -> Option<String> {
     let sessions = SESSIONS.lock_recover();
     let (asked, _) = sessions.get(edit_runtime_id)?.trial.as_ref()?;
     Some(asked.clone())
+}
+
+pub(super) fn was_lent_a_server(edit_runtime_id: &str) -> bool {
+    let sessions = SESSIONS.lock_recover();
+    (sessions.get(edit_runtime_id)).is_some_and(|session| session.lent)
 }
 
 /// Notes the play servers of the session that began last.

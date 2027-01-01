@@ -18,7 +18,7 @@ use rayon::prelude::*;
 
 use crate::settings::bytecode::blocks::BlockStore;
 use crate::settings::text::{
-    data_in_text, is_text_store, says_the_same, store_of_text, text_of_store,
+    data_in_text, differ_by_ids_alone, is_text_store, says_the_same, store_of_text, text_of_store,
 };
 use crate::system::files::{atomic_write_file, strip_extended_prefix};
 use crate::system::tools::{after_other_gits, git_command, run_git_bytes, run_git_checked};
@@ -71,8 +71,10 @@ pub(crate) fn stored(bytes: Vec<u8>) -> Vec<u8> {
 /// Git holds already, that stays as it is, to the byte: a merge of lines
 /// leaves a text this program would write otherwise, and a store that nobody
 /// changed since `rbx vci` is still a binary one. Told otherwise, Git would
-/// take every such file for a change of the user, and refuse to pull. The
-/// stores of a branch that names no filter stay the files they are.
+/// take every such file for a change of the user, and refuse to pull. The ids
+/// that Studio gives what a push makes are no change either: Git gets them with
+/// the next one. The stores of a branch that names no filter stay the files
+/// they are.
 fn cleaned(bytes: Vec<u8>, path: &str, top: &Path, index: &mut HeldFiles) -> Vec<u8> {
     let folder = top.join(path);
     if !is_filtered(folder.parent().unwrap_or(top), top)
@@ -89,7 +91,7 @@ fn cleaned(bytes: Vec<u8>, path: &str, top: &Path, index: &mut HeldFiles) -> Vec
     }
     let file = top.join(path);
     let find = |keys: &[&str]| data_in_history(keys, &file.to_string_lossy(), "HEAD");
-    match held != text && is_text_store(&held) && says_the_same(&held, &bytes, &find) {
+    match held != text && says_the_same(&held, &bytes, &find) {
         true => held,
         false => text,
     }
@@ -554,6 +556,30 @@ impl<'a> Index<'a> {
             lines.collect::<String>().as_bytes(),
         )
     }
+}
+
+/// Has Git read those of the `stores` of the project at `root` again that a
+/// pull gave other ids alone; `before` has them as they were. Git would go by
+/// their size otherwise, without a word to the filter, and refuse to put a
+/// stash back over them.
+pub(crate) fn look_again(root: &Path, before: &Path, stores: &[PathBuf]) -> Result<()> {
+    let is_filtered = || repository(root).is_some_and(|(_, top)| is_filtered(root, &top));
+    if stores.is_empty() || !is_filtered() {
+        return Ok(());
+    }
+    let mut anew = stores.to_vec();
+    anew.retain(|store| {
+        let files = [before, root].map(|folder| fs::read(folder.join(store)));
+        matches!(files, [Ok(was), Ok(is)] if differ_by_ids_alone(&was, &is).unwrap_or(false))
+    });
+    if anew.is_empty() {
+        return Ok(());
+    }
+    let index = Index::of("git", root)?;
+    let named = (index.stores.iter())
+        .filter(|[_, _, path]| anew.iter().any(|store| Path::new(path).ends_with(store)))
+        .map(|store| store.each_ref().map(String::as_str));
+    index.set(&named.collect::<Vec<_>>())
 }
 
 /// Has Git hold the stores it holds as binary files as text from the next

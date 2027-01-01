@@ -39,6 +39,7 @@ use crate::system::cores;
 use crate::system::picture_diff::{Comparison, LOOKS_AGAIN, Picture, still_view};
 
 mod console;
+pub(crate) use console::is_of_roblox;
 pub(crate) mod device;
 mod frames;
 mod gui_capture;
@@ -4328,6 +4329,7 @@ fn new_play_launch(
         edit_runtime_id: edit_runtime_id.to_string(),
         net,
         first: true,
+        lent: false,
     })
 }
 
@@ -4823,15 +4825,10 @@ fn start_play_with_retries(
         .runtime_id;
     let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &edit_runtime_id);
     ensure_room(edit.as_ref().ok().copied(), 0, plan.players().unwrap_or(1))?;
-    let plan = match plan {
-        PlayLaunchPlan::Play
-            if (args.trial.as_ref())
-                .is_some_and(|trial| !edit.as_ref().is_ok_and(|pid| trial.fits_play(*pid))) =>
-        {
-            PlayLaunchPlan::Multi(1)
-        }
-        plan => plan,
-    };
+    let lent = plan == PlayLaunchPlan::Play
+        && (args.trial.as_ref())
+            .is_some_and(|trial| !edit.as_ref().is_ok_and(|pid| trial.fits_play(*pid)));
+    let plan = if lent { PlayLaunchPlan::Multi(1) } else { plan };
     let windows = plan.players().map(|players| u64::from(players) + 1);
     shortage::before_play(edit.as_ref().ok().copied(), windows);
     let _panels = hold_panels(edit.as_ref().ok().copied());
@@ -4860,6 +4857,7 @@ fn start_play_with_retries(
         attempts += 1;
         let mut launch = new_play_launch(bridge, plan.label(), &edit_runtime_id, args.net)?;
         launch.first = attempts == 1;
+        launch.lent = lent;
         let outcome = start_attempt(bridge, &launch, plan, args, saves, device, wait)?;
         let mut result = match outcome {
             AttemptOutcome::AlreadyRunning(existing) => {
@@ -5123,7 +5121,7 @@ fn start_attempt(
                     let reason = format!("its server had another text of {}", missed.join(", "));
                     return Ok(AttemptOutcome::OtherScripts { reason, requested });
                 }
-                sessions::tries(edit, &trial.asked, &trial.said);
+                sessions::tries(edit, &trial.asked, &trial.said, launch.lent);
                 if let Err(error) = tried {
                     stop_play_session(bridge, edit, Ends::Launch(&launch.nonce), wait)?;
                     sessions::failed(edit);
@@ -5829,6 +5827,28 @@ fn restart_plan(
     }
 }
 
+/// What a restart goes back to. An ordinary Play that had a server of its own
+/// only for the scripts it tried is one again, but a player that was made
+/// slower stays in a process of its own, without which it cannot be.
+fn kept_plan(
+    previous: Option<PlayLaunchPlan>,
+    edit_runtime_id: &str,
+    args: &StartStopPlayArgs,
+) -> Option<PlayLaunchPlan> {
+    let is_slower = || {
+        let connections = sessions::connections(edit_runtime_id);
+        !args.plain && connections.values().any(network::slows)
+    };
+    match previous {
+        Some(PlayLaunchPlan::Multi(1))
+            if sessions::was_lent_a_server(edit_runtime_id) && !is_slower() =>
+        {
+            Some(PlayLaunchPlan::Play)
+        }
+        previous => previous,
+    }
+}
+
 fn restart_play_result(
     args: StartStopPlayArgs,
     bridge: &BridgeServer,
@@ -5860,11 +5880,7 @@ fn restart_play_result(
         block_http: args.block_http || kept.is_some_and(|saves| saves.block_http),
     };
     let tried = sessions::tried(&edit_runtime_id).filter(|_| args.trial.is_none());
-    let previous = match previous {
-        // The one player had a server of its own only for those scripts.
-        Some(PlayLaunchPlan::Multi(1)) if tried.is_some() => Some(PlayLaunchPlan::Play),
-        previous => previous,
-    };
+    let previous = kept_plan(previous, &edit_runtime_id, &args);
     let (plan, note) = restart_plan(&args, previous, running);
     let _stopping = running.then(|| sessions::stopping(&edit_runtime_id, true));
     let stopped = if running {
@@ -9569,6 +9585,8 @@ pub(crate) struct TestLaunch {
     pub(crate) net: Option<Preset>,
     /// Whether this is the first try of its command.
     pub(crate) first: bool,
+    /// Whether an ordinary Play has a server of its own for what it tries.
+    pub(crate) lent: bool,
 }
 
 #[cfg(test)]
@@ -9858,6 +9876,34 @@ mod play_state_tests {
         assert_eq!(restart_plan(&off, Some(Run), false).0, Run);
         let all = crate::cli::TestPlayArgs::try_parse_from(["test", "--push"]).unwrap();
         assert_eq!(all.push, Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_restart_after_a_trial_keeps_the_process_a_player_asked_for() {
+        use PlayLaunchPlan::{Multi, Play};
+        let window = "tried-window";
+        let saves = Saves {
+            mode: SavesMode::Copy,
+            block_http: false,
+        };
+        let args = |words: &[&str]| <StartStopPlayArgs as clap::Parser>::parse_from(words);
+        let again = args(&["play", "-r"]);
+        let slower = |times: f64| {
+            let settings = json!({ "inDelay": 0, "outDelay": 0, "slower": times });
+            sessions::connects(window, "Player1".into(), Some(settings));
+        };
+        for (lent, kept) in [(false, Multi(1)), (true, Play)] {
+            sessions::began(Instant::now(), 0, window, Multi(1), saves, None);
+            sessions::tries(window, "--with try", "Main", lent);
+            assert_eq!(kept_plan(Some(Multi(1)), window, &again), Some(kept));
+            slower(1.0);
+            assert_eq!(kept_plan(Some(Multi(1)), window, &again), Some(kept));
+            slower(4.0);
+            assert_eq!(kept_plan(Some(Multi(1)), window, &again), Some(Multi(1)));
+            let plain = args(&["play", "-r", "--plain"]);
+            assert_eq!(kept_plan(Some(Multi(1)), window, &plain), Some(kept));
+            assert_eq!(kept_plan(Some(Multi(2)), window, &again), Some(Multi(2)));
+        }
     }
 
     #[test]
@@ -10578,6 +10624,7 @@ mod play_state_tests {
             edit_runtime_id: "edit".into(),
             net: None,
             first: true,
+            lent: false,
         };
         let outcome = |status: Value, begun| {
             launch_status_outcome(&status, &launch, PlayLaunchPlan::Play, begun, false)
@@ -10631,6 +10678,7 @@ mod play_state_tests {
             edit_runtime_id: window.into(),
             net: None,
             first: true,
+            lent: false,
         };
         let error = start_fixture_launch(&bridge, &launch, &thread::sleep).unwrap_err();
         assert!(
