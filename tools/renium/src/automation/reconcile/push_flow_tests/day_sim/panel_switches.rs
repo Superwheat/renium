@@ -1068,7 +1068,7 @@ fn live_sync_keeps_what_moved_away_before_its_old_place_went() -> Result<()> {
 }
 
 #[test]
-fn a_start_keeps_what_moved_away_before_its_old_place_went() -> Result<()> {
+fn what_moved_away_stays_after_later_syncs_when_its_old_place_goes() -> Result<()> {
     let below = [
         ("code", "Code", "ModuleScript", "root2"),
         ("deco", "Deco", "Folder", "code"),
@@ -1079,7 +1079,9 @@ fn a_start_keeps_what_moved_away_before_its_old_place_went() -> Result<()> {
         day.run(KNOWN)?;
         let mut studio = day.studio.borrow_mut();
         studio.nodes.get_mut("deco").context("no deco")?.parent = Some("root".into());
-        drop(studio);
+        Ok(())
+    };
+    let edits = |day: &mut Day<'_>| {
         day.edit_row(json!({
             "op": "set", "service": "ServerStorage", "path": "lamp", "attributes": {LIMITED: "on"},
         }))
@@ -1088,10 +1090,16 @@ fn a_start_keeps_what_moved_away_before_its_old_place_went() -> Result<()> {
         day.studio.borrow_mut().nodes.remove("code");
         Ok(())
     };
-    for last in ["lon", LIVE] {
-        let steps: [Step<'_>; 3] = [("lon", &nothing), ("lon", &moves), (last, &goes)];
-        let [files, studio] = in_only_code_mode(true, &below, &steps)?;
-        assert_eq!(files, studio, "{last}");
+    for (command, last) in [("lon", "lon"), ("ps", LIVE)] {
+        let steps: [Step<'_>; 5] = [
+            ("lon", &nothing),
+            (command, &moves),
+            (command, &edits),
+            ("lon", &nothing),
+            (last, &goes),
+        ];
+        let [files, studio] = in_only_code_mode(false, &below, &steps)?;
+        assert_eq!(files, studio, "{command}, {last}");
     }
     Ok(())
 }
