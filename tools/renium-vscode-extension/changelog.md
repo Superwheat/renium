@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **Film of a moment in which Studio stood still:** it is as long as what it shows. The pictures drawn right after it were spread out, so the film could come out a second too long.
+
 ## 0.8.2 - 2027-01-01
 
 This release opens all of Studio's own UI to `rbx sp`, updates Renium to Studio 0.751 with automatic API fetches, speeds up `rbx test --offline` (up to 20×) and Live Sync in Rojo projects, cuts macOS Studio memory by up to 1 GB, renames Headless Studio to Rodium, and adds event shadow tracking, screen-size measurements, offline timing, and `--with` testing for kept checks. It also fixes CPU-pinning, NixOS, dialog, recording, and sync/reference edge cases.
