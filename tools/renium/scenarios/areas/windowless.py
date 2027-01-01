@@ -10,6 +10,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -71,8 +72,8 @@ def an_engine_that_ends(ctx: Context):
     took = time.monotonic() - ended
     ctx.expect(took < 15 and re.search("ended|closed or crashed", told), f"the command that ran, {took:.1f} s later: {told[:600]}")
     after = ctx.rbx("l", "--edit", "return workspace:GetAttribute('Kept')", timeout=120)
-    # Where this variable names a folder for its settings, Rodium finds no copy of them.
-    if not os.environ.get("RENIUM_ISOLATE_DIR"):
+    # Where this variable names a folder for its settings, Rodium finds no copy of them, except on a Mac.
+    if sys.platform == "darwin" or not os.environ.get("RENIUM_ISOLATE_DIR"):
         ctx.expect(after.get("results") == [1], f"changes a few seconds old: {after.json} {after.stderr[:800]}")
 
 
