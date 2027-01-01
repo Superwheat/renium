@@ -5,6 +5,13 @@
 ### Fixes
 
 - **Your mouse stays yours when you look at a test.** In a test that an agent started, a first-person game took the mouse to the middle of its view as soon as you switched to Studio. Now it takes the mouse only once you click into the game, and lets go when you leave. A test you start in Studio yourself behaves as before. Since 0.8.1 this happened more often, because tests with `--with` and `--random` run in the Studio you have open. Applies on Windows, macOS and Linux.
+- **A Play you started is yours.** `rbx play -x`, `play -r` and `test --push` of an agent ended it. They leave it running now and say so; `--users-play` ends it where you asked for that.
+- **Studio goes on showing your view while an agent takes pictures.** `rbx sc` with `--look-at`, `--around`, `--size` or another view of its own showed that view in your window for some frames, and a part you dragged jumped with it. Applies on Windows, macOS and Linux.
+- **What you type arrives while an agent uses Studio's menus and panels.** Letters typed into a script at that moment could go to the menu.
+- **A push leaves your place in an open script.** The cursor stays in its line when lines above it change, and a push waits until you let go of a part you are dragging, so the drag is one step to undo.
+- **After a test your script is in front again.** When an agent's test ended, Studio showed the 3D view instead of the script you were in.
+- **Studio's panels are there when you come to a test.** In a test that an agent started in the Studio you have open, the Explorer and the other panels stayed empty until you clicked. Now they load once you are in that window.
+- **Questions in a Studio you opened wait for you.** Renium pressed buttons in some of Studio's windows by itself, also in a Studio it had not opened. And when `rbx so` puts aside work that Studio had kept after a crash, it says where that is.
 - **Film of a moment in which Studio stood still:** it is as long as what it shows. The pictures drawn right after it were spread out, so the film could come out a second too long.
 - **3D thumbnails in `rbx oc`:** `asset thumbnail-3d`, `avatar avatar-3d` and `avatar outfit-3d` answer again; they asked an address where Roblox has none. `group status` and `matchmaking shutdown-all`, which Roblox no longer offers, are gone.
 - **`rbx rs --quality` of 6 or less on an NVIDIA card:** it makes the smallest file. The card took the number for none at all, and the film came out larger than one at 95.
