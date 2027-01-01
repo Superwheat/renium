@@ -31,6 +31,29 @@ function BridgeScriptDocuments.isOpen(instance: Instance): boolean
 	return findScriptDocument(instance) ~= nil
 end
 
+-- After a test Studio puts its 3D view in front of the script somebody was in.
+-- To be called before the test, and the answer once it is over. Studio opens its
+-- command bar again about a second earlier, right after the 3D view came.
+function BridgeScriptDocuments.keepFront(): () -> ()
+	local front = StudioService.ActiveScript
+	local opened: RBXScriptConnection
+	local function comeBack()
+		if not opened.Connected then
+			return
+		end
+		opened:Disconnect()
+		if front and StudioService.ActiveScript == nil and findScriptDocument(front) then
+			task.spawn(pcall, (ScriptEditorService :: any).OpenScriptDocumentAsync, ScriptEditorService, front)
+		end
+	end
+	opened = ScriptEditorService.TextDocumentDidOpen:Connect(function(document)
+		if document:IsCommandBar() then
+			comeBack()
+		end
+	end)
+	return comeBack
+end
+
 function BridgeScriptDocuments.close(instance: Instance)
 	local document = findScriptDocument(instance)
 	if document then

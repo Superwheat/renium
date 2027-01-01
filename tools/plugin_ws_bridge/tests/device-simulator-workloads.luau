@@ -381,6 +381,7 @@ local function dataModel(role)
 			end,
 		},
 		renderQuality = quality(),
+		keepFront = function() return function() end end,
 		assertRequestLeaseActive = function()
 			assert(authorized, "cancelled lease")
 		end,

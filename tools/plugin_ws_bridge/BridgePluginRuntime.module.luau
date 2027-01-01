@@ -551,6 +551,9 @@ function BridgePluginRuntime.start(context)
 		undoStep = Config.studioChanges.undoStep,
 		networkSimulation = networkSimulation,
 		renderQuality = renderQuality,
+		keepFront = function()
+			return requireChildModule("BridgeScriptDocuments").keepFront()
+		end,
 		watchDrawing = watchDrawing,
 		runtimeId = Config.bridgeRuntimeId,
 		bridgeRole = Config.bridgeRole,

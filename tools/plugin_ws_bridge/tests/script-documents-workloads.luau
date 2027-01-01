@@ -156,4 +156,78 @@ assert(instance.Source == "print(2) a a" and tab.text == "print(2) a a", instanc
 edited = creator.multiEdit({ filePath = "Workspace.Main", edits = { { oldString = "absent", newString = "b" } } })
 assert(not edited.ok and instance.Source == "print(2) a a")
 
-print("Script documents: a script gets the text its open tab already shows")
+print("Script documents: a script gets the text its open tab already shows, and a tab only what differs")
+
+-- Studio leaves its 3D view in front after a test. The script that was there
+-- before comes back once, when Studio opens its command bar again, and only where
+-- nobody chose another tab or closed it.
+local function studio()
+	local seen = {}
+	local service = { ActiveScript = nil :: string?, opened = {}, closed = false }
+	service.TextDocumentDidOpen = {
+		Connect = function(_, handler)
+			local connection = { Connected = true }
+			function connection.Disconnect()
+				connection.Connected, seen[connection] = false, nil
+			end
+			seen[connection] = handler
+			return connection
+		end,
+	}
+	function service.shows(name)
+		service.ActiveScript = if name == "view" then nil else name
+	end
+	function service.opens(isCommandBar)
+		for _, handler in table.clone(seen) do
+			handler({ IsCommandBar = function() return isCommandBar end })
+		end
+	end
+	function service.FindScriptDocument()
+		return if service.closed then nil else {}
+	end
+	function service.OpenScriptDocumentAsync(_, script)
+		table.insert(service.opened, script)
+		service.shows(script)
+	end
+	local environment = {
+		game = { GetService = function() return service end },
+		script = { Parent = {} },
+		require = function() return {} end,
+		task = { spawn = function(act, ...) act(...) end },
+	}
+	local source = fs.readFile("tools/plugin_ws_bridge/BridgeScriptDocuments.module.luau")
+	return luau.load(source, { environment = environment })(), service, seen
+end
+for _, case in {
+	{ "Shop", "view", true, "Shop" },
+	{ "Shop", "view", false, "Shop" },
+	{ "Shop", "Other", true, "" },
+	{ "Shop", "Shop", true, "" },
+	{ "view", "view", true, "" },
+} do
+	local documents, service, seen = studio()
+	service.shows(case[1])
+	local isOver = documents.keepFront()
+	service.shows("view")
+	service.opens(false)
+	assert(#service.opened == 0, "no tab moves while the test runs")
+	service.shows(case[2])
+	if case[3] then
+		service.opens(true)
+		service.shows("view")
+	end
+	isOver()
+	local opened = table.concat(service.opened, ",")
+	assert(opened == case[4], `{case[1]} in front, then {case[2]}: opened "{opened}"`)
+	assert(next(seen) == nil, "nothing keeps listening after the test")
+end
+do
+	local documents, service = studio()
+	service.shows("Shop")
+	local isOver = documents.keepFront()
+	service.shows("view")
+	service.closed = true
+	isOver()
+	assert(#service.opened == 0, "a closed script stays closed")
+end
+print("Script documents: the script in front before a test is in front after it")
