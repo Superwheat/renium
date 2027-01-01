@@ -301,7 +301,7 @@ def panels_are_there_for_who_comes(ctx: Context):
 TYPED = "somebody writes this line while an agent works"
 RED = """local part = workspace:FindFirstChild("Red") or Instance.new("Part") part.Name = "Red" part.Anchored = true part.Size = Vector3.new(6, 6, 6)
 part.Position = Vector3.new(0, 503, 0) part.Color = Color3.new(1, 0, 0) part.Material = Enum.Material.Neon part.Parent = workspace
-workspace.CurrentCamera.CFrame = CFrame.lookAt(Vector3.new(30, 525, 30), part.Position)
+local camera = workspace.CurrentCamera camera.CFrame, camera.Focus = CFrame.lookAt(Vector3.new(30, 525, 30), part.Position), CFrame.new(part.Position)
 game.Selection:Set({}) game.ChangeHistoryService:SetWaypoint("red") return true"""
 WHERE = "local at = workspace.Red.Position return { at.X, at.Y, at.Z }"
 
