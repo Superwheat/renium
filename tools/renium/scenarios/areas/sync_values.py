@@ -7,11 +7,13 @@ from __future__ import annotations
 import difflib
 import json
 import os
+import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 
-from run import RBX, Context, Scenario
+from run import RBX, Context, Scenario, ScenarioSkip
 
 MAIN = "src/ServerScriptService/Main.server.luau"
 UTIL = "src/ReplicatedStorage/Shared/Util.luau"
@@ -27,13 +29,17 @@ def _pull(ctx: Context):
     return ctx.rbx("pl", timeout=180)
 
 
+def _log() -> str:
+    log = Path.home() / ".renium" / "logs" / "daemon.log"
+    return log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
+
+
 def _push(ctx: Context, *args: str):
     pushed = ctx.rbx("ps", *args, "--yes", ok=None, timeout=240)
     if not pushed.ok:
-        log = Path.home() / ".renium" / "logs" / "daemon.log"
-        told = log.read_text(encoding="utf-8", errors="replace")[-60000:] if log.exists() else ""
+        told = _log()[-60000:]
         told = "\n".join(line[:400] for line in told.splitlines() if " [renium] " in line and "native capture" not in line)[-4000:]
-        ctx.expect(False, f"ps {' '.join(args)}: {pushed.error}; Renium's log ends with: {told}")
+        ctx.expect(False, f"ps {' '.join(args)}: {pushed.error}; {str(pushed.json)[:3000]}; Renium's log ends with: {told}")
     return pushed
 
 
@@ -153,6 +159,13 @@ def values_saved_under_other_names(ctx: Context):
     _push(ctx)
     ctx.expect(ctx.luau(READ_VALUES) == first, f"the files' values are in Studio: {ctx.luau(READ_VALUES)}, not {first}")
     _alike(ctx, "values given back by the files")
+    for name, change, held in (("Velocity", "workspace.Values.Block.Push.Velocity = Vector3.new(7, 8, 9)", "7"), ("Texture", "workspace.Values.Block.Face.Texture = 'rbxassetid://302'", "302")):
+        before = _files(ctx)
+        ctx.luau(change + " return true")
+        _pull(ctx)
+        ctx.expect(_files(ctx) != before, f"{name} changed alone in Studio comes with a pull")
+        target = "Values.Block.Push" if name == "Velocity" else "Values.Block.Face"
+        ctx.expect_in(held, str(_stored(ctx, "Workspace", target, name)), f"{name} in the files")
 
 
 def an_image_is_cleared(ctx: Context):
@@ -412,30 +425,45 @@ def _daemon_pid(ctx: Context) -> int:
 
 
 def a_push_that_is_cut_off(ctx: Context):
-    """SYNC-312: a push whose Renium is killed at any moment leaves a place that the next command works in at
-    once: nothing is there twice or half, and the next push ends with what the files hold."""
+    """SYNC-312: a push that ends with its Renium at any moment leaves all of it or nothing in Studio, and the next
+    push works at once and ends with what the files hold."""
     _offline(ctx)
     _pull(ctx)
     count = "return { #workspace:GetDescendants(), #workspace.Many:GetChildren(), workspace.Gravity, game.ServerScriptService.Main.Source }"
-    for turn, wait in enumerate((0.15, 0.4, 0.8, 1.4)):
+    whole, cut = 0.0, 0
+    for turn, part in enumerate((1, 1, 0.2, 0.35, 0.5, 0.65, 0.8)):
         batch = [] if turn else [{"op": "add", "parent": "Workspace", "name": "Many", "class": "Folder"}]
         batch += [{"op": "add", "parent": "Workspace.Many", "name": f"Turn{turn}_{at}", "class": "Part", "props": {"Anchored": True, "Position": [at, 90 + turn, 0]}} for at in range(1500)]
         ctx.rbx("ba", "--batch", "-", stdin=json.dumps(batch), timeout=120)
         ctx.rbx("bs", "Workspace", "-p", "Gravity", "--num", str(100 + turn), timeout=60)
         ctx.write(MAIN, f'print("turn {turn}")\n')
+        before = ctx.luau(count) if part < 1 else None
         pid, env = _daemon_pid(ctx), dict(os.environ, RENIUM_PLACE=str(ctx.root / ctx.place))
         push = subprocess.Popen([RBX, "--output-mode", "json", "ps", "--yes"], cwd=ctx.root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if part == 1:
+            started = time.monotonic()
+            push.wait(timeout=240)
+            whole = time.monotonic() - started
+            continue
+        wait = whole * part
         time.sleep(wait)
+        cut += push.poll() is None
+        if turn != 3:  # left alone, it starts Renium again and sends the push anew
+            push.kill()
         if os.name == "nt":
             subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, timeout=30)
         else:
             os.kill(pid, 9)
         push.wait(timeout=120)
+        now = ctx.luau(count)
+        new = [now[1] == 1500 * (turn + 1), now[2] == 100 + turn, f"turn {turn}" in now[3]]
+        ctx.expect(all(new) or now == before, f"cut off at {wait:.2f} of {whole:.2f} s Studio has a part of the push: {now}, {before} before it")
         started = time.monotonic()
         _push(ctx)
-        ctx.expect(time.monotonic() - started < 60, f"the push after one that was cut off at {wait} s took {time.monotonic() - started:.0f} s")
+        ctx.expect(time.monotonic() - started < 20 + 3 * whole, f"the push after one that was cut off at {wait} s took {time.monotonic() - started:.0f} s")
         told = ctx.luau(count)
         ctx.expect(told[1] == 1500 * (turn + 1) and told[2] == 100 + turn and f"turn {turn}" in told[3], f"cut off at {wait} s: {told}")
+    ctx.expect(cut > 2, f"only {cut} of 5 pushes were cut off, with {whole:.2f} s for a whole one")
     _alike(ctx, "pushes that were cut off")
 
 
@@ -504,6 +532,268 @@ def the_files_own_work(ctx: Context):
     ctx.expect(all(back.get(name) == mine.get(name) for name in (MAIN, UTIL, own)), "the undo brings the files' work back")
 
 
+def _conflicts(ctx: Context) -> dict:
+    """The conflicts that wait, by what they are about."""
+    told, found = ctx.rbx("lst", "--details", ok=None, timeout=120), {}
+    left = [told.json]
+    while left:
+        at = left.pop()
+        if isinstance(at, dict) and "id" in at and "kind" in at:
+            found[at.get("field") if at.get("field") not in (None, "Source") else at.get("path")] = at["id"]
+        elif isinstance(at, (dict, list)):
+            left += at.values() if isinstance(at, dict) else at
+    return found
+
+
+def conflicts_decided_one_by_one(ctx: Context):
+    """SYNC-316: of several conflicts each goes to the side that --resolve names for its id; nothing moves while one
+    is open, and an id decided for both sides or one that is not open is refused."""
+    _offline(ctx)
+    _pull(ctx)
+    ctx.write(MAIN, 'print("files 316")\n')
+    ctx.write(UTIL, "return 'files 316'\n")
+    ctx.rbx("bs", "Workspace", "-p", "Gravity", "--num", "31", timeout=60)
+    ctx.luau("""game.ServerScriptService.Main.Source = "print('studio 316')" game.ReplicatedStorage.Shared.Util.Source = "return 'studio 316'"
+        workspace.Gravity = 62 return true""")
+    ctx.rbx("lon", ok=False, timeout=200)
+    ids = _conflicts(ctx)
+    ctx.expect(set(ids) == {MAIN, UTIL, "Gravity"}, f"three conflicts: {ids}")
+    studio = """return { game.ServerScriptService.Main.Source, game.ReplicatedStorage.Shared.Util.Source, workspace.Gravity }"""
+    held, there = _files(ctx), ctx.luau(studio)
+    both = ctx.rbx("lon", "--resolve", f"{ids[MAIN]}=studio", "--resolve", f"{ids[MAIN]}=editor", ok=False, timeout=200)
+    ctx.expect_in("both sides", both.error, "one id for both sides")
+    ctx.rbx("lon", "--resolve", "0a1b2c3d=studio", ok=False, timeout=200)
+    ctx.rbx("lon", "--resolve", f"{ids[MAIN]}=studio", ok=False, timeout=200)
+    ctx.expect(_files(ctx) == held and ctx.luau(studio) == there, "nothing moved while one was open")
+    ctx.rbx("lon", "--resolve", f"{ids[MAIN]}=studio", f"{ids[UTIL]}=editor", "--resolve", f"{ids['Gravity']}=files", "--wait", "60", timeout=200)
+    ctx.rbx("lof", timeout=60)
+    main, util, gravity = ctx.luau(studio)
+    ctx.expect("studio 316" in main and "studio 316" in ctx.read(MAIN), f"Main is Studio's: {main} {ctx.read(MAIN)}")
+    ctx.expect("files 316" in util and "files 316" in ctx.read(UTIL), f"Util is the files': {util} {ctx.read(UTIL)}")
+    ctx.expect(gravity == 31 and _stored(ctx, "Workspace", "Workspace", "Gravity") == 31, f"Gravity is the files': {gravity}")
+    _alike(ctx, "decided conflicts")
+
+
+def chosen_values_and_instances(ctx: Context):
+    """SYNC-317: ps STORE -t NAME sends that property alone, ps STORE -u what is new or changed and removes nothing,
+    and what was left goes with the next push."""
+    _offline(ctx)
+    ctx.luau("""for at = 1, 3 do local part = Instance.new("Part") part.Name = "Chosen" .. at part.Anchored = true part.Parent = workspace end return true""")
+    _pull(ctx)
+    ctx.rbx("bs", "Workspace", "Chosen1", "-p", "Transparency", "--num", "0.5", timeout=60)
+    ctx.rbx("bs", "Workspace", "Chosen1", "-p", "Reflectance", "--num", "0.25", timeout=60)
+    ctx.rbx("rm", "Workspace", "Chosen2", timeout=60)
+    ctx.rbx("ba", "Workspace", "-n", "Chosen4", "-c", "Part", "--no-parent", timeout=60)
+    studio = """local one = workspace.Chosen1
+        return { one.Transparency, one.Reflectance, workspace:FindFirstChild("Chosen2") ~= nil, workspace:FindFirstChild("Chosen4") ~= nil }"""
+    _push(ctx, WORKSPACE, "-t", "Transparency")
+    ctx.expect(ctx.luau(studio) == [0.5, 0, True, False], f"-t Transparency: {ctx.luau(studio)}")
+    _push(ctx, WORKSPACE, "-u")
+    ctx.expect(ctx.luau(studio) == [0.5, 0.25, True, True], f"-u: {ctx.luau(studio)}")
+    _push(ctx)
+    ctx.expect(ctx.luau(studio) == [0.5, 0.25, False, True], f"the next push: {ctx.luau(studio)}")
+    _alike(ctx, "chosen values and instances")
+
+
+def a_script_that_is_no_luau(ctx: Context):
+    """SYNC-318: ps of a script file that does not parse sends nothing and names the line; with --no-check the text
+    goes as it is."""
+    _offline(ctx)
+    _pull(ctx)
+    source = "return game.ReplicatedStorage.Shared.Util.Source"
+    before = ctx.luau(source)
+    ctx.write(UTIL, "return 1\nlocal = 318\n")
+    refused = ctx.rbx("ps", UTIL, "--yes", ok=False, timeout=60)
+    ctx.expect("Util.luau" in refused.error and "syntax error: 2:" in refused.error, f"the line that does not parse: {refused.error}")
+    ctx.expect(ctx.luau(source) == before, "Studio keeps its text")
+    _push(ctx, UTIL, "--no-check")
+    ctx.expect("local = 318" in ctx.luau(source), "the text is in Studio")
+    _alike(ctx, "a text that is no Luau")
+
+
+def a_linked_file_goes_alone(ctx: Context):
+    """SYNC-320: after an edit of a file that two read-only copies share, ps sends the copies and reads no more of
+    Studio than after any other edit."""
+    ctx.write("links/Tool.luau", "return 1\n")
+    for path in ("ReplicatedStorage.Shared.Tool", "ServerStorage.Tool"):
+        ctx.rbx("lka", "--id", "tool", "--source", "links/Tool.luau", "--path", path, timeout=60)
+    ctx.rbx("lk", timeout=60)
+    _offline(ctx)
+    _push(ctx)
+    _pull(ctx)
+    ctx.write("links/Tool.luau", "return 320\n")
+    ctx.rbx("lk", timeout=60)
+    before = len(_log())
+    _push(ctx)
+    read = [int(count) for count in re.findall(r"export start: .*services=(\d+)", _log()[before:])]
+    ctx.expect(all(count < 4 for count in read), f"services read by the push: {read}")
+    told = ctx.luau("return { game.ReplicatedStorage.Shared.Tool.Source, game.ServerStorage.Tool.Source }")
+    ctx.expect(all("320" in text for text in told), f"both copies are in Studio: {told}")
+    _alike(ctx, "an edit of a linked file")
+
+
+def what_filters_keep_out_of_a_push(ctx: Context):
+    """SYNC-321: what `filters` of the project leave out on the way to Studio stays there as it is: an instance with
+    its edits and removal in the files, and one property of all others."""
+    _offline(ctx)
+    ctx.luau("""for _, name in { "Guarded", "Open", "Other" } do local part = Instance.new("Part") part.Name = name part.Anchored = true part.Parent = workspace.Props end return true""")
+    _pull(ctx)
+    ctx.write("renium.project.jsonc", """{ "schemaVersion": 1, "filters": [
+        { "action": "ignore", "direction": "files-to-studio", "name": "Guarded" },
+        { "action": "ignore", "direction": "files-to-studio", "property": "Transparency" } ] }""")
+    for name in ("Guarded", "Open"):
+        for value, number in (("Transparency", "0.5"), ("Reflectance", "0.25")):
+            ctx.rbx("bs", "Workspace", f"Props.{name}", "-p", value, "--num", number, timeout=60)
+    studio = """local t = {} for _, name in { "Guarded", "Open", "Other" } do local part = workspace.Props:FindFirstChild(name)
+        t[#t + 1] = part and { part.Transparency, part.Reflectance } or false end return t"""
+    _push(ctx)
+    told = ctx.luau(studio)
+    ctx.expect(told == [[0, 0], [0, 0.25], [0, 0]], f"only the other value of the other part went: {told}")
+    _pull(ctx)
+    held = [_stored(ctx, "Workspace", f"Props.{name}", value) for name, value in (("Guarded", "Transparency"), ("Guarded", "Reflectance"), ("Open", "Transparency"))]
+    ctx.expect(held == [0.5, 0.25, 0.5], f"a pull leaves the files what did not go: {held}")
+    for name in ("Guarded", "Other"):
+        ctx.rbx("rm", "Workspace", f"Props.{name}", timeout=60)
+    _push(ctx)
+    told = ctx.luau(studio)
+    ctx.expect(told == [[0, 0], [0, 0.25], False], f"only the other part is removed: {told}")
+    _pull(ctx)
+    gone = ctx.rbx("bg", "Workspace", "Props.Guarded", "Reflectance", ok=None, timeout=60)
+    ctx.expect(not gone.ok, f"a pull brings nothing back that the files removed: {gone.json}")
+
+
+def filters_under_live_sync(ctx: Context):
+    """SYNC-323: under Live Sync too, what `filters` keep from Studio stays there as it is and the files keep their
+    work, while all else goes on."""
+    _offline(ctx)
+    ctx.luau("""for _, name in { "Guarded", "Open" } do local part = Instance.new("Part") part.Name = name part.Anchored = true part.Parent = workspace.Props end return true""")
+    _pull(ctx)
+    ctx.write("renium.project.jsonc", """{ "schemaVersion": 1, "filters": [
+        { "action": "ignore", "direction": "files-to-studio", "name": "Guarded" },
+        { "action": "ignore", "direction": "files-to-studio", "class": "ModuleScript" } ] }""")
+    util, main = ctx.read(UTIL), ctx.read(MAIN)
+    ctx.rbx("lon", "--wait", "60", timeout=200)
+    studio = """local part = workspace.Props:FindFirstChild("Open") return { workspace.Props:FindFirstChild("Guarded") ~= nil, part and part.Reflectance,
+        game.ServerScriptService.Main.Source, game.ReplicatedStorage.Shared.Util.Source, game.ReplicatedStorage.Shared:FindFirstChild("Fresh") ~= nil }"""
+
+    def reaches(reflectance: float, text: str, what: str):
+        end = time.monotonic() + 30
+        while (told := ctx.luau(studio))[1:3] != [reflectance, text] and time.monotonic() < end:
+            time.sleep(0.5)
+        ctx.expect(told == [True, reflectance, text, util, False], f"{what}: {told}; {ctx.rbx('lst', ok=None, timeout=60).json}")
+
+    ctx.write(UTIL, util + "-- of the files\n")
+    ctx.write("src/ReplicatedStorage/Shared/Fresh.luau", "return 323\n")
+    ctx.rbx("rm", "Workspace", "Props.Guarded", timeout=60)
+    ctx.rbx("bs", "Workspace", "Props.Open", "-p", "Reflectance", "--num", "0.25", timeout=60)
+    ctx.write(MAIN, 'print("one")\n')
+    reaches(0.25, 'print("one")\n', "the first edits")
+    ctx.luau("workspace.Gravity = 77 return true")
+    ctx.write(MAIN, 'print("two")\n')
+    ctx.rbx("bs", "Workspace", "Props.Open", "-p", "Reflectance", "--num", "0.5", timeout=60)
+    reaches(0.5, 'print("two")\n', "edits after them")
+    end = time.monotonic() + 30
+    while _stored(ctx, "Workspace", "", "Gravity") != 77 and time.monotonic() < end:
+        time.sleep(0.5)
+
+    def kept(when: str):
+        ctx.expect(_stored(ctx, "Workspace", "", "Gravity") == 77, f"{when} Studio's own change is in the files")
+        gone = ctx.rbx("bg", "Workspace", "Props.Guarded", "Reflectance", ok=None, timeout=60)
+        ctx.expect(not gone.ok, f"{when} the part stays out of the files: {gone.json}")
+        ctx.expect("of the files" in ctx.read(UTIL) and "323" in ctx.read("src/ReplicatedStorage/Shared/Fresh.luau"), f"{when} the files keep their texts")
+
+    kept("under Live Sync")
+    ctx.rbx("lof", timeout=60)
+    _pull(ctx)
+    kept("after a pull")
+    ctx.rbx("lon", "--wait", "60", timeout=200)
+    reaches(0.5, 'print("two")\n', "Live Sync again")
+    kept("under Live Sync again")
+
+
+def a_file_that_holds_a_model(ctx: Context):
+    """SYNC-322: a .model.json file that loses and gains children changes those in Studio, and what Studio alone has
+    below the model and beside it stays."""
+    _offline(ctx)
+    ctx.write("renium.project.jsonc", """{ "schemaVersion": 1, "syncRules": [{ "pattern": "**/*.model.json", "use": "model-json", "suffix": ".model.json" }] }""")
+    gate = "src/ReplicatedStorage/Gate.model.json"
+    ctx.write(gate, """{ "className": "Model", "children": [{ "name": "Door", "className": "Part" }, { "name": "Post", "className": "Part" }] }""")
+    _push(ctx)
+    _pull(ctx)
+    names = """local names = {} for _, child in game.ReplicatedStorage.Gate:GetChildren() do names[#names + 1] = child.Name end table.sort(names)
+        return { names, game.ReplicatedStorage:FindFirstChild("Beside") ~= nil }"""
+    ctx.expect(ctx.luau(names) == [["Door", "Post"], False], f"the model of the file: {ctx.luau(names)}")
+    ctx.luau("""local storage = game.ReplicatedStorage Instance.new("Folder", storage.Gate).Name = "Only" Instance.new("Folder", storage).Name = "Beside" return true""")
+    ctx.write(gate, ctx.read(gate).replace('"Door"', '"Bar"'))
+    _push(ctx)
+    ctx.expect(ctx.luau(names) == [["Bar", "Only", "Post"], True], f"after the edit: {ctx.luau(names)}")
+
+
+def a_class_studio_does_not_know(ctx: Context):
+    """SYNC-324: a push with an instance of a class Studio does not know or cannot make names that class, leaves Studio
+    as it was and goes through once the files have another."""
+    _offline(ctx)
+    ctx.write("renium.project.jsonc", """{ "schemaVersion": 1, "syncRules": [{ "pattern": "**/*.model.json", "use": "model-json", "suffix": ".model.json" }] }""")
+    _pull(ctx)
+    gate = "src/ReplicatedStorage/Gate.model.json"
+    there = 'local gate = game.ReplicatedStorage:FindFirstChild("Gate") return { gate ~= nil and gate:FindFirstChild("Odd") ~= nil, gate ~= nil and gate:FindFirstChild("Even") ~= nil }'
+    made = """{ "className": "Model", "children": [{ "name": "Odd", "className": "CLASS" }, { "name": "Even", "className": "Part" }] }"""
+    for unknown in ("NoSuchClass", "BasePart"):
+        ctx.write(gate, made.replace("CLASS", unknown))
+        pushed = ctx.rbx("ps", "--yes", ok=None, timeout=240)
+        ctx.expect(not pushed.ok and unknown in pushed.error, f"{unknown}: the push names what Studio cannot make: {pushed.error} {str(pushed.json)[:1500]}")
+        ctx.expect(ctx.luau(there) == [False, False], f"{unknown}: nothing of it is in Studio: {ctx.luau(there)}")
+    ctx.write(gate, made.replace("CLASS", "Part"))
+    _push(ctx)
+    ctx.expect(ctx.luau(there) == [True, True], f"with a class it knows both are there: {ctx.luau(there)}")
+
+
+def a_missing_store_for_several(ctx: Context):
+    """SYNC-325: several commands at once that need a store the files lack bring it from Studio once, none says that
+    this failed, and the store has what Studio holds and all that they add."""
+    _offline(ctx)
+    ctx.luau("""local folder = Instance.new("Folder") folder.Name = "Held" folder.Parent = game.ServerStorage return true""")
+    _pull(ctx)
+    env = dict(os.environ, RENIUM_PLACE=str(ctx.root / ctx.place))
+    for turn in range(4):
+        (ctx.root / "instances/ServerStorage.renium").unlink()
+        adds = [[RBX, "ba", "ServerStorage", "-n", f"Made{turn}_{at}", "-c", "Folder", "--no-parent"] for at in range(6)]
+        running = [subprocess.Popen(add, cwd=ctx.root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace") for add in adds]
+        told = [process.communicate(timeout=120)[0] for process in running]
+        ctx.expect(all(process.returncode == 0 for process in running), f"turn {turn}: all are added: {told}")
+        ctx.expect(not any("failed" in text for text in told), f"turn {turn}: none tells of a pull that failed: {told}")
+        names = ctx.rbx("tr", "ServerStorage", json_mode=False, timeout=60).stdout
+        ctx.expect("Held" in names and all(f"Made{turn}_{at}" in names for at in range(6)), f"turn {turn}: the store has all: {names}")
+        _push(ctx)
+
+
+PAGE = """<!doctype html><html><head><style>body { margin: 0 } #shop { position: absolute; left: 200px; top: 100px; width: 400px;
+height: 300px; background: #204060; border-radius: 12px } h1 { margin: 20px; font-size: 40px; color: #fff } button { position: absolute;
+left: 50px; top: 200px; width: 300px; height: 60px; background: #ff8000; border: 0 }</style></head><body><div id="shop"><h1>Shop</h1>
+<button>Buy</button></div></body></html>"""
+
+
+def a_page_becomes_an_interface(ctx: Context):
+    """SYNC-319: mip StarterGui -m PAGE.html --push makes a ScreenGui in Scale of an HTML page: its boxes, texts and
+    colors stand in the files and in Studio."""
+    _offline(ctx)
+    _pull(ctx)
+    ctx.write("Shop.html", PAGE)
+    made = ctx.rbx("mip", "StarterGui", "-m", "Shop.html", "--push", ok=None, timeout=180)
+    if sys.platform == "linux" and "not installed" in str(made.error):
+        raise ScenarioSkip("the fonts of an installed Studio are not here")
+    ctx.expect(made.ok, f"mip: {made.error}")
+    told = ctx.luau("""local gui, texts, back, offsets = game.StarterGui:FindFirstChild("Shop"), {}, {}, 0
+        for _, item in gui:GetDescendants() do
+            if item:IsA("TextLabel") or item:IsA("TextButton") then if item.Text ~= "" then texts[#texts + 1] = item.Text end end
+            if item:IsA("GuiObject") and item.BackgroundTransparency < 1 then back[#back + 1] = item.BackgroundColor3:ToHex() end
+            if item:IsA("GuiObject") and item.Size.X.Offset ~= 0 then offsets += 1 end
+        end table.sort(texts) return { gui.ClassName, texts, back, offsets }""")
+    ctx.expect(told[0] == "ScreenGui" and told[1] == ["Buy", "Shop"], f"the texts of the page: {told}")
+    ctx.expect("204060" in told[2] and "ff8000" in told[2] and told[3] == 0, f"its colors, in Scale: {told}")
+    _alike(ctx, "a page that became an interface")
+
+
 SCENARIOS = [
     Scenario("SYNC-301", "files that are there go", "small", files_that_are_there_go),
     Scenario("SYNC-302", "values saved under other names", "small", values_saved_under_other_names),
@@ -520,4 +810,14 @@ SCENARIOS = [
     Scenario("SYNC-313", "compared with Studio", "small", compared_with_studio),
     Scenario("SYNC-314", "a union takes its shapes", "small", a_union_takes_its_shapes),
     Scenario("SYNC-315", "the files' own work", "small", the_files_own_work),
+    Scenario("SYNC-316", "conflicts one by one", "small", conflicts_decided_one_by_one),
+    Scenario("SYNC-317", "chosen values and instances", "small", chosen_values_and_instances),
+    Scenario("SYNC-318", "a script that is no Luau", "small", a_script_that_is_no_luau),
+    Scenario("SYNC-319", "a page becomes an interface", "small", a_page_becomes_an_interface),
+    Scenario("SYNC-320", "a linked file goes alone", "small", a_linked_file_goes_alone),
+    Scenario("SYNC-321", "what filters keep out of a push", "small", what_filters_keep_out_of_a_push),
+    Scenario("SYNC-322", "a file that holds a model", "small", a_file_that_holds_a_model),
+    Scenario("SYNC-323", "filters under Live Sync", "small", filters_under_live_sync),
+    Scenario("SYNC-324", "a class Studio does not know", "small", a_class_studio_does_not_know),
+    Scenario("SYNC-325", "a missing store for several", "small", a_missing_store_for_several),
 ]

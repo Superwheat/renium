@@ -6687,6 +6687,23 @@ mod tests {
     }
 
     #[test]
+    fn a_reference_by_any_word_is_written_where_its_target_is_elsewhere() -> Result<()> {
+        for word in ["settingsId", "referent", "ref"] {
+            let class = "ObjectValue";
+            let mut value =
+                SettingsBytecodeInstance::new("value".into(), class.into(), class.into(), None);
+            let to = serde_json::json!({"_type": "Ref", word: "elsewhere"});
+            value.properties.insert("Value".into(), to);
+            let (version, instances) = (SETTINGS_BINARY_VERSION, vec![value]);
+            let bytes = encode_settings_bytecode(&SettingsBytecode { version, instances })?;
+            let read = decode_settings_bytecode(&bytes)?;
+            let held = &read.instances[0].properties["Value"];
+            assert_eq!(held["settingsId"], "elsewhere", "{word}: {held}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_store_holds_as_many_instances_as_a_service_has() -> Result<()> {
         const COUNT: usize = 700_000;
         let instances = (0..COUNT)

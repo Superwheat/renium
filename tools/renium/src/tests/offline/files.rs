@@ -1930,29 +1930,6 @@ fn a_file_whose_name_is_no_instance_name_is_no_store() {
 }
 
 #[test]
-fn a_reference_by_any_word_leaves_a_store_that_can_be_written() {
-    let fx = Fixture::new("reference-words");
-    let store = fx.store_arg("Workspace");
-    for (word, id, name) in [
-        ("referent", "lobby", "Lobby"),
-        ("ref", "door", "Door"),
-        ("settingsId", "lobby", "Lobby"),
-    ] {
-        let to = json!({"_type": "Ref", word: id}).to_string();
-        fx.text(&["bs", "-f", &store, "Target", "-p", "Value", "--json", &to])
-            .ok();
-        fx.text(&["bs", "-f", &store, "-p", "Gravity", "--num", "7"])
-            .ok();
-        let held = fx.both(&["bg", "-f", &store, "Target", "Value"]);
-        assert_eq!(held["settingsId"], json!(id), "{word}");
-        assert_eq!(
-            held["pathSegments"].as_array().unwrap().last().unwrap(),
-            name
-        );
-    }
-}
-
-#[test]
 fn a_comparison_names_the_changed_values_alone_and_cuts_long_ones() {
     let (fx, other) = (Fixture::new("values-a"), Fixture::new("values-b"));
     for side in [&fx, &other] {

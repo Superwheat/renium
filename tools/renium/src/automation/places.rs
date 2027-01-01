@@ -641,6 +641,8 @@ pub(super) fn reorder(context: &BoundContext, parameters: &Value) -> Result<Valu
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+
     use super::*;
 
     #[test]
@@ -745,6 +747,27 @@ mod tests {
             projects(&context).iter().map(Path::new).collect::<Vec<_>>(),
             folders
         );
+    }
+
+    #[test]
+    fn a_place_is_renamed_while_another_program_reads_a_file_in_it() {
+        let root = crate::tests::support::temp_dir("place-read");
+        let script = root.join("places/main/src/A.luau");
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::write(&script, "return 1").unwrap();
+        let places = json!({"main": {"placeId": 3, "root": "places/main"}});
+        let manifest = json!({"gameId": 5, "placeOrder": [3], "places": places});
+        fs::write(root.join("renium.experience.json"), manifest.to_string()).unwrap();
+        let held = File::open(&script).unwrap();
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            drop(held);
+        });
+        let renamed = rename(&context_of(&root), &json!({"placeId": 3, "alias": "lobby"}));
+        reader.join().unwrap();
+        renamed.unwrap();
+        assert!(root.join("places/lobby/src/A.luau").exists());
+        assert!(!script.exists());
     }
 
     #[test]

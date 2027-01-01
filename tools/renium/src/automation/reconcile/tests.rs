@@ -7435,3 +7435,56 @@ fn work_that_studio_changed_under_goes_once_more_and_no_other() {
         assert_eq!((told.as_deref(), count - answers.len()), (tells, runs));
     }
 }
+
+#[test]
+fn what_studio_computes_anew_by_itself_is_no_value_it_lost() {
+    use super::verify::verification_values_equal;
+    let frame = |x: f64, turned: f64| json!({"_type": "CFrame", "components": [x, 2.0, 3.0, 1.0, turned, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]});
+    let speed = |x: f64| json!({"_type": "Vector3", "x": x, "y": 0.0, "z": 0.0});
+    let pack = |id: &str| json!(id);
+    for (class, name, sent, held, is_kept) in [
+        (
+            "Part",
+            "CFrame",
+            frame(1.0, 0.0),
+            frame(1.0005, 0.00005),
+            true,
+        ),
+        ("Part", "CFrame", frame(1.0, 0.0), frame(1.01, 0.0), false),
+        ("Part", "CFrame", frame(1.0, 0.0), frame(1.0, 0.001), false),
+        (
+            "Part",
+            "AssemblyLinearVelocity",
+            speed(1.0),
+            speed(9.0),
+            true,
+        ),
+        (
+            "Attachment",
+            "AssemblyLinearVelocity",
+            speed(1.0),
+            speed(9.0),
+            false,
+        ),
+        ("Part", "Size", speed(1.0), speed(9.0), false),
+        ("PackageLink", "ModifiedState", json!(0), json!(2), true),
+        ("PackageLink", "Name", json!("a"), json!("b"), false),
+        (
+            "SurfaceAppearance",
+            "TexturePack",
+            pack("rbxassetid://1"),
+            pack("rbxassetid://2"),
+            true,
+        ),
+        (
+            "SurfaceAppearance",
+            "TexturePack",
+            pack("rbxassetid://1"),
+            pack(""),
+            false,
+        ),
+    ] {
+        let equal = verification_values_equal(true, class, name, Some(&sent), Some(&held));
+        assert_eq!(equal, is_kept, "{class}.{name}: {sent} and {held}");
+    }
+}

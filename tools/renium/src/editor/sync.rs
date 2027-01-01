@@ -13691,6 +13691,82 @@ pub(crate) mod sync_tests {
         }
     }
 
+    /// Studio ends all lines in one way, so a script whose file mixes two is
+    /// known by the copy of the last sync, not by the digest of what it holds.
+    #[test]
+    fn a_script_of_mixed_line_ends_is_as_the_last_sync_left_it() -> anyhow::Result<()> {
+        use super::{EditorChangeSet, LiveSource, StudioChangedScripts, held_by_studio};
+        use crate::automation::reconcile::LastSync;
+        use crate::editor::types::{EditorHistoryEntry, EditorSourceChange};
+        use crate::snapshot::export::{SyncedFiles, collect_publish_hashes};
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        let root = crate::tests::support::temp_dir("mixed-line-ends");
+        let file = PathBuf::from("src/ServerStorage/Code.luau");
+        std::fs::create_dir_all(root.join("src/ServerStorage"))?;
+        std::fs::write(root.join(&file), "one\r\ntwo\nthree\n")?;
+        let paths = [file.clone()];
+        let state = root.join(".renium/reconcile/pair.pull.rmp");
+        std::fs::create_dir_all(state.parent().unwrap())?;
+        let synced = SyncedFiles {
+            path: state.clone(),
+            ..Default::default()
+        };
+        let hashes = collect_publish_hashes(&root, &paths)?;
+        let synced = synced.remember(&paths, &[], &hashes, Default::default())?;
+        let mut args = crate::cli::PushEditorChangesArgs::new(
+            crate::cli::ProjectSourceArgs {
+                project_root: root.clone(),
+                src_root: "src".into(),
+            },
+            crate::cli::BridgeConnectionArgs::local(0.1),
+        );
+        args.last_sync = Some(Arc::clone(&synced.hashes));
+        args.pair_state = Some(LastSync {
+            state,
+            place: Arc::new(|| None),
+            files: Arc::new(Some(synced).into()),
+            sent: false,
+        });
+        let (service, id) = ("ServerStorage".to_string(), Some("code".to_string()));
+        let segments = vec![service.clone(), "Code".to_string()];
+        let changes = EditorChangeSet {
+            source_changes: vec![EditorSourceChange {
+                service: service.clone(),
+                settings_id: id.clone(),
+                path_segments: segments.clone(),
+                path_ordinals: vec![1, 1],
+                class_name: "ModuleScript".into(),
+                source: Some("one\r\ntwo\nedited\n".into()),
+                deleted: false,
+            }],
+            history_entries: vec![EditorHistoryEntry {
+                service,
+                source_path: Some(root.join(&file)),
+                settings_id: id,
+                path_segments: segments,
+                path_ordinals: vec![1, 1],
+                class_name: "ModuleScript".into(),
+                source_key: None,
+                settings_before: None,
+            }],
+            ..EditorChangeSet::default()
+        };
+        let held = |studio: &str| {
+            let live = LiveSource {
+                source: studio.into(),
+                class_name: Some("ModuleScript".into()),
+            };
+            held_by_studio(&changes, [0].iter(), &HashMap::from([(0, Ok(live))]), &args)
+        };
+        let text = held("one\ntwo\nthree")?.remove(&root.join(&file));
+        assert_eq!(text, Some(Some(b"one\ntwo\nthree\n".to_vec())));
+        let changed = held("one\ntwo\nfour").unwrap_err();
+        assert!(changed.is::<StudioChangedScripts>(), "{changed:#}");
+        Ok(())
+    }
+
     /// A push counts the scripts Studio holds without the file's final line
     /// break; other line breaks are the same script, sent or not. What stands
     /// where the push makes a script or moves one from is another script.
