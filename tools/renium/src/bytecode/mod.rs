@@ -722,8 +722,10 @@ fn high_level_context(
     if pulls {
         pull_missing_service_store(&settings_file)?;
     }
-    let loaded = config::try_load_project(None, Some(&project_root))?
-        .filter(|loaded| absolutize_under(&loaded.root, &loaded.project.source_root) == src_root);
+    let project = config::try_load_project(None, Some(&project_root))?;
+    let own_source =
+        (project.as_ref()).map(|own| absolutize_under(&own.root, &own.project.source_root));
+    let loaded = project.filter(|_| own_source.as_ref() == Some(&src_root));
     let staged = |loaded| config::stage_one_service(loaded, service);
     let projection = loaded.as_ref().map(staged).transpose()?;
     let service_dir = projection
@@ -744,7 +746,14 @@ fn high_level_context(
         )?;
         (document, None, StoreScripts::default())
     } else if loaded.is_none() {
-        return Err(config::no_project(Some(&project_root)));
+        let Some(own) = own_source else {
+            return Err(config::no_project(Some(&project_root)));
+        };
+        bail!(
+            "This project has its sources in {}, not in {}",
+            own.display(),
+            src_root.display()
+        );
     } else {
         return Err(missing_service_store_error(&settings_file));
     };
@@ -6700,6 +6709,32 @@ mod case_move_tests {
             assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "{}", to.display());
             fs::remove_file(&to).unwrap();
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod whole_write_tests {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    /// A folder that takes no new file stands for a full disk.
+    #[test]
+    fn files_change_only_once_all_of_them_are_written() {
+        let root = crate::tests::support::temp_dir("whole-write");
+        let (first, full) = (root.join("a.luau"), root.join("z"));
+        fs::create_dir(&full).unwrap();
+        let last = full.join("b.luau");
+        for file in [&first, &last] {
+            fs::write(file, "before").unwrap();
+        }
+        let node = fs::metadata(&first).unwrap().ino();
+        let writes = [&first, &last].map(|file| (file.clone(), b"after".to_vec()));
+        fs::set_permissions(&full, fs::Permissions::from_mode(0o555)).unwrap();
+        let written = write_file_mutations(&writes.into(), &[], &BTreeMap::new());
+        fs::set_permissions(&full, fs::Permissions::from_mode(0o755)).unwrap();
+        written.unwrap_err();
+        assert_eq!(fs::read_to_string(&first).unwrap(), "before");
+        assert_eq!(fs::metadata(&first).unwrap().ino(), node, "was replaced");
     }
 }
 
