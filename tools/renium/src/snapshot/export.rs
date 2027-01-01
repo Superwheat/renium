@@ -3054,7 +3054,8 @@ pub(crate) fn drop_sent_stages() {
 
 /// Has the stage that a push left hold `paths` as the project does: a file
 /// that was written since, there or here, has another time. False where it has
-/// to be copied anew. The project file of the stage is its own.
+/// to be copied anew. The project file of the stage is its own, and of the
+/// project's private folder it gets the listed files, each time.
 fn bring_up_to_date(
     (project_root, staged_root): (&Path, &Path),
     paths: &[PathBuf],
@@ -3062,10 +3063,15 @@ fn bring_up_to_date(
 ) -> Result<bool> {
     let _span = crate::app::profile::span("sent stage brought up to date");
     let plain = |part: std::path::Component| matches!(part, std::path::Component::Normal(_));
-    let private = |path: &Path| path.starts_with(".renium");
-    if !(paths.iter()).all(|path| {
-        path.components().all(plain) && !private(path) || !project_root.join(path).exists()
-    }) {
+    let (private, paths) =
+        (paths.iter()).partition::<Vec<_>, _>(|path| path.starts_with(".renium"));
+    let private = (private.into_iter())
+        .filter(|path| project_root.join(path).exists())
+        .collect::<Vec<_>>();
+    let is_plain = |path: &Path| path.components().all(plain) || !project_root.join(path).exists();
+    if !(paths.iter().chain(&private)).all(|path| is_plain(path))
+        || !(private.iter()).all(|path| project_root.join(path).is_file())
+    {
         return Ok(false);
     }
     let relative = |root: &Path, found: config::PlainStamps| {
@@ -3127,6 +3133,9 @@ fn bring_up_to_date(
     files.try_for_each(|(path, _)| {
         copy_isolated_file(&project_root.join(path), &staged_root.join(path))
     })?;
+    for path in private {
+        copy_isolated_path(&project_root.join(path), &staged_root.join(path))?;
+    }
     Ok(true)
 }
 
@@ -6929,6 +6938,7 @@ mod publication_tests {
         write("shared/Turns", "a file now");
         write("shared/Deep/Er/D.luau", "return 5");
         write("shared/C.model.json", r#"{"className":"Model"}"#);
+        write(".renium/adapter-baseline.json", r#"{"entries":{}}"#);
         let next = send();
         assert_eq!(next.container, place);
         assert!(!next.project_root.join(".renium/aside-1").exists());
@@ -6936,6 +6946,11 @@ mod publication_tests {
         assert_ne!(beside.container, place);
         assert_eq!(holds(&next), holds(&beside));
         assert!(holds(&next).contains_key(Path::new("shared/Kit.luau")));
+        let baseline = |root: &Path| fs::read_to_string(root.join(".renium/adapter-baseline.json"));
+        let ours = baseline(&root).unwrap();
+        for stage in [&next, &beside] {
+            assert_eq!(baseline(&stage.project_root).unwrap(), ours);
+        }
         drop((next, beside));
         drop_sent_stages();
         crate::system::files::wait_for_discards();

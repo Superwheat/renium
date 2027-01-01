@@ -640,11 +640,13 @@ fn take_patches(studio: &mut Tree, patches: &[EditorBulkPropertyPatch]) -> Resul
 
 /// Takes a push into Studio as the plugin does: the instances its plan names in
 /// the stores it sends whole, and else those it creates, replaces and deletes,
-/// and the sources.
+/// and the sources. `not_taken` gets the references it lacks a target for, as
+/// the plugin tells of them.
 fn take_push(
     scopes: &BTreeMap<String, [PathBuf; 2]>,
     studio: &mut Tree,
     input: &mut MutationInput<'_>,
+    not_taken: &mut Vec<Value>,
 ) -> Result<(ProjectSnapshot, HashSet<PathBuf>)> {
     take_patches(studio, &input.plan.bulk_property_patches)?;
     let stage = &input.args.project.project_root;
@@ -680,6 +682,20 @@ fn take_push(
         .filter(|(_, value)| value["lost"] == true)
         .map(|((service, id), _)| twin(id, service))
         .collect::<HashSet<_>>();
+    let mut writes = (changes.property_changes.iter())
+        .filter_map(|change| {
+            let value = change.properties.get("Value")?;
+            let id = twin(change.settings_id.as_ref()?, &change.service);
+            let leads_out = value["pathSegments"].is_array() && value["lost"] != true;
+            let row = json!({
+                "kind": "property", "service": change.service, "settingsId": change.settings_id,
+                "pathSegments": change.path_segments, "pathOrdinals": change.path_ordinals,
+                "className": change.class_name, "name": "Value", "value": value,
+                "missing": true, "notKept": "Studio does not have it",
+            });
+            leads_out.then_some((id, row))
+        })
+        .collect::<HashMap<_, _>>();
     let deleted = (input.plan.instance_deletes.iter())
         .chain(&changes.instance_changes)
         .filter(|change| change.mode == "deleteInstances")
@@ -886,13 +902,16 @@ fn take_push(
         // The plugin leaves a reference as it is where its new target is missing,
         // unless the files lack it too.
         let held = before.nodes.get(at).and_then(|node| node.value.as_deref());
-        let held = held.filter(|_| {
-            let own = at.split('~').next().unwrap_or(at);
-            let service = placed.service_of(at).unwrap_or_default();
-            node.class == "ObjectValue"
-                && !placed.nodes.contains_key(target)
-                && !lost.contains(&twin(own, service))
-        });
+        let lacks_target = node.class == "ObjectValue" && !placed.nodes.contains_key(target);
+        let own = at.split('~').next().unwrap_or(at);
+        let own = twin(own, placed.service_of(at).unwrap_or_default());
+        let held = held.filter(|_| lacks_target && !lost.contains(&own));
+        if let Some(mut row) = writes.remove(&own).filter(|_| lacks_target) {
+            if held.is_some_and(|held| placed.nodes.contains_key(held)) {
+                row["stays"] = true.into();
+            }
+            not_taken.push(row);
+        }
         *value = held.unwrap_or(target).to_string();
     }
     for ((service, id), (source, path)) in sources {
@@ -1396,7 +1415,10 @@ impl<'a> Day<'a> {
                 }
                 let imports = !input.plan.initial_native_services.is_empty();
                 IMPORTED.set(imports.then(capture_requests));
-                let (generated, read) = take_push(&scopes, &mut studio.borrow_mut(), &mut input)?;
+                let mut not_taken = Vec::new();
+                let mut there = studio.borrow_mut();
+                let (generated, read) = take_push(&scopes, &mut there, &mut input, &mut not_taken)?;
+                drop(there);
                 note_studio(&tracker, &studio.borrow());
                 {
                     let mut tracker = tracker.lock_recover();
@@ -1405,6 +1427,9 @@ impl<'a> Day<'a> {
                     }
                 }
                 let mut summary = summary(false);
+                summary.insert("protectedWrites".into(), not_taken.into());
+                crate::editor::sync::take_unretained_writes(&mut summary, true)?;
+                summary.remove("protectedWrites");
                 let proves = {
                     let tracker = tracker.lock_recover();
                     tracker.proves || proved && tracker.switches == [false; 2]
@@ -10060,6 +10085,39 @@ fn a_reference_into_a_lost_store_follows_its_target_to_an_older_save() -> Result
     let target = refer.properties["Value"]["instanceIndex"].as_u64();
     let target = target.context("It leads out of its store")?;
     assert_eq!(store.instances[usize::try_from(target)? - 1].name, "Thing");
+    Ok(())
+}
+
+#[test]
+fn a_push_of_one_store_keeps_a_reference_whose_new_target_is_in_another() -> Result<()> {
+    let fixture = day_fixture()?;
+    let below = [
+        ("old", "Old", "Folder", "root"),
+        ("refer", "Refer", "ObjectValue", "root2"),
+    ];
+    let mut day = day_of(&fixture, &below)?;
+    let points = |day: &Day| day.studio.borrow().nodes["refer"].value.clone();
+    (day.studio.borrow_mut().nodes.get_mut("refer"))
+        .context("no holder")?
+        .value = Some("old".into());
+    day.pull(&[])?;
+    day.edit_row(json!({
+        "op": "add", "parent": "ReplicatedStorage", "name": "Fresh", "class": "Folder",
+    }))?;
+    let target = json!({"_type": "Ref", "pathSegments": ["ReplicatedStorage", "Fresh"]});
+    day.edit_row(json!({
+        "op": "set", "service": "ServerStorage", "path": "refer", "props": {"Value": target},
+    }))?;
+    let said = day.run_next("ps instances/ServerStorage.renium")?;
+    assert!(said.contains("ServerStorage.Refer.Value"), "{said}");
+    assert!(!said.contains("conflict"), "{said}");
+    assert_eq!(points(&day).as_deref(), Some("old"));
+    day.run_next("pl")?;
+    let path = path_of_reference(&day, "Refer")?;
+    assert_eq!(path, ["ReplicatedStorage", "Fresh"]);
+    day.run_next("ps")?;
+    let target = points(&day).context("no target")?;
+    assert_eq!(day.studio.borrow().nodes[&target].name, "Fresh");
     Ok(())
 }
 

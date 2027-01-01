@@ -888,7 +888,7 @@ pub(crate) fn replace_file(from: &Path, path: &Path, was_readonly: bool) -> Resu
 /// that keep it open.
 fn held_open(error: io::Error, path: &Path) -> anyhow::Error {
     #[cfg(windows)]
-    if error.kind() == io::ErrorKind::PermissionDenied {
+    if is_denied(&error) {
         let holders = super::holders::holders(path).join(", ");
         if !holders.is_empty() {
             return anyhow::Error::from(error).context(format!(
@@ -941,6 +941,16 @@ pub(crate) fn retry_denied<T>(act: impl FnMut() -> io::Result<T>) -> io::Result<
     retry_while_denied(20, act)
 }
 
+/// Whether Windows denies it, as it does while a file is held open: with
+/// "Access is denied" or, where the one that reads it shares it with nobody
+/// who moves it, with a sharing violation.
+fn is_denied(error: &io::Error) -> bool {
+    const SHARING_VIOLATION: i32 = 32;
+    cfg!(windows)
+        && (error.kind() == io::ErrorKind::PermissionDenied
+            || error.raw_os_error() == Some(SHARING_VIOLATION))
+}
+
 pub(crate) fn retry_while_denied<T>(
     tries: u32,
     mut act: impl FnMut() -> io::Result<T>,
@@ -948,11 +958,7 @@ pub(crate) fn retry_while_denied<T>(
     let mut attempt = 0;
     loop {
         match act() {
-            Err(error)
-                if cfg!(windows)
-                    && error.kind() == io::ErrorKind::PermissionDenied
-                    && attempt < tries =>
-            {
+            Err(error) if is_denied(&error) && attempt < tries => {
                 attempt += 1;
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
@@ -1791,6 +1797,34 @@ pub(crate) fn resolve_link_project_root(raw: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod reach_tests {
     use super::*;
+
+    /// What another program reads is moved aside and replaced once it is done.
+    #[test]
+    fn a_file_that_is_read_for_a_moment_is_moved_and_replaced() {
+        let folder = crate::tests::support::temp_dir("read-for-a-moment");
+        let [file, aside, next] = ["a.luau", "aside.luau", "next.luau"].map(|n| folder.join(n));
+        let read_for_a_moment = || {
+            let mut options = File::options();
+            #[cfg(windows)]
+            std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 1);
+            let held = options.read(true).open(&file).unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                drop(held);
+            })
+        };
+        fs::write(&file, "old").unwrap();
+        fs::write(&next, "new").unwrap();
+        let reader = read_for_a_moment();
+        retry_denied(|| fs::rename(&file, &aside)).unwrap();
+        reader.join().unwrap();
+        fs::rename(&aside, &file).unwrap();
+        let reader = read_for_a_moment();
+        replace_file(&next, &file, false).unwrap();
+        reader.join().unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "new");
+        fs::remove_dir_all(folder).unwrap();
+    }
 
     #[test]
     fn a_state_folder_that_went_is_not_used_again() {

@@ -185,7 +185,7 @@ fn replace(new: &Path, target: &Path) -> io::Result<Option<PathBuf>> {
     let kept = fs::hard_link(target, &aside).is_ok()
         || (!cfg!(windows) && fs::copy(target, &aside).is_ok());
     let tries = if is_guide(target) { 40 } else { 300 };
-    let replaced = while_held(tries, || {
+    let replaced = retry_while_denied(tries, || {
         let replaced = if kept {
             fs::rename(new, target)
         } else {
@@ -218,23 +218,11 @@ fn replace_in_two_steps(new: &Path, target: &Path) -> io::Result<PathBuf> {
     Ok(aside)
 }
 
-fn move_path(from: &Path, to: &Path) -> io::Result<()> {
-    while_held(300, || fs::rename(from, to))
-}
-
 /// Tries again while Windows denies it: a virus scanner holds a new program
 /// while it asks its server, Defender for up to 10 s, and Studio the plugin
 /// while it reads it.
-fn while_held<T>(tries: u32, mut act: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    const SHARING_VIOLATION: i32 = 32;
-    retry_while_denied(tries, || {
-        act().map_err(|error| match error.raw_os_error() {
-            Some(SHARING_VIOLATION) if cfg!(windows) => {
-                io::Error::new(io::ErrorKind::PermissionDenied, error)
-            }
-            _ => error,
-        })
-    })
+fn move_path(from: &Path, to: &Path) -> io::Result<()> {
+    retry_while_denied(300, || fs::rename(from, to))
 }
 
 /// Removes what of `path` can be removed.
