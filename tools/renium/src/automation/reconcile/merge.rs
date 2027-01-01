@@ -7,6 +7,8 @@ use super::moves_across::{MovedAcross, studio_moved_beside_a_removal};
 use super::unlike_rows::unlike_rows;
 use super::*;
 use crate::snapshot::export::is_store_path;
+use crate::system::files::{normalized_child_stem_key, sanitized_name};
+use std::ffi::OsStr;
 
 #[cfg(test)]
 pub(crate) fn merge_snapshots(
@@ -523,7 +525,8 @@ pub(super) fn store_without_scripts(
     (gone, folders): (&HashSet<&PathBuf>, Option<&HashSet<String>>),
 ) -> Result<Option<SettingsBytecode>> {
     let folder = script_folder_in_project(path)?;
-    if !gone.iter().any(|file| file.starts_with(&folder)) {
+    let gone_there = || gone.iter().filter(|file| file.starts_with(&folder));
+    if gone_there().next().is_none() || !may_have_scripts_at(path, store, gone_there())? {
         return Ok(None);
     }
     let _span = crate::app::profile::span("scripts without files taken out of a store");
@@ -553,6 +556,36 @@ pub(super) fn store_without_scripts(
     let mut document = settings_document(Some(store))?;
     crate::editor::paths::remove_scripts_without_files(&mut document, &service, &folder, goes)?;
     Ok(Some(document))
+}
+
+/// Whether a script of the `store` at `path` can stand at one of `files`: its
+/// name begins that of its file or, for an `init`, of the folder. One that moved
+/// has another name by then, which takes no reading of the store to see.
+pub(super) fn may_have_scripts_at<'a>(
+    path: &Path,
+    store: &SnapshotEntry,
+    files: impl Iterator<Item = &'a &'a PathBuf>,
+) -> Result<bool> {
+    let Some(structure) = super::unlike_rows::held_structure(store) else {
+        return Ok(true);
+    };
+    let key = |name: &OsStr| normalized_child_stem_key(&name.to_string_lossy());
+    let names = files.flat_map(|file| {
+        let name = file.file_name().map(key);
+        let is_init = name.as_ref().is_some_and(|name| name.starts_with("init"));
+        let folder = file.parent().filter(|_| is_init).and_then(Path::file_name);
+        [name, folder.map(key)].into_iter().flatten()
+    });
+    let names = names.collect::<Vec<_>>();
+    let may_stand = structure.instances.iter().any(|script| {
+        let begins = || {
+            let name = normalized_child_stem_key(&sanitized_name(&script.name));
+            names.iter().any(|file| file.starts_with(&name))
+        };
+        is_lua_source_class(&script.class_name) && (script.parent_index.is_none() || begins())
+    });
+    // A staged copy can have a script at a file of another name.
+    Ok(may_stand || !config::lent::scripts_of_rows(&folder_of_scripts(path)?.0).is_empty())
 }
 
 /// The most instances of stores that are merged at a time: a merge holds each
