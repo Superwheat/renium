@@ -421,12 +421,15 @@ impl<'a> Work<'a> {
                 "{mark} at {id} was not sent"
             );
         }
-        let now = self.rows()?;
-        let now = (now.iter()).filter_map(|(_, row)| self.studio_id(row));
+        let rows = self.rows()?;
+        let now = (rows.iter()).filter_map(|(_, row)| self.studio_id(row));
         let now = now.collect::<BTreeSet<_>>();
+        // One that a push made anew in Studio has another UniqueId then.
+        let is_left = |id: &str| rows.iter().any(|(_, row)| row.settings_id == id);
         for (_, row) in &before.rows {
             if let Some(id) = self.studio_id(row) {
-                anyhow::ensure!(now.contains(&id), "the files lost {} ({id})", row.name);
+                let is_left = now.contains(&id) || is_left(&row.settings_id);
+                anyhow::ensure!(is_left, "the files lost {} ({id})", row.name);
             }
         }
         Ok(())
