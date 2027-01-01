@@ -476,6 +476,11 @@ fn tracker_reply(tracker: &Tracker, params: &Value, runtime: &str) -> Value {
         reply["changeTrackerVersion"] = json!(1);
         reply["checkpointGenerations"] = Value::Object(generations);
     }
+    if params["includeGenerations"] != true {
+        for told in ["serviceGenerations", "checkpointGenerations"] {
+            reply.as_object_mut().unwrap().remove(told);
+        }
+    }
     reply
 }
 

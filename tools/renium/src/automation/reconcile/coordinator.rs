@@ -1301,6 +1301,7 @@ fn prove_start(
         "start": false,
         "capturePushProof": true,
         "captureLocalPushProof": true,
+        "includeGenerations": true,
         "pulledPushProof": since,
         "keepForPull": since.is_none(),
     });
@@ -1329,12 +1330,23 @@ fn left_by_start(
         [&ProjectSnapshot; 2],
     ),
 ) -> Result<Option<KnownFromStart>> {
-    let (Some(switches), Some(checkpoint), Some(runtime)) = (
-        HeldBack::told(studio_state).filter(|_| is_told),
-        &record.studio_checkpoint,
-        context.runtime_id.as_deref(),
-    ) else {
+    let (Some(switches), Some(runtime)) =
+        (HeldBack::told(studio_state), context.runtime_id.as_deref())
+    else {
         return Ok(None);
+    };
+    let not_kept = |reason: &str| {
+        log_global(
+            5,
+            format_args!("[renium] baseline: not kept as the start left it: {reason}"),
+        );
+        Ok(None)
+    };
+    let (true, Some(checkpoint)) = (is_told, &record.studio_checkpoint) else {
+        return not_kept(match is_told {
+            true => "Studio changed meanwhile",
+            false => "the files do not stand as in Studio",
+        });
     };
     let left = match held_back {
         Some(held) => match sent.or((!sends).then_some(&held.there)) {
@@ -1347,11 +1359,13 @@ fn left_by_start(
         }),
     };
     let Some(left) = left else {
-        return Ok(None);
+        return not_kept("the stores do not tell what is held back");
     };
     let stands = |state: &Value| checkpoint.matches_state(context, state);
-    let proof = prove_start(bridge, runtime, None, stands)?;
-    Ok(proof.map(|proof| ((proof, left), HeldEntries::new())))
+    match prove_start(bridge, runtime, None, stands)? {
+        Some(proof) => Ok(Some(((proof, left), HeldEntries::new()))),
+        None => not_kept("Studio gave no proof of what it was left with"),
+    }
 }
 
 /// Has Studio keep its `proof` from before all of it was read, and answers
