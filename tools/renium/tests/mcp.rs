@@ -47,6 +47,7 @@ impl Scratch {
             .env("LOCALAPPDATA", &self.0)
             .env("APPDATA", &self.0)
             .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_STATE_HOME")
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("CODEX_HOME")
@@ -71,8 +72,11 @@ struct Server {
 
 impl Server {
     fn start(scratch: &Scratch) -> Self {
-        let mut child = scratch
-            .command(&["mcp"])
+        Self::of(&mut scratch.command(&["mcp"]))
+    }
+
+    fn of(command: &mut Command) -> Self {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -189,6 +193,15 @@ fn a_client_initializes_lists_the_tool_and_runs_rbx() {
         server.request("resources/list", json!({}))["error"]["code"],
         -32601
     );
+    let name = |name: &str| json!({"name": name, "arguments": {}});
+    let of_roblox = server.request("tools/call", name("generate_mesh"));
+    let told = of_roblox["error"]["message"].as_str().unwrap();
+    assert!(
+        told.starts_with("Unknown tool: generate_mesh; ") && told.contains("`gm"),
+        "{told}"
+    );
+    let unknown = server.request("tools/call", name("nobodys_tool"));
+    assert_eq!(unknown["error"]["message"], "Unknown tool: nobodys_tool");
     let older = server.request(
         "initialize",
         json!({"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": client}),
@@ -784,6 +797,116 @@ fn edits_of_one_script_from_several_processes_all_land() {
         assert!(edit.wait().unwrap().success());
     }
     assert_eq!(fs::read_to_string(&script).unwrap(), source(" * 2"));
+}
+
+/// The notes of Codex are kept by something else here, so nobody writes them.
+#[test]
+#[cfg(target_os = "linux")]
+fn setup_reaches_the_agents_before_studio_has_run() {
+    let home = Scratch::new("setup");
+    for folder in [".claude", ".codex", ".renium/bin"] {
+        fs::create_dir_all(home.0.join(folder)).unwrap();
+    }
+    let link = |to: PathBuf, name: &str| {
+        std::os::unix::fs::symlink(to, home.0.join(name)).unwrap();
+    };
+    link(renium(), ".renium/bin/rbx");
+    link("/proc/version".into(), ".codex/AGENTS.md");
+    let setup = |more: &[&str]| -> Value {
+        let words = [&["--output-mode", "json", "setup"], more].concat();
+        let ran = home.command(&words).output().unwrap();
+        serde_json::from_slice(&ran.stdout).unwrap_or_else(|_| panic!("{ran:?}"))
+    };
+    let told = |said: &Value, key: &str| {
+        let agents = said[key].as_array().unwrap().iter();
+        let agents = agents.map(|agent| agent["present"] == true);
+        agents.collect::<Vec<_>>()
+    };
+    let before = setup(&["--status"]);
+    assert_eq!(before["installed"], false, "{before}");
+    assert_eq!(told(&before, "agentHints"), [false, false], "{before}");
+    assert_eq!(told(&before, "mcp"), [false, false], "{before}");
+
+    let done = setup(&[]);
+    assert_eq!(done["ok"], true, "{done}");
+    assert_eq!(done["installedTo"], Value::Null, "{done}");
+    let notes = home.0.join(".claude/CLAUDE.md");
+    assert_eq!(done["agentHintsWritten"], json!([notes]), "{done}");
+    let notes = fs::read_to_string(notes).unwrap();
+    assert!(notes.contains(&format!("Renium {VERSION} is installed")));
+    let after = setup(&["--status"]);
+    assert_eq!(told(&after, "agentHints"), [true, false], "{after}");
+    assert_eq!(told(&after, "mcp"), [true, true], "{after}");
+
+    let text = home.command(&["setup", "--status"]).output().unwrap();
+    let text = String::from_utf8_lossy(&text.stdout).into_owned();
+    for said in [
+        "Studio has not run here yet",
+        "missing from",
+        ".codex/AGENTS.md",
+    ] {
+        assert!(text.contains(said), "{text}");
+    }
+}
+
+#[test]
+fn a_new_release_is_told_beside_an_answer_once_an_hour() {
+    let scratch = Scratch::new("news");
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let found = json!({
+        "schemaVersion": 2, "checkedAtUnixMs": now.as_millis() as u64, "latestVersion": "99.0.0"
+    });
+    for folder in [
+        "Renium",
+        "Library/Application Support/Renium",
+        ".local/state/renium",
+    ] {
+        fs::create_dir_all(scratch.0.join(folder)).unwrap();
+        fs::write(
+            scratch.0.join(folder).join("update-check.json"),
+            found.to_string(),
+        )
+        .unwrap();
+    }
+    let version = format!("renium {VERSION}");
+    for (silent, news) in [("1", false), ("0", true), ("0", false)] {
+        let mut command = scratch.command(&["mcp"]);
+        let mut server = Server::of(command.env("RENIUM_NO_ADVICE", silent));
+        let answer = server.call(json!({"run": "rbx --version"}));
+        let told = texts(&answer);
+        assert_eq!(told[0], version, "{answer}");
+        assert_eq!(told.len(), if news { 2 } else { 1 }, "{answer}");
+        if news {
+            assert!(told[1].contains("99.0.0 is available"), "{answer}");
+            assert!(told[1].contains("rbx upd apply"), "{answer}");
+        }
+    }
+}
+
+#[test]
+fn an_agent_connects_whatever_is_wrong_in_the_settings() {
+    for (broken, named) in [
+        ("renium.project.jsonc", "renium.project.jsonc"),
+        (".renium/config.json", "config.json"),
+    ] {
+        let scratch = Scratch::new("broken");
+        fs::create_dir(scratch.0.join(".renium")).unwrap();
+        fs::write(
+            scratch.0.join("renium.project.jsonc"),
+            "{\"schemaVersion\": 1}",
+        )
+        .unwrap();
+        fs::write(scratch.0.join(broken), "{ \"schemaVersion\": ").unwrap();
+        let mut server = Server::start(&scratch);
+        let params = json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}});
+        let first = server.request("initialize", params);
+        assert_eq!(first["result"]["serverInfo"]["version"], VERSION, "{first}");
+        let tools = server.request("tools/list", json!({}));
+        assert_eq!(tools["result"]["tools"][0]["name"], "rbx", "{tools}");
+        let answer = server.call(json!({"args": ["tr", "Workspace"]}));
+        assert_eq!(answer["isError"], true, "{answer}");
+        assert!(texts(&answer)[0].contains(named), "{broken}: {answer}");
+    }
 }
 
 #[test]

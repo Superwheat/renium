@@ -7554,6 +7554,74 @@ mod tests {
         }
     }
 
+    /// Two Studios, one with a place on Roblox, which has every edit or not, and
+    /// one with a place nobody has saved.
+    #[test]
+    fn an_update_asks_about_places_of_this_computer_and_closes_what_it_may() {
+        use crate::studio::bridge::routing_tests::{connect_from, edit_info, fixture, respond};
+        use tungstenite::{WebSocket, protocol::Role};
+        for (action, changed_at, refused, closes, left_open) in [
+            ("ask", 0, Some("1 "), [false, false], 0),
+            (
+                "saveAndClose",
+                0,
+                Some("no saved file path"),
+                [false, false],
+                0,
+            ),
+            ("leaveOpen", 0, None, [true, false], 1),
+            ("leaveOpen", 1, None, [false, false], 2),
+            ("terminate", 1, None, [true, true], 0),
+        ] {
+            let bridge = fixture();
+            let mut processes = [("published", Some(10)), ("unsaved", None)].map(|(name, game)| {
+                let process = crate::tests::support::sleeper();
+                let mut info = edit_info(name, 20);
+                info.game_id = game;
+                let peer = connect_from(process.id(), &bridge, 0, info);
+                respond(
+                    WebSocket::from_raw_socket(peer, Role::Client, None),
+                    json!({ "changedAt": changed_at }),
+                );
+                bridge.remember_team_create(name, false);
+                process
+            });
+            let told = prepare_studios_for_update(&json!({ "localAction": action }), &bridge);
+            for (process, closes) in processes.iter_mut().zip(closes) {
+                let began = Instant::now();
+                while closes && process.try_wait().unwrap().is_none() {
+                    assert!(
+                        began.elapsed() < Duration::from_secs(10),
+                        "{action}: {told:?}"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let closed = process.try_wait().unwrap().is_some();
+                let _ = process.kill();
+                process.wait().unwrap();
+                assert_eq!(closed, closes, "{action}: {told:?}");
+            }
+            match (told, refused) {
+                (Err(error), Some(refused)) => {
+                    assert!(
+                        format!("{error:#}").contains(refused),
+                        "{action}: {error:#}"
+                    );
+                }
+                (Ok(told), None) => {
+                    assert_eq!(told["localPlaces"], 1);
+                    assert_eq!(told["leftOpen"], left_open);
+                    let opens = told["reopenTargets"].as_array().unwrap();
+                    let opens = opens.iter().map(|open| [&open["gameId"], &open["placeId"]]);
+                    let opens = opens.collect::<Vec<_>>();
+                    let again = if closes[0] { &[[10, 20]][..] } else { &[] };
+                    assert_eq!(opens, again, "{told}");
+                }
+                (told, _) => panic!("{action}: {told:?}"),
+            }
+        }
+    }
+
     #[test]
     fn a_place_file_counts_as_written_once_its_end_is_there() {
         let file =
@@ -8128,7 +8196,10 @@ mod tests {
             parameters["root"] = json!(root);
             parameters["resourceLease"] = json!(claim);
             bound_context::bind(&state, &bridge, &parameters)
-                .map(|bound| state.context(bound["id"].as_u64().unwrap()).unwrap())
+                .map(|bound| {
+                    crate::plugins::verify_lease_ack(claim.is_some(), &bound).unwrap();
+                    state.context(bound["id"].as_u64().unwrap()).unwrap()
+                })
                 .map_err(|failure| failure.0.c)
         };
         for root in [synced.as_path(), placeless.as_path()] {

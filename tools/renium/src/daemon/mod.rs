@@ -1809,7 +1809,7 @@ pub(crate) type TestAnswer = fn(u16, &Value) -> Value;
 #[cfg(test)]
 thread_local! {
     /// The daemon's answer to each request of this thread, in a test that
-    /// answers for it.
+    /// answers for it; `daemonRefuses` makes it an error.
     pub(crate) static TEST_DAEMON: std::cell::Cell<Option<TestAnswer>> =
         const { std::cell::Cell::new(None) };
 }
@@ -1902,7 +1902,11 @@ fn ask_daemon(
 ) -> Result<Option<Value>> {
     #[cfg(test)]
     if let Some(answer) = TEST_DAEMON.get() {
-        return Ok(Some(answer(operation, &parameters)).filter(|answer| !answer.is_null()));
+        let answer = answer(operation, &parameters);
+        if let Some(reason) = answer["daemonRefuses"].as_str() {
+            anyhow::bail!("{reason}");
+        }
+        return Ok(Some(answer).filter(|answer| !answer.is_null()));
     }
     let opcode = automation::opcode_by_id(operation)?;
     let in_project = match automation::turn::studio_of(operation, &parameters, project_root)? {

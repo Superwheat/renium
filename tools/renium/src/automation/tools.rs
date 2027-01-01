@@ -3510,7 +3510,80 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{lines_asked, script_grep_at, script_hits_text};
+    use super::{lines_asked, script_grep_at, script_hits_text, store_search};
+
+    #[test]
+    fn a_store_search_asks_for_what_was_typed() {
+        use crate::tests::web::Web;
+        use clap::Parser as _;
+
+        let item = json!({
+            "asset": { "id": 7, "name": "Hit", "durationSeconds": 0, "audioType": "SoundEffect" },
+            "creator": { "name": "Ann", "userId": 42, "verified": true },
+            "voting": { "upVotes": 3, "downVotes": 1 },
+        });
+        let page = json!({ "creatorStoreAssets": [item], "nextPageToken": "more" });
+        let web = Web::saying(move |asked| {
+            let user = asked.address.ends_with("/usernames/users");
+            let found = || json!({ "data": [{ "id": 42 }] });
+            Some(if user { found() } else { page.clone() }.into())
+        });
+        let found = |words: &[&str]| {
+            let typed = [&["rbx", "as"][..], words].concat();
+            let typed = crate::cli::Cli::try_parse_from(typed).unwrap().command;
+            let crate::cli::Commands::AssetSearch(args) = typed else {
+                unreachable!()
+            };
+            let found = store_search(&args, &args.query.join(" ")).unwrap();
+            let line = web.lines().pop().unwrap();
+            let (page, query) = line.split_once('?').unwrap();
+            assert_eq!(page, "GET apis.roblox.com/toolbox-service/v2/assets:search");
+            (query.to_string(), found)
+        };
+        for (words, query) in [
+            (
+                &["old", "tree"][..],
+                "searchCategoryType=Model&query=old+tree&maxPageSize=5",
+            ),
+            (
+                &["hit", "--type", "sound", "-l", "2"],
+                "searchCategoryType=Audio&query=hit&maxPageSize=2",
+            ),
+            (
+                &["hit", "--type", "mesh"],
+                "searchCategoryType=MeshPart&query=hit&maxPageSize=5",
+            ),
+            (
+                &["hit", "--type", "picture"],
+                "searchCategoryType=Decal&query=hit&maxPageSize=5",
+            ),
+            (
+                &["hit", "--type", "sfx"],
+                "searchCategoryType=Audio&query=hit&maxPageSize=5&audioTypes=SoundEffect",
+            ),
+            (
+                &["hit", "--type", "music", "--cursor", "more"],
+                "searchCategoryType=Audio&query=hit&maxPageSize=5&pageToken=more&audioTypes=Music",
+            ),
+            (
+                &["hit", "--creator", "Ann"],
+                "searchCategoryType=Model&query=hit&maxPageSize=5&userId=42",
+            ),
+        ] {
+            assert_eq!(found(words).0, query, "{words:?}");
+        }
+        let told = found(&["hit", "--type", "sfx"]).1;
+        assert_eq!(told["nextPageCursor"], "more");
+        assert_eq!(
+            told["results"],
+            json!([{
+                "id": 7, "name": "Hit", "seconds": "<1", "audioType": "SoundEffect",
+                "creator": "Ann", "creatorId": 42, "verified": true,
+            }])
+        );
+        let details = found(&["hit", "--details"]).1["results"][0].take();
+        assert_eq!([&details["upVotes"], &details["downVotes"]], [3, 1]);
+    }
 
     #[test]
     fn a_script_beside_the_project_is_named_as_one_in_it() -> anyhow::Result<()> {

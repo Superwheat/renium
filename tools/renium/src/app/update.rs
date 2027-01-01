@@ -3228,6 +3228,50 @@ mod result_tests {
         assert!(plan.unattended && plan.components.len() == 3);
     }
 
+    /// A script stands in for `curl`, which downloads whatever is asked for as
+    /// the address itself.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_of_a_release_is_taken_only_with_the_hash_the_release_signed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if !crate::tests::support::runs_for_a_new_user(concat!(
+            "app::update::result_tests::",
+            "a_file_of_a_release_is_taken_only_with_the_hash_the_release_signed"
+        )) {
+            return;
+        }
+        let stage = crate::tests::support::temp_dir("artifact");
+        let programs = crate::tests::support::program_dir("artifact");
+        let curl = programs.join("curl");
+        let script = "#!/bin/sh\nwhile [ $# -gt 2 ]; do shift; done\nprintf %s \"$2\" > \"$1\"\n";
+        fs::write(&curl, script).unwrap();
+        fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", programs.display(), env::var("PATH").unwrap());
+        // SAFETY: this process runs this test alone, and nothing else of it
+        // reads its environment now.
+        unsafe { env::set_var("PATH", path) };
+        let url = "https://github.com/Superwheat/renium/releases/download/v9.9.9/Renium.rbxm";
+        let artifact = |url: &str, sha256: String| UpdateArtifact {
+            url: url.into(),
+            sha256,
+        };
+        let signed = artifact(url, sha256_hex(url.as_bytes()).to_uppercase());
+        let bytes = fetch_artifact(&signed, &stage, "Renium.rbxm").unwrap();
+        assert_eq!(bytes, url.as_bytes());
+        assert_eq!(fs::read(stage.join("Renium.rbxm")).unwrap(), bytes);
+
+        let other = artifact(url, sha256_hex(b"what was signed"));
+        let told = fetch_artifact(&other, &stage, "other").unwrap_err();
+        let told = format!("{told:#}");
+        for part in [&signed.sha256.to_lowercase(), &other.sha256] {
+            assert!(told.contains(part.as_str()), "{told}");
+        }
+        let open = artifact("http://github.com/x", sha256_hex(b"http://github.com/x"));
+        let told = fetch_artifact(&open, &stage, "other").unwrap_err();
+        assert!(told.to_string().contains("HTTPS"), "{told}");
+        assert!(!stage.join("other").exists());
+    }
+
     #[test]
     fn a_helper_reads_its_reservation_while_the_update_writes_it() {
         let root = crate::tests::support::temp_dir("update-reservation");
