@@ -953,7 +953,10 @@ impl VerifiedFullPush {
                     }
                 }
             }
-            captured.insert(path.clone(), there.clone());
+            let now = self.left.files.get(path).and_then(Option::as_ref);
+            let sides = [now, self.project.entries.get(path)];
+            let with_sent = with_what_was_sent(there.as_ref(), sides)?;
+            captured.insert(path.clone(), with_sent.or_else(|| there.clone()));
         }
         for service in services_for_snapshot_paths(context, &sent.files) {
             moved.touched.insert(service, None);
@@ -1077,6 +1080,60 @@ impl VerifiedFullPush {
     pub(super) fn exchange_left(&mut self) {
         self.project.exchange(&mut self.left.files);
     }
+}
+
+/// What Studio has of a store beside nothing of its own since a pull, where it
+/// held it as `then`: it has `now` what pushes sent as the `files` do. `None`
+/// where the three do not hold the same instances.
+fn with_what_was_sent(
+    then: Option<&SnapshotEntry>,
+    [now, files]: [Option<&SnapshotEntry>; 2],
+) -> Result<Option<SnapshotEntry>> {
+    use crate::settings::bytecode::blocks::{reads_in_blocks, values_unlike};
+    let sides = [then, now, files].map(|side| match side {
+        Some(SnapshotEntry::File(store)) if reads_in_blocks(store) => Some(store),
+        _ => None,
+    });
+    let [Some(then), Some(now), Some(files)] = sides else {
+        return Ok(None);
+    };
+    if !same_structure_frame(then, now) {
+        return Ok(None);
+    }
+    let Some(unlike) = values_unlike(now, files)? else {
+        return Ok(None);
+    };
+    let structure = SettingsBytecode::held_structure(now)?;
+    let rows = unlike.into_keys().collect::<Vec<_>>();
+    let read = |side: &FileBytes| {
+        let rows = unlike_rows::instances_at(side, &structure.instances, &rows)?;
+        rows_as_whole(&structure.instances, rows, true)
+    };
+    let (then, has, files) = (read(then)?, read(now)?, read(files)?);
+    let mut held = has.clone();
+    for (at, row) in held.iter_mut().enumerate() {
+        let (then, files) = (&then[at], &files[at]);
+        for (row, then, files) in [
+            (&mut row.properties, &then.properties, &files.properties),
+            (&mut row.attributes, &then.attributes, &files.attributes),
+        ] {
+            let names = row.keys().chain(files.keys());
+            let apart = names.filter(|name| row.get(*name) != files.get(*name));
+            for name in apart.cloned().collect::<Vec<_>>() {
+                match then.get(&name) {
+                    Some(value) => row.insert(name, value.clone()),
+                    None => row.remove(&name),
+                };
+            }
+        }
+    }
+    Ok(Some(match held == has {
+        true => SnapshotEntry::File(now.clone()),
+        false => {
+            let held = unlike_rows::with_values_at(now, &structure, &rows, [&has, &held])?;
+            SnapshotEntry::file(held)
+        }
+    }))
 }
 
 pub(crate) type VerifiedFullPushCache = Arc<Mutex<HashMap<String, VerifiedFullPush>>>;

@@ -2,6 +2,7 @@ use super::common_state::studio_store_after;
 use super::*;
 use crate::editor::types::EditorSettingsWrite;
 use crate::settings::bytecode::blocks::bulk_diff::changed_along;
+use crate::settings::instance::rows_by_id;
 use crate::snapshot::export::is_store_path;
 use std::borrow::Cow;
 
@@ -1345,13 +1346,10 @@ pub(crate) fn append_aligned_settings_push_plan(
         (plan.target_settings_ids).push(format!("{service}/{}", root.settings_id));
     }
     let database = rbx_reflection_database::get()?;
-    fn by_id(document: &SettingsBytecode) -> AHashMap<&str, usize> {
-        let instances = document.instances.iter().enumerate();
-        instances
-            .map(|(index, instance)| (instance.settings_id.as_str(), index))
-            .collect()
-    }
-    let (desired_by_id, observed_by_id) = rayon::join(|| by_id(desired), || by_id(observed));
+    let (in_observed, in_desired) = rayon::join(
+        || rows_by_id(&desired.instances, &observed.instances),
+        || rows_by_id(&observed.instances, &desired.instances),
+    );
     let mut pending_property_removals = Vec::new();
 
     struct InstanceDelta {
@@ -1369,7 +1367,7 @@ pub(crate) fn append_aligned_settings_push_plan(
             if instance.class_name == "PackageLink" {
                 return None;
             }
-            let observed_index = observed_by_id.get(instance.settings_id.as_str()).copied();
+            let observed_index = in_observed[desired_index];
             if observed_index.is_some_and(|observed_index| {
                 is_reconciliation_protected_workspace_camera(observed, observed_index)
                     || store_instances_equal(
@@ -1449,11 +1447,8 @@ pub(crate) fn append_aligned_settings_push_plan(
     // location, so Studio creates it instead of editing the old one.
     let replaced_of = |deltas: &[InstanceDelta]| {
         let new = deltas.iter().filter(|delta| delta.observed_index.is_none());
-        new.filter_map(|delta| {
-            let id = desired.instances[delta.desired_index].settings_id.as_str();
-            observed_by_id.get(id).map(|index| (id, *index))
-        })
-        .collect::<HashMap<_, _>>()
+        new.filter_map(|delta| Some((delta.desired_index, in_observed[delta.desired_index]?)))
+            .collect::<HashMap<_, _>>()
     };
     let mut replaced_geometry = replaced_of(&instance_deltas);
     // What stands in it goes with it, also what is the same on both sides.
@@ -1463,14 +1458,12 @@ pub(crate) fn append_aligned_settings_push_plan(
             std::iter::successors(above(&row), above).any(|row| tops.contains(&row))
         };
         let gone = replaced_geometry.values().copied().collect::<HashSet<_>>();
-        let made = replaced_geometry.keys().map(|id| desired_by_id[id]);
-        let made = made.collect::<HashSet<_>>();
+        let made = replaced_geometry.keys().copied().collect::<HashSet<_>>();
         let inside = (desired.instances.par_iter().enumerate())
             .filter(|(row, instance)| {
                 instance.class_name != "PackageLink"
                     && below(desired, *row, &made)
-                    && (observed_by_id.get(instance.settings_id.as_str()))
-                        .is_some_and(|row| below(observed, *row, &gone))
+                    && in_observed[*row].is_some_and(|row| below(observed, row, &gone))
             })
             .map(|(row, _)| row)
             .collect::<HashSet<_>>();
@@ -1513,11 +1506,10 @@ pub(crate) fn append_aligned_settings_push_plan(
         selected
             .iter()
             .filter_map(|index| {
-                let id = desired.instances[*index].settings_id.as_str();
-                if replaced_geometry.contains_key(id) {
-                    return None;
+                match replaced_geometry.contains_key(index) {
+                    true => None,
+                    false => in_observed[*index],
                 }
-                observed_by_id.get(id).copied()
             })
             .collect()
     };
@@ -1601,7 +1593,7 @@ pub(crate) fn append_aligned_settings_push_plan(
                     )
             });
             if retained
-                && let Some(&o) = observed_by_id.get(inst.settings_id.as_str())
+                && let Some(o) = in_observed[i]
                 && inst.name == observed.instances[o].name
                 && inst.class_name == observed.instances[o].class_name
                 && settings_parent_id(desired, i) == settings_parent_id(observed, o)
@@ -1666,8 +1658,7 @@ pub(crate) fn append_aligned_settings_push_plan(
             // A service stays, and so does the folder the project maps.
             (instance.parent_index).is_some_and(|parent| {
                 !(observed.instances[parent].settings_id).starts_with(ABOVE_MAPPED)
-            }) && (!desired_by_id.contains_key(instance.settings_id.as_str())
-                || replaced_observed.contains(index))
+            }) && (in_desired[*index].is_none() || replaced_observed.contains(index))
                 && !is_reconciliation_protected_workspace_camera(observed, *index)
                 && !is_protected_engine_container(observed, *index)
         })

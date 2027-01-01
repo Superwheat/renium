@@ -6381,6 +6381,43 @@ fn what_both_sides_changed_beside_a_switch_of_the_panel_is_asked_about() -> Resu
 }
 
 #[test]
+fn a_pull_takes_back_what_was_sent_beside_what_a_switch_of_the_panel_holds_back() -> Result<()> {
+    for live in [false, true] {
+        for turn in 0..2 {
+            let what = format!("live {live}, {turn}");
+            let fixture = day_fixture()?;
+            let mut day = day_held_back(&fixture, [false, true], |nodes| {
+                nodes.get_mut("mark").unwrap().value = Some("studio".into());
+            })?;
+            day.counter = turn;
+            day.run(KNOWN)?;
+            day.run("pl")?;
+            day.edit_row(json!({
+                "op": "set", "service": "ReplicatedStorage", "path": "kit",
+                "attributes": {"Mine": "files"},
+            }))?;
+            if live {
+                let key = (day.coordinator).pair_key(day.context, day.bridge)?;
+                let store = PathBuf::from(&day.scopes["ReplicatedStorage"][0]);
+                assert_eq!(push_live(&day, &key, &[store])?, None, "{what}");
+            } else {
+                day.run("ps")?;
+            }
+            let taken = (day.studio.borrow_mut().nodes.get_mut("kit").unwrap())
+                .attributes
+                .remove("Mine");
+            assert!(taken.is_some(), "{what}");
+            day.run("pl")?;
+            let (_, attributes, _) = row_in_files(&day, "ReplicatedStorage", "Kit")?.unwrap();
+            assert_eq!(attributes, json!({}), "{what}");
+            let (value, ..) = row_in_files(&day, "ReplicatedStorage", "Mark")?.unwrap();
+            assert_ne!(value, json!("studio"), "{what}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_pull_after_a_push_knows_what_a_switch_of_the_panel_holds_back() -> Result<()> {
     for switches in [[false; 2], [true, false], [false, true], [true, true]] {
         for edited in ["store", "script"] {
