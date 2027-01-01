@@ -228,6 +228,10 @@ pub(crate) fn push_staged_project(
         },
         |changes| {
             amend_reconciled_changes(changes, plan)?;
+            if let Some(files) = expected_project {
+                let files = (Path::new(&context.root), files);
+                super::reference_settlement::mark_lost_references(changes, files)?;
+            }
             stage_native_bootstrap_services(changes, &initial_documents, &stores_root)
         },
         |changes| {
