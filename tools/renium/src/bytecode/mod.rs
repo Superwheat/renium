@@ -6437,30 +6437,62 @@ fn pull_service_from_studio(settings_file: &Path, loaded: &config::LoadedProject
         "bridgeWaitSeconds": 0.0,
         "exportAllProperties": false,
     });
-    match crate::daemon::daemon_control_request(
+    let pulled = crate::daemon::daemon_control_request(
         crate::automation::op::PULL,
         Some(&loaded.root),
         parameters,
         false,
-    ) {
-        Ok(result) if settings_file.exists() => {
+    );
+    if let Some(told) = told_of_pull(settings_file, service, &pulled) {
+        eprintln!("[renium] {told}");
+    }
+}
+
+/// What a command says of the pull that was to bring the store it lacked.
+fn told_of_pull(store: &Path, service: &str, pulled: &Result<Value>) -> Option<String> {
+    match pulled {
+        Ok(result) if store.exists() => {
             let kept = result["keptFileCount"]
                 .as_u64()
                 .map_or_else(String::new, |kept| {
                     format!(" and kept {kept} local file(s) it has not synced")
                 });
-            eprintln!("[renium] {service} had no store; pulled it from Studio first{kept}");
+            Some(format!(
+                "{service} had no store; pulled it from Studio first{kept}"
+            ))
         }
         // A command beside this one may have brought the store.
-        Err(error)
-            if !settings_file.exists() && !crate::automation::script_edit::no_studio(&error) =>
-        {
+        Err(error) if !store.exists() && !crate::automation::script_edit::no_studio(error) => {
             let error = format!("{error:#}");
             let reason = error.split(';').next().unwrap_or_default();
-            eprintln!("[renium] {service} has no store and the pull from Studio failed: {reason}");
+            Some(format!(
+                "{service} has no store and the pull from Studio failed: {reason}"
+            ))
         }
-        Ok(_) | Err(_) => {}
+        Ok(_) | Err(_) => None,
     }
+}
+
+#[test]
+fn a_failed_pull_is_told_only_where_no_other_command_brought_the_store() -> Result<()> {
+    let folder = crate::tests::support::temp_dir("told-of-pull");
+    let store = folder.join("Lighting.renium");
+    let told = |pulled: Result<Value>| told_of_pull(&store, "Lighting", &pulled);
+    let failed = || Err(anyhow::anyhow!("the files changed; try again"));
+    assert_eq!(
+        told(failed()).as_deref(),
+        Some("Lighting has no store and the pull from Studio failed: the files changed")
+    );
+    assert_eq!(told(Ok(json!({}))), None);
+    fs::write(&store, "")?;
+    assert_eq!(told(failed()), None);
+    assert_eq!(
+        told(Ok(json!({"keptFileCount": 2}))).as_deref(),
+        Some(
+            "Lighting had no store; pulled it from Studio first and kept 2 local file(s) it has not synced"
+        )
+    );
+    Ok(())
 }
 
 pub(crate) fn missing_service_store_error(settings_file: &Path) -> anyhow::Error {

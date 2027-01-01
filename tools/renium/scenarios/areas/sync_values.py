@@ -757,14 +757,15 @@ def a_missing_store_for_several(ctx: Context):
     env = dict(os.environ, RENIUM_PLACE=str(ctx.root / ctx.place))
     for turn in range(4):
         (ctx.root / "instances/ServerStorage.renium").unlink()
-        adds = [[RBX, "ba", "ServerStorage", "-n", f"Made{turn}_{at}", "-c", "Folder", "--no-parent"] for at in range(6)]
+        adds = [[RBX, "ba", "ServerStorage", "-n", f"Made{turn}_{at}", "-c", "Folder", "--no-parent"] for at in range(12)]
         running = [subprocess.Popen(add, cwd=ctx.root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace") for add in adds]
         told = [process.communicate(timeout=120)[0] for process in running]
         ctx.expect(all(process.returncode == 0 for process in running), f"turn {turn}: all are added: {told}")
         ctx.expect(not any("failed" in text for text in told), f"turn {turn}: none tells of a pull that failed: {told}")
-        names = ctx.rbx("tr", "ServerStorage", json_mode=False, timeout=60).stdout
-        ctx.expect("Held" in names and all(f"Made{turn}_{at}" in names for at in range(6)), f"turn {turn}: the store has all: {names}")
         _push(ctx)
+        names = ctx.luau("local names = {} for _, child in game.ServerStorage:GetChildren() do names[#names + 1] = child.Name end return names")
+        lacks = [name for name in ("Held", *(f"Made{turn}_{at}" for at in range(12))) if name not in names]
+        ctx.expect(not lacks, f"turn {turn}: a push brings all to Studio, which lacks {lacks} and has {names}")
 
 
 PAGE = """<!doctype html><html><head><style>body { margin: 0 } #shop { position: absolute; left: 200px; top: 100px; width: 400px;
