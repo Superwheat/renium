@@ -63,19 +63,20 @@ use super::syncback::{
 use super::validation::{validate_nested_project, validate_project};
 use super::write_back::Lookup;
 use super::{
-    AdapterDirection, AdapterSpec, CachedProjection, CompiledProjection, FilterDirection,
-    FilterRule, FilterScope, LoadedProject, MetadataSidecar, MountOwnership, NESTED_STAGE_STACK,
-    OwnedFilterCandidate, PROJECT_SCHEMA_VERSION, PROJECTION_CACHE, ProjectMount, ProjectNode,
-    ProjectScriptNaming, ProjectTarget, ProjectionEntry, ProjectionFieldOwner,
-    ProjectionInputStamp, ProjectionInputs, ProjectionStage, ProjectionTransform, ReverseOwner,
-    ScriptExtensionPolicy, StageRecord, StageRoot, StagedPlaces, SyncRule, absolute_path,
-    active_target_ordinals, cache_nested_script_naming, cache_script_naming, compile_glob,
-    default_project_in, default_projects_of, filter_allows_scope, filter_path_segments,
-    folder_project, is_default_project, keep_stage_document, left_copy, lent, load_nested_project,
-    mapped_sources, maps_folder_projects, name_and_row, names_alone, names_of, nested_project_name,
-    note_stage, path_key, path_segments, path_slash, project_script_naming,
-    project_source_to_staged_relative, project_source_to_staged_relatives, project_tree_nodes,
-    projection_path_key, read_metadata_sidecar, record_projection_identity, recording_stage,
+    AdapterDirection, AdapterSpec, CachedProjection, CompiledProjection, FilterAction,
+    FilterDirection, FilterRule, FilterScope, LoadedProject, MetadataSidecar, MountOwnership,
+    NESTED_STAGE_STACK, OwnedFilterCandidate, PROJECT_SCHEMA_VERSION, PROJECTION_CACHE,
+    ProjectMount, ProjectNode, ProjectScriptNaming, ProjectTarget, ProjectionEntry,
+    ProjectionFieldOwner, ProjectionInputStamp, ProjectionInputs, ProjectionStage,
+    ProjectionTransform, ReverseOwner, ScriptExtensionPolicy, StageRecord, StageRoot, StagedPlaces,
+    SyncRule, absolute_path, active_target_ordinals, cache_nested_script_naming,
+    cache_script_naming, compile_glob, default_project_in, default_projects_of,
+    filter_allows_scope, filter_path_segments, folder_project, is_default_project,
+    keep_stage_document, left_copy, lent, load_nested_project, mapped_sources,
+    maps_folder_projects, name_and_row, names_alone, names_of, nested_project_name, note_stage,
+    path_key, path_segments, path_slash, project_script_naming, project_source_to_staged_relative,
+    project_source_to_staged_relatives, project_tree_nodes, projection_path_key,
+    read_metadata_sidecar, record_projection_identity, recording_stage,
     remove_cached_script_naming, resolve_project_write_path, rojo_default_sync_rules,
     script_namings_below, source_owner_relative_path, staged_apart, take_script_namings,
     take_stage_document, validate_instance_target, with_project_target, with_row,
@@ -336,6 +337,8 @@ pub(crate) struct OwnFiles {
     none: bool,
     /// The project says of whole classes or names that they do not sync.
     filtered: bool,
+    /// Filters keep some of what Studio has from the files.
+    keeps: bool,
 }
 
 impl OwnFiles {
@@ -345,6 +348,7 @@ impl OwnFiles {
         let mut own = Self {
             none: false,
             filtered: ignores_unknown || !loaded.project.filters.is_empty(),
+            keeps: keeps_from_files(loaded),
             mapped: BTreeSet::new(),
             shared: BTreeSet::new(),
             source_root,
@@ -412,6 +416,11 @@ impl OwnFiles {
         let service = service.and_then(|service| service.as_os_str().to_str());
         self.mapped.extend(service.map(str::to_string));
         self.shared.extend(service.map(str::to_string));
+    }
+
+    /// Whether what Studio changes in `service` goes into its store as it is.
+    pub(crate) fn take(&self, service: &str) -> bool {
+        !self.keeps && self.hold(service)
     }
 
     pub(crate) fn hold(&self, service: &str) -> bool {
@@ -618,13 +627,30 @@ fn unstaged_project(loaded: &LoadedProject) -> ProjectionStage {
     }
 }
 
+/// Whether filters keep some of what Studio has from the files.
+fn keeps_from_files(loaded: &LoadedProject) -> bool {
+    (loaded.project.filters.iter()).any(|rule| {
+        rule.action == FilterAction::Ignore && rule.direction != FilterDirection::FilesToStudio
+    })
+}
+
+/// `stage_project` for what Studio has, which goes through a copy also where
+/// only filters ask for it.
+pub fn stage_captured(loaded: &LoadedProject) -> Result<ProjectionStage> {
+    stage_project_if(loaded, keeps_from_files(loaded))
+}
+
 pub fn stage_project(loaded: &LoadedProject) -> Result<ProjectionStage> {
+    stage_project_if(loaded, false)
+}
+
+fn stage_project_if(loaded: &LoadedProject, is_needed: bool) -> Result<ProjectionStage> {
     let _span = crate::app::profile::span("project stage");
     let validating = crate::app::profile::span("project validate");
     validate_project(loaded)?;
     drop(validating);
     let needed = crate::app::profile::span("project stage needed");
-    let temporary = project_requires_temporary_stage(loaded)?;
+    let temporary = is_needed || project_requires_temporary_stage(loaded)?;
     drop(needed);
     if !temporary {
         return Ok(unstaged_project(loaded));
