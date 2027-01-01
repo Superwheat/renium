@@ -3942,28 +3942,22 @@ fn export_hierarchical_model_json_node(
 
 pub(super) fn watch_adapters(loaded: &LoadedProject, interval_ms: u64) -> Result<()> {
     let project_path = loaded.path.clone();
-    let mut current = load_project(Some(&project_path), None)?;
-    validate_project(&current)?;
-    build_adapters(&current, false)?;
-    let mut announced = false;
-    loop {
-        let inputs = adapter_watch_inputs(&current)?;
-        if !announced {
-            println!("Watching {} adapter inputs", inputs.len());
-            announced = true;
-        }
-        let mut files = BTreeSet::new();
-        let mut directories = BTreeSet::new();
-        for input in &inputs {
-            if input.is_dir() {
-                directories.insert(input.clone());
-            } else {
-                files.insert(input.clone());
-            }
-        }
-        let mut watcher = FileWatcher::new(4_096)?;
+    let mut watcher = FileWatcher::new(4_096)?;
+    // Watched before they are read, so that an edit during a build has the next.
+    let build = |inputs: &mut BTreeSet<PathBuf>, watcher: &mut FileWatcher| {
+        let loaded = load_project(Some(&project_path), None)?;
+        validate_project(&loaded)?;
+        let now = adapter_watch_inputs(&loaded)?;
+        let (directories, files) = now.iter().cloned().partition(|input| input.is_dir());
         watcher.set_inputs(&files, &directories)?;
-        let debounce = Duration::from_millis(interval_ms.clamp(25, 60_000));
+        *inputs = now;
+        build_adapters(&loaded, false)
+    };
+    let mut inputs = BTreeSet::new();
+    build(&mut inputs, &mut watcher)?;
+    println!("Watching {} adapter inputs", inputs.len());
+    let debounce = Duration::from_millis(interval_ms.clamp(25, 60_000));
+    loop {
         let mut relevant = false;
         loop {
             if watcher.take_overflowed() {
@@ -3985,13 +3979,8 @@ pub(super) fn watch_adapters(loaded: &LoadedProject, interval_ms: u64) -> Result
             }
             break;
         }
-        match load_project(Some(&project_path), None).and_then(|next| {
-            validate_project(&next)?;
-            build_adapters(&next, false)?;
-            Ok(next)
-        }) {
-            Ok(next) => current = next,
-            Err(error) => eprintln!("Adapter build failed: {error:#}"),
+        if let Err(error) = build(&mut inputs, &mut watcher) {
+            eprintln!("Adapter build failed: {error:#}");
         }
     }
 }

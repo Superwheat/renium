@@ -648,12 +648,12 @@ def small_edits_in_a_big_place_stay_quick(ctx: Context, project: Project):
         ctx.rbx("l", "for _, name in { 'RowHeap', 'RojoParts' } do local made = workspace:FindFirstChild(name) if made then made:Destroy() end end", ok=None, timeout=120)
 
 
-def _until(ctx: Context, what: str, holds, seconds: float = 60):
+def _until(ctx: Context, what: str, holds, seconds: float = 60, pause: float = 0.1):
     deadline = time.monotonic() + seconds
     while not holds():
         if time.monotonic() > deadline:
             raise AssertionError(f"{what}: {ctx.rbx('lst', ok=None, timeout=60).stdout[:600]}")
-        time.sleep(0.1)
+        time.sleep(pause)
 
 
 def live_sync_tells_why_it_is_off(ctx: Context):
@@ -1016,7 +1016,7 @@ def watched_roblox_ts_build(ctx: Context):
 def watched_adapters(ctx: Context):
     """SYNC-523: `rbx ad watch` writes the modules again after each edit of a source, also one saved by way of another
     file, tells of a source or a project file that is broken and goes on with the modules as they were, and follows a
-    new adapter in the project file."""
+    new adapter in the project file. It and `rbx build --watch` miss no edit that is saved as the build before ends."""
     root = ctx.root / "adapters"
     (root / "data").mkdir(parents=True)
 
@@ -1055,10 +1055,25 @@ def watched_adapters(ctx: Context):
         _until(ctx, "the new adapter", lambda: "12" in module("B"), 15)
         write("data/B.json", '{"rounds": 52}')
         _until(ctx, "an edit of the new source", lambda: "52" in module("B"), 15)
+        for turn in range(101, 121):
+            write("data/A.json", f'{{"rounds": {turn}}}')
+            _until(ctx, f"edit {turn}, right after the build before", lambda: str(turn) in module("A"), 15, 0.001)
         ctx.expect(watch.poll() is None, "it watches still")
     finally:
         ctx.log.append("# ad watch: " + told()[-3000:])
         _kill_tree(watch)
+    script, place = "src/ServerScriptService/Main.server.luau", root / "place.rbxlx"
+    (root / script).parent.mkdir(parents=True)
+    for turn in range(1, 6):
+        write(script, f"print('before {turn}')\n")
+        place.unlink(missing_ok=True)
+        build = _spawn(ctx, ["build", "--watch", "-o", "place.rbxlx"], ctx.root / "build-at-once.log", cwd=root)
+        try:
+            _until(ctx, "the first place", place.is_file, 60, 0.001)
+            write(script, f"print('after {turn}')\n")
+            _until(ctx, f"start {turn}: the edit as the first build ended", lambda: f"after {turn}" in place.read_text(encoding="utf-8"), 15)
+        finally:
+            _kill_tree(build)
 
 
 SWITCHED = "workspace.Props"

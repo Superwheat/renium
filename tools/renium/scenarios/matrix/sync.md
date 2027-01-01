@@ -274,7 +274,7 @@ Enumerated 2026-11-01 from the push collector (`editor/sync.rs` `collect_editor_
     comes again. | plugin BridgeStudioChanges `setOptions`, BridgePluginRuntime | sync_rojo.py:switches_of_the_panel | small |
 | SYNC-523 | watched adapters | H1; a Rojo project of its own in the same Studio | `rbx ad watch`; edits of a source and of the project file, broken and whole | `rbx ad watch` writes the modules again after each edit of a source, also one saved by way of another
     file, tells of a source or a project file that is broken and goes on with the modules as they were, and follows a
-    new adapter in the project file. | config/syncback.rs `watch_adapters` | sync_rojo.py:watched_adapters | small |
+    new adapter in the project file. It and `rbx build --watch` miss no edit that is saved as the build before ends. | config/syncback.rs `watch_adapters` | sync_rojo.py:watched_adapters | small |
 | SYNC-524 | a commit from before Renium | H1; a Rojo project of its own in the same Studio | move `instances/` away under Live Sync and back; edits on both sides meanwhile | where a Git checkout takes all stores away under Live Sync, scripts go on both ways, a part Studio has new stays there and in no file, `rbx lst` tells so, and all of it comes once the stores are back. | live.rs `hold_missing_stores` | sync_rojo.py:a_commit_from_before_renium | small |
 
 ## Notes on rows without a located code path
