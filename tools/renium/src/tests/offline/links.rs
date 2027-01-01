@@ -45,40 +45,79 @@ fn a_link_target_moves_with_what_the_lock_knows_of_it() {
         assert_eq!(moved(&options).err(), said);
         assert_eq!(json_file(&fx, "renium-link.json"), manifest);
     }
+    let edit = |command: &[&str]| fx.text(&[command, &["-r", &root]].concat());
+    let store = fx.store_arg("ReplicatedStorage");
+    let folder = ["ba", "-f", &store, "-n", "Kit", "-c", "Folder"];
+    fx.text(&folder).ok();
+    // A copy goes elsewhere itself, with what was written into it, and `lk`
+    // follows.
+    let manifest = json_file(&fx, "renium-link.json");
+    let refused = moved(&["--old-path", from, "--new-path", to]).err();
+    let said = "The copy of shared still stands at ReplicatedStorage.Shared. Move it with `rbx mv --override-packages`";
+    assert!(refused.starts_with(said), "{refused}");
+    assert_eq!(json_file(&fx, "renium-link.json"), manifest);
+    let own = "--override-packages";
+    edit(&["mv", from, "ReplicatedStorage.Kit", own]).ok();
+    edit(&["lk"]).ok();
+    let target = || json_file(&fx, "renium-link.json")["links"][0]["targets"].clone();
+    assert_eq!(
+        target()[0]["path"],
+        json!(["ReplicatedStorage", "Kit", "Shared"]),
+        "{}",
+        target()
+    );
+    edit(&[
+        "mv",
+        "ReplicatedStorage.Kit.Shared",
+        "ReplicatedStorage",
+        own,
+    ])
+    .ok();
+    edit(&["rn", from, "Moved", own]).ok();
     let told = moved(&[
         "--old-service",
         "ReplicatedStorage",
         "--old-path",
-        "Shared",
+        r#"["Kit","Shared"]"#,
         "--new-service",
         "ReplicatedStorage",
         "--new-path",
-        r#"["Kit","Moved"]"#,
+        "Moved",
     ])
     .ok();
     assert_eq!(told["links"], json!(["shared"]));
-    let target = json_file(&fx, "renium-link.json")["links"][0]["targets"].clone();
-    assert_eq!(target.as_array().unwrap().len(), 1, "{target}");
-    assert!(target.to_string().contains("Moved"), "{target}");
+    assert_eq!(target().as_array().unwrap().len(), 1, "{}", target());
+    assert!(target().to_string().contains("Moved"), "{}", target());
     let after = locked();
     assert!(after.len() == 1 && after[0].0, "{after:?}");
-    fx.text(&["lk", "-r", &root]).ok();
-    let store = fx.read_store("ReplicatedStorage");
-    let held = |name: &str| {
-        store
-            .instances
-            .iter()
-            .filter(|one| one.name == name)
-            .count()
+    let held = || {
+        let store = fx.read_store("ReplicatedStorage");
+        ["Shared", "Moved", "Util"].map(|name| {
+            store
+                .instances
+                .iter()
+                .filter(|one| one.name == name)
+                .count()
+        })
     };
-    // The copy is known by its id, wherever it stands: no second one is made.
-    assert_eq!([held("Shared"), held("Moved"), held("Util")], [1, 0, 1]);
-    assert!(fx.text(&["lk", "-r", &root, "--check"]).ok()["drift"].is_null());
+    edit(&["lk"]).ok();
+    assert_eq!(held(), [0, 1, 1]);
+    assert!(edit(&["lk", "--check"]).ok()["drift"].is_null());
+
+    // Where none stands any more the next `lk` writes one, and keeps the link.
+    let gone = |copy: &str| edit(&["rm", copy, own]).ok();
+    gone("ReplicatedStorage.Moved");
+    moved(&["--old-path", "ReplicatedStorage.Moved", "--new-path", to]).ok();
+    edit(&["lk"]).ok();
+    assert_eq!(held(), [0, 1, 1]);
+    assert_eq!(json_file(&fx, "renium-link.json")["broken"], json!([]));
+    gone(to);
+    moved(&["--old-path", to, "--new-path", from]).ok();
 
     // Of several with one name the ordinals say which.
     let second = ["--old-path", from, "--new-path", to, "--new-ords", "[1,2]"];
     moved(&second).ok();
-    let ordinals = || json_file(&fx, "renium-link.json")["links"][0]["targets"][0]["ords"].clone();
+    let ordinals = || target()[0]["ords"].clone();
     assert_eq!(ordinals(), json!([1, 2]));
     let first = moved(&["--old-path", to, "--new-path", from]).err();
     assert!(first.ends_with("nothing to move."), "{first}");
