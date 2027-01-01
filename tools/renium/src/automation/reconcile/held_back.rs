@@ -205,13 +205,14 @@ impl HeldBack {
 
     /// `stand_in` of a capture of Studio staged at a root for its paths, beside
     /// the `files`. Answers whether something is held back, and what, where the
-    /// stores alone tell it.
+    /// stores alone tell it; `None`, with nothing done, where something came from
+    /// a store that is not in `paths`.
     pub(super) fn stand_in_capture(
         self,
         (root, (staged, paths)): (&Path, (&Path, &[PathBuf])),
         (state, last): (&Path, &SyncedFiles),
         (files, studio): (&ProjectSnapshot, &mut ProjectSnapshot),
-    ) -> Result<(bool, Option<HeldAtPull>)> {
+    ) -> Result<Option<(bool, Option<HeldAtPull>)>> {
         let of = |side: &ProjectSnapshot, path: &Path| match side.entries.get(path) {
             Some(SnapshotEntry::File(bytes)) => Ok(Some(bytes.clone())),
             _ => Ok(None),
@@ -223,12 +224,15 @@ impl HeldBack {
             (last, &scope),
             [&|path| of(files, path), &|path| of(studio, path)],
         )?;
+        if !stood.unread.is_empty() {
+            return Ok(None);
+        }
         stood.keep_apart(state, &scope)?;
         let entry = |bytes: &FileBytes| SnapshotEntry::File(bytes.clone());
         let states = (SnapshotEntry::Directory, entry);
         let held = stood.held_at_pull(self);
         let placed = stood.place((staged, &scope), &mut studio.entries, states)?;
-        Ok((!placed.is_empty(), held))
+        Ok(Some((!placed.is_empty(), held)))
     }
 
     /// What stands at the `paths` of Studio, and at those its scripts go by,
@@ -1048,6 +1052,19 @@ fn has_same_files(left: &[u8], right: &[u8]) -> Result<bool> {
     let unlike = values_unlike(left, right)?;
     let names_file = |names: &BTreeSet<String>| names.contains(SOURCE_PATH_CONTEXT_PROPERTY);
     Ok(unlike.is_some_and(|rows| !rows.values().any(names_file)))
+}
+
+/// Whether the scripts of two stores at `path` go by the same files: what holds
+/// one may have another name or place in one of them.
+pub(super) fn has_scripts_alike(
+    (root, path): (&Path, &Path),
+    [left, right]: [&FileBytes; 2],
+) -> Result<bool> {
+    if left == right || has_same_files(left, right)? {
+        return Ok(true);
+    }
+    let paths = |bytes: &FileBytes| script_paths_in(bytes.to_vec(), root, path);
+    Ok(paths(left)? == paths(right)?)
 }
 
 /// Whether the files left an instance as the last sync has it.

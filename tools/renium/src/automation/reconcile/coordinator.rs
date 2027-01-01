@@ -113,6 +113,8 @@ struct ReconcileCapture {
     /// Whether this is what Studio holds in every service, and not the last
     /// sync in some, which tells of nothing that is held back there.
     tells_studio: bool,
+    /// The paths Studio was read for, where it is the last sync in some.
+    read: Option<Vec<PathBuf>>,
 }
 
 /// A capture with the paths at which its sides differ, and the stores compared
@@ -190,10 +192,11 @@ impl HeldAtStart {
     }
 
     /// What is held back once Studio has all that is `now`, under the ids of the
-    /// `files` that the start left, which it `merged`. `None` where the stores
-    /// do not tell it.
+    /// `files` that the start left at `root`, which it `merged`. `None` where the
+    /// stores do not tell it.
     fn left_there(
         &self,
+        root: &Path,
         now: &ProjectSnapshot,
         [merged, files]: [&ProjectSnapshot; 2],
     ) -> Result<Option<HeldAtPull>> {
@@ -223,6 +226,14 @@ impl HeldAtStart {
         for (path, there) in &mut studio {
             let sides = [&mut own, &mut now].map(|side| side.entries.get_mut(path));
             if !take_ids_of(files.entries.get(path), sides)? {
+                return Ok(None);
+            }
+            if let [
+                Some(SnapshotEntry::File(own)),
+                Some(SnapshotEntry::File(now)),
+            ] = [&own, &now].map(|side| side.entries.get(path))
+                && !super::held_back::has_scripts_alike((root, path), [own, now])?
+            {
                 return Ok(None);
             }
             *there = now.entries.remove(path);
@@ -379,6 +390,7 @@ impl ReconcileCapture {
             link_enforcement: None,
             held_back: None,
             tells_studio: false,
+            read: None,
         }
     }
 
@@ -391,16 +403,18 @@ impl ReconcileCapture {
     }
 }
 
+/// Studio is read `whole` or where it moved since the last sync.
 fn capture_for_reconcile(
     context: &BoundContext,
     bridge: &BridgeServer,
-    setup: &PairSetup,
-    record: &PairRecord,
+    (setup, record): (&PairSetup, &PairRecord),
     studio_state: &Value,
+    whole: bool,
 ) -> Result<ReconcileCapture> {
     let phase = Instant::now();
-    let mut files = None;
-    let selective_services = match (record.synced_checkpoint(), record.baseline.as_ref()) {
+    let (mut files, mut read) = (None, None);
+    let checkpoint = record.synced_checkpoint().filter(|_| !whole);
+    let selective_services = match (checkpoint, record.baseline.as_ref()) {
         (Some(checkpoint), Some(baseline)) => {
             // The last sync tells of nothing Studio's switches hold back, and a
             // push needs all there is where the files changed something.
@@ -434,6 +448,13 @@ fn capture_for_reconcile(
             files,
         )?;
         loaded_baseline = (!synced_since).then_some(baseline);
+        if captured.is_some() {
+            read = Some(crate::snapshot::export::service_publish_paths(
+                Path::new(&context.root),
+                &bound_context::source_dir(context)?,
+                &services,
+            )?);
+        }
         captured
     } else {
         None
@@ -470,6 +491,7 @@ fn capture_for_reconcile(
         publish_paths,
         held_back: None,
         tells_studio,
+        read,
     })
 }
 
@@ -913,7 +935,7 @@ fn proved_capture(
 fn compared_capture(
     context: &BoundContext,
     bridge: &BridgeServer,
-    (setup, record): (&PairSetup, &PairRecord),
+    pair: (&PairSetup, &PairRecord),
     studio_state: &Value,
     start: HeldStart,
 ) -> Result<ComparedCapture> {
@@ -926,7 +948,7 @@ fn compared_capture(
         HeldStart::Moved { editor, .. } => {
             match capture_moved_services(context, bridge, studio_state, *editor)? {
                 Some(capture) => capture,
-                None => capture_for_reconcile(context, bridge, setup, record, studio_state)?,
+                None => capture_for_reconcile(context, bridge, pair, studio_state, false)?,
             }
         }
         HeldStart::FilesMoved(held) => {
@@ -956,23 +978,41 @@ fn compared_capture(
                 ..ReconcileCapture::of(studio_over_files(context, studio, (editor, &read))?)
             }
         }
-        HeldStart::NotHeld => capture_for_reconcile(context, bridge, setup, record, studio_state)?,
+        HeldStart::NotHeld => capture_for_reconcile(context, bridge, pair, studio_state, false)?,
     };
     #[cfg(test)]
     super::push_flow_tests::COMPARED.set(super::push_flow_tests::COMPARED.get() + 1);
+    if !stands_as_synced((context, &pair.0.key), studio_state, &mut capture)? {
+        capture = capture_for_reconcile(context, bridge, pair, studio_state, true)?;
+        stands_as_synced((context, &pair.0.key), studio_state, &mut capture)?;
+    }
+    compared(context, &pair.0.key, capture)
+}
+
+/// Has Studio's side of a `capture` stand as the last sync where it does not
+/// keep a value or its switches hold something back. Answers whether Studio was
+/// read wherever that came from.
+fn stands_as_synced(
+    (context, key): (&BoundContext, &str),
+    studio_state: &Value,
+    capture: &mut ReconcileCapture,
+) -> Result<bool> {
     let root = Path::new(&context.root);
-    unkept::stand_in(root, &setup.key, &capture.editor, &mut capture.studio)?;
+    unkept::stand_in(root, key, &capture.editor, &mut capture.studio)?;
     (capture.stage).settle_unheld(&mut capture.studio, Some(&capture.editor))?;
     if let Some(switches) = HeldBack::told(studio_state) {
-        let state = pull_state_path(root, &setup.key);
+        let state = pull_state_path(root, key);
         if let Some(last) = super::types::last_synced_files(&state) {
             let mut there = capture.studio.clone();
-            let staged = (&*capture.stage.project_root, capture.stage.publish_paths());
+            let paths = (capture.read.as_deref()).unwrap_or(capture.stage.publish_paths());
+            let staged = (&*capture.stage.project_root, paths);
             let sides = (&capture.editor, &mut capture.studio);
-            let (is_held, in_stores) =
-                switches.stand_in_capture((root, staged), (&state, &last), sides)?;
+            let stood = switches.stand_in_capture((root, staged), (&state, &last), sides)?;
+            let Some((is_held, in_stores)) = stood else {
+                return Ok(false);
+            };
             if is_held {
-                in_another_order(root, &setup.key, (&capture.editor, &mut there))?;
+                in_another_order(root, key, (&capture.editor, &mut there))?;
                 capture.held_back = Some(HeldAtStart {
                     last,
                     there,
@@ -981,7 +1021,17 @@ fn compared_capture(
             }
         }
     }
-    capture.apart = in_another_order(root, &setup.key, (&capture.editor, &mut capture.studio))?;
+    Ok(true)
+}
+
+/// The paths at which both sides of a `capture` differ.
+fn compared(
+    context: &BoundContext,
+    key: &str,
+    mut capture: ReconcileCapture,
+) -> Result<ComparedCapture> {
+    let root = Path::new(&context.root);
+    capture.apart = in_another_order(root, key, (&capture.editor, &mut capture.studio))?;
     if let Some((there, _)) = &capture.apart {
         capture.stage.place(there)?;
     }
@@ -1413,7 +1463,7 @@ fn left_by_start(
     };
     let left = match held_back {
         Some(held) => match sent.or((!sends).then_some(&held.there)) {
-            Some(now) => held.left_there(now, [merged, files])?,
+            Some(now) => held.left_there(Path::new(&context.root), now, [merged, files])?,
             None => None,
         },
         None => Some(HeldAtPull {
@@ -2974,6 +3024,7 @@ impl Coordinator {
             publish_paths,
             held_back,
             tells_studio,
+            read: _,
         } = capture;
         let keep_known = |known, files: &ProjectSnapshot| {
             keep_from_start(context, bridge, &runtime, known, files)
