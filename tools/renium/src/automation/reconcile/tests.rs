@@ -7339,3 +7339,52 @@ fn workspace_with_outside_holder(
         instances,
     }
 }
+
+/// A script is never passed over where its file is gone, whatever its name.
+#[test]
+fn a_store_may_have_scripts_at_the_files_of_its_scripts_alone() -> Result<()> {
+    use crate::tests::support::{settings_document, settings_instance};
+    let long = "Long".repeat(60);
+    let names = [
+        "Main",
+        "main",
+        "Main",
+        "init",
+        "Init.server",
+        "A.server",
+        "Bad:Name?",
+        "con",
+        "",
+        "Dot.",
+        "\u{dc}n\u{ef}",
+        "Back\\slash",
+        &long,
+        &long,
+    ];
+    let mut rows = vec![
+        settings_instance("root", "ReplicatedStorage", "ReplicatedStorage", None),
+        settings_instance("holder", "Holder", "ModuleScript", Some(0)),
+        settings_instance("held", "Held", "Script", Some(1)),
+    ];
+    rows.extend(names.iter().enumerate().map(|(at, name)| {
+        let class = ["ModuleScript", "Script", "LocalScript"][at % 3];
+        settings_instance(format!("id-{at}"), *name, class, Some(at % 2))
+    }));
+    let count = rows.len() - 1;
+    let document = settings_document(rows);
+    let folder = Path::new("src/ReplicatedStorage");
+    let path = folder.join(crate::system::files::SERVICE_SETTINGS_FILE_NAME);
+    let store = SnapshotEntry::file(encode_settings_bytecode(&document)?);
+    let may_have =
+        |file: &PathBuf| super::merge::may_have_scripts_at(&path, &store, std::iter::once(&file));
+    let files = super::merge::source_paths_by_settings_index(&document, &path)?;
+    let files = files.into_iter().flatten().collect::<Vec<_>>();
+    assert_eq!(files.len(), count);
+    for file in &files {
+        assert!(may_have(file)?, "{}", file.display());
+    }
+    for other in ["Other.luau", "Holder/Gone.luau"] {
+        assert!(!may_have(&folder.join(other))?, "{other}");
+    }
+    Ok(())
+}
