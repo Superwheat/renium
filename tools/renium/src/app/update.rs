@@ -4,6 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{Cursor, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1204,17 +1205,12 @@ fn spawn_agent_update_check() {
     let Ok(Some(reservation)) = check::reserve_agent_refresh() else {
         return;
     };
-    let mut command = Command::new(executable);
+    let mut command = crate::system::tools::hidden_command(executable);
     command
         .args(["upd", "check", "--version-only"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
     if command.spawn().is_err() {
         reservation.cancel();
     }
@@ -3017,37 +3013,104 @@ mod result_tests {
         ));
     }
 
+    /// A program called `name` below `root` that runs until its input ends.
+    #[cfg(windows)]
+    fn waiting(
+        root: &Path,
+        name: &str,
+        word: &str,
+    ) -> (std::process::ChildStdin, std::process::Child) {
+        let program = root.join(name);
+        fs::create_dir_all(root).unwrap();
+        if !program.exists() {
+            fs::copy(r"C:\Windows\System32\cmd.exe", &program).unwrap();
+        }
+        let mut child = crate::system::tools::hidden_command(program)
+            .arg(word)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        (child.stdin.take().unwrap(), child)
+    }
+
     #[cfg(windows)]
     #[test]
     fn what_plays_sounds_and_counts_frames_ends_before_its_folder_is_replaced() {
-        use std::os::windows::process::CommandExt;
-
+        // Wine tells no process the command line of another.
+        if crate::tests::support::is_wine() {
+            return;
+        }
         let root = crate::tests::support::temp_dir("workers-under");
-        let program = root.join("rbx.exe");
-        fs::copy(r"C:\Windows\System32\cmd.exe", &program).unwrap();
-        let start = |command: &str| {
-            std::process::Command::new(&program)
-                .arg(command)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .creation_flags(0x0800_0000)
-                .spawn()
-                .unwrap()
+        let [core, beside] = ["core", "core-b"].map(|folder| root.join(folder));
+        let mut others = [
+            waiting(&beside, "rbx.exe", "fps-worker"),
+            waiting(&core, "other.exe", "fps-worker"),
+            waiting(&core, "rbx.exe", "mcp"),
+        ];
+        let mut workers = [
+            waiting(&core, "rbx.exe", "fps-worker"),
+            waiting(&core, "rbx.exe", "audio-global-worker"),
+        ];
+        stop_audio_and_fps_workers_under(&core);
+        let since = Instant::now();
+        for (_, worker) in &mut workers {
+            while worker.try_wait().unwrap().is_none() {
+                assert!(since.elapsed() < Duration::from_secs(20), "it still runs");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        for (_, other) in &mut others {
+            assert!(other.try_wait().unwrap().is_none());
+            other.kill().unwrap();
+            other.wait().unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn each_other_renium_that_runs_is_told_with_its_program() {
+        const ROLE: &str = "RENIUM_TEST_ROLE";
+        let test =
+            "app::update::result_tests::each_other_renium_that_runs_is_told_with_its_program";
+        let root = crate::tests::support::temp_dir("running-renium");
+        if std::env::var_os(ROLE).is_none() {
+            let own = root.join("renium.exe");
+            fs::copy(std::env::current_exe().unwrap(), &own).unwrap();
+            let mut alone = crate::system::tools::hidden_command(own);
+            let ran = alone.args(["--exact", test]).env(ROLE, "1").output();
+            let said = String::from_utf8_lossy(&ran.unwrap().stdout).into_owned();
+            assert!(said.contains(" 1 passed;"), "{said}");
+            return;
+        }
+        let handles = || {
+            let mut count = 0;
+            // SAFETY: the handle always stands for this process.
+            unsafe {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentProcess, GetProcessHandleCount,
+                };
+                assert_ne!(GetProcessHandleCount(GetCurrentProcess(), &mut count), 0);
+            }
+            count
         };
-        let mut workers = ["fps-worker", "audio-global-worker"].map(start);
-        let mut server = start("mcp");
-        stop_audio_and_fps_workers_under(&root.join("other"));
-        for worker in &mut workers {
-            assert!(worker.try_wait().unwrap().is_none());
+        let (_input, mut other) = waiting(&root, "rbx.exe", "mcp");
+        let (_held, mut stranger) = waiting(&root, "other.exe", "mcp");
+        let told = renium_processes();
+        let image = root.join("rbx.exe").to_string_lossy().into_owned();
+        assert!(told.contains(&(other.id(), image)), "{told:?}");
+        let strangers = [std::process::id(), stranger.id()];
+        assert!(told.iter().all(|(pid, _)| !strangers.contains(pid)));
+        let before = handles();
+        for _ in 0..40 {
+            renium_processes();
         }
-        stop_audio_and_fps_workers_under(&root);
-        for worker in &mut workers {
-            worker.wait().unwrap();
+        assert!(handles() < before + 40);
+        for started in [&mut other, &mut stranger] {
+            started.kill().unwrap();
+            started.wait().unwrap();
         }
-        assert!(server.try_wait().unwrap().is_none());
-        server.kill().unwrap();
-        server.wait().unwrap();
     }
 
     #[test]

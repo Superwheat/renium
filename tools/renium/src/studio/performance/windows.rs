@@ -973,3 +973,227 @@ fn last_error(context: &str) -> anyhow::Error {
     let code = unsafe { GetLastError() };
     anyhow!("{context} (Windows error {code})")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::studio::input::terminate_studio_process;
+
+    /// A program that has started another one, as Studio does.
+    struct Family {
+        child: std::process::Child,
+        other: u32,
+        identity: String,
+    }
+
+    impl Family {
+        fn new() -> Self {
+            let mut command = crate::system::tools::hidden_command("cmd");
+            command.args(["/c", "ping -n 60 127.0.0.1"]);
+            let child = command
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let started = std::time::Instant::now();
+            let other = loop {
+                let running = crate::system::processes::running().unwrap();
+                let mut others = running.iter().filter(|one| one.parent == child.id());
+                let ping = |name: &str| name.to_ascii_lowercase().starts_with("ping");
+                if let Some(other) = others.find(|one| ping(&one.name)) {
+                    break other.pid;
+                }
+                assert!(started.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let identity = process_identity(child.id()).unwrap();
+            Self {
+                child,
+                other,
+                identity,
+            }
+        }
+
+        fn pid(&self) -> u32 {
+            self.child.id()
+        }
+
+        fn identity(&self) -> Option<&str> {
+            Some(&self.identity)
+        }
+    }
+
+    impl Drop for Family {
+        fn drop(&mut self) {
+            for pid in [self.other, self.pid()] {
+                let _ = terminate_studio_process(pid);
+            }
+            let _ = self.child.wait();
+        }
+    }
+
+    #[test]
+    fn a_studio_is_measured_with_the_programs_it_started() {
+        let family = Family::new();
+        let (pid, known) = (family.pid(), family.identity());
+        let tree = process_tree(pid).unwrap();
+        assert!(tree.contains(&pid) && tree.contains(&family.other));
+        assert!(!tree.contains(&std::process::id()));
+        let alone = process_tree_commit(family.other).unwrap();
+        let both = process_tree_commit(pid).unwrap();
+        let is_told = !crate::tests::support::is_wine();
+        assert!(!is_told || alone > 50_000 && both > alone, "{alone} {both}");
+
+        assert!(process_allowed_affinity(pid, known).unwrap().unwrap() > 0);
+        assert!(process_priority_class(pid, known).unwrap().unwrap() > 0);
+        assert!(process_allowed_affinity(pid, Some("1")).is_err());
+        assert!(process_priority_class(pid, Some("1")).is_err());
+        let line = process_command_line(pid).unwrap_or_default();
+        assert!(!is_told || line.contains("ping -n 60"), "{line}");
+
+        let machine = commit_info().unwrap();
+        assert!(both < machine.total && machine.total <= machine.limit);
+        let key = calibration_key();
+        assert!(key.starts_with("windows-") && key.contains("-ac"), "{key}");
+        assert_eq!(
+            backend_locator("one of two", "12:3"),
+            r"Local\Renium.Performance.one-of-two.12-3"
+        );
+    }
+
+    #[test]
+    fn a_profile_holds_a_studio_until_it_is_taken_back() {
+        if crate::tests::support::is_wine() {
+            // It lets nobody ask whether a process belongs to a job.
+            return;
+        }
+        let family = Family::new();
+        let (pid, identity) = (family.pid(), family.identity.as_str());
+        let locator = backend_locator("test", identity);
+        let backend = BackendState::default();
+        let is_held = || backend.with_existing_job(&locator, |_| Ok(())).unwrap();
+        let original = OriginalControls {
+            affinity_mask: process_allowed_affinity(pid, None).unwrap(),
+            priority_class: process_priority_class(pid, None).unwrap(),
+        };
+        let now = || {
+            (
+                process_allowed_affinity(pid, None).unwrap(),
+                process_priority_class(pid, None).unwrap(),
+            )
+        };
+        let before = now();
+        let plan = ControlPlan {
+            cpu_hundredths: 5000,
+            cores: 1,
+            memory: super::super::MemoryPlan::None,
+            priority: Priority::BelowNormal,
+            crash_risk_accepted: false,
+        };
+        let neutral = |identity| {
+            neutralize(&backend, pid, identity, &locator, original)
+                .unwrap()
+                .neutral
+        };
+        assert!(is_held().is_none() && neutral(identity));
+
+        let of_the_holder = create_job(Some(&locator)).unwrap();
+        preflight(pid, identity, &locator).unwrap();
+        assert!(preflight(pid, "1", &locator).is_err());
+        const CAP: u64 = 512 << 20;
+        let put = |identity, plan: &ControlPlan| {
+            apply(&backend, pid, identity, &locator, plan, original, Some(CAP))
+        };
+        assert!(put("1", &plan).is_err());
+        assert_eq!(now(), before);
+
+        let put_on = put(identity, &plan).unwrap();
+        assert_eq!(put_on.cpu_hundredths, Some(5000));
+        assert_eq!(put_on.memory_cap_bytes, Some(CAP));
+        assert!(put_on.priority == Some(Priority::BelowNormal) && !put_on.neutral);
+        assert!(put_on.assigned_processes >= 2 && put_on.skipped_processes.is_empty());
+        let (cores, priority) = now();
+        assert_eq!(cores, put_on.affinity_mask);
+        assert_eq!(cores.unwrap().count_ones(), 1);
+        assert_eq!(priority, Some(BELOW_NORMAL_PRIORITY_CLASS));
+        let more = ControlPlan {
+            cores: 65,
+            ..plan.clone()
+        };
+        assert!(put(identity, &more).is_err(), "more than there are");
+
+        assert!(neutral("1"), "that one has ended");
+        assert_eq!(now().1, Some(BELOW_NORMAL_PRIORITY_CLASS));
+        assert!(neutral(identity));
+        assert_eq!(now(), before);
+        let held = backend.with_existing_job(&locator, query_job).unwrap();
+        let held = held.unwrap();
+        assert!(held.neutral && held.cpu_hundredths.is_none() && held.memory_cap_bytes.is_none());
+
+        drop(of_the_holder);
+        assert!(is_held().is_some());
+        backend.release(&locator);
+        assert!(is_held().is_none(), "the job is let go");
+    }
+
+    #[test]
+    fn the_holder_of_a_profile_stays_as_long_as_its_studio() {
+        let family = Family::new();
+        let pid = family.pid();
+        let locator = backend_locator("holder", &family.identity);
+        assert!(run_holder(pid, "1", &locator).is_err());
+        let holder = {
+            let (identity, locator) = (family.identity.clone(), locator.clone());
+            std::thread::spawn(move || run_holder(pid, &identity, &locator))
+        };
+        let started = std::time::Instant::now();
+        while open_job(&locator).unwrap().is_none() {
+            assert!(!holder.is_finished() && started.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!holder.is_finished());
+        drop(family);
+        holder.join().unwrap().unwrap();
+        assert!(open_job(&locator).unwrap().is_none());
+    }
+
+    #[test]
+    fn limits_that_windows_did_not_take_are_told() {
+        let plan = ControlPlan {
+            cpu_hundredths: 2500,
+            cores: 2,
+            memory: super::super::MemoryPlan::None,
+            priority: Priority::Low,
+            crash_risk_accepted: false,
+        };
+        let taken = AppliedReadback {
+            cpu_hundredths: Some(2500),
+            affinity_mask: Some(3),
+            memory_cap_bytes: Some(1 << 30),
+            priority: Some(Priority::Low),
+            ..AppliedReadback::default()
+        };
+        let verify =
+            |readback: &AppliedReadback| verify_readback(&plan, 3, Some(1 << 30), readback);
+        assert!(verify(&taken).is_ok());
+        let change = |change: fn(&mut AppliedReadback)| {
+            let mut readback = taken.clone();
+            change(&mut readback);
+            verify(&readback).is_err()
+        };
+        assert!(change(|it| it.cpu_hundredths = None));
+        assert!(change(|it| it.affinity_mask = Some(1)));
+        assert!(change(|it| it.priority = Some(Priority::Normal)));
+        assert!(change(|it| it.memory_cap_bytes = None));
+        for priority in [Priority::Normal, Priority::BelowNormal, Priority::Low] {
+            assert!(priority_from_class(priority_class(priority)) == Some(priority));
+        }
+        assert_eq!(first_set_bits(0b101_1010, 3), 0b1_1010);
+
+        let sample = |single, multi| BenchmarkSample { single, multi };
+        assert!(validate_baseline(&sample(100.0, 100.0), &sample(81.0, 120.0)).is_ok());
+        assert!(validate_baseline(&sample(100.0, 100.0), &sample(79.0, 100.0)).is_err());
+        assert!(validate_baseline(&sample(100.0, 100.0), &sample(100.0, 130.0)).is_err());
+    }
+}

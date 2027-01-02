@@ -77,6 +77,7 @@ mod coordinator;
 #[cfg(test)]
 mod escape_tests;
 mod file_edits;
+mod gone_folders;
 mod guards;
 mod held_back;
 mod identity;

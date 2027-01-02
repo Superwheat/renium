@@ -191,26 +191,24 @@ fn end_with_this_process(child: &Child) {
     }
 }
 
-#[cfg(unix)]
-fn configure_watched_process(command: &mut Command) {
-    use std::os::unix::process::CommandExt;
-
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setpgid(0, 0) == 0 {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error())
-            }
-        });
-    }
-}
-
-#[cfg(windows)]
-fn configure_watched_process(command: &mut Command) {
-    use std::os::windows::process::CommandExt;
-
-    command.creation_flags(0x00000200 | 0x08000000);
+fn watched_command(program: impl AsRef<OsStr>) -> Command {
+    let command = crate::system::tools::hidden_command(program);
+    #[cfg(unix)]
+    let command = {
+        use std::os::unix::process::CommandExt;
+        let mut command = command;
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setpgid(0, 0) == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            });
+        }
+        command
+    };
+    command
 }
 
 #[cfg(unix)]
@@ -262,14 +260,13 @@ impl RobloxTsWatch {
             bail!("--ts always requires {}", package.display());
         }
         let (executable, command_args) = roblox_ts_command(loaded, true)?;
-        let mut command = Command::new(executable);
+        let mut command = watched_command(executable);
         command
             .args(command_args)
             .current_dir(&loaded.root)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        configure_watched_process(&mut command);
         let mut child = command.spawn().context("Failed to start roblox-ts watch")?;
         #[cfg(unix)]
         end_with_this_process(&child);
@@ -1221,10 +1218,9 @@ mod tests {
             true => ["cmd", "/c", "ping -n 60 127.0.0.1"],
             false => ["sh", "-c", "sleep 60 & echo $!; wait"],
         };
-        let mut command = Command::new(words[0]);
+        let mut command = watched_command(words[0]);
         command.args(&words[1..]).stdin(Stdio::null());
         command.stdout(Stdio::piped()).stderr(Stdio::null());
-        configure_watched_process(&mut command);
         let began = Instant::now();
         let mut compiler = command.spawn().unwrap();
         #[cfg(windows)]

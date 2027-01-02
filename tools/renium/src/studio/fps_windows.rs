@@ -106,6 +106,8 @@ mod tests {
         let status = backend.step(Action::Status).unwrap();
         assert!(!status.unlocked);
         assert!(!status.hook_installed);
+        assert!(!status.focused, "it has no window");
+        assert!(Backend::new(0).is_err(), "nobody can hold that one");
         assert!(backend.controller.is_none());
         assert!(!fps_helper_loaded(pid).unwrap());
         other.kill().unwrap();

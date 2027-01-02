@@ -2130,6 +2130,38 @@ mod platform {
     }
 
     #[test]
+    fn a_process_that_has_ended_counts_as_ended() {
+        let mut running = crate::tests::support::sleeper();
+        let pid = running.id();
+        assert!(process_executable_path(pid).is_ok());
+        terminate_studio_process(pid).unwrap();
+        assert!(running.try_wait().unwrap().is_some());
+        terminate_studio_process(u32::MAX - 3).unwrap();
+    }
+
+    #[test]
+    fn a_thread_counts_pixels_as_before_after_a_look_at_a_window() {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetThreadDpiAwarenessContext() -> isize;
+            fn AreDpiAwarenessContextsEqual(one: isize, other: isize) -> i32;
+            fn SetThreadDpiAwarenessContext(value: isize) -> isize;
+        }
+        const UNAWARE: isize = -1;
+        const PER_MONITOR_V2: isize = -4;
+        // SAFETY: the calls take no pointers.
+        let is = |context| unsafe {
+            AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), context) != 0
+        };
+        unsafe { SetThreadDpiAwarenessContext(UNAWARE) };
+        assert!(is(UNAWARE));
+        let looking = super::ThreadDpiAwareness::per_monitor_v2();
+        assert!(is(PER_MONITOR_V2));
+        drop(looking);
+        assert!(is(UNAWARE));
+    }
+
+    #[test]
     fn a_program_without_a_drive_letter_gets_the_one_of_its_volume() {
         let drives = [
             (r"\Device\HarddiskVolume1", "D:"),

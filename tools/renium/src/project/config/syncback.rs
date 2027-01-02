@@ -1064,7 +1064,8 @@ impl ReversePlan {
 
     /// Plans to remove those of the `folders` in `place` that no instance of
     /// `document` stands for and that hold nothing, `EMPTY_FOLDER_FILES`
-    /// aside, once the plan is applied.
+    /// aside, once the plan is applied. Notes those that other files which make no
+    /// instance keep.
     fn drop_folders(
         &mut self,
         loaded: &LoadedProject,
@@ -1085,9 +1086,18 @@ impl ReversePlan {
         }
         let index = OnceCell::new();
         let apart = cached_script_naming(&place.folder).apart;
+        let described = LazyCell::new(|| DescribedFiles::of_project(Some(loaded.clone())));
+        let own = (found.files.iter().filter(stays)).filter(|file| {
+            !crate::snapshot::export::holds_instances(file)
+                && !super::only_gives_values(file)
+                && !described.holds(file)
+        });
+        let kept = own.flat_map(|file| file.ancestors().skip(1));
+        let kept = (kept.take_while(|_| !found.folders.is_empty())).collect::<HashSet<_>>();
         let mut folders = Vec::new();
         for folder in found.folders.iter().rev() {
-            if filled.contains(folder.as_path()) || path_is_ignored(loaded, folder)? {
+            let is_filled = filled.contains(folder.as_path());
+            if is_filled && !kept.contains(folder.as_path()) || path_is_ignored(loaded, folder)? {
                 continue;
             }
             let index = index.get_or_init(|| EditorDocumentIndex::new(document));
@@ -1097,7 +1107,14 @@ impl ReversePlan {
                 let below = |parent: &usize| index.folders_named(document, *parent, name, apart);
                 instances = instances.iter().flat_map(below).collect();
             }
-            if instances.is_empty() {
+            if instances.is_empty() && is_filled {
+                self.unheld.push(Unheld {
+                    service: store_service(document).unwrap_or_default().to_string(),
+                    path: folder.clone(),
+                    kind: UnheldKind::Absent,
+                    note: None,
+                });
+            } else if instances.is_empty() {
                 folders.push(folder.clone());
             }
         }
@@ -1307,6 +1324,87 @@ fn described_then(loaded: &LoadedProject, last_sync: &SyncedFiles) -> BTreeSet<S
     services
 }
 
+/// What stands in the script files that are put back until Studio's text does.
+const NOT_IN_STUDIO: &str = "-- not in Studio";
+
+/// The projects in folders, the scripts of folders and the files that say the class of
+/// one that the files lost since the last sync. They are put back into the staged copy:
+/// what Studio has of them is not new, and only these files say where it belongs.
+#[derive(Default)]
+struct PutBack {
+    /// The folders, each with the topmost one that was made for it, and whether others
+    /// than scripts are put back into it.
+    folders: Vec<([PathBuf; 2], bool)>,
+    scripts: Vec<PathBuf>,
+}
+
+impl PutBack {
+    fn of(loaded: &LoadedProject, last: &SyncedFiles) -> Result<Self> {
+        use crate::automation::reconcile::is_source_path;
+        let mut lost = Self::default();
+        for (folder, is_described) in &last.lost {
+            let at = loaded.root.join(folder);
+            let missing = at.ancestors().take_while(|above| !above.exists());
+            let top = missing.last().unwrap_or(&at).to_path_buf();
+            let mut is_described = *is_described;
+            for (path, _) in last.hashes.at_and_below(folder) {
+                let file = loaded.root.join(path);
+                let bytes = match is_source_path(path) {
+                    true => Some(NOT_IN_STUDIO.into()),
+                    false => last.kept(path),
+                };
+                let Some(bytes) = bytes else { continue };
+                crate::system::files::write_bytes_if_changed(&file, &bytes)?;
+                is_described |= !is_source_path(path);
+                lost.scripts.extend(is_source_path(path).then_some(file));
+            }
+            lost.folders.push(([at, top], is_described));
+        }
+        lost.tell_listings();
+        Ok(lost)
+    }
+
+    /// What was listed of the copy before lacks these, or has them.
+    fn tell_listings(&self) {
+        if !self.folders.is_empty() {
+            crate::system::listing::list_again();
+        }
+    }
+
+    fn has_described_in(&self, folder: &Path) -> bool {
+        let mut described = self
+            .folders
+            .iter()
+            .filter(|(_, is_described)| *is_described);
+        described.any(|([lost, _], _)| lost.starts_with(folder))
+    }
+
+    /// Takes away again what Studio has nothing of, which `unheld` tells of a project.
+    fn settle(self, unheld: &mut Vec<Unheld>) -> Result<()> {
+        for ([folder, top], _) in &self.folders {
+            let is_gone = |it: &Unheld| it.kind == UnheldKind::Gone && it.path == *folder;
+            if unheld.iter().any(is_gone) {
+                unheld.retain(|it| !is_gone(it));
+                fs::remove_dir_all(folder)?;
+            }
+            for script in self.scripts.iter().filter(|it| it.starts_with(folder)) {
+                if fs::read(script).is_ok_and(|text| text == NOT_IN_STUDIO.as_bytes()) {
+                    fs::remove_file(script)?;
+                }
+            }
+            let mut left = folder
+                .ancestors()
+                .take_while(|above| above.starts_with(top));
+            left.try_for_each(|above| match above.is_dir() {
+                true => remove_empty_folder(above),
+                false => Ok(()),
+            })?;
+        }
+        self.tell_listings();
+        Ok(())
+    }
+}
+
 /// Brings a changed staged copy back into the files of the project. Only the
 /// services the project composes are taken apart, and one that nobody wrote
 /// into since it was `dated` is what the files hold, unless its stores lack
@@ -1340,6 +1438,9 @@ pub(crate) fn syncback_project_projection(
         synced: last_sync.map(|last| (loaded.root.clone(), Arc::clone(&last.hashes))),
         ..ReversePlan::default()
     };
+    let lost = last_sync
+        .map(|last| PutBack::of(loaded, last))
+        .transpose()?;
     let mut documents = HashMap::new();
     let mut composed = BTreeSet::new();
     for folder in crate::project::storage::service_directories(stage.root())? {
@@ -1351,6 +1452,9 @@ pub(crate) fn syncback_project_projection(
             continue;
         }
         let place = mirrored_place(loaded, stage, service).filter(|_| mirrors && !gave(service));
+        let has_lost =
+            |place: &ProjectPlace| lost.iter().any(|it| it.has_described_in(&place.folder));
+        let place = place.filter(|place| !has_lost(place));
         if place.is_none() {
             composed.insert(service.to_string());
         }
@@ -1378,8 +1482,9 @@ pub(crate) fn syncback_project_projection(
     if let Some(last) = last_sync.filter(|_| !composed.is_empty()) {
         keep_aside(last, &loaded.root, &composed, &mut plan.unheld)?;
     }
-    let unheld = std::mem::take(&mut plan.unheld);
+    let mut unheld = std::mem::take(&mut plan.unheld);
     plan.apply()?;
+    lost.map_or(Ok(()), |lost| lost.settle(&mut unheld))?;
     write_project_parts(
         &loaded.root,
         (parts.iter()).map(|(part, bytes)| (part.as_path(), bytes.as_deref())),
@@ -4081,5 +4186,32 @@ fn a_comparison_copies_scripts_only_where_their_files_change() -> Result<()> {
         let texts = sources.values().map(|source| &*source.text);
         assert_eq!(texts.collect::<Vec<_>>(), [now]);
     }
+    Ok(())
+}
+
+#[test]
+fn a_model_file_keeps_its_references_where_the_project_names_it_otherwise() -> Result<()> {
+    use crate::tests::support::{settings_document, settings_instance};
+    let file = crate::tests::support::temp_dir("renamed-model").join("lib.rbxmx");
+    let document = |root: &str, word: &str| {
+        let mut text = settings_instance("b", "Word", "StringValue", Some(0));
+        text.properties.insert("Value".into(), json!(word));
+        let mut link = settings_instance("c", "Link", "ObjectValue", Some(0));
+        let to = json!({
+            "_type": "Ref", "settingsId": "b",
+            "pathSegments": [root, "Word"], "pathOrdinals": [1, 1],
+        });
+        link.properties.insert("Value".into(), to);
+        settings_document(vec![
+            settings_instance("a", root, "Folder", None),
+            text,
+            link,
+        ])
+    };
+    let before = crate::rbx::model::encode_settings_model(&document("lib", "before"), false)?;
+    fs::write(&file, &before)?;
+    let now = reverse_model_bytes(&file, &document("Named", "after"), &HashMap::new())?;
+    let text = String::from_utf8(before)?;
+    assert_eq!(String::from_utf8(now)?, text.replace("before", "after"));
     Ok(())
 }

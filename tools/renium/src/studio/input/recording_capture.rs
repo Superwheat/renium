@@ -360,6 +360,8 @@ mod tests {
             assert!(!capture.bits.is_null());
             assert!(live(capture.bitmap));
             assert!(replaced.is_null() || !live(replaced));
+            let size = (capture.width, capture.height, capture.length as i32);
+            assert_eq!(size, (width, height, width * height * 4));
         }
         let bitmap = capture.bitmap;
         assert!(capture.resize(0, 32).is_err());
@@ -368,6 +370,18 @@ mod tests {
         drop(capture);
         assert!(!live(bitmap));
         assert_eq!(unsafe { SaveDC(dc) }, 0, "the capture's DC is deleted");
+    }
+
+    #[test]
+    fn a_window_without_an_area_has_no_picture() {
+        assert_eq!(frame_length(64, 32).unwrap(), 64 * 32 * 4);
+        for (width, height) in [(0, 32), (64, 0), (-64, -32)] {
+            assert!(frame_length(width, height).is_err());
+        }
+        let window = (0, 0, 800, 600);
+        for view in [(100, 100, 100, 200), (100, 100, 200, 100)] {
+            assert!(clip_rect_to_ancestors(view, &[window], (0, 0), (800, 600)).is_err());
+        }
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 
+use super::common_state::PlacesTaken;
 use super::file_edits::{digests_of, held_at_last_sync};
 use super::moves_across::names_to;
 use super::*;
@@ -12,7 +13,7 @@ use crate::editor::document::{
 use crate::editor::paths::{
     class_in_place, has_own_text, infer_editor_source_path_spec_in_service, kind_in_place,
     name_in_place, named_source_path_spec, packed_link_enforcement, packed_link_scripts, part_key,
-    place_key, script_of_folder, script_place, selected_editor_source_paths,
+    place_key, script_of_folder, script_place, selected_editor_source_paths, with_class_in_place,
 };
 use crate::editor::twins::{self, Namesakes, Sibling};
 use crate::project::package_links::LinkEnforcement;
@@ -1635,6 +1636,23 @@ impl Store {
         })
     }
 
+    /// Those in the instance at `row` that `files` of these names made, with all that
+    /// they hold.
+    fn made_below(&self, row: usize, files: &[String]) -> Vec<usize> {
+        let is_made = |child: &&usize| {
+            let name = sanitize_name(&self.document.instances[**child].name);
+            let mut rest = files.iter().filter_map(|file| file.strip_prefix(&*name));
+            rest.any(|rest| rest.starts_with('.'))
+        };
+        let mut made = (self.children[row].iter().filter(is_made).copied()).collect::<Vec<_>>();
+        let mut next = 0;
+        while let Some(row) = made.get(next) {
+            made.extend_from_slice(&self.children[*row]);
+            next += 1;
+        }
+        made
+    }
+
     fn holds_any(&self, row: usize, of: &HashSet<usize>) -> bool {
         let mut held = self.children[row].iter();
         held.any(|child| of.contains(child) || self.holds_any(*child, of))
@@ -2342,6 +2360,7 @@ impl Stores<'_> {
         }
         let standing = self.standing(gone)?;
         self.remove_with_references(&services, &standing)?;
+        let (mut left, mut took) = (HashMap::new(), BTreeMap::new());
         for (service, (mut files, gone)) in services {
             files.sort_by_key(|file| file.at.len());
             let store = self.folders.store(&service);
@@ -2382,7 +2401,12 @@ impl Stores<'_> {
                     Some((spec, file.was.as_ref()))
                 })
                 .collect::<Vec<_>>();
-            let mut left = HashMap::new();
+            // In a place opened from its file two services can share an id.
+            let any = specs.iter().any(|(_, was)| was.is_some());
+            let ids = document.instances.iter().filter(|_| any);
+            let ids = ids.map(|row| row.settings_id.clone());
+            let ids = ids.collect::<HashSet<_>>();
+            let mut came = false;
             for (at, (spec, was)) in specs.iter().enumerate() {
                 let is_bare = |row: &usize| !values.holds(*row);
                 let held = |spec| index.source_target(&document, spec).filter(is_bare);
@@ -2393,6 +2417,7 @@ impl Stores<'_> {
                 }
                 ensure_editor_source_target_with_index(&mut document, spec, &is_known, &mut index)?;
                 if let Some([service, id]) = was
+                    && !ids.contains(id)
                     && let Some(row) = index.source_target(&document, spec)
                 {
                     if !left.contains_key(service) {
@@ -2400,13 +2425,58 @@ impl Stores<'_> {
                     }
                     if let Some(from) = left[service].iter().find(|held| held.settings_id == *id) {
                         take_over(&mut document.instances[row], from);
+                        came = true;
                     }
                 }
             }
             let bytes = values.encode_restructured(&document)?;
             apply_file_mutations(&BTreeMap::from([(store, bytes)]), &[])?;
+            if came {
+                took.insert(service, document);
+            }
+        }
+        if !took.is_empty() {
+            self.refer_to_taken(left.into_keys().cloned().collect(), took)?;
         }
         self.read.clear();
+        Ok(())
+    }
+
+    /// Has the files' stores name the scripts that the stores `took` from
+    /// those `left`, which are gone, by where they stand now.
+    fn refer_to_taken(
+        &mut self,
+        left: HashSet<String>,
+        took: BTreeMap<String, SettingsBytecode>,
+    ) -> Result<()> {
+        let mut apart = Vec::new();
+        for service in left {
+            self.last(&service)?;
+            if let Some(last) = self.last.remove(&service) {
+                let gone = SettingsBytecode::default();
+                apart.push((
+                    self.folders.store(&service),
+                    [Arc::unwrap_or_clone(last.document), gone],
+                ));
+            }
+        }
+        for (service, now) in took {
+            if let Some(before) = self.read.remove(&service) {
+                let before = Arc::unwrap_or_clone(before.document);
+                apart.push((self.folders.store(&service), [before, now]));
+            }
+        }
+        let places = PlacesTaken::between(apart)?;
+        for service in self.folders.list() {
+            let store = self.folders.store(&service);
+            if places.is_empty() || !store.is_file() {
+                continue;
+            }
+            let _lock = crate::bytecode::acquire_settings_file_lock(&store)?;
+            if let Some(named) = places.named_in_store(&contents::read(&store)?)? {
+                apply_file_mutations(&BTreeMap::from([(store.clone(), named)]), &[])?;
+            }
+        }
         Ok(())
     }
 
@@ -2569,7 +2639,7 @@ impl Stores<'_> {
                 continue;
             };
             let mapped = *name == path_key(outer) || is_apart(folder);
-            let place = [vec![name.clone()], names_of(folder.strip_prefix(outer)?)].concat();
+            let place = [vec![name.clone()], self.names_below(outer, folder)?].concat();
             let described = self.is_synced(&folder.join("init.meta.json"));
             // An empty folder that is mapped is an instance too.
             let was_there = |root: &Path| {
@@ -2581,6 +2651,7 @@ impl Stores<'_> {
             let own = gone
                 .iter()
                 .find(|script| place_key(&script.from) == place_key(&place));
+            let made = self.names_made_in(folder);
             let store = self.store(&place[0])?;
             let leaves = leaves.entry(place[0].clone()).or_default();
             let own = own.and_then(|script| store.rows.get(&script.id).copied());
@@ -2588,6 +2659,7 @@ impl Stores<'_> {
             let Some(top) = own.or_else(|| store.at_exactly(&place)) else {
                 continue;
             };
+            leaves.extend(store.made_below(top, &made));
             // A script goes with its folder.
             let is_own = mapped && leaves.contains(&top);
             let is_folder = store.document.instances[top].class_name == "Folder" || is_own;
@@ -2653,8 +2725,51 @@ impl Stores<'_> {
         Ok(())
     }
 
-    /// Whether the `folder` gone from the disk had a script that moved or a file
-    /// of another kind, which no command removes.
+    /// The names of the folders from `outer` down to `folder`, with the class of each that
+    /// is gone from the disk where a file in it gave that.
+    fn names_below(&self, outer: &Path, folder: &Path) -> Result<Place> {
+        let mut at = outer.to_path_buf();
+        let mut names = names_of(folder.strip_prefix(outer)?);
+        for name in &mut names {
+            at.push(&*name);
+            let sidecar = at.join("init.meta.json");
+            let Ok(path) = sidecar.strip_prefix(self.root) else {
+                continue;
+            };
+            if is_apart(&sidecar)
+                && !sidecar.exists()
+                && let Some(text) = self.synced.kept(path)
+                && let Some(class) = config::class_in_sidecar(&text)
+            {
+                *name = with_class_in_place(name, &class);
+            }
+        }
+        Ok(names)
+    }
+
+    /// The names of the files that stood in the `folder` gone from the disk and made
+    /// instances by these, as data and models do.
+    fn names_made_in(&self, folder: &Path) -> Vec<String> {
+        let folder = folder.strip_prefix(self.root).unwrap_or(folder);
+        let files = self
+            .synced
+            .hashes
+            .at_and_below(folder)
+            .map(|(path, _)| path);
+        let files = files.filter(|path| {
+            path.parent() == Some(folder)
+                && !is_source_path(path)
+                && !is_store_path(path)
+                && !config::only_gives_values(path)
+        });
+        let names = files.filter_map(|path| path.file_name());
+        names
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// Whether the `folder` gone from the disk had a script that moved, a project or a
+    /// file of another kind, which no command removes.
     fn lost_others(&self, folder: &Path, place: &Place) -> Result<bool> {
         let below = format!("{}\0", place_key(place));
         let mut moved = self.went.iter();
@@ -2662,7 +2777,10 @@ impl Stores<'_> {
         let mut files = self.synced.hashes.at_and_below(folder);
         Ok(moved.any(|[from, _]| place_key(from).starts_with(&below))
             || files.any(|(path, _)| {
-                !is_source_path(path) && !is_store_path(path) && !config::only_gives_values(path)
+                config::is_nested_project_path(path)
+                    || !is_source_path(path)
+                        && !is_store_path(path)
+                        && !config::only_gives_values(path)
             }))
     }
 
@@ -3220,6 +3338,51 @@ mod tests {
         assert_eq!(lost(&[moved(0, 0)]), gone);
         crate::system::files::atomic_write_file(&other, &held("ServerStorage", &["c", "b"])?)?;
         assert!(lost(&[moved(0, 0)]).is_empty());
+        Ok(())
+    }
+
+    /// Each service of a place opened from its file numbers what it holds on
+    /// its own: a script from a lost store does not take a number that another
+    /// instance has where it went.
+    #[test]
+    fn a_script_from_a_lost_store_takes_no_id_that_stands_there() -> Result<()> {
+        for (beside, own) in [("3", false), ("2", true)] {
+            let root = project_dir("lost-store-with-shared-ids");
+            let held = |service: &str, row: [&str; 3]| {
+                let [id, name, class] = row;
+                crate::settings::bytecode::encode_settings_bytecode(
+                    &crate::tests::support::settings_document(vec![
+                        settings_instance("1", service, service, None),
+                        settings_instance(id, name, class, Some(0)),
+                    ]),
+                )
+            };
+            let mut synced = SyncedFiles {
+                path: root.join("state.pull.rmp"),
+                ..Default::default()
+            };
+            let script = PathBuf::from("src/ReplicatedStorage/Tool.luau");
+            let mut hashes = PathMap::from([(script, sha256_hex(b"return 1"))]);
+            let [lost, store] = ["ReplicatedStorage", "ServerStorage"]
+                .map(|service| PathBuf::from(format!("instances/{service}.renium")));
+            let bytes = held("ReplicatedStorage", ["3", "Tool", "ModuleScript"])?;
+            hashes.insert(lost.clone(), synced.keep(&lost, bytes)?);
+            let bytes = held("ServerStorage", [beside, "Hall", "Folder"])?;
+            crate::system::files::atomic_write_file(&root.join(&store), &bytes)?;
+            hashes.insert(store.clone(), synced.keep(&store, bytes)?);
+            synced.hashes = Arc::new(hashes);
+            let file = root.join("src/ServerStorage/Tool.luau");
+            crate::system::files::atomic_write_file(&file, b"return 1")?;
+            follow_moves((&root, &root.join("src")), &synced, None, Reach::Whole)?;
+            let held = SettingsBytecode::read_file(&root.join(&store))?;
+            let ids = held.instances.iter().map(|row| &*row.settings_id);
+            let ids = ids.collect::<Vec<_>>();
+            assert_eq!(ids[..2], ["1", beside]);
+            assert!(
+                ids.len() == 3 && ids[2] != beside && (ids[2] == "3") == own,
+                "{ids:?}"
+            );
+        }
         Ok(())
     }
 

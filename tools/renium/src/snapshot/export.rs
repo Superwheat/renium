@@ -911,10 +911,18 @@ impl ExportProjectStage {
     pub(crate) fn finish_projection(&self, generate_sourcemap: bool) -> Result<()> {
         self.wait_for_copy()?;
         if let (Some(loaded), Some(projection)) = (&self.loaded, &self.projection) {
+            let last_sync = self.last_sync.as_ref().map(|last| {
+                let naming = config::project_script_naming(&loaded.project);
+                let lost = last.lost_by(&self.publish_baseline, &self.publish_paths, &naming);
+                SyncedFiles {
+                    lost,
+                    ..last.clone()
+                }
+            });
             let mut unheld = config::syncback_project_projection(
                 loaded,
                 projection,
-                self.last_sync.as_ref(),
+                last_sync.as_ref(),
                 &mut self.unkept.lock_recover(),
             )?;
             for unheld in &mut unheld {
@@ -1002,6 +1010,14 @@ impl ExportProjectStage {
         Ok(lacked)
     }
 
+    /// The folders that Studio has no instance for and that files which make none keep
+    /// in the capture.
+    pub(crate) fn absent(&self) -> Vec<PathBuf> {
+        let unheld = self.unheld.lock_recover();
+        let absent = (unheld.iter()).filter(|it| it.kind == config::UnheldKind::Absent);
+        absent.map(|unheld| unheld.path.clone()).collect()
+    }
+
     /// The mapped folders of `files` that `held` lacks and that no file in them
     /// tells of.
     pub(crate) fn lacked_folders(
@@ -1046,7 +1062,8 @@ impl ExportProjectStage {
         for unheld in self.unheld.lock_recover().iter() {
             let path = &unheld.path;
             let edited = files.is_some() && unheld.kind == config::UnheldKind::Edited;
-            if edited || path.as_os_str().is_empty() {
+            let is_absent = unheld.kind == config::UnheldKind::Absent;
+            if edited || is_absent || path.as_os_str().is_empty() {
                 continue;
             }
             (captured.entries).retain(|entry, _| !entry.starts_with(path));
@@ -3738,6 +3755,8 @@ pub(crate) struct SyncedFiles {
     pub(crate) hashes: Arc<PathMap<String>>,
     /// Those of the folders lost since that both sides had there, where known.
     pub(crate) folders: HashSet<PathBuf>,
+    /// `lost_by` the files since, where known.
+    pub(crate) lost: Vec<(PathBuf, bool)>,
 }
 
 pub(crate) fn publish_digest(entry: Option<&PublishEntryState>) -> Option<&str> {
@@ -4096,6 +4115,7 @@ impl SyncedFiles {
                 path,
                 hashes,
                 folders: HashSet::new(),
+                lost: Vec::new(),
             }));
         }
         let hashes = rmp_serde::from_slice::<PathMap<_>>(&bytes).or_else(|_| {
@@ -4107,6 +4127,7 @@ impl SyncedFiles {
                 path,
                 hashes,
                 folders: HashSet::new(),
+                lost: Vec::new(),
             }
         }))
     }
@@ -4135,6 +4156,46 @@ impl SyncedFiles {
     pub(crate) fn held_below(&self, root: &Path, path: &Path) -> bool {
         let path = path.strip_prefix(root).unwrap_or(path);
         self.hashes.at_and_below(path).next().is_some()
+    }
+
+    /// The folders in the `scopes` that the `files` lost and that were the instance of
+    /// a project, a script or the class a file in them says, each with whether it was
+    /// no script. One that a script file came for since may be that now.
+    fn lost_by(
+        &self,
+        files: &PathMap<PublishEntryState>,
+        scopes: &[PathBuf],
+        naming: &config::ProjectScriptNaming,
+    ) -> Vec<(PathBuf, bool)> {
+        use crate::automation::reconcile::is_source_path;
+        let scopes = ScopeSet::new(scopes);
+        let mut lost = Vec::<(PathBuf, bool)>::new();
+        for path in self.hashes.keys() {
+            let name = path.file_name().and_then(|name| name.to_str());
+            let is_described =
+                config::is_nested_project_path(path) || config::names_its_folder(path);
+            let is_init =
+                name.is_some_and(|name| name.starts_with("init.")) && is_source_path(path);
+            if !is_described && !is_init {
+                continue;
+            }
+            let Some(folder) = path.parent().filter(|it| it.file_name().is_some()) else {
+                continue;
+            };
+            let is_known = lost.iter().any(|(known, _)| folder.starts_with(known));
+            if is_known
+                || !scopes.contains(path)
+                || files.at_and_below(folder).next().is_some()
+                || is_described && self.kept(path).is_none()
+            {
+                continue;
+            }
+            let mut beside = crate::editor::twins::scripts_named(naming, folder);
+            if !beside.any(|(it, _)| files.contains_key(&it) && !self.hashes.contains_key(&it)) {
+                lost.push((folder.to_path_buf(), is_described));
+            }
+        }
+        lost
     }
 
     /// Where the pair keeps what Studio does not hold of the files.
@@ -4247,7 +4308,12 @@ impl SyncedFiles {
             .collect::<Vec<_>>();
         keep_mixed_scripts(&synced.path, &scripts)?;
         keep_described_files(&synced.path, &others)?;
-        for copies in [synced_stores, mixed_copies, described_copies] {
+        for copies in [
+            synced_stores,
+            mixed_copies,
+            described_copies,
+            project_copies,
+        ] {
             synced.drop_copies(&copies(&synced.path), &held)?;
         }
         KnownUnkept::forget_replaced(&synced, &stores)?;
@@ -4322,6 +4388,7 @@ impl SyncedFiles {
     fn copies(&self, path: &Path) -> PathBuf {
         match is_store_path(path) {
             true => synced_stores(&self.path),
+            false if config::is_nested_project_path(path) => project_copies(&self.path),
             false => described_copies(&self.path),
         }
     }
@@ -4398,7 +4465,9 @@ impl SyncedFiles {
             && !unkept.iter().all(|path| is_store_path(path))
         {
             let described = config::DescribedFiles::of(root)?;
-            unkept.retain(|path| is_store_path(path) || described.holds(path));
+            unkept.retain(|path| {
+                is_store_path(path) || config::is_nested_project_path(path) || described.holds(path)
+            });
         }
         let recorded = (!unkept.is_empty())
             .then(|| recorded_files(&self.path, &unkept))
@@ -4447,6 +4516,11 @@ fn mixed_copies(state: &Path) -> PathBuf {
     state.with_file_name("scripts")
 }
 
+/// Those of the projects in folders, apart for the same reason.
+fn project_copies(state: &Path) -> PathBuf {
+    state.with_file_name("projects")
+}
+
 /// Keeps a copy of each of `scripts` whose lines end in more than one way: its
 /// digest does not tell the text that Studio holds of it.
 fn keep_mixed_scripts(state: &Path, scripts: &[&(PathBuf, String)]) -> Result<()> {
@@ -4463,17 +4537,22 @@ fn keep_mixed_scripts(state: &Path, scripts: &[&(PathBuf, String)]) -> Result<()
     })
 }
 
-/// Keeps a copy of each file of `synced` that describes instances, so that a
-/// later sync tells what an edit of it changed, also where it is gone by then.
+/// Keeps a copy of each file of `synced` that describes instances and of each
+/// project in a folder, so that a later sync tells what an edit of it changed, also
+/// where it is gone by then.
 fn keep_described_files(state: &Path, synced: &[(PathBuf, String)]) -> Result<()> {
     let Some(root) = state.ancestors().nth(3) else {
         return Ok(());
     };
-    let directory = described_copies(state);
     if !synced.is_empty() {
         let described = config::DescribedFiles::of(root)?;
         let mut parts = config::ProjectParts::default();
-        for (path, digest) in synced.iter().filter(|(path, _)| described.holds(path)) {
+        for (path, digest) in synced {
+            let directory = match config::is_nested_project_path(path) {
+                true => project_copies(state),
+                false if described.holds(path) => described_copies(state),
+                false => continue,
+            };
             let copy = directory.join(digest);
             if copy.exists() {
                 continue;
@@ -6865,6 +6944,9 @@ fn staged_project(
     // A copy of this copy syncs the same parts of it.
     if (publish_paths.iter()).any(|path| config::project_part(path).is_some()) {
         make_folder(config::remembered_files(staged_root))?;
+    }
+    if config::remembered_projects(project_root).is_dir() {
+        fs::create_dir_all(config::remembered_projects(staged_root))?;
     }
     if (sync_services().iter()).any(|service| !services.contains(service)) {
         config::note_some_services(staged_root, services)?;

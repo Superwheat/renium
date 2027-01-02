@@ -107,16 +107,18 @@ fn merge_sides_with_scripts(
     decisions: ConflictDecisions,
     known_differences: Option<&HashSet<PathBuf>>,
 ) -> Result<(ProjectSnapshot, Vec<Conflict>, MergeChanges)> {
-    let Some(lost) = LostFiles::find(sides)? else {
-        return merge_sides_with_stores(sides, None, decisions, known_differences);
-    };
+    let lost = LostFiles::find(sides)?;
     let before = SnapshotSides {
-        editor: &lost.files,
+        editor: lost.as_ref().map_or(sides.editor, |lost| &lost.files),
         ..*sides
     };
+    let folders = lost.as_ref().map(|lost| &lost.scripts);
     let (mut merged, conflicts, mut changes) =
-        merge_sides_with_stores(&before, Some(&lost.scripts), decisions, known_differences)?;
-    lost.settle(sides, &mut merged, &mut changes)?;
+        merge_sides_with_stores(&before, folders, decisions, known_differences)?;
+    if let Some(lost) = lost {
+        lost.settle(sides, &mut merged, &mut changes)?;
+    }
+    super::lost_stores::drop_stores_of_libraries(sides, &mut merged, &mut changes)?;
     Ok((merged, conflicts, changes))
 }
 
@@ -130,6 +132,7 @@ fn merge_sides_with_stores(
         None => without_deleted_scripts(sides, folders)?,
         found => found,
     };
+    let found = with_gone_folders(sides, found)?;
     let Some(WithLostStores {
         baseline,
         files,
@@ -518,6 +521,46 @@ struct WithLostStores<'a> {
     given: HashSet<PathBuf>,
 }
 
+impl<'a> WithLostStores<'a> {
+    fn none(baseline: &'a ProjectSnapshot, files: &ProjectSnapshot) -> Self {
+        Self {
+            baseline: std::borrow::Cow::Borrowed(baseline),
+            files: files.clone(),
+            lost: Vec::new(),
+            given: HashSet::new(),
+        }
+    }
+}
+
+/// The same with the folders that the files lost in the stores of the last sync, which
+/// Studio's alone may tell of. A pull leaves them to the next push.
+fn with_gone_folders<'a>(
+    sides: &SnapshotSides<'a>,
+    mut found: Option<WithLostStores<'a>>,
+) -> Result<Option<WithLostStores<'a>>> {
+    let Some(baseline) = sides.baseline.filter(|_| sides.beside.is_none()) else {
+        return Ok(found);
+    };
+    let (before, files) = match &found {
+        Some(found) => (&*found.baseline, &found.files),
+        None => (baseline, sides.editor),
+    };
+    for store in super::gone_folders::stores_with_gone_folders(before, files, sides.studio)? {
+        let found = found.get_or_insert_with(|| WithLostStores::none(baseline, sides.editor));
+        let put = |side: &mut ProjectSnapshot, document: &SettingsBytecode| -> Result<()> {
+            let bytes = SnapshotEntry::file(encode_settings_bytecode(document)?);
+            side.entries.insert(store.path.clone(), bytes);
+            Ok(())
+        };
+        put(found.baseline.to_mut(), &store.before)?;
+        if let Some(files) = &store.files {
+            put(&mut found.files, files)?;
+        }
+        found.given.insert(store.path);
+    }
+    Ok(found)
+}
+
 /// The last sync, and the files with each store they lost and what is gone
 /// with it as that sync left them, but for what moved to another store: they
 /// say nothing of the service. The other scripts there go by the form of file
@@ -532,6 +575,7 @@ fn with_lost_stores<'a>(sides: &SnapshotSides<'a>) -> Result<Option<WithLostStor
             is_store_path(path)
                 && !files.contains_key(*path)
                 && sides.studio.entries.contains_key(*path)
+                && !super::lost_stores::went_with_its_library(path, [&baseline.entries, files])
         })
         .cloned()
         .collect::<Vec<_>>();
@@ -607,7 +651,9 @@ fn with_lost_stores<'a>(sides: &SnapshotSides<'a>) -> Result<Option<WithLostStor
 /// the last sync, as those of a project that maps folders do, without these. One
 /// that holds something else stays, and so does one that is among the `folders`
 /// of `LostFiles`. A pull, which has a store `beside`, leaves them to the next
-/// push, but for those that Studio moved into another service.
+/// push, but for those that Studio moved into another service. What Studio gave a
+/// value since is in a store that the files never had, with the scripts of its folder:
+/// those that went are no news of Studio there.
 fn without_deleted_scripts<'a>(
     sides: &SnapshotSides<'a>,
     folders: Option<&HashSet<String>>,
@@ -638,14 +684,40 @@ fn without_deleted_scripts<'a>(
         let Some(store) = store_without_scripts((path, store), files, (&gone, folders))? else {
             continue;
         };
-        let found = found.get_or_insert_with(|| WithLostStores {
-            baseline: std::borrow::Cow::Borrowed(baseline),
-            files: sides.editor.clone(),
-            lost: Vec::new(),
-            given: HashSet::new(),
-        });
+        let found = found.get_or_insert_with(|| WithLostStores::none(baseline, sides.editor));
         let store = SnapshotEntry::file(encode_settings_bytecode(&store)?);
         found.files.entries.insert(path.clone(), store);
+        found.given.insert(path.clone());
+    }
+    let forms = gone.iter().filter_map(|path| other_file_form(path));
+    let forms = forms
+        .filter(|form| !files.contains_key(form))
+        .collect::<Vec<_>>();
+    let gone = gone.iter().copied().chain(&forms).collect::<HashSet<_>>();
+    let is_new = |path: &PathBuf| {
+        is_store_path(path) && !files.contains_key(path) && !baseline.entries.contains_key(path)
+    };
+    for (path, held) in sides.studio.entries.iter().filter(|(path, _)| is_new(path)) {
+        let Some(left) = store_without_scripts((path, held), files, (&gone, folders))? else {
+            continue;
+        };
+        let mut before = settings_document(Some(held))?;
+        let stays = (left.instances.iter())
+            .map(|row| row.settings_id.as_str())
+            .collect::<HashSet<_>>();
+        for row in &mut before.instances {
+            if !stays.contains(row.settings_id.as_str()) {
+                *row = row.bare();
+            }
+        }
+        let found = found.get_or_insert_with(|| WithLostStores::none(baseline, sides.editor));
+        for (side, store) in [
+            (found.baseline.to_mut(), &before),
+            (&mut found.files, &left),
+        ] {
+            let store = SnapshotEntry::file(encode_settings_bytecode(store)?);
+            side.entries.insert(path.clone(), store);
+        }
         found.given.insert(path.clone());
     }
     Ok(found)

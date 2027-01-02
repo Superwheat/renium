@@ -1,7 +1,7 @@
 use super::common_state::studio_store_after;
 use super::*;
 use crate::editor::types::EditorSettingsWrite;
-use crate::settings::bytecode::blocks::bulk_diff::changed_along;
+use crate::settings::bytecode::blocks::{bulk_diff::changed_along, same_structure_frame};
 use crate::settings::instance::rows_by_id;
 use crate::snapshot::export::is_store_path;
 use std::borrow::Cow;
@@ -387,19 +387,29 @@ pub(super) fn leave_out_told(
         (service.to_string(), path, gone.class_name.clone())
     };
     let mut rows = HashMap::<_, Vec<&str>>::new();
+    // One known by the same id is the same, also where only one of them still has the
+    // file that made it a script.
+    let mut classes = HashMap::new();
     for change in told {
         for gone in &change.instances {
             let ids = rows.entry(row(&change.service, gone)).or_default();
             ids.push(&gone.settings_id);
+            let place = (&*change.service, &*gone.path_segments, &*gone.settings_id);
+            classes.insert(place, &*gone.class_name);
         }
     }
-    for change in more.iter_mut() {
-        for by_id in [true, false] {
+    for by_id in [true, false] {
+        for change in more.iter_mut() {
             change.instances.retain(|gone| {
-                let Some(ids) = rows.get_mut(&row(&change.service, gone)) else {
+                let mut kind = row(&change.service, gone);
+                let place = (&*change.service, &*gone.path_segments, &*gone.settings_id);
+                if let Some(class) = classes.get(&place).filter(|_| by_id) {
+                    (*class).clone_into(&mut kind.2);
+                }
+                let Some(ids) = rows.get_mut(&kind) else {
                     return true;
                 };
-                let alone = scripts.entry(row(&change.service, gone)).or_default();
+                let alone = scripts.entry(kind).or_default();
                 if !by_id {
                     return ids.len() <= *alone || ids.pop().is_none();
                 }
@@ -570,7 +580,8 @@ fn last_sent(
     let is_new_folder = |path: &PathBuf| {
         !is_source_path(path) && !held.entries.contains_key(path) && root.join(path).is_dir()
     };
-    if !stage.lacked_by(held)?.is_empty() || changed.iter().any(is_new_folder) {
+    let is_lacked = !stage.lacked_by(held)?.is_empty() || !stage.absent().is_empty();
+    if is_lacked || changed.iter().any(is_new_folder) {
         return Ok(None);
     }
     let scripts = (changed.iter()).filter(|path| is_source_path(path) && root.join(path).is_file());
@@ -586,7 +597,8 @@ fn last_sent(
 }
 
 /// The services as the files of the stage make them where the `described` ones
-/// are as in `held`, which they are for so long, and without its new scripts.
+/// are as in `held`, which they are for so long, and without its new scripts. A
+/// store with its instances elsewhere is as in `held` too: these files stood there.
 fn services_as_held(
     stage: &ExportProjectStage,
     folders: (&Path, &Path),
@@ -595,6 +607,24 @@ fn services_as_held(
     services: &[String],
 ) -> Result<HashMap<String, SettingsBytecode>> {
     let root = folders.0;
+    let moved = |path: &&PathBuf| match held.entries.get(*path) {
+        Some(SnapshotEntry::File(was)) if is_store_path(path) => {
+            fs::read(root.join(path)).is_ok_and(|now| !same_structure_frame(was, &now))
+        }
+        _ => false,
+    };
+    // What a library is known by is in its own files: its store, or the script that is
+    // all of it.
+    let libraries = (described.iter())
+        .filter(|path| config::is_nested_project_path(path) && !root.join(path).exists())
+        .filter_map(|project| project.parent());
+    let files = libraries.flat_map(|folder| held.entries.at_and_below(folder));
+    let files = files.filter(|(path, entry)| {
+        !matches!(entry, SnapshotEntry::Directory) && !root.join(path).exists()
+    });
+    let files = files.map(|(path, _)| path);
+    let described = described.iter().chain(changed.iter().filter(moved));
+    let described = &described.chain(files).cloned().collect::<HashSet<_>>();
     let paths = described.iter().cloned().collect::<Vec<_>>();
     let sent = capture_snapshot(root, &paths)?;
     let files = paths.iter().map(|path| root.join(path)).collect::<Vec<_>>();
@@ -603,7 +633,8 @@ fn services_as_held(
     let aside = create_unique_directory(&root.join(".renium"), "aside-")?;
     let changed = changed.union(described).cloned().collect();
     let lacked = stage.lacked_by(held)?;
-    let new = new_since(stage, held, (&changed, services), &lacked);
+    let missing = [&lacked[..], &stage.absent()].concat();
+    let new = new_since(stage, held, (&changed, services), &missing);
     for (index, folder) in new.iter().enumerate() {
         reach(folder, |at| fs::rename(at, aside.join(index.to_string())))?;
     }
@@ -636,6 +667,7 @@ pub(super) fn described_changes(
         .cloned()
         .collect::<HashSet<_>>();
     let folders = (root.as_path(), Path::new(&context.root));
+    let studio = held;
     let mut held = match last_sent(stage, folders, held, (described, changed), &services)? {
         Some(documents) => documents,
         None => services_as_held(stage, folders, held, (described, changed), &services)?,
@@ -657,20 +689,54 @@ pub(super) fn described_changes(
                 held.or_else(|| root_alone(given.as_ref())),
             ),
         };
-        let (Some(given), Some(held)) = (given, held) else {
+        let (Some(mut given), Some(held)) = (given, held) else {
             continue;
         };
+        super::gone_folders::keep_what_holds_more(&mut given, (&held, &service), studio, changed)?;
         let store = crate::project::storage::service_store(&source.join(&service));
         let store = store.strip_prefix(root)?.to_path_buf();
         let mut changes = ReconcilePushPlan::default();
         append_settings_push_plan(&store, &given, &held, &mut changes)?;
         append_dropped_service_values(&service, &given, &held, &mut changes)?;
+        append_places_moved_along(&service, &given, &held, &mut changes);
         if !changes.target_settings_ids.is_empty() {
             plan.changed_paths.push(store);
         }
         plan.add(changes);
     }
     Ok(plan)
+}
+
+/// Adds where the instances stood that moved with one they stand in: a push names
+/// that of a file by its new place, which Studio does not have yet.
+fn append_places_moved_along(
+    service: &str,
+    given: &SettingsBytecode,
+    held: &SettingsBytecode,
+    plan: &mut ReconcilePushPlan,
+) {
+    let were = rows_by_id(&given.instances, &held.instances);
+    let is_moved = |(row, was): (usize, &Option<usize>)| {
+        was.is_some_and(|was| {
+            given.instances[row].name != held.instances[was].name
+                || settings_parent_id(given, row) != settings_parent_id(held, was)
+        })
+    };
+    let moved = were.iter().enumerate().map(is_moved).collect::<Vec<_>>();
+    if !moved.contains(&true) {
+        return;
+    }
+    let above = |row: &usize| given.instances[*row].parent_index;
+    let along = (0..moved.len())
+        .filter(|row| std::iter::successors(above(row), above).any(|row| moved[row]))
+        .filter_map(|row| were[row])
+        .collect::<Vec<_>>();
+    for (row, place) in build_editor_instance_paths_for_indices(held, service, &along) {
+        let id = held.instances[row].settings_id.clone();
+        (plan.previous_paths)
+            .entry((service.to_string(), id))
+            .or_insert(place);
+    }
 }
 
 /// A service has no other of its class to read a default from: what a file no

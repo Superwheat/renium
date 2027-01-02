@@ -443,10 +443,21 @@ mod tests {
             audio: true,
             sound_last: true,
         };
-        // Wine and a Windows without its media parts have no such encoder.
-        let Ok(mut film) = MediaFile::start(&folder.join("film.mp4"), &settings) else {
-            return Ok(());
+        let path = folder.join("film.mp4");
+        let mut film = match MediaFile::start(&path, &settings) {
+            Ok(film) => film,
+            // Wine and a Windows without its media parts have no such encoder.
+            Err(error) => {
+                let system = std::env::var_os("SystemRoot").unwrap();
+                let parts = Path::new(&system).join("System32").join("mfreadwrite.dll");
+                assert!(
+                    crate::tests::support::is_wine() || !parts.exists(),
+                    "{error:#}"
+                );
+                return Ok(());
+            }
         };
+        assert!(film.has_audio());
         let started = std::time::Instant::now();
         let picture = vec![128; settings.width * settings.height / 2 * 3];
         for at in 0..30 {
@@ -457,6 +468,26 @@ mod tests {
         film.end()?;
         let took = started.elapsed();
         assert!(took < Duration::from_secs(10), "{took:?}");
+
+        let file = std::fs::File::open(&path)?;
+        let length = file.metadata()?.len();
+        let film = mp4::Mp4Reader::read_header(std::io::BufReader::new(file), length)?;
+        let track = |kind| {
+            let mut tracks = film.tracks().values();
+            let track = tracks.find(|track| track.track_type().is_ok_and(|known| known == kind));
+            let track = track.unwrap();
+            assert!(track.duration().abs_diff(Duration::from_secs(3)) < Duration::from_millis(150));
+            track
+        };
+        let pictures = track(mp4::TrackType::Video);
+        assert_eq!((pictures.width(), pictures.height()), (320, 240));
+        assert_eq!(pictures.sample_count(), 30);
+        let sound = track(mp4::TrackType::Audio);
+        assert!(
+            (139..=145).contains(&sound.sample_count()),
+            "{}",
+            sound.sample_count()
+        );
         Ok(())
     }
 }

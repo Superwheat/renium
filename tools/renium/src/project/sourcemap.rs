@@ -386,9 +386,6 @@ fn build_full_sourcemap_children<I: SourcemapInstance + Sync>(
     scripts_below: &[bool],
     files: &MappedScripts,
 ) -> Vec<SourcemapNode> {
-    if child_indices.is_empty() {
-        return Vec::new();
-    }
     if !child_indices.iter().any(|&index| scripts_below[index]) {
         return build_plain_sourcemap_children(instances, children_by_parent, child_indices);
     }
@@ -456,19 +453,15 @@ fn build_full_sourcemap_children<I: SourcemapInstance + Sync>(
                 .as_deref()
                 .map(|path| vec![path_to_sourcemap_relative(project_root, path)])
                 .unwrap_or_default(),
-            children: if child_indices.is_empty() {
-                Vec::new()
-            } else {
-                build_full_sourcemap_children(
-                    instances,
-                    children_by_parent,
-                    child_indices,
-                    project_root,
-                    &parent_dir.join(fs_stem),
-                    scripts_below,
-                    files,
-                )
-            },
+            children: build_full_sourcemap_children(
+                instances,
+                children_by_parent,
+                child_indices,
+                project_root,
+                &parent_dir.join(fs_stem),
+                scripts_below,
+                files,
+            ),
         }
     };
     let is_much = instances.len() >= 128 && named_children.len() >= 8;

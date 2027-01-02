@@ -1912,24 +1912,26 @@ fn compact_positional_values_equivalent(
         return Ok(false);
     }
     let count = observed.document.instances.len();
-    let reference_ids = reference
-        .document
-        .instances
-        .iter()
-        .enumerate()
-        .map(|(index, instance)| (instance.settings_id.as_str(), index))
-        .collect::<AHashMap<_, _>>();
-    let observed_ids = observed
-        .document
-        .instances
-        .iter()
-        .enumerate()
-        .map(|(index, instance)| (instance.settings_id.as_str(), index))
-        .collect::<AHashMap<_, _>>();
-    let ids = PairedStoreIds {
-        service: store_service(&reference.document),
-        left: &reference_ids,
-        right: &observed_ids,
+    // Only a reference asks which row an id names.
+    let (by_id, none) = (OnceLock::new(), [AHashMap::new(), AHashMap::new()]);
+    let ids = |row: usize| {
+        let holds_reference = reference.meta[row].has_ref || observed.meta[row].has_ref;
+        let [left, right] = if holds_reference || kept_camera.is_some_and(|(at, _)| at == row) {
+            by_id.get_or_init(|| {
+                [reference, observed].map(|side| {
+                    (side.document.instances.iter().enumerate())
+                        .map(|(index, instance)| (instance.settings_id.as_str(), index))
+                        .collect::<AHashMap<_, _>>()
+                })
+            })
+        } else {
+            &none
+        };
+        PairedStoreIds {
+            service: store_service(&reference.document),
+            left,
+            right,
+        }
     };
 
     let mut high_prio: Vec<usize> = Vec::new();
@@ -1967,7 +1969,7 @@ fn compact_positional_values_equivalent(
             if !ref_m.has_ref && !obs_m.has_ref {
                 continue;
             }
-            if values_equal_with_ids(ref_inst, obs_inst, ids) {
+            if values_equal_with_ids(ref_inst, obs_inst, ids(i)) {
                 continue;
             }
         }
@@ -1995,18 +1997,20 @@ fn compact_positional_values_equivalent(
             {
                 return true;
             }
-            !values_equal_with_ids(ref_inst, obs_inst, ids)
+            !values_equal_with_ids(ref_inst, obs_inst, ids(i))
         }))
     };
 
     let check_slice = |rows: &[usize], label: &str| -> Result<bool> {
-        // A sample of a long list finds a store that differs throughout
-        // before every row of it is read.
+        // One row mostly tells, and a sample of a long list finds a store that
+        // differs throughout before every row of it is read.
+        let first = (rows.len() > 1).then(|| &rows[..1]);
         let sample = (rows.len() > 512).then(|| {
             let step = rows.len() / 256;
             (0..256).map(|at| rows[at * step]).collect::<Vec<_>>()
         });
-        let chunks = (sample.iter().map(Vec::as_slice)).chain(rows.chunks(COMPACT_HYDRATE_BATCH));
+        let chunks =
+            (first.into_iter().chain(sample.as_deref())).chain(rows.chunks(COMPACT_HYDRATE_BATCH));
         for chunk in chunks {
             if let Some(row) = check_chunk(chunk)? {
                 log_global(
@@ -2217,31 +2221,29 @@ fn compact_positional_identity_preserved(
     hydrate_ref: HydrateRowsFn<'_>,
     hydrate_obs: HydrateRowsFn<'_>,
 ) -> Result<bool> {
-    if !compact_persistent_identities_follow_mapping(
-        &reference.document,
-        &reference.unique_ids,
-        &observed.document,
-        &observed.unique_ids,
-        Some,
-    ) || !store_identities_follow_mapping(&reference.document, &observed.document, Some)
-    {
-        return Ok(false);
-    }
     let Some(ambiguous) = below_namesakes(&reference.document, Placed::default()) else {
         return Ok(false);
     };
-    if !ambiguous.contains(&true) {
-        return Ok(true);
-    }
-    compact_positional_values_equivalent(
-        reference,
-        observed,
-        hydrate_ref,
-        hydrate_obs,
-        Some(&ambiguous),
-        true,
-        None,
-    )
+    // The values come first: a changed one tells soonest.
+    let same = !ambiguous.contains(&true)
+        || compact_positional_values_equivalent(
+            reference,
+            observed,
+            hydrate_ref,
+            hydrate_obs,
+            Some(&ambiguous),
+            true,
+            None,
+        )?;
+    Ok(same
+        && compact_persistent_identities_follow_mapping(
+            &reference.document,
+            &reference.unique_ids,
+            &observed.document,
+            &observed.unique_ids,
+            Some,
+        )
+        && store_identities_follow_mapping(&reference.document, &observed.document, Some))
 }
 
 pub(crate) enum StreamingAlignmentPlan {

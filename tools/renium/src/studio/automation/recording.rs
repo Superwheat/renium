@@ -2547,6 +2547,53 @@ mod tests {
         assert!(agrees([&still, &moved, &moved]), "a view that moves");
         let small = (64, 72, vec![0; 64 * 72 * 4]);
         assert!(!agrees([&still, &small, &still]), "another size");
+        let narrow = (126, 72, vec![0; 126 * 72 * 4]);
+        let low = (128, 70, vec![0; 128 * 70 * 4]);
+        assert!(!agrees([&black, &narrow, &black]) && !agrees([&black, &low, &black]));
+        let dark = (128, 72, vec![10; 128 * 72 * 4]);
+        assert!(
+            !agrees([&black, &dark, &black]),
+            "a dark window is not black"
+        );
+        let mut dimmed = still.clone();
+        dimmed.2.iter_mut().for_each(|channel| *channel -= 10);
+        assert!(agrees([&still, &dimmed, &still]), "almost the same colors");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_capture_is_compared_again_soon_after_its_picture_changed() {
+        let plain = |shade| (64, 36, vec![shade; 64 * 36 * 4]);
+        let mut striped = plain(200);
+        striped.2[..64 * 18 * 4].fill(20);
+        let (black, white) = (plain(0), plain(255));
+        let begun = Instant::now();
+        let after = |ms| begun + Duration::from_millis(ms);
+
+        let mut freshness = Freshness::new();
+        assert!(freshness.due(&striped, begun));
+        for at in [0, 5000] {
+            assert!(freshness.agrees([&striped; 3], after(at)));
+        }
+        assert!(!freshness.due(&striped, after(20_000)));
+        assert!(freshness.due(&striped, after(20_500)), "still for a moment");
+        assert!(freshness.agrees([&striped; 3], after(20_500)));
+        assert!(!freshness.due(&white, after(22_400)), "it changed");
+        assert!(!freshness.due(&white, after(22_800)), "only just");
+        assert!(
+            freshness.due(&white, after(22_900)),
+            "no long wait any more"
+        );
+        assert!(freshness.agrees([&white; 3], after(22_900)));
+        assert!(
+            !freshness.due(&white, after(25_000)),
+            "a look ends the wait"
+        );
+
+        let mut freshness = Freshness::new();
+        assert!(freshness.due(&black, begun) && freshness.agrees([&black; 3], begun));
+        assert!(!freshness.due(&black, after(1000)) && !freshness.due(&black, after(1900)));
+        assert!(freshness.due(&black, after(2000)), "one color is no proof");
     }
 
     #[test]

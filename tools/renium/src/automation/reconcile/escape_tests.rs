@@ -92,6 +92,17 @@ fn a_removal_told_twice_goes_once() {
         ["c"],
         "of two told, one is `b` and one another's id"
     );
+    let mut script = beside.clone();
+    (
+        script[1].instances[0].settings_id,
+        script[1].instances[0].class_name,
+    ) = ("a".into(), "ModuleScript".into());
+    super::push_plan::leave_out_told(&told, &mut script, HashMap::new());
+    assert_eq!(
+        left(&script),
+        ["other"],
+        "one id is one instance, whatever its class was"
+    );
     // Both are scripts whose files are gone, and `more` still had `b`.
     super::push_plan::leave_out_told(&told, &mut beside, HashMap::from([(kind, 2)]));
     assert_eq!(left(&beside), ["other", "c"]);

@@ -11,6 +11,7 @@
 
 ### Fixes
 
+- **References to a script that left a service whose store file is gone.** When a script was moved to another service in the files and the old service's `instances/SERVICE.renium` was missing as Live Sync started, references to that script kept its old place in the files, also after the next push. They now name where it stands. In a place opened from its file, such a script could also take a number that another instance has in its new service, and the store could not be read any more.
 - **`rbx test --offline` on a busy computer:** a run ends once it has worked for 120 s itself, whatever else the computer does meanwhile. What came until then is kept: results, prints, the test it was in and the line it was at. Before, all of it was lost.
 - **Waits that never end in `rbx test --offline`:** the error names the line that waits, and says whether frames came meanwhile.
 - **More members in `rbx test --offline`:** `Bone.TransformedCFrame` and `TransformedWorldCFrame`, the counts and times of `Stats` (0, with a note that nothing is drawn), base material overrides, persistent players, `GetAssetFetchStatus` and `CreateSurfaceAppearanceAsync`.
@@ -49,6 +50,8 @@
 - **Filters hold for pulls in every project.** In a project that maps no folders, a pull brought what `filters` in `renium.project.jsonc` keeps out of the files.
 - **Rigs stay as the files have them when a push changes their joints.** Parts that a `Motor6D` or `Weld` holds could end up moved, or the joint's `C0` and `C1` other than in the files, when one push changed both. A push that Studio takes back leaves the rig where it was, too, and one that moves a single part of a rig no longer stops with "Studio changed Workspace while the filesystem transaction was staged", which told of the parts it moved along.
 - **Examples of a `LocalizationTable` stay** when a push, `rbx bep` or `rbx ex` makes the table. Studio reads them under another name than it saves them with, so they arrived empty, and the next pull took them out of the files.
+- **What you delete in the files goes in Studio.** A library with its own `default.project.json`, a folder described by an `init.meta.json`, and one with only data or model files stayed in Studio after `rbx ps`, and the next pull could bring them back. What somebody put into such a folder in Studio stays, with the folder around it; a push deleted it along.
+- **A new folder beside a README arrives.** `rbx ps` stopped with "Could not identify the previous instance" where a folder that had held only a README got data, a model or an `init.meta.json`.
 - **First push of a folder that a project maps:** it goes through where Renium had made the store of that folder itself. Studio got the changes, but the command ended with "Refusing to remove root instance", and the next one did not know what was sent.
 - **Values in stores of an older format stay.** Where Live Sync or a pull took in only what had come, gone or moved, values could be lost in a store that no newer version had written yet.
 - **Part colors arrive as the nearest color Studio can hold.** A color value of 0.3 became 76 of 255 in Studio where a push changed it, and is now 77 as everywhere else.

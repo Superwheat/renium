@@ -502,25 +502,43 @@ impl Listing {
         #[cfg(test)]
         LISTED.with_borrow_mut(|listed| listed.extend_from_slice(&folders));
         let read = Arc::new(Self::read(&folders));
-        HELD.with_borrow_mut(|held| {
-            if let Some(held) = held
-                && !(folders.iter()).any(|folder| is_private(folder) || is_kept_stage(folder))
-            {
-                let files = read
-                    .files
-                    .iter()
-                    .filter(|file| config::is_nested_project_path(file));
-                held.projects.push(ListedProjects {
-                    files: files.cloned().collect(),
-                    links: read.links.clone(),
-                    folders,
-                });
-                if !held.is_over {
+        if Self::saw(folders, &read.files, &read.links) {
+            HELD.with_borrow_mut(|held| {
+                if let Some(held) = held.as_mut().filter(|held| !held.is_over) {
                     held.listings.push(Arc::clone(&read));
                 }
-            }
-        });
+            });
+        }
         read
+    }
+
+    /// Has `projects_under` answer by a walk that found these `files` in
+    /// `folders`, and `links` it may not have followed. False where nothing is
+    /// held of them.
+    pub(crate) fn saw<'a>(
+        folders: Vec<PathBuf>,
+        files: impl IntoIterator<Item = &'a PathBuf>,
+        links: &[PathBuf],
+    ) -> bool {
+        HELD.with_borrow_mut(|held| {
+            let Some(held) = held else {
+                return false;
+            };
+            if (folders.iter()).any(|folder| is_private(folder) || is_kept_stage(folder)) {
+                return false;
+            }
+            let files = files.into_iter();
+            let files = files.filter(|file| config::is_nested_project_path(file));
+            let mut files = files.cloned().collect::<Vec<_>>();
+            files.sort_unstable();
+            let links = links.to_vec();
+            held.projects.push(ListedProjects {
+                folders,
+                links,
+                files,
+            });
+            true
+        })
     }
 
     /// The listing of a folder as it stands now, whatever this thread holds.

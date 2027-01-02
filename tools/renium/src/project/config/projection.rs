@@ -52,7 +52,9 @@ use super::adapter_format::{
     validate_adapter_source,
 };
 use super::model_json::{contains_reference_value, stage_model_json};
-use super::parts::{has_some_services, note_told_services, noted_as_told, syncs_parts};
+use super::parts::{
+    has_some_services, note_told_services, noted_as_told, remembered_projects, syncs_parts,
+};
 use super::projection_references::{
     ReferenceIndex, canonicalize_projection_references, complete_outward_references,
     rojo_references,
@@ -185,6 +187,7 @@ pub fn project_requires_temporary_stage(loaded: &LoadedProject) -> Result<bool> 
     if !loaded.project.mounts.is_empty()
         || !loaded.project.adapters.is_empty()
         || syncs_parts(loaded)
+        || remembered_projects(&loaded.root).is_dir()
     {
         return Ok(true);
     }
@@ -1983,7 +1986,10 @@ impl ProjectionInputs {
             .strip_prefix(&loaded.root)
             .map_or_else(|_| projection_path_key(root), path_slash);
         self.roots.insert(root_key.clone(), root.to_path_buf());
-        for (path, stamp) in stamps_below(root) {
+        let (found, links) = stamps_and_links_below(root);
+        let files = found.iter().map(|(path, _)| path);
+        Listing::saw(vec![root.to_path_buf()], files, &links);
+        for (path, stamp) in found {
             let is_folder = matches!(stamp, ProjectionInputStamp::Directory);
             if stores_only && !is_folder && !path_extension_is(&path, &["renium"]) {
                 continue;
@@ -1997,6 +2003,11 @@ impl ProjectionInputs {
 /// What stands at and below `root`, but for the private folders of git and
 /// Renium. An entry that cannot be read is left to the staging pass to report.
 pub(super) fn stamps_below(root: &Path) -> Vec<(PathBuf, ProjectionInputStamp)> {
+    stamps_and_links_below(root).0
+}
+
+/// `stamps_below`, and the links among them.
+fn stamps_and_links_below(root: &Path) -> (Vec<(PathBuf, ProjectionInputStamp)>, Vec<PathBuf>) {
     let stamp = |path: PathBuf, metadata: fs::Metadata| match metadata.is_dir() {
         true => (path, ProjectionInputStamp::Directory),
         false => {
@@ -2031,19 +2042,20 @@ pub(super) fn stamps_below(root: &Path) -> Vec<(PathBuf, ProjectionInputStamp)> 
             );
         }
     }
-    for (link, own) in links {
-        if is_folder(&link) {
-            let behind = Listing::anew(&link);
-            let places = [behind.under(&link), behind.folders_under(&link)].concat();
+    for (link, own) in &links {
+        if is_folder(link) {
+            let behind = Listing::anew(link);
+            let places = [behind.under(link), behind.folders_under(link)].concat();
             let stamps = places.into_par_iter();
             let stamps = stamps.filter_map(|at| Some(stamp(at.clone(), fs::metadata(at).ok()?)));
             found.par_extend(stamps);
         } else {
-            let file = fs::metadata(&link).ok().filter(fs::Metadata::is_file);
-            found.push(stamp(link, file.unwrap_or(own)));
+            let file = fs::metadata(link).ok().filter(fs::Metadata::is_file);
+            let metadata = file.unwrap_or_else(|| own.clone());
+            found.push(stamp(link.clone(), metadata));
         }
     }
-    found
+    (found, links.into_iter().map(|(link, _)| link).collect())
 }
 
 /// Files with their lengths and times, and folders without.
@@ -2659,8 +2671,14 @@ fn update_stage_instance(
         let index = if let Some(index) = matched {
             if final_node && document.instances[index].class_name != expected_class {
                 // A plain folder is what its files make of it until something
-                // tells its class.
-                if document.instances[index].class_name == "Folder" {
+                // tells its class, and a script is one again without its file.
+                let held = &mut document.instances[index];
+                if expected_class == "Folder" && is_lua_source_class(&held.class_name) {
+                    let was = held.class_name.clone();
+                    change_class(held, expected_class);
+                    let was = (was, held.properties.remove("RunContext"));
+                    note_stage(|record| record.turned.insert(held.settings_id.clone(), was));
+                } else if held.class_name == "Folder" {
                     document.instances[index].class_name = expected_class.to_string();
                     adopt_directory_properties(
                         &mut document.instances[index],
@@ -4218,9 +4236,15 @@ pub(super) fn is_metadata_sidecar(path: &Path) -> bool {
 }
 
 /// Whether a sidecar describes the folder it stands in.
-fn names_its_folder(sidecar: &Path) -> bool {
+pub(crate) fn names_its_folder(sidecar: &Path) -> bool {
     let name = sidecar.file_name().and_then(OsStr::to_str);
     name.and_then(metadata_sidecar_stem) == Some("init")
+}
+
+/// The class that the text of a sidecar gives its instance.
+pub(crate) fn class_in_sidecar(text: &[u8]) -> Option<String> {
+    let given = super::parse_jsonc_value(std::str::from_utf8(text).ok()?).ok()?;
+    Some(given.get("className")?.as_str()?.to_owned())
 }
 
 fn metadata_sidecar_stem(name: &str) -> Option<&str> {

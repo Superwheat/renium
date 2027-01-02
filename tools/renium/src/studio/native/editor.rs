@@ -8488,6 +8488,12 @@ mod export_worker_tests {
 
     #[test]
     fn export_workers_finish_when_the_caller_holds_the_only_pool_thread() {
+        // The other tests keep the pool of this process busy for many seconds.
+        if !crate::tests::support::runs_in_its_own_process(
+            "studio::native::editor::export_worker_tests::export_workers_finish_when_the_caller_holds_the_only_pool_thread",
+        ) {
+            return;
+        }
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(1)
             .build()

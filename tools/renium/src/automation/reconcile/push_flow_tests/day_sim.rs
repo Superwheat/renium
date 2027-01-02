@@ -4249,6 +4249,80 @@ fn a_text_that_went_beside_a_lost_store_is_named_and_comes_back() -> Result<()> 
     Ok(())
 }
 
+/// The files moved a script into the service whose value refers to it while the
+/// store it came from was gone, and a pull brought that one back. The value
+/// names the script where it stands after a push.
+#[test]
+fn a_reference_follows_a_script_that_left_a_store_that_was_gone() -> Result<()> {
+    let mut wrong = Vec::new();
+    for case in 0..32 {
+        let [started, renamed, above, pulled, replaces] =
+            [1, 2, 4, 8, 16].map(|bit| case & bit != 0);
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("home", "Home", "ModuleScript", "root"),
+                ("tool", "Tool", "ModuleScript", "home"),
+                ("link", "Link", "ObjectValue", "root2"),
+            ],
+        )?;
+        day.studio.borrow_mut().nodes.get_mut("link").unwrap().value = Some("tool".into());
+        day.pull(&[])?;
+        let src = day.root.join("src");
+        fs::create_dir_all(src.join("ServerStorage"))?;
+        fs::rename(
+            src.join("ReplicatedStorage/Home/Tool.luau"),
+            src.join("ServerStorage/Tool.luau"),
+        )?;
+        fs::remove_file(day.root.join(&day.scopes["ReplicatedStorage"][0]))?;
+        if started {
+            day.bridge.verified_full_pushes.lock_recover().clear();
+            day.arm();
+            day.start(writing_pair())?;
+        }
+        day.run("pl ReplicatedStorage")?;
+        if above {
+            for form in ["", ".luau"] {
+                let [from, to] =
+                    ["Home", "Yard"].map(|it| src.join(format!("ReplicatedStorage/{it}{form}")));
+                if from.exists() {
+                    fs::rename(from, to)?;
+                }
+            }
+        }
+        let name = if renamed { "Axe" } else { "Tool" };
+        if renamed {
+            fs::rename(
+                src.join("ServerStorage/Tool.luau"),
+                src.join("ServerStorage/Axe.luau"),
+            )?;
+        }
+        if pulled {
+            day.run("pl")?;
+        }
+        let sent = day.run(if replaces {
+            "ps --replace-studio"
+        } else {
+            "ps"
+        });
+        let store = day.root.join(&day.scopes["ServerStorage"][0]);
+        let store = SettingsBytecode::read_file(&store)?;
+        let row = |name: &str| store.instances.iter().position(|row| row.name == name);
+        let value = &store.instances[row("Link").context("no holder")?].properties["Value"];
+        let own = row(name).context("no tool")? + 1;
+        let leads = value["instanceIndex"] == own;
+        let studio = day.studio.borrow();
+        let tool = (studio.nodes.get("tool")).map(|node| (node.parent.clone(), node.name.clone()));
+        let refers = studio.nodes["link"].value.clone();
+        if !leads || refers.as_deref() != Some("tool") {
+            wrong.push(format!("WRONG started {started} renamed {renamed} above {above} pulled {pulled} replaces {replaces}: {value} {own} Studio {refers:?} {tool:?} {}", sent.unwrap_or_else(|e| format!("{e:#}")).chars().take(500).collect::<String>()));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
 #[test]
 fn a_script_that_a_decision_keeps_keeps_its_references() -> Result<()> {
     // Studio edited the script the files removed, or refers to it anew.
@@ -11656,13 +11730,13 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 37] = [
+    const FAILED: [u64; 38] = [
         2600000757, 2600001010, 1910000050, 1910000131, 1690000017, 1680000304, 1680000104,
         1670000153, 1640000007, 1630000314, 1610000621, 1610000213, 1542000210, 1570000274,
         1580000279, 1610000307, 1610000338, 1610000437, 1610000521, 8700000556, 8700001562,
         8700002282, 8700003568, 8700003634, 8700004094, 8700004153, 8900000087, 8900000282,
         8900000303, 8900000786, 8900000914, 1800050096, 1800030355, 1800080137, 1800060212,
-        1800100201, 1800130016,
+        1800100201, 1800130016, 2900000427,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))

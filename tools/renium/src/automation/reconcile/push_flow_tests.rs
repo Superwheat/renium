@@ -4101,8 +4101,8 @@ fn same_drawn_end(
     // A start that leaves a review open leaves the last sync it began from,
     // which the one that captures Studio begins from the pull's files for.
     let same_sync = oracle.settled || !matches!(kind, Drawn::FilesOlder | Drawn::FilesFirst);
-    // A push by identity removes an instance and makes the alike one that
-    // took its place, which a merge takes for the same.
+    // A push by identity removes an instance and makes the one of its name
+    // and class that took its place, which a merge takes for the same.
     let same_push = !drawn.replaced_alike;
     let starts = (&held.started, &oracle.started);
     let difference = started_difference(starts, (same_sync, same_push));
@@ -4131,7 +4131,17 @@ fn same_drawn_end(
 fn seeded_starts_over_a_held_pull_end_as_a_capture_and_merge_do() {
     crate::tests::support::run_seeds_and(
         120,
-        &[200, 440, 911, 1141, 1496, 5382, 997_101_354, 998_008_940],
+        &[
+            200,
+            440,
+            911,
+            1141,
+            1496,
+            5382,
+            997_101_354,
+            998_008_940,
+            2_900_000_222,
+        ],
         run_drawn_start_seed,
     );
     // Some chosen starts need not reach each outcome.
@@ -6238,6 +6248,65 @@ fn live_sync_sends_that_a_folder_with_scripts_is_gone() -> Result<()> {
     Ok(())
 }
 
+/// A Rojo project of `files` and `A.luau` that Live Sync keeps in sync, with the
+/// key of the two.
+fn synced_rojo_project(
+    (source, tree): (&str, &str),
+    files: &[&str],
+) -> Result<(Fixture, Coordinator, String)> {
+    let mut fixture = Fixture::new()?;
+    fixture.context.experience.clone_from(&fixture.context.root);
+    let project = Path::new(&fixture.context.root).join("default.project.json");
+    fixture.context.project = project.display().to_string();
+    let context = &fixture.context;
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let root = Path::new(&context.root);
+    let _ = fs::remove_file(root.join("renium.project.jsonc"));
+    for folder in ["src", "instances"] {
+        let _ = fs::remove_dir_all(root.join(folder));
+    }
+    fs::write(
+        root.join("default.project.json"),
+        format!(
+            r#"{{ "name": "x", "tree": {{ "$className": "DataModel", "ReplicatedStorage": {tree} }} }}"#
+        ),
+    )?;
+    for file in files.iter().chain([&"A.luau"]) {
+        let text = match *file {
+            "T/default.project.json" if files.contains(&"T/main.luau") => {
+                r#"{ "name": "T", "tree": { "$path": "main.luau" } }"#
+            }
+            "T/default.project.json" => r#"{ "name": "T", "tree": { "$path": "lib" } }"#,
+            _ => "return 1",
+        };
+        let file = root.join(source).join(file);
+        fs::create_dir_all(file.parent().unwrap())?;
+        fs::write(file, text)?;
+    }
+    // The store has the instances as the push of these files left it.
+    let services = ["ReplicatedStorage".to_string()];
+    let mut sent = config::services_to_send((root, root), &services, &[])?;
+    let mut document = sent.remove("ReplicatedStorage").context("No service")?;
+    if source == "src/shared" {
+        document.instances.remove(0);
+        for row in &mut document.instances {
+            row.parent_index = row.parent_index.and_then(|above| above.checked_sub(1));
+        }
+    }
+    let store = service_settings_path(&root.join(source));
+    fs::create_dir_all(store.parent().unwrap())?;
+    document.write_file(&store)?;
+    let scopes = ["src".into(), "instances".into()];
+    let synced = capture_snapshot(root, &scopes)?;
+    remember_pushed(context, bridge, &scopes, &synced)?;
+    let coordinator = Coordinator::default();
+    let setup = coordinator.prepare(context, bridge, writing_pair())?;
+    let mut record = load_record(context, &setup.key)?.unwrap();
+    record.baseline = Some(StoredSnapshot::write(root, &setup.key, &synced)?);
+    write_record(context, &setup.key, &record)?;
+    Ok((fixture, coordinator, setup.key))
+}
+
 /// Of the files of one name in a Rojo project, those that go take their own
 /// instances with them, whether the project maps a whole service or a folder.
 #[test]
@@ -6289,56 +6358,9 @@ fn live_sync_takes_away_the_instances_of_deleted_files_of_one_name() -> Result<(
     ];
     for (source, tree) in shapes {
         for (files, gone, wanted) in cases {
-            let mut fixture = Fixture::new()?;
-            fixture.context.experience.clone_from(&fixture.context.root);
-            let project = Path::new(&fixture.context.root).join("default.project.json");
-            fixture.context.project = project.display().to_string();
-            let context = &fixture.context;
-            let bridge = fixture.bridge.as_ref().unwrap();
+            let (fixture, coordinator, key) = synced_rojo_project((source, tree), files)?;
+            let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
             let root = Path::new(&context.root);
-            let _ = fs::remove_file(root.join("renium.project.jsonc"));
-            for folder in ["src", "instances"] {
-                let _ = fs::remove_dir_all(root.join(folder));
-            }
-            fs::write(
-                root.join("default.project.json"),
-                format!(
-                    r#"{{ "name": "x", "tree": {{ "$className": "DataModel", "ReplicatedStorage": {tree} }} }}"#
-                ),
-            )?;
-            for file in files.iter().chain([&"A.luau"]) {
-                let text = match *file {
-                    "T/default.project.json" if files.contains(&"T/main.luau") => {
-                        r#"{ "name": "T", "tree": { "$path": "main.luau" } }"#
-                    }
-                    "T/default.project.json" => r#"{ "name": "T", "tree": { "$path": "lib" } }"#,
-                    _ => "return 1",
-                };
-                let file = root.join(source).join(file);
-                fs::create_dir_all(file.parent().unwrap())?;
-                fs::write(file, text)?;
-            }
-            // The store has the instances as the push of these files left it.
-            let services = ["ReplicatedStorage".to_string()];
-            let mut sent = config::services_to_send((root, root), &services, &[])?;
-            let mut document = sent.remove("ReplicatedStorage").context("No service")?;
-            if source == "src/shared" {
-                document.instances.remove(0);
-                for row in &mut document.instances {
-                    row.parent_index = row.parent_index.and_then(|above| above.checked_sub(1));
-                }
-            }
-            let store = service_settings_path(&root.join(source));
-            fs::create_dir_all(store.parent().unwrap())?;
-            document.write_file(&store)?;
-            let scopes = ["src".into(), "instances".into()];
-            let synced = capture_snapshot(root, &scopes)?;
-            remember_pushed(context, bridge, &scopes, &synced)?;
-            let coordinator = Coordinator::default();
-            let setup = coordinator.prepare(context, bridge, writing_pair())?;
-            let mut record = load_record(context, &setup.key)?.unwrap();
-            record.baseline = Some(StoredSnapshot::write(root, &setup.key, &synced)?);
-            write_record(context, &setup.key, &record)?;
             for path in gone {
                 let path = root.join(source).join(path);
                 match path.is_dir() {
@@ -6368,12 +6390,69 @@ fn live_sync_takes_away_the_instances_of_deleted_files_of_one_name() -> Result<(
             });
             let paths = gone.iter().map(|path| Path::new(source).join(path));
             let paths = paths.collect::<Vec<_>>();
-            coordinator.push_editor_changes(context, &setup.key, bridge, &paths, (None, None))?;
+            coordinator.push_editor_changes(context, &key, bridge, &paths, (None, None))?;
             let mut sent = sent.take();
             sent.sort();
             let wanted = wanted.iter().map(|row| format!("deleteInstances {row}"));
             assert_eq!(sent, wanted.collect::<Vec<_>>(), "{tree} {files:?}");
         }
+    }
+    Ok(())
+}
+
+/// A renamed folder stays the one it was in Studio with what is in it, also where
+/// a file in it that is no script makes an instance.
+#[test]
+fn live_sync_renames_a_folder_that_holds_a_text() -> Result<()> {
+    for shape in RojoPair::SHAPES {
+        let files = ["Deep/Er/B.luau", "Deep/Er/Words.txt"];
+        let (fixture, coordinator, key) = synced_rojo_project(shape, &files)?;
+        let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+        let folder = Path::new(&context.root).join(shape.0);
+        fs::rename(folder.join("Deep"), folder.join("Deeper"))?;
+        let sent = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let told = std::rc::Rc::clone(&sent);
+        MUTATION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |_, input| {
+                let (changes, _) = crate::editor::sync::collect_project_editor_changes(input.args)?;
+                let named = |path: &[String]| {
+                    let below = path.iter().skip_while(|name| !name.starts_with("Deep"));
+                    below.map(String::as_str).collect::<Vec<_>>().join(".")
+                };
+                let deletes = input.plan.instance_deletes.iter();
+                let gone = deletes.flat_map(|change| &change.instances);
+                let gone = gone.map(|row| (named(&row.path_segments), String::new()));
+                let upserts = changes.instance_changes.iter().flat_map(|change| {
+                    let rows = change.instances.iter();
+                    rows.map(|row| (row, (change.service.clone(), row.settings_id.clone())))
+                });
+                let there = upserts.map(|(row, id)| {
+                    let before = input.plan.previous_paths.get(&id);
+                    let before = before.map_or("new".into(), |place| named(&place.path_segments));
+                    (before, named(&row.path_segments))
+                });
+                told.borrow_mut().extend(gone.chain(there));
+                Ok(StagedPushResult {
+                    read: HashSet::new(),
+                    generated: ProjectSnapshot::default(),
+                    summary: summary(false),
+                })
+            }));
+        });
+        let paths =
+            (files.iter()).flat_map(|file| [(*file).into(), file.replace("Deep", "Deeper")]);
+        let paths = paths.map(|file: String| Path::new(shape.0).join(file));
+        let paths = paths.collect::<Vec<_>>();
+        coordinator.push_editor_changes(context, &key, bridge, &paths, (None, None))?;
+        let mut sent = sent.take();
+        sent.retain(|(before, now)| !(before.is_empty() && now.is_empty()));
+        let wanted = [
+            ("Deep", "Deeper"),
+            ("Deep.Er", "Deeper.Er"),
+            ("Deep.Er.Words", "Deeper.Er.Words"),
+        ];
+        let wanted = wanted.map(|(before, now)| (before.to_string(), now.to_string()));
+        assert_eq!(sent, wanted, "{shape:?}");
     }
     Ok(())
 }
@@ -6542,12 +6621,24 @@ impl RojoPair {
                 let mut changes = changes.map(|(it, _)| it).unwrap_or_default();
                 let collected = &changes.instance_changes;
                 for change in input.plan.instance_deletes.iter().chain(collected) {
-                    let rows = change.instances.iter().map(|row| {
+                    // Studio leaves an instance that it knows by another id.
+                    let known = ids.lock().unwrap().clone();
+                    let is_other = |name: &str, id: &str| {
+                        let named = known.iter().filter(|(_, own, _)| own == name);
+                        let ids = named.map(|(id, ..)| id).collect::<Vec<_>>();
+                        change.mode == "deleteInstances"
+                            && !ids.is_empty()
+                            && ids.iter().all(|own| *own != id)
+                    };
+                    let rows = change.instances.iter().filter_map(|row| {
                         let name = row.path_segments.last().map_or("", String::as_str);
+                        if is_other(name, &row.settings_id) {
+                            return None;
+                        }
                         let id = (change.service.clone(), row.settings_id.clone());
                         let was = input.plan.previous_class_names.get(&id);
                         let was = was.map_or(String::new(), |class| format!(" for a {class}"));
-                        format!("{} {name}{was}", change.mode)
+                        Some(format!("{} {name}{was}", change.mode))
                     });
                     seen.lock().unwrap().extend(rows);
                     let new = (change.instances.iter())
@@ -6577,6 +6668,7 @@ impl RojoPair {
         let (context, bridge) = (&self.fixture.context, self.fixture.bridge.as_ref().unwrap());
         // As every command that pushes does.
         let _listed = crate::system::listing::ListedOnce::begin();
+        super::moved_files::follow_before_push(context, bridge, &mut args, false)?;
         let answer = push_project_replacement(context, bridge, &sync_services(), args)?;
         let mut sent = std::mem::take(&mut *sent.lock().unwrap());
         // What is new names the folder it goes into, too.
@@ -6748,6 +6840,10 @@ fn a_first_push_finds_the_scripts_that_rojo_built_beside_a_folder() -> Result<()
     ];
     let shapes = RojoPair::SHAPES.iter();
     for (shape, files) in shapes.flat_map(|shape| kinds.map(|files| (*shape, files))) {
+        // In the folder of a service those of a folder are files of one script.
+        if shape == RojoPair::SHAPES[1] && !files.contains(&library) {
+            continue;
+        }
         let pair = RojoPair::new(shape)?;
         for (file, text) in files.iter().chain(&[("Twin.luau", "return 1")]) {
             let file = pair.file(file);
@@ -6766,6 +6862,341 @@ fn a_first_push_finds_the_scripts_that_rojo_built_beside_a_folder() -> Result<()
         assert!(
             !answer.contains_key("note"),
             "{shape:?} {files:?} {answer:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A library whose folder was deleted goes in Studio too, also where that changed
+/// something since, and so do a folder with a script, beside one of its name as
+/// well, and a folder that only says its class.
+#[test]
+fn a_push_sends_that_a_library_or_folder_went() -> Result<()> {
+    let library = (
+        "Twin/default.project.json",
+        r#"{"name":"Twin","tree":{"$path":"lib"}}"#,
+    );
+    let one_file = (library.0, r#"{"name":"Twin","tree":{"$path":"main.luau"}}"#);
+    let (own, below) = (("Twin/lib/init.luau", "return 2"), "Twin/lib/In.luau");
+    let (init, beside) = (("Twin/init.luau", "return 2"), "Twin/In.luau");
+    let class = ("Twin/init.meta.json", r#"{"className":"Configuration"}"#);
+    let kinds: [&[_]; 6] = [
+        &[library, own, (below, "return 1")],
+        &[library, own],
+        &[one_file, ("Twin/main.luau", "return 2")],
+        &[init, (beside, "return 1")],
+        &[init],
+        &[class],
+    ];
+    let shapes = RojoPair::SHAPES.iter();
+    let kinds = shapes.flat_map(|shape| kinds.map(|files| (*shape, files)));
+    let kinds = kinds.flat_map(|kind| [None, Some("Twin")].map(|twin| (kind, twin)));
+    let mut wrong = Vec::new();
+    for (((shape, files), twin), edited) in
+        kinds.flat_map(|it| [false, true].map(|edited| (it, edited)))
+    {
+        // Two scripts without children look alike to a merge in one store, and
+        // plain scripts of a whole service are read by another way than this.
+        let is_plain = !files.contains(&library) && !files.contains(&one_file);
+        if twin.is_some() && files.len() == 1 || is_plain && shape == RojoPair::SHAPES[1] {
+            continue;
+        }
+        let pair = RojoPair::new(shape)?;
+        let beside = twin.map(|_| ("Twin.luau", "return 1"));
+        let others = beside.iter().chain(&[("A.luau", "return 1")]);
+        for (file, text) in files.iter().chain(others) {
+            let file = pair.file(file);
+            fs::create_dir_all(file.parent().unwrap())?;
+            fs::write(file, text)?;
+        }
+        let has_child = files.iter().any(|(file, _)| file.ends_with("In.luau"));
+        let child = has_child.then_some("Twin/In");
+        let own = match files.contains(&class) {
+            true => ("Twin", "Configuration"),
+            false => ("Twin/init", "ModuleScript"),
+        };
+        let held = |value: Option<u8>| {
+            let scripts = [child, twin, Some("A")].into_iter().flatten();
+            let held = [own]
+                .into_iter()
+                .chain(scripts.map(|name| (name, "ModuleScript")));
+            let held = held.map(|(name, class)| (name, class, value.filter(|_| name == "A")));
+            held.collect::<Vec<_>>()
+        };
+        let (sent, answer) = pair.push([&held(None); 2], false)?;
+        assert_eq!(sent, [""; 0], "{shape:?} {files:?} {twin:?} {answer:?}");
+        fs::remove_dir_all(pair.file("Twin"))?;
+        let (now, later) = (held(edited.then_some(1)), held(None));
+        let left = &later[1 + usize::from(has_child)..];
+        let (mut sent, _) = pair.push([&now, left], edited)?;
+        sent.retain(|row| row != "deleteInstances In");
+        let text = fs::read_to_string(pair.file("Twin.luau")).ok();
+        if sent != ["deleteInstances Twin"] || text.as_deref() != twin.map(|_| "return 1") {
+            wrong.push(format!(
+                "{} {files:?} {twin:?} edited {edited}: {sent:?} {text:?}",
+                shape.0
+            ));
+        }
+    }
+    assert_eq!(wrong, [""; 0]);
+    Ok(())
+}
+
+/// A new library or folder comes as what it is, also with a file beside it that is
+/// none of Studio's, and goes again with its files: in a project that has a store for
+/// what only Studio holds as well.
+#[test]
+fn a_push_brings_a_new_folder_and_takes_it_away_again() -> Result<()> {
+    type Files = &'static [(&'static str, &'static str)];
+    const OF_FILE: &str = r#"{"name":"N","tree":{"$path":"main.luau"}}"#;
+    const OF_IN: &str = r#"{"name":"In","tree":{"$path":"lib"}}"#;
+    const OF_FOLDER: &str = r#"{"name":"N","tree":{"$path":"lib"}}"#;
+    let kinds: [(Files, &str, Option<Held>); 11] = [
+        (
+            &[("default.project.json", OF_FILE), ("main.luau", "return 1")],
+            "ModuleScript",
+            None,
+        ),
+        (
+            &[
+                ("default.project.json", OF_FOLDER),
+                ("lib/init.luau", "return 1"),
+            ],
+            "ModuleScript",
+            None,
+        ),
+        (
+            &[("init.meta.json", r#"{"className":"Configuration"}"#)],
+            "Configuration",
+            None,
+        ),
+        (
+            &[("Data.json", "1")],
+            "Folder",
+            Some(("N/Data", "ModuleScript", None)),
+        ),
+        (
+            &[("Deep.model.json", r#"{"ClassName":"Folder"}"#)],
+            "Folder",
+            Some(("N/Deep", "Folder", None)),
+        ),
+        (
+            &[("Deep.model.json", r#"{"ClassName":"Part"}"#)],
+            "Folder",
+            Some(("N/Deep", "Part", None)),
+        ),
+        (
+            &[
+                ("In/default.project.json", OF_IN),
+                ("In/lib/init.luau", "return 1"),
+            ],
+            "Folder",
+            Some(("N/In", "ModuleScript", None)),
+        ),
+        (
+            &[("In.luau", "return 1")],
+            "Folder",
+            Some(("N/In", "ModuleScript", None)),
+        ),
+        (
+            &[("In/init.meta.json", r#"{"className":"Configuration"}"#)],
+            "Folder",
+            Some(("N/In", "Configuration", None)),
+        ),
+        (
+            &[("init.luau", "return 1"), ("Data.json", "1")],
+            "ModuleScript",
+            Some(("N/Data", "ModuleScript", None)),
+        ),
+        (
+            &[("init.luau", "return 1"), ("In.luau", "return 1")],
+            "ModuleScript",
+            Some(("N/In", "ModuleScript", None)),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for shape in RojoPair::SHAPES {
+        for (files, class, inner) in kinds {
+            for [readme, has_store, edited] in [
+                [false, false, true],
+                [true, false, false],
+                [false, true, false],
+                [true, true, true],
+            ] {
+                let pair = RojoPair::new(shape)?;
+                fs::write(pair.file("A.luau"), "return 1")?;
+                fs::create_dir_all(pair.file("L/lib"))?;
+                fs::write(
+                    pair.file("L/default.project.json"),
+                    OF_FOLDER.replace("\"N\"", "\"L\""),
+                )?;
+                fs::write(pair.file("L/lib/init.luau"), "return 1")?;
+                let value = has_store.then_some(("V", "StringValue", None));
+                let held = ["A", "L"].map(|name| (name, "ModuleScript", None));
+                let held = held.into_iter().chain(value);
+                let before = held.collect::<Vec<_>>();
+                pair.push([&before[..2]; 2], false)?;
+                if has_store {
+                    pair.pull(&before, false)?;
+                }
+                let own = if inner.is_some() && class == "ModuleScript" {
+                    "N/init"
+                } else {
+                    "N"
+                };
+                let after = before.iter().copied().chain([(own, class, None)]);
+                let after = after.chain(inner).collect::<Vec<_>>();
+                for (file, text) in files {
+                    let file = pair.file("N").join(file);
+                    fs::create_dir_all(file.parent().unwrap())?;
+                    fs::write(file, text)?;
+                }
+                if readme {
+                    fs::write(pair.file("N/README.md"), "words")?;
+                }
+                let came = pair.push([&before, &after], false);
+                fs::remove_dir_all(pair.file("N"))?;
+                let with = |mut held: Vec<Held>| {
+                    held[0].2 = edited.then_some(1);
+                    held
+                };
+                let went = pair.push([&with(after), &with(before)], edited);
+                let told = [came, went].map(|turn| match turn {
+                    Ok((sent, _)) => sent.join(", "),
+                    Err(error) => format!("{error:#}"),
+                });
+                let inner = inner.map(|(name, ..)| format!(", upsertInstances {}", &name[2..]));
+                let came = format!("upsertInstances N{}", inner.unwrap_or_default());
+                if told != [came, "deleteInstances N".to_owned()] {
+                    let what = files[0].1;
+                    wrong.push(format!(
+                        "{} {what} readme {readme} store {has_store} edited {edited}: {told:?}",
+                        shape.0
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// Of a folder that the files lost, what Studio put into it stays, with the folder. One
+/// that Studio lost too is no matter, and a pull in between changes nothing. A folder
+/// that stood with a README alone is not made again for what comes into it.
+#[test]
+fn a_push_of_a_lost_folder_leaves_what_studio_put_into_it() -> Result<()> {
+    let class = ("init.meta.json", r#"{"className":"Configuration"}"#);
+    let kinds: [(_, _, Option<Held>); 3] = [
+        (class, "Configuration", None),
+        (
+            ("Data.json", "1"),
+            "Folder",
+            Some(("N/Data", "ModuleScript", None)),
+        ),
+        (
+            ("In.luau", "return 1"),
+            "Folder",
+            Some(("N/In", "ModuleScript", None)),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for shape in RojoPair::SHAPES {
+        for ((file, text), class, inner) in kinds {
+            for turn in ["own", "gone", "pulled", "readme"] {
+                let pair = RojoPair::new(shape)?;
+                for folder in ["L/lib", "N"] {
+                    fs::create_dir_all(pair.file(folder))?;
+                }
+                let library = r#"{"name":"L","tree":{"$path":"lib"}}"#;
+                fs::write(pair.file("L/default.project.json"), library)?;
+                fs::write(pair.file("L/lib/init.luau"), "return 1")?;
+                fs::write(pair.file("A.luau"), "return 1")?;
+                let held = ["A", "L"].map(|name| (name, "ModuleScript", None));
+                let with = |class, more: Option<Held>| {
+                    let made = held.into_iter().chain([("N", class, None)]);
+                    made.chain(more).collect::<Vec<_>>()
+                };
+                let whole = with(class, inner);
+                let (before, after) = match turn {
+                    "readme" => {
+                        fs::write(pair.file("N/README.md"), "words")?;
+                        let empty = with("Folder", None);
+                        pair.push([&empty; 2], false)?;
+                        fs::write(pair.file("N").join(file), text)?;
+                        (empty, whole)
+                    }
+                    _ => {
+                        fs::write(pair.file("N").join(file), text)?;
+                        pair.push([&whole; 2], false)?;
+                        fs::remove_dir_all(pair.file("N"))?;
+                        let mut now = whole.clone();
+                        now.extend((turn == "own").then_some(("N/Own", "Part", None)));
+                        match turn {
+                            "gone" => (held.to_vec(), held.to_vec()),
+                            "own" => (now, with(class, Some(("N/Own", "Part", None)))),
+                            _ => (now, held.to_vec()),
+                        }
+                    }
+                };
+                if turn == "pulled" {
+                    pair.pull(&before, false)?;
+                }
+                let sent = match pair.push([&before, &after], turn != "readme") {
+                    Ok((sent, _)) => sent.join(", "),
+                    Err(error) => format!("{error:#}"),
+                };
+                let name = inner.map(|(name, ..)| &name[2..]);
+                let meant = match (turn, name) {
+                    ("own", Some(name)) => format!("deleteInstances {name}"),
+                    ("own", None) | ("gone", _) => String::new(),
+                    // The service tells of a script of its own by its text alone.
+                    ("readme", Some("In")) if shape == RojoPair::SHAPES[1] => String::new(),
+                    ("readme", Some(name)) => format!("upsertInstances N, upsertInstances {name}"),
+                    ("readme", None) => "upsertInstances N for a Folder".into(),
+                    _ => "deleteInstances N".into(),
+                };
+                let stands = pair.file("N").exists();
+                if sent != meant || stands != (turn == "readme") {
+                    wrong.push(format!("{} {file} {turn}: {sent}, {stands}", shape.0));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// A library that lost its own script first, as when its files are deleted one by one,
+/// is a folder with what is left, also where the store knows it as a script.
+#[test]
+fn a_push_of_a_library_without_its_script_sends_a_folder() -> Result<()> {
+    for shape in RojoPair::SHAPES {
+        let pair = RojoPair::new(shape)?;
+        fs::create_dir_all(pair.file("N/lib"))?;
+        let library = r#"{"name":"N","tree":{"$path":"lib"}}"#;
+        fs::write(pair.file("N/default.project.json"), library)?;
+        fs::write(pair.file("N/lib/init.luau"), "return 1")?;
+        fs::write(pair.file("N/lib/In.luau"), "return 1")?;
+        let with = |own| {
+            let script = ("N/In", "ModuleScript", None);
+            [own, script]
+        };
+        let (plain, edited) = (
+            ("N/init", "ModuleScript", None),
+            ("N/init", "ModuleScript", Some(1)),
+        );
+        pair.push([&with(plain); 2], false)?;
+        pair.pull(&with(edited), false)?;
+        fs::remove_file(pair.file("N/lib/init.luau"))?;
+        let folder = with(("N", "Folder", Some(1)));
+        let (sent, answer) = pair.push([&with(edited), &folder], true)?;
+        assert_eq!(sent, ["replaceInstances N"], "{shape:?} {answer:?}");
+        fs::remove_dir_all(pair.file("N"))?;
+        let (sent, answer) = pair.push([&folder, &[]], false)?;
+        assert!(
+            sent.contains(&"deleteInstances N".into()),
+            "{shape:?} {sent:?} {answer:?}"
         );
     }
     Ok(())
@@ -10636,8 +11067,13 @@ fn a_deleted_library_is_not_made_again() -> Result<()> {
         for name in ["One", "Two"] {
             crate::system::files::retry_denied(|| fs::remove_dir_all(pair.file(name)))?;
         }
-        let (sent, _) = pair.push([&held, &held], edited)?;
-        assert_eq!(sent, ["deleteInstances Data"; 2], "{edited}");
+        let (mut sent, _) = pair.push([&held, &held], edited)?;
+        sent.sort();
+        assert_eq!(
+            sent,
+            ["deleteInstances One", "deleteInstances Two"],
+            "{edited}"
+        );
     }
     Ok(())
 }

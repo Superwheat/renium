@@ -2461,13 +2461,10 @@ fn parent_cycles(instances: &[VcMergedInstance]) -> Vec<Vec<usize>> {
         .map(|(index, instance)| (instance.settings_id.as_str(), index))
         .collect::<HashMap<_, _>>();
     let mut state = vec![0u8; instances.len()];
-    let mut path_positions = vec![usize::MAX; instances.len()];
+    let mut path_positions = vec![0; instances.len()];
     let mut path = Vec::new();
     let mut cycles = Vec::new();
     for start in 0..instances.len() {
-        if state[start] != 0 {
-            continue;
-        }
         let mut current = Some(start);
         while let Some(index) = current {
             match state[index] {
@@ -2490,7 +2487,6 @@ fn parent_cycles(instances: &[VcMergedInstance]) -> Vec<Vec<usize>> {
         }
         for index in path.drain(..) {
             state[index] = 2;
-            path_positions[index] = usize::MAX;
         }
     }
     cycles

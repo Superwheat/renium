@@ -68,6 +68,9 @@ pub(crate) enum UnheldKind {
     /// The file was edited after a sync told of the change, which that edit
     /// replaces.
     Edited,
+    /// Studio has no instance for the folder, which stays for files in it that make
+    /// none, such as a README.
+    Absent,
 }
 
 /// What all of `unheld` tell.

@@ -927,6 +927,124 @@ mod tests {
         }
     }
 
+    /// An entry of a version resource with the entries in it.
+    #[cfg(windows)]
+    fn version_entry(key: &str, text: bool, value: &[u8], inner: &[Vec<u8>]) -> Vec<u8> {
+        let words = |values: &[u16]| {
+            let bytes = values.iter().flat_map(|value| value.to_le_bytes());
+            bytes.collect::<Vec<_>>()
+        };
+        let units = if text { value.len() / 2 } else { value.len() };
+        let mut entry = words(&[0, units as u16, text.into()]);
+        entry.extend(words(&key.encode_utf16().chain([0]).collect::<Vec<_>>()));
+        for part in std::iter::once(value).chain(inner.iter().map(Vec::as_slice)) {
+            entry.resize(entry.len().next_multiple_of(4), 0);
+            entry.extend(part);
+        }
+        let length = words(&[entry.len() as u16]);
+        entry[..2].copy_from_slice(&length);
+        entry
+    }
+
+    /// Gives a program the version 0.742.0.15474 as numbers, and `told` as the
+    /// text for one language, which the program may name.
+    #[cfg(windows)]
+    fn set_version(program: &Path, (language, named): (&str, Option<[u16; 2]>), told: &str) {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::System::LibraryLoader::{
+            BeginUpdateResourceW, EndUpdateResourceW, UpdateResourceW,
+        };
+        let utf16 = |text: &str| {
+            let units = text.encode_utf16().chain([0]);
+            units.flat_map(u16::to_le_bytes).collect::<Vec<_>>()
+        };
+        let told = version_entry("FileVersion", true, &utf16(told), &[]);
+        let table = version_entry(language, true, &[], &[told]);
+        let mut parts = vec![version_entry("StringFileInfo", true, &[], &[table])];
+        if let Some(named) = named {
+            let named = named.map(u16::to_le_bytes).concat();
+            let named = version_entry("Translation", false, &named, &[]);
+            parts.push(version_entry("VarFileInfo", true, &[], &[named]));
+        }
+        let numbers = [742_u32, 15474, 742, 15474];
+        let mut fixed = vec![0xFEEF_04BD_u32, 0x0001_0000];
+        fixed.extend(numbers);
+        fixed.extend([0x3F, 0, 0x0004_0004, 1, 0, 0, 0]);
+        let fixed = fixed.iter().flat_map(|value| value.to_le_bytes());
+        let fixed = fixed.collect::<Vec<_>>();
+        let version = version_entry("VS_VERSION_INFO", false, &fixed, &parts);
+        let path = program.as_os_str().encode_wide().chain([0]);
+        let path = path.collect::<Vec<_>>();
+        const VERSION: *const u16 = 16 as _;
+        // SAFETY: the path ends with a zero, and the resource outlives the call.
+        unsafe {
+            let file = BeginUpdateResourceW(path.as_ptr(), 1);
+            assert!(!file.is_null(), "{}", std::io::Error::last_os_error());
+            let (data, length) = (version.as_ptr().cast(), version.len() as u32);
+            assert_ne!(
+                UpdateResourceW(file, VERSION, 1 as _, 0x0409, data, length),
+                0
+            );
+            assert_ne!(EndUpdateResourceW(file, 0), 0);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_version_of_a_studio_is_the_one_it_tells_in_full() {
+        if !crate::tests::support::runs_for_a_new_user(
+            "studio::native::patches::tests::the_version_of_a_studio_is_the_one_it_tells_in_full",
+        ) {
+            return;
+        }
+        let versions = PathBuf::from(env::var_os("LOCALAPPDATA").unwrap());
+        let versions = versions.join("Roblox").join("Versions");
+        assert!(installed_studio_versions().is_empty());
+        let studio = |folder: &str, language, told| {
+            let program = versions.join(folder).join("RobloxStudioBeta.exe");
+            fs::create_dir_all(program.parent().unwrap()).unwrap();
+            let system = PathBuf::from(env::var_os("SystemRoot").unwrap());
+            fs::copy(system.join("System32").join("ping.exe"), &program).unwrap();
+            set_version(&program, language, told);
+            program
+        };
+        let german = ("040704B0", Some([0x0407, 0x04B0]));
+        let english = ("040904B0", None);
+        let told = "0, 742, 0, 7421042";
+        let studios = [
+            (studio("version-a", german, told), "0.742.0.7421042"),
+            (
+                studio("version-b", english, "0, 743, 0, 7431043"),
+                "0.743.0.7431043",
+            ),
+            (studio("version-c", english, "of today"), "0.742.0.15474"),
+            (studio("version-d", english, told), "0.742.0.7421042"),
+        ];
+        fs::create_dir_all(versions.join("version-e")).unwrap();
+        for (program, version) in &studios {
+            let read = studio_file_version(program);
+            assert_eq!(read.as_deref(), Some(*version), "{}", program.display());
+        }
+        let installed = installed_studio_versions();
+        let each = installed.iter().map(|(version, _)| version.as_str());
+        let newest_first = ["0.743.0.7431043", "0.742.0.7421042", "0.742.0.15474"];
+        assert_eq!(each.collect::<Vec<_>>(), newest_first);
+        for (version, program) in &installed {
+            assert!(studios.contains(&(program.clone(), version.as_str())));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn renium_remembers_when_it_last_looked_for_patches() {
+        let root = crate::tests::support::temp_dir("patches-looked");
+        assert_eq!(read_last_sync_unix_in(&root), None);
+        let now = now_unix_secs();
+        assert!(now > 1_700_000_000);
+        write_last_sync_unix_in(&root, now);
+        assert_eq!(read_last_sync_unix_in(&root), Some(now));
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_studio_that_needs_a_patch_gets_it_by_itself() {

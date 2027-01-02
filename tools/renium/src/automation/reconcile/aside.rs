@@ -140,7 +140,12 @@ pub(crate) fn keep_aside(
     for kept in aside.0.values_mut() {
         kept.said |= services.contains(&kept.service);
     }
-    let unsaid = (unheld.iter_mut()).filter(|unheld| unheld.kind != config::UnheldKind::Unsent);
+    let unsaid = (unheld.iter_mut()).filter(|it| {
+        !matches!(
+            it.kind,
+            config::UnheldKind::Unsent | config::UnheldKind::Absent
+        )
+    });
     for unheld in unsaid {
         let Ok(path) = unheld.path.strip_prefix(root) else {
             continue;

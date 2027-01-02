@@ -62,7 +62,8 @@ pub(crate) use jsonc::{jsonc_holding, merged_json, parse_jsonc_value};
 pub(crate) use parts::{
     DescribedFiles, ProjectParts, identity_of, is_described_json, note_project_file,
     note_some_services, only_gives_values, part_of_text, project_part, remembered_files,
-    services_given_values, syncs_parts, text_with_parts, without_values, write_project_parts,
+    remembered_projects, services_given_values, syncs_parts, text_with_parts, without_values,
+    write_project_parts,
 };
 pub(crate) use reach::{distrust, ensure_reachable, is_of_git, may_change, note_since};
 #[cfg(test)]
@@ -73,10 +74,11 @@ pub(crate) use write_back::{
 };
 
 pub(crate) use projection::{
-    OwnFiles, PlainStamps, ToldPlace, files_of_service, filters_from_files, goes_by_its_name,
-    maps_into_service, metadata_files_in, note_how_read, own_files, plain_stamps_below,
-    projection_source_owner_paths, read_folder, rewrite_staged_stores, services_of_source,
-    services_of_sources, stage_pushed, stage_some, stage_to_build, stage_to_read,
+    OwnFiles, PlainStamps, ToldPlace, class_in_sidecar, files_of_service, filters_from_files,
+    goes_by_its_name, maps_into_service, metadata_files_in, names_its_folder, note_how_read,
+    own_files, plain_stamps_below, projection_source_owner_paths, read_folder,
+    rewrite_staged_stores, services_of_source, services_of_sources, stage_pushed, stage_some,
+    stage_to_build, stage_to_read,
 };
 use projection::{
     adapter_target_script_path, compile_projection, file_target_destination, is_metadata_sidecar,
@@ -6361,7 +6363,7 @@ mod tests {
         let read = || current_user_config(path.clone(), Some(earlier.clone()));
         assert_eq!(read(), path);
         carry_user_config(&path, &earlier)?;
-        assert!(!path.exists());
+        assert!(!path.parent().unwrap().exists());
 
         fs::create_dir_all(earlier.parent().unwrap())?;
         fs::write(&earlier, r#"{"studioAudioMode":"auto"}"#)?;
@@ -6889,6 +6891,38 @@ mod tests {
             fs::remove_file(root.join("src/shared/In/Lib.project.json"))?;
             assert!(taken()?.is_empty());
         }
+        Ok(())
+    }
+
+    /// The look at the files for the copy tells what projects there are.
+    #[test]
+    fn a_push_of_a_file_lists_no_folder_for_the_projects_in_it() -> Result<()> {
+        let root = crate::tests::support::temp_dir("seen-projects");
+        fs::create_dir_all(root.join("src/shared/In"))?;
+        let script = root.join("src/shared/A.luau");
+        fs::write(&script, "return 1")?;
+        let tree = r#"{"name":"x","tree":{"$className":"DataModel","ReplicatedStorage":{"Shared":{"$path":"src/shared"}}}}"#;
+        fs::write(root.join("default.project.json"), tree)?;
+        let lib = r#"{ "name": "Lib", "tree": { "$path": "../../../one" } }"#;
+        fs::write(root.join("src/shared/In/Lib.project.json"), lib)?;
+        fs::create_dir(root.join("one"))?;
+        let loaded = load_project(None, Some(&root))?;
+        let _request = crate::system::listing::ListedOnce::of_request();
+        drop(stage_project_cached(&loaded, &[])?);
+        fs::write(&script, "return 2, 3")?;
+        crate::system::listing::list_again();
+        crate::system::listing::LISTED.take();
+        drop(stage_project_cached(
+            &loaded,
+            std::slice::from_ref(&script),
+        )?);
+        let places = StagedPlaces::of(&loaded)?.of_source(&script)?;
+        assert_eq!(places, [Path::new("ReplicatedStorage/Shared/A.luau")]);
+        let one = absolute_path(&root.join("one"));
+        assert_eq!(sources_elsewhere(&loaded)?, std::slice::from_ref(&one));
+        let listed = crate::system::listing::LISTED.take();
+        let again = listed.iter().filter(|at| at.starts_with(root.join("src")));
+        assert_eq!(again.count(), 0, "{listed:?}");
         Ok(())
     }
 

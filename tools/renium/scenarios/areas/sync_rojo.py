@@ -128,7 +128,7 @@ def _rojo(run):
 
 
 def file_edits_reach_studio(ctx: Context, project: Project):
-    """SYNC-501: under Live Sync every kind of edit in a Rojo project reaches Studio, new, renamed and deleted files too, and nothing is left over; the first start names the scripts only Studio had."""
+    """SYNC-501: under Live Sync every kind of edit in a Rojo project reaches Studio, new, renamed and deleted files too, a renamed folder keeps its instances, and nothing is left over; the first start names the scripts only Studio had."""
     started = project.rbx("lon", "--wait", "60", timeout=200)
     ctx.expect_in("Only Studio had these scripts, and they are files now: src/", str(started.pointer("/daemon/note")), "the first start")
     project.in_studio("the first sync", f"{KIT}.Tool.Source .. {SERVER}.Main.Source .. {KIT}.Shop.Price.Source", "return 'tool 1'\nprint('main 1')\nreturn 1\n")
@@ -168,8 +168,13 @@ def file_edits_reach_studio(ctx: Context, project: Project):
     project.write("src/kit/Deep/Er/A.luau", "return 'a'\n")
     project.write("src/kit/Deep/Er/Words.txt", "words\n")
     project.in_studio("a new folder with a text", f"{KIT}.Deep.Er.A.Source .. {KIT}.Deep.Er.Words.Value", "return 'a'\nwords\n")
+    project.settled()
+    ctx.luau(f"_G.deep = {{{KIT}.Deep, {KIT}.Deep.Er, {KIT}.Deep.Er.A, {KIT}.Deep.Er.Words}}")
     (project.root / "src/kit/Deep").rename(project.root / "src/kit/Deeper")
-    project.in_studio("a renamed folder", f"{KIT}.Deeper.Er.A.Source .. tostring({KIT}:FindFirstChild('Deep'))", "return 'a'\nnil")
+    project.in_studio("a renamed folder", f"{KIT}.Deeper.Er.A.Source .. {KIT}.Deeper.Er.Words.Value .. tostring({KIT}:FindFirstChild('Deep'))", "return 'a'\nwords\nnil")
+    project.settled()
+    same = ctx.luau(f"local now = {{{KIT}.Deeper, {KIT}.Deeper.Er, {KIT}.Deeper.Er.A, {KIT}.Deeper.Er.Words}} for at, made in now do if made ~= _G.deep[at] then return made.Name end end return true")
+    ctx.expect(same is True, f"a renamed folder keeps its instances: {same} is another one")
     shutil.rmtree(project.root / "src/kit/Deeper")
     project.in_studio("a deleted folder", f"{KIT}:FindFirstChild('Deeper') == nil", True)
     project.settled()
@@ -589,6 +594,177 @@ def files_that_cannot_be_read_yet(ctx: Context, project: Project):
     (project.root / "src/kit/Shop/init.server.luau").unlink()
     project.write("src/kit/Shop/init.luau", "return 'shop 2'\n")
     project.in_studio("after the second file went", f"{KIT}.Shop.Source", "return 'shop 2'\n")
+    project.settled()
+
+
+def _library(name: str, source: str = "lib", **more: str) -> dict:
+    """A folder with a project file of its own, as the packages of others come, and its script."""
+    main = f"{source}/init.luau" if source == "lib" else source
+    files = {"default.project.json": json.dumps({"name": name, "tree": {"$path": source}}), main: f"return '{name}'\n"}
+    return {f"{name}/{path}": text for path, text in {**files, **more}.items()}
+
+
+def _kinds(key: str, folder: str = "src/kit") -> dict:
+    """Libraries and folders of every kind, by what they are: the files of each, and what Studio has of it."""
+    data, script = {"lib/Data.json": '{"a": 1}'}, {"lib/In.luau": "return 1\n"}
+    of = {
+        "a library": (_library(f"{key}L"), "ModuleScript"),
+        "a library with data": (_library(f"{key}D", **data), "ModuleScript Data"),
+        "a library with a script": (_library(f"{key}S", **script), "ModuleScript In"),
+        "a library of one file": (_library(f"{key}K", "main.luau"), "ModuleScript"),
+        "a folder script": ({f"{key}I/init.luau": "return 1\n"}, "ModuleScript"),
+        "a folder script with data": ({f"{key}J/init.luau": "return 1\n", f"{key}J/Data.json": "1"}, "ModuleScript Data"),
+        "a folder script with a script": ({f"{key}N/init.luau": "return 1\n", f"{key}N/In.luau": "return 1\n"}, "ModuleScript In"),
+        "data alone": ({f"{key}A.json": '{"a": 1}'}, "ModuleScript"),
+        "a folder with data": ({f"{key}F/Data.json": '{"a": 1}'}, "Folder Data"),
+        "a folder with a model": ({f"{key}M/Deep.model.json": '{"ClassName": "Folder"}'}, "Folder Deep"),
+        "a folder with a class": ({f"{key}C/init.meta.json": '{"className": "Configuration"}'}, "Configuration"),
+        "a folder with a library": ({f"{key}P/{path}": text for path, text in _library("In").items()}, "Folder In"),
+    }
+    return {kind: ({f"{folder}/{path}": text for path, text in files.items()}, held) for kind, (files, held) in of.items()}
+
+
+def _top(files: dict) -> str:
+    return next(iter(files)).split("/")[2]
+
+
+def _held(ctx: Context, name: str, at: str = KIT) -> str:
+    """The class of each `name` in the kit with what it holds."""
+    return ctx.luau(
+        f"local all = {{}} for _, made in {at}:GetChildren() do if made.Name == '{name}' then local held = {{ made.ClassName }} "
+        "for _, inner in made:GetChildren() do table.insert(held, inner.Name) end table.insert(all, table.concat(held, ' ')) end end return table.concat(all, ', ')"
+    )
+
+
+def _held_soon(ctx: Context, name: str, meant: str, live: bool, at: str = KIT) -> str:
+    """What Studio has of `name`, under Live Sync once it is as `meant` or some seconds went by."""
+    deadline = time.monotonic() + (6 if live else 0)
+    while True:
+        held = _held(ctx, name, at)
+        if held == meant or time.monotonic() > deadline:
+            return held
+        time.sleep(0.1)
+
+
+WAYS = {"p": "ps", "e": "ps after an edit in Studio", "l": "Live Sync"}
+
+
+def _deleted_things_go(ctx: Context, project: Project, beside: dict, folder: str = "src/kit", at: str = KIT):
+    for path, text in beside.items():
+        project.write(path, text)
+    for key in WAYS:
+        for files, _ in _kinds(key, folder).values():
+            for path, text in files.items():
+                project.write(path, text)
+    project.rbx("ps", "--yes", timeout=200)
+    wrong = [f"{kind} did not come: {held}" for key in WAYS for kind, (files, meant) in _kinds(key, folder).items() if (held := _held(ctx, _top(files).split(".")[0], at)) != meant]
+    own = {name: _held(ctx, name, at) for name in {path.split("/")[2].split(".")[0] for path in beside}}
+    for key, way in WAYS.items():
+        if key == "l":
+            project.rbx("lon", "--wait", "60", timeout=200)
+        for turn, (kind, (files, _)) in enumerate(_kinds(key, folder).items()):
+            if key == "e":
+                ctx.luau(f"{at}.{'Tool' if at == KIT else 'Stays'}:SetAttribute('Turn', {turn}) return true")
+            gone = project.root / folder / _top(files)
+            shutil.rmtree(gone) if gone.is_dir() else gone.unlink()
+            if key in "pe":
+                project.rbx("ps", "--yes", timeout=120)
+            if held := _held_soon(ctx, gone.name.split(".")[0], "", key == "l", at):
+                wrong.append(f"{way}: of {kind} Studio has {held}")
+    project.rbx("lof", timeout=60)
+    wrong += [f"{name} beside them was {held} and is {now}" for name, held in own.items() if (now := _held(ctx, name, at)) != held]
+    ctx.expect(not wrong, "; ".join(wrong))
+    project.rbx("pl", timeout=120)
+    project.alike("after the deletions")
+    left = sorted(path.name for path in (project.root / folder).iterdir())
+    ctx.expect(not any(name[0] in WAYS for name in left), f"a pull brought back {left}")
+
+
+def deleted_libraries_go_in_studio(ctx: Context, project: Project):
+    """SYNC-612: a library or folder deleted in the files is gone from Studio after the next push, whatever it holds and also where Studio changed something since, and no pull brings it back."""
+    _deleted_things_go(ctx, project, {})
+
+
+def deleted_libraries_go_beside_twins(ctx: Context, project: Project):
+    """SYNC-613: the same in a project where a library stands beside a script of its name and kind; those two stay."""
+    _deleted_things_go(ctx, project, {"src/kit/Twin.luau": "return 'script'\n", **{f"src/kit/{path}": text for path, text in _library("Twin").items()}})
+
+
+def _new_things_come(ctx: Context, project: Project, folder: str = "src/kit", at: str = KIT):
+    project.rbx("ps", "--yes", timeout=200)
+    wrong = []
+    for key, way in {"p": "ps", "l": "Live Sync"}.items():
+        if key == "l":
+            project.rbx("lon", "--wait", "60", timeout=200)
+        for kind, (files, meant) in _kinds(key, folder).items():
+            name = _top(files).split(".")[0]
+            readme = {f"{folder}/{name}/README.md": "words\n"} if "data alone" != kind else {}
+            for path, text in {**readme, **files}.items():
+                project.write(path, text)
+            for state in (meant, ""):
+                sent = project.rbx("ps", "--yes", ok=None, timeout=120) if key == "p" else None
+                if (held := _held_soon(ctx, name, state, key == "l", at)) != state:
+                    wrong.append(f"{way}: of {kind} {'deleted again' if state == '' else 'with a README'} Studio has {held or 'nothing'}{f', {sent.error}' if sent and sent.error else ''}")
+                if state:
+                    gone = project.root / folder / _top(files)
+                    shutil.rmtree(gone) if gone.is_dir() else gone.unlink()
+    project.rbx("lof", timeout=60)
+    ctx.expect(not wrong, "; ".join(wrong))
+    project.alike("after they came and went")
+
+
+def new_folders_with_a_readme_come(ctx: Context, project: Project):
+    """SYNC-614: a new library or folder comes to Studio by a push and by Live Sync, also with a README beside what makes it, and goes again with its files."""
+    _new_things_come(ctx, project)
+
+
+def _in_a_service(run):
+    """Maps ReplicatedFirst whole for the row, and takes away what it left there."""
+    def wrapped(ctx: Context, project: Project):
+        at, folder = "game.ReplicatedFirst", "src/ReplicatedFirst"
+        project.write(f"{folder}/Stays.luau", "return 1\n")
+        project.tree(lambda tree: tree.update(ReplicatedFirst={"$path": folder}))
+        try:
+            run(ctx, project, folder, at)
+        finally:
+            names = ["Stays", *(_top(files).split(".")[0] for key in WAYS for files, _ in _kinds(key, folder).values())]
+            project.rbx("lof", ok=None, timeout=60)
+            ctx.rbx("l", f"for _, name in {{ {', '.join(map(repr, names))} }} do local made = {at}:FindFirstChild(name) if made then made:Destroy() end end", ok=None, timeout=60)
+    wrapped.__name__ = run.__name__
+    wrapped.__doc__ = run.__doc__
+    return wrapped
+
+
+@_in_a_service
+def deleted_things_go_in_a_whole_service(ctx: Context, project: Project, folder: str, at: str):
+    """SYNC-615: SYNC-612 in a service that the project maps whole."""
+    _deleted_things_go(ctx, project, {}, folder, at)
+
+
+@_in_a_service
+def new_things_come_in_a_whole_service(ctx: Context, project: Project, folder: str, at: str):
+    """SYNC-616: SYNC-614 in a service that the project maps whole."""
+    _new_things_come(ctx, project, folder, at)
+
+
+def what_studio_put_in_deleted_folders_stays(ctx: Context, project: Project):
+    """SYNC-617: a part that somebody put into a folder in Studio stays there where the files lose that folder: a push and Live Sync ask, and do as they are told."""
+    held = {"F": {"Data.json": "1"}, "C": {"init.meta.json": '{"className": "Configuration"}'}, "S": {"In.luau": "return 1\n"}, "I": {"init.luau": "return 1\n"}}
+    for name, files in held.items():
+        for path, text in files.items():
+            project.write(f"src/kit/{name}/{path}", text)
+    project.rbx("ps", "--yes", timeout=200)
+    for name in held:
+        ctx.luau(f"local own = Instance.new('Part') own.Name = 'Own' own.Parent = {KIT}.{name} return true")
+        shutil.rmtree(project.root / "src/kit" / name)
+    for command in (("ps", "--yes"), ("lon", "--wait", "60")):
+        asked = project.rbx(*command, ok=None, timeout=200)
+        wrong = [name for name in held if f"RojoKit/{name}/Own: Studio put it under a parent the files removed" not in asked.stdout or "Own" not in _held(ctx, name)]
+        ctx.expect(asked.code != 0 and not wrong, f"{command[0]} asks about the part in each folder: {wrong} {asked.stdout[:900]}")
+    project.rbx("lof", timeout=60)
+    project.rbx("lon", "--prefer", "studio", "--wait", "60", timeout=200)
+    left = {name: _held(ctx, name) for name in held}
+    ctx.expect(all("Own" in now for now in left.values()), f"Studio's side was chosen, and it has {left}")
     project.settled()
 
 
@@ -1294,6 +1470,12 @@ SCENARIOS = [
         ("SYNC-504", "many scripts renamed at once", many_scripts_renamed_at_once),
         ("SYNC-505", "a mapped folder lost in Studio", mapped_folder_lost_in_studio),
         ("SYNC-506", "a clamped value stays in the file", clamped_value_stays_in_the_file),
+        ("SYNC-612", "deleted libraries go in Studio", deleted_libraries_go_in_studio),
+        ("SYNC-613", "deleted libraries go beside twins", deleted_libraries_go_beside_twins),
+        ("SYNC-614", "new folders with a README come", new_folders_with_a_readme_come),
+        ("SYNC-615", "deleted things go in a whole service", deleted_things_go_in_a_whole_service),
+        ("SYNC-616", "new things come in a whole service", new_things_come_in_a_whole_service),
+        ("SYNC-617", "what Studio put in deleted folders stays", what_studio_put_in_deleted_folders_stays),
         ("SYNC-507", "own undo steps stay beside Live Sync", own_undo_steps_stay),
         ("SYNC-512", "edits in a big project stay quick", edits_in_a_big_project_stay_quick),
         ("SYNC-513", "small edits in a big place stay quick", small_edits_in_a_big_place_stay_quick),

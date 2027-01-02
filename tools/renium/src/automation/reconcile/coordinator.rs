@@ -2373,6 +2373,13 @@ pub(super) fn build_reconcile_push_plan(
     if changes.studio.is_empty() {
         return Ok((ReconcilePushPlan::default(), HashMap::new()));
     }
+    // What was in the store of a deleted library goes with the instance that the library was.
+    let of_libraries = changes.studio.extract_if(|path| {
+        is_store_path(path)
+            && !merged.entries.contains_key(path)
+            && super::lost_stores::went_with_its_library(path, [&studio.entries, &merged.entries])
+    });
+    let of_libraries = of_libraries.collect::<Vec<_>>();
     let services = services_for_snapshot_paths(context, &changes.studio);
     let ro_untouched = !link_enforcement.is_some_and(|e| e.touches_services(&services));
     let stores_read =
@@ -2489,6 +2496,7 @@ pub(super) fn build_reconcile_push_plan(
         drop_settings_document(change.previous);
         prepared_documents.insert(service, Arc::new(change.current));
     }
+    changes.studio.extend(of_libraries);
     Ok((plan, prepared_documents))
 }
 

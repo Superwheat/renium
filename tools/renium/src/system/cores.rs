@@ -826,6 +826,9 @@ mod tests {
         assert_eq!(beside(&all, &[], half), [28, 29, 30, 31]);
         assert_eq!(beside(&all, &all, |one| one % 16), [14, 15, 30, 31]);
         assert_eq!(beside(&all[..4], &[], half), [2, 3]);
+        // Eight cores with two threads before eight with one.
+        let mixed = |one| if one < 16 { one / 2 } else { one - 8 };
+        assert_eq!(beside(&all[..24], &[], mixed), [22, 23]);
         assert_eq!(beside(&[5], &[], half), [5]);
         assert!(beside(&[], &[], half).is_empty());
     }

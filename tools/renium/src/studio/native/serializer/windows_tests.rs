@@ -252,6 +252,74 @@ fn property_paths_go_through_instances_without_a_name() -> Result<()> {
 }
 
 #[test]
+fn names_classes_and_children_are_read_as_studio_keeps_them() -> Result<()> {
+    let memory = ProcessMemory::open_read_only(std::process::id())?;
+    let mut fixture = PathFixture::default();
+    let name = |fixture: &mut PathFixture, name| {
+        let instance = fixture.words(&[name]);
+        read_instance_name_at(&memory, instance, 0)
+    };
+    for (written, read) in [
+        ("Base plate", Some("Base plate")),
+        ("two\nlines\tof it", Some("two\nlines\tof it")),
+        ("no\u{14}name", None),
+        ("", Some("")),
+    ] {
+        let text = fixture.string(written);
+        assert_eq!(name(&mut fixture, text).as_deref(), read);
+    }
+    let text = fixture.bytes(b"Baseplate".to_vec());
+    let counted = fixture.words(&[5, text, 0, 9, 16]);
+    assert_eq!(name(&mut fixture, counted).as_deref(), Some("Baseplate"));
+    assert_eq!(name(&mut fixture, 7), None);
+
+    let class = fixture.string("Part");
+    let descriptor = fixture.words(&[0, class]);
+    for (descriptor, read) in [(descriptor, Some("Part")), (0, None), (7, None)] {
+        let instance = fixture.words(&[descriptor]);
+        let class = read_instance_class_at(&memory, instance, 0);
+        assert_eq!(class.as_deref(), read);
+    }
+
+    let part = fixture.instance("Part", "Part", &[]);
+    let gone = SharedEntry {
+        instance: 0,
+        owner: 0,
+    };
+    let model = fixture.instance("Model", "Model", &[part, gone, part]);
+    let children = |instance| read_children_at(&memory, instance, 16);
+    assert!(children(model.instance).unwrap() == [part, part]);
+    assert!(children(part.instance).unwrap().is_empty());
+    let list = fixture.words(&[part.instance, part.owner]);
+    for (begin, end, capacity) in [(16, 0, 16), (0, 16, 8), (0, 8, 16)] {
+        let vector = fixture.words(&[list + begin, list + end, list + capacity]);
+        let broken = fixture.words(&[0, 0, vector]);
+        assert!(children(broken).is_none(), "{begin} {end} {capacity}");
+    }
+    let broken = fixture.words(&[0, 0, 7]);
+    assert!(children(broken).is_none());
+    Ok(())
+}
+
+#[test]
+fn a_function_of_a_loaded_library_is_found_in_it() -> Result<()> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    let memory = ProcessMemory::open_read_only(std::process::id())?;
+    let loaded = memory.modules()?;
+    let found = library_exports(&memory, &loaded, "kernel32.dll", &["Sleep"])?.unwrap();
+    // SAFETY: both names end with a zero, and the library is always loaded.
+    let sleep = unsafe {
+        let library = GetModuleHandleW(windows_sys::w!("kernel32.dll"));
+        GetProcAddress(library, c"Sleep".as_ptr().cast()).unwrap() as usize - library as usize
+    };
+    assert_eq!(found, [("Sleep".to_owned(), sleep)]);
+    let absent = library_exports(&memory, &loaded, "no-such-library.dll", &["Sleep"])?;
+    assert!(absent.is_none());
+    assert!(library_exports(&memory, &loaded, "kernel32.dll", &["NoSuchName"]).is_err());
+    Ok(())
+}
+
+#[test]
 fn service_capture_does_not_select_a_namesake_folder() -> Result<()> {
     let memory = ProcessMemory::open_read_only(std::process::id())?;
     let mut fixture = PathFixture::default();

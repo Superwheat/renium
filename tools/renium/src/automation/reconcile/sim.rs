@@ -4241,17 +4241,35 @@ pub(super) fn unique_id(id: &str) -> Value {
 /// `snapshot` without the UniqueIds in its stores: Studio gives one to what
 /// the files made, and the next pull adds it there. A reference into another
 /// service whose store does not have its id gets that of the instance at its
-/// path, which is the one it names.
-fn without_idle_ids(snapshot: &ProjectSnapshot) -> Result<ProjectSnapshot> {
+/// path, which is the one it names. One that names by its session or by number
+/// which of the same-named it means gets the id of that one where the `other`
+/// side knows it too, as either may order them otherwise.
+fn without_idle_ids(
+    snapshot: &ProjectSnapshot,
+    other: &ProjectSnapshot,
+) -> Result<ProjectSnapshot> {
     let mut snapshot = snapshot.clone();
     let is_store = |(path, entry): &(&PathBuf, &SnapshotEntry)| {
         crate::snapshot::export::is_store_path(path) && matches!(entry, SnapshotEntry::File(_))
     };
     let (mut held, mut ids) = (HashMap::new(), HashSet::new());
+    let (mut numbered, mut known) = (HashMap::new(), HashSet::new());
+    for (_, entry) in other.entries.iter().filter(is_store) {
+        let rows = settings_document(Some(entry))?.instances.into_iter();
+        known.extend(rows.map(|row| row.settings_id));
+    }
     for (_, entry) in snapshot.entries.iter().filter(is_store) {
         let document = settings_document(Some(entry))?;
+        let (mut beside, mut numbers) = (HashMap::new(), Vec::<Vec<u64>>::new());
         for (row, instance) in document.instances.iter().enumerate() {
             let place = super::moves_across::names_to(&document, row);
+            let parent = instance.parent_index;
+            let number = beside.entry((parent, &instance.name)).or_insert(0);
+            *number += 1;
+            let above = parent.and_then(|parent| numbers.get(parent));
+            let path = [above.cloned().unwrap_or_default(), vec![*number]].concat();
+            numbered.insert((place.clone(), path.clone()), instance.settings_id.clone());
+            numbers.push(path);
             held.entry(place)
                 .or_insert_with(|| instance.settings_id.clone());
             ids.insert(instance.settings_id.clone());
@@ -4267,7 +4285,18 @@ fn without_idle_ids(snapshot: &ProjectSnapshot) -> Result<ProjectSnapshot> {
                     let names = reference.get("pathSegments").and_then(Value::as_array);
                     let names = names.into_iter().flatten().filter_map(Value::as_str);
                     let place = names.map(str::to_string).collect::<Vec<_>>();
-                    if id.is_some_and(|id| !ids.contains(id))
+                    let path = reference.get("pathOrdinals").and_then(Value::as_array);
+                    let path = path.into_iter().flatten().filter_map(Value::as_u64);
+                    let session = reference.get("debugId").and_then(Value::as_str);
+                    let meant = session.and_then(|id| ids.get(id.split('#').next()?));
+                    let meant = meant.or_else(|| numbered.get(&(place.clone(), path.collect())));
+                    if let Some(meant) = meant.filter(|meant| {
+                        known.contains(*meant)
+                            && id.is_none_or(|id| id == meant.as_str() || !ids.contains(id))
+                    }) {
+                        reference.insert("settingsId".into(), json!(meant));
+                        reference.remove("pathOrdinals");
+                    } else if id.is_some_and(|id| !ids.contains(id))
                         && let Some(there) = held.get(&place)
                     {
                         reference.insert("settingsId".into(), json!(there));
@@ -4310,9 +4339,9 @@ pub(super) fn unsettled(
     studio: &ProjectSnapshot,
 ) -> Result<Option<String>> {
     let file = |entry: Option<&SnapshotEntry>| matches!(entry, Some(SnapshotEntry::File(_)));
-    let files = &without_idle_ids(files)?;
+    let (files, held) = (&without_idle_ids(files, studio)?, files);
     // A script that holds nothing may stand in the files as `Name/init.luau`.
-    let mut studio = without_idle_ids(studio)?;
+    let mut studio = without_idle_ids(studio, held)?;
     for path in files.entries.keys() {
         if let Some(other) = other_file_form(path).filter(|_| !studio.entries.contains_key(path))
             && !files.entries.contains_key(&other)
@@ -4481,8 +4510,8 @@ pub(super) struct DrawnStart {
     pub(super) files: ProjectSnapshot,
     pub(super) studio: ProjectSnapshot,
     pub(super) scope: Value,
-    /// Whether the files hold an instance the pull did not write where one
-    /// alike that it wrote is gone.
+    /// Whether the files hold an instance the pull did not write where one of
+    /// its name and class that it wrote is gone.
     pub(super) replaced_alike: bool,
 }
 
@@ -4554,7 +4583,9 @@ pub(super) fn drawn_start(rng: &mut Rng, files_move: bool, log: &mut Vec<String>
     let replaced_alike = (files.nodes.iter())
         .filter(|(id, _)| !pulled.nodes.contains_key(*id))
         .any(|(_, node)| {
-            (pulled.nodes.iter()).any(|(id, gone)| !files.nodes.contains_key(id) && gone == node)
+            let place = |node: &Node| (node.parent.clone(), node.name.clone(), node.class.clone());
+            (pulled.nodes.iter())
+                .any(|(id, gone)| !files.nodes.contains_key(id) && place(gone) == place(node))
         });
     DrawnStart {
         replaced_alike,

@@ -1666,29 +1666,30 @@ fn checks_agent_instructions(command: &Commands) -> bool {
 /// the global option's id, so clap propagates its value, presets included, into
 /// the global projection; such a command renders its own fields instead.
 fn command_projects_its_own_fields(matches: &clap::ArgMatches) -> bool {
-    let first = matches.subcommand_name().map(std::ffi::OsString::from);
-    let commands = cli::commands_for(first.as_slice());
-    let mut command: &clap::Command = &commands;
-    let mut matches = matches;
-    while let Some((name, sub_matches)) = matches.subcommand() {
-        let Some(sub_command) = command.find_subcommand(name) else {
-            return false;
-        };
-        if sub_command
-            .get_arguments()
-            .any(|arg| arg.get_id() == "fields" && !arg.is_global_set())
-        {
-            return true;
-        }
-        command = sub_command;
-        matches = sub_matches;
-    }
-    false
+    let Some(name) = matches.subcommand_name() else {
+        return false;
+    };
+    let commands = cli::commands_for(&[name.into()]);
+    let mut arguments =
+        (commands.find_subcommand(name).into_iter()).flat_map(|it| it.get_arguments());
+    arguments.any(|argument| argument.get_id() == "fields" && !argument.is_global_set())
 }
 
 #[cfg(test)]
 mod startup_policy_tests {
     use super::*;
+
+    #[test]
+    fn a_client_of_agents_is_known_by_its_variable() {
+        const TEST: &str = "startup_policy_tests::a_client_of_agents_is_known_by_its_variable";
+        const NAME: &str = "RENIUM_AGENT_CLI";
+        for value in ["1", "0"] {
+            if crate::tests::support::runs_alone_with(TEST, &[(NAME, value)]) {
+                assert_eq!(is_agent_launcher(), std::env::var(NAME).unwrap() == "1");
+                return;
+            }
+        }
+    }
 
     #[test]
     fn leading_root_survives_prepended_place_and_daemon_flags() {

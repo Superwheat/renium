@@ -313,9 +313,6 @@ fn json_value_end(bytes: &[u8], start: usize) -> Result<usize> {
         match byte {
             b'"' => {
                 index = json_string_end(bytes, index)?;
-                if depth == 0 {
-                    return Ok(index);
-                }
                 continue;
             }
             b'{' | b'[' => depth += 1,

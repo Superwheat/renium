@@ -1696,7 +1696,7 @@ impl EditorSourcePathSpec {
             return self.instance_stem.clone();
         }
         if self.is_init {
-            return format!("{}{CLASS_IN_PLACE}{}", self.instance_stem, self.class_name);
+            return with_class_in_place(&self.instance_stem, &self.class_name);
         }
         let context = match source_context(self.run_context.as_deref()) {
             SourceContext::Client => "Client",
@@ -1706,6 +1706,11 @@ impl EditorSourcePathSpec {
         let (stem, class) = (&self.instance_stem, &self.class_name);
         format!("{stem}{KIND_IN_PLACE}{class}{KIND_IN_PLACE}{context}")
     }
+}
+
+/// A part of a place that also tells the class of the folder's instance.
+pub(crate) fn with_class_in_place(name: &str, class: &str) -> String {
+    format!("{name}{CLASS_IN_PLACE}{class}")
 }
 
 /// The name in a part of a place.

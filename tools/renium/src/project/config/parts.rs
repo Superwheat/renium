@@ -87,6 +87,12 @@ pub(crate) fn remembered_files(root: &Path) -> PathBuf {
     root.join(".renium").join("reconcile").join("files")
 }
 
+/// Those of the projects in folders. Apart, as `remembered_files` make a project one
+/// that syncs with its parts.
+pub(crate) fn remembered_projects(root: &Path) -> PathBuf {
+    root.join(".renium").join("reconcile").join("projects")
+}
+
 fn some_services(root: &Path) -> PathBuf {
     root.join(".renium").join("some-services")
 }

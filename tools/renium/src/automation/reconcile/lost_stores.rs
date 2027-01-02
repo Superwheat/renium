@@ -58,6 +58,51 @@ pub(crate) fn with_edited_beside_lost(
     services
 }
 
+/// Whether the store at `path` is that of a project in a folder which the `files` lost
+/// since the last sync as a whole: then it is deleted and not lost.
+pub(super) fn went_with_its_library(
+    path: &Path,
+    [last, files]: [&PathMap<SnapshotEntry>; 2],
+) -> bool {
+    let folders = path.ancestors().skip(1);
+    let mut folders = folders.filter(|folder| !folder.as_os_str().is_empty());
+    folders.any(|folder| {
+        let gone = |project: PathBuf| last.contains_key(&project) && !files.contains_key(&project);
+        config::default_projects_of(folder).any(gone)
+    })
+}
+
+/// Takes the stores that went with their libraries out of `merged` where nothing of
+/// Studio's own stays in them.
+pub(super) fn drop_stores_of_libraries(
+    sides: &SnapshotSides<'_>,
+    merged: &mut ProjectSnapshot,
+    changes: &mut MergeChanges,
+) -> Result<()> {
+    let Some(baseline) = sides.baseline else {
+        return Ok(());
+    };
+    let files = &sides.editor.entries;
+    let gone = baseline.entries.keys().filter(|path| {
+        is_store_path(path)
+            && !files.contains_key(*path)
+            && merged.entries.contains_key(*path)
+            && went_with_its_library(path, [&baseline.entries, files])
+    });
+    for path in gone.cloned().collect::<Vec<_>>() {
+        let left = settings_document(merged.entries.get(&path))?;
+        if left.instances.len() > 1 {
+            continue;
+        }
+        merged.entries.remove(&path);
+        changes.aligned_studio.remove(&path);
+        if sides.studio.entries.contains_key(&path) {
+            changes.studio.insert(path);
+        }
+    }
+    Ok(())
+}
+
 /// Whether `path`, which is gone from the project at `root`, says nothing of
 /// Studio: it is a store, or a store its service `had` is gone too, and it is
 /// no script whose file has its other form now.

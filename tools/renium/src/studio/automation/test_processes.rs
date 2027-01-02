@@ -405,6 +405,21 @@ pub(crate) fn same_place(client: &Value, edit: &Value) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn every_process_is_listed_with_its_parent_and_only_studios_count() {
+        let mut started = crate::tests::support::sleeper();
+        let own = std::process::id();
+        let table = studio_process_table();
+        let found = |pid| table.iter().find(|process| process.pid == pid).unwrap();
+        assert!(!found(own).studio);
+        assert_eq!(found(started.id()).parent, own);
+        let studios = crate::studio::diagnosis::studio_process_ids();
+        assert!(!studios.contains(&own) && !studios.contains(&started.id()));
+        started.kill().unwrap();
+        started.wait().unwrap();
+    }
+
     fn process(pid: u32, parent: u32, test_role: Option<&'static str>) -> StudioProcess {
         StudioProcess {
             pid,
