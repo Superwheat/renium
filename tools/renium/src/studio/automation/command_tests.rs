@@ -59,6 +59,8 @@ fn asked_since(asked: &Asked) -> Vec<Value> {
     std::mem::take(&mut *asked.lock().unwrap())
 }
 
+// On the Mac input needs a Studio window, which its shield covers.
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn a_press_waits_for_a_late_button_and_tells_what_it_hit() {
     let asked = Asked::default();
@@ -119,6 +121,7 @@ fn a_press_waits_for_a_late_button_and_tells_what_it_hit() {
     assert_eq!(asked_since(&asked), ["Shop.Sold"], "nothing was pressed");
 }
 
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn text_goes_into_the_named_box_and_into_nothing_else() {
     let asked = Asked::default();
