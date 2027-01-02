@@ -229,7 +229,7 @@ fn written(script: &str, staged: &HashMap<String, (String, PathBuf)>) -> Vec<Ask
     static NAMED: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\b\d{7,}\b").expect("valid asset numbers"));
     static KEY: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"^\s*(?:local\s+)?(?:\["?)?([\w.]+)"?\]?\s*="#).expect("valid key")
+        Regex::new(r#"^\s*(?:(?:local|const)\s+)?(?:\["?)?([\w.]+)"?\]?\s*="#).expect("valid key")
     });
     let mut sounds = Vec::<Asked>::new();
     for line in script.lines() {
@@ -389,6 +389,7 @@ mod tests {
     #[test]
     fn a_script_names_its_sounds_by_their_keys() {
         let script = r#"local Theme = "rbxassetid://1837863083"
+	const Rain = "rbxassetid://1837863084"
 	[Enum.Material.Grass] = { 9118685591, 9118686853 },
 	["Boss Roar"] = 9118685591,
 	{ Key = "Duck", SoundId = 99644023500630, Price = 3000 },
@@ -401,6 +402,7 @@ mod tests {
             Vec::from_iter(sounds.map(|sound| sound.title)),
             [
                 "Theme 1837863083",
+                "Rain 1837863084",
                 "Enum.Material.Grass 9118685591",
                 "Enum.Material.Grass 9118686853",
                 "99644023500630",

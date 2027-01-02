@@ -141,7 +141,7 @@ impl<'a> Ranking<'a> {
     fn kind(&self, line: &str) -> u8 {
         static DEFINED: LazyLock<Regex> = LazyLock::new(|| {
             pattern(
-                r"^\s*(?:export\s+)?(?:(?:local\s+)?function\s+([\w.:]+)|(?:local|const|type)\s+(\w+)|([\w.]+)\s*=[^=])",
+                r"^\s*(?:export\s+)?(?:(?:(?:local|const)\s+)?function\s+([\w.:]+)|(?:local|const|type)\s+(\w+)|([\w.]+)\s*=[^=])",
             )
         });
         static LOOKED_UP: LazyLock<Regex> = LazyLock::new(|| {
@@ -471,7 +471,7 @@ fn requires_of<'a>(
     let file = file.strip_suffix("/init").unwrap_or(file);
     let module = file.rsplit('/').next().unwrap_or(file);
     let require = pattern(&format!(
-        r#"(?m)^\s*local\s+(\w+)\s*(?::[^=\n]*)?=\s*require\b.*\b{}["'\])]*\s*\)"#,
+        r#"(?m)^\s*(?:local|const)\s+(\w+)\s*(?::[^=\n]*)?=\s*require\b.*\b{}["'\])]*\s*\)"#,
         regex::escape(module)
     ));
     let others = scripts.iter().enumerate();
@@ -531,7 +531,9 @@ pub(super) fn built(scripts: &[(String, String)], names: &[String]) -> Vec<((usi
 /// The names a script gives a text, with the text.
 fn text_constants(source: &str) -> HashMap<&str, &str> {
     static CONSTANT: LazyLock<Regex> = LazyLock::new(|| {
-        pattern(r#"(?m)^\s*local\s+(\w+)\s*(?::[^=\n]*)?=\s*["']([^"'\n]*)["']\s*(?:--.*)?$"#)
+        pattern(
+            r#"(?m)^\s*(?:local|const)\s+(\w+)\s*(?::[^=\n]*)?=\s*["']([^"'\n]*)["']\s*(?:--.*)?$"#,
+        )
     });
     let constants = CONSTANT.captures_iter(source).map(|found| found.extract());
     constants.map(|(_, [name, text])| (name, text)).collect()

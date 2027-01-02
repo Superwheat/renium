@@ -532,7 +532,7 @@ pub(super) fn names(source: &str) -> Option<Names> {
 /// What `work` makes of the names of a script, on a stack that parsing more
 /// of it fits; `None` where the script does not parse.
 pub(super) fn with_names<T: Send>(source: &str, work: impl FnOnce(Names) -> T + Send) -> Option<T> {
-    mlua::Compiler::new().compile(source).ok()?;
+    mlua::chunk::Compiler::new().compile(source).ok()?;
     let read = crate::studio::automation::on_luau_parser_stack(|| {
         let mut names = Names::default();
         {
@@ -562,10 +562,10 @@ pub(crate) type Globals = BTreeMap<String, Global>;
 /// to, which takes a fraction of the time `names` does. `None` where it does
 /// not compile, or to a format this does not know.
 pub(crate) fn globals(source: &str) -> Option<Globals> {
-    const FORMAT: [u8; 2] = [6, 3];
+    const FORMAT: [u8; 2] = [7, 3];
     const GET_GLOBAL: u8 = 7;
     const SET_GLOBAL: u8 = 8;
-    let compiler = mlua::Compiler::new()
+    let compiler = mlua::chunk::Compiler::new()
         .set_optimization_level(0)
         .set_debug_level(1);
     let compiled = compiler.compile(source).ok()?;
@@ -692,6 +692,13 @@ impl<'a> Compiled<'a> {
                 0
             }
             7 => 16,
+            8 => {
+                for _ in 0..self.number()? {
+                    self.number()?;
+                    self.take(4)?;
+                }
+                0
+            }
             _ => return None,
         };
         self.take(size).map(|_| None)
@@ -780,6 +787,7 @@ mod tests {
             "for i = 1, #n do while p ~= \"a\" do\nq += 1 end end repeat until r < s",
             "local s = `{u}` .. \"v\"\nlocal c = s and w or if z then 1 else 2.5",
             "type A = { b: B } local a: A = nil :: any a = function() return\nA1 end",
+            "const a, b = c, { d = 1, e = \"f\" }\nconst function g() return b, h end",
             "game:GetService(\"Players\")\n.PlayerAdded:Connect(function(p)\nk(p, 1, 2, 3) end)",
             &long,
         ] {

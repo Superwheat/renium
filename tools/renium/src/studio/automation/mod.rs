@@ -640,7 +640,7 @@ pub(crate) fn validate_luau_syntax(code: &str) -> Result<()> {
     }
     // Use Studio's actual language compiler, without loading or executing code.
     // Its recursion limit also rejects excessive nesting before AST traversal.
-    mlua::Compiler::new()
+    mlua::chunk::Compiler::new()
         .compile(code)
         .context("Invalid Luau syntax")?;
     Ok(())

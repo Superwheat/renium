@@ -29,7 +29,7 @@ atoms! {
     VectorToWorldSpace VectorToObjectSpace GetComponents Dot Cross Lerp Max Min
 }
 
-unsafe extern "C-unwind" fn atom_of(text: *const c_char, length: usize) -> i16 {
+unsafe extern "C-unwind" fn atom_of(_: State, text: *const c_char, length: usize) -> i16 {
     let text = unsafe { slice::from_raw_parts(text.cast::<u8>(), length) };
     let known = ATOMS.iter().position(|(name, _)| name.as_bytes() == text);
     known.map_or(-1, |at| at as i16)

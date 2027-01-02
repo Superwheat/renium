@@ -28,6 +28,7 @@
 - **`git stash pop` and `git checkout` after Git brought an instance back.** Studio gives such an instance a new id, and the next pull wrote it into the store, which Git then took for a change and refused to touch. New ids alone are no longer a change to Git.
 - **`rbx init --with git` when Git refuses.** It no longer leaves a `.gitattributes` in the folder.
 - **VS Code warning about `studioHeadlessTurns`.** After `rbx cfg set studioHeadlessTurns true`, the extension no longer calls it an unknown setting.
+- **Scripts with `const`**, which Roblox takes as a word of Luau now. `rbx ck`, edits, `rbx l` and `rbx test --offline` called them invalid. Renium's own Luau is 0.728 now, it was 0.709.
 - **Single pictures of a film made on a Mac:** `rbx rf --frame`, `--at-ms` and the sheets show the one that was asked for. About every fifth time it was the one after it.
 - **`rbx re -o film.mp4`** puts the film there. It ended the recording and wrote nothing at that path. With an ending that is neither `.mp4` nor `.png` it now refuses and the recording goes on.
 - **Settings of older versions in the editor.** The extension no longer refuses a settings file that still holds one that is gone, such as `playTeleportNative`.
