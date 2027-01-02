@@ -1730,6 +1730,137 @@ fn a_value_studio_did_not_take_is_sent_and_named_by_every_push_until_it_does() -
     Ok(())
 }
 
+/// Such a value differs for good, as the project has it: no push calls it one
+/// that Studio did not take, and what the files have of it stays theirs.
+#[test]
+fn a_push_names_no_value_that_a_filter_leaves_to_studio() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.context.experience.clone_from(&fixture.context.root);
+    let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+    let root = Path::new(&context.root);
+    let store = PathBuf::from("instances/ReplicatedStorage.renium");
+    let empty = decode_settings_bytecode(&fs::read(root.join(&store))?)?;
+    let holding = |transparency: f64, held: f64, reflectance: f64| {
+        let mut document = empty.clone();
+        for name in ["Part", "Other"] {
+            let id = name.to_lowercase();
+            let mut part = SettingsBytecodeInstance::new(id, name.into(), "Part".into(), Some(0));
+            part.properties
+                .insert("Transparency".into(), json!(transparency));
+            part.properties
+                .insert("Reflectance".into(), json!(reflectance));
+            part.attributes.insert("Held".into(), json!(held));
+            document.instances.push(part);
+        }
+        encode_settings_bytecode(&document)
+    };
+    let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
+    fs::write(root.join(&store), holding(0.0, 0.0, 0.0)?)?;
+    let (files, there) = (holding(0.5, 0.5, 0.5)?, holding(0.0, 0.0, 0.5)?);
+    let setup = Coordinator::default().prepare(context, bridge, writing_pair())?;
+    let push = |filters: Value, direction: &str| {
+        let filters = filters.as_array().unwrap().iter().map(|filter| {
+            let mut filter = filter.clone();
+            filter["direction"] = json!(direction);
+            filter
+        });
+        let project = json!({"schemaVersion": 1, "filters": filters.collect::<Vec<_>>()});
+        fs::write(root.join("renium.project.jsonc"), project.to_string())?;
+        fs::write(root.join(&store), holding(0.0, 0.0, 0.0)?)?;
+        remember_pushed(context, bridge, &scopes, &capture_snapshot(root, &scopes)?)?;
+        let mut studio = capture_snapshot(root, &scopes)?;
+        fs::write(root.join(&store), &files)?;
+        replace_capture(studio.clone());
+        (studio.entries).insert(store.clone(), SnapshotEntry::file(there.clone()));
+        CAPTURES.with(|slot| slot.borrow_mut().push_back(Box::new(move |_| Ok(studio))));
+        MUTATION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(|_, _| {
+                Ok(StagedPushResult {
+                    read: HashSet::new(),
+                    generated: ProjectSnapshot::default(),
+                    summary: summary(false),
+                })
+            }))
+        });
+        let mut args = fixture.push_args();
+        args.replace_studio = false;
+        let services = std::slice::from_ref(&fixture.service);
+        let answer = push_project_replacement(context, bridge, services, args)?;
+        assert!(MUTATION.with(|slot| slot.borrow_mut().take().is_none()));
+        assert_eq!(fs::read(root.join(&store))?, files);
+        // A pull takes nothing of it for a change of Studio's.
+        let mut known = KnownUnkept::read(synced_files(context, bridge)?.unkept_path())?;
+        let stood = known.stand_in(&store, || Ok(files.clone()), || Ok(there.clone()))?;
+        let stood = decode_settings_bytecode(&stood.context("Studio's values stand")?)?;
+        for row in &stood.instances[2..] {
+            let held = [&row.properties["Transparency"], &row.attributes["Held"]];
+            assert_eq!(
+                held,
+                [&json!(0.5); 2],
+                "{filters:?}",
+                filters = project["filters"]
+            );
+        }
+        let named = answer
+            .get("unsupportedProperties")
+            .cloned()
+            .unwrap_or_default();
+        let noted = unkept_note(root, &setup.key)?.unwrap_or_default();
+        for name in [
+            "Part.Transparency",
+            "Other.Transparency",
+            "Part.Held",
+            "Other.Held",
+        ] {
+            let is_named = named.to_string().contains(name);
+            assert_eq!(noted.contains(name), is_named, "{named} {noted}");
+        }
+        anyhow::Ok(named)
+    };
+    let of = |names: &[&str]| -> Value {
+        let named = names
+            .iter()
+            .map(|name| format!("ReplicatedStorage.{name} (Studio holds 0.0)"));
+        named.collect()
+    };
+    let all = [
+        "Other.Held",
+        "Other.Transparency",
+        "Part.Held",
+        "Part.Transparency",
+    ];
+    for (filters, named) in [
+        (json!([]), of(&all)),
+        (
+            json!([{"property": "Transparency"}]),
+            of(&["Other.Held", "Part.Held"]),
+        ),
+        (
+            json!([{"attribute": "Held"}]),
+            of(&["Other.Transparency", "Part.Transparency"]),
+        ),
+        (
+            json!([{"property": "Transparency"}, {"attribute": "Held"}]),
+            Value::Null,
+        ),
+        (
+            json!([{"property": "Transparency", "name": "Part"}, {"attribute": "Held", "name": "Part"}]),
+            of(&["Other.Held", "Other.Transparency"]),
+        ),
+        // Once no filter does, it is a value as any other.
+        (json!([]), of(&all)),
+    ] {
+        assert_eq!(
+            push(filters.clone(), "files-to-studio")?,
+            named,
+            "{filters}"
+        );
+    }
+    let studio_to_files = json!([{"property": "Transparency"}, {"attribute": "Held"}]);
+    assert_eq!(push(studio_to_files, "studio-to-files")?, of(&all));
+    Ok(())
+}
+
 #[test]
 fn files_remove_and_rename_an_instance_with_a_value_studio_did_not_take() -> Result<()> {
     for renames in [false, true] {
@@ -2002,6 +2133,101 @@ fn what_filters_keep_out_of_a_push_stays_the_files_work() -> Result<()> {
             ));
         }
     }
+    Ok(())
+}
+
+/// Studio numbers its instances itself. What a filter leaves there stays in the
+/// folder that the files have too, and no push makes that one twice.
+#[test]
+fn what_a_filter_leaves_in_studio_stays_in_the_folder_of_the_files() -> Result<()> {
+    use crate::tests::support::{settings_document as document_of, settings_instance};
+
+    let mut wrong = Vec::new();
+    for (replaces, knows) in [(false, true), (true, false), (true, true)] {
+        let mut fixture = Fixture::new()?;
+        fixture.context.experience.clone_from(&fixture.context.root);
+        let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+        let root = Path::new(&context.root);
+        let project = json!({"schemaVersion": 1, "filters": [{"tag": "StudioOnly"}]});
+        fs::write(root.join("renium.project.jsonc"), project.to_string())?;
+        let store = PathBuf::from("instances/ReplicatedStorage.renium");
+        let holding = |number: &str, value: f64, others: &[&str]| {
+            let id = |at: usize| format!("{number}:{at}");
+            let service = "ReplicatedStorage";
+            let root = if number == "debug" { "1" } else { service };
+            let mut rows = vec![
+                settings_instance(root, service, service, None),
+                settings_instance(id(1), "Props", "Folder", Some(0)),
+                settings_instance(id(2), "Crate", "Part", Some(1)),
+                settings_instance(id(3), "Sign", "Part", Some(1)),
+            ];
+            rows[2]
+                .properties
+                .insert("Reflectance".into(), json!(value));
+            for (at, name) in others.iter().enumerate() {
+                let mut row = settings_instance(id(at + 4), *name, "Folder", Some(1));
+                if *name == "Guarded" {
+                    row.properties.insert("Tags".into(), json!(["StudioOnly"]));
+                }
+                rows.push(row);
+            }
+            encode_settings_bytecode(&document_of(rows))
+        };
+        fs::write(root.join(&store), holding("editor", 0.0, &[])?)?;
+        let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
+        let mut studio = capture_snapshot(root, &scopes)?;
+        if knows {
+            remember_pushed(context, bridge, &scopes, &studio)?;
+        }
+        let there = holding("debug", 0.0, &["Guarded", "Plain"])?;
+        (studio.entries).insert(store.clone(), SnapshotEntry::file(there));
+        fs::write(root.join(&store), holding("editor", 0.5, &["New"])?)?;
+        replace_capture(studio);
+        let sent = Rc::new(RefCell::new(None::<ProjectSnapshot>));
+        let told = Rc::clone(&sent);
+        CAPTURES.with(|slot| {
+            let read = move |_: &BoundContext| Ok(told.borrow().clone().unwrap());
+            slot.borrow_mut().push_back(Box::new(read));
+        });
+        let told = Rc::clone(&sent);
+        MUTATION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |_, input| {
+                *told.borrow_mut() = input.merged.map(|merged| merged.clone());
+                Ok(StagedPushResult {
+                    read: HashSet::new(),
+                    generated: ProjectSnapshot::default(),
+                    summary: summary(false),
+                })
+            }))
+        });
+        let mut args = fixture.push_args();
+        args.replace_studio = replaces;
+        let services = std::slice::from_ref(&fixture.service);
+        let answer = push_project_replacement(context, bridge, services, args);
+        MUTATION.with(|slot| slot.borrow_mut().take());
+        let merged = sent.borrow_mut().take();
+        let merged = merged
+            .as_ref()
+            .and_then(|merged| merged.entries.get(&store));
+        let merged = settings_document(merged)?;
+        let rows = merged.instances.iter().skip(1).map(|row| {
+            let above = row.parent_index.map(|above| &*merged.instances[above].name);
+            format!("{}.{}", above.unwrap_or_default(), row.name)
+        });
+        let mut rows = rows.collect::<Vec<_>>();
+        rows.sort_unstable();
+        let mut wanted = vec!["Props.Crate", "Props.Guarded", "Props.New", "Props.Sign"];
+        wanted.push("ReplicatedStorage.Props");
+        if !replaces {
+            wanted.insert(3, "Props.Plain");
+        }
+        if rows != wanted || answer.is_err() {
+            wrong.push(format!(
+                "replaces {replaces}, knows {knows}: {rows:?} {answer:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
 
@@ -6144,6 +6370,83 @@ fn a_push_of_a_value_makes_no_project_of_a_folder_again() -> Result<()> {
     Ok(())
 }
 
+/// Renium made the store of a folder that Studio has too, whose id it takes with
+/// the first push. That one goes through, and nothing is left to send.
+#[test]
+fn a_first_push_of_a_store_that_renium_made_goes_through() -> Result<()> {
+    use crate::bytecode::{add_batch::new_store_document, write_store};
+
+    let pair = RojoPair::new(RojoPair::SHAPES[0])?;
+    for file in ["A.luau", "T.luau"] {
+        fs::write(pair.file(file), "return 1")?;
+    }
+    let store = Path::new(&pair.fixture.context.root);
+    let store = store.join("instances/ReplicatedStorage/Shared.renium");
+    write_store(&store, &new_store_document(&store, "")?)?;
+    let held = ["A", "T"].map(|name| (name, "ModuleScript", None));
+    let (_, answer) = pair.push([&held[..1], &held], false)?;
+    assert_eq!(answer["ok"], true, "{answer:?}");
+    let rows = SettingsBytecode::read_file(&store)?.instances;
+    let rows = rows.iter().map(|row| (&*row.settings_id, &*row.name));
+    let rows = rows.collect::<Vec<_>>();
+    assert_eq!(rows[0], ("s", "Shared"));
+    assert_eq!(rows.iter().filter(|(_, name)| *name == "T").count(), 1);
+    for edited in [false, true] {
+        let (sent, answer) = pair.push([&held; 2], edited)?;
+        assert_eq!(sent, [""; 0], "{edited} {answer:?}");
+        assert_eq!(answer["unchanged"], true, "{edited} {answer:?}");
+    }
+    Ok(())
+}
+
+/// A script that the store has a row of stays the same one where its file says
+/// another kind, also where each file of its name is an instance and the push
+/// brings another value beside it.
+#[test]
+fn a_push_makes_a_script_another_kind_beside_a_changed_value() -> Result<()> {
+    for twin in [None, Some(("T.server.luau", "Script"))] {
+        let pair = RojoPair::new(RojoPair::SHAPES[0])?;
+        fs::write(pair.file("A.luau"), "return 1")?;
+        let held = |note: Option<u8>, class: &'static str| {
+            let twin = twin.map(|(_, class)| ("T", class, None));
+            let rows = [("A", "ModuleScript", note), ("T", class, None)];
+            rows.into_iter().chain(twin).collect::<Vec<_>>()
+        };
+        let before = held(None, "ModuleScript");
+        pair.push([&before[..1]; 2], false)?;
+        for file in ["T.luau"].into_iter().chain(twin.map(|(file, _)| file)) {
+            fs::write(pair.file(file), "return 1")?;
+        }
+        let (sent, answer) = pair.push([&before[..1], &before], false)?;
+        assert_eq!(sent.len(), before.len() - 1, "{twin:?} {answer:?}");
+
+        // An edit of a store that is not there has it pulled.
+        pair.pull(&before, false)?;
+        let store = Path::new(&pair.fixture.context.root);
+        let store = store.join("instances/ReplicatedStorage/Shared.renium");
+        let mut document = SettingsBytecode::read_file(&store)?;
+        let row = document.instances.iter_mut().find(|row| row.name == "A");
+        let attributes = &mut row.context("No A")?.attributes;
+        attributes.insert("N".into(), json!(1));
+        crate::bytecode::write_store(&store, &document)?;
+        fs::rename(pair.file("T.luau"), pair.file("T.client.luau"))?;
+        let after = held(Some(1), "LocalScript");
+        let (sent, answer) = pair.push([&before, &after], false)?;
+        let is_replaced = sent.iter().any(|row| row == "replaceInstances T");
+        let is_deleted = sent.iter().any(|row| row.starts_with("deleteInstances"));
+        assert!(is_replaced && !is_deleted, "{twin:?} {sent:?} {answer:?}");
+        let rows = SettingsBytecode::read_file(&store)?.instances;
+        let rows = rows.iter().filter(|row| row.name == "T");
+        let mut classes = rows.map(|row| &*row.class_name).collect::<Vec<_>>();
+        classes.sort_unstable();
+        let wanted = ["LocalScript"]
+            .into_iter()
+            .chain(twin.map(|(_, class)| class));
+        assert_eq!(classes, wanted.collect::<Vec<_>>(), "{twin:?}");
+    }
+    Ok(())
+}
+
 /// Studio has the scripts of one name as Rojo builds them, that of the folder
 /// first. A first push finds each where it is, so there is nothing to send.
 #[test]
@@ -10011,5 +10314,114 @@ fn a_deleted_library_is_not_made_again() -> Result<()> {
         let (sent, _) = pair.push([&held, &held], edited)?;
         assert_eq!(sent, ["deleteInstances Data"; 2], "{edited}");
     }
+    Ok(())
+}
+
+/// What a filter names stays as the files have it, also where Studio opened the
+/// place again and has numbers of its own for all of it.
+#[test]
+fn a_filter_holds_where_studio_numbers_its_instances_anew() -> Result<()> {
+    use crate::tests::support::{settings_document, settings_instance};
+
+    let rows = |number: &str, value: f64, guarded: Option<&str>| {
+        let id = |at: usize| format!("{number}:{at}");
+        let service = "ReplicatedStorage";
+        let mut rows = vec![
+            settings_instance(service, service, service, None),
+            settings_instance(id(1), "Props", "Folder", Some(0)),
+            settings_instance(id(2), "Crate", "Part", Some(1)),
+            settings_instance(id(3), "Crate", "Part", Some(1)),
+            settings_instance(id(4), "Sign", "Folder", Some(1)),
+        ];
+        rows[3]
+            .properties
+            .insert("Transparency".into(), json!(value));
+        rows[3].attributes.insert("Held".into(), json!(value));
+        if let Some(number) = guarded {
+            let mut row = settings_instance(format!("{number}:5"), "Guarded", "Part", Some(1));
+            row.properties.insert("Tags".into(), json!(["StudioOnly"]));
+            row.properties.insert("Reflectance".into(), json!(value));
+            rows.push(row);
+        }
+        settings_document(rows)
+    };
+    let mut wrong = Vec::new();
+    for (filter, mapped) in [
+        (json!({ "tag": "StudioOnly" }), false),
+        (json!({ "tag": "StudioOnly" }), true),
+        (json!({ "name": "Guarded" }), true),
+    ] {
+        for guarded in [None, Some("debug"), Some("editor")] {
+            let mut fixture = Fixture::new()?;
+            fixture.context.experience.clone_from(&fixture.context.root);
+            CAPTURES.with(|slot| slot.borrow_mut().clear());
+            let root = PathBuf::from(&fixture.context.root);
+            let filters = [
+                filter.clone(),
+                json!({ "property": "Transparency" }),
+                json!({ "attribute": "Held" }),
+            ];
+            let mut project = json!({ "schemaVersion": 1, "filters": filters });
+            if mapped {
+                let folder = json!({ "source": "lib", "target": "ServerStorage.Lib" });
+                project["mounts"] = json!([folder]);
+                fs::create_dir_all(root.join("lib"))?;
+                fs::write(root.join("lib/Main.luau"), "return 1\n")?;
+            }
+            fs::write(root.join("renium.project.jsonc"), project.to_string())?;
+            let store = root.join("instances/ReplicatedStorage.renium");
+            rows("editor", 0.5, guarded).write_file(&store)?;
+            let studio = Arc::new(Mutex::new(SettingsBytecode::default()));
+            let given = Arc::clone(&studio);
+            crate::snapshot::export::STUDIO_EXPORT.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |services, stage| {
+                    for name in services {
+                        let captured = stage.import_project_root.join(name);
+                        fs::create_dir_all(&captured)?;
+                        let given = given.lock().unwrap();
+                        given.write_file(&service_settings_path(&captured))?;
+                    }
+                    Ok(())
+                }));
+            });
+            let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+            let services = json!({ "services": ["ReplicatedStorage"] });
+            let told = |document: &SettingsBytecode| {
+                let rows = document.instances.iter().map(|row| {
+                    format!(
+                        "{} {} {:?} {:?} {:?}",
+                        row.settings_id, row.name, row.parent_index, row.properties, row.attributes
+                    )
+                });
+                let mut rows = rows.collect::<Vec<_>>();
+                rows.sort_unstable();
+                rows
+            };
+            // The second time the place was closed in between, and what filters
+            // name changed beside a new folder.
+            for (number, value) in [("debug", 0.25), ("again", 0.75)] {
+                let mut wanted = rows("editor", 0.5, guarded);
+                let mut there = rows(number, value, Some(number));
+                if number == "again" {
+                    for (document, id) in [(&mut there, "again:6"), (&mut wanted, "again:6")] {
+                        let new = settings_instance(id, "New", "Folder", Some(1));
+                        document.instances.push(new);
+                    }
+                }
+                *studio.lock().unwrap() = there;
+                let pull = crate::automation::runtime::pull_into_files;
+                let error = pull(context, &services, bridge, false).err();
+                let held = told(&SettingsBytecode::read_file(&store)?);
+                if held != told(&wanted) || error.is_some() {
+                    let error = error.map(|error| format!("{error:#}"));
+                    let held = held.join("\n");
+                    wrong.push(format!(
+                        "{filter} {mapped} {guarded:?} {number}: {error:?}\n{held}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }

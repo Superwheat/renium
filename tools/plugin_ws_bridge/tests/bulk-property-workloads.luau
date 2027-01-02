@@ -462,7 +462,7 @@ local function track(w: any, services: { [string]: boolean }, ...: { [string]: a
 		savePendingStudioChanges = noop,
 		terrainProof = { colors = function() return "" end },
 		quietValues = { create = function()
-			return { came = noop, wrote = noop, look = noop, glance = noop }
+			return { came = noop, wrote = noop, look = noop, glance = function() return 1 end }
 		end },
 	}
 	for _, extra in { ... } do

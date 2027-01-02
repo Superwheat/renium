@@ -257,7 +257,7 @@ pub(super) fn ids_under(base: &[u8], copy: &[u8]) -> Result<Option<Vec<String>>>
 }
 
 /// Whether one of two copies of a store holds no id the other lacks.
-fn pair_off(one: &[u8], other: &[u8]) -> bool {
+pub(super) fn pair_off(one: &[u8], other: &[u8]) -> bool {
     let structure = |store| SettingsBytecode::held_structure(store).ok();
     let Some((one, other)) = structure(one).zip(structure(other)) else {
         return false;

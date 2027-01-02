@@ -201,6 +201,19 @@ pub(crate) fn scripts_named(
     alone.map(|(file, standing)| (folder.with_file_name(file), standing.class))
 }
 
+/// The files that the script of `file` may have under its name.
+pub(crate) fn files_of_name(file: &Path) -> Option<Vec<PathBuf>> {
+    let folder = file.parent()?;
+    let naming = cached_script_naming(folder);
+    let (_, name, _) = infer_source_script(file.file_name()?.to_str()?, &naming)?;
+    let (folder, stem) = match &name {
+        Some(name) => (folder, name.as_str()),
+        None => (folder.parent()?, folder.file_name()?.to_str()?),
+    };
+    let files = script_files(&naming, stem).into_iter();
+    Some(files.map(|(place, _)| folder.join(place)).collect())
+}
+
 /// The files a script called `stem` may have, from the folder it is in, each
 /// with what it says of the script.
 fn script_files(naming: &ProjectScriptNaming, stem: &str) -> Vec<(PathBuf, Standing)> {

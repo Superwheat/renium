@@ -998,7 +998,7 @@ SCENARIOS = [
     Scenario("SYNC-317", "chosen values and instances", "small", chosen_values_and_instances),
     Scenario("SYNC-318", "a script that is no Luau", "small", a_script_that_is_no_luau),
     Scenario("SYNC-319", "a page becomes an interface", "small", a_page_becomes_an_interface),
-    Scenario("SYNC-320", "a linked file goes alone", "small", a_linked_file_goes_alone),
+    Scenario("SYNC-320", "a linked file goes alone", "small", a_linked_file_goes_alone, exclusive=True),  # reads the log all sessions share
     Scenario("SYNC-321", "what filters keep out of a push", "small", what_filters_keep_out_of_a_push),
     Scenario("SYNC-322", "a file that holds a model", "small", a_file_that_holds_a_model),
     Scenario("SYNC-526", "a whole service beside filters", "small", a_whole_service_beside_filters),

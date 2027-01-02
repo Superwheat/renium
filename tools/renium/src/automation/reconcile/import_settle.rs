@@ -494,19 +494,24 @@ pub(super) struct ImportWork {
 
 /// Verifies and settles in `readback` what the import left in Studio.
 fn verified_import(
-    bridge: &BridgeServer,
-    runtime: Option<&str>,
+    (context, bridge): (&BoundContext, &BridgeServer),
     work: &mut ImportWork,
     readback: &mut ProjectSnapshot,
     stores: &mut PredecodedStores,
     paths: &HashSet<PathBuf>,
 ) -> Result<Vec<unkept::Unkept>> {
-    let values = NewInstanceValues::of(bridge, runtime);
+    let values = NewInstanceValues::of(bridge, context.runtime_id.as_deref());
     let sides = (&work.before, &work.expected);
     let prepared = &mut work.prepared;
-    unkept::verified(sides, readback, (&[], &values), |readback| {
-        verify_and_settle_native_import(sides, readback, stores, paths, prepared, Some(&values))
-    })
+    unkept::verified(
+        Path::new(&context.root),
+        sides,
+        readback,
+        (&[], &values),
+        |readback| {
+            verify_and_settle_native_import(sides, readback, stores, paths, prepared, Some(&values))
+        },
+    )
 }
 
 /// A settlement that reads back only `services`, from a baseline over files
@@ -627,8 +632,7 @@ pub(super) fn settle(
         let _defer_drop =
             (!has_large_store).then(crate::settings::bytecode::DeferredSettingsDropGuard::enter);
         let paths = std::mem::take(&mut work.verification_paths);
-        let runtime = context.runtime_id.as_deref();
-        verified_import(bridge, runtime, work, &mut readback, &mut stores, &paths)
+        verified_import((context, bridge), work, &mut readback, &mut stores, &paths)
     };
     log_reconcile_timing("full push verification", phase);
     // Where Studio does not hold what the push sent, the next command

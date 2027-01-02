@@ -1515,6 +1515,7 @@ pub(super) fn summary_has_pending_or_unsupported(summary: &Map<String, Value>) -
     summary.contains_key("protectedPending")
         || summary.contains_key("supplementalImportPendingWrites")
         || summary.contains_key("unsupportedProperties")
+        || summary.contains_key(unkept::LEFT_BY_FILTERS)
 }
 
 fn reconstruct_zero_capture_before(
@@ -3763,7 +3764,7 @@ fn push_compared_project(
     let policy = verify::Verification::of(settle_verified_capture, &pending_fields, &values);
     let sides = (&studio, &project);
     let known = (pending_fields.as_slice(), &values);
-    let mut unkept = unkept::verified(sides, &mut readback, known, |readback| {
+    let mut unkept = unkept::verified(&root, sides, &mut readback, known, |readback| {
         verify::verify_committed_push_readback(
             &studio,
             &project,

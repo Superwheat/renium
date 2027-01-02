@@ -230,7 +230,7 @@ local trackerConfig = {
 	shouldIgnoreInstance = function() return false end, invalidateRuntimeExportCache = function() end,
 	collisionGroups = { haveChanged = function() return false end },
 	quietValues = { create = function()
-		return { came = function() end, wrote = function() end, look = function() end, glance = function() end }
+		return { came = function() end, wrote = function() end, look = function() end, glance = function() return 1 end }
 	end },
 	terrainProof = { colors = function() return "" end },
 }
@@ -938,10 +938,15 @@ print("Collision groups: a change in Studio is told once, a push's own is not")
 
 do
 	local none = trackerConfig.quietValues
-	local told = { looks = 0 }
-	trackerConfig.quietValues = { create = function(_, isSynced, note)
-		told.isSynced, told.note = isSynced, note
+	local told = { looks = 0, glances = 0 }
+	trackerConfig.currentCommand = function() return "this command" end
+	trackerConfig.quietValues = { create = function(_, isSynced, note, command, isGlancing)
+		told.isSynced, told.note, told.command, told.isGlancing = isSynced, note, command, isGlancing
 		local quiet = none.create()
+		quiet.glance = function()
+			told.glances += 1
+			return 1
+		end
 		quiet.look = function()
 			told.looks += 1
 		end
@@ -964,8 +969,18 @@ do
 	storage.DescendantAdded:Fire(curve)
 	tracker.expectPropertyEvent(curve, "Name", "Curve")
 	assert(told.came == curve and told.wrote == curve, "what comes and what is written must reach the comparison")
+	assert(told.command() == "this command" and told.glances == 0)
+	local wait = coroutine.create(function() tracker.getState({ start = false, compact = true, waitSeconds = 25 }, "wait") end)
+	tracker.getState({ reset = true })
+	local task = trackerEnvironment.task
+	local spawn = task.spawn
+	task.spawn, task.wait = function(run) assert(coroutine.resume(coroutine.create(run))) end, coroutine.yield
+	assert(told.isGlancing() and coroutine.resume(wait) and told.glances > 0, "Live Sync must have them compared while it waits")
+	task.spawn, task.wait = spawn, nil
+	tracker.cancelWait()
 	tracker.stop()
-	trackerConfig.quietValues = none
+	assert(not told.isGlancing(), "without Live Sync nobody compares them but a command")
+	trackerConfig.quietValues, trackerConfig.currentCommand = none, nil
 end
 print("Values without events: a change reaches exports and Live Sync")
 

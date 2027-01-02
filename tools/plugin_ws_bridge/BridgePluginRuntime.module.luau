@@ -486,6 +486,7 @@ function BridgePluginRuntime.start(context)
 	end
 	Config.collisionGroups = CollisionGroupsModule
 	Config.quietValues = requireChildModule("BridgeQuietValues")
+	Config.currentCommand = leases.current
 	Config.terrainProof = requireChildModule("BridgeTerrainProof").create(ConnectionModule.profileStep)
 	Config.studioChanges = forEditing("BridgeStudioChanges", Config, ALLOWED_SERVICES)
 	pause()

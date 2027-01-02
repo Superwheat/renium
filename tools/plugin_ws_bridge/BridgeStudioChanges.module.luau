@@ -2154,11 +2154,15 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			while not done and os.clock() < deadline do
 				task.wait(math.min(1, deadline - os.clock()))
 				api.noteCollisionGroups()
-				api.quiet.glance()
 			end
 			if not done then
 				timedOut = true
 				wakeEvent:Fire("timeout")
+			end
+		end)
+		task.spawn(function()
+			while not done and os.clock() < deadline do
+				task.wait(math.min(api.quiet.glance(), deadline - os.clock()))
 			end
 		end)
 
@@ -5051,6 +5055,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			and not state.onlyCodeMode and not shouldIgnoreInstance(instance, serviceName) then
 			recordInstancePropertyChange(instance, serviceName, propertyName)
 		end
+	end, config.currentCommand, function(): boolean
+		return state.started
 	end)
 
 	function api.watchChanges()

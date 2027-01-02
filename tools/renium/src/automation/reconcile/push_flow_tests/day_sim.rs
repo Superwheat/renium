@@ -4918,6 +4918,67 @@ fn a_script_that_studio_has_as_a_folder_keeps_its_file() -> Result<()> {
     Ok(())
 }
 
+/// A script whose file says another kind is the same one in Studio and in the
+/// store, also where the push brings or leaves another value beside it.
+#[test]
+fn a_script_gets_another_kind_in_its_place_beside_another_value() -> Result<()> {
+    let forms = [
+        ("Tool.luau", "ModuleScript"),
+        ("Tool.server.luau", "Script"),
+        ("Tool.client.luau", "LocalScript"),
+    ];
+    let mut wrong = Vec::new();
+    for known in ["", KNOWN] {
+        for beside in ["Note", LIMITED] {
+            for is_whole in [true, false] {
+                let fixture = day_fixture()?;
+                let below = [
+                    ("lamp", "Lamp", "Folder", "root"),
+                    ("tool", "Tool", "ModuleScript", "root"),
+                ];
+                let mut day = day_of(&fixture, &below)?;
+                let [store, scripts] = day.scopes["ReplicatedStorage"].clone();
+                let store = day.root.join(store);
+                let file = |form: usize| day.root.join(&scripts).join(forms[form].0);
+                let files = [0, 1, 2].map(file);
+                for (from, into) in [(0, 1), (1, 2), (2, 0)] {
+                    if known == KNOWN {
+                        day.run(known)?;
+                    }
+                    day.edit_row(json!({
+                        "op": "set", "service": "ReplicatedStorage", "path": "lamp",
+                        "attrs": { beside: format!("{into}") },
+                    }))?;
+                    fs::rename(&files[from], &files[into])?;
+                    let answer = match is_whole {
+                        true => day.run_next("ps src")?,
+                        false => {
+                            let named = [from, into].map(|form| files[form].display().to_string());
+                            day.run_next(&format!("ps {}", named.join(" ")))?
+                        }
+                    };
+                    let studio = day.studio.borrow();
+                    let of_studio = (studio.nodes.iter())
+                        .filter(|(_, node)| node.name == "Tool")
+                        .map(|(id, node)| (id.clone(), node.class.clone()));
+                    let rows = SettingsBytecode::read_structure_file(&store)?.instances;
+                    let of_store = (rows.iter().filter(|row| row.name == "Tool"))
+                        .map(|row| (row.settings_id.clone(), row.class_name.clone()));
+                    let wanted = vec![("tool".to_string(), forms[into].1.to_string())];
+                    let held = [of_studio.collect::<Vec<_>>(), of_store.collect()];
+                    if held != [wanted.clone(), wanted] {
+                        wrong.push(format!(
+                            "{known:?} {beside} {is_whole} {from}->{into}: {held:?} {answer}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
 /// Git goes back to where a script held an instance, and a push sends its text
 /// while the store is away.
 #[test]

@@ -859,7 +859,6 @@ fn gone_scripts<'a>(project: &ProjectSnapshot, sent: &'a [PathBuf]) -> HashSet<&
     let stands = |path: &Path| project.entries.contains_key(path);
     (sent.iter())
         .filter(|path| is_source_path(path) && !stands(path))
-        .filter(|path| !other_file_form(path).is_some_and(|other| stands(&other)))
         .collect()
 }
 
@@ -873,7 +872,8 @@ fn store_without_gone(
     let Some(store) = project.entries.get(path) else {
         return Ok(None);
     };
-    let document = super::merge::store_without_scripts(path, store, (gone, None))?;
+    let document =
+        super::merge::store_without_scripts((path, store), &project.entries, (gone, None))?;
     (document.map(|document| {
         let store = SnapshotEntry::file(encode_settings_bytecode(&document)?);
         Ok((document, store))

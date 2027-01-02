@@ -39,10 +39,10 @@ use super::syncback::{
     reversible_bytes, stabilize_reference_indices,
 };
 use super::{
-    LoadedProject, ProjectTarget, ProjectionFieldOwner, ProjectionStage, ProjectionTransform,
-    StagedPlaces, jsonc_holding, load_project, mapped_places, name_and_row, names_of,
-    parse_jsonc_value, project_script_naming, stage_pushed, staged_path_to_project_source,
-    take_attributes_among, with_row,
+    FilterRule, LoadedProject, ProjectTarget, ProjectionFieldOwner, ProjectionStage,
+    ProjectionTransform, StagedPlaces, compiled_files_to_studio_filters, jsonc_holding,
+    load_project, mapped_places, name_and_row, names_of, parse_jsonc_value, project_script_naming,
+    stage_pushed, staged_path_to_project_source, take_attributes_among, with_row,
 };
 
 /// A change of Studio that the file which gives the instance cannot say.
@@ -530,7 +530,8 @@ fn values_unkept(
     given: &Given<'_>,
     (made, places): (&Composed, &Lookups<'_>),
     studio: &Studio<'_>,
-) -> Option<Vec<Unkept>> {
+    filters: &[FilterRule],
+) -> Option<Result<Vec<Unkept>>> {
     let mut unkept = Vec::new();
     for owner in &given.fields {
         let service = owner.target[0].as_str();
@@ -542,14 +543,19 @@ fn values_unkept(
         if made.instance.class_name != held.instance.class_name {
             return None;
         }
-        unkept.extend(owner.unlike(&held, &made).map(|(attribute, name)| {
+        let found = owner.unlike(&held, &made).map(|(attribute, name)| {
             Unkept::of(
                 names_of(&owner.target),
                 places[service].numbers(&owner.target),
                 (made.instance, held.instance),
                 (attribute, name.to_string()),
+                filters,
             )
-        }));
+        });
+        match found.collect::<Result<Vec<_>>>() {
+            Ok(found) => unkept.extend(found),
+            Err(error) => return Some(Err(error)),
+        }
     }
     for transform in &given.made {
         let made = with_texts(made.services.held(&transform.target).ok()?);
@@ -580,9 +586,14 @@ fn values_unkept(
                         [&numbers[..], &path.path_ordinals[1..]].concat(),
                         (instance, as_held.instance),
                         (attribute, name.clone()),
+                        filters,
                     )
                 })
-                .collect::<Vec<_>>();
+                .collect::<Result<Vec<_>>>();
+            let found = match found {
+                Ok(found) => found,
+                Err(error) => return Some(Err(error)),
+            };
             for value in &found {
                 value.give(&mut held.instances[place]);
             }
@@ -592,7 +603,7 @@ fn values_unkept(
             return None;
         }
     }
-    Some(unkept)
+    Some(Ok(unkept))
 }
 
 impl Given<'_> {
@@ -909,6 +920,10 @@ pub(super) fn described_as_held(
         };
         differing.extend(before.keys().filter(gives_less).cloned());
     }
+    let filters = match sent {
+        Some(_) => compiled_files_to_studio_filters(loaded)?,
+        None => Vec::new(),
+    };
     let mut side = Files::new();
     let mut written = Vec::new();
     let mut unheld = BTreeMap::new();
@@ -950,10 +965,10 @@ pub(super) fn described_as_held(
             _ => continue,
         };
         if let Some((_, found)) = &mut sent
-            && let Some(unkept) = values_unkept(given, (made, places), studio)
+            && let Some(unkept) = values_unkept(given, (made, places), studio, &filters)
         {
             let file = path.strip_prefix(&loaded.root)?;
-            found.extend((unkept.into_iter()).map(|unkept| (file.to_path_buf(), unkept)));
+            found.extend((unkept?.into_iter()).map(|unkept| (file.to_path_buf(), unkept)));
             continue;
         }
         let as_held = if given.made.is_empty() {

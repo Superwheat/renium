@@ -124,19 +124,22 @@ def what_the_files_leave_out_is_the_default(ctx: Context):
 
 def the_selection_follows_a_new_class(ctx: Context):
     """SYNC-406: what is selected in the Explorer stays selected through a push, also a script whose file took on
-    another form, which Studio holds as a new instance afterwards, and beside a setting that no plugin may write."""
+    another form, which Studio holds as a new instance afterwards, beside another value of its service, sent or not, and
+    a setting that no plugin may write."""
     ctx.open_studio()
     shared = ctx.root / "src/ReplicatedStorage/Shared"
-    for old, new, holds, sets in (
-        ("Util.luau", "Util.server.luau", "Script", ()),
-        ("Util.server.luau", "Util.luau", "ModuleScript", ("-p", "StreamingMinRadius=128")),
+    store = "instances/ReplicatedStorage.renium"
+    for old, new, holds, sets, sent in (
+        ("Util.luau", "Util.server.luau", "Script", (), ()),
+        ("Util.server.luau", "Util.luau", "ModuleScript", ("-p", "StreamingMinRadius=128"), (store,)),
     ):
         ctx.luau("game:GetService('Selection'):Set({ game.ReplicatedStorage.Shared.Util, workspace.Props.Sign }) return true")
+        ctx.rbx("bs", "-f", store, "Shared", "-p", "Kind", "--scope", "attribute", "--str", holds, timeout=60)
         os.rename(shared / old, shared / new)
         ctx.rbx("bs", "-f", WORKSPACE, "Props.Sign", "-p", "Value", "--str", holds, timeout=60)
         if sets:
             ctx.rbx("bs", "Workspace", *sets, timeout=60)
-        ctx.rbx("ps", "src", WORKSPACE, "--yes", timeout=120)
+        ctx.rbx("ps", "src", WORKSPACE, *sent, "--yes", timeout=120)
         state = ctx.luau("local t = {} for _, one in game:GetService('Selection'):Get() do t[#t + 1] = one:GetFullName() .. ':' .. one.ClassName end table.sort(t) return table.concat(t, ' ')")
         ctx.expect(state == f"ReplicatedStorage.Shared.Util:{holds} Workspace.Props.Sign:StringValue", f"selected after {new}: {state}")
         ctx.expect(ctx.luau("return workspace.Props.Sign.Value") == holds, "the push went through")
@@ -159,10 +162,11 @@ Instance.new('Folder', props).Name = 'Inbox' return true""")
     ctx.rbx("bs", "-f", WORKSPACE, "Props.Box", "-p", "Reflectance=0.5", "-p", "@Given=files", timeout=60)
     ctx.rbx("ba", "-f", WORKSPACE, "-I", "Props.Box", "-n", "Lamp", "-c", "PointLight", timeout=60)
     ctx.luau("Instance.new('Folder', workspace.Props).Name = 'Plain' return true")
-    ctx.rbx("ps", "--yes", "--replace-studio", timeout=180)
+    pushed = ctx.rbx("ps", "--yes", "--replace-studio", timeout=180)
+    ctx.expect(pushed.get("verified") is True and not pushed.get("unsupportedProperties"), f"push: {pushed.json}")
     state = ctx.luau("""local props = workspace.Props local box = props.Box
-return table.concat({ tostring(props:FindFirstChild('Guarded') ~= nil), tostring(props:FindFirstChild('Plain') ~= nil), tostring(box:FindFirstChild('Lamp') ~= nil), box:GetAttribute('Held'), box:GetAttribute('Given'), math.round(box.Transparency * 100), box.Reflectance }, ' ')""")
-    ctx.expect(state == "true false false studio files 40 0.5", f"Studio after the push: {state}")
+return table.concat({ tostring(props:FindFirstChild('Guarded') ~= nil), tostring(props:FindFirstChild('Plain') ~= nil), tostring(box:FindFirstChild('Lamp') ~= nil), box:GetAttribute('Held'), box:GetAttribute('Given'), math.round(box.Transparency * 100), box.Reflectance, #workspace:QueryDescendants('#Props') }, ' ')""")
+    ctx.expect(state == "true false false studio files 40 0.5 1", f"Studio after the push: {state}")
 
 
 def fields_no_script_can_set(ctx: Context):
@@ -246,6 +250,9 @@ return tostring(sign and sign.Value) .. " " .. tostring(workspace:FindFirstChild
     ctx.expect(ctx.luau(view) == before, f"the view after a push that replaces all: {ctx.luau(view)}, was {before}")
 
 
+OLDER_FORMAT = b"RBSSET\0\x0b"
+
+
 def an_older_store_keeps_its_values(ctx: Context):
     """SYNC-421: a store from before today's format, as those of the fixture are, loses nothing when a pull takes in
     only the instance that came to Studio, got another name or went."""
@@ -265,7 +272,11 @@ def an_older_store_keeps_its_values(ctx: Context):
             shutil.copyfile(before, store)
             ctx.open_studio()
             ctx.rbx("pl", timeout=120)
-            ctx.expect(store.read_bytes()[:8] == b"RBSSET\0\x0b", "the store is no longer one of the older format")
+            if store.read_bytes()[:8] != OLDER_FORMAT:
+                # On the Mac Studio tells the UniqueId of each service, which the first pull writes into every store.
+                shutil.copyfile(before, store)
+                ctx.rbx("ps", "--yes", timeout=120)
+            ctx.expect(store.read_bytes()[:8] == OLDER_FORMAT, "the store is no longer one of the older format")
             ctx.luau(step + " return true")
             ctx.rbx("pl", timeout=120)
             told = ctx.rbx("cmp", before.name, WORKSPACE, "--full", ok=None)

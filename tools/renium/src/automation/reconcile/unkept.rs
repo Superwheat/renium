@@ -3,11 +3,13 @@
 //! it. From then on Studio's value stands for the one the files had, while
 //! Studio does not change, so that no pull brings Studio's into the files and
 //! Live Sync does not send it forever. A push that is asked for sends it again,
-//! and names it again unless Studio takes it.
+//! and names it again unless Studio takes it. One that the filters of the
+//! project keep from Studio is known in the same way, and no push names it.
 
 use super::common_state::PlacesTaken;
 use super::*;
 use crate::editor::types::PendingImportFields;
+use crate::project::config::FilterRule;
 use crate::rbx::encode::other_content_uri_name;
 use crate::settings::bytecode::blocks::same_structure_frame;
 use crate::settings::bytecode::property_edit::decode_for_property_edit;
@@ -17,6 +19,10 @@ use crate::snapshot::export::is_store_path;
 /// Where a push's summary holds the writes Studio did not take, until
 /// `settle`.
 const NOT_TAKEN: &str = "_notTaken";
+
+/// Where a push's summary counts the values that differ because the filters of
+/// the project leave them to Studio.
+pub(super) const LEFT_BY_FILTERS: &str = "leftByFilters";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -50,6 +56,9 @@ pub(crate) struct Unkept {
     /// Whether the files had another value to send by then.
     #[serde(default)]
     edited: bool,
+    /// Whether the filters of the project kept the files' value from Studio.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    filtered: bool,
     /// Whether a file beside the stores gives it, so that no store tells of it.
     #[serde(default)]
     pub(crate) described: bool,
@@ -90,13 +99,16 @@ impl UnkeptValues {
 
 impl Unkept {
     /// The value `name` that `wanted` has and `held` has otherwise, of the
-    /// instance at `path_segments`.
+    /// instance at `path_segments` in a project with these `filters`.
     pub(crate) fn of(
         path_segments: Vec<String>,
         path_ordinals: Vec<usize>,
         (wanted, held): (&SettingsBytecodeInstance, &SettingsBytecodeInstance),
         (attribute, name): (bool, String),
-    ) -> Self {
+        filters: &[FilterRule],
+    ) -> Result<Self> {
+        let field = (attribute, name.as_str());
+        let filtered = kept_out::leaves_value(filters, &path_segments, [wanted, held], field)?;
         let mut unkept = Self {
             path_segments,
             path_ordinals,
@@ -109,6 +121,7 @@ impl Unkept {
             reason: String::new(),
             differs: true,
             edited: false,
+            filtered,
             described: false,
         };
         unkept.files = unkept.held(wanted);
@@ -118,7 +131,7 @@ impl Unkept {
             kept => format!("Studio holds {}", short_reconciliation_value(Some(kept))),
         };
         unkept.studio = Some(kept);
-        unkept
+        Ok(unkept)
     }
 
     /// The row of a write that a push's summary lists as not taken.
@@ -225,8 +238,8 @@ impl Unkept {
     }
 
     /// Whether an answer tells of it: an edit of the files is sent first.
-    fn is_named(&self) -> bool {
-        self.differs && !self.edited
+    pub(crate) fn is_named(&self) -> bool {
+        self.differs && !self.edited && !self.filtered
     }
 
     fn is_stored_in(&self, target: &[String]) -> bool {
@@ -814,7 +827,8 @@ pub(super) fn verified_push(
 ) -> Result<Vec<Unkept>> {
     let values = NewInstanceValues::of(bridge, context.runtime_id.as_deref());
     let policy = verify::Verification::of(false, pending, &values);
-    let mut unkept = verified(sides, observed, (pending, &values), |observed| {
+    let root = Path::new(&context.root);
+    let mut unkept = verified(root, sides, observed, (pending, &values), |observed| {
         let prepared = &mut HashMap::new();
         verify::verify_committed_push_readback(sides.0, sides.1, observed, paths, prepared, policy)
     })?;
@@ -843,6 +857,7 @@ pub(super) fn verified_push(
 /// files' value there, and the answer names the field, unless it is `pending`.
 /// Nor does a joint that Studio replaced by its own.
 pub(super) fn verified(
+    root: &Path,
     (before, desired): (&ProjectSnapshot, &ProjectSnapshot),
     observed: &mut ProjectSnapshot,
     (pending, values): (&[PendingImportFields], &NewInstanceValues<'_>),
@@ -851,8 +866,14 @@ pub(super) fn verified(
     let (mut mismatches, mut details) = verify(observed)?;
     let mut unkept = Vec::new();
     let mut given = false;
+    let filters = match mismatches.is_empty() {
+        true => None,
+        false => crate::editor::sync::files_to_studio_filter_rules(root)?,
+    };
+    let filters = filters.unwrap_or_default();
     for path in mismatches.iter().filter(|path| is_store_path(path)) {
-        if let Some(found) = take((before, desired), observed, path, (pending, values))? {
+        let known = (pending, values, &*filters);
+        if let Some(found) = take((before, desired), observed, path, known)? {
             given = true;
             unkept.extend(found);
         }
@@ -874,7 +895,11 @@ fn take(
     (before, desired): (&ProjectSnapshot, &ProjectSnapshot),
     observed: &mut ProjectSnapshot,
     path: &Path,
-    (pending, values): (&[PendingImportFields], &NewInstanceValues<'_>),
+    (pending, values, filters): (
+        &[PendingImportFields],
+        &NewInstanceValues<'_>,
+        &[FilterRule],
+    ),
 ) -> Result<Option<Vec<Unkept>>> {
     let (Some(wanted), Some(held)) = (desired.entries.get(path), observed.entries.get(path)) else {
         return Ok(None);
@@ -922,7 +947,8 @@ fn take(
                 [&vec![1; above.len()][..], &at.path_ordinals].concat(),
                 (instance, &read.instances[place]),
                 (attribute, name),
-            );
+                filters,
+            )?;
             field.give(&mut held.instances[place]);
             unkept.push(field);
         }
@@ -962,7 +988,7 @@ pub(super) fn lacks_targets_alone(summary: &Map<String, Value>) -> bool {
     };
     let noted = summary.get(NOT_TAKEN).and_then(Value::as_array);
     let missing = (noted.into_iter().flatten()).filter(|row| row["missing"] == true);
-    count("unsupportedProperties") == missing.count()
+    count("unsupportedProperties") == missing.count() && !summary.contains_key(LEFT_BY_FILTERS)
 }
 
 /// Remembers what a push could not make Studio hold, and names what its
@@ -988,7 +1014,16 @@ pub(crate) fn settle(
     let found = (unkept.into_iter())
         .filter(|field| !fields.iter().any(|known| known.is_field_of(field)))
         .collect::<Vec<_>>();
-    crate::editor::sync::record_unsupported_properties(summary, found.iter().map(Unkept::label));
+    let (named, left) = found
+        .iter()
+        .partition::<Vec<_>, _>(|field| field.is_named());
+    crate::editor::sync::record_unsupported_properties(
+        summary,
+        named.into_iter().map(Unkept::label),
+    );
+    if !left.is_empty() {
+        summary.insert(LEFT_BY_FILTERS.into(), json!(left.len()));
+    }
     fields.extend(found);
     if fields.is_empty() {
         return Ok(());

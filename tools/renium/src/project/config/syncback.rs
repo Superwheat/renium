@@ -561,7 +561,8 @@ impl StagedServices {
     }
 
     /// Takes what the filters of the project leave in Studio as the files
-    /// `made` it.
+    /// `made` it. Studio numbers its instances anew with each start, so each is
+    /// first told the id that the files have for it.
     fn leave_filtered(&mut self, loaded: &LoadedProject, made: &Self) -> Result<()> {
         if loaded.project.filters.is_empty() {
             return Ok(());
@@ -569,6 +570,10 @@ impl StagedServices {
         for (service, document) in &mut self.documents {
             let missing = || format!("Missing projected service {service}");
             let sources = self.sources.get_mut(service).with_context(missing)?;
+            let (target, baseline) = (std::slice::from_ref(service), made.documents.get(service));
+            if let (Some(baseline), None) = (baseline, sources.get()) {
+                align_settings_ids_to_reference(baseline, document);
+            }
             // The staged scripts stand where the instances do before that.
             let read = |held: &SettingsBytecode| {
                 if sources.get().is_none() {
@@ -576,7 +581,6 @@ impl StagedServices {
                 }
                 Ok(())
             };
-            let (target, baseline) = (std::slice::from_ref(service), made.documents.get(service));
             let left = apply_reverse_filters(loaded, target, (document, baseline), read)?;
             if let Some(sources) = sources.get_mut().filter(|_| !left.is_empty()) {
                 leave_sources(sources, &left, made.sources(service)?);

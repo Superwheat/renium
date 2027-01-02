@@ -9,7 +9,7 @@ local reads, clock = 0, 0
 
 -- What `held` gives under the name of a function is what that function reads.
 local function instance(className, name, held)
-	local one = { ClassName = className, Name = name, held = held }
+	local one = { ClassName = className, Name = name, held = held, Parent = {} }
 	for reader in held do
 		one[reader] = function(self)
 			reads += 1
@@ -45,17 +45,21 @@ local module = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeQuietValues.m
 } })()
 
 local told = {}
+local asking, isGlancing = nil, false
 local function create()
 	return module.create(function() return { root } end, function(one) return synced[one] == true end, function(one, name)
 		table.insert(told, `{one.Name or "MaterialService"}.{name}`)
-	end)
+	end, function() return asking end, function() return isGlancing end)
 end
-local function news(api, expected, message)
-	api.look()
+local function heard(expected, message)
 	table.sort(told)
 	local all = table.concat(told, " ")
 	table.clear(told)
 	assert(all == expected, `{message}: told "{all}"`)
+end
+local function news(api, expected, message)
+	api.look()
+	heard(expected, message)
 end
 
 do
@@ -72,7 +76,7 @@ for className, values in {
 	FloatCurve = { GetKeys = "ValuesAndTimes" },
 	HapticEffect = { GetWaveformKeys = "WaveformData" },
 	HumanoidDescription = { GetEmotes = "EmotesDataInternal", GetEquippedEmotes = "EquippedEmotesDataInternal" },
-	LocalizationTable = { GetEntries = "Contents" },
+	LocalizationTable = { GetContents = "Contents" },
 	MarkerCurve = { GetMarkers = "ValuesAndTimes" },
 	Path2D = { GetControlPoints = "PropertiesSerialize" },
 	RotationCurve = { GetKeys = "ValuesAndTimes" },
@@ -156,15 +160,81 @@ news(api, "", "materials of a push")
 overrides.GrassName = "Lawn"
 news(api, "MaterialService.GrassName", "a material after it")
 
--- Nobody waits for a glance, so it takes a small part of the time.
-clock += 1
+-- One command has all compared once: what changes while it runs is told to the
+-- next one, and what it writes itself to none.
+reads, asking = 0, "first"
+set(walk[6], 6)
+news(api, "Walk6.ValuesAndTimes", "a change before a command")
+assert(reads == 9, `a command has all compared, not {reads}`)
 reads = 0
-local from = clock
-while clock < from + 9 do
-	clock += 0.01
-	api.glance()
+local fresh = instance("FloatCurve", "Fresh", { GetKeys = { 1 } })
+api.came(fresh)
+api.wrote(fresh)
+api.wrote(walk[8])
+set(walk[8], 8)
+api.wrote(service)
+overrides.GrassName = "Moss"
+set(walk[9], 9)
+news(api, "", "the same command again")
+assert(reads == 2, `only what came and what it wrote is read again, not {reads}`)
+set(walk[8], 1)
+set(fresh, 2)
+asking = "second"
+news(api, "Fresh.ValuesAndTimes Walk8.ValuesAndTimes Walk9.ValuesAndTimes", "the next command")
+set(walk[9], 1)
+clock += 60
+news(api, "Walk9.ValuesAndTimes", "a command that runs for long")
+asking = nil
+for _ = 1, 2 do
+	set(walk[9], { _ })
+	news(api, "Walk9.ValuesAndTimes", "nobody says which command asks")
 end
+
+-- Live Sync has its glances compare them, but for the first time.
+isGlancing = true
+reads = 0
+set(walk[9], 1)
+api.wrote(walk[8])
+set(walk[8], 8)
+news(api, "", "Live Sync itself")
+assert(reads == 1, `Live Sync reads what it wrote, not {reads}`)
+asking = "third"
+news(api, "Walk9.ValuesAndTimes", "a command beside Live Sync")
+asking = nil
+local other = create()
+reads = 0
+news(other, "", "the first time in Live Sync")
+assert(reads == 10, `the first time all are read, not {reads}`)
+isGlancing = false
+
+-- Nobody waits for a glance, so it takes a small part of the time and of a
+-- frame, and in the end all were compared.
+local from, most, isGone = clock + 1, 0, false
+clock = from
+reads = 0
+overrides.GrassName = "Lawn"
+while clock < from + 9 do
+	local before = reads
+	local pause = api.glance()
+	most = math.max(most, reads - before)
+	assert(pause > 0, "a glance is never asked for at once again")
+	if reads > 4 and not isGone then
+		isGone = true
+		synced[walk[1]], synced[walk[9]] = false, false
+		set(walk[1], 7)
+		set(walk[9], 7)
+		set(walk[2], 7)
+		set(walk[3], 7)
+	end
+	clock += math.max(pause, 1 / 60)
+	before = reads
+	clock -= 0.001
+	if api.glance() > 0.001 then assert(reads == before, "asked again too early, it reads nothing") end
+	clock += 0.001
+end
+assert(most == 1, `a glance took {most} ms of a frame`)
 assert(reads > 9 and reads * 0.001 < 9 * 0.03, `glances took {reads} ms of 9 s`)
+heard("MaterialService.GrassName Walk2.ValuesAndTimes Walk3.ValuesAndTimes", "glances")
 
 -- What a push brings is told by an instance loaded with its bytes and set by a
 -- function; what is in the files as text goes the usual way.

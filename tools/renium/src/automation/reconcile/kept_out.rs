@@ -4,12 +4,12 @@
 
 use super::common_state::{edits_beside_own_changes, script_folders, without_changes_of};
 use super::merge::{paths_as_held, script_paths_of, scripts_document};
-use super::unlike_rows::with_the_files_ids;
+use super::unlike_rows::{pair_off, under_ids_of, with_the_files_ids};
 use super::*;
 use crate::editor::paths::{build_editor_instance_paths, infer_editor_source_path_spec_in_service};
 use crate::project::config::{
-    FilterDirection, FilterRule, filter_allows_instance, filter_candidate_fields,
-    filter_path_segments,
+    FilterCandidate, FilterDirection, FilterRule, filter_allows_attribute, filter_allows_instance,
+    filter_allows_property, filter_candidate_fields, filter_path_segments,
 };
 use crate::project::storage::store_target;
 use crate::snapshot::export::is_store_path;
@@ -21,16 +21,52 @@ pub(super) struct KeptOut {
     pub(super) scripts: BTreeSet<PathBuf>,
 }
 
-fn allows(
-    rules: &[FilterRule],
+/// What `judge` says of the `instance` at `path` for a push.
+fn judged(
     instance: &SettingsBytecodeInstance,
     path: &[String],
+    judge: impl FnOnce(FilterDirection, &FilterCandidate<'_>) -> Result<bool>,
 ) -> Result<bool> {
     let fields = filter_candidate_fields(&instance.properties, &instance.attributes);
     let path = filter_path_segments(path);
     let (id, name) = (&instance.settings_id, &instance.name);
     let candidate = fields.candidate(id, &path, name, &instance.class_name);
-    filter_allows_instance(rules, FilterDirection::FilesToStudio, &candidate)
+    judge(FilterDirection::FilesToStudio, &candidate)
+}
+
+fn allows(
+    rules: &[FilterRule],
+    instance: &SettingsBytecodeInstance,
+    path: &[String],
+) -> Result<bool> {
+    judged(instance, path, |direction, candidate| {
+        filter_allows_instance(rules, direction, candidate)
+    })
+}
+
+/// Whether the `rules` leave the value `name` of the instance at `path` as
+/// Studio has it, which is the second of `sides` beside that of the files.
+pub(super) fn leaves_value(
+    rules: &[FilterRule],
+    path: &[String],
+    sides: [&SettingsBytecodeInstance; 2],
+    (attribute, name): (bool, &str),
+) -> Result<bool> {
+    if rules.is_empty() {
+        return Ok(false);
+    }
+    let allowed = match attribute {
+        true => filter_allows_attribute,
+        false => filter_allows_property,
+    };
+    for side in sides {
+        if !judged(side, path, |direction, candidate| {
+            allowed(rules, direction, candidate, name)
+        })? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The rules of the project at `root` that can keep a whole instance out.
@@ -90,12 +126,24 @@ impl KeptOut {
             else {
                 continue;
             };
-            let there = studio.entries.get(*path);
-            let (now, was) = (
-                SnapshotEntry::File(now.clone()),
-                SnapshotEntry::File(was.clone()),
-            );
-            let sides = [(Some(&was), last), (there, studio), (Some(&now), files)];
+            // Studio has numbers of its own for its instances.
+            let named = |side: &FileBytes| -> Result<SnapshotEntry> {
+                let side = match differences.contains(*path) && !pair_off(side, now) {
+                    true => under_ids_of(now, side)?.map_or_else(|| side.clone(), FileBytes::from),
+                    false => side.clone(),
+                };
+                Ok(SnapshotEntry::File(side))
+            };
+            let (now, was) = (SnapshotEntry::File(now.clone()), named(was)?);
+            let there = match studio.entries.get(*path) {
+                Some(SnapshotEntry::File(there)) => Some(named(there)?),
+                _ => None,
+            };
+            let sides = [
+                (Some(&was), last),
+                (there.as_ref(), studio),
+                (Some(&now), files),
+            ];
             let mut ids = HashSet::new();
             let mut scripts = Vec::new();
             for (store, side) in sides {

@@ -6052,9 +6052,13 @@ fn filter_values(
     current: Option<&OwnedEditorFilterCandidate>,
 ) -> Result<()> {
     if let Some(current) = current.filter(|_| change.attributes_complete) {
-        let gone = (current.attributes.iter())
-            .filter(|name| !change.attributes.contains_key(*name) && !name.starts_with("RBX_"));
-        change.deleted_attributes.extend(gone.cloned());
+        for name in &current.attributes {
+            let is_told =
+                change.attributes.contains_key(name) || change.deleted_attributes.contains(name);
+            if !is_told && !name.starts_with("RBX_") {
+                change.deleted_attributes.push(name.clone());
+            }
+        }
         change.attributes_complete = false;
     }
     let sides = || std::iter::once(candidate).chain(current);
@@ -12148,16 +12152,23 @@ pub(crate) mod sync_tests {
                 .map(|name| ((*name).into(), json!(1)))
                 .collect()
         };
-        for (edited, held, given, deleted, complete) in [
-            (None, Some(&studio), vec!["Given"], vec!["Gone"], false),
-            (None, None, vec!["Given"], vec![], false),
-            (Some(vec!["@Held"]), Some(&studio), vec![], vec![], false),
+        for (edited, named, held, given, deleted) in [
+            (None, vec![], Some(&studio), vec!["Given"], vec!["Gone"]),
+            (
+                None,
+                vec!["Gone", "Held"],
+                Some(&studio),
+                vec!["Given"],
+                vec!["Gone"],
+            ),
+            (None, vec![], None, vec!["Given"], vec![]),
+            (Some(vec!["@Held"]), vec![], Some(&studio), vec![], vec![]),
             (
                 Some(vec!["@Gone", "@Held"]),
+                vec![],
                 Some(&studio),
                 vec![],
                 vec!["Gone"],
-                false,
             ),
         ] {
             let mut change = model_pivot(&["Workspace", "Part"]);
@@ -12166,6 +12177,8 @@ pub(crate) mod sync_tests {
             change.properties = values(&["Transparency", "Reflectance"]);
             change.attributes = values(&["Given", "Held"]);
             change.attributes_complete = true;
+            // A change may name what goes beside all that stays.
+            change.deleted_attributes = named.iter().map(|name| (*name).into()).collect();
             let mut changes = EditorChangeSet::default();
             changes.property_changes.push(change);
             let edits = edited.iter().map(|names| EditedValues {
@@ -12177,7 +12190,7 @@ pub(crate) mod sync_tests {
             filter_values(change, &rules, &files, held).unwrap();
             assert_eq!(change.attributes, values(&given), "{edited:?}");
             assert_eq!(change.deleted_attributes, deleted, "{edited:?}");
-            assert_eq!(change.attributes_complete, complete, "{edited:?}");
+            assert!(!change.attributes_complete, "{edited:?}");
             let sent = edited.map_or(vec!["Reflectance"], |_| vec![]);
             assert_eq!(change.properties, values(&sent));
             assert!(change.reset_properties.is_empty());

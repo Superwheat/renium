@@ -9170,6 +9170,36 @@ mod publication_tests {
         Ok(())
     }
 
+    /// A push that `sent` files names nothing that the filters of the project
+    /// leave to Studio among the `count` values that differ there.
+    fn assert_filters_leave_unnamed(
+        root: &Path,
+        sent: &[PathBuf],
+        count: usize,
+        capture: impl FnOnce() -> Result<ExportProjectStage>,
+    ) -> Result<()> {
+        let held = fs::read_to_string(root.join("renium.project.jsonc"))?;
+        let filters = r#"{"filters": [
+            {"direction": "files-to-studio", "property": "Range"},
+            {"direction": "files-to-studio", "attribute": "Speed"}
+        ], "#;
+        let filtered = held.replacen('{', filters, 1);
+        fs::write(root.join("renium.project.jsonc"), filtered)?;
+        let left = capture()?;
+        let left = left.found_unkept(&sent.iter().cloned().collect());
+        let named = (left.iter().filter(|found| found.is_named())).map(Unkept::label);
+        assert_eq!(
+            named.collect::<Vec<_>>(),
+            [
+                "ServerScriptService.Range (Studio holds 2.0)",
+                "ServerScriptService.Kit.Note.Value (Studio holds \"new\")",
+            ]
+        );
+        assert_eq!(left.len(), count);
+        fs::write(root.join("renium.project.jsonc"), held)?;
+        Ok(())
+    }
+
     /// A pull of a project whose files describe instances, each row with what
     /// Studio changed and what the files did since the last sync.
     #[test]
@@ -9555,7 +9585,7 @@ mod publication_tests {
                 assert_eq!(found.len(), 1);
                 // Where the files were just sent, Studio did not keep them.
                 let sent = capture(UnkeptValues::sent(BTreeMap::new()), None)?;
-                let found = sent.found_unkept(&files_sent.into_iter().collect());
+                let found = sent.found_unkept(&files_sent.iter().cloned().collect());
                 assert_eq!(
                     found.iter().map(Unkept::label).collect::<Vec<_>>(),
                     [
@@ -9565,6 +9595,9 @@ mod publication_tests {
                         "ServerScriptService.Kit.Speed (Studio holds 3.0)",
                     ]
                 );
+                assert_filters_leave_unnamed(root, &files_sent, found.len(), || {
+                    capture(UnkeptValues::sent(BTreeMap::new()), None)
+                })?;
                 fs::write(files.unkept_path(), serde_json::to_vec(&found)?)?;
                 let known = UnkeptValues::Known(KnownUnkept::read(files.unkept_path())?);
                 for stage in [sent, capture(Mutex::new(known), Some(&files))?] {

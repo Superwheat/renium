@@ -6,6 +6,7 @@ use super::lost_stores::are_script_and_folder;
 use super::moves_across::{MovedAcross, has_one_twice, studio_moved};
 use super::unlike_rows::unlike_rows;
 use super::*;
+use crate::editor::twins::files_of_name;
 use crate::snapshot::export::is_store_path;
 use crate::system::files::{normalized_child_stem_key, sanitized_name};
 use std::ffi::OsStr;
@@ -577,7 +578,6 @@ fn without_deleted_scripts<'a>(
             is_source_path(path) && !files.contains_key(*path) && !is_lost_text(text)
         })
         .map(|(path, _)| path)
-        .filter(|path| !other_file_form(path).is_some_and(|other| files.contains_key(&other)))
         .collect::<HashSet<_>>();
     if gone.is_empty() {
         return Ok(None);
@@ -588,7 +588,7 @@ fn without_deleted_scripts<'a>(
         if there.is_none_or(|there| there == store) || !baseline.entries.contains_key(path) {
             continue;
         }
-        let Some(store) = store_without_scripts(path, store, (&gone, folders))? else {
+        let Some(store) = store_without_scripts((path, store), files, (&gone, folders))? else {
             continue;
         };
         let found = found.get_or_insert_with(|| WithLostStores {
@@ -605,10 +605,11 @@ fn without_deleted_scripts<'a>(
 }
 
 /// The `store` at `path` without the scripts whose files are `gone`, where it
-/// has such: one that holds something else stays, and one of the `folders`.
+/// has such: one that holds something else stays, one of the `folders`, and one
+/// that goes on with a new file of its name among the `standing`.
 pub(super) fn store_without_scripts(
-    path: &Path,
-    store: &SnapshotEntry,
+    (path, store): (&Path, &SnapshotEntry),
+    standing: &PathMap<SnapshotEntry>,
     (gone, folders): (&HashSet<&PathBuf>, Option<&HashSet<String>>),
 ) -> Result<Option<SettingsBytecode>> {
     let folder = script_folder_in_project(path)?;
@@ -620,11 +621,20 @@ pub(super) fn store_without_scripts(
     let scripts = scripts_document(Some(store))?;
     let instances = &scripts.instances;
     let files = source_paths_by_settings_index(&scripts, path)?;
+    let mut taken = files.iter().flatten().cloned().collect::<HashSet<_>>();
+    let mut goes_on = |file: &Path| {
+        let others = files_of_name(file).into_iter().flatten();
+        let mut standing = others.filter(|other| standing.contains_key(other));
+        standing.any(|other| taken.insert(other))
+    };
     let mut goes = (files.iter().zip(instances))
         .map(|(file, script)| {
-            file.as_ref().is_some_and(|file| gone.contains(file))
-                && !crate::editor::paths::has_own_text(script)
-                && !folders.is_some_and(|folders| folders.contains(&script.settings_id))
+            file.as_ref().is_some_and(|file| {
+                gone.contains(file)
+                    && !crate::editor::paths::has_own_text(script)
+                    && !folders.is_some_and(|folders| folders.contains(&script.settings_id))
+                    && !goes_on(file)
+            })
         })
         .collect::<Vec<_>>();
     for row in 0..instances.len() {

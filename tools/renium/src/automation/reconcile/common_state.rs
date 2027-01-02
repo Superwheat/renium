@@ -2563,6 +2563,25 @@ impl Store {
         Ok(Self::of(encode_settings_bytecode(&document)?))
     }
 
+    /// This store with the id that `other` has for its root: the first push of
+    /// a store that Renium made gives it the one of Studio's instance.
+    fn under_root_of(self: Arc<Self>, other: &Self) -> Result<Arc<Self>> {
+        let root = |store: &Self| {
+            let rows = &store.rows()?.document.instances;
+            let root = rows.iter().position(|row| row.parent_index.is_none());
+            anyhow::Ok(root.map(|root| (root, rows[root].settings_id.clone())))
+        };
+        let (Some((row, own)), Some((_, id))) = (root(&self)?, root(other)?) else {
+            return Ok(self);
+        };
+        if own == id {
+            return Ok(self);
+        }
+        let mut document = decode_settings_bytecode(&self.bytes)?;
+        document.instances[row].settings_id = id;
+        Ok(Self::of(encode_settings_bytecode(&document)?))
+    }
+
     fn without(self: Arc<Self>, ids: &AHashSet<String>) -> Result<Arc<Self>> {
         self.less(ids, true)
     }
@@ -3240,6 +3259,8 @@ fn with_change(
     if is_all && same_structure_frame(&base.bytes, &after.bytes) {
         return Ok(Arc::clone(after));
     }
+    let [base, before] = [base, before].map(|store| Arc::clone(store).under_root_of(after));
+    let (base, before) = (&base?, &before?);
     let [then, now] = [before.rows()?, after.rows()?];
     let (mut lost, mut whole) = fallen(base.rows()?, [then, now]);
     whole &= lost.is_disjoint(unsent);
