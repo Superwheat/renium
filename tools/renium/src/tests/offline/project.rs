@@ -1239,7 +1239,10 @@ end
     let broken = all["failures"][0].as_str().unwrap();
     assert!(broken.contains("Broken.spec.luau:2"), "{broken}");
     let native = run(&["checks/Native.luau"]).ok();
-    assert_eq!(native["returned"], "true", "{native}");
+    // Luau makes no machine code on Windows for ARM.
+    if !cfg!(all(windows, target_arch = "aarch64")) {
+        assert_eq!(native["returned"], "true", "{native}");
+    }
 }
 
 #[test]
