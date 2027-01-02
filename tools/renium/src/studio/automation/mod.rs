@@ -10541,7 +10541,7 @@ mod play_state_tests {
             thread::sleep(Duration::from_millis(50));
         }
         let told = told_of_end(&|| {
-            stop_play_session(&bridge, "edit", None, &thread::sleep).unwrap();
+            stop_play_session(&bridge, "edit", Ends::Any, &thread::sleep).unwrap();
         });
         assert_eq!(told, None);
     }
