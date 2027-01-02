@@ -66,7 +66,16 @@ database.Classes = setmetatable({}, { __index = function(_, className)
 end })
 local steps = {}
 local connected
+local function tells(name, method)
+	return setmetatable({
+		create = function()
+			return setmetatable({ [method] = function() table.insert(steps, `{name} {method}`) end }, getmetatable(anything))
+		end,
+	}, getmetatable(anything))
+end
 local modules = {
+	BridgeRenderQuality = tells("graphics", "restore"),
+	BridgeView = tells("view", "release"),
 	BridgeParallel = setmetatable({
 		allowLongRun = function() table.insert(steps, "long run") end,
 		newWorkBudget = function(seconds)
@@ -76,6 +85,9 @@ local modules = {
 		end,
 	}, getmetatable(anything)),
 	BridgeConnection = setmetatable({
+		createRequestLeases = function()
+			return setmetatable({ with = function(_, _, handler, params) return handler(params) end }, getmetatable(anything))
+		end,
 		create = function(options)
 			table.insert(steps, "connection")
 			connected = options
@@ -144,4 +156,14 @@ assert(
 	table.concat(steps, ", ") == "long run, pause, changes, pause, pause, connection",
 	"The start does not pause between its heavy steps: " .. table.concat(steps, ", ")
 )
+assert(require("../BridgeStudioApiSchema.module").AnimationPlayer[2][1] == "TimePosition", "A pull leaves out what Studio 0.751 added")
+
+-- A view that ends may still draw, so the graphics level it was lent is given back first.
+connected.handleMethod("cameraCapture", {})
+table.clear(steps)
+connected.requestShutdown(true)()
+assert(table.concat(steps, ", ") == "graphics restore, view release", table.concat(steps, ", "))
+table.clear(steps)
+connected.requestShutdown(false)()
+assert(table.concat(steps, ", ") == "view release", "A lost connection gives the graphics level back")
 assert(next(read) == nil, `The start reads the property list of {next(read)}`)

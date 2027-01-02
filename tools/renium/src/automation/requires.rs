@@ -1935,6 +1935,7 @@ mod tests {
                 ]
             )]
         );
+        assert_eq!(astray_checks(&root), told, "a push that names no scripts");
         let source = root.join("src");
         for (word, file) in [
             ("Close", "tools/probe.luau"),
