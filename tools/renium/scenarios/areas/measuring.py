@@ -247,7 +247,7 @@ def no_more_frames_than_asked(ctx: Context):
 
 def slow_from_the_join_on(ctx: Context):
     """MEAS-110: play -s --pf 6x has the player slow from the first line of its first script, play -r again, and
-    also one that joins later."""
+    also one that joins later; --net slow goes with it."""
     ctx.open_studio()
     ctx.luau("local s = Instance.new('LocalScript') s.Name = 'First' s.Source = [[local least, x = math.huge, 1 for _ = 1, 5 do local t = os.clock() for i = 1, 1000000 do x = math.sin(x) end least = math.min(least, os.clock() - t) end game.Players.LocalPlayer:SetAttribute('First', least)]] s.Parent = game.ReplicatedFirst return true")
     first = lambda player="1": ctx.rbx("lc", "local p = game.Players.LocalPlayer while not p:GetAttribute('First') do task.wait() end return p:GetAttribute('First')", player, timeout=120).get("results")[0]
@@ -266,6 +266,8 @@ def slow_from_the_join_on(ctx: Context):
         sums = "local least, x = math.huge, 1 for _ = 1, 20 do local t = os.clock() for i = 1, 1000000 do x = math.sin(x) end least = math.min(least, os.clock() - t) task.wait() end return least"
         fast = min(fast, ctx.rbx("l", "--server", sums, timeout=120).get("results")[0])
         ctx.expect(min(slow) > 2 * fast, f"the first work of each join against {fast}: {slow}")
+        both = ctx.rbx("play", "-r", "--net", "slow", "--pf", "4x", timeout=300)
+        ctx.expect("slow, 4 times slower" in str(both.get("network")), f"a slow line too: {both.json}")
     finally:
         _stop(ctx)
 

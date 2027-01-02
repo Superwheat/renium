@@ -11,7 +11,8 @@
 ### Fixes
 
 - **The graphics level of a player with a window of its own.** After `rbx gfx set --play 3 -p 1` the level was gone as soon as anything asked the Edit window or another Studio on the same computer, for example `rbx play`, while `rbx gfx -p 1` still said 3. Lamps then drew their shadows again, and measurements of a weak phone were wrong. It now stays until the test ends.
-- **`rbx gfx auto` in Edit holds.** Studio went back to the level it had saved within two seconds.
+- **`rbx gfx auto` in Edit holds.** Studio went back to the level it had saved within two seconds. In a Studio without a window it still does, and the answer says so.
+- **A test that starts right after `rbx gfx`** draws at the new level. Within the first half second it could take the one that Studio had saved before.
 - **A graphics level set in Edit while a test runs** ends with the test. It stayed in Studio's settings for good. `rbx status` now tells of a level that `rbx gfx` set and nobody put back.
 - **`rbx gfx` without `-p`, or Luau in Edit that sets a graphics level,** now says when the running player has a process of its own and keeps its level.
 - **`rbx perf` says when the FPS are not those of a player.** In an ordinary Play the server and the editor work in the same frames; `ordinaryPlay` names the command that gives the player a process of its own.
