@@ -906,6 +906,7 @@ part(yard, "Load", Vector3.new(0, 11, 1200), BLOCK)
 part(yard, "Cup", Vector3.new(0, 13.5, 1200), Vector3.one)
 part(yard, "Sunk", Vector3.new(30, 0.5, 1200), Vector3.new(4, 8, 4))
 part(yard, "Falling", Vector3.new(60, 7, 1200), BLOCK, { Anchored = false })
+part(yard, "Tumbling", Vector3.new(80, 10, 1200), BLOCK, { Anchored = false })
 local house = folder("House")
 part(house, "Wall", Vector3.new(100, 10, 1200), Vector3.new(1, 20, 20))
 part(house, "Ceiling", Vector3.new(110, 20.5, 1200), Vector3.new(21, 1, 20))
@@ -944,7 +945,7 @@ expect(
 	town,
 	"Workspace.Town.Woods.Pine5: floats 3.0 studs above Workspace.Field, while most of the 8 of its kind stand; 1 more: Yard.Box 5.0\n"
 		.. "Workspace.Town.Hill.Hut: rests on Workspace.Town.Hill.Wedge on one side and hangs 4.0 studs above the ground on the other\n"
-		.. "18 of 22 things stand on or in what is below them; air below, but touching something: 1 (House.Lamp 17.0); air below, but not anchored: 1 (Yard.Falling 5.0); wide floors and loose wedges taken for the ground: 1"
+		.. "18 of 23 things stand on or in what is below them; air below, but touching something: 1 (House.Lamp 17.0); air below, but not anchored: 2 (Yard.Tumbling 8.0, Yard.Falling 5.0); wide floors and loose wedges taken for the ground: 1"
 )
 tick = 0.3
 expect(

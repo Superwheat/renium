@@ -33,16 +33,20 @@ do
 	local config = { bridgeMethodHandlers = {}, getBridgeSettings = function() return "settings" end }
 	local asked = nil
 	luau.load(slice("\tConfig.editorReviewUploads = {}", "\tfunction Config.getPlayerIdentity(")
-		.. slice("\tConfig.bridgeMethodHandlers.beginEditorPushReview = ", "\tConfig.bridgeMethodHandlers.requestProtectedWriteReview = "), { environment = {
-		Config = config, os = clock, task = task, editorSync = {}, ValueEqualityModule = {},
+		.. slice("\tConfig.bridgeMethodHandlers.beginEditorPushReview = ", "\tConfig.bridgeMethodHandlers.getEditorPushReviewDecision = "), { environment = {
+		Config = config, os = clock, task = task, editorSync = { decodeReviewValue = "decode" }, ValueEqualityModule = {},
 		ParallelModule = { newWorkBudget = function() end },
 		ui = { requestEditorPushReview = function(params, settings)
 			assert(settings == "settings")
 			asked = params
 			return { required = true }
+		end, requestProtectedWriteReview = function(params, helpers)
+			asked = params
+			return { required = helpers.decodeValue == "decode" }
 		end },
 	} })()
 	local handlers = config.bridgeMethodHandlers
+	assert(handlers.requestProtectedWriteReview({ rows = { "a" } }).required and asked.rows[1] == "a", "what needs Studio to restart")
 	local begin, append, finish, cancel = handlers.beginEditorPushReview, handlers.appendEditorPushReview,
 		handlers.finishEditorPushReview, handlers.cancelEditorPushReview
 	local function open(id, changed)
@@ -93,10 +97,28 @@ do
 end
 
 do
-	local uploads = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeTransactionUpload.module.luau"), { environment = { os = clock, task = task } })()
-		.create(function() return { ok = true } end, function() end, function(a, b) return a == b end)
+	local config, begun, expected = { bridgeMethodHandlers = {} }, nil, nil
+	luau.load(slice("\tConfig.editorTransactionUploads = ", "\tConfig.bridgeMethodHandlers.beginEditorTransaction = "), { environment = {
+		Config = config, ValueEqualityModule = { exactValuesEqual = function(a, b) return a == b end },
+		TransactionUploadModule = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeTransactionUpload.module.luau"), { environment = { os = clock, task = task } })(),
+		editorSync = { beginTransaction = function(params)
+			begun = params
+			return { ok = true }
+		end },
+		beginEditorTransactionExpectation = function(id) expected = id end,
+	} })()
+	local handlers, uploads = config.bridgeMethodHandlers, {}
+	for name, handler in { begin = handlers.beginEditorTransactionUpload, append = handlers.appendEditorTransactionUpload,
+		finish = handlers.finishEditorTransactionUpload, cancel = handlers.cancelEditorTransactionUpload } do
+		uploads[name] = function(params, lease) return handler(params, nil, lease) end
+	end
 	local function open(id) return uploads.begin({ transactionId = id, totalChunks = 2, rowCount = 2 }, "lease") end
 	local rows = { { kind = "source", change = {} } }
+	open("whole")
+	for index = 1, 2 do uploads.append({ transactionId = "whole", index = index, rows = { { kind = "source", change = { source = index } } } }, "lease") end
+	fails("", uploads.finish, { transactionId = "whole" }, "another lease")
+	assert(uploads.finish({ transactionId = "whole" }, "lease").ok and expected == "whole")
+	assert(#begun.sourceChanges == 2 and begun.sourceChanges[2].source == 2, "the transaction begins with all of them")
 	for _, id in { "1", "2", "3", "4" } do open(id) end
 	fails("Too many", open, "5")
 	pass(100)
@@ -105,6 +127,6 @@ do
 	assert(not uploads.cancel({ transactionId = "2" }, "lease").found, "a transaction nobody goes on with is gone")
 	assert(uploads.append({ transactionId = "1", index = 2, rows = rows }, "lease").ok)
 	pass(200)
-	assert(#delayed == 0 and uploads.cancelLease("lease") == 0, "and the other one too once nothing comes")
+	assert(#delayed == 0 and config.editorTransactionUploads.cancelLease("lease") == 0, "and the other one too once nothing comes")
 end
 print("Uploads: put together in their order, refused where broken and gone once nobody goes on")

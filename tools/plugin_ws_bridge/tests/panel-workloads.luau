@@ -102,6 +102,7 @@ end
 local dark = true
 local theme = { GetColor = function(_, style)
 	local shade = if dark then 40 else 230
+	if style == Enum.StudioStyleGuideColor.Button then shade += if dark then 20 else -20 end
 	return if style == Enum.StudioStyleGuideColor.MainText then Color3.fromRGB(255 - shade, 255 - shade, 255 - shade)
 		else Color3.fromRGB(shade, shade, shade)
 end }
@@ -323,6 +324,28 @@ do
 	assert(find(notice, "NotificationTitle").Text == "A collaborator syncs the place with Rojo")
 	assert(string.find(find(notice, "NotificationBody").Text, "Ada", 1, true))
 
+	-- What the pointer is on and what somebody types in stands out.
+	local field = find(options, "Row_Log level", "Dropdown")
+	local function stands(object, name, enter, leave, label)
+		local plain = object[name]
+		object[enter]:Fire()
+		assert(object[name] ~= plain, `{label} looks as before`)
+		object[leave]:Fire()
+		assert(object[name] == plain, `{label} stays as it was`)
+	end
+	stands(field, "BackgroundColor3", "MouseEnter", "MouseLeave", "a list under the pointer")
+	press(field)
+	for choice, button in ui.settingOptionButtons.logLevel do
+		stands(button, "BackgroundColor3", "MouseEnter", "MouseLeave", `its entry {choice} under the pointer`)
+	end
+	press(field)
+	local stroke = find(ui.hostBox.Parent, "UIStroke")
+	local plain = stroke.Color
+	ui.hostBox.Focused:Fire()
+	assert(stroke.Color ~= plain)
+	ui.hostBox.FocusLost:Fire()
+	assert(stroke.Color == plain)
+
 	-- A section folds to its headline and opens again.
 	local section = find(options, "Section_Sync")
 	local clip = find(section, "ContentClip")
@@ -465,6 +488,17 @@ do
 	find(window, "Field").Text = "crate <7"
 	assert(#lines() == 1 and string.find(lines()[1], "7", 1, true), table.concat(lines(), "\n"))
 	find(window, "Field").Text = ""
+
+	-- A long list draws what is scrolled to.
+	local first = lines()[1]
+	list.AbsoluteSize = Vector2.new(400, 60)
+	settle()
+	assert(#lines() < 10 and lines()[1] == first, table.concat(lines(), ", "))
+	list.CanvasPosition = Vector2.new(0, 200)
+	settle()
+	assert(lines()[1] ~= first, table.concat(lines(), ", "))
+	list.CanvasPosition, list.AbsoluteSize = Vector2.zero, Vector2.new(400, 400)
+	settle()
 
 	local function decided() return ui.getEditorPushReviewDecision({ reviewId = asked.reviewId }) end
 	assert(decided().decided == false)

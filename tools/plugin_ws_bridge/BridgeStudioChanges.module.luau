@@ -1480,22 +1480,16 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		return state.suppressDepth > 0 or os.clock() < state.suppressUntil
 	end
 
-	local function expectedValuesEqual(left: any, right: any): boolean
-		if type(left) == "number" or type(right) == "number" then
-			return BridgeValueCodec.numbersEqual(left, right)
-		end
-		if type(left) ~= type(right) then
-			return false
-		end
-		if type(left) ~= "table" then
+	local function sameNames(left: { [string]: string }?, right: { [string]: string }?): boolean
+		if left == nil or right == nil then
 			return left == right
 		end
-		for key, value in pairs(left) do
-			if not expectedValuesEqual(value, right[key]) then
+		for key, name in left do
+			if right[key] ~= name then
 				return false
 			end
 		end
-		for key in pairs(right) do
+		for key in right do
 			if left[key] == nil then
 				return false
 			end
@@ -4342,7 +4336,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		for className in pairs(valuePropertySignalNamesByClass) do
 			local previous = if previousCandidates then previousCandidates[className] else nil
 			local current = if state.propertyNamesByClass then state.propertyNamesByClass[className] else nil
-			if not expectedValuesEqual(previous, current) then
+			if not sameNames(previous, current) then
 				changedClasses[className] = true
 				valuePropertySignalNamesByClass[className] = nil
 			end

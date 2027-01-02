@@ -76,6 +76,7 @@ require("./received-workloads")
 require("./packaged-workloads")
 require("./package-roots-workloads")
 require("./uploads-workloads")
+require("./notices-workloads")
 require("./user-selection-workloads")
 require("./value-writes-workloads")
 require("./export-reads-workloads")
@@ -1178,9 +1179,19 @@ do
 		overlay.finishNativeGuard(guard)
 		guard = overlay.beginNativeGuard(groups, true)
 	end
-	service.DescendantRemoving.callback(gui)
-	equal(pcall(overlay.assertNativeGuard, guard), false, "native guard retains removals")
+	for kind, event in { added = service.DescendantAdded, removed = service.DescendantRemoving } do
+		event.callback(gui)
+		local ok, detail = pcall(overlay.assertNativeGuard, guard)
+		equal(ok, false, `native guard retains what was {kind}`)
+		equal(string.find(detail, `StarterGui.ReniumFinalGui ({kind})`, 1, true) ~= nil, true, `what was {kind} is named`)
+		overlay.finishNativeGuard(guard)
+		guard = overlay.beginNativeGuard(groups, true)
+	end
 	overlay.finishNativeGuard(guard)
+	local own, native = { [gui] = "own" }, { [gui] = "native" }
+	overlay.chainReplacements(own, native)
+	native[service] = "made meanwhile"
+	equal(`{own[gui]}, {own[service]}`, "own, made meanwhile", "what a native commit replaces is found while it runs")
 	equal(changed.callback, nil, "native guard disconnects")
 	for _, mode in { "unchanged", "attribute", "disconnect", "uncovered" } do
 		local observation = { active = true, generation = 7, connections = if mode == "uncovered" then {} else { [gui] = "StarterGui" } }

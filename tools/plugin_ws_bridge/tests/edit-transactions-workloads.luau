@@ -59,6 +59,23 @@ do
 	local stats = made.api.applyChanges({ transactionId = "t", propertyChanges = { row("ReplicatedStorage/Coin", "IntValue", { settingsId = "second", properties = { Value = 20 } }) } })
 	equal(stats.error, nil, "a value of it")
 	equal(`{coins[1].Value} {coins[2].Value}`, "1 20", "the one that was found gets the value")
+
+	-- Two that Studio keeps nearly alike are told apart by the last digit.
+	put(made, "Drop", "Part", storage, { Size = roblox.Vector3.new(1, 1, 1) })
+	local exact = put(made, "Drop", "Part", storage, { Size = roblox.Vector3.new(1, 1, 1.00000012) })
+	put(made, "Drop", "Part", storage, { Size = roblox.Vector3.new(1, 1, 1.00000024) })
+	local sent = row("ReplicatedStorage/Drop", "Part", { settingsId = "exact", ambiguousSiblings = true, matchProperties = { Size = { _type = "Vector3", x = 1, y = 1, z = exact.Size.Z } }, pathOrdinals = { 1, 9 } })
+	stats = made.api.applyChanges({ transactionId = "t", instanceChanges = {
+		{ service = "ReplicatedStorage", pathSegments = { "ReplicatedStorage" }, mode = "upsertInstances", instances = { sent } },
+	} })
+	equal(stats.error, nil, "the one in the middle")
+	equal(made.api.storedInstance("ReplicatedStorage", "exact"), exact, "the one in the middle")
+
+	-- A range that comes as two plain numbers is one because Studio has one there.
+	local dust = put(made, "Dust", "ParticleEmitter", storage, { Lifetime = roblox.NumberRange.new(5) })
+	stats = made.api.applyChanges({ transactionId = "t", propertyChanges = { row("ReplicatedStorage/Dust", "ParticleEmitter", { properties = { Lifetime = { 1, 2 } } }) } })
+	equal(stats.error, nil, "a range")
+	equal(`{dust.Lifetime.Min} {dust.Lifetime.Max}`, "1 2", "a range")
 end
 
 -- The end of a push sets the pivots of its models and lets go of the parts that
@@ -77,6 +94,28 @@ do
 		equal(stats.error, nil, "what went wrong")
 		equal(model.Loose.Anchored, true, "a new part is held until the end")
 	end
+	-- Without a pivot too the end waits for what follows from letting go.
+	begin(made, "Workspace", { transactionId = "leaf", hasInstanceChanges = true })
+	made.api.applyChanges({ transactionId = "leaf", instanceChanges = { { service = "Workspace", pathSegments = { "Workspace" }, mode = "upsertInstances",
+		instances = { row("Workspace/Gate/Leaf", "Part") } } } })
+	local task, followed = made.place.environment.task, nil
+	local defer = task.defer
+	function task.defer(call, ...) return made.place.after(0, call, ...) end
+	made.place.onWrite = function(instance, name, value)
+		if instance.Name == "Leaf" and name == "Anchored" and not value then
+			task.defer(function() followed = followed or "before the end" end)
+		end
+		return value
+	end
+	made.place.start(function()
+		made.api.commitTransaction({ transactionId = "leaf" })
+		followed = followed or "after the end"
+	end)
+	made.place.pass(0)
+	made.place.onWrite, task.defer = nil, defer
+	equal(model.Leaf.Anchored, false, "the part is let go")
+	equal(followed, "before the end", "what Studio tells of it")
+	model.Leaf:Destroy()
 	push()
 	workspace.CurrentCamera = put(made, "Other", "Camera", workspace)
 	equal(made.api.rollbackTransaction({ transactionId = "t" }).state, "rolledBack", "the rollback")

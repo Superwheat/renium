@@ -8,6 +8,7 @@ local roblox = require("@lune/roblox")
 local CLASSES = {
 	Folder = {}, Configuration = {}, WorldModel = {}, PackageLink = { values = { PackageId = "", VersionNumber = 0, AutoUpdate = false } }, Camera = { values = { FieldOfView = 70 } }, Terrain = { is = { "BasePart" } },
 	IntValue = { is = { "ValueBase" }, values = { Value = 0 } },
+	NumberValue = { is = { "ValueBase" }, values = { Value = 0 } },
 	BoolValue = { is = { "ValueBase" }, values = { Value = false } },
 	StringValue = { is = { "ValueBase" }, values = { Value = "" } },
 	ObjectValue = { is = { "ValueBase" }, values = {}, references = { "Value" } },
@@ -15,6 +16,7 @@ local CLASSES = {
 	Model = { is = { "PVInstance" }, values = { WorldPivot = roblox.CFrame.new() }, references = { "PrimaryPart" } },
 	Script = { is = { "BaseScript", "LuaSourceContainer" }, values = { Source = "", Disabled = false } },
 	ModuleScript = { is = { "LuaSourceContainer" }, values = { Source = "" } },
+	ParticleEmitter = { values = { Lifetime = roblox.NumberRange.new(5) } },
 }
 
 -- One thread of the place: what it starts runs at once, and what it waits for
@@ -73,14 +75,15 @@ function module.new(services: { string }, given: { [string]: any }?)
 	place.start = start
 	function place.after(seconds: number, call, ...)
 		local thread = if type(call) == "thread" then call else coroutine.create(call)
-		table.insert(place.timers, { at = place.clock + seconds, call = thread, given = table.pack(...), thread = thread })
+		place.order = (place.order or 0) + 1
+		table.insert(place.timers, { at = place.clock + seconds, order = place.order, call = thread, given = table.pack(...), thread = thread })
 		return thread
 	end
 	-- Lets that much time go by, with what was to happen in it.
 	function place.pass(seconds: number)
 		local till = place.clock + seconds
 		while true do
-			table.sort(place.timers, function(a, b) return a.at < b.at end)
+			table.sort(place.timers, function(a, b) return if a.at == b.at then a.order < b.order else a.at < b.at end)
 			local timer = place.timers[1]
 			if timer == nil or timer.at > till then break end
 			table.remove(place.timers, 1)

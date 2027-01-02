@@ -1926,6 +1926,19 @@ for _, case in {
 	assert(string.find(message, "is not pressed: ", 1, true), case[2][2] .. ": " .. message)
 	assert(#answers == 0, case[2][2] .. " is not pressed")
 end
+-- One that stays open after the press goes back to where it stood.
+do
+	reset()
+	local layer = new("ScreenGui", coreGui, { Name = "AvatarEditorPrompts", DisplayOrder = -1 })
+	local position, size = at(460, 360, 170, 48)
+	local button, presses = new("TextButton", layer, { Name = "Retry", ContentText = "Retry", AbsolutePosition = position, AbsoluteSize = size }), {}
+	button.Activated:Connect(function()
+		table.insert(presses, layer.Parent.Name)
+	end)
+	message = failure({ { type = "press", label = "Retry" } })
+	assert(string.find(message, "the prompt stayed open after the click", 1, true), message)
+	assert(table.concat(presses, " ") == playerGui.Name and layer.Parent == coreGui and layer.DisplayOrder == -1, "where it stands afterwards")
+end
 reset()
 engine.published = true
 local closing = worded("PurchasePromptApp", { "", "OK" }, nil)
