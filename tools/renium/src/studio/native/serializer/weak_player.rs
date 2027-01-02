@@ -16,6 +16,8 @@ pub(crate) enum Weaken {
     Seconds { port: u16, first: u32 },
     /// It works so many times slower.
     Slower { times: f64 },
+    /// The same from the next packet on that it sends.
+    JoinsSlower { times: f64 },
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -26,6 +28,7 @@ impl Weaken {
             Self::OwnPort => (1, 0, 0.0),
             Self::Told { port } => (2, port, 0.0),
             Self::Slower { times } => (3, 0, times),
+            Self::JoinsSlower { times } => (3, 1, times),
             Self::Seconds { port, first } => (4, port, first.into()),
         }
     }

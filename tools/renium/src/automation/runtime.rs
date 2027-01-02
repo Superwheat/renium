@@ -2814,7 +2814,7 @@ fn studio_status_result(
     });
     let mut changed_at = None;
     if let Some(state) = studio_state {
-        for key in ["teamCreate", "placeVersion"] {
+        for key in ["teamCreate", "placeVersion", "graphics"] {
             if let Some(value) = state.get(key).filter(|value| !value.is_null()) {
                 result[key] = value.clone();
             }
@@ -3309,9 +3309,13 @@ fn automation_dispatch_operation(
                 BridgeTarget::Edit
             };
             let pid = bridge.studio_pid_for_selector(target, player)?;
-            let action = serde_json::from_value(
+            let action: crate::studio::fps::Action = serde_json::from_value(
                 parameters.get("action").cloned().unwrap_or(json!("status")),
             )?;
+            if target != BridgeTarget::Edit && action.most() > 0 {
+                let runtime = bridge.runtime_pin_for_selector(target, player)?.runtime_id;
+                return crate::studio::fps::cap_in_test(bridge, runtime, pid, action);
+            }
             crate::studio::fps::command(pid, action)
         }
         op::PULL => {
@@ -8596,7 +8600,7 @@ mod tests {
                 let launch = crate::studio::automation::TestLaunch {
                     nonce: "gate-launch".into(),
                     edit_runtime_id: "gate-a".into(),
-                    net: None,
+                    every: Default::default(),
                     first: true,
                     lent: false,
                 };

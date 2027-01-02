@@ -185,6 +185,75 @@ fn verify_process_scope(clients: &[Value], runtime: &str, pid: u32) -> Result<()
     Ok(())
 }
 
+/// The inventory, with the process of each player.
+fn clients(bridge: &BridgeServer) -> Result<Vec<Value>> {
+    let mut clients = bridge.list_bridge_clients();
+    for entry in &mut clients {
+        if entry["role"].as_str() == Some(BRIDGE_ROLE_PLAY_CLIENT)
+            && let Some(runtime) = entry["runtimeId"].as_str()
+        {
+            entry["pid"] = json!(bridge.studio_pid_for_runtime(BridgeTarget::Client, runtime)?);
+        }
+    }
+    Ok(clients)
+}
+
+/// Says so where a player of an Edit window draws in a process of its own, which
+/// no level of that window reaches.
+fn apart(clients: &[Value], edit: &str, pid: u32) -> Option<String> {
+    let player = clients.iter().find(|entry| {
+        entry["role"] == BRIDGE_ROLE_PLAY_CLIENT
+            && entry["launchEditRuntimeId"] == edit
+            && entry["pid"] != pid
+    })?;
+    let name = player["playerName"].as_str().unwrap_or("the player");
+    Some(format!(
+        "this is the level of the Edit window; {name} draws in a process of its own and keeps its level: `rbx gfx set --play 8 -p 1` sets that, `rbx gfx -p 1` reads it"
+    ))
+}
+
+/// The same for a chunk in Edit that sets a level itself.
+pub(super) fn chunk_note(bridge: &BridgeServer, written: &str) -> Option<String> {
+    static SETS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"QualityLevel\s*=[^=]").expect("a valid pattern")
+    });
+    if !SETS.is_match(written) {
+        return None;
+    }
+    let edit = bridge
+        .runtime_pin_for_selector(BridgeTarget::Edit, None)
+        .ok()?;
+    let pid = (bridge.studio_pid_for_runtime(BridgeTarget::Edit, &edit.runtime_id)).ok()?;
+    apart(&clients(bridge).ok()?, &edit.runtime_id, pid)
+}
+
+fn take_left(result: &mut Value) -> bool {
+    let fields = result.as_object_mut();
+    fields.is_some_and(|fields| fields.remove("left").is_some())
+}
+
+/// Ends the level that Studio saved and gives the levels there are then. Studio
+/// looks at its level twice a second, and its next look can bring one back.
+fn end_left(
+    end: &mut dyn FnMut() -> Result<()>,
+    ask: &mut dyn FnMut() -> Result<Value>,
+    wait: &dyn Fn(Duration),
+) -> Result<Value> {
+    for _ in 0..3 {
+        end()?;
+        wait(STUDIO_LOOKS);
+        let mut now = ask()?;
+        if !take_left(&mut now) {
+            return Ok(now["settings"].take());
+        }
+    }
+    let mut now = ask()?;
+    Ok(now["before"].take())
+}
+
+const STUDIO_LOOKS: Duration = Duration::from_millis(700);
+const STILL_SAVED: &str = "Studio goes back to the level it saved, as only the end of its bar of devices makes that automatic: end a simulated network and device first (`rbx net reset`, `rbx dev off`), then `rbx gfx auto` again. A Studio without a window has no such bar";
+
 pub(crate) fn result(
     parameters: &Value,
     bridge: &BridgeServer,
@@ -217,15 +286,7 @@ pub(crate) fn result(
     }
     let pid = bridge.studio_pid_for_runtime(target, &pin.runtime_id)?;
     if client {
-        let mut clients = bridge.list_bridge_clients();
-        for entry in &mut clients {
-            if entry["role"].as_str() == Some(BRIDGE_ROLE_PLAY_CLIENT)
-                && let Some(runtime) = entry["runtimeId"].as_str()
-            {
-                entry["pid"] = json!(bridge.studio_pid_for_runtime(BridgeTarget::Client, runtime)?);
-            }
-        }
-        verify_process_scope(&clients, &pin.runtime_id, pid)?;
+        verify_process_scope(&clients(bridge)?, &pin.runtime_id, pid)?;
     }
     let mut result = bridge
         .call_for_selector_runtime_with_timeout(
@@ -238,15 +299,64 @@ pub(crate) fn result(
         )
         .context("Render quality failed")?;
     ensure_plugin_api_ok(&result)?;
+    if take_left(&mut result) {
+        let automatic = json!({ "action": "set", "values": { "play": 0 }, "client": false });
+        let mut ask = || {
+            let answer = bridge.call_for_selector_runtime_with_timeout(
+                "renderQuality",
+                automatic.clone(),
+                target,
+                None,
+                Some(&pin.runtime_id),
+                Some(Duration::from_secs(3)),
+            )?;
+            ensure_plugin_api_ok(&answer)?;
+            Ok(answer)
+        };
+        if crate::studio::headless::of(pid).is_none() {
+            let mut end = || device::restore(bridge, &pin.runtime_id);
+            result["settings"] = end_left(&mut end, &mut ask, &thread::sleep)?;
+        }
+        if result["settings"]["game"] != 0 {
+            result["note"] = json!(STILL_SAVED);
+        }
+    }
     result["pid"] = json!(pid);
     result["runtimeId"] = json!(pin.runtime_id);
     result["player"] = json!(request.player);
+    if !client
+        && request.action != "show"
+        && let Some(note) = apart(&clients(bridge)?, &pin.runtime_id, pid)
+    {
+        result["note"] = json!(note);
+    }
     Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_graphics_are_set_again_where_studio_goes_back() {
+        for (returns, ended, play) in [(0, 1, 0), (1, 2, 0), (9, 3, 21)] {
+            let (mut ends, mut asked) = (0, 0);
+            let mut end = || {
+                ends += 1;
+                Ok(())
+            };
+            let mut ask = || {
+                asked += 1;
+                let settings = json!({ "play": 0 });
+                Ok(match asked <= returns {
+                    true => json!({ "settings": settings, "before": { "play": 21 }, "left": true }),
+                    false => json!({ "settings": settings, "before": settings }),
+                })
+            };
+            let now = end_left(&mut end, &mut ask, &|_| ()).unwrap();
+            assert_eq!((now["play"].as_i64(), ends), (Some(play), ended));
+        }
+    }
 
     #[test]
     fn a_process_hosting_several_clients_cannot_take_a_per_client_value() {
@@ -259,5 +369,21 @@ mod tests {
         let mut shared = clients;
         shared.push(json!({"pid":2,"role":"play-client","runtimeId":"three"}));
         assert!(verify_process_scope(&shared, "one", 2).is_err());
+    }
+
+    #[test]
+    fn a_level_of_edit_says_that_a_player_of_its_own_process_keeps_its() {
+        let player = |pid: u32, edit: &str| json!({"pid": pid, "role": "play-client", "runtimeId": "one", "launchEditRuntimeId": edit, "playerName": "Player1"});
+        let note = apart(&[player(2, "edit")], "edit", 1).unwrap();
+        assert!(
+            note.contains("Player1 draws in a process of its own"),
+            "{note}"
+        );
+        assert_eq!(
+            apart(&[player(1, "edit")], "edit", 1),
+            None,
+            "ordinary Play"
+        );
+        assert_eq!(apart(&[player(2, "other")], "edit", 1), None);
     }
 }
