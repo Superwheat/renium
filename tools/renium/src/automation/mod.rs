@@ -1054,10 +1054,10 @@ pub fn capabilities() -> Result<Value> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn context_in(root: &str, project: &str, fingerprint: &str) -> BoundContext {
+    pub(crate) fn context_in(root: &str, project: &str, fingerprint: &str) -> BoundContext {
         BoundContext {
             id: 0,
             initialized: true,

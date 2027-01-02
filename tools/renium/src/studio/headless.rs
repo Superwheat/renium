@@ -162,6 +162,7 @@ impl View {
             left: Frames {
                 file,
                 frame: 0,
+                gone: 0,
                 apart: if drawn > fps { 1.0 / fps } else { 0.0 },
                 early: 0.5 / drawn,
                 due: None,
@@ -265,6 +266,8 @@ pub(crate) struct Film {
 struct Frames {
     file: PathBuf,
     frame: u32,
+    /// The first file that is not removed yet.
+    gone: u32,
     /// How many seconds apart the film has them, 0 for all there are, how much
     /// earlier than it is due one may be, and when the next one is.
     apart: f64,
@@ -303,10 +306,19 @@ impl Frames {
         (self.file).with_file_name(format!("{name}-{frame:05}.png"))
     }
 
+    /// Removes what was read, but the last files: Wine looks for one again once
+    /// it has its name, and the recording ends where that is gone by then.
+    fn remove(&mut self) {
+        const LATER: u32 = 8;
+        while self.gone + LATER < self.frame {
+            let _ = fs::remove_file(self.at(self.gone));
+            self.gone += 1;
+        }
+    }
+
     /// Leaves out every frame but the last of those that lie there by now.
     fn skip(&mut self) {
         while self.at(self.frame + 1).exists() {
-            let _ = fs::remove_file(self.next());
             self.frame += 1;
         }
     }
@@ -314,6 +326,7 @@ impl Frames {
     /// The frames that lie there by now, several at once where the reading
     /// is behind the drawing.
     fn take(&mut self) -> Result<Vec<(Picture, SystemTime)>> {
+        self.remove();
         let mut drawn = Vec::new();
         while drawn.len() < rayon::current_num_threads() && self.next().exists() {
             let file = self.next();
@@ -321,15 +334,9 @@ impl Frames {
             let at = fs::metadata(&file)?.modified()?;
             if self.is_due(at) {
                 drawn.push((file, at));
-            } else {
-                fs::remove_file(&file)?;
             }
         }
-        let read = |(file, drawn): (PathBuf, SystemTime)| {
-            let picture = read_picture(&file);
-            fs::remove_file(&file)?;
-            Ok((picture?, drawn))
-        };
+        let read = |(file, drawn): (PathBuf, _)| Ok((read_picture(&file)?, drawn));
         drawn.into_par_iter().map(read).collect()
     }
 
@@ -340,8 +347,8 @@ impl Frames {
 
 impl Drop for Frames {
     fn drop(&mut self) {
-        while fs::remove_file(self.next()).is_ok() {
-            self.frame += 1;
+        while fs::remove_file(self.at(self.gone)).is_ok() || self.gone < self.frame {
+            self.gone += 1;
         }
         let _ = fs::remove_file(self.sound());
     }
@@ -953,7 +960,7 @@ pub(crate) fn engine_path(path: &Path) -> String {
 }
 
 /// The file a path that the engine names leads to.
-fn own_path(path: &str) -> Option<PathBuf> {
+pub(crate) fn own_path(path: &str) -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     return crate::project::workflows::vinegar::linux_path(path);
     #[cfg(not(target_os = "linux"))]
@@ -1602,6 +1609,7 @@ mod tests {
             let mut frames = Frames {
                 file: folder.join("film.png"),
                 frame: 0,
+                gone: 0,
                 apart: 1.0 / 30.0,
                 early: 1.0 / 120.0,
                 due: None,
@@ -1619,6 +1627,12 @@ mod tests {
                 (!some.is_empty()).then_some(some)
             });
             let times = all.flatten().map(|(_, at)| at).collect::<Vec<_>>();
+            assert!(frames.take().unwrap().is_empty());
+            let lies = |frame: &u32| frames.at(*frame).exists();
+            let left = (0..40).filter(lies).collect::<Vec<_>>();
+            assert_eq!(left, [32, 33, 34, 35, 36, 37, 38, 39], "Wine looks again");
+            drop(frames);
+            assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
             let apart = times.windows(2).map(|two| two[1].duration_since(two[0]));
             let apart = apart.map(|apart| apart.unwrap().as_millis());
             (times.len(), apart.collect::<Vec<_>>())
