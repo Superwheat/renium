@@ -557,3 +557,49 @@ fn a_start_that_finds_a_test_says_that_nothing_was_started() {
     );
     assert_eq!(found["startNote"], ALREADY_RUNNING_NOTE);
 }
+
+#[test]
+fn a_film_plays_the_effect_it_shows_and_says_what_is_wrong_with_it() {
+    let asked = Asked::default();
+    let seen = Arc::clone(&asked);
+    let (bridge, _windows) = running_test(move |runtime, method, params| {
+        assert_eq!(runtime, "client");
+        seen.lock().unwrap().push(json!([method, params]));
+        match method {
+            "looks" => {
+                json!({ "ok": true, "world": [{ "w": 9, "t": "Workspace.Fire: 3 emitters have no texture" }] })
+            }
+            _ if params["token"] == "gone" => json!({ "ok": false, "error": "The view is gone" }),
+            _ => json!({ "ok": true, "startedUnixMs": 5 }),
+        }
+    });
+    let view = |token: &str, said: Value| View {
+        token: json!(token),
+        exact: String::new(),
+        runtime: "client".into(),
+        target: BridgeTarget::Client,
+        player: None,
+        said,
+        ahead: None,
+        level: None,
+        undressed: false,
+    };
+    let fire = view("7", json!({ "lookAt": "Workspace.Fire" }));
+    assert_eq!(fire.play(&bridge).unwrap()["startedUnixMs"], 5);
+    let faults = fire.faults(&bridge).unwrap();
+    assert_eq!(faults, ["Workspace.Fire: 3 emitters have no texture"]);
+    assert_eq!(
+        asked_since(&asked),
+        [
+            json!(["cameraCapture", { "action": "play", "token": "7" }]),
+            json!(["looks", { "world": true, "target": "Workspace.Fire" }]),
+        ]
+    );
+    assert_eq!(
+        view("7", json!({})).faults(&bridge),
+        None,
+        "it shows a place"
+    );
+    let gone = view("gone", json!({})).play(&bridge).unwrap_err();
+    assert!(told(&gone).contains("The view is gone"), "{gone:#}");
+}
