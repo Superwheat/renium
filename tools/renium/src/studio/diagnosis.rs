@@ -2280,6 +2280,9 @@ mod tests {
         says(opened);
         assert_eq!(super::studio_place_open_pending(pid, started), None);
         assert!(super::has_opened_its_place(pid));
+        assert!(!super::studio_process_signed_out(pid));
+        says("t,4 [FLog::StudioKeyEvents] show login dialog\n");
+        assert!(super::studio_process_signed_out(pid));
 
         let main = "ServerScriptService.Main";
         says(&line(

@@ -1304,6 +1304,32 @@ mod tests {
     }
 
     #[test]
+    fn what_the_helper_says_last_and_how_its_studio_ended_are_kept() {
+        let (ended, left) = (4_000_000_011, 4_000_000_012);
+        let hear = |pid: u32, said: &str| {
+            let said = BufReader::new(std::io::Cursor::new(said.to_owned()));
+            last_words(pid, std::iter::once(said))
+        };
+        let said = format!("wine: a fault\n{}3221225477\n\n", wire::ENDED);
+        assert_eq!(hear(ended, &said).as_deref(), Some("wine: a fault"));
+        assert_eq!(exit_code(ended), Some(0xC000_0005));
+        assert_eq!(hear(left, "[renium] it listens\n"), None);
+        assert_eq!(exit_code(left), None);
+        assert!(!EXIT_CODES.lock_recover().contains_key(&left));
+    }
+
+    #[test]
+    fn a_capture_that_does_not_arrive_leaves_the_way_through_the_plugin() {
+        // This process is no Studio in Wine, so no helper can read it.
+        let error = captured::<Value>(std::process::id(), "capture", &())
+            .err()
+            .unwrap();
+        let unavailable = error.downcast_ref::<CaptureUnavailable>().unwrap();
+        assert_eq!(unavailable.attempts, 1);
+        assert!(!unavailable.reason.is_empty());
+    }
+
+    #[test]
     fn a_lone_linux_program_takes_the_windows_one_of_an_installation_of_its_version() {
         let root = crate::tests::support::temp_dir("packaged-program");
         let (alone, installed) = (root.join("tools"), root.join("installed"));

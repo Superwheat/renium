@@ -8393,6 +8393,22 @@ mod export_worker_tests {
     }
 
     #[test]
+    fn a_capture_that_fails_tells_each_service_why_and_whether_the_plugin_can() {
+        use super::CaptureUnavailable;
+        let refused = CaptureUnavailable {
+            attempts: 2,
+            reason: "busy".into(),
+        };
+        let shared = super::shared_capture_error(&refused.into());
+        let refused = shared.downcast_ref::<CaptureUnavailable>().unwrap();
+        assert_eq!((refused.attempts, refused.reason.as_str()), (2, "busy"));
+        let broken = anyhow::anyhow!("bad bytes").context("Workspace");
+        let shared = super::shared_capture_error(&broken);
+        assert!(!shared.is::<CaptureUnavailable>());
+        assert_eq!(shared.to_string(), "Workspace: bad bytes");
+    }
+
+    #[test]
     fn the_other_services_are_read_once_the_largest_one_is() {
         let gate = std::sync::Arc::new(super::NativePriorityWorkerGate::new(false));
         let (through, passed) = mpsc::channel();

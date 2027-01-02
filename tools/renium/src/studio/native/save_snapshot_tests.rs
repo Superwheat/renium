@@ -296,7 +296,7 @@ fn a_place_studio_does_not_write_itself_is_saved_from_what_the_plugin_sends() ->
                 let result = match asked.last().unwrap().as_str() {
                     "beginEditorBinaryExport" => {
                         assert_eq!(params["serviceFilter"], Value::Null);
-                        json!({ "groups": groups, "propertySchemaByClass": {} })
+                        json!({ "groups": groups, "propertySchemaByClass": { "Folder": [["Archivable", 1]] } })
                     }
                     "readEditorBinaryExport" => json!({
                         "start": 1, "nextStart": length + 1, "total": length,
