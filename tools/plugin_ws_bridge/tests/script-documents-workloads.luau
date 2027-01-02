@@ -247,8 +247,13 @@ local function editor()
 			shown.selection = { ... }
 			return true
 		end
-		function shown.EditTextAsync(_, edited)
-			shown.text = edited
+		function shown.EditTextAsync(_, edited, startLine, startCharacter, endLine, endCharacter)
+			local lines = string.split(shown.text, "\n")
+			local function before(line, character)
+				return #table.concat(lines, "\n", 1, line - 1) + (if line > 1 then 1 else 0) + character - 1
+			end
+			local rest = string.sub(shown.text, before(endLine, endCharacter) + 1)
+			shown.text = string.sub(shown.text, 1, before(startLine, startCharacter)) .. edited .. rest
 			return true
 		end
 		function shown.CloseAsync()

@@ -90,17 +90,25 @@ pub(crate) fn read_row_chunks_with<T>(
     })
 }
 
+/// What `read_for_structural_edit` is for, from the bytes of a store of any
+/// version: its rows may move, and each keeps the values it held.
+pub(crate) fn decode_for_structural_edit(
+    bytes: &[u8],
+) -> Result<(SettingsBytecode, RetainedPropertyColumns)> {
+    let (document, store) = super::blocks::EditedStore::decode(bytes)?;
+    let columns = RetainedPropertyColumns {
+        columns: Vec::new(),
+        blocks: Some(store),
+    };
+    Ok((document, columns))
+}
+
 pub(crate) fn decode_for_property_edit(
     bytes: &[u8],
 ) -> Result<(SettingsBytecode, RetainedPropertyColumns)> {
     let bytes = &*super::super::text::as_store(bytes)?;
     if super::blocks::is_block_store(bytes) {
-        let (document, store) = super::blocks::EditedStore::decode(bytes)?;
-        let columns = RetainedPropertyColumns {
-            columns: Vec::new(),
-            blocks: Some(store),
-        };
-        return Ok((document, columns));
+        return decode_for_structural_edit(bytes);
     }
     let (version, payload) = decode_settings_bytecode_container(bytes)?;
     let budget = DecodeBudget::for_store(bytes.len());
@@ -959,7 +967,7 @@ impl RetainedPropertyColumns {
     pub(crate) fn encode_restructured(&self, document: &SettingsBytecode) -> Result<Vec<u8>> {
         match &self.blocks {
             Some(store) => store.encode_restructured(document),
-            None => encode_settings_bytecode(document),
+            None => self.encode_whole(document),
         }
     }
 
@@ -978,7 +986,17 @@ impl RetainedPropertyColumns {
         (whole.instances.par_iter_mut().enumerate())
             .filter(|(row, _)| rows[*row])
             .for_each(|(row, instance)| fill(row, instance));
-        encode_settings_bytecode(&whole)
+        self.encode_whole(&whole)
+    }
+
+    /// The store of a document that holds all its values: what is retained
+    /// stands at the rows that were read.
+    fn encode_whole(&self, document: &SettingsBytecode) -> Result<Vec<u8>> {
+        anyhow::ensure!(
+            self.columns.is_empty(),
+            "Instances of a store read for its values alone cannot move"
+        );
+        encode_settings_bytecode(document)
     }
 
     /// The UniqueIds of the instances the store holds, of which `document` is
@@ -1000,7 +1018,7 @@ impl RetainedPropertyColumns {
     ) -> Result<(Vec<u8>, Vec<super::blocks::Cut>)> {
         match &self.blocks {
             Some(store) => store.encode_cutting(document),
-            None => Ok((encode_settings_bytecode(document)?, Vec::new())),
+            None => Ok((self.encode_whole(document)?, Vec::new())),
         }
     }
 

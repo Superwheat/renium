@@ -5519,6 +5519,23 @@ fn live_sync_sends_a_script_whose_file_changed_its_form_with_a_lost_store() -> R
         coordinator.push_editor_changes(context, &setup.key, bridge, &paths[..2], (None, None));
     let refused = refused.err().map(|error| error.to_string());
     assert!(refused.is_some_and(|error| error.contains("both were edited")));
+
+    // Nothing is written while something waits for a decision, and the
+    // refusal names every way to make one.
+    let mut record = load_record(context, &setup.key)?.unwrap();
+    record.differences = vec!["pull: instances/Workspace.renium".into()];
+    write_record(context, &setup.key, &record)?;
+    let held =
+        coordinator.push_editor_changes(context, &setup.key, bridge, &paths[..1], (None, None));
+    let held = held.err().map(|error| error.to_string()).unwrap();
+    for way in [
+        "rbx lst",
+        "--resolve ID=studio|editor",
+        "--prefer studio|editor",
+        "rbx lof",
+    ] {
+        assert!(held.contains(way), "{way}: {held}");
+    }
     Ok(())
 }
 

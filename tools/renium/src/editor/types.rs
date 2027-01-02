@@ -591,12 +591,70 @@ pub(crate) struct EditorBulkPropertyPatch {
     pub(crate) package_targets: Vec<BulkPackageTarget>,
 }
 
+/// The names and ordinals that lead to an instance from its service down.
+type PathAndOrdinals = (Vec<String>, Vec<usize>);
+
+impl EditorBulkPropertyPatch {
+    pub(crate) fn places_instances(&self) -> bool {
+        (self.columns.iter()).any(|column| column.property_name == "CFrame")
+    }
+
+    /// Whether it may take more than one request (`BULK_PROPERTY_CHUNK_RAW_BYTES`).
+    pub(crate) fn may_split(&self) -> bool {
+        self.field_count + self.nodes.len() > 100_000
+    }
+
+    /// Where the service and each of the `nodes` after it stand.
+    pub(crate) fn paths(&self) -> Vec<PathAndOrdinals> {
+        let mut paths = vec![(vec![self.service.clone()], vec![1])];
+        for node in &self.nodes {
+            let (mut names, mut ordinals) = paths[node.parent as usize].clone();
+            names.push(self.strings[node.name_idx as usize].clone());
+            ordinals.push(node.ordinal as usize);
+            paths.push((names, ordinals));
+        }
+        paths
+    }
+
+    /// The joints it writes to, as changes that unfasten them.
+    pub(crate) fn joints(&self) -> Vec<EditorPropertyChange> {
+        let class = |row: u32| &self.strings[self.nodes[row as usize - 1].class_idx as usize];
+        let rows = (self.columns.iter())
+            .filter(|column| matches!(column.property_name.as_str(), "C0" | "C1" | "Enabled"))
+            .filter(|column| column.kind == BulkColumnKind::Property)
+            .flat_map(|column| column.rows.iter().copied())
+            .filter(|row| *row > 0 && joins_parts(class(*row)))
+            .collect::<BTreeSet<_>>();
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        let paths = self.paths();
+        let unfastened = rows.into_iter().map(|row| EditorPropertyChange {
+            service: self.service.clone(),
+            path_segments: paths[row as usize].0.clone(),
+            path_ordinals: paths[row as usize].1.clone(),
+            class_name: class(row).clone(),
+            reset_properties: vec!["Part1".into()],
+            ..Default::default()
+        });
+        unfastened.collect()
+    }
+}
+
+/// Whether an instance of this class holds two parts to each other.
+pub(crate) fn joins_parts(class_name: &str) -> bool {
+    class_name == "WeldConstraint" || crate::bytecode::inherits(class_name, "JointInstance")
+}
+
 #[derive(Default)]
 pub(crate) struct EditorChangeSet {
     pub(crate) instance_changes: Vec<EditorInstanceChange>,
     pub(crate) source_changes: Vec<EditorSourceChange>,
     pub(crate) property_changes: Vec<EditorPropertyChange>,
     pub(crate) bulk_property_patches: Vec<EditorBulkPropertyPatch>,
+    /// The joints among and below the removed instances. Where a patch places
+    /// parts before the instances change, Studio unfastens these first.
+    pub(crate) removed_joints: Vec<EditorPropertyChange>,
     pub(crate) history_entries: Vec<EditorHistoryEntry>,
     /// What Studio holds of the scripts that the push changes, by service and
     /// source key; none of one it lacks.
@@ -676,6 +734,20 @@ impl EditorPropertyChange {
             properties,
             ..Self::default()
         }
+    }
+
+    fn names(&self, name: &str) -> bool {
+        self.properties.contains_key(name) || self.reset_properties.iter().any(|held| held == name)
+    }
+
+    pub(crate) fn places_part(&self) -> bool {
+        self.names("CFrame") && crate::bytecode::inherits(&self.class_name, "BasePart")
+    }
+
+    /// Whether it changes what a joint holds, or where.
+    pub(crate) fn fits_joint(&self) -> bool {
+        let names = ["Part0", "Part1", "C0", "C1", "Enabled"];
+        names.iter().any(|name| self.names(name)) && joins_parts(&self.class_name)
     }
 
     /// Whether it gives and takes no value by its name.
