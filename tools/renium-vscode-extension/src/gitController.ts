@@ -25,6 +25,20 @@ import { loadProjectSourceGraph } from "./sharedConfig";
 import { isBinaryProjectFile, storeTextUri } from "./storeDiff";
 import { filesystemPathKey, isPathInside } from "./utils";
 
+/**
+ * The repository's root as the project's own path names it. Git tells it
+ * without links and short Windows names (`RUNNER~1`) on the way there.
+ */
+function repoRootAbove(projectRoot: string, repoRoot: string): string {
+  if (isPathInside(projectRoot, repoRoot)) {
+    return repoRoot;
+  }
+  const real = fs.realpathSync.native;
+  const down = path.relative(real(repoRoot), real(projectRoot)).split(path.sep).filter(Boolean);
+  const above = path.resolve(projectRoot, ...down.map(() => ".."));
+  return filesystemPathKey(real(above)) === filesystemPathKey(real(repoRoot)) ? above : repoRoot;
+}
+
 export type GitSyncConfig = {
   gitPath: string;
   remote: string;
@@ -548,7 +562,7 @@ export class GitController<TConfig extends GitControllerConfig> {
       throw new Error(view.message);
     }
 
-    const repoRoot = path.normalize(repoResult.stdout.trim());
+    const repoRoot = repoRootAbove(cfg.projectRoot, path.normalize(repoResult.stdout.trim()));
     if (!isPathInside(cfg.projectRoot, repoRoot)) {
       throw new Error(`Configured projectRoot is outside the Git repository: ${cfg.projectRoot}`);
     }
