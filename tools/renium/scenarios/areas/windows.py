@@ -408,10 +408,11 @@ def _visit(ctx: Context, work: OwnWork, pid: int):
 
 
 WINDOWS = ("nt",)
+# Who works at this computer is one person: rows with exclusive="hands" go one after the other.
 SCENARIOS = [
-    Scenario("WIN-001", "Studio and tests stay behind", "small", studio_and_tests_stay_behind, platforms=WINDOWS),
-    Scenario("WIN-002", "a minimized Studio answers", "small", a_minimized_studio_answers, platforms=WINDOWS),
-    Scenario("WIN-003", "a test waits for a click", "small", a_test_waits_for_a_click, platforms=WINDOWS),
+    Scenario("WIN-001", "Studio and tests stay behind", "small", studio_and_tests_stay_behind, platforms=WINDOWS, exclusive="hands"),
+    Scenario("WIN-002", "a minimized Studio answers", "small", a_minimized_studio_answers, platforms=WINDOWS, exclusive="hands"),
+    Scenario("WIN-003", "a test waits for a click", "small", a_test_waits_for_a_click, platforms=WINDOWS, exclusive="hands"),
     Scenario("WIN-004", "a Studio somebody left draws on", "small", a_studio_somebody_left_draws_on, platforms=WINDOWS, exclusive=True),
     Scenario("PLAY-107", "film in the background", "small", film_in_the_background, platforms=WINDOWS, exclusive=True),
 ]
