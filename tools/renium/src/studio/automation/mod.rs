@@ -4685,19 +4685,21 @@ fn client_place_matches(client: &Value, selector: &str) -> bool {
 /// `rbx play --kill-orphans`: closes every orphaned test process, or with a
 /// place selector the connected ones of matching places.
 pub(crate) fn kill_orphans_result(bridge: &BridgeServer, place: Option<&str>) -> Value {
-    let clients = bridge.list_bridge_clients();
-    let orphans =
-        test_processes::orphan_test_processes(&test_processes::studio_process_table(), &clients)
-            .into_iter()
-            .filter(|orphan| {
-                place.is_none_or(|selector| {
-                    orphan
-                        .client
-                        .as_ref()
-                        .is_some_and(|client| client_place_matches(client, selector))
-                })
-            })
-            .collect::<Vec<_>>();
+    kill_orphans_of(bridge, place, &test_processes::studio_process_table())
+}
+
+fn kill_orphans_of(
+    bridge: &BridgeServer,
+    place: Option<&str>,
+    table: &[test_processes::StudioProcess],
+) -> Value {
+    let mut orphans = test_processes::orphan_test_processes(table, &bridge.list_bridge_clients());
+    orphans.retain(|orphan| {
+        place.is_none_or(|selector| {
+            let client = orphan.client.as_ref();
+            client.is_some_and(|client| client_place_matches(client, selector))
+        })
+    });
     let (closed, failed) = close_orphans(bridge, &orphans);
     let mut result = json!({ "ok": failed.is_empty(), "action": "killOrphans", "closed": closed });
     if !failed.is_empty() {
@@ -4709,21 +4711,17 @@ pub(crate) fn kill_orphans_result(bridge: &BridgeServer, place: Option<&str>) ->
 fn close_same_place_orphans(
     bridge: &BridgeServer,
     edit_runtime_id: &str,
+    table: &[test_processes::StudioProcess],
 ) -> (Vec<u32>, Vec<Value>) {
     let clients = bridge.list_bridge_clients();
     let Some(edit) = edit_client(&clients, edit_runtime_id) else {
         return Default::default();
     };
-    let orphans =
-        test_processes::orphan_test_processes(&test_processes::studio_process_table(), &clients)
-            .into_iter()
-            .filter(|orphan| {
-                orphan
-                    .client
-                    .as_ref()
-                    .is_some_and(|client| test_processes::same_place(client, edit))
-            })
-            .collect::<Vec<_>>();
+    let mut orphans = test_processes::orphan_test_processes(table, &clients);
+    orphans.retain(|orphan| {
+        let client = orphan.client.as_ref();
+        client.is_some_and(|client| test_processes::same_place(client, edit))
+    });
     close_orphans(bridge, &orphans)
 }
 
@@ -4886,7 +4884,11 @@ fn start_play_with_retries(
     {
         engine.expect_test(plan == PlayLaunchPlan::Run);
     }
-    let (closed_orphans, orphan_errors) = close_same_place_orphans(bridge, &edit_runtime_id);
+    let (closed_orphans, orphan_errors) = close_same_place_orphans(
+        bridge,
+        &edit_runtime_id,
+        &test_processes::studio_process_table(),
+    );
     let _lent = args.net.map(network::lend);
     let joins = |(in_rate, _)| {
         let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &edit_runtime_id)?;
@@ -11008,6 +11010,47 @@ mod play_state_tests {
             "error": "DataModel stopped",
         })));
         assert!(play_status_is_running(&json!({ "running": true })));
+    }
+
+    #[test]
+    fn what_is_left_of_a_test_is_closed_for_its_place_only() {
+        use crate::studio::bridge::routing_tests::{connect, connect_from, fixture};
+        let bridge = fixture();
+        let mut left = [(); 3].map(|()| crate::tests::support::sleeper());
+        let window = |runtime: &str, role: &str, place: &str| BridgeInfoPayload {
+            runtime_id: runtime.into(),
+            bridge_role: role.into(),
+            place_name: place.into(),
+            ..Default::default()
+        };
+        let server = |runtime, place| window(runtime, BRIDGE_ROLE_PLAY_SERVER, place);
+        let table = [0, 1, 2].map(|at: usize| test_processes::StudioProcess {
+            pid: left[at].id(),
+            parent: 0,
+            studio: true,
+            test_role: Some(BRIDGE_ROLE_PLAY_SERVER),
+        });
+        let _windows = [
+            connect_from(table[0].pid, &bridge, 0, server("shop", "Shop.rbxl")),
+            connect_from(table[1].pid, &bridge, 0, server("park", "Park.rbxl")),
+            connect(&bridge, 0, window("edit", BRIDGE_ROLE_EDIT, "Park.rbxl")),
+        ];
+        let closed = |pid: u32| json!({"ok": true, "action": "killOrphans", "closed": [pid]});
+
+        let told = kill_orphans_of(&bridge, Some("/games/Shop.rbxl"), &table);
+        assert_eq!(told, closed(table[0].pid));
+        left[0].wait().unwrap();
+        assert!(!bridge.is_connected("shop") && bridge.is_connected("park"));
+
+        let told = close_same_place_orphans(&bridge, "edit", &table[1..]);
+        assert_eq!(told, (vec![table[1].pid], vec![]));
+        left[1].wait().unwrap();
+        assert!(left[2].try_wait().unwrap().is_none());
+
+        // One that never connected has no place to go by.
+        let told = kill_orphans_of(&bridge, None, &table[2..]);
+        assert_eq!(told, closed(table[2].pid));
+        left[2].wait().unwrap();
     }
 
     #[test]
