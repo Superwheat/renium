@@ -739,7 +739,6 @@ function BridgeMotion.create(context)
 		local figures, moving, began = if live then 1 else FIGURES, nil, os.clock()
 		local copy = copyOf(model)
 		copy.Name = FIGURE_NAME
-		context.move(copy, holder)
 		local ok, problem = pcall(function()
 			local controller = copy:FindFirstChildOfClass("Humanoid") or copy:FindFirstChildOfClass("AnimationController")
 			if controller == nil then
@@ -751,6 +750,7 @@ function BridgeMotion.create(context)
 			end
 			local animator = controller:FindFirstChildOfClass("Animator") or Instance.new("Animator")
 			animator.Parent = controller
+			context.move(copy, holder)
 			for _, source in sources do
 				local content, clip = contentOf(source)
 				local animation = Instance.new("Animation")
@@ -794,7 +794,9 @@ function BridgeMotion.create(context)
 				if running then
 					RunService.PreSimulation:Wait()
 				else
-					animator:StepAnimations(0)
+					context.unseen(function()
+						animator:StepAnimations(0)
+					end)
 				end
 				local turned = {}
 				for index, part in rig.parts do
@@ -891,7 +893,9 @@ function BridgeMotion.create(context)
 				if live then
 					local whole = seconds + if rig.loops then 0 else 0.5
 					moving = RunService.Heartbeat:Connect(function()
-						pose(frames[math.min(1 + (os.clock() - began) % whole // step, #frames)])
+						context.unseen(function()
+							pose(frames[math.min(1 + (os.clock() - began) % whole // step, #frames)])
+						end)
 					end)
 				end
 				figure.Parent = shown

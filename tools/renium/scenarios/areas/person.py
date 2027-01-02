@@ -415,6 +415,33 @@ def a_drag_goes_where_they_drag(ctx: Context):
             picture.unlink(missing_ok=True)
 
 
+# Whether Studio takes the place for changed since it was saved: Renium's helper tells it as an error.
+MARK = """local history = game.ChangeHistoryService
+local _, mark = pcall(history.FinishRecording, history, "__ReniumMark:ask", Enum.FinishRecordingOperation.Cancel) return mark"""
+
+
+def a_saved_place_stays_saved(ctx: Context):
+    """PERS-010: an agent that only looks leaves a saved place saved, so that Studio does not ask to save it when
+    somebody closes it, and what they changed stays to be saved."""
+    ctx.open_studio()
+    picture = str(ctx.root.parent / f"{ctx.root.name}-person.png")
+    ctx.luau("""local part = Instance.new("Part") part.Name = "Mine" part.Anchored = true part.Position = Vector3.new(0, 503, 0) part.Parent = workspace
+local stored = part:Clone() stored.Name = "Stored" stored.Parent = game.ReplicatedStorage return true""")
+    looks = {
+        "sc --look-at": ["sc", "--look-at", "Workspace.Mine"],
+        "sc --around": ["sc", "--look-at", "Workspace.Mine", "--around"],
+        "sc of a stored part": ["sc", "--look-at", "ReplicatedStorage.Stored"],
+        "sc --no-ui": ["sc", "--no-ui"],
+    }
+    ctx.rbx("save", timeout=120)
+    for name, asked in looks.items():
+        ctx.rbx(*asked, "-o", picture, timeout=180)
+        ctx.expect(ctx.luau(MARK) == "saved", f"after {name} the place is {ctx.luau(MARK)}")
+    ctx.luau("workspace.Mine.Transparency = 0.5 return true")
+    ctx.rbx(*looks["sc --around"], "-o", picture, timeout=180)
+    ctx.expect(ctx.luau(MARK) == "changed", f"after a change of theirs and a picture the place is {ctx.luau(MARK)}")
+
+
 SCENARIOS = [
     Scenario("PERS-001", "pushes leave who works in Studio", "small", pushes_leave_who_works_in_studio),
     Scenario("PERS-002", "pictures leave the view", "small", pictures_leave_the_view),
@@ -425,4 +452,5 @@ SCENARIOS = [
     Scenario("PERS-007", "typing arrives whole beside agents", "small", typing_arrives_whole, platforms=("nt",)),
     Scenario("PERS-008", "a drag goes where they drag", "small", a_drag_goes_where_they_drag, platforms=("nt",)),
     Scenario("PERS-009", "first pictures leave the undo", "small", first_pictures_leave_the_undo),
+    Scenario("PERS-010", "a saved place stays saved", "small", a_saved_place_stays_saved),
 ]

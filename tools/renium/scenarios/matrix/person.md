@@ -13,3 +13,4 @@ Enumerated 2027-01-01. What a person at Studio has selected, sees, drags and wri
 | PERS-007 | typing | Windows, a script in front, `RENIUM_SCENARIO_POINTER` | somebody types a line while `sp File`, `sp Explorer`, `ps` run | the line is whole | small |
 | PERS-008 | dragging | Windows, a red block in the view, `RENIUM_SCENARIO_POINTER` | somebody drags the block while `ps`, `sc --look-at` run | it moved, and one step to undo brings it back | small |
 | PERS-009 | undo in a new Studio | a Studio with a window that was just opened, a part as the last step | `sc --look-at`, `--around` | the last step to undo is still theirs | small |
+| PERS-010 | a saved place | a part, a stored part, the place saved | `sc --look-at`, `--around`, of the stored part, `--no-ui`; then a change of theirs and a picture | Studio has nothing to save, and after their change it has | small |

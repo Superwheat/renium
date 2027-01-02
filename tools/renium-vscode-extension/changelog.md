@@ -20,6 +20,7 @@
 - **A Play you started is yours.** `rbx play -x`, `play -r` and `test --push` of an agent ended it. They leave it running now and say so; `--users-play` ends it where you asked for that.
 - **Studio goes on showing your view while an agent takes pictures.** `rbx sc` with `--look-at`, `--around`, `--size` or another view of its own showed that view in your window for some frames, and a part you dragged jumped with it. Applies on Windows, macOS and Linux.
 - **Pictures add nothing to your undo.** What `rbx sc` and previews change in Studio for a moment could stand among the steps of Ctrl+Z, above your own last one.
+- **Studio does not ask to save a place in which an agent only looked.** After `rbx sc` of something else than your view, closing Studio asked "Save changes?" though nothing was changed.
 - **What you type arrives while an agent uses Studio's menus and panels.** Letters typed into a script at that moment could go to the menu.
 - **A push leaves your place in an open script.** The cursor stays in its line when lines above it change, and a push waits until you let go of a part you are dragging, so the drag is one step to undo.
 - **After a test your script is in front again.** When an agent's test ended, Studio showed the 3D view instead of the script you were in.

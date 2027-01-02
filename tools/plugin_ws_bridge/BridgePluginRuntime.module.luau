@@ -616,6 +616,9 @@ function BridgePluginRuntime.start(context)
 		move = function(instance, parent)
 			Config.moveQuietly(instance, parent)
 		end,
+		unseen = function(change)
+			Config.unseen(change)
+		end,
 	})
 	local effects = whenNeeded("BridgeEffects")
 	Config.looks = whenNeeded("BridgeLooks", {
@@ -652,11 +655,17 @@ function BridgePluginRuntime.start(context)
 		Config.looks.watch()
 	end
 	-- What Renium changes for a moment is no edit, neither for the files nor for
-	-- the user's undo.
+	-- the user's undo or for Studio, which would ask to save it.
+	function Config.unseen(change)
+		if not RunService:IsEdit() then
+			return change()
+		end
+		requireChildModule("BridgeRun").withoutTrace(change)
+	end
 	local function quietly(expect, change)
 		BridgePluginRuntime.withSuppression(Config.studioChanges, function()
 			expect()
-			requireChildModule("BridgeRun").withoutUndo(change)
+			Config.unseen(change)
 		end)
 	end
 	function Config.moveQuietly(instance, parent)

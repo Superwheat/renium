@@ -52,6 +52,47 @@ function BridgeRun.withoutUndo(callback)
 	return table.unpack(results, 2, results.n)
 end
 
+-- Asks the native helper about what Studio keeps of a place that was changed
+-- since it was saved. Says whether it could.
+local function mark(action: string): boolean
+	local history = game:GetService("ChangeHistoryService")
+	return (pcall(history.FinishRecording, history, `__ReniumMark:{action}`, Enum.FinishRecordingOperation.Cancel))
+end
+
+-- In a saved place the helper finds it by two changes and two more. Nobody
+-- listens to what comes into this service.
+local function learnMark(): boolean
+	local thing = Instance.new("Folder")
+	local function comesAndGoes()
+		thing.Parent = game:GetService("Debris")
+		thing.Parent = nil
+	end
+	if not mark("take") then
+		return false
+	end
+	BridgeRun.withoutUndo(comesAndGoes)
+	if not mark("find") then
+		return false
+	end
+	BridgeRun.withoutUndo(comesAndGoes)
+	return mark("prove")
+end
+
+-- Runs `callback`, which may not yield and whose change is taken back later the
+-- same way: no undo has it, and a saved place stays saved, so that Studio does
+-- not ask to save it.
+function BridgeRun.withoutTrace(callback)
+	local kept = mark("keep") or learnMark() and mark("keep")
+	local results = table.pack(pcall(BridgeRun.withoutUndo, callback))
+	if kept then
+		mark("back")
+	end
+	if not results[1] then
+		error(results[2], 0)
+	end
+	return table.unpack(results, 2, results.n)
+end
+
 function BridgeRun.escapeSegment(name)
 	return (string.gsub(name, "[\\%.%[%]]", function(character)
 		return "\\" .. character
