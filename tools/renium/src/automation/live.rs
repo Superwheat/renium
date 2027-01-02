@@ -2414,10 +2414,29 @@ fn unpushed_edits_guard(
     aside: BTreeSet<PathBuf>,
     pair_key: &str,
 ) -> PullGuard {
-    let root = project.root.clone();
+    let (root, source) = (project.root.clone(), project.source.clone());
     let (files, roots) = (project.files.clone(), project.roots.clone());
-    let baseline = baseline.clone();
+    let known = Arc::new((baseline.clone(), unpushed));
+    let gone = {
+        let (root, known) = (root.clone(), Arc::clone(&known));
+        move |scope: &Path, there: &PathMap<PublishEntryState>| {
+            let (baseline, unpushed) = &*known;
+            let had = |store: &Path| baseline.contains_key(root.join(store));
+            let scope = root.join(scope);
+            let mut known = baseline.at_and_below(&scope);
+            known.find_map(|(path, stamp)| {
+                let relative = path.strip_prefix(&root).ok()?;
+                let is_gone = !stamp.directory
+                    && !there.contains_key(relative)
+                    && !unpushed.contains(path)
+                    && unless_gone(fs::symlink_metadata(path)).is_ok_and(|it| it.is_none())
+                    && !lost_with_a_store([&root, &source], path, had);
+                is_gone.then(|| relative.to_path_buf())
+            })
+        }
+    };
     PullGuard::new(move |relative, state| {
+        let (baseline, unpushed) = &*known;
         if aside.contains(relative) {
             return false;
         }
@@ -2431,6 +2450,7 @@ fn unpushed_edits_guard(
             && (!watched((&files, &roots), &path)
                 || published_state_matches(&root, relative, state, baseline.get(&path)))
     })
+    .stopping_at(gone)
     .of_live_sync(super::reconcile::unkept_path(&project.root, pair_key))
 }
 
@@ -6068,6 +6088,69 @@ mod tests {
         assert!(synced("New.luau", None));
         assert!(!synced("Queued.luau", Some("1")));
         assert!(guard.synced(Path::new("sourcemap.json"), None));
+    }
+
+    /// Studio's copy of what somebody deletes as a pull begins would come back as
+    /// something new, in the file that a script without one gets.
+    #[test]
+    fn a_live_pull_brings_nothing_back_that_went_as_it_began() -> Result<()> {
+        use crate::snapshot::export::{ExportProjectStage, finish_export_publication};
+        use crate::tests::support::{settings_document, settings_instance};
+
+        let services = ["ReplicatedStorage".to_string()];
+        let store = "instances/ReplicatedStorage.renium";
+        // What goes, which of it waits for its push already, and whether the pull stops.
+        let cases: [(&[&str], &[&str], bool); 7] = [
+            (&[], &[], false),
+            (&["Kit"], &[], true),
+            (&["Kit/init.luau"], &[], true),
+            (&["Lib/default.project.json"], &[], true),
+            (&["README.md"], &[], true),
+            (&["Kit"], &["Kit", "Kit/init.luau"], false),
+            (&["Kit", store], &[], false),
+        ];
+        for (goes, waits, stops) in cases {
+            let root = crate::tests::support::temp_dir("live-pull-gone");
+            let _cleanup = OnDrop::new(|| drop(fs::remove_dir_all(&root)));
+            let service = root.join("src/ReplicatedStorage");
+            fs::create_dir_all(service.join("Kit"))?;
+            fs::create_dir_all(service.join("Lib/lib"))?;
+            let file = root.join("renium.project.jsonc");
+            fs::write(&file, r#"{"schemaVersion":1,"sourceRoot":"src"}"#)?;
+            config::load_project(Some(&file), None)?;
+            let project_file = r#"{"name":"Lib","tree":{"$path":"lib"}}"#;
+            fs::write(service.join("Kit/init.luau"), "return 1")?;
+            fs::write(service.join("Lib/default.project.json"), project_file)?;
+            fs::write(service.join("Lib/lib/init.luau"), "return 1")?;
+            fs::write(service.join("README.md"), "words")?;
+            let row = settings_instance("s", "ReplicatedStorage", "ReplicatedStorage", None);
+            settings_document(vec![row]).write_file(&root.join(store))?;
+            let project = project_at(&root);
+            let baseline = scan(&project)?;
+            for path in goes {
+                let path = match path.starts_with("instances") {
+                    true => root.join(path),
+                    false => service.join(path),
+                };
+                match path.is_dir() {
+                    true => fs::remove_dir_all(path)?,
+                    false => fs::remove_file(path)?,
+                }
+            }
+            let waits = waits.iter().map(|path| service.join(path)).collect();
+            let guard = unpushed_edits_guard(&project, &baseline, waits, BTreeSet::new(), "pair");
+            let mut stage = ExportProjectStage::create(&root, Path::new("src"), &services)?;
+            stage.pull_guard = Some(guard);
+            let staged = stage.project_root.join("src/ReplicatedStorage");
+            fs::write(staged.join("New.luau"), "return 'studio'")?;
+            let published = finish_export_publication(Some(stage), &root, false, None, || Ok(()));
+            assert_eq!(service.join("New.luau").exists(), !stops, "{goes:?}");
+            match published.err() {
+                Some(error) => assert!(stops && is_concurrent_edit_failure(&error), "{error:#}"),
+                None => assert!(!stops, "{goes:?}"),
+            }
+        }
+        Ok(())
     }
 
     #[test]

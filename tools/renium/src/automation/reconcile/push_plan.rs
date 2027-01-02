@@ -596,6 +596,32 @@ fn last_sent(
     }
 }
 
+/// The stores of the stage with the class that each folder in them had of a file among
+/// `described`, as `held` has it, that is gone.
+fn stores_as_classed(
+    root: &Path,
+    described: &HashSet<PathBuf>,
+    held: &ProjectSnapshot,
+) -> Result<Vec<(PathBuf, SettingsBytecode)>> {
+    let gone = (described.iter())
+        .filter(|path| config::names_its_folder(path) && !root.join(path).exists());
+    let classes = gone.filter_map(|path| match held.entries.get(path)? {
+        SnapshotEntry::File(text) => {
+            let folder = path.parent().filter(|folder| root.join(folder).is_dir())?;
+            Some((folder.to_path_buf(), config::class_in_sidecar(text)?))
+        }
+        _ => None,
+    });
+    let classes = classes.collect::<BTreeMap<_, _>>();
+    if classes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stores = (held.entries.keys())
+        .filter(|path| crate::snapshot::export::is_store_path(path) && root.join(path).is_file());
+    let stores = capture_snapshot(root, &stores.cloned().collect::<Vec<_>>())?;
+    super::gone_folders::stores_with_classes(stores.entries.iter(), &classes, true)
+}
+
 /// The services as the files of the stage make them where the `described` ones
 /// are as in `held`, which they are for so long, and without its new scripts. A
 /// store with its instances elsewhere is as in `held` too: these files stood there.
@@ -623,13 +649,21 @@ fn services_as_held(
         !matches!(entry, SnapshotEntry::Directory) && !root.join(path).exists()
     });
     let files = files.map(|(path, _)| path);
+    let mut classes = stores_as_classed(root, described, held)?;
     let described = described.iter().chain(changed.iter().filter(moved));
-    let described = &described.chain(files).cloned().collect::<HashSet<_>>();
+    let described = described.chain(files).cloned().collect::<HashSet<_>>();
+    classes.retain(|(store, _)| !described.contains(store));
+    let described = &(described.into_iter())
+        .chain(classes.iter().map(|(store, _)| store.clone()))
+        .collect::<HashSet<_>>();
     let paths = described.iter().cloned().collect::<Vec<_>>();
     let sent = capture_snapshot(root, &paths)?;
     let files = paths.iter().map(|path| root.join(path)).collect::<Vec<_>>();
     let absent = config::absent_folders(files.iter().map(PathBuf::as_path));
     apply_snapshot_paths(root, described, held)?;
+    for (store, document) in classes {
+        document.write_file(&root.join(store))?;
+    }
     let aside = create_unique_directory(&root.join(".renium"), "aside-")?;
     let changed = changed.union(described).cloned().collect();
     let lacked = stage.lacked_by(held)?;
@@ -674,6 +708,7 @@ pub(super) fn described_changes(
     };
     let mut given = config::services_to_send(folders, &services, &[])?;
     let source = root.join(source);
+    let mut makes_scripts = false;
     for service in services {
         let root_alone = |document: Option<&SettingsBytecode>| {
             let mut document = document?.clone();
@@ -702,9 +737,39 @@ pub(super) fn described_changes(
         if !changes.target_settings_ids.is_empty() {
             plan.changed_paths.push(store);
         }
+        makes_scripts |= given.instances.iter().any(|row| {
+            is_lua_source_class(&row.class_name) && changes.recreates(&service, &row.settings_id)
+        });
         plan.add(changes);
     }
+    if makes_scripts {
+        plan.changed_paths
+            .extend(scripts_of_projects(root, studio, described)?);
+    }
     Ok(plan)
+}
+
+/// The scripts in the folders of the projects among `described`, and in those that
+/// these map: with such a file their instances come and go, and a new one has no text.
+fn scripts_of_projects(
+    root: &Path,
+    studio: &ProjectSnapshot,
+    described: &HashSet<PathBuf>,
+) -> Result<Vec<PathBuf>> {
+    let projects = described
+        .iter()
+        .filter(|path| config::is_nested_project_path(path));
+    let projects = projects.cloned().collect::<Vec<_>>();
+    let files = capture_snapshot(root, &projects)?;
+    let mut folders = Vec::new();
+    for project in &projects {
+        let mapped = super::studio_order::source_of_project(&files, project);
+        folders.extend(mapped.map(|(source, _)| source));
+        folders.extend(project.parent().map(Path::to_path_buf));
+    }
+    let held = (folders.iter()).flat_map(|folder| studio.entries.at_and_below(folder));
+    let scripts = held.filter(|(path, _)| is_source_path(path) && root.join(path).is_file());
+    Ok(scripts.map(|(path, _)| path.clone()).collect())
 }
 
 /// Adds where the instances stood that moved with one they stand in: a push names
@@ -823,7 +888,8 @@ pub(crate) fn stage_native_bootstrap_services(
 
 /// Has the push write its stores into the project, and answers them with those
 /// that hold values read from Studio. The scripts it takes out leave their stores
-/// with their files, also where it only finds them in Studio's.
+/// with their files, also where it only finds them in Studio's, and so does what is
+/// left there of a folder that it takes out.
 pub(crate) fn redirect_staged_settings_writes(
     changes: &mut EditorChangeSet,
     staged_root: &Path,
@@ -833,8 +899,11 @@ pub(crate) fn redirect_staged_settings_writes(
 ) -> Result<(ProjectSnapshot, HashSet<PathBuf>)> {
     let (mut generated, mut read) = (ProjectSnapshot::default(), HashSet::new());
     let gone = expected_project.map_or_else(HashSet::new, |project| gone_scripts(project, sent));
+    let deleted = ids_deleted(changes);
     let without_gone = |path: &Path| match expected_project {
-        Some(project) if !gone.is_empty() => store_without_gone(project, path, &gone),
+        Some(project) if !gone.is_empty() || !deleted.is_empty() => {
+            store_without_gone(project, path, (&gone, &deleted))
+        }
         _ => Ok(None),
     };
     let mut seen = HashSet::new();
@@ -928,18 +997,62 @@ fn gone_scripts<'a>(project: &ProjectSnapshot, sent: &'a [PathBuf]) -> HashSet<&
         .collect()
 }
 
-/// The store of the `project` at `path` without the scripts that are `gone`,
-/// where it still has some.
+/// What the `changes` take out of Studio for good, in a project whose folders say what
+/// is there: its stores can have it still.
+fn ids_deleted(changes: &EditorChangeSet) -> HashSet<String> {
+    if crate::app::context::project_override().is_none() {
+        return HashSet::new();
+    }
+    let (deletes, others) = (changes.instance_changes.iter())
+        .partition::<Vec<_>, _>(|change| change.mode == "deleteInstances");
+    let ids = |changes: Vec<&EditorInstanceChange>| {
+        let rows = changes.into_iter().flat_map(|change| &change.instances);
+        rows.map(|row| row.settings_id.clone())
+            .collect::<HashSet<_>>()
+    };
+    let (mut deleted, stays) = (ids(deletes), ids(others));
+    deleted.retain(|id| !stays.contains(id));
+    deleted
+}
+
+/// The store of the `project` at `path` without the scripts that are `gone` and the
+/// instances that are `deleted`, where it still has some.
 fn store_without_gone(
     project: &ProjectSnapshot,
     path: &Path,
-    gone: &HashSet<&PathBuf>,
+    (gone, deleted): (&HashSet<&PathBuf>, &HashSet<String>),
 ) -> Result<Option<(SettingsBytecode, SnapshotEntry)>> {
     let Some(store) = project.entries.get(path) else {
         return Ok(None);
     };
-    let document =
+    let mut document =
         super::merge::store_without_scripts((path, store), &project.entries, (gone, None))?;
+    let has_some = |rows: &SettingsBytecode| {
+        let mut rows = rows.instances.iter();
+        rows.any(|row| deleted.contains(&row.settings_id))
+    };
+    if let SnapshotEntry::File(bytes) = store
+        && !deleted.is_empty()
+        && has_some(&SettingsBytecode::decode_structure(bytes)?)
+    {
+        let mut left = document.map_or_else(|| settings_document(Some(store)), Ok)?;
+        let mut goes = (left.instances.iter())
+            .map(|row| deleted.contains(&row.settings_id) && row.class_name != "Folder")
+            .collect::<Vec<_>>();
+        // One that still holds something of the files' stays.
+        for row in 0..goes.len() {
+            let mut above = left.instances[row].parent_index.filter(|_| !goes[row]);
+            while let Some(row) = above {
+                goes[row] = false;
+                above = left.instances[row].parent_index;
+            }
+        }
+        let rows = (0..goes.len()).filter(|row| goes[*row]).collect::<Vec<_>>();
+        if !rows.is_empty() {
+            crate::settings::instance::remove_instances_at_indices(&mut left, &rows, true)?;
+        }
+        document = Some(left);
+    }
     (document.map(|document| {
         let store = SnapshotEntry::file(encode_settings_bytecode(&document)?);
         Ok((document, store))

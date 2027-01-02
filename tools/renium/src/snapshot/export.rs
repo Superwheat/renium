@@ -1572,6 +1572,9 @@ impl ExportProjectStage {
         }
         log_phase("current+staged hashes", phase);
         ensure_publish_entries_unchanged(&self.publish_baseline, &current, &self.publish_paths)?;
+        if let Some(guard) = &self.pull_guard {
+            guard.refuse_gone(&self.publish_paths, &current)?;
+        }
         let backup_root = copy_root(&self.container.join("previous"), project_root);
         let mut settings_candidates = current
             .keys()
@@ -3731,9 +3734,14 @@ fn ensure_no_local_work(changed: &[PathBuf]) -> Result<()> {
 
 type SyncedCheck = dyn Fn(&Path, Option<&PublishEntryState>) -> bool + Send + Sync;
 
+/// A file at a path or below it that is not in what the project has there, and
+/// that somebody deleted without a word yet to who asks.
+type GoneCheck = dyn Fn(&Path, &PathMap<PublishEntryState>) -> Option<PathBuf> + Send + Sync;
+
 #[derive(Clone)]
 pub(crate) struct PullGuard {
     synced: Arc<SyncedCheck>,
+    gone: Option<Arc<GoneCheck>>,
     last_sync: Option<SyncedFiles>,
     leaves_missing_stores: bool,
     gone_with_stores: Arc<HashSet<PathBuf>>,
@@ -3850,6 +3858,7 @@ impl PullGuard {
     ) -> Self {
         Self {
             synced: Arc::new(synced),
+            gone: None,
             last_sync: None,
             leaves_missing_stores: false,
             gone_with_stores: Arc::default(),
@@ -3871,6 +3880,28 @@ impl PullGuard {
             leaves_missing_stores: true,
             unkept: Some(unkept),
             ..self
+        }
+    }
+
+    /// Has the pull write nothing where a file is `gone` that the session has
+    /// yet to hear of: what Studio has of it would come as something new.
+    pub(crate) fn stopping_at(
+        self,
+        gone: impl Fn(&Path, &PathMap<PublishEntryState>) -> Option<PathBuf> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            gone: Some(Arc::new(gone)),
+            ..self
+        }
+    }
+
+    fn refuse_gone(&self, scopes: &[PathBuf], local: &PathMap<PublishEntryState>) -> Result<()> {
+        let Some(gone) = &self.gone else {
+            return Ok(());
+        };
+        match scopes.iter().find_map(|scope| gone(scope, local)) {
+            Some(path) => Err(ProjectFilesChanged(path.display().to_string()).into()),
+            None => Ok(()),
         }
     }
 
@@ -4195,7 +4226,8 @@ impl SyncedFiles {
 
     /// The folders in the `scopes` that the `files` lost and that were the instance of
     /// a project, a script or the class a file in them says, each with whether it was
-    /// no script. One that a script file came for since may be that now.
+    /// no script. One that lost only the file that says so is among them. One that a
+    /// script file came for since may be that now.
     fn lost_by(
         &self,
         files: &PathMap<PublishEntryState>,
@@ -4220,8 +4252,8 @@ impl SyncedFiles {
             let is_known = lost.iter().any(|(known, _)| folder.starts_with(known));
             if is_known
                 || !scopes.contains(path)
-                || files.at_and_below(folder).next().is_some()
-                || is_described && self.kept(path).is_none()
+                || is_described && (files.contains_key(path) || self.kept(path).is_none())
+                || !is_described && files.at_and_below(folder).next().is_some()
             {
                 continue;
             }
@@ -4242,6 +4274,7 @@ impl SyncedFiles {
         let files = self.clone();
         PullGuard {
             synced: Arc::new(move |path, state| publish_digest(state) == files.digest(path)),
+            gone: None,
             last_sync: Some(self.clone()),
             leaves_missing_stores: false,
             gone_with_stores: Arc::default(),

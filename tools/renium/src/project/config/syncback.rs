@@ -1071,7 +1071,7 @@ impl ReversePlan {
     /// Plans to remove those of the `folders` in `place` that no instance of
     /// `document` stands for and that hold nothing, `EMPTY_FOLDER_FILES`
     /// aside, once the plan is applied. Notes those that other files which make no
-    /// instance keep.
+    /// instance keep, or one that was never sent.
     fn drop_folders(
         &mut self,
         loaded: &LoadedProject,
@@ -1098,12 +1098,14 @@ impl ReversePlan {
                 && !super::only_gives_values(file)
                 && !described.holds(file)
         });
-        let kept = own.flat_map(|file| file.ancestors().skip(1));
+        let unsent = (self.unheld.iter()).filter(|it| it.kind == UnheldKind::Unsent);
+        let kept = own.chain(unsent.map(|it| &it.path));
+        let kept = kept.flat_map(|file| file.ancestors().skip(1));
         let kept = (kept.take_while(|_| !found.folders.is_empty())).collect::<HashSet<_>>();
-        let mut folders = Vec::new();
+        let (mut folders, mut absent) = (Vec::new(), Vec::new());
         for folder in found.folders.iter().rev() {
-            let is_filled = filled.contains(folder.as_path());
-            if is_filled && !kept.contains(folder.as_path()) || path_is_ignored(loaded, folder)? {
+            let is_kept = kept.contains(folder.as_path());
+            if filled.contains(folder.as_path()) && !is_kept || path_is_ignored(loaded, folder)? {
                 continue;
             }
             let index = index.get_or_init(|| EditorDocumentIndex::new(document));
@@ -1113,8 +1115,8 @@ impl ReversePlan {
                 let below = |parent: &usize| index.folders_named(document, *parent, name, apart);
                 instances = instances.iter().flat_map(below).collect();
             }
-            if instances.is_empty() && is_filled {
-                self.unheld.push(Unheld {
+            if instances.is_empty() && is_kept {
+                absent.push(Unheld {
                     service: store_service(document).unwrap_or_default().to_string(),
                     path: folder.clone(),
                     kind: UnheldKind::Absent,
@@ -1125,6 +1127,7 @@ impl ReversePlan {
             }
         }
         self.folders.extend(folders);
+        self.unheld.extend(absent);
         Ok(())
     }
 }
@@ -1355,6 +1358,9 @@ impl PutBack {
             let mut is_described = *is_described;
             for (path, _) in last.hashes.at_and_below(folder) {
                 let file = loaded.root.join(path);
+                if file.exists() {
+                    continue;
+                }
                 let bytes = match is_source_path(path) {
                     true => Some(NOT_IN_STUDIO.into()),
                     false => last.kept(path),

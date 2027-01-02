@@ -132,7 +132,7 @@ fn merge_sides_with_stores(
         None => without_deleted_scripts(sides, folders)?,
         found => found,
     };
-    let found = with_gone_folders(sides, found)?;
+    let found = with_gone_classes(sides, with_gone_folders(sides, found)?)?;
     let Some(WithLostStores {
         baseline,
         files,
@@ -558,6 +558,28 @@ fn with_gone_folders<'a>(
             put(&mut found.files, files)?;
         }
         found.given.insert(store.path);
+    }
+    Ok(found)
+}
+
+/// The same with plain folders in the stores of the files where a file said another class
+/// and is gone. A pull leaves them to the next push.
+fn with_gone_classes<'a>(
+    sides: &SnapshotSides<'a>,
+    mut found: Option<WithLostStores<'a>>,
+) -> Result<Option<WithLostStores<'a>>> {
+    let Some(baseline) = sides.baseline.filter(|_| sides.beside.is_none()) else {
+        return Ok(found);
+    };
+    let files = found.as_ref().map_or(sides.editor, |found| &found.files);
+    let classes = super::gone_folders::gone_classes(baseline, files);
+    for (path, store) in
+        super::gone_folders::stores_with_classes(files.entries.iter(), &classes, false)?
+    {
+        let found = found.get_or_insert_with(|| WithLostStores::none(baseline, sides.editor));
+        let store = SnapshotEntry::file(encode_settings_bytecode(&store)?);
+        found.files.entries.insert(path.clone(), store);
+        found.given.insert(path);
     }
     Ok(found)
 }

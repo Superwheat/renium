@@ -776,11 +776,13 @@ pub(super) fn edits_over_studio(
     let is_of_files = is_plain && args.only_named && args.merged_from.is_none();
     let whole_files = is_of_files && !by_id && !sends_parts && !args.upsert_instances_only;
     let names_all = is_all || whole_files && hold_the_same_places([project, aligned], differences);
+    let loses_class = |path: &PathBuf| config::names_its_folder(path) && !has_file(path);
     if studio_unchanged
         && names_all
         && kept.is_empty()
         && told.is_empty()
         && !differences.iter().any(is_named_otherwise)
+        && !differences.iter().any(loses_class)
     {
         if is_all && left.changed.is_empty() {
             return Ok(None);

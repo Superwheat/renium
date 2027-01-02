@@ -6819,6 +6819,7 @@ impl RojoPair {
                             };
                             let name = name.trim_end_matches("/init");
                             let (folder, name) = name.rsplit_once('/').unwrap_or(("", name));
+                            let folder = folder.rsplit('/').next().unwrap_or_default();
                             let folder = rows.iter().rposition(|row| row.name == folder);
                             let beside = rows
                                 .iter()
@@ -6900,15 +6901,37 @@ impl RojoPair {
                             && !ids.is_empty()
                             && ids.iter().all(|own| *own != id)
                     };
-                    let rows = change.instances.iter().filter_map(|row| {
+                    let rows = change.instances.iter().map(|row| {
                         let name = row.path_segments.last().map_or("", String::as_str);
                         if is_other(name, &row.settings_id) {
-                            return None;
+                            return format!("leaves {name}, as its id is another");
                         }
                         let id = (change.service.clone(), row.settings_id.clone());
                         let was = input.plan.previous_class_names.get(&id);
                         let was = was.map_or(String::new(), |class| format!(" for a {class}"));
-                        Some(format!("{} {name}{was}", change.mode))
+                        let came_from = input.plan.previous_paths.get(&id);
+                        let came_from = came_from.and_then(|place| place.path_segments.last());
+                        let stood = studio.lock().unwrap();
+                        let is_there = |from: &String| {
+                            let mut names = stood.iter().map(|(name, ..)| {
+                                name.trim_end_matches("/init").rsplit('/').next()
+                            });
+                            names.any(|name| name == Some(from.as_str()))
+                        };
+                        let was =
+                            match came_from.filter(|from| *from != "Shared" && !is_there(from)) {
+                                Some(_) => format!("{was}, and Studio has none"),
+                                None => was,
+                            };
+                        let has_text = |it: &crate::editor::types::EditorSourceChange| {
+                            it.source.is_some() && it.path_segments == row.path_segments
+                        };
+                        let is_empty = row.class_name.ends_with("Script")
+                            && change.mode != "deleteInstances"
+                            && (input.plan).recreates(&change.service, &row.settings_id)
+                            && !changes.source_changes.iter().any(has_text);
+                        let text = if is_empty { " without its text" } else { "" };
+                        format!("{} {name}{was}{text}", change.mode)
                     });
                     seen.lock().unwrap().extend(rows);
                     let new = (change.instances.iter())
@@ -6925,6 +6948,8 @@ impl RojoPair {
                     }
                 }
                 *studio.lock().unwrap() = after;
+                let deletes = input.plan.instance_deletes.iter().cloned();
+                changes.instance_changes.extend(deletes);
                 let (generated, read) = input.written(&mut changes)?;
                 Ok(StagedPushResult {
                     read,
@@ -7503,6 +7528,147 @@ fn a_push_of_a_library_without_its_script_sends_a_folder() -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The files of a library can go in any order, with a push at each moment: the last one
+/// leaves nothing of it, and the next library comes as if none had been there.
+#[test]
+fn a_push_leaves_nothing_of_a_library_that_goes_file_by_file() -> Result<()> {
+    const PROJECT: &str = "default.project.json";
+    const CLASS: &str = "init.meta.json";
+    /// What Studio has of the files of `N`, where they make something.
+    fn made(files: &[&str]) -> Option<Vec<Held>> {
+        let has = |file: &str| files.contains(&file);
+        let of = |at: [&'static str; 4], init: bool, others: [bool; 2]| {
+            let own = if init && others != [false; 2] {
+                at[1]
+            } else {
+                at[0]
+            };
+            let own = (own, if init { "ModuleScript" } else { "Folder" }, None);
+            let others = [(at[2], others[0]), (at[3], others[1])];
+            let others = others.into_iter().filter(|(_, has)| *has);
+            let others = others.map(|(name, _)| (name, "ModuleScript", None));
+            [own].into_iter().chain(others).collect::<Vec<_>>()
+        };
+        let (init, data, script) = (
+            has("lib/init.luau"),
+            has("lib/Data.json"),
+            has("lib/In.luau"),
+        );
+        let of_lib = init || data || script;
+        let of_main = has("main.luau");
+        if has(PROJECT) {
+            return match (of_lib, of_main) {
+                (true, _) => Some(of(["N", "N/init", "N/Data", "N/In"], init, [data, script])),
+                (_, true) => Some(vec![("N", "ModuleScript", None)]),
+                _ => None,
+            };
+        }
+        let class = if has(CLASS) {
+            "Configuration"
+        } else {
+            "Folder"
+        };
+        let mut held = vec![("N", class, None)];
+        held.extend(has("Data.json").then_some(("N/Data", "ModuleScript", None)));
+        held.extend(has("In.luau").then_some(("N/In", "ModuleScript", None)));
+        if of_lib {
+            let names = ["N/lib", "N/lib/init", "N/lib/Data", "N/lib/In"];
+            held.extend(of(names, init, [data, script]));
+        }
+        held.extend(of_main.then_some(("N/main", "ModuleScript", None)));
+        Some(held)
+    }
+    let kinds: [&[&str]; 6] = [
+        &[CLASS, "Data.json"],
+        &[CLASS, "In.luau"],
+        &[PROJECT, "lib/init.luau"],
+        &[PROJECT, "lib/init.luau", "lib/Data.json"],
+        &[PROJECT, "lib/init.luau", "lib/In.luau"],
+        &[PROJECT, "main.luau"],
+    ];
+    let mut checks = Cases::default();
+    for shape in RojoPair::SHAPES {
+        for files in kinds {
+            for left in 1..(1 << files.len()) - 1 {
+                checks.add(move |_| {
+                    let pair = RojoPair::new(shape)?;
+                    fs::write(pair.file("A.luau"), "return 1")?;
+                    fs::write(pair.file("B.json"), "1")?;
+                    let own = [
+                        ("A", "ModuleScript", None),
+                        ("B", "ModuleScript", None),
+                        ("V", "StringValue", None),
+                    ];
+                    let with = |held: &[Held]| [&own[..], held].concat();
+                    let source = if files.contains(&"main.luau") {
+                        "main.luau"
+                    } else {
+                        "lib"
+                    };
+                    let project = format!(r#"{{"name":"N","tree":{{"$path":"{source}"}}}}"#);
+                    let write = || -> Result<()> {
+                        for file in files {
+                            let text = match *file {
+                                PROJECT => &project,
+                                CLASS => r#"{"className": "Configuration"}"#,
+                                "Data.json" | "lib/Data.json" => "1",
+                                _ => "return 1",
+                            };
+                            let file = pair.file("N").join(file);
+                            fs::create_dir_all(file.parent().unwrap())?;
+                            fs::write(file, text)?;
+                        }
+                        Ok(())
+                    };
+                    pair.push([&own[..2]; 2], false)?;
+                    pair.pull(&own, false)?;
+                    write()?;
+                    let whole = with(&made(files).unwrap());
+                    pair.push([&own, &whole], false)?;
+                    let stays = (files.iter().enumerate())
+                        .filter(|(at, _)| left & (1 << at) != 0)
+                        .map(|(_, file)| *file)
+                        .collect::<Vec<_>>();
+                    for file in files.iter().filter(|file| !stays.contains(file)) {
+                        fs::remove_file(pair.file("N").join(file))?;
+                    }
+                    let what = format!("{} {files:?} first to {stays:?}", shape.0);
+                    let (half, steps) = match made(&stays) {
+                        Some(half) => {
+                            let half = with(&half);
+                            let (sent, _) = pair.push([&whole, &half], false)?;
+                            (half, sent)
+                        }
+                        None => (whole.clone(), Vec::new()),
+                    };
+                    fs::remove_dir_all(pair.file("N"))?;
+                    let (sent, _) = pair.push([&half, &own], false)?;
+                    let top = sent
+                        .iter()
+                        .filter(|row| !row.starts_with("deleteInstances"));
+                    assert!(
+                        sent.contains(&"deleteInstances N".into()) && top.count() == 0,
+                        "{what}: {steps:?}, then {sent:?}"
+                    );
+                    write()?;
+                    let (sent, _) = pair.push([&own, &whole], false)?;
+                    let odd = sent.iter().filter(|row| {
+                        !row.starts_with("upsertInstances")
+                            || row.contains(" for a ")
+                            || row.contains("none")
+                    });
+                    assert!(
+                        sent.contains(&"upsertInstances N".into()) && odd.count() == 0,
+                        "{what}: {steps:?}, and again {sent:?}"
+                    );
+                    Ok(())
+                });
+            }
+        }
+    }
+    checks.run()
 }
 
 /// What a library holds besides scripts is in a store of its own, which goes with it: of

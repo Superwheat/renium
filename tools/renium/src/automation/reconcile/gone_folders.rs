@@ -3,6 +3,7 @@
 
 use super::merge::script_folder_in_project;
 use super::*;
+use crate::editor::document::change_class;
 use crate::snapshot::export::is_store_path;
 use crate::system::files::{normalized_child_stem_key, sanitized_name};
 
@@ -15,7 +16,8 @@ pub(super) struct WithGoneFolders {
 }
 
 /// The stores of `studio` with a row for a folder that held files in `before` and is
-/// gone from `files` whole. One that holds something else stays Studio's own.
+/// gone from `files` whole. One that holds something else stays Studio's own. A row that
+/// both others have of one that was no plain folder is left of its files and goes with them.
 pub(super) fn stores_with_gone_folders(
     before: &ProjectSnapshot,
     files: &ProjectSnapshot,
@@ -55,20 +57,9 @@ pub(super) fn stores_with_gone_folders(
         let known = [&before.entries, &files.entries].map(|side| side.get(path));
         let sides = known.map(|held| anyhow::Ok(Rows::of(settings_document(held)?)));
         let [last, own] = sides;
-        let (last, own) = (last?, own?);
-        let mut goes = BTreeMap::new();
-        for lost in below.iter().rev() {
-            let at = |rows: &Rows| rows.at(&folder, lost, &class_of);
-            let is_folder =
-                |row: &usize| rows.document.instances[*row].class_name == class_of(lost);
-            let is_known = at(&last).is_some() || at(&own).is_some();
-            if let Some(row) = at(&rows).filter(|row| !is_known && is_folder(row))
-                && rows.children[row].iter().all(|row| goes.contains_key(row))
-            {
-                goes.insert(row, *lost);
-            }
-        }
-        if goes.is_empty() {
+        let (mut last, mut own) = (last?, own?);
+        let (goes, left) = rows_of_lost([&last, &own, &rows], (&folder, &below), &class_of);
+        if goes.is_empty() && left.is_empty() {
             continue;
         }
         let studio = settings_document(Some(store))?;
@@ -83,8 +74,16 @@ pub(super) fn stores_with_gone_folders(
             });
             continue;
         }
-        let mut last = last;
-        let mut is_changed = false;
+        let mut is_changed = !left.is_empty();
+        for [was, _, row] in &left {
+            let class = &studio.instances[*row].class_name;
+            last.document.instances[*was].class_name.clone_from(class);
+        }
+        let left = left.into_iter().map(|[_, row, _]| row).collect::<Vec<_>>();
+        let files = (!left.is_empty()).then(|| {
+            crate::settings::instance::remove_instances_at_indices(&mut own.document, &left, true)
+        });
+        let files = files.transpose()?.map(|_| own.document);
         // A folder stands after the one it is in.
         let places = goes.into_iter().map(|(row, lost)| (lost, row));
         for (lost, row) in places.collect::<BTreeMap<_, _>>() {
@@ -101,11 +100,119 @@ pub(super) fn stores_with_gone_folders(
             found.push(WithGoneFolders {
                 path: path.clone(),
                 before: last.document,
-                files: None,
+                files,
             });
         }
     }
     Ok(found)
+}
+
+/// The folders that lost the file which gave them a class `before` and that stay in
+/// `files`, each with that class: it is a plain one now.
+pub(super) fn gone_classes(
+    before: &ProjectSnapshot,
+    files: &ProjectSnapshot,
+) -> BTreeMap<PathBuf, String> {
+    let gone = (before.entries.iter())
+        .filter(|(path, _)| config::names_its_folder(path) && !files.entries.contains_key(*path));
+    let lost = gone.filter_map(|(path, text)| {
+        let (SnapshotEntry::File(text), Some(folder)) = (text, path.parent()) else {
+            return None;
+        };
+        let mut left = files.entries.at_and_below(folder).peekable();
+        left.peek()?;
+        let names = |(path, _): (&PathBuf, _)| {
+            path.parent() == Some(folder) && config::names_its_folder(path)
+        };
+        let class = (!left.any(names)).then(|| config::class_in_sidecar(text))?;
+        Some((folder.to_path_buf(), class?))
+    });
+    lost.collect()
+}
+
+/// The `stores` with those of the folders of `classes` in them that are no plain ones
+/// yet as such, or the plain ones with their class where it comes `back`.
+pub(super) fn stores_with_classes<'a>(
+    stores: impl Iterator<Item = (&'a PathBuf, &'a SnapshotEntry)>,
+    classes: &BTreeMap<PathBuf, String>,
+    back: bool,
+) -> Result<Vec<(PathBuf, SettingsBytecode)>> {
+    let mut found = Vec::new();
+    if classes.is_empty() || crate::app::context::project_override().is_none() {
+        return Ok(found);
+    }
+    let class_now = |path: &Path| match classes.get(path) {
+        Some(class) if !back => class.clone(),
+        _ => "Folder".into(),
+    };
+    for (path, store) in stores.filter(|(path, _)| is_store_path(path)) {
+        let folder = script_folder_in_project(path)?;
+        let below = classes.range(folder.clone()..);
+        let below = below.take_while(|(lost, _)| lost.starts_with(&folder));
+        let below = below.collect::<Vec<_>>();
+        if below.is_empty() {
+            continue;
+        }
+        let mut rows = Rows::of(settings_document(Some(store))?);
+        let changed = below.into_iter().filter_map(|(lost, class)| {
+            let row = rows.at(&folder, lost, &class_now)?;
+            let is_class = rows.document.instances[row].class_name == class_now(lost);
+            let class = if back { class } else { "Folder" };
+            is_class.then_some((row, class))
+        });
+        let changed = changed.collect::<Vec<_>>();
+        for (row, class) in &changed {
+            change_class(&mut rows.document.instances[*row], class);
+        }
+        if !changed.is_empty() {
+            found.push((path.clone(), rows.document));
+        }
+    }
+    Ok(found)
+}
+
+/// Studio's rows of the folders `below` this one that neither the last sync nor the files
+/// have one of, and those of which both do, as `[last, own, rows]`, where the files gave
+/// them a class.
+fn rows_of_lost<'a>(
+    [last, own, rows]: [&Rows; 3],
+    (folder, below): (&Path, &[&'a PathBuf]),
+    class_of: &impl Fn(&Path) -> String,
+) -> (BTreeMap<usize, &'a PathBuf>, Vec<[usize; 3]>) {
+    let [were, are] = [last, own].map(Rows::by_id);
+    let mut goes = BTreeMap::new();
+    let mut left = Vec::<[usize; 3]>::new();
+    for lost in below.iter().rev() {
+        let at = |rows: &Rows| rows.at(folder, lost, class_of);
+        let is_folder = |row: &usize| rows.document.instances[*row].class_name == class_of(lost);
+        let Some(row) = at(rows).filter(is_folder) else {
+            continue;
+        };
+        let id = |row: usize| &*rows.document.instances[row].settings_id;
+        let is_gone = |row: &usize| {
+            let went = || were.contains_key(id(*row)) && !are.contains_key(id(*row));
+            goes.contains_key(row) || left.iter().any(|[.., left]| left == row) || went()
+        };
+        match (were.get(id(row)), are.get(id(row))) {
+            (Some(was), Some(now)) => {
+                let classes = [&own.document.instances[*now], &rows.document.instances[row]];
+                let mut own = own.children[*now].iter();
+                if classes.iter().any(|row| row.class_name != "Folder")
+                    && rows.children[row].iter().all(is_gone)
+                    && own.all(|row| left.iter().any(|[_, left, _]| left == row))
+                {
+                    left.push([*was, *now, row]);
+                }
+            }
+            _ if at(last).is_some() || at(own).is_some() => {}
+            _ => {
+                if rows.children[row].iter().all(|row| goes.contains_key(row)) {
+                    goes.insert(row, *lost);
+                }
+            }
+        }
+    }
+    (goes, left)
 }
 
 /// Has `given`, a service as the files make it, keep each instance of `held`, the same
@@ -299,6 +406,11 @@ impl Rows {
         }
         self.document.instances.push(instance);
         self.children.push(Vec::new());
+    }
+
+    fn by_id(&self) -> HashMap<&str, usize> {
+        let rows = self.document.instances.iter().enumerate();
+        rows.map(|(row, it)| (&*it.settings_id, row)).collect()
     }
 
     /// The row that stands for the folder at `path` in that of this store, `folder`:
