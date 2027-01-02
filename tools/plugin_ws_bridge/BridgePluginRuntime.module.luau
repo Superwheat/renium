@@ -699,6 +699,7 @@ function BridgePluginRuntime.start(context)
 		sight = whenNeeded("BridgeVisit").sight,
 		inside = whenNeeded("BridgeVisit").inside,
 		move = Config.moveQuietly,
+		unseen = Config.unseen,
 		pathOf = RuntimeApi.pathOf,
 		level = function()
 			local settings = renderQuality.handle({}).settings
