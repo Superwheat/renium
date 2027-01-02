@@ -1073,8 +1073,11 @@ fn a_first_push_finds_the_copies_of_a_large_service_made_ready() -> Result<()> {
         fingerprint: String::new(),
     };
     let _selection = bound_context::select_for_thread(&context);
+    let places_looked_up = || config::LOOKED_UP.with(|[places, _]| places.take());
+    places_looked_up();
     let services = services_to_make_ready(&context, files.iter())?;
     assert_eq!(services, ["ReplicatedStorage"]);
+    assert_eq!(places_looked_up(), 1, "once for all folders");
     make_ready_to_send(&context, &services[0])?;
     let copies = |folder: PathBuf| {
         let listing = crate::system::listing::Listing::anew(&folder);

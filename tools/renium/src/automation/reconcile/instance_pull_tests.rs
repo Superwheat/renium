@@ -640,14 +640,15 @@ fn siblings_told_by_their_values_alone_have_an_order() {
 #[test]
 fn a_removal_beside_siblings_of_other_names_in_another_order_is_left_alone() {
     let is_left = |of_one_name: bool| {
-        let mut files = namesakes(4, |at| json!({"Transparency": at as f64 / 8.0}));
+        let mut files = namesakes(6, |at| json!({"Transparency": at as f64 / 8.0}));
         if !of_one_name {
-            for (at, row) in files.instances.iter_mut().enumerate().skip(1) {
+            // The two behind them stand as they did.
+            for (at, row) in files.instances.iter_mut().enumerate().take(5).skip(1) {
                 row.name = format!("Part{at}");
             }
         }
         let mut studio = files.clone();
-        studio.instances.pop();
+        studio.instances.remove(4);
         studio.instances.swap(1, 2);
         let store = PathBuf::from("instances/Workspace.renium");
         let file = |place: &SettingsBytecode| SnapshotEntry::file(encoded(place));

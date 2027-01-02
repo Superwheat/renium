@@ -4929,14 +4929,19 @@ pub(crate) fn values_unlike(left: &[u8], right: &[u8]) -> Result<Option<UnlikeVa
 
 type UnlikeRow = (usize, DecodedRowValues, DecodedRowValues);
 
+/// The rows to read of two stores of one tree to tell what they hold otherwise.
+fn rows_apart(left: &BlockStore<'_>, right: &BlockStore<'_>) -> Result<Vec<usize>> {
+    let apart = bulk_diff::rows_unlike((left, right), &[])?;
+    Ok(apart.into_keys().map(|(row, _)| row).collect())
+}
+
 /// The rows that `values_unlike` names, as each of the files has them.
 pub(crate) fn rows_unlike(left: &[u8], right: &[u8]) -> Result<Option<Vec<UnlikeRow>>> {
     let (left, right) = (BlockStore::open(left)?, BlockStore::open(right)?);
     if !left.holds_structure_of(&right) {
         return Ok(None);
     }
-    let apart = bulk_diff::rows_unlike((&left, &right), &[])?;
-    let rows = apart.into_keys().map(|(row, _)| row).collect::<Vec<_>>();
+    let rows = rows_apart(&left, &right)?;
     let (left, right) = rayon::join(|| left.rows(&rows), || right.rows(&rows));
     let unlike = (left?.into_iter().zip(right?))
         .filter(|((_, left), (_, right))| {
@@ -6289,6 +6294,32 @@ mod fast_path_regression_tests {
             let whole = encode_settings_bytecode_payload(&document)?;
             assert!(structure_content(&document)? == whole, "{count} rows");
         }
+        Ok(())
+    }
+
+    /// A block has thousands of rows, and a push of one part is not to read them.
+    #[test]
+    fn only_the_changed_rows_of_a_block_are_read() -> Result<()> {
+        let part = |row: usize| {
+            let value = Map::from_iter([("Transparency".into(), json!(row as f64 / 4096.0))]);
+            let parent = (row > 0).then_some(0);
+            doc_instance(
+                &format!("p{row}"),
+                "Part",
+                &format!("P{row}"),
+                parent,
+                value,
+            )
+        };
+        let mut document = SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: (0..BLOCK_ROWS).map(part).collect(),
+        };
+        let before = encode_settings_bytecode(&document)?;
+        (document.instances[70].properties).insert("Transparency".into(), json!(0.5));
+        let after = encode_settings_bytecode(&document)?;
+        let (before, after) = (BlockStore::open(&before)?, BlockStore::open(&after)?);
+        assert_eq!(rows_apart(&before, &after)?, [70]);
         Ok(())
     }
 

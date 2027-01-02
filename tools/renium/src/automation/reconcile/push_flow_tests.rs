@@ -5161,6 +5161,34 @@ fn a_saved_place_keeps_the_files_that_describe_its_instances() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_record_that_says_nothing_new_is_not_written_again() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let context = &fixture.context;
+    let identity = PairIdentity {
+        experience: "experience".into(),
+        project: "project".into(),
+        fingerprint: String::new(),
+        game_id: None,
+        place_id: None,
+        local_file: None,
+    };
+    let mut record = day_sim::no_record(&identity);
+    write_record(context, "pair", &record)?;
+    let path = record_path(context, "pair");
+    let long_ago = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    fs::File::options()
+        .write(true)
+        .open(&path)?
+        .set_modified(long_ago)?;
+    write_record(context, "pair", &record)?;
+    assert_eq!(fs::metadata(&path)?.modified()?, long_ago);
+    record.last_runtime_id = Some("next".into());
+    write_record(context, "pair", &record)?;
+    assert_ne!(fs::metadata(&path)?.modified()?, long_ago);
+    Ok(())
+}
+
 /// At a commit from before Renium a start sends the scripts Git changed and
 /// writes no store: not the ids that a push gives one, and not with its folder.
 #[test]
@@ -5237,6 +5265,9 @@ fn a_start_before_renium_leaves_every_store_unwritten() -> Result<()> {
         MUTATION.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move |_, input| {
                 assert!(input.kept_stores.contains(&written));
+                // Nor one that no side has yet, where a script gets its row.
+                let new = Path::new("instances/ServerStorage.renium");
+                assert!(input.kept_stores.contains(new));
                 assert_eq!(input.plan.changed_paths, [sent]);
                 Ok(StagedPushResult {
                     read: HashSet::new(),
