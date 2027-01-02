@@ -550,7 +550,8 @@ fn the_windows_of_one_studio_are_listed_without_what_they_share() {
 
 #[test]
 fn a_start_that_finds_a_test_says_that_nothing_was_started() {
-    let found = already_running_result(json!({ "ok": true, "running": true }), "no-window");
+    let status = json!({ "ok": true, "running": true, "launchNonce": "n" });
+    let found = already_running_result(status, "no-window");
     assert_eq!(
         (&found["alreadyRunning"], &found["running"]),
         (&json!(true), &json!(true))
@@ -602,4 +603,45 @@ fn a_film_plays_the_effect_it_shows_and_says_what_is_wrong_with_it() {
     );
     let gone = view("gone", json!({})).play(&bridge).unwrap_err();
     assert!(told(&gone).contains("The view is gone"), "{gone:#}");
+}
+
+#[test]
+fn a_slow_stop_says_what_it_waited_for() {
+    let ago = |seconds| SystemTime::now() - Duration::from_secs(seconds);
+    let waits = [
+        "Save: BindToClose".to_owned(),
+        "Log: BindToClose".to_owned(),
+    ];
+    assert_eq!(
+        stop_waited_for(&waits, true, ago(4)).unwrap(),
+        "Save: BindToClose; Log: BindToClose"
+    );
+    assert_eq!(
+        stop_waited_for(&[], false, ago(4)).unwrap(),
+        "the test was still starting; Studio took 4 s to end it"
+    );
+    assert_eq!(stop_waited_for(&[], true, ago(4)), None);
+    assert_eq!(
+        stop_waited_for(&[], true, ago(12)).unwrap(),
+        "Studio took 12 s to end the test"
+    );
+}
+
+#[test]
+fn a_player_the_server_keeps_is_told_with_why_it_was_not_kicked() {
+    let (bridge, _windows) = running_test(|_, _, params| {
+        if params["listPlayers"] == true {
+            return json!({ "ok": true, "action": "players", "players": ["Ann"] });
+        }
+        if params["kickPlayer"] == "Ann" {
+            return json!({ "ok": true, "action": "kick", "kicked": false, "kickError": "Kick is locked" });
+        }
+        json!({ "ok": true, "action": "leave" })
+    });
+    let kept = told(&leave_test_result(&bridge, 1, 1.0).unwrap_err());
+    assert!(
+        kept.contains("Ann was kicked and is still in the server's Players after 10 s")
+            && kept.ends_with("(Kick failed: Kick is locked)"),
+        "{kept}"
+    );
 }
