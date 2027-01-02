@@ -415,6 +415,8 @@ fn note_session(open: &mut Open, args: &[String], text: &str) -> Started {
         let device = answer["device"]["device"]["name"].as_str();
         take(&["--device"], device.map(str::to_owned));
         take(&["--net"], answer["net"].as_str().map(str::to_owned));
+        let times = answer["slower"].as_f64();
+        take(&["--pf"], times.map(|times| format!("{times}x")));
         let running = answer["alreadyRunning"] == true;
         started.joined = running || separate && option_value(args, &["--saves"]) != "fresh";
         let session = || Session {

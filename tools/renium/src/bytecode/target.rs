@@ -1190,7 +1190,15 @@ impl Declared {
         Self::of(store, service, path).or_else(|| {
             let loaded = config::try_load_project(None, store.parent()).ok()??;
             let stage = config::stage_project_cached(&loaded, &[]).ok()?;
-            let source = stage.source_of(&whole_path(store, service, path))?;
+            let path = whole_path(store, service, path);
+            let mut adapters = loaded.project.adapters.iter();
+            let source = stage.source_of(&path).or_else(|| {
+                let made = adapters.find(|made| {
+                    let below = path.strip_prefix(&made.target.segments().join("."));
+                    below.is_some_and(|below| below.is_empty() || below.starts_with('.'))
+                });
+                Some(made?.source.as_path())
+            })?;
             let source = source.strip_prefix(&loaded.root).unwrap_or(source);
             Some(Self {
                 node: source.to_string_lossy().replace('\\', "/"),

@@ -89,6 +89,32 @@ fn a_pulled_reference_into_another_service_builds_in_a_mapped_project() {
 }
 
 #[test]
+fn a_batch_finds_the_target_of_an_id_in_whichever_store_has_it() {
+    let fx = super::outside_reference_fixture("batch-id");
+    let point = |id: &str| {
+        let value = json!({ "_type": "Ref", "settingsId": id });
+        let op = json!([{ "op": "set", "path": "Workspace.Target", "props": { "Value": value } }]);
+        run_batch(&fx, &op.to_string())
+    };
+    point("config").unwrap();
+    assert_eq!(
+        stored_reference(&fx, "Workspace", "Target"),
+        outside_reference(
+            &["ReplicatedStorage", "Shared", "Config"],
+            &[1, 1, 1],
+            "config"
+        )
+    );
+    let twice = point("editor:2").unwrap_err();
+    assert!(
+        twice.contains("editor:2 exists in ServerScriptService, Workspace"),
+        "{twice}"
+    );
+    let nowhere = point("nobody").unwrap_err();
+    assert!(nowhere.contains("was not found: nobody"), "{nowhere}");
+}
+
+#[test]
 fn a_batch_resolves_references_against_what_it_leaves() {
     let fx = Fixture::new("batch-forward");
     let result = run_batch(

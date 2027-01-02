@@ -66,7 +66,6 @@ use crate::project::package_links::{
 };
 use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::rbx::encode::rbx_model_property_descriptor;
-use crate::roblox::schema::{PropertySchemaMap, load_rbx_dom_property_schema};
 use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 use crate::settings::bytecode::property_edit::decode_for_property_edit;
 use crate::settings::bytecode::{SettingsBytecode, is_reference_object, settings_reference_index};
@@ -1731,6 +1730,41 @@ pub(super) mod transaction_recovery_tests {
         let mut tx = transaction(&bridge);
         assert!(tx.rollback_response(json!({"ok":true}), None).is_err());
         assert!(!tx.active && tx.auto_desynced_package_targets.len() == 1);
+    }
+
+    #[test]
+    fn a_push_says_what_studio_did_not_take_back() {
+        let recovery = json!({
+            "unreplayedEdits": 2, "unresolvedNativeRoots": 1, "detachedRoots": 3,
+            "pendingCleanup": 0, "state": "waiting", "retirementReason": "the plugin reloads",
+        });
+        for (state, said) in [
+            (
+                json!({ "state": "abandoned", "recovery": recovery }),
+                "unresolved edits: 2, native roots: 1, detached roots: 3, pending cleanup: 0; recovery: \"waiting\"; the plugin reloads",
+            ),
+            (
+                json!({ "state": "abandoned" }),
+                "unresolved counts unavailable",
+            ),
+            (
+                json!({ "state": "nativeOutcomeUnknown", "nativeOperation": { "importId": "i7" } }),
+                "Restart Studio to clear this operation",
+            ),
+        ] {
+            type Ends = fn(&mut EditorTransaction<'_>, Value) -> Option<anyhow::Error>;
+            let ends: [Ends; 2] = [
+                |tx, state| tx.commit_response(state).err(),
+                |tx, state| tx.rollback_response(state, None).err(),
+            ];
+            for ended in ends {
+                let bridge = fixture();
+                let mut tx = transaction(&bridge);
+                let error = ended(&mut tx, state.clone()).unwrap();
+                assert!(format!("{error:#}").contains(said), "{error:#}");
+                assert!(!tx.active && tx.auto_desynced_package_targets.len() == 1);
+            }
+        }
     }
 }
 
@@ -7095,12 +7129,7 @@ fn push_with_reader_platform(
     } else {
         build_native_import(&args, &changes, bridge, selection)?
     };
-    keep_beside_import(
-        &mut changes,
-        binary_import.as_mut(),
-        (&args.project.project_root, &stores_root),
-        &missing,
-    )?;
+    keep_beside_import(&mut changes, binary_import.as_mut(), &stores_root, &missing)?;
     defer_imported_native_root_rows(&mut changes, binary_import.as_ref());
     dependent_rows_last(&mut changes.property_changes);
     if global_log_enabled(5) {
@@ -9742,7 +9771,7 @@ fn append_editor_reference_repairs_from(
             if let Some(value) = after_instance.properties.get(name) {
                 properties.insert(
                     name.clone(),
-                    normalize_editor_bridge_value(value, None, after_paths, &after_settings_ids),
+                    normalize_editor_bridge_value(value, after_paths, &after_settings_ids),
                 );
             } else {
                 reset_properties.push(name.clone());
@@ -9755,7 +9784,7 @@ fn append_editor_reference_repairs_from(
             if let Some(value) = after_instance.attributes.get(name) {
                 attributes.insert(
                     name.clone(),
-                    normalize_editor_bridge_value(value, None, after_paths, &after_settings_ids),
+                    normalize_editor_bridge_value(value, after_paths, &after_settings_ids),
                 );
             } else {
                 deleted_attributes.push(name.clone());
@@ -9885,7 +9914,7 @@ fn finish_editor_change_collection(
     documents: &HashMap<String, Option<Arc<SettingsBytecode>>>,
     services: EditorChangedServices,
     property_filter: &EditorPropertyFilter,
-    (project_root, src_root): (&Path, &Path),
+    src_root: &Path,
     (link_enforcement, args): (&LinkEnforcement, &PushEditorChangesArgs),
 ) -> Result<EditorChangeSet> {
     let phase_started = Instant::now();
@@ -9946,11 +9975,6 @@ fn finish_editor_change_collection(
     let target_services = services.target_upsert;
     let settings_services = sorted_services(services.settings);
     let phase_started = Instant::now();
-    let property_schema_by_class = if settings_services.is_empty() {
-        PropertySchemaMap::new()
-    } else {
-        load_rbx_dom_property_schema(project_root)?.unwrap_or_default()
-    };
     let mut changed_services = target_services.iter().cloned().collect::<BTreeSet<_>>();
     changed_services.extend(settings_services.iter().cloned());
     if changed_services.is_empty() {
@@ -9987,7 +10011,6 @@ fn finish_editor_change_collection(
                     } else {
                         EditorPropertyScope::All
                     },
-                    property_schema_by_class: &property_schema_by_class,
                     database,
                     outside_references: Some(&outside_references),
                     created: created.map(|ids| CreatedRows { ids, alone: false }),
@@ -10185,13 +10208,13 @@ fn supplemental_documents(
 pub(crate) fn keep_beside_import(
     changes: &mut EditorChangeSet,
     mut import: Option<&mut EditorBinaryImport>,
-    (project_root, stores_root): (&Path, &Path),
+    stores_root: &Path,
     missing: &HashSet<(Vec<String>, Vec<usize>)>,
 ) -> Result<()> {
     read_created(changes, import.as_deref_mut(), stores_root)?;
     let supplemental = supplemental_documents(changes, import.as_deref_mut(), stores_root)?;
     changes.native_property_documents.extend(supplemental);
-    materialize_native_property_changes(changes, import.as_deref(), project_root, stores_root)?;
+    materialize_native_property_changes(changes, import.as_deref(), stores_root)?;
     if let Some(import) = import.as_deref_mut() {
         changes.places.name_import(import);
     }
@@ -10314,7 +10337,6 @@ pub(crate) fn tell_of_created(
                 upsert_instances: true,
                 properties: false,
                 property_scope: EditorPropertyScope::All,
-                property_schema_by_class: &PropertySchemaMap::new(),
                 database,
                 outside_references: None,
                 created: None,
@@ -10351,7 +10373,6 @@ pub(crate) fn tell_of_created(
 fn materialize_native_property_changes(
     changes: &mut EditorChangeSet,
     import: Option<&EditorBinaryImport>,
-    project_root: &Path,
     src_root: &Path,
 ) -> Result<()> {
     let filter = std::mem::take(&mut changes.created.filter);
@@ -10359,7 +10380,6 @@ fn materialize_native_property_changes(
         return Ok(());
     }
     let started = Instant::now();
-    let schema = load_rbx_dom_property_schema(project_root)?.unwrap_or_default();
     let database = rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
     let whole = EditorPropertyFilter::default();
     let outside_references = outside_reference_paths(src_root, None);
@@ -10382,7 +10402,6 @@ fn materialize_native_property_changes(
                 upsert_instances: false,
                 properties: true,
                 property_scope: EditorPropertyScope::Imported(import),
-                property_schema_by_class: &schema,
                 database,
                 outside_references: Some(&outside_references),
                 created,
@@ -11664,7 +11683,7 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
         &documents,
         changed_services,
         &property_filter,
-        (project_root, src_root),
+        src_root,
         (link_enforcement, args),
     )?;
     if !args.previous_class_names.is_empty() {

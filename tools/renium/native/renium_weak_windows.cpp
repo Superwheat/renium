@@ -241,7 +241,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI ReniumWeak(void* input) {
     const bool valid = parameters.size == sizeof(Parameters) && parameters.ask < static_cast<std::uint32_t>(Ask::Count)
         && parameters.port <= 65535 && parameters.value >= 0;
     if (!valid) parameters.status = 2;
-    else if (parameters.ask != static_cast<std::uint32_t>(Ask::Slow) && !Install()) parameters.status = 3;
+    else if ((parameters.ask != static_cast<std::uint32_t>(Ask::Slow) || parameters.port) && !Install()) parameters.status = 3;
     else {
         Do(static_cast<Ask>(parameters.ask), static_cast<std::uint16_t>(parameters.port), parameters.value, parameters.answer);
         parameters.status = 1;

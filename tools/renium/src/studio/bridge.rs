@@ -208,7 +208,6 @@ pub(crate) fn is_editor_method(method: &str) -> bool {
             "getStudioChangeState"
                 | "verifyPushProof"
                 | "requestProtectedWriteReview"
-                | "configurePropertyCandidates"
                 | "setExportOptions"
                 | "recordSyncCompletion"
         )
@@ -1847,6 +1846,24 @@ impl BridgeServer {
             (snapshot.bridge_info.runtime_id == runtime_id)
                 .then(|| normalize_bridge_role(Self::bridge_role_key_base(&snapshot.role_key)))
         })
+    }
+
+    /// Runs `then` once a runtime has been gone for some seconds.
+    pub(crate) fn when_gone(&self, runtime_id: String, then: impl FnOnce() + Send + 'static) {
+        let (channels, alive) = (self.channels.clone(), Arc::clone(&self.alive));
+        thread::spawn(move || {
+            let mut gone = 0;
+            while gone < 3 && alive.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_secs(1));
+                let is_there = channels.iter().any(|channel| {
+                    let known = channel.snapshots.lock_recover();
+                    let mut known = known.values();
+                    known.any(|snapshot| snapshot.bridge_info.runtime_id == runtime_id)
+                });
+                gone = if is_there { 0 } else { gone + 1 };
+            }
+            then();
+        });
     }
 
     /// The launch of the Play that a runtime belongs to.

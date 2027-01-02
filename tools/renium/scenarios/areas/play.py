@@ -1947,6 +1947,11 @@ def graphics_quality_show_set_restore(ctx: Context):
         ctx.expect((maxed.pointer("/settings/edit"), maxed.pointer("/settings/play")) == (21, 21), f"gfx max: {maxed.json}")
         auto = ctx.rbx("gfx", "auto", timeout=60)
         ctx.expect((auto.pointer("/settings/edit"), auto.pointer("/settings/play")) == (0, 0), f"gfx auto: {auto.json}")
+        # Without a window Studio has no bar of devices, whose end makes the level automatic for good.
+        kept = HEADLESS and "without a window" in str(auto.get("note"))
+        time.sleep(3)
+        later = ctx.rbx("gfx", timeout=60)
+        ctx.expect(later.pointer("/settings/edit") == 0 and (kept or later.pointer("/settings/play") == 0), f"automatic also some time after gfx auto: {later.json}, which said {auto.json}")
         ctx.expect_in("needs at least one", ctx.rbx("gfx", "set", ok=False, timeout=60).error, "gfx set alone")
         high = ctx.rbx("gfx", "set", "--edit", "22", ok=False, timeout=60)
         ctx.expect(high.code == 1 and "1 to 21" in high.error, f"gfx set --edit 22: {high.code} {high.error[:300]}")
@@ -2332,6 +2337,25 @@ def collision_fidelity_allowlist(ctx: Context):
         _clean(ctx)
 
 
+def an_approval_holds_for_its_instance_only(ctx: Context):
+    """PLAY-191: what was approved for one instance is refused for another that took its name meanwhile, for one
+    instance as for several at once."""
+    ctx.open_studio()
+    _clean(ctx)
+    again = "for _, n in {'A', 'B'} do local old = workspace:FindFirstChild(n) if old then old:Destroy() end local new = Instance.new('Folder') new.Name = n new.Parent = workspace end return true"
+    try:
+        for more in ([], ["Workspace.B"]):
+            ctx.rbx("l", "--edit", again, timeout=60)
+            asked = ctx.rbx("access", "read", "Workspace.A", "Name", *more, ok=None, timeout=60)
+            if _mac_without_locator(asked):
+                return
+            ctx.expect(asked.get("status") == "approval-required", f"a read asks first: {asked.json}")
+            ctx.rbx("l", "--edit", again, timeout=60)
+            ctx.expect_in("Property target changed since approval; request access again", ctx.rbx("access", "approve", str(asked.get("requestId")), ok=False, timeout=60).error, f"another A, read with {more}")
+    finally:
+        ctx.rbx("l", "--edit", "for _, n in {'A', 'B'} do local old = workspace:FindFirstChild(n) if old then old:Destroy() end end return true", ok=None, timeout=60)
+
+
 def approval_expiry_and_revocation(ctx: Context):
     """PLAY-131: an approval request expires after 300 s; a mode change revokes pending requests; a
     protected call needs approval before it runs."""
@@ -2438,6 +2462,7 @@ SCENARIOS = [
     Scenario("PLAY-128", "access approvals", "small", access_approvals),
     Scenario("PLAY-129", "access modes and refusals", "small", access_modes_and_refusals),
     Scenario("PLAY-130", "CollisionFidelity allowlist", "small", collision_fidelity_allowlist),
+    Scenario("PLAY-191", "an approval holds for its instance only", "small", an_approval_holds_for_its_instance_only),
     Scenario("PLAY-131", "approval expiry and revocation", "small", approval_expiry_and_revocation, long=True),
     Scenario("PLAY-132", "play gates follow the request's client", "small", play_gates_follow_the_requests_client),
     Scenario("PLAY-133", "walk and jump a course", "small", walk_a_course),
