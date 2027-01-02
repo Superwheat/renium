@@ -783,7 +783,7 @@ class RowGate:
             time.sleep(2)
 
     def enter_category(self, category: str):
-        """A category gate (`exclusive="input"`): rows of the category run one
+        """A category gate (`exclusive="hands"`): rows of the category run one
         at a time, beside ordinary rows, and count as readers for the
         globally exclusive ones."""
         self.category = open(SESSION_ROOT / f".row-gate-cat-{category}.lock", "a+")

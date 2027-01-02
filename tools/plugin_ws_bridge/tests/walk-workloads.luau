@@ -117,9 +117,11 @@ end
 local Workspace = new("Workspace", nil, { Gravity = 196.2 })
 local camera = { CameraType = Enum.CameraType.Custom }
 Workspace.CurrentCamera = camera
+local joined = {}
 Workspace.DescendantAdded = {
-	Connect = function()
-		return { Disconnect = function() end }
+	Connect = function(_, call)
+		joined[call] = true
+		return { Disconnect = function() joined[call] = nil end }
 	end,
 }
 
@@ -514,6 +516,14 @@ local walker = load("BridgeWalk").create({
 	pathOf = function(instance)
 		return instance:GetFullName()
 	end,
+	-- All that is at a path, or why nothing is.
+	all = function(path)
+		local found = {}
+		for _, child in Workspace:GetChildren() do
+			if child.Name == path then table.insert(found, child) end
+		end
+		return if #found > 0 then found else nil, if #found > 0 then nil else `no {path}`
+	end,
 })
 local function go(targets, options)
 	local params = { targets = targets, near = 0, tp = false, timeout = 300, speedMultiplier = 1 }
@@ -846,6 +856,23 @@ local past = go({ "Bench" })
 arrives(past, 1, "around somebody in the open")
 assert(past.stoodStill == nil, "nobody waits for somebody in the open")
 
+-- Who joins while the character walks is gone around like all the others.
+garden(5)
+local late, aside = nil, 0
+world.onFrame = function()
+	aside = math.max(aside, math.abs(character.feet.X))
+	if late == nil and character.feet.Z < -2 then
+		late = somebody("Late", Vector3.new(0, 0, -11))
+		for call in joined do
+			for _, one in late.model:GetDescendants() do call(one) end
+		end
+	end
+end
+past = go({ "Bench" })
+arrives(past, 1, "around somebody who has just joined")
+assert(late and aside > 2 and character.jumps == 0 and past.stoodStill == nil, `{aside} studs aside, {character.jumps} jumps`)
+assert(next(joined) == nil, "nobody listens for people after the walk")
+
 garden(5)
 local guard = somebody("Guard", Vector3.new(0, 0, -20))
 local over = go({ "Bench" }, { bounces = 25 })
@@ -1005,3 +1032,20 @@ assert(string.find(stretch.planned[2], "Workspace.Far1 to Workspace.Far2: a jump
 Workspace:FindFirstChild("Spawn"):Destroy()
 local alone = walker.planCourse({ targets = { "Pad1" }, near = 0, speedMultiplier = 1 })
 says(alone, "There is no SpawnLocation to start from; name the part before Workspace.Pad1 too", "nowhere to start")
+
+-- Where the server has what a player cannot see yet: a model with its parts,
+-- every one of a name, and why there is none.
+new("Folder", Workspace, { Name = "Notes" })
+part(Workspace, "Twin", Vector3.new(1, 2, 3), Vector3.one)
+part(Workspace, "Twin", Vector3.new(4, 5, 6), Vector3.one)
+local where = walker.whereIs({ paths = { "Garage", "Twin", "Notes", "Nothing" } })
+local function told(path)
+	local spots = {}
+	for _, spot in where.places[path] or {} do table.insert(spots, table.concat(spot, " ")) end
+	return table.concat(spots, ", ")
+end
+assert(where.ok and told("Garage") == "0 7 16 2" and told("Twin") == "1 2 3 1, 4 5 6 1", `{told("Garage")}; {told("Twin")}`)
+assert(where.places.Notes == nil and where.places.Nothing == nil and where.lacks.Nothing == "no Nothing", "what is nowhere")
+where = walker.whereIs({ paths = { "Nothing" } })
+assert(where.places == nil and where.lacks.Nothing == "no Nothing", "none of them is there")
+assert(walker.whereIs({ paths = { "Twin" } }).lacks == nil, "none is missing")

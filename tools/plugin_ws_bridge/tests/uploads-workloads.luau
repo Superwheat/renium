@@ -128,5 +128,8 @@ do
 	assert(uploads.append({ transactionId = "1", index = 2, rows = rows }, "lease").ok)
 	pass(200)
 	assert(#delayed == 0 and config.editorTransactionUploads.cancelLease("lease") == 0, "and the other one too once nothing comes")
+	open("half")
+	config.editorTransactionUploads.cleanup()
+	assert(not uploads.cancel({ transactionId = "half" }, "lease").found, "nothing of it outlasts the connection")
 end
 print("Uploads: put together in their order, refused where broken and gone once nobody goes on")
