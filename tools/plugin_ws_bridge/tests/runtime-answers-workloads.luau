@@ -570,3 +570,61 @@ do
 	load(true)
 	equal(structure, nil, "nothing is watched in a test")
 end
+
+-- Requests the plugin answers for the program it is in: what a transaction
+-- takes back is no edit of anybody, a network setting goes to where it was
+-- meant, and a wait lasts as long as asked.
+do
+	local said, waited = {}, nil
+	local config = { bridgeMethodHandlers = {}, studioChanges = {
+		beginSuppress = function() table.insert(said, "quiet") end, endSuppress = function() table.insert(said, "loud") end,
+	} }
+	local expected = { own = true }
+	local edit, player = true, nil
+	local env = {
+		Config = config, transactionExpectations = expected, BridgePluginRuntime = {}, task = { defer = function(call) call() end, wait = function(seconds) waited = seconds end },
+		editorSync = { rollbackTransaction = function(params) table.insert(said, `back {params.transactionId}`) return { ok = true } end, namesakes = function(parents) return `namesakes of {parents}` end },
+		RunService = { IsEdit = function() return edit end, IsClient = function() return not edit end }, renderQuality = { expect = function() table.insert(said, "quality") end },
+		pace = { keepReal = function() table.insert(said, "real") return function() table.insert(said, "own again") end end },
+		requireChildModule = function() return { watch = function() return function() return "rows", 3 end end } end, os = os,
+		game = { GetService = function() return { LocalPlayer = player } end }, networkSimulation = { handle = function(params) return { took = params.action } end },
+	}
+	local function load(role)
+		config.bridgeRole, config.bridgeRuntimeId, edit = role, `id of {role}`, role == "edit"
+		player = if role == "play-client" then {} else nil
+		luau.load(slice("function BridgePluginRuntime.withSuppression(", "-- Runs an edit of Renium's own")
+			.. slice("\tConfig.bridgeMethodHandlers.rollbackEditorTransaction = ", "\tConfig.bridgeMethodHandlers.getEditorTransactionState = ")
+			.. slice("\tConfig.bridgeMethodHandlers.getEditorNamesakes = ", "\t-- A capture leaves out")
+			.. slice("\tlocal endRealTime = nil", "\tConfig.bridgeMethodHandlers.renderQuality = ")
+			.. slice("\tConfig.bridgeMethodHandlers.passTime = ", "\tConfig.bridgeMethodHandlers.captureViewportProbe = "), { environment = env })()
+		return config.bridgeMethodHandlers
+	end
+	local function heard()
+		local text = table.concat(said, ", ")
+		table.clear(said)
+		return text
+	end
+	local handlers = load("edit")
+	assert(handlers.rollbackEditorTransaction({ transactionId = "own" }).ok and heard() == "back own", "one that is watched tells for itself")
+	assert(handlers.rollbackEditorTransaction({ transactionId = "other" }).ok)
+	equal(heard(), "quiet, back other, loud", "what is taken back is no edit")
+	env.editorSync.rollbackTransaction = function() error("gone", 0) end
+	local ok, problem = pcall(handlers.rollbackEditorTransaction, { transactionId = "other" })
+	equal(`{ok} {problem} {heard()}`, "false gone quiet, loud", "also where that fails")
+	equal(handlers.getEditorNamesakes({ parents = "Shop" }).namesakes, "namesakes of Shop", "what has the same name")
+	handlers.passTime({ seconds = 4 })
+	equal(waited, 4, "a wait")
+	local set = handlers.networkSimulation({ action = "set", realTime = true })
+	equal(`{set.took} {set.scope} {set.runtimeId} {heard()}`, "set studio-settings id of edit quality, real", "for all of Studio")
+	handlers.networkSimulation({ action = "show", realTime = false })
+	equal(heard(), "own again", "and back")
+	assert(not pcall(handlers.networkSimulation, { action = "set", client = true }), "meant for a player")
+	assert(not pcall(handlers.networkSimulation, { action = "watch" }), "nothing arrives in Edit")
+	edit = false
+	assert(not pcall(handlers.networkSimulation, { action = "set" }) and handlers.networkSimulation({ action = "show" }).took == "show", "in Play only for a player")
+	handlers = load("play-client")
+	local got = handlers.networkSimulation({ action = "watch", client = true })
+	equal(`{got.rows} {got.age} {handlers.networkSimulation({ action = "set", client = true }).scope}`, "rows 3 client-process", "for a player")
+	player = nil
+	assert(not pcall(handlers.networkSimulation, { action = "set", client = true }), "who has left")
+end
