@@ -49,7 +49,7 @@ function place(settings: Record<string, unknown> = {}) {
   const [remote, project, friend] = ["remote.git", "project", "friend"].map(name => path.join(at, name));
   fs.mkdirSync(at);
   git(at, "init", "--quiet", "--bare", "--initial-branch=main", remote);
-  git(at, "clone", "--quiet", remote, project);
+  git(at, "clone", "--quiet", "-c", "core.autocrlf=false", remote, project);
   own(project);
   git(project, "checkout", "--quiet", "-B", "main");
   write(project, "renium.project.jsonc", "{}");
@@ -57,7 +57,7 @@ function place(settings: Record<string, unknown> = {}) {
   git(project, "add", "-A");
   git(project, "commit", "--quiet", "-m", "Start");
   git(project, "push", "--quiet", "-u", "origin", "main");
-  git(at, "clone", "--quiet", remote, friend);
+  git(at, "clone", "--quiet", "-c", "core.autocrlf=false", remote, friend);
   own(friend);
   const told: string[] = [];
   const pushed: string[][] = [];
@@ -75,7 +75,7 @@ function place(settings: Record<string, unknown> = {}) {
     getConfig: () => config, enqueue: async (_name: string, task: () => Promise<void>) => task(),
     experienceChanging: () => false, experienceGeneration: () => generation,
     servicesForProjectSourcePath: () => ["ServerScriptService"], isProjectSourcePath: (file: string) => file.includes("src"),
-    pushEditorPathsNow: async (paths: string[]) => { pushed.push(paths.map(one => path.relative(project, one).split(path.sep).join("/"))); return true; },
+    pushEditorPathsNow: async (paths: string[]) => { pushed.push(paths.map(one => path.relative(config.projectRoot, one).split(path.sep).join("/"))); return true; },
     noteProgrammaticEditorWrite: async (request: { fileWrites?: string }) => { told.push(`files ${request.fileWrites}`); },
     pullFromStudio: async () => { told.push("pull from Studio"); write(project, DOOR, "print('Studio')\n"); },
   });
@@ -105,6 +105,20 @@ test("Commit & Push sends what changed in the project, and nothing else, after i
   assert.equal(git(remote, "show", "--name-only", "--format=", "main"), DOOR);
   assert.match(asked.at(-1) ?? "", /^Pushed \w+ to origin\/main\.$/);
   await assert.rejects(controller.gitCommitAndPush(), /Untracked files are excluded unless renium.gitSync.includeUntracked/);
+});
+
+test("A project opened through a link to a folder above its repository is the one Git knows", async () => {
+  const { controller, project, remote, config, pushed, friendPushes } = place({ confirmBeforePush: false });
+  const link = path.join(folder, "link");
+  fs.symlinkSync(path.dirname(project), link, "junction");
+  config.projectRoot = path.join(link, "project");
+  write(project, DOOR, "print(2)\n");
+  answers = ["Through the link"];
+  await controller.gitCommitAndPush();
+  assert.equal(git(remote, "show", "--name-only", "--format=", "main"), DOOR);
+  friendPushes("src/ServerScriptService/Theirs.luau", "return 1\n");
+  await controller.gitPull();
+  assert.deepEqual(pushed, [["src/ServerScriptService/Theirs.luau"]]);
 });
 
 test("New files go along where the setting says so, and Studio's state where it was asked for", async () => {
