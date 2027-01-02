@@ -1031,6 +1031,130 @@ mod tests {
         assert!(why.contains("Coins/5 was not put in place"), "{why}");
     }
 
+    fn stand_alone(pid: u32) -> Session {
+        Session {
+            pid,
+            process: None,
+            place: ("Trade".into(), Some(5)),
+            port: 1,
+            token: "own".into(),
+            copy: Stores::default(),
+            activity: Mutex::default(),
+        }
+    }
+
+    #[test]
+    fn what_the_copy_does_not_have_is_read_from_the_real_stores() {
+        use crate::studio::automation::play_state_tests::answering;
+        use crate::studio::bridge::routing_tests::{edit_info, fixture};
+        let (bridge, pid) = (fixture(), u32::MAX - 10);
+        let answers = |_: &str, params: &Value| {
+            let code = params["code"].as_str().unwrap_or_default();
+            let has = |text: &str| code.contains(text);
+            let coins = json!({
+                "body": "{\"Coins\":3}", "version": "v1", "created": 1000, "updated": 2000,
+                "users": "[7]", "attributes": "",
+            });
+            let said = if has("GetUserIds") && has("\"Coins\", \"global\", \"a/7\"") {
+                json!(coins.to_string())
+            } else if has("string.format") && has("\"Top\"") {
+                json!("41")
+            } else if has("JSONEncode(value)") && has("GetOrderedDataStore(NAME)") {
+                return match has("\"renium") {
+                    true => json!({ "ok": false, "error": "OrderedDataStore does not exist" }),
+                    false => json!({ "ok": false, "error": "no name" }),
+                };
+            } else if has("\"broken\"") {
+                return json!({ "ok": false, "error": "Studio is busy" });
+            } else {
+                json!("")
+            };
+            json!({ "ok": true, "results": [said] })
+        };
+        let _studio = answering(pid, &bridge, edit_info("edit", 1), answers);
+        let session = stand_alone(pid);
+        let real = StudioReal {
+            bridge: &bridge,
+            session: &session,
+        };
+        let object = |store: &str, key: &str| {
+            let key = ObjectKey {
+                universe: "5".into(),
+                store: store.into(),
+                key: key.into(),
+            };
+            real.object(&key, READ_WAIT)
+        };
+        let coins = object("Coins", "global/a/7").unwrap();
+        let [version] = coins.versions.as_slice() else {
+            panic!("one version");
+        };
+        assert_eq!((coins.created, version.time), (1000, 2000));
+        assert_eq!((version.id.as_str(), version.users.as_str()), ("v1", "[7]"));
+        assert_eq!(version.body.as_deref(), Some(&b"{\"Coins\":3}"[..]));
+        assert!(object("Coins", "global/b").unwrap().versions.is_empty());
+        let why = format!("{:#}", object("broken", "global/b").err().unwrap());
+        assert!(
+            why.starts_with("the real value of broken/global/b cannot be read")
+                && why.contains("Studio is busy"),
+            "{why}"
+        );
+        let number = |store: &str| {
+            real.number(&NumberKey {
+                universe: "5".into(),
+                scope: "global".into(),
+                store: store.into(),
+                key: "7".into(),
+            })
+        };
+        assert_eq!(number("Top").unwrap(), json!(41));
+        assert_eq!(number("Other").unwrap(), Value::Null);
+        assert_eq!(real.get("https://a/b").unwrap(), Value::Null);
+        assert!(session.activity.lock_recover().reads.is_empty());
+    }
+
+    #[test]
+    fn the_keys_a_test_used_are_told_while_it_has_its_copy() {
+        use crate::studio::bridge::routing_tests::{connect_from, edit_info, fixture};
+        let (bridge, pid) = (fixture(), u32::MAX - 12);
+        let _studio = connect_from(pid, &bridge, 0, edit_info("edit", 1));
+        assert_eq!(used_keys(&bridge), None);
+        let session = session(pid, ("Trade".into(), Some(5)), 1, false).unwrap();
+        session.activity.lock_recover().watched = true;
+        let object = "gamepersistence.roblox.com/v2/persistence/5/datastores/objects/object";
+        let write = Request {
+            method: "POST".into(),
+            target: format!("{object}?datastore=Coins&objectKey=global/7"),
+            body: b"3".to_vec(),
+            ..Request::default()
+        };
+        session.copy.answer(&write, None).unwrap();
+        let used: Value = serde_json::from_str(&used_keys(&bridge).unwrap()).unwrap();
+        assert_eq!(used, json!([["Coins", "global", "7", false]]));
+        session.activity.lock_recover().watched = false;
+        assert_eq!(used_keys(&bridge), None, "the test and its copy are over");
+    }
+
+    #[test]
+    fn a_test_process_whose_saves_stay_real_ends_the_start() {
+        let session = Arc::new(stand_alone(u32::MAX - 11));
+        let hold = Hold(Some(Arc::clone(&session)));
+        session.activity.lock_recover().holds = 1;
+        assert_eq!(session.cover("no number").status, 500);
+        let refused = session.activity.lock_recover().refused.clone();
+        assert!(
+            (refused.first().unwrap()).starts_with("a test process was not started: "),
+            "{refused:?}"
+        );
+        let why = hold.confirm().unwrap_err().to_string();
+        assert!(
+            why.starts_with("A test process was not started, because its saves could not"),
+            "{why}"
+        );
+        drop(hold);
+        assert_eq!(session.activity.lock_recover().holds, 0);
+    }
+
     #[test]
     fn a_game_without_real_topics_hears_its_own_messages() -> Result<()> {
         let stream = TcpStream::connect(("127.0.0.1", server_port()?))?;

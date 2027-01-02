@@ -41,21 +41,27 @@ impl<'a> Watched<'a> {
     }
 
     pub(super) fn after(self) -> Result<Value> {
-        let mut last = self.read("")?;
-        for reads in 1.. {
-            let now = self.read(READ_PAUSE)?;
-            let limit = match (now == last, now == self.before) {
-                (true, false) => 0,
-                (true, true) => UNCHANGED,
-                _ => CHANGING,
-            };
-            last = now;
-            if reads >= limit {
-                break;
-            }
-        }
-        Ok(json!({"before": self.before, "after": last}))
+        let after = at_rest(&self.before, |pause| self.read(pause))?;
+        Ok(json!({"before": self.before, "after": after}))
     }
+}
+
+/// The value `read` gives once it has changed and come to rest.
+fn at_rest(before: &Value, mut read: impl FnMut(&str) -> Result<Value>) -> Result<Value> {
+    let mut last = read("")?;
+    for reads in 1.. {
+        let now = read(READ_PAUSE)?;
+        let limit = match (now == last, now == *before) {
+            (true, false) => 0,
+            (true, true) => UNCHANGED,
+            _ => CHANGING,
+        };
+        last = now;
+        if reads >= limit {
+            break;
+        }
+    }
+    Ok(last)
 }
 
 /// `server: 500 -> 400`, and of a table the fields that changed.
@@ -103,5 +109,32 @@ fn changed(name: &str, before: &Value, after: &Value, changes: &mut Vec<String>)
             let space = if name.is_empty() { "" } else { " " };
             changes.push(format!("{name}{space}{before} -> {after}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_value_is_read_until_it_changed_and_rests() {
+        let after = |values: fn(usize) -> usize| {
+            let mut reads = 0;
+            let value = at_rest(&json!(5), |_| {
+                reads += 1;
+                Ok(json!(values(reads)))
+            });
+            (value.unwrap(), reads)
+        };
+        assert_eq!(after(|_| 4), (json!(4), 2));
+        assert_eq!(
+            after(|read| 9 - read.min(5)),
+            (json!(4), 6),
+            "it counts down"
+        );
+        assert_eq!(after(|_| 5), (json!(5), UNCHANGED + 1), "it stays");
+        assert_eq!(after(|read| if read < 5 { 5 } else { 3 }), (json!(3), 6));
+        assert_eq!(after(|read| read + 9).1, CHANGING + 1, "it never rests");
+        assert!(at_rest(&json!(5), |_| bail!("the test ended")).is_err());
     }
 }
