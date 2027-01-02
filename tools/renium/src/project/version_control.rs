@@ -1563,15 +1563,10 @@ fn prepare_settings_merge(
         .collect::<HashSet<_>>();
     let mut id_seed = fresh_id_start(all_ids.len());
     let mut theirs_id_remap = HashMap::new();
-    let added = (base.instances.is_empty())
-        .then(|| store_service(&theirs))
-        .flatten()
-        .filter(|service| store_service(&ours) == Some(service));
+    let is_added = base.instances.is_empty() && store_service(&theirs).is_some();
     for (theirs_index, instance) in theirs.instances.iter().enumerate() {
         let id = &instance.settings_id;
-        if let Some(service) = added
-            && let Some(twin) = built_in_twin(service, &ours, &theirs, theirs_index)
-        {
+        if is_added && let Some(twin) = built_in_twin(&ours, &theirs, theirs_index) {
             theirs_id_remap.insert(id.clone(), twin.to_string());
         } else if let Some(ours_index) = ours_ids.get(id.as_str()).copied()
             && !aligned_additions.contains(id)
@@ -1601,10 +1596,9 @@ fn prepare_settings_merge(
     }
 }
 
-/// The id ours has for `service`, or for an instance Roblox makes in it, that
+/// The id ours has for the service, or for an instance Roblox makes in it, that
 /// both sides added a store for.
 fn built_in_twin<'a>(
-    service: &str,
     ours: &'a SettingsBytecode,
     theirs: &SettingsBytecode,
     index: usize,
@@ -1614,7 +1608,8 @@ fn built_in_twin<'a>(
         .parent_index
         .map(|parent| &theirs.instances[parent]);
     let built_in = below.is_none_or(|parent| {
-        parent.parent_index.is_none() && is_engine_managed_container(service, &instance.class_name)
+        parent.parent_index.is_none()
+            && is_engine_managed_container(&parent.class_name, &instance.class_name)
     });
     if !built_in {
         return None;

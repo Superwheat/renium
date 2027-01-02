@@ -51,10 +51,10 @@ fn marked(mark: usize) -> Event {
 /// A Mac tells of a file up to a few tenths of a second after it was saved, in
 /// the order in which files were, and of some at once out of order where the watch
 /// began anew. So a mark is a file in this folder, and another one as soon as the
-/// system told of that.
+/// system told of that. Before the folder is watched, nothing would tell of it.
 #[cfg(target_os = "macos")]
 #[derive(Debug)]
-struct MarkFolder(PathBuf);
+struct MarkFolder(PathBuf, AtomicBool);
 
 #[cfg(target_os = "macos")]
 impl MarkFolder {
@@ -65,7 +65,8 @@ impl MarkFolder {
         let count = COUNT.fetch_add(1, Ordering::Relaxed);
         let temp = std::env::temp_dir();
         let temp = canonical_path(&temp).unwrap_or(temp);
-        Self(temp.join(format!("renium-marks-{}-{count}", std::process::id())))
+        let folder = temp.join(format!("renium-marks-{}-{count}", std::process::id()));
+        Self(folder, AtomicBool::new(false))
     }
 
     fn is_there(&self) -> bool {
@@ -73,7 +74,9 @@ impl MarkFolder {
     }
 
     fn write(&self, mark: usize) -> bool {
-        self.is_there() && std::fs::write(self.0.join(mark.to_string()), "1").is_ok()
+        self.1.load(Ordering::Acquire)
+            && self.is_there()
+            && std::fs::write(self.0.join(mark.to_string()), "1").is_ok()
     }
 
     /// Whether `event` is of this folder, whose mark goes on to the queue once.
@@ -408,7 +411,11 @@ impl FileWatcher {
         self.watch(changes)?;
         self.roots = roots;
         #[cfg(target_os = "macos")]
-        self.marks.tell_again();
+        {
+            let watched = self.roots.contains_key(&self.marks.0);
+            self.marks.1.store(watched, Ordering::Release);
+            self.marks.tell_again();
+        }
         Ok(())
     }
 
@@ -502,6 +509,20 @@ mod tests {
         }
         let other = watch_error(notify::Error::generic("no such disk")).to_string();
         assert!(!other.contains("sysctl"), "{other}");
+    }
+
+    #[test]
+    fn only_what_is_not_there_has_a_watch_begin_again() {
+        let of = |kind: std::io::ErrorKind| ErrorKind::Io(kind.into());
+        for (kind, gone) in [
+            (ErrorKind::PathNotFound, true),
+            (of(std::io::ErrorKind::NotFound), true),
+            (of(std::io::ErrorKind::PermissionDenied), false),
+            (ErrorKind::MaxFilesWatch, false),
+        ] {
+            let error = notify::Error::new(kind);
+            assert_eq!(is_gone(&error), gone, "{error:?}");
+        }
     }
 
     /// A pull that just ended still removes the copy it staged.

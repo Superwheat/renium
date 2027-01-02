@@ -492,6 +492,13 @@ fn paths_stand_in_the_order_of_path() {
     });
     assert_eq!(unlike, None);
 
+    let [twice, once, other] = ["a//b", "a/b", "a/c"].map(Path::new);
+    assert!(Place::of(twice) == Place::of(once) && Place::of(once) < Place::of(other));
+    let [once, other] = [once, other].map(|path| Key(path.into()));
+    assert!(once < other);
+    let one = PathMap::from([(PathBuf::from("a"), 1)]);
+    assert_eq!(format!("{one:?}"), r#"{"a": 1}"#);
+
     let map = PathMap::from(["a/b", "a", "a.b"].map(|path| (PathBuf::from(path), path)));
     assert_eq!(
         map.values().copied().collect::<Vec<_>>(),

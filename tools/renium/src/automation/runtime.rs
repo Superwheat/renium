@@ -7505,6 +7505,29 @@ mod tests {
         drop(push);
     }
 
+    /// Beside Live Sync a command whose edit goes to Studio in several requests
+    /// has a merge take all of it: the first request alone would have Live Sync
+    /// send the rest.
+    #[test]
+    fn an_edit_in_parts_beside_live_sync_goes_by_a_merge() {
+        use crate::studio::bridge::routing_tests::fixture;
+        let root = reopen_project("edit-in-parts", None);
+        let (bridge, state) = (fixture(), automation::State::default());
+        let context = bind_as_command(&state, &bridge, &root, op::PUSH, &json!({}));
+        let sent = |later: Value| {
+            let edit = json!({ "entry": "none", "later": later, "taken_in": [] });
+            let asked = json!({ "code": "return 1", "edit": true, "sentEdit": edit });
+            let (operation, state) = (op::LUAU, &state);
+            automation_dispatch_managed(operation, &context, &asked, state, &bridge, 0.0, false)
+        };
+        let store = json!(["instances/ServerStorage.renium"]);
+        assert!(sent(store.clone()).is_err());
+        state.live_sync().fixture_writing(context.id, &root, None);
+        let merged = sent(store).unwrap_or_else(|failure| panic!("{}", failure.0.m));
+        assert_eq!(merged["results"][0][TAKEN_BY_A_MERGE], true);
+        assert!(sent(json!([])).is_err());
+    }
+
     #[test]
     fn a_place_without_a_file_is_told_what_makes_one() {
         let told = no_place_file(0);

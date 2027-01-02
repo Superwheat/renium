@@ -568,7 +568,9 @@ mod tests {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowRect, SWP_NOSIZE};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, GetWindowRect, SWP_NOSIZE, SetForegroundWindow,
+    };
 
     /// The outline of a shield, where it is over this window.
     fn outline_over(window: HWND) -> Option<HWND> {
@@ -588,6 +590,68 @@ mod tests {
                 return Some(outline);
             }
         }
+    }
+
+    #[test]
+    fn a_shield_keeps_the_users_own_input_from_the_game_in_front() {
+        let Some(studio) = window(&wide("STATIC"), "played") else {
+            return;
+        };
+        let on_screen = SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER;
+        unsafe { SetWindowPos(studio, null_mut(), 10, 10, 0, 0, on_screen) };
+        let mut in_front = unsafe { GetForegroundWindow() };
+        if in_front.is_null() {
+            unsafe { SetForegroundWindow(studio) };
+            in_front = unsafe { GetForegroundWindow() };
+        }
+        assert!(!in_front.is_null());
+        let key = |code: i32, key: u16, flags| {
+            let typed = KBDLLHOOKSTRUCT {
+                vkCode: key.into(),
+                flags,
+                ..unsafe { std::mem::zeroed() }
+            };
+            unsafe { keyboard_hook(code, 0, &raw const typed as LPARAM) == 1 }
+        };
+        let mouse = |code: i32, message: u32, x: i32, flags| {
+            let moved = MSLLHOOKSTRUCT {
+                pt: POINT { x, y: 20 },
+                flags,
+                ..unsafe { std::mem::zeroed() }
+            };
+            unsafe { mouse_hook(code, message as WPARAM, &raw const moved as LPARAM) == 1 }
+        };
+        let w = b'W'.into();
+        assert!(!key(0, w, 0) && !mouse(0, WM_LBUTTONDOWN, 20, 0));
+        let viewport = studio as isize;
+        let shield = Shield::raise(viewport, in_front as isize, viewport).unwrap();
+        assert!(shield.is_up() && shield.is_in_front());
+        assert!(Shield::raise(viewport, in_front as isize, 1).is_none());
+        assert!(key(0, w, 0));
+        for (code, pressed, flags) in [
+            (-1, w, 0),
+            (0, w, LLKHF_INJECTED),
+            (0, VK_LWIN, 0),
+            (0, VK_MENU, 0),
+            (0, VK_TAB, LLKHF_ALTDOWN),
+        ] {
+            assert!(!key(code, pressed, flags), "{code} {pressed} {flags}");
+        }
+        assert!(key(0, VK_TAB, 0));
+        let is_seen = unsafe { IsWindowVisible(in_front) != 0 && IsIconic(in_front) == 0 };
+        assert_eq!(
+            shield.rect().map(|rect| (rect.left, rect.top)),
+            is_seen.then_some((10, 10))
+        );
+        assert_eq!(mouse(0, WM_LBUTTONDOWN, 20, 0), is_seen);
+        assert_eq!(mouse(0, WM_MOUSEWHEEL, 20, 0), is_seen);
+        assert!(!mouse(0, WM_LBUTTONDOWN, 2000, 0));
+        assert!(!mouse(0, WM_MOUSEMOVE, 20, 0));
+        assert!(!mouse(0, WM_LBUTTONDOWN, 20, LLMHF_INJECTED));
+        assert!(!mouse(-1, WM_LBUTTONDOWN, 20, 0));
+        shield.lower();
+        assert!(!shield.is_up());
+        unsafe { DestroyWindow(studio) };
     }
 
     #[test]

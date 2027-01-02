@@ -117,6 +117,23 @@ def touch_drag_and_gamepad(ctx: Context):
         _stop(ctx)
 
 
+def gamepad_of_a_forgotten_test(ctx: Context):
+    """SESS-101: a gamepad that Studio still has from a test whose background process ended plays in the next test."""
+    ctx.open_studio()
+    ctx.luau(PAD)
+    press = ("inp", "-p", "1", "key", "ButtonX")
+    try:
+        for after in ("the first test", "a test nobody remembers"):
+            ctx.rbx("play", "-s", timeout=300)
+            ctx.rbx(*press, timeout=90)
+            seen = ctx.rbx("lc", SEEN, "1", timeout=60).get("results")[0]
+            ctx.expect(seen.get("Key") == "ButtonX", f"{after}: {seen}")
+            ctx.rbx("dm", "stop", ok=None, timeout=60)
+            _stop(ctx)
+    finally:
+        _stop(ctx)
+
+
 BUTTONS = (
     "local c = Instance.new('LocalScript') c.Name = 'Buttons' c.Source = [[local me = game.Players.LocalPlayer "
     "local function count(kind) return function(i) if i.UserInputType.Name:find('Gamepad') then "
@@ -392,6 +409,7 @@ SCENARIOS = [
     Scenario("SESS-003", "fixture around a session", "small", fixture_around_a_session),
     Scenario("SESS-004", "lag of a whole test", "small", lag_of_a_whole_test, exclusive=True),
     Scenario("SESS-005", "touch, drag and gamepad", "small", touch_drag_and_gamepad, exclusive=True),
+    Scenario("SESS-101", "gamepad of a forgotten test", "small", gamepad_of_a_forgotten_test, exclusive=True),
     Scenario("SESS-601", "a gamepad holds, lets go and comes back", "small", a_gamepad_holds_lets_go_and_comes_back),
     Scenario("SESS-602", "a minimized Studio on Linux is seen", "small", a_minimized_studio_is_seen_on_linux, platforms=("posix",), exclusive=True),
     Scenario("SESS-603", "a film as Studio's window grows", "small", a_film_goes_on_as_the_window_grows, exclusive=True),

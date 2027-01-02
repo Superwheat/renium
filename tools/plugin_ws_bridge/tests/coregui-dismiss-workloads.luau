@@ -1040,6 +1040,16 @@ do
 	local header = gui("Frame", daily, "Header", 340, 40, 600, 60)
 	local exit = gui("ImageButton", header, "Exit", 900, 45, 40, 40)
 	assert(api.getGuiInventory({ limit = 1 }).screen == nil, "a listing says it only when asked")
+	local camera, sized = services.Workspace.CurrentCamera, services.Workspace.CurrentCamera.ViewportSize
+	assert(api.getGuiInventory({ limit = 1 }).withoutSize == nil)
+	camera.ViewportSize = Vector2.new(1, 1)
+	assert(api.getGuiInventory({ limit = 1 }).withoutSize, "what a screen of 1x1 lists is not what a player sees")
+	for _, action in { { type = "click", path = "Main.HUD.Shop" }, { type = "move", x = 50, y = 320 } } do
+		local refused = send({ { type = "wait", ms = 0 }, action })
+		assert(not refused.ok and refused.withoutSize, `a {action.type} on a screen of 1x1 reaches nothing`)
+	end
+	assert(send({ { type = "wait", ms = 0 } }).ok, "what needs no screen goes on")
+	camera.ViewportSize = sized
 	hud.Visible = false
 	local open = "Main.DailyRewards is open; inp click Main.DailyRewards.Header.Exit closes it"
 	assert(screen() == `{open}; Main.HUD is hidden`, screen())

@@ -875,7 +875,16 @@ pub(crate) fn slice(bytes: &[u8], offset: usize, size: usize) -> Result<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::super::samples::{Addressed, Sample};
+    use super::{read_i32, read_u32};
     use iced_x86::code_asm::*;
+
+    #[test]
+    fn a_number_is_read_with_its_sign_and_not_past_the_end() {
+        let bytes = [7, 0xfe, 0xff, 0xff, 0xff, 0];
+        assert_eq!(read_i32(&bytes, 1).unwrap(), -2);
+        assert_eq!(read_u32(&bytes, 1).unwrap(), 0xffff_fffe);
+        assert!(read_i32(&bytes, 3).is_err() && read_i32(&bytes, usize::MAX).is_err());
+    }
 
     #[test]
     fn a_table_says_what_it_belongs_to_and_code_split_off_stays_with_its_function() {

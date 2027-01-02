@@ -583,11 +583,15 @@ fn the_roblox_link_of_a_linked_copy_comes_off_and_nothing_else() {
             .map(|instance| instance.settings_id.clone())
             .collect::<Vec<_>>()
     };
+    crate::daemon::TEST_DAEMON.set(Some(
+        |_, _| json!({ "daemonRefuses": crate::studio::diagnosis::NOT_OPEN }),
+    ));
     assert_eq!(unlink("Shared.Util").err(), refusal);
     assert_eq!(links(), ["editor:8", "editor:9"]);
     unlink("Shared").ok();
     assert_eq!(links(), ["editor:9"]);
     assert_eq!(unlink("Shared").err(), refusal);
+    crate::daemon::TEST_DAEMON.set(None);
 }
 
 /// An edit that cannot be made says why, and leaves every file as it was.

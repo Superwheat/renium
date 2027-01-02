@@ -240,4 +240,105 @@ mod tests {
         assert_eq!(opener("exit 0"), (true, true));
         assert_eq!(opener("exit 3"), (false, true));
     }
+
+    /// A script somebody opens in Studio opens in the program the system has
+    /// for its file, unless an editor follows the session. Studio hears which
+    /// one opened and why another did not.
+    #[cfg(unix)]
+    #[test]
+    fn a_script_opened_in_studio_opens_in_the_program_for_its_file() {
+        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
+        use std::os::unix::fs::PermissionsExt;
+        use tungstenite::{Message, WebSocket, protocol::Role};
+
+        let name = "automation::live::scripts::tests::a_script_opened_in_studio_opens_in_the_program_for_its_file";
+        let bin = crate::tests::support::program_dir("openers");
+        let path = std::env::var("PATH").unwrap();
+        let path = format!("{}:{path}", bin.display());
+        if !crate::tests::support::runs_alone_with(name, &[("PATH", &path)]) {
+            return;
+        }
+        let path = std::env::var("PATH").unwrap();
+        let bin = PathBuf::from(path.split(':').next().unwrap());
+        for opener in ["xdg-open", "open"] {
+            let text = "#!/bin/sh\necho \"$1\" >> \"$(dirname \"$0\")/opened\"\n";
+            fs::write(bin.join(opener), text).unwrap();
+            let runs = fs::Permissions::from_mode(0o755);
+            fs::set_permissions(bin.join(opener), runs).unwrap();
+        }
+        let root = crate::tests::support::project_dir("open-scripts");
+        let file = root.join("src/ServerStorage/Main.luau");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "return 1").unwrap();
+        let mut context = crate::tests::support::bound_to(&root);
+        context.runtime_id = Some("one".into());
+        let bridge = Arc::new(fixture());
+        let stream = connect(&bridge, 0, edit_info("one", 5));
+        let (told, asked) = mpsc::channel();
+        thread::spawn(move || {
+            let mut wanted = vec![("1", "Main"), ("2", "Lost")];
+            let mut socket = WebSocket::from_raw_socket(stream, Role::Client, None);
+            while let Ok(message) = socket.read() {
+                let Message::Text(text) = message else {
+                    continue;
+                };
+                let request: Value = serde_json::from_str(&text).unwrap();
+                let action = |id: &str, name: &str| {
+                    json!({
+                        "id": id, "type": "revealScript", "pathOrdinals": [1, 1],
+                        "pathSegments": ["ServerStorage", name],
+                    })
+                };
+                let actions = wanted.iter().map(|(id, name)| action(id, name));
+                let actions = actions.collect::<Vec<_>>();
+                if !request["params"]["ackEditorActions"].is_null() {
+                    wanted.clear();
+                }
+                let result = json!({ "ok": true, "editorActions": actions });
+                let answer = json!({ "id": request["id"], "ok": true, "result": result });
+                told.send(request["params"].clone()).unwrap();
+                if (socket.send(Message::Text(answer.to_string().into()))).is_err() {
+                    return;
+                }
+            }
+        });
+        let mode = PairMode::Reconcile;
+        let control = Arc::new(Control::new(root.clone(), true, false, mode, false));
+        let state = json!({ "editorActionCount": 2 });
+        control.note_editor();
+        open_wanted(&context, &bridge, &control, &state);
+        assert!(!control.opens_scripts.load(Ordering::Acquire));
+        *control.editor_looked.lock_recover() = None;
+        open_wanted(
+            &context,
+            &bridge,
+            &control,
+            &json!({ "editorActionCount": 0 }),
+        );
+        assert!(!control.opens_scripts.load(Ordering::Acquire));
+
+        open_wanted(&context, &bridge, &control, &state);
+        let wait = Duration::from_secs(20);
+        assert_eq!(
+            asked.recv_timeout(wait).unwrap()["ackEditorActions"],
+            Value::Null
+        );
+        let answer = asked.recv_timeout(wait).unwrap();
+        assert_eq!(answer["ackEditorActions"], json!(["1"]));
+        let [failed] = &answer["failedEditorActions"].as_array().unwrap()[..] else {
+            panic!("{answer}");
+        };
+        assert_eq!(failed["id"], "2");
+        assert!(
+            failed["error"]
+                .as_str()
+                .unwrap()
+                .contains("No file of the project")
+        );
+        let opened = fs::read_to_string(bin.join("opened")).unwrap();
+        assert_eq!(opened.lines().collect::<Vec<_>>(), [file.to_str().unwrap()]);
+        while control.opens_scripts.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+    }
 }

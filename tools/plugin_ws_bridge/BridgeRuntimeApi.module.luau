@@ -55,6 +55,7 @@ local CORE_GUI_DISMISS_LABELS = {
 -- How many clickable paths a refused click names.
 local CLICKABLE_PATH_LIMIT = 12
 local MENU_CLOSE_LABELS = { "x", "\u{D7}", "\u{2715}", "\u{2716}", "\u{274C}", "exit" }
+local ON_SCREEN_ACTIONS = { "click", "right-click", "button", "move", "drag", "scroll", "touch", "touch-move", "look", "press", "focus" }
 local BUTTON_WORDS = { "button", "btn", "image", "text", "icon" }
 -- The part of the screen from which on an element counts as covering it.
 local COVER_SHARE = 0.9
@@ -2643,12 +2644,20 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			scope
 	end
 
+	-- A window that was minimized before it ever had a size gives the game a
+	-- screen of 1x1, on which nothing stands where a player would see it.
+	local function withoutSize(): boolean
+		local camera = game:GetService("Workspace").CurrentCamera
+		return camera ~= nil and (camera.ViewportSize.X <= 1 or camera.ViewportSize.Y <= 1)
+	end
+
 	function api.getGuiInventory(params)
 		local result, _, scope = guiInventory(params)
 		if scope and params.look then
 			local ok, looks = pcall(runtimeContext.lookAt, scope)
 			result.looksWrong = if ok and #looks.lines > 0 then looks.lines else nil
 		end
+		result.withoutSize = withoutSize() or nil
 		return result
 	end
 
@@ -3692,6 +3701,13 @@ updateMouse()
 		local actions = params.actions
 		if type(actions) ~= "table" or #actions < 1 or #actions > 1024 then
 			return { ok = false, error = "Virtual input requires 1 through 1024 actions" }
+		end
+		if withoutSize() then
+			for _, action in actions do
+				if table.find(ON_SCREEN_ACTIONS, action.type) then
+					return { ok = false, withoutSize = true, error = "The window of this player has no size yet, so nothing was sent" }
+				end
+			end
 		end
 		if sharedVirtualInput == nil then
 			sharedVirtualInput = UserInputService:CreateVirtualInput()

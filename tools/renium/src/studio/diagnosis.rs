@@ -2355,6 +2355,8 @@ mod tests {
             ..PermissionPrompts::default()
         };
         assert!(prompts.wait());
+        let shown = super::studio_permission_prompts();
+        assert_eq!(super::a_question_waits(), shown.wait());
     }
 
     #[test]

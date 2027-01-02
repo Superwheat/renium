@@ -351,6 +351,78 @@ fn layout(path: &Path) -> Result<RenderThrottleLayout> {
 mod tests {
     use super::*;
 
+    #[repr(C)]
+    struct FakeState {
+        vtable: *mut *mut c_void,
+        pad: [u8; 0x60],
+        frame_counter: i32,
+        throttle_count: i32,
+    }
+
+    unsafe extern "system" fn fake_should_skip(
+        _self: *mut c_void,
+        _a2: *mut c_void,
+        _a3: *mut c_void,
+        _a4: *mut c_void,
+    ) -> bool {
+        false
+    }
+
+    #[test]
+    fn the_helper_of_another_renium_hands_over_before_this_one_works() -> Result<()> {
+        use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+        let other = "renium-fps-0000000000000003.dll";
+        let file = crate::tests::support::temp_dir("fps-other-helper").join(other);
+        fs::write(&file, HELPER)?;
+        anyhow::ensure!(!unsafe { LoadLibraryW(wide(file.as_os_str()).as_ptr()) }.is_null());
+        let pid = std::process::id();
+        let loaded = modules(pid)?;
+        let other = loaded.iter().find(|module| module.name == other);
+        let process = ProcessMemory::open(pid)?;
+        process.verified.set(true);
+        let entry = remote_export_address(&process, other.context("not loaded")?, "ReniumFpsStep")?;
+
+        let mut vtable = Box::new([fake_should_skip as *const () as usize; 2]);
+        let [_, skips] = *vtable;
+        let slot = &raw mut vtable[1];
+        let owner = || -> Result<Option<String>> {
+            let value = unsafe { slot.read_volatile() };
+            Ok(helper_owning_slot(&modules(pid)?, value).map(|module| module.name.clone()))
+        };
+        let mut controller = FpsController {
+            pid,
+            process,
+            active_entry: entry,
+            active_is_current: false,
+            owns_unlock: false,
+            pending_thread: None,
+            studio_base: 0,
+            layout: RenderThrottleLayout {
+                push_rva: 0,
+                pop_rva: 0,
+                vtable_slot_rva: slot as usize,
+                should_skip_rva: skips,
+                frame_counter_offset: std::mem::offset_of!(FakeState, frame_counter) as u32,
+                throttle_count_offset: std::mem::offset_of!(FakeState, throttle_count) as u32,
+                reset_counter_value: 3,
+                image_stamp: [0; 3],
+            },
+        };
+        assert!(controller.run_step_on(entry, Action::Unlock)?.unlocked);
+        assert_eq!(owner()?.as_deref(), Some("renium-fps-0000000000000003.dll"));
+        assert!(controller.step(Action::Status)?.unlocked);
+        assert!(
+            !controller.active_is_current,
+            "a question changed the helper"
+        );
+        assert!(controller.step(Action::Unlock)?.unlocked);
+        assert_eq!(owner()?, Some(current_helper_name()));
+        assert!(controller.active_is_current && controller.owns_unlock);
+        assert!(!controller.step(Action::Default)?.unlocked);
+        assert_eq!(unsafe { slot.read_volatile() }, skips);
+        Ok(())
+    }
+
     #[test]
     fn native_fps_helper_regression_passes() {
         assert!(
@@ -399,21 +471,6 @@ mod tests {
             let new_step = remote_export_address(&memory, new_entry_mod, "ReniumFpsStep")?;
             assert_ne!(old_step, new_step);
 
-            #[repr(C)]
-            struct FakeState {
-                vtable: *mut *mut c_void,
-                pad: [u8; 0x60],
-                frame_counter: i32,
-                throttle_count: i32,
-            }
-            unsafe extern "system" fn fake_should_skip(
-                _self: *mut c_void,
-                _a2: *mut c_void,
-                _a3: *mut c_void,
-                _a4: *mut c_void,
-            ) -> bool {
-                false
-            }
             let mut vtable: [*mut c_void; 2] = [null_mut(), fake_should_skip as *mut c_void];
             let expected = vtable[1] as usize;
             let slot_addr = std::ptr::addr_of_mut!(vtable[1]) as usize;

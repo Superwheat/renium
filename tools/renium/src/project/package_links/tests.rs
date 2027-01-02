@@ -2286,3 +2286,25 @@ fn a_git_source_is_no_option_of_git() {
         assert!(error.contains("no Git address or ref"), "{error}");
     }
 }
+
+/// Only the services that hold an instance of a read-only package are read
+/// whole for it.
+#[test]
+fn a_read_only_package_touches_the_service_it_stands_in() {
+    let of = |services: &[&str]| {
+        let services = services.iter().map(|name| name.to_string());
+        services.collect::<Vec<_>>()
+    };
+    let mut links = LinkEnforcement::default();
+    assert!(!links.touches_services(&of(&["Workspace"])));
+    links.read_only_packages.push(ReadOnlyPackageEnforcement {
+        link_id: "kit".into(),
+        service: "ServerStorage".into(),
+        target_segments: vec!["Kit".into()],
+        target_ordinals: vec![1],
+        expected_fingerprint: String::new(),
+        package: None,
+    });
+    assert!(links.touches_services(&of(&["Workspace", "ServerStorage"])));
+    assert!(!links.touches_services(&of(&["Workspace"])));
+}

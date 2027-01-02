@@ -229,6 +229,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_answer_names_what_became_of_the_flag() {
+        let told = anyhow::anyhow!("no such flag").context(Disposition::Readback);
+        assert_eq!(format!("{told:#}"), "Package flag Readback: no such flag");
+    }
+
+    #[test]
     fn submitted_marker_is_durable_before_write_and_never_allows_another_writer() -> Result<()> {
         let directory = crate::tests::support::temp_dir("package-marker");
         let path = directory.join("answer.json");

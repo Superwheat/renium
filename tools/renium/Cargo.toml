@@ -79,6 +79,9 @@ windows-sys = { version = "0.59.0", features = ["Wdk_System_SystemInformation", 
 [dev-dependencies]
 iced-x86 = { version = "1.21.0", default-features = false, features = ["std", "decoder", "instr_info", "code_asm"] }
 
+[target.'cfg(windows)'.dev-dependencies]
+windows-core = "0.61.2"
+
 # serde_json whose equal objects share their entries (src/shared.rs there).
 [patch.crates-io]
 serde_json = { path = "../vendor/serde_json" }

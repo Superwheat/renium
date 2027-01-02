@@ -532,6 +532,31 @@ pub(crate) fn edit_info(runtime: &str, place: i64) -> BridgeInfoPayload {
 }
 
 #[test]
+fn a_watched_connection_stands_until_either_side_closes_it() {
+    let bridge = fixture();
+    let studios = ["one", "two"].map(|runtime| connect(&bridge, 0, edit_info(runtime, 1)));
+    let watched = ["one", "two"].map(|runtime| {
+        let sockets = bridge.channels[0].sockets.lock().unwrap();
+        let mut connections = sockets.values();
+        let of_it = connections.find(|held| held.bridge_info.runtime_id == runtime);
+        of_it.unwrap().watched()
+    });
+    let stand = || watched.each_ref().map(|stands| stands());
+    assert_eq!(stand(), [true, true]);
+    let [_open, closed] = studios;
+    drop(closed);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while stand()[1] {
+        assert!(Instant::now() < deadline, "the closed Studio stands");
+        thread::yield_now();
+    }
+    assert_eq!(stand(), [true, false]);
+    // Whoever watches does not keep it open.
+    drop(bridge);
+    assert_eq!(stand(), [false, false]);
+}
+
+#[test]
 fn a_look_at_the_studios_sends_them_nothing_and_finds_a_closed_one() {
     let bridge = fixture();
     let studios = ["one", "two"].map(|runtime| connect(&bridge, 0, edit_info(runtime, 1)));

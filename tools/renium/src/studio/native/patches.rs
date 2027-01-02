@@ -907,6 +907,78 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    fn patch(version: &str, published_at: &str, helper: &[u8]) -> StudioPatchEntry {
+        StudioPatchEntry {
+            studio_version: version.to_string(),
+            patch_revision: 1,
+            release_tag: format!("studio-patch-{version}"),
+            published_at: published_at.to_string(),
+            notes: String::new(),
+            windows_x64: Some(WindowsPatchPayload {
+                helpers: StudioHelperArtifacts {
+                    studio_helper: Some(PatchArtifact {
+                        url: format!("https://github.com/{version}.dll"),
+                        sha256: sha256_hex(helper),
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_studio_that_needs_a_patch_gets_it_by_itself() {
+        use crate::tests::support::{runs_for_a_new_user, signing_key};
+        use crate::tests::web::{Answer, Web};
+        if !runs_for_a_new_user(
+            "studio::native::patches::tests::a_studio_that_needs_a_patch_gets_it_by_itself",
+        ) {
+            return;
+        }
+        let folder = PathBuf::from(env::var_os("SystemRoot").unwrap()).join("System32");
+        let studio = folder.join("kernel32.dll");
+        let version = studio_file_version(&studio).unwrap();
+        let helper = b"the helper";
+        let signed = |published_at: &str| {
+            let patch = patch(&version, published_at, helper);
+            let signed = signed_fixture(&signing_key(), [(version.clone(), patch)].into());
+            serde_json::to_vec(&signed).unwrap()
+        };
+        let manifest = signed("2099-01-01");
+        let web = Web::saying(move |asked| {
+            let is_manifest = asked.address.ends_with("/studio-patches/manifest.json");
+            Some(Answer::from(if is_manifest {
+                &manifest[..]
+            } else {
+                helper
+            }))
+        });
+        assert!(installed_patch_for_executable(&studio).is_none());
+        assert!(!maybe_auto_fetch_for_executable(
+            &folder.join("no such file")
+        ));
+        assert!(maybe_auto_fetch_for_executable(&studio));
+        assert_eq!(web.asked().len(), 2);
+        let held = installed_patch_for_executable(&studio).unwrap();
+        assert_eq!(held.studio_version, version);
+        assert!(
+            !maybe_auto_fetch_for_executable(&studio),
+            "asked again at once"
+        );
+        assert!(web.asked().is_empty());
+
+        let newer = |published_at: &str| {
+            let root = patches_root().unwrap();
+            let patch = patch(&version, published_at, helper);
+            install_patch_entry_in(&root, &patch, |_| Ok(helper.to_vec())).unwrap();
+            helper_bytes_for_executable(&studio, HelperKind::StudioHelper)
+        };
+        assert_eq!(newer("2099-01-01").as_deref(), Some(&helper[..]));
+        assert_eq!(newer("2020-01-01"), None, "this Renium brings a newer one");
+    }
+
     #[test]
     fn a_patch_is_taken_only_as_it_was_signed_and_once() {
         use crate::tests::support::{runs_for_a_new_user, signing_key};
@@ -920,26 +992,10 @@ mod tests {
             return;
         }
         let helper = b"the helper";
-        let entry = |version: &str| StudioPatchEntry {
-            studio_version: version.to_string(),
-            patch_revision: 1,
-            release_tag: format!("studio-patch-{version}"),
-            published_at: "2026-12-02".to_string(),
-            notes: String::new(),
-            windows_x64: Some(WindowsPatchPayload {
-                helpers: StudioHelperArtifacts {
-                    studio_helper: Some(PatchArtifact {
-                        url: format!("https://github.com/{version}.dll"),
-                        sha256: sha256_hex(helper),
-                    }),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }),
-        };
         let signed = |key: SigningKey| {
             let versions = ["0.749.0.1", "0.750.0.2"];
-            let patches = versions.map(|version| (version.to_string(), entry(version)));
+            let patches =
+                versions.map(|version| (version.to_string(), patch(version, "2026-12-02", helper)));
             serde_json::to_vec(&signed_fixture(&key, patches.into())).unwrap()
         };
         let served = Arc::new(Mutex::new((signed(signing_key()), helper.to_vec())));

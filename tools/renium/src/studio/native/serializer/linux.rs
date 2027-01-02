@@ -638,7 +638,8 @@ pub(crate) fn release_native_inputs(runtime: &str) {
     }
 }
 
-/// Judges a Studio's files in the Wine of one that is open.
+/// Judges a Studio's files in the Wine of one that is open, sooner in one whose
+/// helper runs.
 pub(super) fn probe_file(studio: &Path, operation: NativeOperation) -> Result<Value> {
     probe_studio_file(open_studio()?, &seen_by_wine(studio), operation)
 }
@@ -648,11 +649,10 @@ pub(super) fn file_build_number(studio: &Path) -> Result<u32> {
 }
 
 fn open_studio() -> Result<u32> {
-    let studios = crate::project::workflows::vinegar::studios();
-    let (pid, _) = studios
-        .first()
-        .context("Studio's files are judged in the Wine of an open Studio; open one first")?;
-    Ok(*pid)
+    let others = || crate::project::workflows::vinegar::studios().into_iter();
+    (served().first().copied())
+        .or_else(|| others().map(|(pid, _)| pid).next())
+        .context("Studio's files are judged in the Wine of an open Studio; open one first")
 }
 
 fn seen_by_wine(file: &Path) -> PathBuf {
@@ -1242,6 +1242,73 @@ controls! {
     AudioControl, "audio", "audio.step", audio;
 }
 
+/// The name of something asked, its arguments and how many blobs came along.
+#[cfg(test)]
+pub(crate) type Asked = (String, Value, usize);
+
+/// Stands in for the helper of the Studio `pid`: one `cat` hands on what it
+/// is asked, another one what `said` gives for that. The place it writes is
+/// `place`. It ends where something is to go to the address "the end", and
+/// tells what it was asked before, and how many lines were closed.
+#[cfg(test)]
+pub(crate) fn stand_in(
+    pid: u32,
+    folder: &Path,
+    place: Vec<u8>,
+    said: impl Fn(&str, &Value, &[Vec<u8>]) -> Value + Send + 'static,
+) -> thread::JoinHandle<(Vec<Asked>, usize)> {
+    use std::process::Stdio;
+    let cat = || {
+        let mut cat = Command::new("cat");
+        let cat = cat.stdin(Stdio::piped()).stdout(Stdio::piped());
+        cat.process_group(0).spawn().unwrap()
+    };
+    let (mut asked, mut helper) = (cat(), cat());
+    let (mut says, answers) = (helper.stdin.take().unwrap(), helper.stdout.take().unwrap());
+    let host = Host {
+        requests: Mutex::new(asked.stdin.take().unwrap()),
+        lines: Arc::new(Mutex::new(Some(Lines::new()))),
+        next: AtomicU32::new(GREETING + 1),
+        free: Mutex::default(),
+        folder: folder.to_owned(),
+    };
+    let lines = Arc::clone(&host.lines);
+    thread::spawn(move || distribute(helper, answers, &lines));
+    let started = crate::app::update::process_start_identity(pid).unwrap();
+    let studio = Mutex::new(Some(Ok(Arc::new(host))));
+    STUDIOS
+        .lock_recover()
+        .push(((pid, started), Arc::new(studio)));
+    let folder = folder.to_owned();
+    thread::spawn(move || {
+        let (mut all, mut closed) = (Vec::new(), 0);
+        let mut heard = asked.stdout.take().unwrap();
+        while let Some((line, parts)) = wire::receive(&mut heard).unwrap() {
+            let [name, arguments, bytes @ ..] = &parts[..] else {
+                closed += 1;
+                continue;
+            };
+            let name = String::from_utf8(name.clone()).unwrap();
+            let mut arguments = wire::decode::<Value>(arguments).unwrap();
+            if arguments[0] == "the end" {
+                break;
+            }
+            if name == "write_snapshot" {
+                fs::write(folder.join(arguments[2].as_str().unwrap()), &place).unwrap();
+                arguments[2] = "snapshot.rbxl".into();
+            }
+            if name != "drop" {
+                let said = Ok::<_, Problem>(said(&name, &arguments, bytes));
+                wire::send(&mut says, line, &[&wire::encode(&said).unwrap()]).unwrap();
+            }
+            all.push((name, arguments, bytes.len()));
+        }
+        asked.kill().unwrap();
+        asked.wait().unwrap();
+        (all, closed)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
@@ -1308,64 +1375,6 @@ mod tests {
         }
     }
 
-    type Asked = (String, Value, usize);
-
-    /// Stands in for the helper of the Studio `pid`: one `cat` hands on what it
-    /// is asked, another one what `said` gives for that. It ends where that is
-    /// to go to the address "the end", and tells what it was asked before, and
-    /// how many lines were closed.
-    fn stand_in(pid: u32, folder: &Path) -> thread::JoinHandle<(Vec<Asked>, usize)> {
-        let cat = || {
-            let mut cat = Command::new("cat");
-            let cat = cat.stdin(Stdio::piped()).stdout(Stdio::piped());
-            cat.process_group(0).spawn().unwrap()
-        };
-        let (mut asked, mut helper) = (cat(), cat());
-        let (mut says, answers) = (helper.stdin.take().unwrap(), helper.stdout.take().unwrap());
-        let host = Host {
-            requests: Mutex::new(asked.stdin.take().unwrap()),
-            lines: Arc::new(Mutex::new(Some(Lines::new()))),
-            next: AtomicU32::new(GREETING + 1),
-            free: Mutex::default(),
-            folder: folder.to_owned(),
-        };
-        let lines = Arc::clone(&host.lines);
-        thread::spawn(move || distribute(helper, answers, &lines));
-        let started = crate::app::update::process_start_identity(pid).unwrap();
-        let studio = Mutex::new(Some(Ok(Arc::new(host))));
-        STUDIOS
-            .lock_recover()
-            .push(((pid, started), Arc::new(studio)));
-        let folder = folder.to_owned();
-        thread::spawn(move || {
-            let (mut all, mut closed) = (Vec::new(), 0);
-            let mut heard = asked.stdout.take().unwrap();
-            while let Some((line, parts)) = wire::receive(&mut heard).unwrap() {
-                let [name, arguments, bytes @ ..] = &parts[..] else {
-                    closed += 1;
-                    continue;
-                };
-                let name = String::from_utf8(name.clone()).unwrap();
-                let mut arguments = wire::decode::<Value>(arguments).unwrap();
-                if arguments[0] == "the end" {
-                    break;
-                }
-                if name == "write_snapshot" {
-                    fs::write(folder.join(arguments[2].as_str().unwrap()), "a place").unwrap();
-                    arguments[2] = "snapshot.rbxl".into();
-                }
-                if name != "drop" {
-                    let said = Ok::<_, Problem>(said(&name, &arguments, bytes));
-                    wire::send(&mut says, line, &[&wire::encode(&said).unwrap()]).unwrap();
-                }
-                all.push((name, arguments, bytes.len()));
-            }
-            asked.kill().unwrap();
-            asked.wait().unwrap();
-            (all, closed)
-        })
-    }
-
     fn said(name: &str, arguments: &Value, bytes: &[Vec<u8>]) -> Value {
         let problem =
             |text: &str| json!({ "Err": { "kind": "Other", "text": text, "context": [] } });
@@ -1395,6 +1404,8 @@ mod tests {
             }),
             "film" if arguments[1][1] == "Film" => json!([9, 1e7]),
             "studio_post" => json!(String::from_utf8_lossy(&bytes[0])),
+            "probe_studio_file" => json!({ "found": 1 }),
+            "studio_file_build" => json!(748),
             "write_snapshot" => json!({
                 "instance_count": 3, "output_size": 7, "trace_ms": 0.0, "discover_ms": 0.0,
                 "helper_ms": 0.0, "invoke_ms": 0.0, "validate_ms": 0.0, "context_ms": 0.0,
@@ -1433,7 +1444,7 @@ mod tests {
         }
         let (pid, second) = (std::process::id(), Duration::from_secs(1));
         let root = crate::tests::support::temp_dir("helper");
-        let asked = stand_in(pid, &root);
+        let asked = stand_in(pid, &root, b"a place".to_vec(), said);
         what_was_prepared_is_used_and_let_go(pid, second);
         what_watches_studio_is_started_and_let_go(pid);
         what_keeps_nothing_is_passed_on(pid, second, &root);
@@ -1564,6 +1575,11 @@ mod tests {
         }
         let left = [root, &files].map(|folder| fs::read_dir(folder).unwrap().count());
         assert_eq!(left, [1, 2], "the files written for Wine are gone");
+
+        let studio = Path::new("/studio/RobloxStudioBeta.exe");
+        let judged = super::probe_file(studio, NativeOperation::Snapshot).unwrap();
+        assert_eq!(judged, json!({ "found": 1 }));
+        assert_eq!(file_build_number(studio).unwrap(), 748);
 
         let button = GamepadAction::Button {
             name: "ButtonA",

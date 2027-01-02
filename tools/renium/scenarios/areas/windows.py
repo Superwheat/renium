@@ -9,6 +9,7 @@ that moves it where this user may not.
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import socket
 import subprocess
@@ -445,6 +446,114 @@ def _visit(ctx: Context, work: OwnWork, pid: int):
     work.held = 0
 
 
+def _players_without_a_size(ctx: Context, work: OwnWork):
+    """Players whose window was minimized before it ever had a size, so that the game has a screen of 1x1: each as its
+    number and its process. Some windows get a size before they are minimized, and then a new test starts."""
+    for _ in range(6):
+        over, known = threading.Event(), set(work.stack())
+
+        def minimize():
+            while not over.wait(0.002):
+                for window in work.stack():
+                    if window not in known and work.title(window).endswith("Roblox Studio") and not work.user.GetWindow(window, OWNER) and not work.user.IsIconic(window):
+                        work.user.ShowWindowAsync(window, 7)
+
+        watch = threading.Thread(target=minimize)
+        watch.start()
+        try:
+            _play(ctx, "-p", "2", "--mode", "play")
+        finally:
+            over.set()
+            watch.join()
+        for client in ctx.rbx("cs", timeout=60).get("clients"):
+            if client.get("role") == "play-client":
+                player = client["playerName"].removeprefix("Player")
+                size = ctx.rbx("lc", "local size = workspace.CurrentCamera.ViewportSize return size.X, size.Y", player, timeout=60)
+                if size.get("results") == [1, 1]:
+                    yield player, client["pid"]
+        _stop(ctx)
+    ctx.expect(False, "every window had a size before it was minimized")
+
+
+def a_player_without_a_size_answers(ctx: Context):
+    """WIN-007: a player whose window was minimized before it ever had a size gets one as soon as an agent lists its UI,
+    clicks or types there, and the window comes back behind the one somebody works in."""
+    ctx.open_studio()
+    if HEADLESS:
+        return
+    look = """
+local gui, button, box, half = Instance.new('ScreenGui'), Instance.new('TextButton'), Instance.new('TextBox'), Instance.new('TextButton')
+gui.Name, button.Name, button.Text, box.Name, box.Text = 'Row', 'Go', 'Go', 'Box', ''
+button.Position, button.Size = UDim2.fromOffset(300, 200), UDim2.fromOffset(120, 40)
+box.Position, box.Size = UDim2.fromOffset(300, 300), UDim2.fromOffset(120, 40)
+button.Activated:Connect(function() workspace:SetAttribute('Pressed', true) end)
+half.Name, half.Text, half.Size = 'Half', 'Half', UDim2.fromScale(0.5, 0.1)
+button.Parent, box.Parent, half.Parent, gui.Parent = gui, gui, gui, game.Players.LocalPlayer.PlayerGui
+return true"""
+    asked = [
+        (("ui",), None),
+        (("inp", "click", "Row.Go"), [True, ""]),
+        (("pr", "Row.Go"), [True, ""]),
+        (("inp", "move", "Row.Go", "click", "360,278"), [True, ""]),
+        (("type", "a b", "--path", "Row.Box"), [False, "a b"]),
+    ]
+    with OwnWork(ctx) as work:
+        try:
+            for (words, came), (player, pid) in zip(asked, _players_without_a_size(ctx, work)):
+                ctx.rbx("lc", look, player, timeout=60)
+                done = ctx.rbx(*words, "-p", player, timeout=60)
+                ctx.expect(came or any(item["p"] == "Row.Half" and item["w"] > 100 for item in done.get("items")), f"{words}: {done.json}")
+                got = ctx.rbx("lc", "return workspace:GetAttribute('Pressed') == true, game.Players.LocalPlayer.PlayerGui.Row.Box.Text", player, timeout=60)
+                ctx.expect(came is None or got.get("results") == came, f"{words}: {got.json}")
+                ctx.expect(not work.user.IsIconic(work.studio(pid)), f"{words}: the window is still minimized")
+                work.undisturbed({pid}, " ".join(words))
+        finally:
+            ctx.rbx("play", "-x", ok=None, timeout=120)
+
+
+def input_goes_to_the_window(ctx: Context):
+    """WIN-006: with RENIUM_INPUT_OS the keys, clicks and text of an agent go to the window of the player instead of
+    into the game, arrive where they were sent, also where that window had no size yet, and the window somebody works
+    in keeps the focus."""
+    ctx.open_studio()
+    if HEADLESS:
+        return
+    look = """
+local input, gui = game:GetService('UserInputService'), Instance.new('ScreenGui')
+gui.Name, gui.IgnoreGuiInset, gui.ResetOnSpawn = 'Row', true, false
+local box = Instance.new('TextBox')
+box.Name, box.Position, box.Size, box.Text = 'Box', UDim2.fromOffset(300, 200), UDim2.fromOffset(120, 40), ''
+box.Parent, gui.Parent = gui, game.Players.LocalPlayer.PlayerGui
+input.InputBegan:Connect(function(what)
+    if what.UserInputType == Enum.UserInputType.MouseButton1 then
+        local at = what.Position + Vector3.new(0, game:GetService('GuiService'):GetGuiInset().Y)
+        workspace:SetAttribute('Pressed', `{workspace:GetAttribute('Pressed') or ''}{at.X} {at.Y};`)
+    elseif what.UserInputType == Enum.UserInputType.Keyboard then
+        workspace:SetAttribute('Keys', (workspace:GetAttribute('Keys') or '') .. what.KeyCode.Name)
+    end
+end)
+return true"""
+    seen = lambda: ctx.rbx("lc", "return workspace:GetAttribute('Pressed'), workspace:GetAttribute('Keys'), game.Players.LocalPlayer.PlayerGui.Row.Box.Text", player, timeout=60).get("results")
+    os.environ["RENIUM_INPUT_OS"] = "1"
+    try:
+        ctx.rbx("dm", "stop", timeout=60)
+        ctx.expect(_poll(ctx, lambda: ctx.rbx("l", "--edit", "return 1", ok=None, timeout=60).ok, 60, 1), "Studio is back at the new daemon")
+        with OwnWork(ctx) as work:
+            player, pid = next(_players_without_a_size(ctx, work))
+            ctx.rbx("lc", look, player, timeout=60)
+            sent = ctx.rbx("inp", "-p", player, "key", "E", "click", "210,160", timeout=60)
+            ctx.expect(sent.get("inputMethod") == "os" and str(pid) in str(sent.get("window")), f"inp: {sent.json}")
+            typed = ctx.rbx("type", "a-5 b", "--path", "Row.Box", "-p", player, timeout=60)
+            ctx.expect(typed.get("inputMethod") == "os" and typed.get("chars") == 5, f"type: {typed.json}")
+            came = _poll(ctx, lambda: (lambda now: now if now[2] else None)(seen()), 5, 0.2) or seen()
+            ctx.expect(came[0] == "210 160;360 220;" and str(came[1]).startswith("E") and came[2] == "a-5 b", f"what the game got: {came}")
+            work.undisturbed({pid}, "input to the window")
+    finally:
+        del os.environ["RENIUM_INPUT_OS"]
+        ctx.rbx("play", "-x", ok=None, timeout=120)
+        ctx.rbx("dm", "stop", ok=None, timeout=60)
+
+
 WINDOWS = ("nt",)
 # Who works at this computer is one person: rows with exclusive="hands" go one after the other.
 SCENARIOS = [
@@ -453,5 +562,7 @@ SCENARIOS = [
     Scenario("WIN-003", "a test waits for a click", "small", a_test_waits_for_a_click, platforms=WINDOWS, exclusive="hands"),
     Scenario("WIN-004", "a Studio somebody left draws on", "small", a_studio_somebody_left_draws_on, platforms=WINDOWS, exclusive=True),
     Scenario("WIN-005", "film of a window that grows", "small", film_of_a_window_that_grows, platforms=WINDOWS, exclusive=True),
+    Scenario("WIN-006", "input goes to the window", "small", input_goes_to_the_window, platforms=WINDOWS, exclusive="hands"),
+    Scenario("WIN-007", "a player without a size answers", "small", a_player_without_a_size_answers, platforms=WINDOWS, exclusive="hands"),
     Scenario("PLAY-107", "film in the background", "small", film_in_the_background, platforms=WINDOWS, exclusive=True),
 ]

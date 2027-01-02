@@ -83,6 +83,48 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn a_test_is_watched_for_as_long_as_it_stands() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::{Arc, mpsc};
+
+        // Its windows are none of another test.
+        if !crate::tests::support::runs_in_its_own_process(
+            "studio::game_mouse::tests::a_test_is_watched_for_as_long_as_it_stands",
+        ) {
+            return;
+        }
+        let pid = std::process::id();
+        #[cfg(target_os = "linux")]
+        let helper = crate::studio::native::serializer::stand_in(
+            pid,
+            &crate::tests::support::temp_dir("mouse"),
+            Vec::new(),
+            |_, _, _| true.into(),
+        );
+        let (watches, ended) = mpsc::channel::<()>();
+        let looks = Arc::<AtomicU32>::default();
+        let count = Arc::clone(&looks);
+        watch(pid, move || {
+            let _ = &watches;
+            count.fetch_add(1, Ordering::Relaxed) < 2
+        });
+        let ended = ended.recv_timeout(Duration::from_secs(20));
+        assert_eq!(ended, Err(mpsc::RecvTimeoutError::Disconnected));
+        assert_eq!(looks.load(Ordering::Relaxed), 3);
+        #[cfg(target_os = "linux")]
+        {
+            let end = ("the end", "");
+            let nothing = serde_json::Value::Null;
+            let post = crate::studio::native::serializer::studio_post;
+            assert!(post(pid, "", end, b"", &nothing).is_err());
+            let (asked, _) = helper.join().unwrap();
+            let asked = asked.iter().map(|(name, what, _)| format!("{name} {what}"));
+            assert_eq!(asked.collect::<Vec<_>>(), ["mouse [0,false]", "drop 0"]);
+        }
+    }
+
+    #[test]
     fn a_test_keeps_the_mouse_away_until_it_ends_also_in_a_window_that_was_busy() {
         struct Said(std::sync::mpsc::Sender<&'static str>);
         impl Drop for Said {

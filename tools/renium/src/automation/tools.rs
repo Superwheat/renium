@@ -3474,6 +3474,7 @@ pub(super) fn in_scope(relative: &str, scope: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::time::Instant;
 
     use serde_json::{Value, json};
 
@@ -3481,6 +3482,7 @@ mod tests {
         ScriptMapping, lines_asked, script_grep_shaped, script_hits_text, script_read_with,
         store_search,
     };
+    use crate::project::sourcemap::SourcemapNode;
 
     fn read_at(
         root: &Path,
@@ -3488,6 +3490,28 @@ mod tests {
         asked: &Value,
     ) -> Result<Value, crate::automation::Failure> {
         script_read_with(&ScriptMapping::new(root, source), asked, None)
+    }
+
+    #[test]
+    fn nobody_waits_until_the_tree_of_a_big_place_is_freed() {
+        let node = |children| SourcemapNode {
+            name: "Part".into(),
+            class_name: "Part".into(),
+            file_paths: vec!["src/Part.luau".into()],
+            children,
+        };
+        let waits = |free: fn(SourcemapNode)| {
+            let tree = node(vec![node(Vec::new()); 100_000]);
+            let began = Instant::now();
+            free(tree);
+            began.elapsed()
+        };
+        let of_a_command = |tree| {
+            let mapping = ScriptMapping::new(Path::new("."), Path::new("."));
+            mapping.built.set(tree).ok().unwrap();
+        };
+        // A busy computer can hold one up, but not each.
+        assert!((0..5).any(|_| waits(of_a_command) * 4 < waits(drop)));
     }
 
     #[test]

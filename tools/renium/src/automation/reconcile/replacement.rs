@@ -3500,4 +3500,56 @@ mod heavy_delta_tests {
             assert!(!matches!(sent, ChangedInstances::Imported(_)));
         }
     }
+
+    /// A store most of whose instances hold other values in Studio goes there
+    /// in one import, beside which Studio keeps its camera; where the push
+    /// imports nothing, no import is prepared.
+    #[test]
+    fn a_store_that_differs_nearly_everywhere_is_imported_anew() {
+        let parts = MAX_CHANGED_INSTANCES + 10;
+        let store = |value: f64| {
+            let service = "Workspace";
+            let instance = crate::tests::support::settings_instance;
+            let mut instances = vec![
+                instance("root", service, service, None),
+                instance("camera", "Camera", "Camera", Some(0)),
+            ];
+            instances[0].properties.insert(
+                "CurrentCamera".into(),
+                serde_json::json!({"_type": "Ref", "settingsId": "camera", "instanceIndex": 2}),
+            );
+            instances.extend((0..parts).map(|part| {
+                let (id, name) = (format!("part-{part}"), format!("Part{part}"));
+                let mut part = crate::tests::support::settings_instance(id, name, "Part", Some(0));
+                part.properties
+                    .insert("Transparency".into(), serde_json::json!(value));
+                part
+            }));
+            let store = crate::tests::support::settings_document(instances);
+            let bytes = crate::settings::bytecode::encode_settings_bytecode(&store).unwrap();
+            SnapshotEntry::file(bytes)
+        };
+        let (files, studio) = (store(0.5), store(0.0));
+        let path = Path::new("instances/Workspace.renium");
+        let sent = |imports: bool| {
+            changed_instances_alone(path, Some(&files), Some(&studio), true, imports, false)
+        };
+        let ChangedInstances::Imported(sides) = sent(true).unwrap() else {
+            panic!("no import is prepared");
+        };
+        let count = |side: &SettingsBytecode| {
+            let of = |class: &str| {
+                let rows = side.instances.iter();
+                rows.filter(|row| row.class_name == class).count()
+            };
+            [of("Workspace"), of("Camera"), of("Part")]
+        };
+        let mut sides = [count(&sides.0), count(&sides.1)];
+        sides.sort();
+        assert_eq!(sides, [[1, 1, 0], [1, 1, parts]]);
+        assert!(!matches!(
+            sent(false).unwrap(),
+            ChangedInstances::Imported(_)
+        ));
+    }
 }

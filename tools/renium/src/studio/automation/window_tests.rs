@@ -200,6 +200,12 @@ fn a_panel_of_studio_opens_by_its_command_and_is_worked_in() {
         (&json!("Sorted"), &json!(["Sorted"]))
     );
     desk.asked();
+    // So is one of the main window.
+    desk.fake()
+        .shows
+        .insert("main", things(&[button("Run", 10)]));
+    desk.sp("Run", json!({})).unwrap();
+    assert_eq!(desk.asked()[2], "input\nmain\nmouse 50 20 1 2 1 0");
 
     desk.fake().does = |fake, _, rest| fake.windows.retain(|window| window["id"] != rest);
     let done = desk.sp("Explorer", json!({ "close": true })).unwrap();

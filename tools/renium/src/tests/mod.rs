@@ -1853,6 +1853,29 @@ fn stores_both_branches_added_merge_into_one_service() -> Result<()> {
     let service = &merged.instances[0].properties;
     assert_eq!(service["CharacterWalkSpeed"], json!(20.0));
     assert_eq!(service["CharacterJumpHeight"], json!(9.0));
+
+    // Two models are two, also where both begin with a folder.
+    let none = settings_document(Vec::new());
+    let model = |id: &str| settings_document(vec![vc_test_instance(id, id, "Folder", None, &[])]);
+    let (merged, _) = merge_settings_documents(&none, &model("Left"), &model("Right"), None);
+    assert_eq!(merged.instances.len(), 2);
+
+    // It is one service under another name too.
+    let mut renamed = theirs.clone();
+    renamed.instances[0].name = "Spieler".into();
+    let (merged, _) = merge_settings_documents(&none, &ours, &renamed, Some(true));
+    let held = (merged.instances.iter())
+        .map(|row| (row.name.as_str(), row.parent_index))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        held,
+        [
+            ("StarterPlayer", None),
+            ("StarterPlayerScripts", Some(0)),
+            ("Ours", Some(1)),
+            ("Theirs", Some(1)),
+        ]
+    );
     Ok(())
 }
 

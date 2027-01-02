@@ -214,6 +214,16 @@ impl Build {
         Ok(build)
     }
 
+    /// A build in which this was found.
+    #[cfg(test)]
+    pub fn knowing(image: Image, queue: Queue, undo_selection: Vec<u64>) -> Arc<Self> {
+        Arc::new(Self {
+            queue: OnceLock::from(Ok(queue)),
+            undo_selection: OnceLock::from(Ok(undo_selection)),
+            ..Self::new(image)
+        })
+    }
+
     fn new(image: Image) -> Self {
         Self {
             image,

@@ -381,7 +381,8 @@ def windows_of_studio(ctx: Context):
 
 
 def serve_while_it_runs(ctx: Context):
-    """TOOL-007: serve keeps files and Studio in sync both ways while it runs, and Ctrl+C ends that."""
+    """TOOL-007: serve keeps files and Studio in sync both ways while it runs, says when somebody turns Live Sync off and
+    how it goes on, goes on by itself in the next Studio, and Ctrl+C ends it."""
     ctx.open_studio()
     env = dict(os.environ, RENIUM_PLACE=str(ctx.root / ctx.place))
     own_group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | NO_WINDOW} if os.name == "nt" else {"start_new_session": True, "preexec_fn": lambda: signal.signal(signal.SIGINT, signal.SIG_DFL)}
@@ -403,6 +404,21 @@ def serve_while_it_runs(ctx: Context):
         until(lambda: "served" in ctx.luau("return game.ServerScriptService.Main.Source"), "the file's edit did not reach Studio")
         ctx.luau("workspace.Props.Sign.Value = 'from Studio' return true")
         until(lambda: ctx.rbx("bg", "Workspace", "Props.Sign", "Value", ok=None).json == "from Studio", "Studio's edit did not reach the files")
+        ctx.rbx("lof", timeout=60)
+
+        def said() -> str:  # not through `log`, whose place in the file serve shares
+            return Path(log.name).read_text(encoding="utf-8")
+        until(lambda: "Live Sync was turned off" in said(), "serve does not say that Live Sync was turned off")
+        ctx.expect_in("rbx lon", said(), "serve says how it goes on")
+        ctx.rbx("lon", "--wait", "60", timeout=200)
+        ctx.write(MAIN, 'print("on again")\n')
+        until(lambda: "on again" in ctx.luau("return game.ServerScriptService.Main.Source"), "no edit reached Studio once it was on again")
+        ctx.rbx("sx", "--terminate", timeout=120)
+        until(lambda: "Waiting for Studio" in said(), "serve does not wait for the next Studio")
+        ctx.open_studio()
+        ctx.write(MAIN, 'print("started anew")\n')
+        until(lambda: "started anew" in ctx.luau("return game.ServerScriptService.Main.Source"), "no edit reached the next Studio")
+        ctx.expect(said().count("was turned off") == 1, f"only `lof` turned it off: {said()}")
         ctx.expect(process.poll() is None, "serve still runs")
         if os.name == "nt":  # no key reaches a program that has no console
             return

@@ -328,6 +328,16 @@ pub(super) const ASKED: &[(&str, &str, usize)] = &[
         0,
     ),
     (
+        "probe_studio_file",
+        r#"["Z:\\studio\\RobloxStudioBeta.exe","snapshot"]"#,
+        0,
+    ),
+    (
+        "studio_file_build",
+        r#"["Z:\\studio\\RobloxStudioBeta.exe"]"#,
+        0,
+    ),
+    (
         "play_gamepad",
         r#"["client",[[4,{"Button":{"name":"ButtonA","key_code":1000,"pressed":true}}]]]"#,
         0,

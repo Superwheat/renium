@@ -428,7 +428,6 @@ struct DoctorCheck {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DaemonDiscovery {
-    #[serde(default = "default_daemon_name")]
     name: String,
     host: String,
     control_port: u16,
@@ -448,10 +447,6 @@ impl DaemonDiscovery {
             .as_deref()
             .is_some_and(|identity| crate::daemon::is_recorded_process(self.pid, identity))
     }
-}
-
-fn default_daemon_name() -> String {
-    "default".to_string()
 }
 
 /// Whether init has Git show the stores, which goes into its plan.
@@ -5481,6 +5476,55 @@ mod tests {
         let registry = "registry = \"https://github.com/UpliftGames/wally-index\"";
         assert!(wally.contains(registry), "{wally}");
         Ok(())
+    }
+
+    /// A new roblox-ts project is compiled once its packages are there, so that
+    /// what it maps exists, and it stays where that fails.
+    #[test]
+    fn a_new_roblox_ts_project_is_compiled_first() {
+        let name = "project::workflows::tests::a_new_roblox_ts_project_is_compiled_first";
+        #[cfg(unix)]
+        let bin = crate::tests::support::program_dir("package-manager");
+        #[cfg(windows)]
+        let bin = crate::tests::support::temp_dir("package-manager");
+        let paths = std::env::var_os("PATH").unwrap();
+        let paths = std::iter::once(bin.clone()).chain(std::env::split_paths(&paths));
+        let paths = std::env::join_paths(paths).unwrap();
+        let environment = [("PATH", paths.to_str().unwrap())];
+        if !crate::tests::support::runs_alone_with(name, &environment) {
+            return;
+        }
+        let paths = std::env::var_os("PATH").unwrap();
+        let bin = std::env::split_paths(&paths).next().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let text = "#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/asked\"\n[ \"$1\" != run ]\n";
+            fs::write(bin.join("npm"), text).unwrap();
+            fs::set_permissions(bin.join("npm"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let text = "@echo %*>> \"%~dp0asked\"\r\n@if \"%1\"==\"run\" exit /b 1\r\n";
+            fs::write(bin.join("npm.cmd"), text).unwrap();
+        }
+        let root = crate::tests::support::temp_dir("compiled-first");
+        run_init(InitArgs {
+            kind: None,
+            skip_git: true,
+            path: root.clone(),
+            with: vec![InitFeature::RobloxTs],
+            rojo: None,
+            guides: Guides::Never,
+            preview: false,
+        })
+        .unwrap();
+        let asked = fs::read_to_string(bin.join("asked")).unwrap();
+        let asked = asked.lines().map(str::trim).collect::<Vec<_>>();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(asked[0].contains("install"), "{asked:?}");
+        assert_eq!(asked[1], "run build");
+        assert!(root.join("default.project.json").is_file());
     }
 
     #[test]

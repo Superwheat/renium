@@ -702,6 +702,28 @@ mod platform {
     }
 
     #[test]
+    fn work_beside_a_measurement_is_in_the_background_until_that_ends() {
+        let mut work = crate::tests::support::sleeper();
+        // The system tells `getpriority` of this process alone.
+        let priority = || {
+            let pid = work.id().to_string();
+            let mut ps = std::process::Command::new("ps");
+            let told = ps.args(["-o", "pri=", "-p", &pid]).output().unwrap().stdout;
+            String::from_utf8_lossy(&told)
+                .trim()
+                .parse::<u32>()
+                .unwrap()
+        };
+        let before = priority();
+        give_way(work.id(), &[], Some(&[]));
+        assert!(priority() < before);
+        give_way(work.id(), &[], None);
+        assert_eq!(priority(), before);
+        work.kill().unwrap();
+        work.wait().unwrap();
+    }
+
+    #[test]
     fn the_time_on_the_fast_processors_is_part_of_all() {
         let until = std::time::Instant::now() + std::time::Duration::from_millis(200);
         while std::time::Instant::now() < until {}

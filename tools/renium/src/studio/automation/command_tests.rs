@@ -121,6 +121,26 @@ fn a_press_waits_for_a_late_button_and_tells_what_it_hit() {
     assert_eq!(asked_since(&asked), ["Shop.Sold"], "nothing was pressed");
 }
 
+#[test]
+fn input_waits_for_a_window_that_has_no_size_yet() {
+    let asked = Asked::default();
+    let seen = Arc::clone(&asked);
+    let (bridge, _windows) = running_test(move |_, method, params| match method {
+        "sendVirtualInput" => {
+            let mut seen = seen.lock().unwrap();
+            seen.push(params["actions"].clone());
+            match seen.len() {
+                1 | 2 => json!({ "ok": false, "withoutSize": true, "error": "no size yet" }),
+                _ => json!({ "ok": true }),
+            }
+        }
+        _ => json!({ "ok": true }),
+    });
+    let click = json!({ "type": "button", "button": "left", "down": true, "x": 4, "y": 5 });
+    send_virtual_input(&bridge, None, vec![click.clone()]).unwrap();
+    assert_eq!(asked_since(&asked), vec![json!([click]); 3]);
+}
+
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn text_goes_into_the_named_box_and_into_nothing_else() {

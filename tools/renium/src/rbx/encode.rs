@@ -2121,20 +2121,24 @@ pub(crate) fn capture_engine_geometry(base: &RbxWeakDom) -> EngineGeometry {
 }
 
 #[cfg(test)]
-pub(crate) fn fill_engine_geometry_from(dom: &mut RbxWeakDom, base: &RbxWeakDom) {
-    fill_engine_geometry_from_cache(dom, &capture_engine_geometry(base));
+pub(crate) fn fill_engine_geometry_from(dom: &mut RbxWeakDom, base: &RbxWeakDom) -> Vec<String> {
+    fill_engine_geometry_from_cache(dom, &capture_engine_geometry(base))
 }
 
 /// Gives every part the build lacks engine geometry for the data of the part
 /// at the same path in the base when their sources agree, and otherwise the
-/// one value the base holds for that asset, if there is exactly one.
-pub(crate) fn fill_engine_geometry_from_cache(dom: &mut RbxWeakDom, geometry: &EngineGeometry) {
+/// one value the base holds for that asset, if there is exactly one. Tells what
+/// it gave, and of the first parts that still lack some why.
+pub(crate) fn fill_engine_geometry_from_cache(
+    dom: &mut RbxWeakDom,
+    geometry: &EngineGeometry,
+) -> Vec<String> {
     let EngineGeometry {
         by_path,
         by_identity,
     } = geometry;
     if by_path.is_empty() {
-        return;
+        return Vec::new();
     }
     let mut paths = crate::rbx::model::RbxDomPaths::new(dom);
     let targets = dom
@@ -2191,19 +2195,15 @@ pub(crate) fn fill_engine_geometry_from_cache(dom: &mut RbxWeakDom, geometry: &E
             }
         }
     }
-    for (referent, name, why) in without {
+    let without = without.into_iter().map(|(referent, name, why)| {
         let path = crate::rbx::model::rbx_dom_instance_path_segments(dom, referent).join(".");
-        crate::app::output::log_global(4, format_args!("[renium] no {name} for {path} with {why}"));
-    }
-    for (key, count) in &filled {
-        crate::app::output::log_global(
-            4,
-            format_args!(
-                "[renium] the base place supplied {count} {key} values; {} parts still lack one",
-                missing.get(key).copied().unwrap_or_default()
-            ),
-        );
-    }
+        format!("no {name} for {path} with {why}")
+    });
+    let given = filled.iter().map(|(key, count)| {
+        let missing = missing.get(key).copied().unwrap_or_default();
+        format!("the base place supplied {count} {key} values; {missing} parts still lack one")
+    });
+    without.chain(given).collect()
 }
 
 /// Whether a part lacks the collision hull its class carries.
@@ -4909,7 +4909,24 @@ mod tests {
                 .with_name("Other")
                 .with_property("PhysicalConfigData", hull.clone()),
         );
-        fill_engine_geometry_from(&mut dom, &base);
+        for name in 0..25 {
+            dom.insert(map, mesh("rbxassetid://3").with_name(name.to_string()));
+        }
+        let told = fill_engine_geometry_from(&mut dom, &base);
+        // Of many parts the first tell enough.
+        assert_eq!(told.len(), 21, "{told:#?}");
+        for [path, why] in [
+            ["Rock", "base part has "],
+            ["0", "no base part at this path"],
+        ] {
+            let path = format!("no PhysicalConfigData for Workspace.Map.{path} with ");
+            let mut told = told.iter().filter(|line| line.starts_with(&path));
+            assert!(told.next().is_some_and(|line| line.contains(why)), "{path}");
+        }
+        assert_eq!(
+            told[20],
+            "the base place supplied 2 PhysicalConfigData values; 26 parts still lack one"
+        );
         let property = |dom: &RbxWeakDom, referent: RbxRef| {
             dom.get_by_ref(referent)
                 .unwrap()

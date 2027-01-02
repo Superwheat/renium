@@ -1460,3 +1460,138 @@ fn batched_members_preserve_name_layouts_unreadable_entries_and_ambiguity() {
         assert!(!members.contains_key("Invalid\0Name"));
     }
 }
+
+#[cfg(test)]
+mod calls {
+    use super::super::super::arm64_flow::assembly::RET;
+    use super::super::image::sample::Sample;
+    use super::super::lookup::Queue;
+    use super::*;
+
+    /// Answers for the helper in a Studio that has `build`: with its code, but
+    /// for what `changed` holds, with the text it keeps and with what it was
+    /// told to call.
+    fn helper(build: Arc<Build>, changed: Arc<Mutex<Option<[u8; 4]>>>) {
+        let socket = format!("/tmp/renium-studio-{}.sock", std::process::id());
+        let _ = std::fs::remove_file(&socket);
+        let server = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        std::thread::spawn(move || {
+            let mut kept = b"before".to_vec();
+            for client in server.incoming() {
+                let mut client = client.unwrap();
+                let mut header = [0; 56];
+                client.read_exact(&mut header).unwrap();
+                let field = |at| read_u32(&header, at).unwrap();
+                let mut asked = vec![0; (field(12) + field(16)) as usize];
+                client.read_exact(&mut asked).unwrap();
+                let code = |row: &[u8]| {
+                    let (at, size) = (read_u64(row, 0).unwrap(), read_u32(row, 8).unwrap());
+                    build.image.read(at, size as usize).unwrap().into_owned()
+                };
+                let mut refused = "";
+                let answer = match field(20) {
+                    1 => changed
+                        .lock_recover()
+                        .map_or_else(|| code(&asked), Vec::from),
+                    3 => (asked.chunks_exact(12))
+                        .flat_map(|row| [vec![1], code(row)].concat())
+                        .collect(),
+                    2 => {
+                        let parameters = &asked[32..];
+                        let given = read_u32(parameters, 136).unwrap() as usize;
+                        let given = &parameters[680..680 + given];
+                        let told = match read_u32(parameters, 132).unwrap() {
+                            1 => kept.clone(),
+                            2 => {
+                                kept = given.to_vec();
+                                Vec::new()
+                            }
+                            9 if given.is_empty() => {
+                                refused = "Studio has no such function";
+                                Vec::new()
+                            }
+                            9 => [&[1], given].concat(),
+                            other => panic!("{other} was not expected"),
+                        };
+                        [vec![0; 16], told].concat()
+                    }
+                    other => panic!("{other} was not expected"),
+                };
+                let mut response = vec![0; RESPONSE_SIZE];
+                put32(&mut response, 0, REQUEST_MAGIC);
+                put32(&mut response, 4, u32::from(!refused.is_empty()));
+                put32(&mut response, 8, answer.len() as u32);
+                response[24..24 + refused.len()].copy_from_slice(refused.as_bytes());
+                client.write_all(&[response, answer].concat()).unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn a_mac_studio_is_written_to_asked_and_saved_through_its_helper() {
+        if !crate::tests::support::runs_in_its_own_process(
+            "studio::native::serializer::macos::properties::calls::a_mac_studio_is_written_to_asked_and_saved_through_its_helper",
+        ) {
+            return;
+        }
+        let mut sample = Sample::new();
+        let [submit, method, select] = [(); 3].map(|()| sample.function(|_| vec![RET, RET]));
+        let queue = Queue {
+            submit,
+            manager: 8,
+            method,
+            slot: 16,
+            model: 24,
+        };
+        let build = Build::knowing(sample.image(), queue, vec![select]);
+        let changed = Arc::new(Mutex::new(None));
+        helper(Arc::clone(&build), Arc::clone(&changed));
+        let memory = || Memory {
+            pid: std::process::id(),
+            deadline: Instant::now() + Duration::from_secs(20),
+            place: Place {
+                base: build.image.base,
+                ..Place::default()
+            },
+            build: Arc::clone(&build),
+        };
+        let property = |writable| NativeProperty {
+            class_name: "Part".into(),
+            instance_id: String::new(),
+            property: "Name".into(),
+            title: "Place".into(),
+            memory: memory(),
+            parameters: vec![0; 70_000],
+            writable,
+        };
+        let mut name = property(true);
+        assert_eq!(name.read().unwrap(), "before");
+        assert_eq!(name.write("after").unwrap(), "after");
+        assert_eq!(name.read().unwrap(), "after");
+        let told = property(false).write("later").unwrap_err().to_string();
+        assert!(told.contains("no supported native setter"), "{told}");
+        assert_eq!(name.read().unwrap(), "after");
+
+        let save = |given: &[u8]| {
+            let mut native = property(true);
+            native.put_input(given);
+            let window_title = "Place - Roblox Studio".to_owned();
+            PreparedPublishAs {
+                window_title,
+                native,
+            }
+            .publish()
+        };
+        assert_eq!(save(b"this place").unwrap(), "Place - Roblox Studio");
+        let told = format!("{:#}", save(b"").unwrap_err());
+        assert!(told.contains("Studio has no such function"), "{told}");
+
+        let memory = memory();
+        memory.undo_selection_intact().unwrap();
+        *changed.lock_recover() = Some(undo_selection::PATCHED.to_le_bytes());
+        memory.undo_selection_intact().unwrap();
+        *changed.lock_recover() = Some([7; 4]);
+        let told = memory.undo_selection_intact().unwrap_err().to_string();
+        assert!(told.contains("differs from its executable"), "{told}");
+    }
+}

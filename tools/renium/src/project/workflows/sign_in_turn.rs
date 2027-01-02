@@ -150,8 +150,9 @@ fn renewals(registry: &str) -> Vec<i64> {
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
+    use std::io::Write;
     use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
+    use std::process::{Child, Command, Stdio};
     use std::time::{Duration, UNIX_EPOCH};
 
     use super::{LASTS, RENEWED_AT, START, start_players, take, take_for_test};
@@ -195,12 +196,16 @@ mod tests {
             return;
         }
         let (renews, looks) = (Cell::new(false), Cell::new(0));
+        let started = RefCell::new(Vec::<(u32, Child)>::new());
         // While somebody waits the sign-in is renewed in the end. Stand-ins of
         // other tests may log in meanwhile, and waiting for them renews nothing.
         let wait = |_| {
             looks.set(looks.get() + 1);
             if renews.get() && looks.get() >= 5 {
                 renewed(0);
+                for (_, studio) in started.borrow_mut().iter_mut() {
+                    let _ = studio.stdin.as_mut().unwrap().write_all(b"\n");
+                }
             }
             std::thread::sleep(Duration::from_millis(20));
         };
@@ -225,12 +230,12 @@ mod tests {
         assert!(take_for_test(edit, &wait).unwrap().is_none());
         assert!(looks.get() >= 5, "a test waits until its server renews it");
 
-        let started = RefCell::new(Vec::new());
         let start = |count: u32| {
             renews.set(true);
             looks.set(0);
-            // A Studio has several threads. This one ends with its input.
-            let waits = "import sys, threading; threading.Thread(target=sys.stdin.read).start()";
+            // A Studio has several threads, this one once it is told that the
+            // sign-in was renewed. It ends with its input.
+            let waits = "import sys, threading; sys.stdin.buffer.raw.readline(); threading.Thread(target=sys.stdin.buffer.raw.read).start()";
             let mut studio = Command::new("python3");
             studio.arg0("RobloxStudioBeta.exe").args(["-c", waits]);
             let studio = studio.stdin(Stdio::piped()).spawn()?;

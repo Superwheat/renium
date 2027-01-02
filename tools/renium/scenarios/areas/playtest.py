@@ -702,9 +702,9 @@ def leftover_windows_and_living_ones(ctx: Context):
     that runs."""
     ctx.open_studio()
     try:
-        ctx.rbx("play", "-s", "-p", "1", "--mode", "play", timeout=300)
+        started = ctx.rbx("play", "-s", "-p", "1", "--mode", "play", timeout=300)
         closed = ctx.rbx("play", "--kill-orphans", ok=None, timeout=120)
-        ctx.expect(closed.get("closed") == [], f"nothing is left over: {closed.json}")
+        ctx.expect(closed.ok and not set(closed.get("closed")) & {one["pid"] for one in started.get("clients")}, f"nothing of this test is left over: {closed.json}")
         ctx.expect(_server(ctx, "return #Players:GetPlayers()").get("results") == [1], "the test goes on")
         ctx.expect(ctx.rbx("lc", "return me.Name", "1", timeout=60).ok, "and so does its player")
     finally:

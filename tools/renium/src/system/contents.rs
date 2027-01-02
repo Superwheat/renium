@@ -10,7 +10,6 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, SystemTime};
 
 use ahash::AHashMap;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use sha2::{Digest, Sha256};
 
@@ -474,18 +473,6 @@ impl From<&str> for FileBytes {
 impl From<FileBytes> for Vec<u8> {
     fn from(file: FileBytes) -> Self {
         Arc::try_unwrap(file.0).map_or_else(|shared| shared.bytes.clone(), |own| own.bytes)
-    }
-}
-
-impl Serialize for FileBytes {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.bytes.serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for FileBytes {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Vec::<u8>::deserialize(deserializer).map(Self::from)
     }
 }
 

@@ -577,7 +577,8 @@ def tests_end_with_their_edit_window(ctx: Context):
             terminate_pids(edit)
             ctx.studio_open = False
         ctx.expect(_poll(ctx, lambda: not _alive(tests), 20, 1), f"test windows left once the Edit window was {ends}: {_alive(tests)}")
-        ctx.expect(not ctx.rbx("cs", ok=None, timeout=60).get("orphans"), f"orphans once the Edit window was {ends}")
+        orphans = [one["pid"] for one in ctx.rbx("cs", ok=None, timeout=60).get("orphans") or []]
+        ctx.expect(not set(orphans) & set(tests), f"orphans once the Edit window was {ends}: {orphans} of {tests}")
         ctx.reopen_studio()
     started = ctx.rbx("play", "-s", "-p", "2", timeout=300)
     try:

@@ -1756,6 +1756,40 @@ mod patch_tests {
     }
 
     #[test]
+    fn saves_go_to_roblox_again_unless_the_helper_is_of_another_renium() {
+        if !crate::tests::support::runs_in_its_own_process(
+            "studio::native::serializer::macos::patch_tests::saves_go_to_roblox_again_unless_the_helper_is_of_another_renium",
+        ) {
+            return;
+        }
+        let pid = std::process::id();
+        let socket = format!("/tmp/renium-studio-{pid}.sock");
+        let _ = fs::remove_file(&socket);
+        let server = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let answers = std::thread::spawn(move || {
+            ["", "invalid serializer request", "no such test"].map(|refused| {
+                let (mut client, _) = server.accept().unwrap();
+                let mut asked = [0; 56];
+                client.read_exact(&mut asked).unwrap();
+                let mut answer = vec![0; RESPONSE_SIZE];
+                answer[..4].copy_from_slice(&REQUEST_MAGIC.to_le_bytes());
+                answer[4] = u8::from(!refused.is_empty());
+                answer[24..24 + refused.len()].copy_from_slice(refused.as_bytes());
+                client.write_all(&answer).unwrap();
+                [8, 20].map(|at| read_u32(&asked, at).unwrap())
+            })
+        });
+        restore_saves(pid).unwrap();
+        let refused = || restore_saves(pid).unwrap_err().to_string();
+        let told = refused();
+        assert!(told.ends_with(OTHER_HELPER), "{told}");
+        assert!(refused().ends_with("refused: no such test"));
+        let asked = answers.join().unwrap();
+        fs::remove_file(socket).unwrap();
+        assert_eq!(asked, [[saves::SAVES_REQUEST, 2]; 3]);
+    }
+
+    #[test]
     fn what_is_about_a_window_says_so_of_a_studio_without_one() {
         if !crate::tests::support::runs_for_a_new_user(
             "studio::native::serializer::macos::patch_tests::what_is_about_a_window_says_so_of_a_studio_without_one",

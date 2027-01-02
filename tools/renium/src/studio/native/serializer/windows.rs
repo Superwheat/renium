@@ -3218,6 +3218,14 @@ pub fn write_live_service(
 mod capture_contract_tests {
     use super::*;
 
+    #[test]
+    fn what_the_helper_says_ends_where_it_does() {
+        let mut bytes = vec![b'x'; PARAM_ERROR + 600];
+        assert_eq!(error_text(&bytes), "x".repeat(512));
+        bytes[PARAM_ERROR..PARAM_ERROR + 8].copy_from_slice(b"no file\0");
+        assert_eq!(error_text(&bytes), "no file");
+    }
+
     fn select_capture_roots(
         roots: &[(SharedEntry, String)],
         services: &[String],

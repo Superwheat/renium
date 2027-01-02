@@ -307,3 +307,33 @@ pub(crate) fn prepare_publish_as(
         parameters,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use properties::tests::{answer, own_memory};
+
+    unsafe extern "system" fn fail(_: *mut u8) -> u32 {
+        0xE407
+    }
+
+    #[test]
+    fn a_prepared_save_tells_which_window_it_was_or_why_it_failed() -> Result<()> {
+        let prepared = |entrypoint: usize| -> Result<PreparedPublishAs> {
+            let mut parameters = vec![0; properties::SIZE];
+            properties::set_task(&mut parameters, 9, PUBLISH_TIMEOUT_MS);
+            Ok(PreparedPublishAs {
+                window_title: "Place - Roblox Studio".into(),
+                memory: own_memory()?,
+                entrypoint,
+                parameters,
+            })
+        };
+        let saved = prepared(answer as *const () as usize)?.publish()?;
+        assert_eq!(saved, "Place - Roblox Studio");
+        let failed = prepared(fail as *const () as usize)?.publish();
+        let told = format!("{:#}", failed.unwrap_err());
+        assert!(told.contains("Studio refused the property task"), "{told}");
+        Ok(())
+    }
+}

@@ -313,8 +313,194 @@ pub fn watch_auto_recovery_dialog_for_pid(pid: u32) {
 }
 
 #[cfg(test)]
+#[path = "x_server.rs"]
+mod x_server;
+
+#[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use serde_json::{Value, json};
+
+    use super::x_server::{Desktop, PROGRAM, ROOT, Shown, serve};
     use super::*;
+    use crate::studio::input::view::{Capture, picture};
+    use crate::studio::native::serializer::stand_in;
+    use crate::tests::support::{runs_alone_with, temp_dir};
+
+    const STUDIO: Window = PROGRAM + 1;
+    const OTHER: Window = 2 * PROGRAM + 1;
+    const VIEW: i64 = 77;
+    const ICONIC: u32 = 3;
+
+    /// Those of a window 6 wide and 5 high, each with its place in it.
+    fn pixels() -> Vec<u8> {
+        let rows = (0..5).flat_map(|y| (0..6).map(move |x| [x, y, 9, 0]));
+        rows.flatten().collect()
+    }
+
+    /// What the helper in Studio's Wine does to its window, or says of it.
+    fn wine(desktop: &Mutex<Desktop>, name: &str, arguments: &Value) -> Value {
+        match name {
+            "restore_minimized" => {
+                let mut desktop = desktop.lock_recover();
+                desktop.asked.push((STUDIO, "restored".into()));
+                desktop.draws = Some((2, STUDIO, pixels()));
+                let studio = desktop.windows.get_mut(&STUDIO).unwrap();
+                studio.set("WM_STATE", &[1]);
+                studio.set("WM_HINTS", &[2, 1, 1]);
+                // What the X server leaves there until Wine draws.
+                studio.pixels = [3, 2, 1, 0].repeat(30);
+                Value::Null
+            }
+            "find_view" => json!(VIEW),
+            "view_place" if arguments[0] == VIEW => {
+                let place = Place {
+                    view: VIEW,
+                    window: STUDIO.into(),
+                    size: (4, 3),
+                    scale: 1.0,
+                    shown: (0, 0, 4, 3),
+                };
+                json!([place, [[1, 2], [6, 5]]])
+            }
+            _ => Value::Null,
+        }
+    }
+
+    #[test]
+    fn a_studio_is_pictured_as_the_desktop_keeps_it_and_stays_behind_others() {
+        let display = format!("unix/:{}", 1000 + std::process::id() % 50_000);
+        if !runs_alone_with(
+            "studio::input::platform::tests::a_studio_is_pictured_as_the_desktop_keeps_it_and_stays_behind_others",
+            &[("DISPLAY", &display)],
+        ) {
+            return;
+        }
+        let (display, folder) = (std::env::var("DISPLAY").unwrap(), temp_dir("x"));
+        let display = display.rsplit(':').next().unwrap().parse().unwrap();
+        let access = crate::studio::input::preflight_capture_access;
+        let refused = access().unwrap_err().to_string();
+        assert!(refused.starts_with("Studio needs the desktop of this computer"));
+
+        let desktop = Arc::new(Mutex::new(Desktop::default()));
+        serve(display, folder.clone(), &desktop);
+        access().unwrap();
+        let pid = std::process::id();
+        {
+            let mut desktop = desktop.lock_recover();
+            desktop.processes = vec![(PROGRAM, pid), (2 * PROGRAM, pid + 1)];
+            let [focus, close] =
+                ["WM_TAKE_FOCUS", "WM_DELETE_WINDOW"].map(|name| desktop.atom(name));
+            for window in [STUDIO, OTHER] {
+                let mut shown = Shown {
+                    size: (6, 5),
+                    ..Shown::default()
+                };
+                shown.set("WM_STATE", &[ICONIC]);
+                shown.set("WM_HINTS", &[2, 1, ICONIC]);
+                shown.set("WM_PROTOCOLS", &[close, focus]);
+                desktop.windows.insert(window, shown);
+            }
+            desktop.list(&[STUDIO, OTHER]);
+        }
+        let of_wine = Arc::clone(&desktop);
+        let helper = stand_in(pid, &folder, Vec::new(), move |name, arguments, _| {
+            wine(&of_wine, name, arguments)
+        });
+        let asked = || std::mem::take(&mut desktop.lock_recover().asked);
+        let of_studio = |asked: &[&str]| {
+            let asked = asked.iter().map(|asked| (STUDIO, asked.to_string()));
+            asked.collect::<Vec<_>>()
+        };
+        let below = format!("_NET_RESTACK_WINDOW: [2, 0, 1, 0, 0] to {ROOT} as 180000");
+
+        // Minimized, it comes back behind all others and takes no focus.
+        let window = studio_window(pid).unwrap();
+        assert_eq!(
+            asked(),
+            of_studio(&[
+                "color 00010203",
+                "WM_PROTOCOLS: WM_DELETE_WINDOW",
+                "restored",
+                &below,
+                "no color",
+                "WM_PROTOCOLS: WM_DELETE_WINDOW, WM_TAKE_FOCUS",
+            ])
+        );
+        let drawn = desktop.lock_recover().draws.is_none();
+        assert!(drawn, "it was waited until Studio had drawn");
+
+        // The picture is that of the view, whatever covers it.
+        assert_eq!(window.place().unwrap().unwrap().shown, (1, 2, 4, 3));
+        assert_eq!(asked(), of_studio(&["kept whole"]));
+        let size = || Some((4, 3));
+        let (width, height, taken) =
+            crate::studio::input::capture_window_rgba(&window, &size, false).unwrap();
+        let wanted = (2..5).flat_map(|y| (1..5).map(move |x| [9, y, x, 255]));
+        assert_eq!((width, height), (4, 3));
+        assert_eq!(taken, wanted.flatten().collect::<Vec<u8>>());
+
+        let mut recording = Capture::new(&window).unwrap();
+        assert!(recording.runs());
+        let (width, height, taken) = (0..1000)
+            .find_map(|_| {
+                std::thread::sleep(Duration::from_millis(5));
+                let known = recording.next().into_iter();
+                known.filter_map(|(_, taken)| taken.unwrap()).next()
+            })
+            .expect("the recording has a picture");
+        assert_eq!((width, height), (4, 2), "with even sides");
+        let wanted = (2..4).flat_map(|y| (1..5).map(move |x| [x, y, 9, 0]));
+        assert_eq!(taken, wanted.flatten().collect::<Vec<u8>>());
+
+        // It is looked for only once.
+        drop(studio_window(pid).unwrap());
+        assert_eq!(asked(), [], "nothing is changed in a window that is shown");
+
+        // Studio was minimized while the picture was taken.
+        desktop
+            .lock_recover()
+            .windows
+            .get_mut(&STUDIO)
+            .unwrap()
+            .pixels = Vec::new();
+        let none = picture(&window.handle().unwrap().view, &size, (None, false));
+        assert!(
+            none.unwrap_err()
+                .to_string()
+                .starts_with("Studio's window has no picture now")
+        );
+
+        // The next window of a program goes behind, and no other one does.
+        open_behind("robloxstudio").unwrap();
+        let [studio, editor] = [PROGRAM + 9, 2 * PROGRAM + 9];
+        for (window, class) in [(editor, "kate\0kate\0"), (studio, "robloxstudiobeta.exe\0")] {
+            let mut desktop = desktop.lock_recover();
+            desktop.windows.entry(window).or_default().name(class);
+            let mut listed = vec![STUDIO, OTHER, editor];
+            listed.extend((window == studio).then_some(studio));
+            desktop.list(&listed);
+        }
+        let started = Instant::now();
+        let behind = loop {
+            let asked = asked();
+            if !asked.is_empty() {
+                break asked;
+            }
+            assert!(started.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(behind, [(studio, below)]);
+
+        let (end, nothing) = (("the end", ""), Value::Null);
+        let post = crate::studio::native::serializer::studio_post;
+        assert!(post(pid, "", end, b"", &nothing).is_err());
+        let (all, _) = helper.join().unwrap();
+        let count = |name: &str| all.iter().filter(|(asked, ..)| asked == name).count();
+        assert_eq!((count("find_view"), count("restore_minimized")), (1, 1));
+        std::fs::remove_file(format!("/tmp/.X11-unix/X{display}")).unwrap();
+    }
 
     /// As measured with Studio, maximized and as a dialog, and one without a frame.
     #[test]

@@ -277,3 +277,134 @@ pub(crate) fn disconnect_gamepad_runtimes(runtimes: &[String]) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+
+    /// Rodium with one client in it, which keeps what was played.
+    fn rodium() -> (View, Arc<Mutex<Vec<Value>>>) {
+        let pid = std::process::id();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let played = Arc::new(Mutex::new(Vec::new()));
+        let keeps = Arc::clone(&played);
+        std::thread::spawn(move || {
+            for client in server.incoming() {
+                let client = client.unwrap();
+                let mut lines = BufReader::new(&client).lines();
+                let token = lines.next().unwrap().unwrap();
+                let asked = lines.next().unwrap().unwrap();
+                let asked = serde_json::from_str::<Value>(&asked).unwrap();
+                assert_eq!(token, "the-token");
+                let result = match asked["method"].as_str() {
+                    Some("status") => json!({ "processes": [{ "name": "client", "pid": pid }] }),
+                    _ => {
+                        assert_eq!(asked["params"]["on"], "client");
+                        let events = asked["params"]["events"].as_array().unwrap();
+                        keeps.lock_recover().extend(events.iter().cloned());
+                        json!({})
+                    }
+                };
+                writeln!(&client, "{}", json!({ "id": 1, "result": result })).unwrap();
+            }
+        });
+        let file = crate::tests::support::temp_dir("mac-gamepad").join("rodium.json");
+        let ready = json!({ "port": port, "token": "the-token", "pid": pid });
+        std::fs::write(&file, ready.to_string()).unwrap();
+        (headless::Session(file).view(pid, true).unwrap(), played)
+    }
+
+    #[test]
+    fn what_a_player_holds_in_rodium_is_let_go_of() {
+        const CLIENT: &str = "a client in Rodium";
+        let (view, played) = rodium();
+        let events = || std::mem::take(&mut *played.lock_recover());
+        let client = Client {
+            player: Player::View(view),
+            connected: false,
+            slot: Some("Gamepad1".into()),
+            held: HeldControls::default(),
+            native_held: Vec::new(),
+        };
+        assert!(!release_gamepad_inputs(0, CLIENT).unwrap());
+        CLIENTS.lock_recover().insert(CLIENT.into(), client);
+
+        let (name, key_code) = ("ButtonA", 1000);
+        let button = |pressed| GamepadAction::Button {
+            name,
+            key_code,
+            pressed,
+        };
+        let stick = GamepadAction::Stick {
+            name: "Thumbstick1",
+            key_code: 1015,
+            x: 0.5,
+            y: -1.0,
+        };
+        let trigger = GamepadAction::Trigger {
+            name: "ButtonR2",
+            key_code: 1005,
+            value: 0.25,
+        };
+        let actions = [button(true), GamepadAction::Wait { ms: 20 }, stick, trigger];
+        let steps = actions.into_iter().enumerate().collect::<Vec<_>>();
+        let Ok(held) = execute_gamepad_actions(0, CLIENT, &steps) else {
+            panic!("it was not played")
+        };
+        assert_eq!(held.slot, "Gamepad1");
+        assert_eq!(held.held_buttons, ["ButtonA"]);
+        assert_eq!(
+            events(),
+            [
+                json!({ "key": "ButtonA", "state": "down" }),
+                json!({ "wait": 0.02 }),
+                json!({ "key": "Thumbstick1", "at": [0.5, -1.0] }),
+                json!({ "key": "ButtonR2", "at": [0.25] }),
+            ]
+        );
+        assert!(release_gamepad_inputs(0, CLIENT).unwrap());
+        assert_eq!(
+            events(),
+            [
+                json!({ "key": "ButtonA", "state": "up" }),
+                json!({ "key": "Thumbstick1", "at": [0.0, 0.0] }),
+                json!({ "key": "ButtonR2", "at": [0.0] }),
+            ]
+        );
+        assert!(release_gamepad_inputs(0, CLIENT).unwrap());
+        assert!(events().is_empty(), "it let go of the same twice");
+
+        let input = |name: &str, at| NativeInput {
+            code: 1,
+            name: name.into(),
+            at,
+        };
+        let pressed = [
+            input("W", None),
+            input("MouseButton2", Some((3, 4))),
+            input("MouseButton1", Some((5, 6))),
+        ];
+        for input in &pressed {
+            assert!(send_native_input(0, CLIENT, input, true).unwrap());
+        }
+        assert!(send_native_input(0, CLIENT, &pressed[2], false).unwrap());
+        let held = [
+            json!({ "key": "W", "state": "down" }),
+            json!({ "mouse": "right", "state": "down", "at": [3, 4] }),
+        ];
+        let left = |state| json!({ "mouse": "left", "state": state, "at": [5, 6] });
+        let all = [&held[..], &[left("down"), left("up")]].concat();
+        assert_eq!(events(), all);
+        release_native_inputs(CLIENT);
+        let let_go = held.map(|mut event| {
+            event["state"] = "up".into();
+            event
+        });
+        assert_eq!(events(), let_go);
+        release_native_inputs(CLIENT);
+        assert!(events().is_empty());
+        CLIENTS.lock_recover().remove(CLIENT);
+    }
+}

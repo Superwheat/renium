@@ -1,7 +1,7 @@
 //! Studio's own windows, panels and bars for `rbx sp`: what they show, and mouse
 //! and keyboard for them. Qt tells what it shows itself, and an engine draws the
 //! rest.
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 use std::thread;
@@ -26,7 +26,8 @@ const LOADS: Duration = Duration::from_secs(30);
 const STAYS: Duration = Duration::from_millis(1500);
 /// Studio takes no press for a menu for a second after it closed.
 const MENU_RESTS: Duration = Duration::from_millis(1200);
-static MENU_CLOSED: Mutex<Option<Instant>> = Mutex::new(None);
+/// When a menu closed in each Studio, until its main window is pressed.
+static MENU_CLOSED: Mutex<BTreeMap<u32, Instant>> = Mutex::new(BTreeMap::new());
 const MOST_LINES: usize = 200;
 const MOST_NAMED: usize = 15;
 const TEXT_CHARS: usize = 300;
@@ -1025,7 +1026,8 @@ impl Studio {
     pub(super) fn close(&self, window: &Window) -> Result<()> {
         self.ask(&format!("close\n{}", window.id))?;
         if window.is_menu() {
-            *MENU_CLOSED.lock().unwrap() = Some(Instant::now());
+            let mut closed = MENU_CLOSED.lock().unwrap();
+            closed.insert(self.pid, Instant::now());
         }
         Ok(())
     }
@@ -1252,8 +1254,8 @@ impl<'a> Hand<'a> {
     }
 
     fn hold(&mut self, button: &str, down: bool) -> Result<()> {
-        if down && self.window.is_main() {
-            let closed = MENU_CLOSED.lock().unwrap().take();
+        if self.window.is_main() {
+            let closed = MENU_CLOSED.lock().unwrap().remove(&self.studio.pid);
             let rests = closed.map(|closed| MENU_RESTS.saturating_sub(closed.elapsed()));
             thread::sleep(rests.unwrap_or_default());
         }
@@ -1602,6 +1604,8 @@ fn qt_key(name: &str) -> Option<(u32, u32)> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     fn told(items: Value) -> Vec<Told> {
@@ -1750,6 +1754,43 @@ mod tests {
             "Players [button]",
         ];
         assert_eq!(shows.lines(false).0, wanted);
+    }
+
+    /// The main window takes no press for about a second after a menu closed.
+    #[test]
+    fn a_press_in_the_main_window_alone_waits_after_a_menu_closed() {
+        let studio = Studio { pid: 4_200_000_001 };
+        let pressed = Arc::new(Mutex::new(Instant::now()));
+        let press = Arc::clone(&pressed);
+        serializer::stand_in::put(studio.pid, move |request| {
+            if request.contains(" 1 2 1 ") {
+                *press.lock().unwrap() = Instant::now();
+            }
+            Ok("{}".to_owned())
+        });
+        let window = |kind| Window {
+            id: "7".to_owned(),
+            kind,
+            shown: true,
+            title: String::new(),
+            name: String::new(),
+            at: [0.0, 0.0, 200.0, 100.0],
+        };
+        let waits = |kind| {
+            let items = json!([
+                { "up": 0, "role": 10, "at": [0, 0, 200, 100] },
+                { "up": 1, "role": 43, "at": [10, 10, 80, 20], "text": "Run" },
+            ]);
+            let shows = Shows::of(told(items), &[], false);
+            let click = json!({ "action": "click", "path": "Run" });
+            let closed = Instant::now();
+            studio.close(&window(Kind::Menu)).unwrap();
+            studio.act(&window(kind), shows, &[click]).unwrap();
+            pressed.lock().unwrap().duration_since(closed)
+        };
+        assert!(waits(Kind::Main) >= MENU_RESTS);
+        // A busy computer can take as long by itself, but not each time.
+        assert!((0..20).any(|_| waits(Kind::Panel) < MENU_RESTS));
     }
 
     #[test]

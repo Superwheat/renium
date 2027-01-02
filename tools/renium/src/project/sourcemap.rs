@@ -1559,6 +1559,57 @@ mod tests {
         written.recv_timeout(Duration::from_secs(20)).unwrap_err();
     }
 
+    /// What is written for each new map, and where git and Renium keep their
+    /// own, changes nothing in it.
+    #[test]
+    fn a_watched_project_is_mapped_again_for_its_own_files_alone() {
+        for writes in [true, false] {
+            let root = crate::system::files::canonical_path(&temp_dir("sourcemap-own")).unwrap();
+            let project = root.join(config::PROJECT_FILE_NAME);
+            std::fs::write(&project, r#"{"schemaVersion":1}"#).unwrap();
+            let service = root.join("src/ServerStorage");
+            std::fs::create_dir_all(&service).unwrap();
+            std::fs::write(service.join("Old.luau"), "return 1").unwrap();
+            let map = writes.then(|| root.join("sourcemap.json"));
+            let (made, maps) = std::sync::mpsc::channel();
+            let (followed, scripts) = (project.clone(), BTreeSet::from([service.join("Old.luau")]));
+            let follows = std::thread::spawn(move || {
+                let quiet = Duration::from_millis(50);
+                follow_project_files(&followed, map.as_deref(), quiet, |_| {
+                    if let Some(map) = &map {
+                        std::fs::write(map, "{}")?;
+                    }
+                    made.send(())?;
+                    Ok(Mapped {
+                        scripts: Arc::new(scripts.clone()),
+                        worked: Duration::ZERO,
+                        left: map.as_deref().and_then(written_at),
+                    })
+                })
+            });
+            let long = Duration::from_secs(60);
+            let rests = || {
+                let began = Instant::now();
+                maps.recv_timeout(long).unwrap();
+                while maps.recv_timeout(Duration::from_secs(1)).is_ok() {
+                    assert!(began.elapsed() < long, "it is mapped for its own map");
+                }
+            };
+            rests();
+            for own in [".git", ".renium"] {
+                let own = service.join(own);
+                std::fs::create_dir(&own).unwrap();
+                std::fs::write(own.join("Kept.luau"), "return 1").unwrap();
+                assert!(maps.recv_timeout(Duration::from_secs(1)).is_err());
+            }
+            std::fs::remove_file(service.join("Old.luau")).unwrap();
+            rests();
+            std::fs::remove_file(&project).unwrap();
+            follows.join().unwrap().unwrap();
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
     /// Only an instance with a script at or below it is given a file name
     /// and looked up on disk. The sourcemap is the one every instance gives.
     #[test]

@@ -6196,6 +6196,25 @@ fn result_viewport_size(result: &Value) -> Option<(i32, i32)> {
     Some((width.round() as i32, height.round() as i32))
 }
 
+/// A game whose window was minimized before it ever had a size has a screen of 1x1.
+fn without_size(viewport: Option<(i32, i32)>) -> bool {
+    viewport.is_some_and(|(width, height)| width <= 1 || height <= 1)
+}
+
+/// Whether the game had no size and has one now.
+fn gave_client_a_size(bridge: &BridgeServer, player: Option<&str>) -> Result<bool> {
+    if !cfg!(windows) {
+        return Ok(false);
+    }
+    let viewport = client_viewport_size(bridge, player);
+    if !without_size(viewport) {
+        return Ok(false);
+    }
+    let pid = bridge.studio_pid_for_selector(BridgeTarget::Client, player)?;
+    let viewport = recover_client_viewport(bridge, player, pid, viewport)?;
+    Ok(viewport.is_some() && !without_size(viewport))
+}
+
 #[cfg(windows)]
 fn recover_client_viewport(
     bridge: &BridgeServer,
@@ -6203,15 +6222,15 @@ fn recover_client_viewport(
     pid: u32,
     mut viewport: Option<(i32, i32)>,
 ) -> Result<Option<(i32, i32)>> {
-    if !viewport.is_some_and(|(width, height)| width <= 1 || height <= 1) {
+    if !without_size(viewport) {
         return Ok(viewport);
     }
     input_inject::recover_stalled_window_for_pid(pid)?;
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         thread::sleep(Duration::from_millis(25));
-        viewport = client_viewport_size(bridge, player);
-        if viewport.is_some_and(|(width, height)| width > 1 && height > 1) {
+        viewport = drawn_viewport_size(bridge, BridgeTarget::Client, player);
+        if viewport.is_some() && !without_size(viewport) {
             break;
         }
     }
@@ -6308,6 +6327,7 @@ fn play_virtual_input(
             .then(|| batch.first().filter(|action| is_click(action)))
             .flatten()
             .map(|click| (click["step"].as_u64(), TestClock::start()));
+        let asked = TestClock::start();
         batch
             .iter()
             .for_each(|action| note_held_input(&mut held, action));
@@ -6351,6 +6371,12 @@ fn play_virtual_input(
             let Some(failure) = virtual_input_failure(&batch, &result) else {
                 break result;
             };
+            if result["withoutSize"] == true && asked.seconds() < DRAWN_TARGET_WAIT {
+                if !gave_client_a_size(bridge, player)? {
+                    pause(bridge, CLICK_TARGET_POLL);
+                }
+                continue;
+            }
             let waits = awaited.is_some_and(|(step, clock)| {
                 result.get("failedStep").and_then(Value::as_u64) == step
                     && click_target_may_appear(&failure.message, step, &result)
@@ -6834,9 +6860,7 @@ fn gui_input_bounds(
     };
     let bounds = read()?;
     let bounds =
-        if result_viewport_size(&bounds).is_some_and(|(width, height)| width <= 1 || height <= 1) {
-            let pid = bridge.studio_pid_for_selector(BridgeTarget::Client, player)?;
-            recover_client_viewport(bridge, player, pid, result_viewport_size(&bounds))?;
+        if without_size(result_viewport_size(&bounds)) && gave_client_a_size(bridge, player)? {
             read()?
         } else {
             bounds
@@ -6955,24 +6979,12 @@ pub(crate) fn ui_result(args: &UiArgs, bridge: &BridgeServer) -> Result<Value> {
             player,
         )
     };
-    let result = read()?;
+    let mut result = read()?;
     ensure_plugin_api_ok(&result)?;
-    let result =
-        if !args.include_offscreen && result.get("count").and_then(Value::as_u64) == Some(0) {
-            let pid = bridge.studio_pid_for_selector(BridgeTarget::Client, player)?;
-            let viewport = client_viewport_size(bridge, player);
-            if viewport.is_some_and(|(width, height)| width <= 1 || height <= 1) {
-                recover_client_viewport(bridge, player, pid, viewport)?;
-                let result = read()?;
-                ensure_plugin_api_ok(&result)?;
-                result
-            } else {
-                result
-            }
-        } else {
-            result
-        };
-    let mut result = result;
+    if result["withoutSize"].take() == true && gave_client_a_size(bridge, player)? {
+        result = read()?;
+        ensure_plugin_api_ok(&result)?;
+    }
     let wrong = looks::lines(&json!({ "lines": result["looksWrong"].take() }), None);
     result["looksWrong"] = json!(looks::told(
         bridge,
@@ -10975,17 +10987,18 @@ mod play_state_tests {
             });
             sessions::began(Instant::now(), 0, window, plan, saves, Every::default());
             let stopped = sessions::how_it_ended(&bridge, window).unwrap();
-            assert_eq!(stopped, "Play was stopped 0 s ago by `rbx `");
+            let at_once = sessions::at_once;
+            assert_eq!(at_once(&stopped), "Play was stopped 0 s ago by `rbx `");
             let window = "ends-itself";
             let stopping = sessions::stopping(window, false);
             let stopped = sessions::over(&bridge, window).unwrap();
-            assert_eq!(stopped, "Play was stopped 0 s ago by `rbx `");
+            assert_eq!(at_once(&stopped), "Play was stopped 0 s ago by `rbx `");
             drop(stopping);
             let ended = sessions::over(&bridge, window).unwrap();
             let _bound = crate::studio::bridge::bind_request_edit_runtime(window);
             assert_eq!(
-                bridge.no_client(&[], Some("1")),
-                format!("{ended}. `rbx play -s` starts one")
+                at_once(&bridge.no_client(&[], Some("1"))),
+                at_once(&format!("{ended}. `rbx play -s` starts one"))
             );
             ended.split_once(" by `rbx ` ").unwrap().1.to_string()
         };

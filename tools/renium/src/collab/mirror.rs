@@ -1936,6 +1936,20 @@ mod tests {
         }
     }
 
+    /// It can go at any moment, also right before it is read for the room.
+    #[test]
+    fn a_file_that_goes_for_a_moment_as_it_is_read_stays_in_the_room() {
+        let (mut host, mut guest) = joined_pair();
+        crate::system::files::away_for_a_moment(&host.root.join(FILE));
+        // One that only the room has costs no second look at the disk.
+        let new = host.mirror().settle("wally.toml", &mut BTreeSet::new());
+        assert!(!new.unwrap() && !host.root.join(FILE).exists());
+        let read = host.mirror().settle(FILE, &mut BTreeSet::new());
+        assert_eq!(read.unwrap_err().to_string(), "it is being replaced");
+        exchange(&mut host, &mut guest);
+        assert_eq!(guest.read(), FIVE);
+    }
+
     #[test]
     fn a_crlf_save_merges_with_a_remote_edit_that_arrived_first() {
         let (mut host, mut guest) = joined_pair();

@@ -2286,16 +2286,14 @@ fn validate_settings_record_properties(instances: &[SettingsBytecodeInstance]) -
 
 fn validate_settings_hierarchy(instances: &[SettingsBytecodeInstance]) -> Result<()> {
     let check_ids = || -> Result<()> {
-        // Ids that differ seldom share a hash, so few are compared.
+        // Ids that differ seldom share a hash, so they are seldom compared.
         let hasher = ahash::RandomState::new();
         let hash = |instance: &SettingsBytecodeInstance| hasher.hash_one(&instance.settings_id);
         let hashes = instances.par_iter().with_min_len(1024).map(hash);
         let mut hashes = hashes.collect::<Vec<_>>();
         hashes.par_sort_unstable();
-        let shared = hashes.array_windows().filter(|[hash, next]| hash == next);
-        let shared = shared.map(|[hash, _]| *hash).collect::<AHashSet<_>>();
-        let empty = hasher.hash_one("");
-        if hashes.binary_search(&empty).is_err() && shared.is_empty() {
+        let differ = hashes.array_windows().all(|[hash, next]| hash != next);
+        if differ && hashes.binary_search(&hasher.hash_one("")).is_err() {
             return Ok(());
         }
         let mut settings_ids = AHashSet::new();
@@ -2304,7 +2302,7 @@ fn validate_settings_hierarchy(instances: &[SettingsBytecodeInstance]) -> Result
             if id.is_empty() {
                 bail!("Settings bytecode instance {index} has an empty settings id");
             }
-            if shared.contains(&hasher.hash_one(id)) && !settings_ids.insert(id) {
+            if !settings_ids.insert(id) {
                 bail!("Settings bytecode contains duplicate settings id {id}");
             }
         }
@@ -6619,6 +6617,54 @@ mod tests {
             &first,
             &cached_settings_document(&bytes).unwrap()
         ));
+    }
+
+    #[test]
+    fn every_instance_of_a_store_has_an_id_of_its_own() {
+        let mut instances = (0..3_000)
+            .map(|index| hierarchy_instance(format!("id-{index}"), (index > 0).then_some(0)))
+            .collect::<Vec<_>>();
+        let refused = |instances: &[SettingsBytecodeInstance]| {
+            validate_settings_hierarchy(instances)
+                .unwrap_err()
+                .to_string()
+        };
+        validate_settings_hierarchy(&instances).unwrap();
+        instances[2_900].settings_id = "id-7".into();
+        assert_eq!(
+            refused(&instances),
+            "Settings bytecode contains duplicate settings id id-7"
+        );
+        instances[2_900].settings_id.clear();
+        assert_eq!(
+            refused(&instances),
+            "Settings bytecode instance 2900 has an empty settings id"
+        );
+    }
+
+    #[test]
+    fn a_store_is_copied_only_where_studio_keeps_another_value() {
+        let mut label = hierarchy_instance("label", None);
+        label.properties.insert("TextScaled".into(), json!(true));
+        label.properties.insert("TextWrapped".into(), json!(true));
+        label.attributes.insert("Speed".into(), json!(4.5));
+        let mut document = SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: vec![label],
+        };
+        assert!(forced_properties_settled_document(&document).is_none());
+        assert!(canonical_attribute_document(&document).is_none());
+        let label = &mut document.instances[0];
+        label.properties.insert("TextWrapped".into(), json!(false));
+        let color = json!({ "BrickColor": 194 });
+        label.attributes.insert("Color".into(), color);
+        let settled = forced_properties_settled_document(&document).unwrap();
+        assert_eq!(settled.instances[0].properties["TextWrapped"], true);
+        let copy = canonical_attribute_document(&document).unwrap();
+        assert_eq!(
+            copy.instances[0].attributes["Color"],
+            json!({ "_type": "BrickColor", "number": 194 })
+        );
     }
 
     #[test]

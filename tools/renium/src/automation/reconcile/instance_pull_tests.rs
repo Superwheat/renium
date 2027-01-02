@@ -2259,3 +2259,61 @@ fn files_of_a_service_are_written_beside_one_the_project_maps() -> Result<()> {
     }
     Ok(())
 }
+
+/// A capture of one instance alone holds no reference: where a push gave it
+/// another one since the last pull, all of its service is captured.
+#[test]
+fn an_instance_above_many_is_not_pulled_alone_after_a_push_of_its_reference() {
+    use crate::automation::reconcile::structure_pull::{CapturedRows, PushedStore, StructurePull};
+    let store = |target: usize| {
+        let named = |number: usize| json!({"UniqueId": unique_id(&format!("u{number}"))});
+        let mut holder = named(2);
+        holder["Value"] = json!({"_type": "Ref", "instanceIndex": target});
+        let mut rows = vec![
+            row("1", "Workspace", "Workspace", None, named(1)),
+            row("2", "Box", "ObjectValue", Some(0), holder),
+        ];
+        rows.extend((3..20).map(|number: usize| {
+            let (id, name) = (number.to_string(), format!("Part{number}"));
+            row(&id, &name, "Part", Some(1), named(number))
+        }));
+        encoded(&settings_document(rows))
+    };
+    let (held, files) = (store(3), store(4));
+    let known = |numbers: &[u64]| numbers.iter().map(|n| Some(format!("u{n}"))).collect();
+    let target = ["Workspace".to_string()];
+    let mut changed = touched("0_2", &["Workspace", "Box"], &[]);
+    changed.fields.as_mut().unwrap().attributes = true;
+    let changed = [changed];
+    let attributes = Map::from_iter([("Mine".to_string(), json!(7))]);
+    let pull = |pushed: Option<&PushedStore<'_>>| {
+        let mut plan = StructurePull::plan(&target, &held, &changed, &known)?;
+        assert_eq!((plan.alone.len(), plan.roots.len()), (1, 0));
+        let references = plan.references().unwrap();
+        let values = Map::from_iter([("UniqueId".to_string(), unique_id("u2"))]);
+        let captured = CapturedRows {
+            alone: vec![CapturedInstance {
+                name: "Box".into(),
+                class_name: "ObjectValue".into(),
+                parent: None,
+                values: CapturedValues {
+                    properties: values,
+                    attributes: attributes.clone(),
+                    overlaid: Default::default(),
+                },
+            }],
+            ..CapturedRows::default()
+        };
+        let taken = plan.apply(captured, &known, (&references, None, true), pushed)?;
+        let now = decode_settings_bytecode(&taken.store.unwrap().0).unwrap();
+        Ok::<_, String>(now.instances[1].attributes.clone())
+    };
+    assert_eq!(pull(None), Ok(attributes.clone()));
+    let pushed = PushedStore::of(&held, &files).unwrap();
+    assert!(pushed.is_some());
+    assert!(
+        pull(pushed.as_ref())
+            .unwrap_err()
+            .contains("a push sent it")
+    );
+}

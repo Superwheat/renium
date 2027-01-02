@@ -6,7 +6,7 @@ use crate::settings::bytecode::blocks::same_structure_frame;
 use crate::settings::equivalence::a_pull_changes;
 use crate::snapshot::export::{SettledFiles, is_store_path};
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum SnapshotEntry {
     Directory,
     File(FileBytes),
@@ -19,7 +19,7 @@ impl SnapshotEntry {
     }
 }
 
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct ProjectSnapshot {
     pub(crate) entries: PathMap<SnapshotEntry>,
 }

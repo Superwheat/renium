@@ -344,6 +344,49 @@ fn a_place_studio_does_not_write_itself_is_saved_from_what_the_plugin_sends() ->
     Ok(())
 }
 
+/// The values of a service itself come from the file that Studio writes of it.
+#[cfg(target_os = "linux")]
+#[test]
+fn what_a_service_itself_has_is_read_from_studios_own_file() -> Result<()> {
+    use crate::studio::bridge::routing_tests::{connect, edit_info, fixture as bridge};
+
+    if !crate::tests::support::runs_in_its_own_process(
+        "studio::native::editor::save_snapshot_tests::what_a_service_itself_has_is_read_from_studios_own_file",
+    ) {
+        return Ok(());
+    }
+    let folder = crate::tests::support::temp_dir("service-root");
+    let _helper =
+        serializer::stand_in(
+            std::process::id(),
+            &folder,
+            fixture()?.0,
+            |name, _, _| match name {
+                "studio_window_title" => json!("Place - Roblox Studio"),
+                "write_snapshot" => json!({
+                    "instance_count": 3, "output_size": 7, "trace_ms": 0.0, "discover_ms": 0.0,
+                    "helper_ms": 0.0, "invoke_ms": 0.0, "validate_ms": 0.0, "context_ms": 0.0,
+                    "collect_ms": 0.0, "serialize_ms": 0.0, "write_ms": 0.0, "elapsed_ms": 0.0,
+                }),
+                _ => Value::Null,
+            },
+        );
+    let bridge = bridge();
+    let _studio = connect(&bridge, 0, edit_info("edit", 21));
+    let database = rbx_reflection_database::get()?;
+    let own = read_live_service_root_property_values(&bridge, "Workspace", database)?;
+    assert_eq!(own["Gravity"], json!(196.2_f32));
+    let none = read_live_service_root_property_values(&bridge, "Players", database).unwrap_err();
+    assert_eq!(
+        none.to_string(),
+        "Native snapshot omitted Players root properties"
+    );
+    let left = |folder: &Path| fs::read_dir(folder).map_or(0, |files| files.count());
+    assert_eq!(left(&folder), 0);
+    assert_eq!(left(&std::env::temp_dir().join("renium-native")), 0);
+    Ok(())
+}
+
 #[test]
 fn a_place_saved_without_the_native_part_keeps_its_unique_ids() -> Result<()> {
     let root = crate::tests::support::temp_dir("save-unique-ids");

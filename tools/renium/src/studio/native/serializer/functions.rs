@@ -497,6 +497,62 @@ mod tests {
         );
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn a_save_to_roblox_names_its_place_and_what_it_may_do() {
+        let asked = |universe, place, group, kind| {
+            publish_as_input(universe, place, group, true, false, true, kind)
+        };
+        let input = asked(7, 8, 9, 10).unwrap();
+        let words = [20, 32, 36, 40, 44]
+            .map(|at| u32::from_le_bytes(input.bytes[at..at + 4].try_into().unwrap()));
+        assert_eq!((input.mode, words), (11, [11, 1, 0, 1, 32]));
+        let named = [7u64, 8, 9, 10].map(u64::to_le_bytes).concat();
+        assert_eq!(input.bytes[56..], named);
+        for (universe, place, group, kind) in
+            [(0, 8, 9, 10), (7, 0, 9, 10), (7, 8, -1, 10), (7, 8, 9, 0)]
+        {
+            assert!(asked(universe, place, group, kind).is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_post_goes_the_direct_way_or_the_one_that_yields() {
+        let post = || post_input("https://apis.roblox.com/a", "application/json").unwrap();
+        let plan = PostPlan {
+            layout: 1,
+            http_ctor: 2,
+            http_post: 3,
+            http_dtor: 4,
+            status_error_vtable: 5,
+            body_offset: 6,
+            size_slot: 7,
+            data_slot: 8,
+            what_slot: 9,
+        };
+        let (mut direct, asked) = (post(), post().bytes);
+        direct.attach_post_plan(&plan).unwrap();
+        assert_eq!(direct.mode, 10);
+        assert_eq!(direct.bytes[..52], asked[..52]);
+        assert_eq!(direct.bytes[52..56], 1u32.to_le_bytes());
+        let functions = [2u64, 3, 4, 5].map(u64::to_le_bytes).concat();
+        let slots = [6u32, 7, 8, 9].map(u32::to_le_bytes).concat();
+        assert_eq!(
+            direct.bytes[56..],
+            [&asked[56..], &functions, &slots].concat()
+        );
+
+        let mut yields = post();
+        yields.downgrade_post_to_yield(3).unwrap();
+        assert_eq!(yields.mode, 5);
+        assert_eq!(yields.bytes[20..24], 5u32.to_le_bytes());
+        assert_eq!(yields.bytes[52..56], 3u32.to_le_bytes());
+        assert_eq!(yields.bytes[56..], asked[56..]);
+        assert!(yields.attach_post_plan(&plan).is_err());
+        assert!(yields.downgrade_post_to_yield(3).is_err());
+    }
+
     #[test]
     fn a_post_takes_a_roblox_address_and_a_plain_content_type() {
         let multipart = "multipart/form-data; boundary=renium-1f";

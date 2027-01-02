@@ -1043,7 +1043,67 @@ pub(crate) fn studio_post(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    use super::*;
+
+    /// Answers a call as the helper in Studio does, with what it was sent.
+    pub(in super::super) unsafe extern "system" fn answer(parameters: *mut u8) -> u32 {
+        // SAFETY: both are as `invoke` passes them on.
+        let (parameters, body) = unsafe {
+            let parameters = std::slice::from_raw_parts_mut(parameters, SIZE);
+            let [at, length] = [132032, 132040].map(|at| read_u64(parameters, at).unwrap());
+            let body = match at {
+                0 => &[][..],
+                at => std::slice::from_raw_parts(at as *const u8, length as usize),
+            };
+            (parameters, body)
+        };
+        let operation = read_u32(parameters, 65912).unwrap();
+        let said = format!("{operation} {}", String::from_utf8_lossy(body));
+        put_u32(parameters, STATUS, 4);
+        put_u32(parameters, EXCEPTION_CODE, u32::from(body == b"refused"));
+        put_u32(parameters, 88, said.len() as u32);
+        parameters[96..96 + said.len()].copy_from_slice(said.as_bytes());
+        0
+    }
+
+    /// This process, for a Studio that passed its probes.
+    pub(in super::super) fn own_memory() -> Result<ProcessMemory> {
+        let memory = ProcessMemory::open(std::process::id())?;
+        memory.verified.set(true);
+        Ok(memory)
+    }
+
+    #[test]
+    fn a_prepared_post_brings_its_body_and_the_answer() -> Result<()> {
+        let mut prepared = NativeProperty {
+            class_name: "DataModel".into(),
+            instance_id: String::new(),
+            property: "Name".into(),
+            memory: std::rc::Rc::new(own_memory()?),
+            parameters: vec![0; SIZE],
+            entrypoint: answer as *const () as usize,
+            deadline: Instant::now(),
+        };
+        let limit = Duration::from_secs(20);
+        let told = prepared.post(b"a body", limit).unwrap_err().to_string();
+        assert!(told.contains("A post was not prepared"), "{told}");
+        for mode in [5, 10] {
+            put_u32(&mut prepared.parameters, INPUT + 20, mode);
+            for body in ["a body", "refused"] {
+                let answer = prepared.post(body.as_bytes(), limit)?;
+                let refused = body == "refused";
+                let expected = serde_json::json!({
+                    "httpError": refused, "text": format!("9 {body}"),
+                });
+                assert_eq!(answer, expected);
+                assert_eq!(prepared.parameters.len(), SIZE);
+            }
+        }
+        assert!(prepared.post(b"", limit).is_err());
+        Ok(())
+    }
+
     #[test]
     fn property_batch_matches_every_target_and_answers_each_field() {
         let result = crate::tests::support::native_test("renium-property-exception-test")
@@ -1175,8 +1235,6 @@ mod tests {
             }
         }
     }
-
-    use super::*;
 
     #[test]
     fn engine_allocator_preserves_history_strings_and_delayed_callbacks() {

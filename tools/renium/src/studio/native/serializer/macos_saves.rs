@@ -14,7 +14,7 @@ use super::image::{Image, one};
 use super::panels::{Call, users};
 use super::*;
 
-const SAVES_REQUEST: u32 = 12;
+pub(super) const SAVES_REQUEST: u32 = 12;
 const NOP: u32 = 0xd503_201f;
 /// A jump to where a register says; a return differs by one bit that this leaves out.
 const JUMP: u32 = 0xd61f_0000;

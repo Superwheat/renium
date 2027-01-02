@@ -3358,7 +3358,9 @@ pub(crate) fn merge_build_into_base_dom(
     geometry: crate::rbx::encode::EngineGeometry,
 ) -> (RbxWeakDom, Vec<RbxRef>) {
     let fill = crate::app::profile::span("save merge engine geometry");
-    crate::rbx::encode::fill_engine_geometry_from_cache(&mut dom, &geometry);
+    for told in crate::rbx::encode::fill_engine_geometry_from_cache(&mut dom, &geometry) {
+        crate::app::output::log_global(4, format_args!("[renium] {told}"));
+    }
     drop(geometry);
     drop(fill);
     let services = crate::app::profile::span("save merge services");
@@ -4332,6 +4334,33 @@ fn a_row_whose_content_names_an_instance_is_kept_for_the_supplemental_pass() -> 
         .collect::<Vec<_>>();
     assert_eq!(kept, [3]);
     Ok(())
+}
+
+/// A service has the name of its class in a path only where it stands as one.
+#[cfg(test)]
+#[test]
+fn a_path_names_a_service_by_its_class_at_the_top_of_a_place_alone() {
+    use rbx_dom_weak::InstanceBuilder as Builder;
+
+    let lighting = || Builder::new("Lighting").with_name("Mine");
+    for (root, top, below) in [
+        ("DataModel", "Lighting", "Lighting.Mine"),
+        ("Folder", "Model.Mine", "Model.Mine.Mine"),
+    ] {
+        let mut dom = RbxWeakDom::new(Builder::new(root).with_name("Model"));
+        let first = dom.insert(dom.root_ref(), lighting());
+        let second = dom.insert(first, lighting());
+        let mut paths = RbxDomPaths::new(&dom);
+        for (instance, path) in [(first, top), (second, below)] {
+            assert_eq!(paths.parts(instance).0.join("."), path);
+        }
+        // Each instance on the way is looked at once for all below it.
+        paths.key(second);
+        assert_eq!(paths.keys.len(), 3);
+    }
+    let service = RbxWeakDom::new(Builder::new("Lighting").with_name("Mine"));
+    let mut paths = RbxDomPaths::new(&service);
+    assert_eq!(paths.parts(service.root_ref()).0, ["Lighting"]);
 }
 
 /// The temporary file of a project lies in its `.renium`, not beside the target.

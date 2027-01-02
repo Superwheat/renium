@@ -35,14 +35,16 @@ impl Event {
     }
 
     fn told(&self) -> String {
-        // The tests compare whole sentences, however busy the machine is.
-        let seconds = if cfg!(test) {
-            0
-        } else {
-            self.at.elapsed().as_secs()
-        };
+        let seconds = self.at.elapsed().as_secs();
         format!("{seconds} s ago by `rbx {}`", self.by.command)
     }
+}
+
+/// What was told, as if no time had gone by: a busy machine takes some.
+#[cfg(test)]
+pub(super) fn at_once(told: &str) -> String {
+    let seconds = regex::Regex::new(r"\d+ s ago").unwrap();
+    seconds.replace_all(told, "0 s ago").into_owned()
 }
 
 enum End {
@@ -594,7 +596,10 @@ mod tests {
                 Every::default(),
             );
         };
-        let hears = |agent: &str, process: u32| by(agent, process, "l", || news(window, false));
+        let hears = |agent: &str, process: u32| {
+            let news = by(agent, process, "l", || news(window, false));
+            news.iter().map(|news| at_once(news)).collect::<Vec<_>>()
+        };
         let nothing = Vec::<String>::new();
         let restart = "This is a new Play, started 0 s ago by `rbx play -r`; what was set up in the last one is gone";
         let old_code = "This Play runs the code from before Shop.luau, Pets/init.luau changed; `rbx play -r` runs the new code";
@@ -619,10 +624,8 @@ mod tests {
 
         by("ann", 8, "play -x", || ended(window, false));
         let ended_by_ann = "Play was stopped 0 s ago by `rbx play -x`";
-        assert_eq!(
-            how_it_ended(&fixture(), window).as_deref(),
-            Some(ended_by_ann)
-        );
+        let told = how_it_ended(&fixture(), window).unwrap();
+        assert_eq!(at_once(&told), ended_by_ann);
         by("bob", 9, "play -r", begin);
         assert_eq!(hears("ann", 10), nothing);
 
@@ -651,7 +654,10 @@ mod tests {
             );
             tries(window, "--with ../new", "Shop.luau is another", false);
         });
-        let hears = |agent: &str| by(agent, 2, "lc", || news(window, false));
+        let hears = |agent: &str| {
+            let news = by(agent, 2, "lc", || news(window, false));
+            news.iter().map(|news| at_once(news)).collect::<Vec<_>>()
+        };
         let unread = crate::daemon::fixture_request_notices(Caller {
             agent: "bob".to_string(),
             ..Caller::default()
@@ -677,8 +683,9 @@ mod tests {
                 "Still the Play of another agent that tries scripts with --with ../new, started 0 s ago by `rbx play -s --with ../new`"
             ]
         );
+        let in_way = by("bob", 3, "play -s", || in_the_way(window));
         assert_eq!(
-            by("bob", 3, "play -s", || in_the_way(window)),
+            at_once(&in_way),
             "a session of another agent is running, started 0 s ago by `rbx play -s --with ../new` (`-w 300` waits for its end)"
         );
         let own = by("ann", 3, "play -s", || in_the_way(window));
@@ -706,9 +713,10 @@ mod tests {
             });
         };
         let hears = |agent: &str, window: &str, project: &str, runs: bool| {
-            by(agent, 2, "sc", || {
+            let told = by(agent, 2, "sc", || {
                 take_over_closed(window, Path::new(project), |_, _| runs)
-            })
+            });
+            told.map(|told| at_once(&told))
         };
         let gone = Some("The Play started 0 s ago by `rbx play -s` ended when its Studio closed");
 
@@ -726,7 +734,8 @@ mod tests {
         assert_eq!(hears("eve", "closed-2", "game", false), None);
         assert_eq!(hears("ann", "closed-2", "game", false).as_deref(), gone);
         assert_eq!(hears("ann", "closed-2", "game", false), None);
-        assert_eq!(how_it_ended(&fixture(), "closed-2").as_deref(), gone);
+        let told = how_it_ended(&fixture(), "closed-2").unwrap();
+        assert_eq!(Some(at_once(&told).as_str()), gone);
         let (plan, saves) = launched_as("closed-2").unwrap();
         assert_eq!(
             (plan, saves.mode),
@@ -747,5 +756,30 @@ mod tests {
         start("ann", "closed-4", "other");
         by("ann", 5, "sx --terminate", || closed("closed-4"));
         assert_eq!(hears("ann", "closed-5", "other", false), None);
+    }
+
+    #[test]
+    fn a_session_is_told_with_the_seconds_since_it_began() {
+        let window = "told-later";
+        let before = Instant::now() - Duration::from_secs(90);
+        let saves = Saves {
+            mode: SavesMode::Real,
+            block_http: false,
+        };
+        by("ann", 1, "play -s", || {
+            began(
+                before,
+                7,
+                window,
+                PlayLaunchPlan::Play,
+                saves,
+                Every::default(),
+            );
+        });
+        let told = by("bob", 2, "play -s", || in_the_way(window));
+        let (_, seconds) = told.split_once("started ").unwrap();
+        let (seconds, _) = seconds.split_once(" s ago").unwrap();
+        let since = before.elapsed().as_secs();
+        assert!((90..=since).contains(&seconds.parse().unwrap()), "{told}");
     }
 }

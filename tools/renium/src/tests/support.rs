@@ -702,7 +702,8 @@ fn run_alone(
     Some(ran.unwrap())
 }
 
-fn runs_alone_with(test: &str, environment: &[(&str, &str)]) -> bool {
+/// `runs_in_its_own_process` with these variables.
+pub(crate) fn runs_alone_with(test: &str, environment: &[(&str, &str)]) -> bool {
     let Some(ran) = run_alone(test, &[], environment) else {
         return true;
     };

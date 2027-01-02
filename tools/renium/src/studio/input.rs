@@ -1544,7 +1544,7 @@ mod platform {
         })
     }
 
-    fn verified_handle(pid: u32, view: CaptureCandidate) -> WindowHandle {
+    pub(super) fn verified_handle(pid: u32, view: CaptureCandidate) -> WindowHandle {
         WindowHandle {
             viewport: view.hwnd,
             view: std::sync::Mutex::new(View::new(pid, view.hwnd as i64)),
@@ -3007,6 +3007,24 @@ mod platform {
         enlarged
     }
 
+    /// Whether the window of `pid` has the button OK and one nobody gave it,
+    /// and where it stood before and after it was moved.
+    #[cfg(test)]
+    pub(super) fn tried_window(pid: i32) -> Result<(bool, bool, [[f64; 2]; 2])> {
+        let application = ax_application(pid)?;
+        let has = |title| find_ax_button(application, title, 12).is_some();
+        let found = (has("OK"), has("Cancel"));
+        let window = find_ax_element(application, 1, &|element| {
+            ax_string_attribute(element, "AXRole").as_deref() == Some("AXWindow")
+        })
+        .context("it shows no window")?;
+        let place = || ax_pair(window, "AXPosition", K_AX_VALUE_CG_POINT_TYPE);
+        let [x, y] = place()?;
+        let to = [x + 20.0, y + 30.0];
+        set_ax_pair(window, "AXPosition", K_AX_VALUE_CG_POINT_TYPE, to)?;
+        Ok((found.0, found.1, [[x, y], place()?]))
+    }
+
     fn find_ax_element(
         element: AXUIElementRef,
         depth: usize,
@@ -3732,7 +3750,10 @@ mod platform {
 
     /// One entry per prompt window of the process; none when its windows
     /// could not be listed.
-    fn system_prompt_texts(pid: i32, deadline: std::time::Instant) -> Vec<Option<String>> {
+    pub(super) fn system_prompt_texts(
+        pid: i32,
+        deadline: std::time::Instant,
+    ) -> Vec<Option<String>> {
         let Ok(application) = ax_application(pid) else {
             return Vec::new();
         };
@@ -3926,6 +3947,24 @@ fn startup_dialogs_only_acknowledge_known_notices() {
     }
 }
 
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn a_studio_without_the_package_notice_has_none_accepted() {
+    let watcher = watch_package_changes_dialog(std::process::id());
+    if accessibility_granted() {
+        assert!(!watcher.unwrap().finish().unwrap());
+    } else {
+        let told = watcher.err().unwrap().to_string();
+        assert!(told.contains("Accessibility permission"), "{told}");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_view_tests;
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_window_tests;
+
 #[cfg(all(test, windows))]
 mod windows_of_studio {
     use super::platform;
@@ -3944,7 +3983,7 @@ mod windows_of_studio {
 
     /// The windows of Studio leave a new title to Windows, which tells of it. Of
     /// one of a `STATIC` it does not.
-    static STUDIO: LazyLock<Vec<u16>> = LazyLock::new(|| {
+    pub(super) static STUDIO: LazyLock<Vec<u16>> = LazyLock::new(|| {
         let class = wide("QtReniumTest");
         let mut described: WNDCLASSW = unsafe { std::mem::zeroed() };
         described.lpfnWndProc = Some(DefWindowProcW);
@@ -4021,6 +4060,35 @@ mod windows_of_studio {
         }
         unsafe { DestroyWindow(studio) };
         unsafe { DestroyWindow(own) };
+    }
+
+    #[test]
+    fn the_package_notice_is_accepted_while_it_is_watched_for() {
+        if !crate::tests::support::runs_in_its_own_process(
+            "studio::input::windows_of_studio::the_package_notice_is_accepted_while_it_is_watched_for",
+        ) {
+            return;
+        }
+        let (say, said) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let studio = window(&STUDIO, "Place - Roblox Studio");
+            say.send(studio.is_some()).unwrap();
+            let Some(studio) = studio else { return };
+            let [text, title] = [super::PACKAGE_CHANGES_MESSAGE, "Roblox Studio"].map(wide);
+            unsafe { MessageBoxW(studio, text.as_ptr(), title.as_ptr(), MB_OK) };
+            say.send(true).unwrap();
+            unsafe { DestroyWindow(studio) };
+        });
+        if !said.recv().unwrap() {
+            return;
+        }
+        let watcher = super::watch_package_changes_dialog(std::process::id()).unwrap();
+        let accepted = said.recv_timeout(std::time::Duration::from_secs(30));
+        assert!(accepted.is_ok(), "the notice stays open");
+        assert!(watcher.finish().unwrap());
+        let gone = super::watch_package_changes_dialog(std::process::id());
+        let error = gone.err().expect("the window is closed").to_string();
+        assert!(error.starts_with("No Studio window found"), "{error}");
     }
 
     #[test]

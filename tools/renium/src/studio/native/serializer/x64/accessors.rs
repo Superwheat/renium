@@ -605,6 +605,10 @@ mod tests {
         assert_eq!(output_reader(&image, binding).unwrap(), (0, first, 0x10));
         assert_eq!(number_setter(&image, binding, 4).unwrap(), (0x20, 0x40));
         assert!(number_setter(&image, binding, 8).is_err());
+        assert_eq!(
+            member_functions(&image, binding),
+            BTreeSet::from([(0x20, 0x40)])
+        );
         assert_eq!(number_field(&image, number as usize), Some((0x7c, 4)));
         for described in described {
             let invoker = image.methods(described)[1];

@@ -626,8 +626,10 @@ def a_linked_file_goes_alone(ctx: Context):
     ctx.rbx("lk", timeout=60)
     before = len(_log())
     _push(ctx)
-    read = [int(count) for count in re.findall(r"export start: .*services=(\d+)", _log()[before:])]
-    ctx.expect(all(count < 4 for count in read), f"services read by the push: {read}")
+    said = _log()[before:]
+    read = [int(count) for count in re.findall(r"export start: .*services=(\d+)", said)]
+    why = re.findall(r".*(?:cache miss|baseline).*", said)
+    ctx.expect(all(count < 4 for count in read), f"services read by the push: {read}, {why}")
     told = ctx.luau("return { game.ReplicatedStorage.Shared.Tool.Source, game.ServerStorage.Tool.Source }")
     ctx.expect(all("320" in text for text in told), f"both copies are in Studio: {told}")
     _alike(ctx, "an edit of a linked file")

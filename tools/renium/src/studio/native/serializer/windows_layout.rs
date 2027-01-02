@@ -300,6 +300,11 @@ mod tests {
             ]
         );
         assert!(needs().count() > 20);
+        assert_eq!(windows_and_libraries(true), "its windows");
+        assert_eq!(
+            windows_and_libraries(false),
+            "its windows and the libraries that are not beside this file"
+        );
         assert_eq!(
             quoted_after("guard(module, ").collect::<Vec<_>>(),
             [

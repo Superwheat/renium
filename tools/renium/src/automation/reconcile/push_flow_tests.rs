@@ -11,6 +11,7 @@ use crate::snapshot::export::{PublicationStep, hook_publication_steps};
 use crate::tests::support::Cases;
 
 mod day_sim;
+mod seldom;
 
 type Capture = Box<dyn FnOnce(&BoundContext) -> Result<ProjectSnapshot>>;
 struct MutationInput<'a> {

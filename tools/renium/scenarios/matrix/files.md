@@ -57,7 +57,9 @@ Size small = baseplate fixture. All rows run on Windows, macOS and Linux.
 | TOOL-004 | save | `save` | the file has what only Studio had; Studio stays open |
 | TOOL-005 | frame rate | `fps unlock`, `status`, `default` | the mode told; Studio's own afterwards |
 | TOOL-006 | Studio's plugins | `sp`, a button that is not there | the plugins' buttons; the wrong name told |
-| TOOL-007 | serve | an edit on each side, then its end | both arrive; Live Sync ends with it |
+| TOOL-007 | serve | an edit on each side, `lof` and `lon` beside it, Studio closed and opened again, then its end | both arrive; it says that Live Sync was turned off, and goes on once it is on; it goes on by itself in the next Studio; Live Sync ends with it |
+| TOOL-611 | a Play in a turn | `play -s` in a turn, then `turn NAME -x`; a turn asked for while a Play of no turn runs | the Play ends with its turn; the other turn waits until that Play has ended |
+| TOOL-612 | a turn in a copy | `turn NAME --copy`, a Play of it in the project's Studio, `--keep` | the Play runs the copy's scripts beside all the project's files have, which Edit does not get before `--keep` |
 | TOOL-008 | Creator Store | `as`, `ai` with parent and name | results; the model in the place |
 | TOOL-009 | saves of a test | `test --saves copy --rejoin`, `--saves fresh --seed` | the value of the first session in the second; the seeded save and nothing older |
 | TOOL-010 | measuring | `perf --variant` twice, `perf --repeat` | variants by name over several turns; what every run left |
@@ -119,6 +121,7 @@ Size small = baseplate fixture. All rows run on Windows, macOS and Linux.
 | SESS-003 | fixtures | `play -s` and `-x --fixture`, `test` with a verify that fails | setup stays until the end; the failure told |
 | SESS-004 | lag | `play -s --net high` | the ping rises; Studio's own values afterwards |
 | SESS-005 | input | two touches, a drag, a gamepad's button and stick, `--sample`, `--read` | the game counts each |
+| SESS-101 | a gamepad nobody remembers | a gamepad's button in a test, `dm stop`, `play -x`, the same in the next test | the game gets the button both times |
 | SESS-006 | cost | `perf scene`, `assets`, `network` | the busy remote by name |
 | SESS-007 | queries | classes, values, parts of values, parents, `or`; `--count-by` | exactly those instances |
 | SESS-008 | input of a device | a phone, a tablet and a console, a key and a picture on each | touch or a gamepad alone from the game's first line on; the key arrives; the picture has the whole screen |

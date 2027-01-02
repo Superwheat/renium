@@ -216,6 +216,48 @@ def script_of_a_data_file_on_both_sides(ctx: Context):
     ctx.expect(price() == 7, "the file's 7, once it is named")
 
 
+def a_package_unlinked_while_sync_waits(ctx: Context):
+    """PLUG-109: `upl` while Live Sync waits for a decision unlinks in Studio and in the files and compares again: it
+    says that the decision is still open, and once the two sides agree that Live Sync goes on."""
+    other = _outside(ctx, "waits")
+    file = other / "Packs.rbxl"
+    own = '<Item class="ModuleScript" referent="Own"><Properties><string name="Name">Own</string><ProtectedString name="Source">return 1</ProtectedString></Properties></Item>'
+    packs = _packaged("Icon", PACKAGE, 1) + _packaged("Closed", CLOSED, 1) + own
+    file.write_text(f'<roblox version="4"><Item class="Workspace" referent="W"><Properties><string name="Name">Workspace</string></Properties>{packs}</Item></roblox>', encoding="utf-8")
+    env = _env(ctx, place=file)
+    _second_slot(ctx, str(other))
+    run = lambda *words, **more: _run(ctx, *words, **{"env": env, "cwd": other, "timeout": 200, **more})
+    studio = lambda code: run("l", "--edit", code).get("results")
+    links = lambda name: [studio(f"return workspace.{name}:FindFirstChildOfClass('PackageLink') ~= nil")[0], len(run("f", "Workspace", "-c", "PackageLink", "--all").json or [])]
+
+    def unlink(name: str, left: int) -> str:
+        done = run("upl", "Workspace", "-i", name)
+        ctx.expect(len(done.get("removedPackageLinks") or []) == 1 and links(name) == [False, left], f"upl of {name}: {done.json}, {links(name)}")
+        return str(done.get("liveSync"))
+
+    try:
+        run("init", timeout=60)
+        run("so", file.name)
+        run("pl")
+        run("lon", "--wait", "60")
+        run("lof")
+        ctx.expect(links("Icon") == [True, 2], f"before: {links('Icon')}")
+        code = next(one for one in other.rglob("Own*.luau"))
+        code.write_text("return 2\n", encoding="utf-8")
+        studio("workspace.Own.Source = 'return 3' return true")
+        ctx.expect_in("Sync needs review", run("lon", ok=False).error, "both sides changed a script")
+        told = unlink("Icon", 1)
+        ctx.expect(told.startswith("still waiting for a decision"), f"with the decision open: {told}")
+        ctx.expect("return 2" in code.read_text(encoding="utf-8") and studio("return workspace.Own.Source") == ["return 3"], "nothing was decided")
+        studio("workspace.Own.Source = 'return 2\\n' return true")
+        told = unlink("Closed", 0)
+        ctx.expect(told == "compared again; the review cleared and Live Sync resumed", f"with both sides alike: {told}")
+        code.write_text("return 4\n", encoding="utf-8")
+        ctx.expect(run("lst", "--wait", "60").pointer("/daemon/pendingCount", 0) == 0 and "return 4" in studio("return workspace.Own.Source")[0], "Live Sync goes on")
+    finally:
+        _close_sibling(ctx, other, env)
+
+
 SCENARIOS = [
     Scenario("PLUG-101", "native operations found", "small", every_native_operation_is_found),
     Scenario("PLUG-102", "one Studio for many opens", "small", one_studio_for_many_opens),
@@ -225,4 +267,5 @@ SCENARIOS = [
     Scenario("PLUG-106", "tools of Studio", "small", tools_of_studio),
     Scenario("PLUG-107", "packages of Roblox", "small", packages_of_roblox),
     Scenario("PLUG-108", "script of a data file on both sides", "small", script_of_a_data_file_on_both_sides),
+    Scenario("PLUG-109", "package unlinked while sync waits", "small", a_package_unlinked_while_sync_waits),
 ]

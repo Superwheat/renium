@@ -6750,6 +6750,40 @@ mod case_move_tests {
         }
     }
 
+    /// An edit that could not be written leaves no entry in the undo history,
+    /// and one that follows another of its command leaves that one's.
+    #[test]
+    fn an_edit_that_failed_leaves_no_undo() {
+        let root = crate::tests::support::project_dir("failed-edit");
+        let file = root.join("src/ServerStorage/Main.luau");
+        let gone = BTreeMap::from([(root.join("src/ServerStorage/Gone.luau"), true)]);
+        let none = BTreeMap::new();
+        let write = |text: &str, permissions| {
+            let writes = BTreeMap::from([(file.clone(), text.as_bytes().to_vec())]);
+            write_file_mutations(&writes, &[], permissions)
+        };
+        let entries = || {
+            let entries = fs::read_dir(root.join(".renium/editor-history/sync"));
+            let entries = entries.into_iter().flatten().flatten();
+            let entries = entries.filter(|entry| entry.path().join("entry.rmp").is_file());
+            entries.count()
+        };
+        let text = || fs::read_to_string(&file).ok();
+        let _command = crate::app::context::run_as("ba");
+        assert!(write("one", &gone).is_err());
+        assert_eq!((text(), entries()), (None, 0));
+        assert!(crate::app::context::running_entry(&root).is_none());
+
+        write("one", &none).unwrap();
+        let entry = crate::app::context::running_entry(&root).unwrap();
+        assert!(write("two", &gone).is_err());
+        assert_eq!((text().as_deref(), entries()), (Some("one"), 1));
+        let source = root.join("src");
+        let id = entry.file_name().unwrap().to_str().unwrap();
+        crate::automation::reconcile::history::revert_sync(&root, &source, id).unwrap();
+        assert_eq!(text(), None);
+    }
+
     /// A case-only move put back gives its file the bytes it held even where
     /// the rename back fails, and says that it failed. Only Windows lets a
     /// test hold a file so that its rename fails; here the rename fails for a

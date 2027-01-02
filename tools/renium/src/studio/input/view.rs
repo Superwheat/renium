@@ -521,6 +521,38 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
+    fn a_studio_that_gives_no_picture_says_why_also_in_a_recording() {
+        let view = View {
+            pid: std::process::id(),
+            place_of: |_, view| {
+                Ok(Some(Place {
+                    view,
+                    window: 7,
+                    size: (400, 300),
+                    scale: 1.0,
+                    shown: (0, 0, 400, 300),
+                }))
+            },
+            find: |_, _| Ok(Some(1)),
+            ..View::new(0, 1)
+        };
+        let view = Mutex::new(view);
+        let window = StudioWindow::from(("a view".to_string(), platform::WindowHandle { view }));
+        assert_eq!(window.place().unwrap().unwrap().size, (400, 300));
+        let view = &window.handle().unwrap().view;
+        let refused = picture(view, &|| Some((400, 300)), (None, false)).unwrap_err();
+        let mut recording = Capture::new(&window).unwrap();
+        assert!(recording.runs());
+        let error = (0..1000).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(5));
+            let known = recording.next().into_iter();
+            known.filter_map(|(_, taken)| taken.err()).next()
+        });
+        assert_eq!(error.unwrap().to_string(), refused.to_string());
+    }
+
+    #[test]
     #[cfg(windows)]
     fn a_panel_that_opens_during_a_capture_is_never_in_the_picture() {
         use std::ptr::null_mut;
@@ -644,6 +676,32 @@ mod tests {
             |_| Ok(flips.get()),
         );
         assert_eq!(flipped.unwrap(), Some(2));
+
+        let candidate = platform::CaptureCandidate {
+            hwnd: view as isize,
+            width: 400,
+            height: 200,
+        };
+        let handle = platform::verified_handle(pid, candidate);
+        let window = StudioWindow::from(("a view".to_string(), handle));
+        assert_eq!(window.place().unwrap().unwrap().size, (400, 200));
+        let handle = window.handle().unwrap();
+        let taken = super::picture(&handle.view, &|| Some((400, 200)), (None, false)).unwrap();
+        assert_eq!((taken.0, taken.1), (400, 200));
+        let mut recording = Capture::new(&window).unwrap();
+        assert!(recording.runs());
+        let started = Instant::now();
+        let recorded = loop {
+            if let Some(recorded) = recording.next().unwrap() {
+                break recorded;
+            }
+            assert!(started.elapsed() < LONG);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!((recorded.0, recorded.1), (400, 200));
+        let rendered = recording.rendered().unwrap().unwrap();
+        assert_eq!((rendered.0, rendered.1), (400, 200));
+        assert_eq!(rendered.2.len(), 400 * 200 * 4);
         unsafe { DestroyWindow(root) };
     }
 }
