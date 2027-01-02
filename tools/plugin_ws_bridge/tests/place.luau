@@ -253,6 +253,17 @@ function module.new(services: { string }, given: { [string]: any }?)
 	function methods.GetJoints() return {} end
 	function methods.GetConnectedParts(self) return { self } end
 	function methods.GetPivot(self) return self.WorldPivot or self.CFrame end
+	function methods.GetScale(self) return self.state.scale or 1 end
+	function methods.ScaleTo(self, scale)
+		local by, about = scale / self:GetScale(), self:GetPivot().Position
+		self.state.scale = scale
+		for _, part in self:GetDescendants() do
+			if part:IsA("BasePart") then
+				part.Size *= by
+				part.CFrame = part.CFrame.Rotation + about + (part.CFrame.Position - about) * by
+			end
+		end
+	end
 
 	place.services = { DataModel = {}, Workspace = { references = { "CurrentCamera" } } }
 	local provided = given or {}
@@ -438,7 +449,11 @@ function module.editor(services: { string }, given: { [string]: any }?, tracked:
 		serializeValue = function(value) return value end,
 		attributeObservation = {}, savedArchivable = {},
 		drainStudioChangeJournal = function() return {} end, finishStudioChangeJournal = function() return {} end,
-		getPropertySchema = function() return {} end, getState = function() return state end, programConnected = function() return true end,
+		getPropertySchema = function(className)
+			local schema = {}
+			for name in (CLASSES[className] or {}).values or {} do table.insert(schema, { name, 0, false }) end
+			return schema
+		end, getState = function() return state end, programConnected = function() return true end,
 		afterBridgeExclusiveIdle = function(call) return call() end,
 		isItemChangedActive = function() return true end,
 		structureGeneration = function() return 0 end, hierarchyGeneration = function() return 0 end, nativeExportGeneration = function() return 0 end,

@@ -92,10 +92,16 @@ type StudioChangeDetails = {
 	attribute: string?,
 	direct: boolean?,
 	fullSync: boolean?,
+	valueCaptured: boolean?,
+	value: any,
 	instance: Instance?,
 	journalValueCaptured: boolean?,
 	journalValue: any,
 }
+type ExpectedValue = {
+	value: any,
+}
+type ExpectedValueQueue = { ExpectedValue }
 type ExpectedInstanceEvent = {
 	active: boolean,
 	writing: boolean?,
@@ -242,6 +248,8 @@ type State = {
 	changeLogCountByService: { [string]: number },
 	directPropertyBytes: number,
 	directPropertyCount: number,
+	expectedProperties: { [string]: ExpectedValueQueue },
+	expectedAttributes: { [string]: ExpectedValueQueue },
 	expectedStructuralByInstance: ExpectedInstanceEvents,
 	expectedInstanceProperties: ExpectedInstanceEvents,
 	expectedInstanceAttributes: ExpectedInstanceEvents,
@@ -385,6 +393,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		changeLogCountByService = {},
 		directPropertyBytes = 0,
 		directPropertyCount = 0,
+		expectedProperties = {},
+		expectedAttributes = {},
 		-- These own pending operations, unlike the weak observation caches above.
 		-- A native-parented child can lose its Lua wrapper during bulk insertion;
 		-- retain the key until consumption/cancellation and the settle cleanup.
@@ -1480,21 +1490,68 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		return state.suppressDepth > 0 or os.clock() < state.suppressUntil
 	end
 
-	local function sameNames(left: { [string]: string }?, right: { [string]: string }?): boolean
-		if left == nil or right == nil then
+	local function expectedPathKey(
+		serviceName: string,
+		pathSegments: { string }?,
+		pathOrdinals: { number }?,
+		name: string?
+	): string
+		return serviceName .. "\0" .. structuredPathKey(pathSegments, pathOrdinals) .. "\0" .. tostring(name or "")
+	end
+
+	local function expectedValuesEqual(left: any, right: any): boolean
+		if type(left) == "number" or type(right) == "number" then
+			return BridgeValueCodec.numbersEqual(left, right)
+		end
+		if type(left) ~= type(right) then
+			return false
+		end
+		if type(left) ~= "table" then
 			return left == right
 		end
-		for key, name in left do
-			if right[key] ~= name then
+		for key, value in pairs(left) do
+			if not expectedValuesEqual(value, right[key]) then
 				return false
 			end
 		end
-		for key in right do
+		for key in pairs(right) do
 			if left[key] == nil then
 				return false
 			end
 		end
 		return true
+	end
+
+	local function isExpectedChange(serviceName: string, details: StudioChangeDetails?): boolean
+		if not isSuppressed() or type(details) ~= "table" then
+			return false
+		end
+		local action = tostring(details.action or "")
+		local keyName = if action == "attribute" then details.attribute else details.property
+		local key = expectedPathKey(serviceName, details.pathSegments, details.pathOrdinals, keyName)
+		if details.valueCaptured ~= true then
+			return false
+		end
+		local expectedValues = if action == "attribute"
+			then state.expectedAttributes
+			else if action == "property" then state.expectedProperties else nil
+		if expectedValues == nil then
+			return false
+		end
+		local queue = expectedValues[key]
+		if queue == nil then
+			return false
+		end
+		for index, expected in ipairs(queue) do
+			if expectedValuesEqual(expected.value, details.value) then
+				table.remove(queue, index)
+				if #queue == 0 then
+					expectedValues[key] = nil
+				end
+				return true
+			end
+		end
+		return false
 	end
 
 	local stableValueString: (any, number?) -> string
@@ -2279,6 +2336,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		if not state.started or serviceName == nil or not allowedServices[serviceName] then
 			return
 		end
+		if isExpectedChange(serviceName, details) then
+			return
+		end
 		local byEngine = details ~= nil and api.isInIncomingCharacter(details.instance)
 		if not byEngine then
 			recordJournalChange(serviceName, details)
@@ -2353,6 +2413,57 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			.. scope
 			.. "\0"
 			.. propertyName
+	end
+
+	local function directChangeLogKey(
+		serviceName: string,
+		instance: Instance,
+		action: string,
+		name: string
+	): string
+		return serviceName .. "\0" .. action .. "\0" .. changeIdentity(instance) .. "\0" .. name
+	end
+
+	local function removeQueuedDirectChange(
+		instance: Instance,
+		serviceName: string,
+		pathSegments: { string },
+		pathOrdinals: { number },
+		scope: string,
+		name: string
+	)
+		local key = directPropertyKey(serviceName, pathSegments, pathOrdinals, scope, name)
+		local previous = state.propertyChangesByKey[key]
+		if previous ~= nil then
+			state.directPropertyBytes = math.max(0, state.directPropertyBytes - (previous.estimatedBytes or 0))
+			state.directPropertyCount = math.max(0, state.directPropertyCount - 1)
+			state.propertyChangesByKey[key] = nil
+		end
+		local logKey = directChangeLogKey(serviceName, instance, scope, name)
+		if state.changeLogByKey[logKey] ~= nil then
+			pendingView = nil
+			state.changeLogByKey[logKey] = nil
+			state.changeLogCountByService[serviceName] =
+				math.max(0, (state.changeLogCountByService[serviceName] or 0) - 1)
+		end
+		if state.fullSyncSeqByService[serviceName] ~= nil then
+			return
+		end
+		for _, change in pairs(state.propertyChangesByKey) do
+			if change.service == serviceName then
+				return
+			end
+		end
+		for _, change in pairs(state.changeLogByKey) do
+			if change.service == serviceName then
+				return
+			end
+		end
+		if state.dirtySeqByService[serviceName] ~= nil then
+			state.dirtySeqByService[serviceName] = nil
+			clearRestoredPendingService(serviceName)
+			persistPendingServices()
+		end
 	end
 
 	local function canTrackDirectProperty(propertyName: string): boolean
@@ -2777,6 +2888,20 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				attribute = if scope == "attribute" then name else nil,
 				journalValueCaptured = journalValueCaptured, journalValue = journalValue,
 			})
+			return true
+		end
+		if
+			isExpectedChange(serviceName, {
+				action = scope,
+				property = if scope == "property" then name else nil,
+				attribute = if scope == "attribute" then name else nil,
+				pathSegments = pathSegments,
+				pathOrdinals = pathOrdinals,
+				valueCaptured = okValue,
+				value = value,
+			})
+		then
+			removeQueuedDirectChange(instance, serviceName, pathSegments, pathOrdinals, scope, name)
 			return true
 		end
 		local journalDetails = {
@@ -3897,6 +4022,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 					)
 				then
 					local details = changeDetailsForInstance(instance, "attribute", nil, attribute, "attribute changed")
+					details.valueCaptured = directOk
+					details.value = directValue
 					details.journalValueCaptured = valueCaptured
 					details.journalValue = value
 					markDirty(serviceName, details)
@@ -4336,7 +4463,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		for className in pairs(valuePropertySignalNamesByClass) do
 			local previous = if previousCandidates then previousCandidates[className] else nil
 			local current = if state.propertyNamesByClass then state.propertyNamesByClass[className] else nil
-			if not sameNames(previous, current) then
+			if not expectedValuesEqual(previous, current) then
 				changedClasses[className] = true
 				valuePropertySignalNamesByClass[className] = nil
 			end
@@ -5875,7 +6002,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		state.suppressUntil = math.max(state.suppressUntil, os.clock() + duration)
 	end
 
-	local function noteMutatedServices(raw: any)
+	local function addExpectedMutation(raw: any)
 		if type(raw) ~= "table" then
 			return
 		end
@@ -5886,11 +6013,38 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				affectedServices[serviceName] = true
 			end
 		end
-		for _, changes in { raw.sourceChanges or {}, raw.propertyChanges or {} } do
-			for _, change in changes do
-				local serviceName = tostring(change.service or "")
-				if allowedServices[serviceName] then
-					affectedServices[serviceName] = true
+		local function addExpected(target: { [string]: ExpectedValueQueue }, key: string, value: any)
+			local queue = target[key]
+			if queue == nil then
+				queue = {}
+				target[key] = queue
+			end
+			queue[#queue + 1] = { value = value }
+		end
+		for _, change in ipairs(raw.sourceChanges or {}) do
+			local serviceName = tostring(change.service or "")
+			if allowedServices[serviceName] then
+				affectedServices[serviceName] = true
+				addExpected(
+					state.expectedProperties,
+					expectedPathKey(serviceName, change.pathSegments, change.pathOrdinals, "Source"),
+					change.source
+				)
+			end
+		end
+		for _, change in ipairs(raw.propertyChanges or {}) do
+			local serviceName = tostring(change.service or "")
+			if allowedServices[serviceName] then
+				affectedServices[serviceName] = true
+				local instanceKey = expectedPathKey(serviceName, change.pathSegments, change.pathOrdinals, "")
+				for propertyName, value in pairs(change.properties or {}) do
+					addExpected(state.expectedProperties, instanceKey .. tostring(propertyName), value)
+				end
+				for attributeName, value in pairs(change.attributes or {}) do
+					addExpected(state.expectedAttributes, instanceKey .. tostring(attributeName), value)
+				end
+				for _, attributeName in ipairs(change.deletedAttributes or {}) do
+					addExpected(state.expectedAttributes, instanceKey .. tostring(attributeName), nil)
 				end
 			end
 		end
@@ -5902,6 +6056,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	end
 
 	local function clearExpectedEvents()
+		table.clear(state.expectedProperties)
+		table.clear(state.expectedAttributes)
 		table.clear(state.expectedStructuralByInstance)
 		table.clear(state.expectedInstanceProperties)
 		table.clear(state.expectedInstanceAttributes)
@@ -5925,7 +6081,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 		end
 		state.suppressDepth += 1
-		noteMutatedServices(expectation)
+		addExpectedMutation(expectation)
 		local duration = tonumber(seconds)
 		if duration and duration > 0 then
 			api.suppress(duration)

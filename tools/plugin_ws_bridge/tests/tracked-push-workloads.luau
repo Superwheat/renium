@@ -38,6 +38,41 @@ local function studio(services)
 	return made
 end
 
+-- A new scale moves and resizes what stands below the model. That is the push too.
+do
+	local made = studio({ "Workspace", "ReplicatedStorage" })
+	local roblox = require("@lune/roblox")
+	local model = put(made, "Tower", "Model", made.place.game.Workspace)
+	local parts = {}
+	for index = 1, 3 do
+		parts[index] = put(made, `P{index}`, "Part", model, { Size = roblox.Vector3.one, CFrame = roblox.CFrame.new(0, index, 0) })
+	end
+	made.tracker.getState({ services = { "Workspace" } })
+	local files = { row("Workspace/Tower", "Model", { properties = { Scale = 2 } }) }
+	for index = 1, 3 do
+		files[index + 1] = row(`Workspace/Tower/P{index}`, "Part", { properties = {
+			Size = { _type = "Vector3", x = 2, y = 2, z = 2 },
+			CFrame = { _type = "CFrame", components = { 0, 2 * index, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1 } },
+		} })
+	end
+	made.begin({ services = { "Workspace" }, hasInstanceChanges = true, propertyChanges = files })
+	local task, ended = made.place.environment.task, nil
+	local defer = task.defer
+	function task.defer(call, ...) return made.place.after(0, call, ...) end
+	made.place.start(function()
+		local stats = made.api.applyChanges({ transactionId = "t", propertyChanges = files })
+		equal(stats.error, nil, "what went wrong")
+		equal(`{model:GetScale()} {parts[2].Size.X} {parts[2].CFrame.Position.Y}`, "2 2 4", "the scale")
+		ended = made.api.commitTransaction({ transactionId = "t" }).state
+	end)
+	made.place.pass(0)
+	task.defer = defer
+	equal(ended, "committed", "the end")
+	equal(told(made), "", "what the scale changed is no edit")
+	parts[1].Size *= 2
+	equal(told(made), "Workspace.Tower.P1 Size", "what somebody does after it")
+end
+
 -- Of a push beside nobody nothing is an edit, and the next edit is one.
 do
 	local made = studio()

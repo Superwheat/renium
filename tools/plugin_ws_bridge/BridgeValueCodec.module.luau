@@ -30,6 +30,18 @@ function BridgeValueCodec.decodeNumber(value)
 	return tonumber(value)
 end
 
+function BridgeValueCodec.numbersEqual(left, right)
+	local leftNumber = BridgeValueCodec.decodeNumber(left)
+	local rightNumber = BridgeValueCodec.decodeNumber(right)
+	if not leftNumber or not rightNumber then
+		return false
+	end
+	if leftNumber ~= leftNumber then
+		return rightNumber ~= rightNumber
+	end
+	return leftNumber == rightNumber
+end
+
 function BridgeValueCodec.encodeComponents(...)
 	local values = table.pack(...)
 	local count = values.n
