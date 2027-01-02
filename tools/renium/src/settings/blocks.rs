@@ -6215,6 +6215,35 @@ mod fast_path_regression_tests {
     use crate::snapshot::import::build_service_state_from_instances;
     use crate::snapshot::types::SnapshotInstance;
 
+    #[test]
+    fn a_unique_id_is_read_in_every_form_a_store_may_hold() {
+        use crate::tests::support::{settings_document, settings_instance};
+
+        let with = |id: &str, value: Value| {
+            let mut row = settings_instance(id, id, "Part", Some(0));
+            row.properties.insert("UniqueId".into(), value);
+            row
+        };
+        let document = settings_document(vec![
+            settings_instance("ws", "Workspace", "Workspace", None),
+            with("plain", json!({ "_type": "UniqueId", "value": "a1" })),
+            with(
+                "more",
+                json!({ "_type": "UniqueId", "value": "a2", "of": 1 }),
+            ),
+            with(
+                "none",
+                json!({ "_type": "UniqueId", "value": "000", "of": 1 }),
+            ),
+            with("other", json!({ "_type": "Other", "value": "a3", "of": 1 })),
+        ]);
+        let bytes = encode_settings_bytecode(&document).unwrap();
+        let found = RowBatches::open_holding(&bytes).unwrap().unique_ids();
+        let found = found.unwrap();
+        let found = found.iter().map(Option::as_deref).collect::<Vec<_>>();
+        assert_eq!(found, [None, Some("a1"), Some("a2"), None, None]);
+    }
+
     fn snapshot_instance(
         id: &str,
         class_name: &str,
@@ -6403,9 +6432,8 @@ mod fast_path_regression_tests {
             json!("return 2"),
             json!(crate::settings::EXTERNAL_SOURCE_MARKER),
         ] {
-            let mut state = build_service_state_from_instances(
+            let state = build_service_state_from_instances(
                 "Workspace",
-                None,
                 vec![
                     snapshot_instance("ws", "Workspace", "Workspace", 0, None, Map::new()),
                     snapshot_instance(
@@ -6421,9 +6449,7 @@ mod fast_path_regression_tests {
                     ),
                 ],
                 HashMap::new(),
-                true,
             )?;
-            state.dense_index_topology = true;
             let pulled = super::super::pulled_digest_from_service_state(&state)?;
             let (alignment, _) = super::super::captured::changed_document_rows(
                 &state,

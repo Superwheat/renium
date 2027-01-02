@@ -135,7 +135,8 @@ fn is_time_to_look(looked: &std::path::Path) -> Result<bool> {
         return Ok(false);
     }
     fs::create_dir_all(looked.parent().context("The cache has no folder")?)?;
-    fs::write(looked, "")?;
+    // Windows leaves the time of an empty file that is emptied again.
+    fs::write(looked, "\n")?;
     Ok(true)
 }
 
@@ -181,7 +182,19 @@ mod tests {
     use rbx_reflection::ClassDescriptor;
     use rbx_reflection_database::{Additions, add, bundled};
 
-    use super::{MemberKind, found_in, lists_of, newer};
+    use super::{LOOK_EVERY, MemberKind, found_in, is_time_to_look, lists_of, newer};
+
+    #[test]
+    fn one_look_in_an_hour_serves_every_program_of_this_computer() {
+        let folder = crate::tests::support::temp_dir("newer-classes");
+        let looked = folder.join("cache/newer.looked");
+        let look = || is_time_to_look(&looked).unwrap();
+        assert_eq!([look(), look()], [true, false]);
+        let file = std::fs::File::options().write(true).open(&looked).unwrap();
+        file.set_modified(std::time::SystemTime::now() - LOOK_EVERY)
+            .unwrap();
+        assert_eq!([look(), look()], [true, false]);
+    }
 
     #[test]
     fn a_newer_studio_adds_what_is_new_and_changes_nothing_else() {

@@ -1,7 +1,7 @@
 //! Pictures of a Studio window as the X server keeps it, also of one that
 //! stands behind others.
 use super::view::View;
-use super::{COVERED, Pixels, Place, StudioWindow};
+use super::{COVERED, Frame, Pixels, Place, StudioWindow};
 pub(super) use crate::studio::native::serializer::{
     enlarge_small_view, restore_minimized, studio_window_title,
 };
@@ -71,20 +71,36 @@ pub(super) fn find(pid: u32, _: Duration) -> Result<Option<i64>> {
 
 /// Wine gives the view no X window of its own, and says where it stands.
 pub(super) fn place_of(pid: u32, view: i64) -> Result<Option<Place>> {
-    let place = view_place(pid, view)?;
-    if let Some(place) = &place {
-        keep_covered(place.window as Window)?;
-    }
-    Ok(place)
+    let Some((mut place, frame)) = view_place(pid, view)? else {
+        return Ok(None);
+    };
+    let (left, top) = begins(frame, &kept_whole(place.window as Window)?);
+    place.shown.0 += left;
+    place.shown.1 += top;
+    Ok(Some(place))
+}
+
+/// Where the content begins in the X window `held`: Wine leaves out of it what
+/// the desktop draws of the frame, and keeps what the window draws itself.
+fn begins([inset, framed]: Frame, held: &Area) -> (i32, i32) {
+    let side = |inset, framed, held: &Range<usize>| match held.len() == framed as usize {
+        true => inset,
+        false => 0,
+    };
+    (
+        side(inset.0, framed.0, &held.across),
+        side(inset.1, framed.1, &held.down),
+    )
 }
 
 /// Without a compositor the X server has no pixels of what other windows cover,
 /// unless a client asks for them, for as long as it stays connected.
-fn keep_covered(window: Window) -> Result<()> {
-    static KEPT: Mutex<BTreeMap<Window, Option<RustConnection>>> = Mutex::new(BTreeMap::new());
+fn kept_whole(window: Window) -> Result<Area> {
+    static KEPT: Mutex<BTreeMap<Window, RustConnection>> = Mutex::new(BTreeMap::new());
     let mut kept = KEPT.lock_recover();
-    if kept.contains_key(&window) {
-        return Ok(());
+    // A desktop that started anew has closed the connection.
+    if let Some(Ok(whole)) = kept.get(&window).map(|x| whole(x, window)) {
+        return Ok(whole);
     }
     let (x, screen) = connect()?;
     kept.retain(|window, _| {
@@ -98,8 +114,9 @@ fn keep_covered(window: Window) -> Result<()> {
         x.composite_query_version(0, 4)?.reply()?;
         (x.composite_redirect_window(window, Redirect::AUTOMATIC)?).check()?;
     }
-    kept.insert(window, (!composed).then_some(x));
-    Ok(())
+    let whole = whole(&x, window);
+    kept.insert(window, x);
+    whole
 }
 
 /// The windows of a process on the desktop. Wine tells its windows the process
@@ -293,4 +310,25 @@ pub(super) fn rendered(pid: u32, place: &Place) -> Result<Pixels> {
 
 pub fn watch_auto_recovery_dialog_for_pid(pid: u32) {
     std::thread::spawn(move || crate::studio::native::serializer::watch_auto_recovery_dialog(pid));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// As measured with Studio, maximized and as a dialog, and one without a frame.
+    #[test]
+    fn a_picture_begins_at_the_content_of_the_window() {
+        for (inset, framed, held, begin) in [
+            ((4, 4), (1920, 1036), (1920, 1036), (4, 4)),
+            ((4, 30), (660, 164), (652, 130), (0, 0)),
+            ((0, 0), (1280, 891), (1280, 891), (0, 0)),
+        ] {
+            let held = Area {
+                across: 0..held.0,
+                down: 0..held.1,
+            };
+            assert_eq!(begins([inset, framed], &held), begin);
+        }
+    }
 }

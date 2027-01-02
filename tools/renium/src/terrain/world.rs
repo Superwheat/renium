@@ -165,7 +165,7 @@ impl Source {
 
     fn load(&self, first: bool) -> mlua::Result<World> {
         let lua = Lua::new();
-        lua.set_compiler(mlua::Compiler::new().set_optimization_level(2));
+        lua.set_compiler(mlua::chunk::Compiler::new().set_optimization_level(2));
         let started = self.started;
         lua.set_interrupt(move |_| match started.elapsed() < LONGEST_RUN {
             true => Ok(mlua::VmState::Continue),

@@ -95,7 +95,7 @@ rbx rf BEFORE.mp4 AFTER.mp4 --at-ms 0,200,400 --crop 0.25,0.25,0.5,0.5    # film
 - `level` in the answers of `rs`, `re` and `rf` is the graphics level the film was drawn at when it began, or `automatic` where Studio chose it and changes it with the load. Compare the looks of two films only at the same one.
 - A film of a client also says in `looksWrong` when the player walked on the spot, and against what.
 - Recordings run at 60 FPS and quality 80 (`--fps 1..60`, `--quality 0..100`). With `throttled: true` do what `note` says and record again; do not hand over a choppy clip or lower `--fps` to hide it. `picturesPerSecond` is there when pictures repeat in the clip, and says how many a second were new.
-- While a recording runs, the game draws in step with it, 60 pictures a second as on a 60 Hz screen (`--fps 30`: 30). So motion in the film is as even as in the game, and no script has to hold the frame rate. Take no FPS of the game meanwhile. `uneven` is there when this computer could not keep up, and says how far apart the pictures are in the game: do what it says before you judge motion in such a film.
+- While a recording runs, the game draws in step with it, 60 pictures a second as on a 60 Hz screen (30 for `--fps 30` on a computer too slow for that). So motion in the film is as even as in the game, and no script has to hold the frame rate. Take no FPS of the game meanwhile. `uneven` is there when this computer could not keep up, and says how far apart the pictures are in the game: do what it says before you judge motion in such a film.
 - Pictures and recordings show the game's view, never the rest of Studio's window. `viewHidden` says for how long another tab covered it: the clip stands still meanwhile.
 - `gaps` says where the film has no new picture for longer than usual, though `achievedFps` may be fine. Take pictures of a film by their time (`--at-ms`), never by counting frames.
 - A film of a client ends with its Play. `re` still gives it, also after the next Play began. The next `rs` needs no `re` before it: it names in `note` where a film is that nobody ended.
@@ -196,7 +196,7 @@ rbx dev off
 - With several clients it changes all of them, `-p N` one.
 - A picture or recording has the device's whole screen, also when Studio's window has no room for all of it.
 - `--orientation portrait` works only where `StarterGui.ScreenOrientation` allows it. `--resolution 1280x720` sets a size of your own, and the game lays its interface out for it. `sc --size` only cuts the finished picture. To compare two Studios, give both the same size first: `dev set "Average Windows" --resolution 1280x720 --scaling fit`.
-- `--device` does not make Studio slower: see `rbx pf use NAME -p 1` in [performance-profiler](performance-profiler.md).
+- `--device` does not make Studio slower: see `rbx play -s --pf NAME` in [performance-profiler](performance-profiler.md).
 - For a preroll ad use Show Preroll Ad in Studio's Player Emulator (`rbx dev status --details` tells its state) and join again. That the game loaded does not prove that the ad played.
 
 ## Render quality: `rbx gfx`
@@ -207,7 +207,7 @@ rbx sc -p 1
 rbx gfx restore -p 1
 ```
 
-For one picture or film take `--level` instead, which puts the level back by itself. Raise it when pictures are blurred or have no shadows. `rbx gfx 1` shows what a weak device draws, levels go from 1 to 21, and `rbx gfx` alone reads them. With `-p` the level ends with the test. Any other stays in Studio's settings after it closes, so always restore it. A restore runs in a batch even after a failed step.
+For one picture or film take `--level` instead, which puts the level back by itself. Raise it when pictures are blurred or have no shadows. `rbx gfx 1` shows what a weak device draws, levels go from 1 to 21, and `rbx gfx` alone reads them. A level set while a test runs ends with it. A player with a window of its own (`play -s -p 2`, `--mode play`) has its own level: give `-p`. The game itself reads Studio's level, not this one. Any other stays in Studio's settings after it closes, so always restore it; `rbx status` tells of one under `graphics`. A restore runs in a batch even after a failed step.
 
 ## Linux
 

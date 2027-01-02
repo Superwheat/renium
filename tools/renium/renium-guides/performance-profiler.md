@@ -36,16 +36,16 @@ One call reads the whole recording, so never loop over frames or read the file y
 ## Play as on a slow phone or computer: `rbx pf`
 
 ```powershell
-rbx play -s -p 1 --mode play                      # a player with a process of its own
-rbx pf use galaxy-a14 -p 1                        # or how many times slower: rbx pf use 4x -p 1
+rbx play -s --pf galaxy-a14                       # slow from the join on; or how many times slower: --pf 4x
+rbx pf use 4x -p 1                                # changes a player with a process of its own (play -s -p 1 --mode play)
 rbx pf off -p 1
 ```
 
 With `-p` one player of a test works that many times slower, on Windows, Mac and Linux: scripts, physics and what the processor does for a frame, on every thread. The server, the other players and Studio stay as fast as they are, so what a slow player misses, sees late or does late shows beside them. An ordinary Play has everything in one process and refuses it. A look at the times: the same Luau with `rbx lc` in both players. On a computer whose processors are all busy it becomes slower still.
 
 - Every time in that client is a slow player's, also those the game measures itself. `perf` says so in `slowed`. Compare code with `--a` and `--b` as usual, but give a time as one of this game only without `pf`.
-- The devices are rough tiers by the speed of one processor core, counted from this computer, and `pf use` answers with the number. The graphics card, memory and what Roblox itself does otherwise on a phone are not slowed or limited: look at `rbx gfx 1` for the picture and at `memory` of `rbx perf -p 1` for what the client holds.
-- `play -r` gives each player its slowness again.
+- The devices are rough tiers by the speed of one processor core, counted from this computer, and `pf use` answers with the number. The graphics card, memory and what Roblox itself does otherwise on a phone are not slowed or limited: take `rbx gfx set --play 1 -p 1` for the picture, as a weak phone draws no shadows of lamps, and look at `memory` of `rbx perf -p 1` for what the client holds.
+- `play -r` gives each player its slowness again, with `--pf` from the join on.
 
 All of Studio instead, on Windows:
 
