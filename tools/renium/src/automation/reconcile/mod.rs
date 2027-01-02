@@ -123,7 +123,7 @@ pub(crate) use conflict::*;
 pub(crate) use coordinator::*;
 pub(crate) use file_edits::holds_digest;
 pub(crate) use guards::*;
-pub(crate) use held_back::{HeldBack, Stood, more_than_texts};
+pub(crate) use held_back::{HeldBack, PulledStore, Stood, more_than_texts, stay_together};
 pub(crate) use identity::*;
 pub(crate) use left_stores::{LeftStores, led_to_their_targets};
 pub(crate) use lost_stores::*;

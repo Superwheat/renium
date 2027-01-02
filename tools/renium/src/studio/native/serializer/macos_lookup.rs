@@ -25,6 +25,11 @@ use crate::system::LockRecover;
 
 type Found<T> = OnceLock<Result<T, String>>;
 
+/// The builds that were opened, by their paths, with the size and the time of
+/// each file then.
+type Opened = HashMap<PathBuf, ((u64, Option<SystemTime>), Arc<Build>)>;
+static BUILDS: Mutex<Option<Opened>> = Mutex::new(None);
+
 /// One Studio executable and what was already found in it.
 pub(super) struct Build {
     pub image: Image,
@@ -195,20 +200,18 @@ impl Build {
 
     /// The executable at this path, opened once until it changes.
     pub fn of(path: &Path) -> Result<Arc<Self>> {
-        type Opened = (u64, Option<SystemTime>, Arc<Build>);
-        static BUILDS: Mutex<Option<HashMap<PathBuf, Opened>>> = Mutex::new(None);
         let metadata = std::fs::metadata(path)
             .with_context(|| format!("Could not inspect {}", path.display()))?;
         let state = (metadata.len(), metadata.modified().ok());
         let mut builds = BUILDS.lock_recover();
         let builds = builds.get_or_insert_default();
-        if let Some((length, modified, build)) = builds.get(path)
-            && (*length, *modified) == state
+        if let Some((known, build)) = builds.get(path)
+            && *known == state
         {
             return Ok(build.clone());
         }
         let build = Arc::new(Self::new(Image::open(path)?));
-        builds.insert(path.to_path_buf(), (state.0, state.1, build.clone()));
+        builds.insert(path.to_path_buf(), (state, build.clone()));
         // The first pull waits for these two, which take longest to find.
         let ahead = build.clone();
         std::thread::spawn(move || drop((ahead.queue(), ahead.stream_writer())));
@@ -223,6 +226,46 @@ impl Build {
             undo_selection: OnceLock::from(Ok(undo_selection)),
             ..Self::new(image)
         })
+    }
+
+    /// A build that the process of a test runs from now on, with the tables of
+    /// text that can be set and of an identity.
+    #[cfg(test)]
+    pub fn standing_in(image: Image, queue: Queue, [text, identity]: [u64; 2]) -> Arc<Self> {
+        let property = |value| {
+            Ok(Property {
+                accessor: Accessor {
+                    field: 0x90,
+                    get: 8,
+                    set: 16,
+                    value,
+                },
+                yes: [0].into(),
+                gets: [8].into(),
+                sets: [16].into(),
+            })
+        };
+        let properties = [
+            (text, property(Returned::Object)),
+            (identity, property(Returned::Pair)),
+        ];
+        let build = Arc::new(Self {
+            queue: OnceLock::from(Ok(queue)),
+            text: OnceLock::from(Ok(Text {
+                able: 0,
+                get: 8,
+                set: 16,
+            })),
+            properties: Mutex::new(properties.into()),
+            ..Self::new(image)
+        });
+        let path = super::process_executable_path(std::process::id()).unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        let state = (metadata.len(), metadata.modified().ok());
+        let mut builds = BUILDS.lock_recover();
+        let builds = builds.get_or_insert_default();
+        builds.insert(path, (state, build.clone()));
+        build
     }
 
     fn new(image: Image) -> Self {

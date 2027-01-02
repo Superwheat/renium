@@ -944,6 +944,10 @@ impl Source for Image {
     }
 }
 
+#[cfg(test)]
+#[path = "macos_image_tests.rs"]
+mod tests;
+
 /// A small executable for tests: functions 0x100 bytes apart, constants, data
 /// and what runs first. Function 0 is `operator new`.
 #[cfg(test)]
@@ -951,7 +955,7 @@ pub(super) mod sample {
     use super::super::super::arm64_flow::assembly::RET;
     use super::*;
 
-    const BASE: u64 = 0x1_0000_0000;
+    pub const BASE: u64 = 0x1_0000_0000;
     const CODE: usize = 0x1000;
     const CONSTANTS: usize = 0x4000;
     pub const DATA: u64 = BASE + 0x8000;
@@ -966,13 +970,13 @@ pub(super) mod sample {
         stream_write: u64,
     }
 
-    fn put(bytes: &mut [u8], at: usize, values: &[u32]) {
+    pub fn put(bytes: &mut [u8], at: usize, values: &[u32]) {
         for (index, value) in values.iter().enumerate() {
             bytes[at + index * 4..][..4].copy_from_slice(&value.to_le_bytes());
         }
     }
 
-    fn segment(name: &str, writable: bool, sections: &[(&str, usize, usize, u32)]) -> Vec<u8> {
+    pub fn segment(name: &str, writable: bool, sections: &[(&str, usize, usize, u32)]) -> Vec<u8> {
         let mut bytes = vec![0; 72 + sections.len() * 80];
         let size = bytes.len() as u32;
         put(&mut bytes, 0, &[0x19, size]);
@@ -1132,11 +1136,11 @@ pub(super) mod sample {
             let named = [0x40, 0, written as u32, (written >> 32) as u32];
             put(&mut bytes, LINKS + 0x410, &named);
             bytes[LINKS + 0x540..][..STREAM_WRITE.len()].copy_from_slice(STREAM_WRITE);
-            open(&bytes)
+            open(&bytes).unwrap()
         }
     }
 
-    fn open(bytes: &[u8]) -> Image {
+    pub fn open(bytes: &[u8]) -> Result<Image> {
         use std::sync::atomic::{AtomicU32, Ordering};
         static OPENED: AtomicU32 = AtomicU32::new(0);
         let path = std::env::temp_dir().join(format!(
@@ -1147,7 +1151,7 @@ pub(super) mod sample {
         std::fs::write(&path, bytes).unwrap();
         let image = Image::open(&path);
         std::fs::remove_file(path).unwrap();
-        image.unwrap()
+        image
     }
 
     #[test]
@@ -1169,7 +1173,7 @@ pub(super) mod sample {
             put(&mut bytes, 0x1804, &[0x20]);
             put(&mut bytes, 0x1820, &[2, 0, 0x10]);
             put(&mut bytes, 0x1830, &[0x18, 0x1000 | format << 16]);
-            put(&mut bytes, 0x1844, &[1 | 0x10 << 16]);
+            put(&mut bytes, 0x1844, &[2 | 0x10 << 16, 0xffff]);
             let chained: [u64; 3] = [
                 (target + 0x1040) | 2 << 51,
                 (target + 0x1080) | 2 << 51,

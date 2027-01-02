@@ -273,8 +273,11 @@ pub(crate) fn gone_with_their_stores(
         return HashSet::new();
     }
     let has_file = |path: &Path| root.join(path).exists();
+    let followed = followed.iter();
+    let followed = followed.filter(|moved| !moved.stood_there(root, synced));
+    let followed = followed.collect::<Vec<_>>();
     gone_with_stores(&lost, synced.hashes.keys(), &has_file)
-        .filter(|path| !left_by_a_move(root, path, followed))
+        .filter(|path| !left_by_a_move(root, path, &followed))
         .cloned()
         .collect()
 }

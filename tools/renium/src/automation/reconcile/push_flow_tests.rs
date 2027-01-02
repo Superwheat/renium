@@ -6852,12 +6852,12 @@ impl RojoPair {
     }
 
     /// Takes what Studio holds into the files, as `rbx pl` or as Live Sync does.
-    fn pull(&self, studio: &[Held], live: bool) -> Result<()> {
+    fn pull(&self, studio: &[Held], live: bool) -> Result<Value> {
         self.show(&Arc::new(Mutex::new(studio.to_vec())));
         let (context, bridge) = (&self.fixture.context, self.fixture.bridge.as_ref().unwrap());
         let services = json!({ "services": ["ReplicatedStorage"] });
-        crate::automation::runtime::pull_into_files(context, &services, bridge, live)?;
-        Ok(())
+        let pulled = crate::automation::runtime::pull_into_files(context, &services, bridge, live)?;
+        Ok(pulled.0)
     }
 
     /// What `rbx ps` sends to a Studio that holds the first of `studio` and the
@@ -7235,11 +7235,11 @@ fn a_library_or_folder_that_the_files_lost_stays_gone_in_a_pull() -> Result<()> 
             let held = [own, ("A", "ModuleScript", None)];
             pair.push([&held; 2], false)?;
             fs::remove_dir_all(pair.file("Twin"))?;
-            pair.pull(&held[usize::from(!studio_has)..], live)?;
-            assert!(
-                !pair.file("Twin").exists(),
-                "{files:?} live {live}, Studio has it {studio_has}"
-            );
+            let told = pair.pull(&held[usize::from(!studio_has)..], live)?;
+            let case = format!("{files:?} live {live}, Studio has it {studio_has}: {told}");
+            assert!(!pair.file("Twin").exists(), "{case}");
+            assert_eq!(told["note"], Value::Null, "{case}");
+            assert_eq!(told["keptFiles"].is_null(), !studio_has, "{case}");
         }
     }
     Ok(())

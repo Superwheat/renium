@@ -630,30 +630,33 @@ fn now_unix_secs() -> u64 {
 
 #[cfg(windows)]
 pub(crate) fn maybe_spawn_background_sync() {
-    if env::var_os("RENIUM_NO_STUDIO_PATCHES").is_some_and(|v| v == "1") {
-        return;
+    if let Some(mut command) = background_sync(now_unix_secs()) {
+        let _ = command.spawn();
     }
-    let Ok(root) = patches_root() else {
-        return;
-    };
-    let now = now_unix_secs();
+}
+
+/// What fetches the patches when that is due `now`, which is then noted.
+#[cfg(windows)]
+fn background_sync(now: u64) -> Option<Command> {
+    if env::var_os("RENIUM_NO_STUDIO_PATCHES").is_some_and(|v| v == "1") {
+        return None;
+    }
+    let root = patches_root().ok()?;
     let last_sync = read_last_sync_unix_in(&root);
     if !sync_check_due(last_sync, now, true) {
-        return;
+        return None;
     }
     let studios = installed_studio_versions();
     if studios.is_empty() {
-        return;
+        return None;
     }
     let has_unpatched = studios
         .iter()
         .any(|(version, _)| read_installed_patch_in(&root, version).is_none());
     if !sync_check_due(last_sync, now, has_unpatched) {
-        return;
+        return None;
     }
-    let Ok(executable) = env::current_exe() else {
-        return;
-    };
+    let executable = env::current_exe().ok()?;
     write_last_sync_unix_in(&root, now);
     let mut command = Command::new(executable);
     command
@@ -665,7 +668,7 @@ pub(crate) fn maybe_spawn_background_sync() {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
-    let _ = command.spawn();
+    Some(command)
 }
 
 #[cfg(windows)]
@@ -1043,6 +1046,53 @@ mod tests {
         assert!(now > 1_700_000_000);
         write_last_sync_unix_in(&root, now);
         assert_eq!(read_last_sync_unix_in(&root), Some(now));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn patches_are_looked_for_sooner_while_a_studio_lacks_one() {
+        if !crate::tests::support::runs_for_a_new_user(
+            "studio::native::patches::tests::patches_are_looked_for_sooner_while_a_studio_lacks_one",
+        ) {
+            return;
+        }
+        let first = 1_700_000_000;
+        let root = patches_root().unwrap();
+        assert!(background_sync(first).is_none(), "there is no Studio");
+        assert_eq!(read_last_sync_unix_in(&root), None);
+        let local = PathBuf::from(env::var_os("LOCALAPPDATA").unwrap());
+        let studio = local.join("Roblox/Versions/version-a/RobloxStudioBeta.exe");
+        fs::create_dir_all(studio.parent().unwrap()).unwrap();
+        let system = PathBuf::from(env::var_os("SystemRoot").unwrap()).join("System32");
+        fs::copy(system.join("kernel32.dll"), &studio).unwrap();
+
+        let looks = |now: u64| {
+            let command = background_sync(now)?;
+            assert_eq!(read_last_sync_unix_in(&root), Some(now));
+            let said = command.get_args().map(|word| word.to_str().unwrap());
+            assert_eq!(said.collect::<Vec<_>>(), ["native-patch", "update"]);
+            Some(now)
+        };
+        assert!(looks(first).is_some());
+        assert!(looks(first + 299).is_none());
+        let second = looks(first + 300).unwrap();
+        let version = studio_file_version(&studio).unwrap();
+        let patch = patch(&version, "2099-01-01", b"the helper");
+        install_patch_entry_in(&root, &patch, |_| Ok(b"the helper".to_vec())).unwrap();
+        assert!(looks(second + 1799).is_none());
+        let third = looks(second + 1800).unwrap();
+
+        let switch = |to: &str| {
+            // SAFETY: the test runs alone in its process.
+            unsafe { env::set_var("RENIUM_NO_STUDIO_PATCHES", to) };
+        };
+        let helper = || helper_bytes_for_executable(&studio, HelperKind::StudioHelper);
+        switch("1");
+        assert!(looks(third + 1800).is_none());
+        assert_eq!(helper(), None);
+        switch("0");
+        assert!(looks(third + 1800).is_some());
+        assert_eq!(helper().as_deref(), Some(&b"the helper"[..]));
     }
 
     #[cfg(windows)]

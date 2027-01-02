@@ -14,6 +14,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 #[path = "macos_studio_action.rs"]
 pub(super) mod studio_action;
 
+#[cfg(test)]
+#[path = "macos_world.rs"]
+mod world;
+
 #[path = "macos_history.rs"]
 mod history;
 

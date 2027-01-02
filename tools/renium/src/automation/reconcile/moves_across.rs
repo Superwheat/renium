@@ -836,9 +836,9 @@ pub(super) fn crossed(last: &Documents, now: &Documents) -> BTreeSet<[String; 2]
         .collect()
 }
 
-/// Whether Studio has an instance in another service than the last sync, whose
-/// old one the files changed: `beside_a_removal`, only where these removed it
-/// or what Studio put it under.
+/// Whether Studio has an instance in another service than the last sync, and the
+/// files changed the store of its old one or its text: `beside_a_removal`, only
+/// where these removed it or what Studio put it under.
 pub(super) fn studio_moved(sides: &SnapshotSides<'_>, beside_a_removal: bool) -> Result<bool> {
     let Some(baseline) = sides.baseline else {
         return Ok(false);
@@ -860,7 +860,12 @@ pub(super) fn studio_moved(sides: &SnapshotSides<'_>, beside_a_removal: bool) ->
         _ => Ok(Arc::default()),
     };
     let here = changed(sides.editor);
-    if there.is_disjoint(&here) {
+    let texts = baseline.entries.iter().filter(|(path, was)| {
+        let now = sides.editor.entries.get(*path);
+        is_source_path(path) && now.is_some_and(|now| now != *was)
+    });
+    let texts = texts.map(|(path, _)| path).collect::<HashSet<_>>();
+    if there.is_disjoint(&here) && texts.is_empty() {
         return Ok(false);
     }
     let mut came = HashSet::new();
@@ -869,15 +874,22 @@ pub(super) fn studio_moved(sides: &SnapshotSides<'_>, beside_a_removal: bool) ->
         let was = ids(&was).collect::<HashSet<_>>();
         came.extend((ids(&studio).filter(|id| !was.contains(id))).map(str::to_string));
     }
-    for path in there.intersection(&here) {
-        if ids(&*read(baseline, path)?).any(|id| came.contains(id)) {
-            if !beside_a_removal {
+    if !beside_a_removal {
+        for path in &there {
+            if !ids(&*read(baseline, path)?).any(|id| came.contains(id)) {
+                continue;
+            }
+            let is_edited =
+                |(id, path): (&String, &PathBuf)| came.contains(id) && texts.contains(path);
+            if here.contains(path)
+                || !texts.is_empty()
+                    && script_paths_by_settings_id(&baseline.entries, path)?
+                        .iter()
+                        .any(is_edited)
+            {
                 return Ok(true);
             }
-            break;
         }
-    }
-    if !beside_a_removal {
         return Ok(false);
     }
     let mut removed = HashSet::new();

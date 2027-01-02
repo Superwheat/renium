@@ -1188,6 +1188,72 @@ fn with_rows<T>(
     read(&store, &told.collect::<Vec<_>>())
 }
 
+/// A store that a pull would write.
+pub(crate) struct PulledStore<'a> {
+    pub(crate) path: &'a PathBuf,
+    /// As the files have it, and as Studio does.
+    pub(crate) sides: [Option<FileBytes>; 2],
+    /// The ids of the scripts that only the files have here and that stay there.
+    pub(crate) edited: HashSet<String>,
+    /// Whether it stays as the files have it.
+    pub(crate) is_kept: bool,
+}
+
+/// What tells an instance in every store.
+type Told = HashSet<(String, String)>;
+
+impl PulledStore<'_> {
+    /// What only the files have here, what only Studio has, and `edited`.
+    fn on_one_side(&self) -> Result<[Told; 3]> {
+        if let [Some(files), Some(studio)] = &self.sides
+            && same_structure_frame(files, studio)
+        {
+            return Ok(Default::default());
+        }
+        let read = |store: &Option<FileBytes>| match store {
+            Some(store) => with_rows(store, |rows, told| {
+                let rows = rows.structure().iter().zip(told);
+                let rows = rows.map(|(row, (id, name))| {
+                    let told = (id.to_string(), name.to_string());
+                    (row.settings_id.clone(), told)
+                });
+                Ok(rows.collect::<Vec<_>>())
+            }),
+            None => Ok(Vec::new()),
+        };
+        let [files, studio] = &self.sides;
+        let (files, studio) = (read(files)?, read(studio)?);
+        let edited = files.iter().filter(|(id, _)| self.edited.contains(id));
+        let edited = edited.map(|(_, told)| told.clone()).collect();
+        let [files, studio] =
+            [files, studio].map(|rows| rows.into_iter().map(|(_, told)| told).collect::<Told>());
+        Ok([&files - &studio, &studio - &files, edited])
+    }
+}
+
+/// The `stores` that stay with those kept and with the edited scripts, since
+/// Studio moved something between them: one alone would lose it or have it a
+/// second time.
+pub(crate) fn stay_together<'a>(stores: &[PulledStore<'a>]) -> Result<Vec<&'a PathBuf>> {
+    let mut found = Vec::new();
+    let sides = stores.iter().map(PulledStore::on_one_side);
+    let sides = sides.collect::<Result<Vec<_>>>()?;
+    let came = |edited: &Told| {
+        sides
+            .iter()
+            .any(|[_, studio, _]| !edited.is_disjoint(studio))
+    };
+    let (mut with, mut others) = (stores.iter().zip(&sides))
+        .partition::<Vec<_>, _>(|(store, [.., edited])| store.is_kept || came(edited));
+    while let Some((store, [files, studio, _])) = with.pop() {
+        found.extend((!store.is_kept).then_some(store.path));
+        with.extend(others.extract_if(.., |(_, [here, there, _])| {
+            !files.is_disjoint(there) || !studio.is_disjoint(here)
+        }));
+    }
+    Ok(found)
+}
+
 /// What the `files` have in another store since the `last` sync of what these
 /// held then, by where that was.
 fn moved_in_files<'a>(

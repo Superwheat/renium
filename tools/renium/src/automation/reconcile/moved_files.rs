@@ -228,6 +228,12 @@ pub(crate) struct Followed {
 }
 
 impl Followed {
+    /// Whether the last sync had a script where it stands now: Studio then has
+    /// that one beside the one it was.
+    pub(super) fn stood_there(&self, root: &Path, synced: &SyncedFiles) -> bool {
+        (self.file.strip_prefix(root)).is_ok_and(|file| synced.hashes.contains_key(file))
+    }
+
     /// Why a push does not send a script that moved into a service whose
     /// store is gone: Studio's instance would lose what a file does not hold.
     fn refused(&self, root: &Path) -> anyhow::Error {
@@ -809,7 +815,7 @@ pub(crate) fn waiting_for_a_store(
 
 /// Whether the script file at `path`, from the project's root, stood where one
 /// of those `followed` did before it moved.
-pub(super) fn left_by_a_move(root: &Path, path: &Path, followed: &[Followed]) -> bool {
+pub(super) fn left_by_a_move(root: &Path, path: &Path, followed: &[&Followed]) -> bool {
     let at = (is_source_path(path) && !followed.is_empty())
         .then(|| script_place(root, &root.join(path)))
         .flatten()
@@ -879,11 +885,12 @@ pub(crate) fn list_where_moved(
     published: &mut crate::snapshot::export::PublishedProjectChanges,
 ) {
     let root = Path::new(&context.root);
+    let followed = followed.iter().collect::<Vec<_>>();
     let conflicts = &published.conflicts;
     let left = |path: &PathBuf| {
         !root.join(path).exists()
             && !conflicts.contains(path)
-            && left_by_a_move(root, path, followed)
+            && left_by_a_move(root, path, &followed)
     };
     let kept = std::mem::take(&mut published.preserved);
     let (gone, kept) = kept.into_iter().partition::<Vec<_>, _>(left);

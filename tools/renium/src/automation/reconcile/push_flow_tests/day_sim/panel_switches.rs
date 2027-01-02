@@ -539,7 +539,8 @@ impl<'a> Work<'a> {
         let mut args = automation_pull_args(day.context, &json!({}))?;
         let last = pair_state(day.context, day.bridge)?;
         let held = Arc::new(std::sync::OnceLock::from(HeldBack::told(&told)));
-        let guard = PullGuard::new(|_, _| true);
+        let unkept = crate::automation::reconcile::unkept_path(&day.root, key);
+        let guard = import_guard(&day.root)?.of_live_sync(unkept);
         args.guard = Some(guard.holding_back(held, last.state.clone()));
         args.pair_state = Some(last);
         let info = day
@@ -1301,6 +1302,102 @@ fn a_value_studio_does_not_keep_leaves_what_a_switch_holds_back() -> Result<()> 
                         let held = row_in_files(&work.day, service, "Light")?;
                         if !format!("{held:?}").contains("over") {
                             wrong.push(format!("{what} {command}: the files have {held:?}"));
+                        }
+                    }
+                    Ok(())
+                });
+            }
+        }
+    }
+    checks.run()
+}
+
+/// An edit of the files can come between what Live Sync looks at and its pull,
+/// which leaves that store as it is, and then none of the two may go half.
+#[test]
+fn a_pull_that_meets_an_edit_leaves_what_moved_in_one_service() -> Result<()> {
+    let below = [
+        ("kit", "Kit", "Folder", "root"),
+        ("run", "Run", "ModuleScript", "kit"),
+        ("light", "Light", "Folder", "root"),
+        ("lamp", "Lamp", "Folder", "root2"),
+        ("other", "Other", "ModuleScript", "root2"),
+    ];
+    let mut checks = Cases::default();
+    for switches in SWITCHES.into_iter().chain([[false; 2]]) {
+        for (edited, fresh) in [
+            (&["light"][..], false),
+            (&["light"], true),
+            (&["lamp"], false),
+            (&["light", "lamp"], true),
+            (&["run"], false),
+            (&["run", "light"], true),
+            (&[], true),
+        ] {
+            for command in [LIVE, "pl", "lon"] {
+                checks.add(move |wrong| {
+                    let what = format!("{switches:?}, {edited:?}, a new script {fresh}, {command}");
+                    let fixture = day_fixture()?;
+                    let day = day_of(&fixture, &below)?;
+                    let mut work = Work::of(day, Rng(1), switches);
+                    work.attempt("lon")?;
+                    work.day.tracker.lock_recover().switches = switches;
+                    {
+                        let mut studio = work.day.studio.borrow_mut();
+                        let kit = studio.nodes.get_mut("kit").unwrap();
+                        kit.parent = Some("root2".into());
+                        kit.attributes.insert("Own".into(), "own kit".into());
+                    }
+                    let text = "return 'mine'\n";
+                    for id in edited {
+                        if *id == "run" {
+                            let folder =
+                                work.day.root.join(&work.day.scopes["ReplicatedStorage"][1]);
+                            fs::write(folder.join("Kit/Run.luau"), text)?;
+                            continue;
+                        }
+                        let service = SERVICES[usize::from(*id == "lamp")];
+                        work.day.edit_row(json!({
+                            "op": "set", "service": service, "path": id, "attrs": {"Mine": id},
+                        }))?;
+                    }
+                    if fresh {
+                        let folder = work.day.root.join(&work.day.scopes["ServerStorage"][1]);
+                        fs::create_dir_all(&folder)?;
+                        fs::write(folder.join("Fresh.luau"), "return 'fresh'\n")?;
+                    }
+                    let (key, ..) = work.live.take().context("no Live Sync runs")?;
+                    let services = SERVICES.map(str::to_string);
+                    let pulled = match command {
+                        LIVE => work.pull_live(&key, (&services, true)),
+                        _ => work.attempt(command).map(drop),
+                    };
+                    pulled.with_context(|| what.clone())?;
+                    let kits = |side: &BTreeSet<String>| {
+                        let kits = side.iter().filter(|at| at.ends_with("/Kit"));
+                        kits.cloned().collect::<Vec<_>>()
+                    };
+                    let held = kits(&work.day.stand()?[0]);
+                    if held.len() != 1 {
+                        wrong.push(format!("{what}: the files have {held:?}"));
+                    }
+                    match work.attempt("lon") {
+                        Ok(Some(_)) => {}
+                        Ok(None) => wrong.push(format!("{what}: a decision is asked for")),
+                        Err(error) => wrong.push(format!("{what}: {error:#}")),
+                    }
+                    let [files, studio] = work.day.stand()?;
+                    if files != studio || kits(&files) != ["ServerStorage/Kit"] {
+                        wrong.push(format!("{what}: {files:?}, Studio {studio:?}"));
+                    }
+                    if let Err(error) = Tree::read(&work.day.files()?) {
+                        wrong.push(format!("{what}: {error}"));
+                    }
+                    for id in edited {
+                        let there = work.day.studio.borrow().nodes[*id].clone();
+                        let mine = there.attributes.get("Mine").map(String::as_str) == Some(*id);
+                        if !mine && there.source.as_deref() != Some(text) {
+                            wrong.push(format!("{what}: Studio has {there:?}"));
                         }
                     }
                     Ok(())

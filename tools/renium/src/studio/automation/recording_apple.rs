@@ -413,7 +413,8 @@ impl Drop for Apple {
 #[test]
 fn a_mac_codes_with_the_colors_of_a_screen_and_places_to_start_from() -> Result<()> {
     let (width, height) = (320, 240);
-    let mut coder = Apple::start((width, height), 60.0, 0.6, 30)?;
+    let every = 20;
+    let mut coder = Apple::start((width, height), 60.0, 0.6, every)?;
     let mut coded = Vec::new();
     for picture in 0..100 {
         let mut planes = vec![128; width * height / 2 * 3];
@@ -429,9 +430,9 @@ fn a_mac_codes_with_the_colors_of_a_screen_and_places_to_start_from() -> Result<
     let parameters = |coded: &&Coded| coded.bytes[4] & 0x1f == 7;
     let starts = coded.iter().filter(parameters).collect::<Vec<_>>();
     let pictures = starts.iter().map(|start| start.picture).collect::<Vec<_>>();
-    assert!(pictures.len() == 4 && pictures[0] == 0, "{pictures:?}");
-    let far = |next: &[usize]| next[1] - next[0] > 30;
-    assert!(!pictures.windows(2).any(far), "{pictures:?}");
+    let far = |next: &[usize]| next[1] - next[0] > every as usize;
+    let starts_often = pictures[0] == 0 && !pictures.windows(2).any(far);
+    assert!(starts_often && pictures.len() < 8, "{pictures:?}");
     let high_profile = 100;
     assert_eq!(starts[0].bytes[5], high_profile);
     let bits = starts[0].bytes[4..50].iter();

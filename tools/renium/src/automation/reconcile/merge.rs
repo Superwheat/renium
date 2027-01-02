@@ -197,9 +197,10 @@ fn merge_sides_across(
             merged
         };
     }
-    let is_decided =
-        decisions.preference != ConflictPreference::None || !decisions.by_id.is_empty();
-    if is_decided {
+    let has_preference = decisions.preference != ConflictPreference::None;
+    let is_decided = has_preference || !decisions.by_id.is_empty();
+    // A preference would also decide what only this way asks about.
+    if is_decided && !has_preference {
         let merged = merge(first, decisions.clone());
         let is_settled = (merged.as_ref()).is_ok_and(|(_, asked, _)| asked.is_empty());
         if is_settled && stands(&merged)? {

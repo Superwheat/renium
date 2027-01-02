@@ -21,11 +21,11 @@ use crate::app::timing::{
 use crate::automation::reconcile::history;
 use crate::automation::reconcile::{
     HeldAtPull, HeldBack, KeptOrder, KnownUnkept, LastSync, LeftStores, PlacesTaken,
-    ProjectSnapshot, PulledEdits, ScopeSet, SnapshotEntry, Stood, StoresApart, Unkept,
+    ProjectSnapshot, PulledEdits, PulledStore, ScopeSet, SnapshotEntry, Stood, StoresApart, Unkept,
     UnkeptValues, apply_snapshot_paths, capture_snapshot, entry_publish_state, keep_order,
     kept_order, last_synced_files, last_synced_store, lost_digests, name_moved_as_last,
-    places_in_files, pulled_edits, script_folders, stores_beside_put_back, stores_with_removed,
-    sync_services,
+    places_in_files, pulled_edits, script_folders, stay_together, stores_beside_put_back,
+    stores_with_removed, sync_services,
 };
 use crate::automation::{op, presence::OPENS_STUDIO};
 use crate::bytecode::acquire_settings_file_locks;
@@ -2149,11 +2149,8 @@ impl ExportProjectStage {
                 })
         };
         let mut merges = !conflicts.is_empty() || !lost.is_empty() || edits_other_form();
-        let mut moved = Vec::new();
-        if !merges {
-            moved = self.moved_beside(project_root, &kept, (current, staged), &naming)?;
-            merges = !moved.is_empty();
-        }
+        let mut moved = self.moved_beside(project_root, &kept, (current, staged), &naming)?;
+        merges |= !moved.is_empty();
         // Studio may have a script that the files removed at another place.
         let removed =
             guard.gone_on_both_sides(project_root, &self.publish_paths, [current, staged]);
@@ -2183,7 +2180,7 @@ impl ExportProjectStage {
             let forms = scripts_in_another_form(&kept, current, staged, &naming);
             let studio = forms.iter().map(|(_, studio)| studio);
             let edited = kept.iter().chain(studio).chain(lost);
-            let edited = edited.chain(&elsewhere).cloned();
+            let edited = edited.chain(&elsewhere).chain(&moved).cloned();
             let edited = edited.collect();
             let left = |store: &Path| {
                 guard.leaves_missing_stores
@@ -2449,11 +2446,12 @@ impl ExportProjectStage {
         Ok(())
     }
 
-    /// The stores and scripts to keep with those `kept` where a script of these
-    /// goes by another file in Studio's store than in the one here, or its file
-    /// by another script: a file goes by the place of its script among
-    /// namesakes, so one of Studio's put beside the others here would hold the
-    /// text of another script.
+    /// The stores and scripts to keep with those `kept`: the stores that
+    /// `stay_together` with them, and what belongs to one where a script goes
+    /// by another file in Studio's store than in the one here, or its file by
+    /// another script: a file goes by the place of its script among namesakes,
+    /// so one of Studio's put beside the others here would hold the text of
+    /// another script.
     fn moved_beside(
         &self,
         project_root: &Path,
@@ -2467,6 +2465,7 @@ impl ExportProjectStage {
             return Ok(moved);
         }
         let kept = kept.iter().collect::<HashSet<_>>();
+        let mut gone = HashMap::new();
         let differs = |path: &&PathBuf| current.get(*path) != staged.get(*path);
         for store in staged.keys().filter(|path| is_store_path(path)) {
             let folder = crate::project::storage::source_directory(&project_root.join(store));
@@ -2507,6 +2506,11 @@ impl ExportProjectStage {
                 anyhow::Ok(named.collect::<HashMap<_, _>>())
             });
             let (here, there) = (here?, there?);
+            let left = (here.iter())
+                .filter(|(id, name)| edited.contains(name) && !there.contains_key(*id))
+                .map(|(id, _)| id.clone())
+                .collect::<HashSet<_>>();
+            gone.extend((!left.is_empty()).then_some((store, left)));
             let by_name = (there.iter())
                 .map(|(id, name)| (name, id))
                 .collect::<HashMap<_, _>>();
@@ -2519,6 +2523,25 @@ impl ExportProjectStage {
                 moved.extend(others.into_iter().cloned());
             }
         }
+        let stores = staged.keys().filter(|path| is_store_path(path));
+        let stores = stores.filter(differs).collect::<Vec<_>>();
+        let stays = |path: &PathBuf| kept.contains(path) || moved.contains(path);
+        let is_to_stay = |path: &&PathBuf| stays(path) || gone.contains_key(path);
+        if stores.len() < 2 || !stores.iter().any(is_to_stay) {
+            return Ok(moved);
+        }
+        let stores = stores.into_iter().map(|path| {
+            let read = |root: &Path| read_file_if_present(&root.join(path));
+            let sides = [read(project_root)?, read(&self.project_root)?];
+            anyhow::Ok(PulledStore {
+                path,
+                sides: sides.map(|store| store.map(Into::into)),
+                edited: gone.get(path).cloned().unwrap_or_default(),
+                is_kept: stays(path),
+            })
+        });
+        let with = stay_together(&stores.collect::<Result<Vec<_>>>()?)?;
+        moved.extend(with.into_iter().cloned());
         Ok(moved)
     }
 

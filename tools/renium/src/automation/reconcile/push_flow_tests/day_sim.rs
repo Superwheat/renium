@@ -5371,6 +5371,43 @@ fn what_both_sides_moved_to_one_place_is_settled_by_the_decisions() -> Result<()
     Ok(())
 }
 
+/// One side moved a folder into one of another service, and the other side
+/// moved that one. Nothing is asked about, so a preference changes nothing.
+#[test]
+fn a_preference_leaves_moves_that_nothing_contradicts() -> Result<()> {
+    let below = [
+        ("home", "Home", "Folder", "root"),
+        ("lamp", "Lamp", "Folder", "home"),
+        ("hall", "Hall", "Folder", "root2"),
+    ];
+    let [own, other] = ["ReplicatedStorage", "ServerStorage"];
+    let sides = [ConflictPreference::Editor, ConflictPreference::Studio];
+    for by_files in [true, false] {
+        for preference in [None].into_iter().chain(sides.map(Some)) {
+            let fixture = day_fixture()?;
+            let day = day_of(&fixture, &below)?;
+            if by_files {
+                day.move_row("lamp", [own, other], "hall")?;
+                studio_moves(&day, &[["hall", "home"]]);
+            } else {
+                day.move_row("hall", [other, own], "home")?;
+                studio_moves(&day, &[["lamp", "hall"]]);
+            }
+            let mut configuration = writing_pair();
+            configuration.resolution_preference = preference;
+            day.bridge.verified_full_pushes.lock_recover().clear();
+            day.arm();
+            let setup = day.start(configuration)?;
+            let case = format!("{by_files} {preference:?}");
+            assert!(setup.error.is_none(), "{case}: {:?}", setup.error);
+            let stand = ["Home", "Home/Hall", "Home/Hall/Lamp"];
+            let stand = BTreeSet::from(stand.map(|place| format!("{own}/{place}")));
+            assert_eq!(day.stand()?, [stand.clone(), stand], "{case}");
+        }
+    }
+    Ok(())
+}
+
 /// The files put a folder into another one and that one into another service,
 /// where Studio moved the folder itself: it is asked about, and stands once.
 #[test]
@@ -12203,12 +12240,12 @@ fn a_script_put_under_what_the_other_side_removed_goes_back_where_it_was() -> Re
 
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    const FAILED: [u64; 64] = [
-        3400000310, 1930000392, 7400065, 1680000131, 1670000006, 1650000302, 95, 154, 186, 247,
-        318, 524, 587, 894, 1136, 1429, 1983, 2068, 2841, 30249, 32023, 5000292, 6000119, 6000228,
-        6000538, 6001484, 6001503, 996000210, 997100899, 1000000704, 1001000270, 1001000539,
-        1002000305, 1002000701, 1003002896, 1006005260, 6000108, 6000324, 6000364, 6000443,
-        6000589, 7200486, 7400162, 7400167, 7400332, 7800196, 7900406, 7900548, 8100485,
+    const FAILED: [u64; 65] = [
+        540, 3400000310, 1930000392, 7400065, 1680000131, 1670000006, 1650000302, 95, 154, 186,
+        247, 318, 524, 587, 894, 1136, 1429, 1983, 2068, 2841, 30249, 32023, 5000292, 6000119,
+        6000228, 6000538, 6001484, 6001503, 996000210, 997100899, 1000000704, 1001000270,
+        1001000539, 1002000305, 1002000701, 1003002896, 1006005260, 6000108, 6000324, 6000364,
+        6000443, 6000589, 7200486, 7400162, 7400167, 7400332, 7800196, 7900406, 7900548, 8100485,
         1006014513, 1203000072, 8310189, 8310333, 8310887, 8311958, 7310117, 7600209, 8311217,
         8313425, 1540000549, 1800120330, 1800110002, 2400000732, 2500000124,
     ];
@@ -12244,8 +12281,8 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
 
 #[test]
 fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
-    const FAILED: [u64; 13] = [
-        1670000006, 1590000551, 1054000134, 1054000268, 1054000480, 1054000936, 1054000938,
+    const FAILED: [u64; 14] = [
+        540, 1670000006, 1590000551, 1054000134, 1054000268, 1054000480, 1054000936, 1054000938,
         1054000976, 1054000995, 1054001033, 8800000509, 1800120112, 2300000576,
     ];
     run_seeds_and(6, &FAILED, |seed, log| {
