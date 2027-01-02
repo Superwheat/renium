@@ -1731,6 +1731,41 @@ pub(super) mod transaction_recovery_tests {
         assert!(tx.rollback_response(json!({"ok":true}), None).is_err());
         assert!(!tx.active && tx.auto_desynced_package_targets.len() == 1);
     }
+
+    #[test]
+    fn a_push_says_what_studio_did_not_take_back() {
+        let recovery = json!({
+            "unreplayedEdits": 2, "unresolvedNativeRoots": 1, "detachedRoots": 3,
+            "pendingCleanup": 0, "state": "waiting", "retirementReason": "the plugin reloads",
+        });
+        for (state, said) in [
+            (
+                json!({ "state": "abandoned", "recovery": recovery }),
+                "unresolved edits: 2, native roots: 1, detached roots: 3, pending cleanup: 0; recovery: \"waiting\"; the plugin reloads",
+            ),
+            (
+                json!({ "state": "abandoned" }),
+                "unresolved counts unavailable",
+            ),
+            (
+                json!({ "state": "nativeOutcomeUnknown", "nativeOperation": { "importId": "i7" } }),
+                "Restart Studio to clear this operation",
+            ),
+        ] {
+            type Ends = fn(&mut EditorTransaction<'_>, Value) -> Option<anyhow::Error>;
+            let ends: [Ends; 2] = [
+                |tx, state| tx.commit_response(state).err(),
+                |tx, state| tx.rollback_response(state, None).err(),
+            ];
+            for ended in ends {
+                let bridge = fixture();
+                let mut tx = transaction(&bridge);
+                let error = ended(&mut tx, state.clone()).unwrap();
+                assert!(format!("{error:#}").contains(said), "{error:#}");
+                assert!(!tx.active && tx.auto_desynced_package_targets.len() == 1);
+            }
+        }
+    }
 }
 
 fn editor_mutation_package_targets(
