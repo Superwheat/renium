@@ -254,6 +254,8 @@ fn saved_snapshot_checks_contract_references_and_order() -> Result<()> {
     Ok(())
 }
 
+/// Elsewhere a save begins with what only a real Studio answers.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_place_studio_does_not_write_itself_is_saved_from_what_the_plugin_sends() -> Result<()> {
     use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs};

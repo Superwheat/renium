@@ -244,6 +244,111 @@ macro_rules! calls {
 }
 pub(super) use calls;
 
+/// What Renium on Linux asks for beside the plain calls: the name, what goes
+/// with it, and how many parts of bytes. The test of `linux` asks for all of
+/// it in this order, and the one of `host` reads each of them.
+#[cfg(test)]
+pub(super) const ASKED: &[(&str, &str, usize)] = &[
+    (
+        "property",
+        r#"[0,["Place",["Workspace","Part"],[1,2],"Size",{"secs":1,"nanos":0}]]"#,
+        0,
+    ),
+    ("property.writable", "[0,null]", 0),
+    ("property.remaining", "[0,null]", 0),
+    ("property.read", "[0,null]", 0),
+    ("property.write", r#"[0,"1, 1, 1"]"#, 0),
+    ("property.function", r#"[0,["Place","GetMass",[1]]]"#, 0),
+    ("property.call", r#"[0,{"secs":1,"nanos":0}]"#, 0),
+    ("drop", "0", 0),
+    (
+        "terrain",
+        r#"[0,["Place",["Workspace","Part"],[1,2],{"secs":1,"nanos":0}]]"#,
+        0,
+    ),
+    ("terrain.expect", r#"[0,"voxels"]"#, 0),
+    ("terrain.lock", r#"[0,"token"]"#, 0),
+    ("terrain.write", r#"[0,["token",true,false,false]]"#, 1),
+    ("terrain.write", r#"[0,["token",true,true,true]]"#, 2),
+    ("drop", "0", 0),
+    (
+        "batch",
+        r#"[0,["Place",[[["Workspace","Part"],[1,2]]],{"secs":1,"nanos":0}]]"#,
+        0,
+    ),
+    (
+        "batch.terrain",
+        r#"[1,[0,0,"Place",{"secs":1,"nanos":0}]]"#,
+        0,
+    ),
+    ("drop", "1", 0),
+    ("batch.history", r#"[0,["Place","token",true]]"#, 0),
+    (
+        "batch.fields",
+        r#"[0,[[{"target":0,"class":"Part","property":"Size","text":"1, 1, 1"},{"target":0,"class":"Part","property":"Sise","text":null}],"token",{"secs":1,"nanos":0}]]"#,
+        0,
+    ),
+    ("drop", "0", 0),
+    ("guard", r#"[0,["Place",["Workspace"],null]]"#, 0),
+    ("guard.finish", "[0,null]", 0),
+    ("drop", "0", 0),
+    (
+        "guard",
+        r#"[0,["Place",["Workspace"],["Workspace","Part"]]]"#,
+        0,
+    ),
+    ("guard.finish", "[0,null]", 0),
+    ("drop", "0", 0),
+    ("publish", r#"[0,["Place",11,12,true]]"#, 0),
+    ("publish.run", "[0,null]", 0),
+    ("drop", "0", 0),
+    ("fps", "[0,null]", 0),
+    ("fps.step", r#"[0,{"cap":60}]"#, 0),
+    ("drop", "0", 0),
+    ("audio", "[0,null]", 0),
+    ("audio.step", r#"[0,"mute"]"#, 0),
+    ("drop", "0", 0),
+    ("heard", "[0,null]", 0),
+    ("drop", "0", 0),
+    ("mouse", "[0,true]", 0),
+    ("drop", "0", 0),
+    ("film", r#"[0,["memory","Film",60.0]]"#, 0),
+    ("drop", "0", 0),
+    ("film", r#"[0,["memory","Whole",0.0]]"#, 0),
+    ("drop", "0", 0),
+    (
+        "studio_post",
+        r#"["address","text/plain",{"declared":1}]"#,
+        1,
+    ),
+    ("write_snapshot", r#"["Place",null,"snapshot.rbxl"]"#, 0),
+    (
+        "write_snapshot",
+        r#"["Place","Lighting","snapshot.rbxl"]"#,
+        0,
+    ),
+    (
+        "play_gamepad",
+        r#"["client",[[4,{"Button":{"name":"ButtonA","key_code":1000,"pressed":true}}]]]"#,
+        0,
+    ),
+    ("play_gamepad", r#"["client",[[5,{"Wait":{"ms":5}}]]]"#, 0),
+    ("prune_gamepads", r#"[["client"]]"#, 0),
+    ("disconnect_gamepads", r#"[["client"]]"#, 0),
+    ("release_inputs", r#"["client"]"#, 0),
+    ("hang_box", "[true]", 0),
+    ("evidence", "null", 0),
+    (
+        "platform_package_action",
+        r#"["Place",{"path_segments":["Workspace","Part"],"path_ordinals":[1,2],"expected_version":3},"Desync",{"secs":1,"nanos":0}]"#,
+        0,
+    ),
+    ("platform_studio_drawn", r#"[["Toolbox"]]"#, 0),
+    ("tap", "[0,null]", 0),
+    ("tap.drain", "[0,null]", 0),
+    ("tap.stop", "[0,null]", 0),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -635,8 +635,13 @@ pub(crate) fn blocked_launch() -> Option<String> {
 
 /// Whether macOS shows a question that may hold a window until it is answered.
 pub(crate) fn a_question_waits() -> bool {
-    let prompts = studio_permission_prompts();
-    prompts.unread > 0 || !prompts.named.is_empty()
+    studio_permission_prompts().wait()
+}
+
+impl PermissionPrompts {
+    fn wait(&self) -> bool {
+        self.unread > 0 || !self.named.is_empty()
+    }
 }
 
 /// How long a Studio's request to open its place must have stayed pending
@@ -2329,6 +2334,27 @@ mod tests {
                 "BindToClose in ServerScriptService.Stats was still running after 30 s",
             ]
         );
+    }
+
+    #[test]
+    fn a_studio_held_by_a_question_of_macos_is_told_with_that_question() {
+        let question = "\"RobloxStudio\" would like to access files in your Documents folder.";
+        let diagnosis = serde_json::json!({ "heldByPrompt": [7], "permissionPrompts": [question] });
+        let told = super::held_by_prompt_verdict(&diagnosis, 7).unwrap();
+        for part in ["pid 7", super::PROMPT_LEAD, question, "answer the prompt"] {
+            assert!(told.contains(part), "{told}");
+        }
+        assert_eq!(super::held_by_prompt_verdict(&diagnosis, 8), None);
+
+        let mut prompts = PermissionPrompts::default();
+        assert!(!prompts.wait());
+        prompts.unread = 1;
+        assert!(prompts.wait(), "one that could not be read may hold it too");
+        prompts = PermissionPrompts {
+            named: vec![question.into()],
+            ..PermissionPrompts::default()
+        };
+        assert!(prompts.wait());
     }
 
     #[test]

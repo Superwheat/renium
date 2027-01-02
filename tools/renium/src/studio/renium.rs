@@ -385,6 +385,29 @@ fn window_that_shows(place: u32, engine: u32) -> Value {
     serde_json::json!({ "port": port, "token": "secret", "pid": 1 })
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn what_a_double_click_opens_is_asked_of_the_desktop() {
+    use std::os::unix::fs::PermissionsExt as _;
+    const NAME: &str = "studio::renium::what_a_double_click_opens_is_asked_of_the_desktop";
+    if !crate::tests::support::runs_for_a_new_user(NAME) {
+        return;
+    }
+    let bin = crate::tests::support::program_dir("desktop");
+    // SAFETY: nothing else runs in this process.
+    unsafe { env::set_var("PATH", &bin) };
+    assert!(!opens_place_files(), "no desktop to ask");
+    let asks = bin.join("xdg-mime");
+    for (answer, opens) in [("renium-studio", true), ("org.vinegarhq.Vinegar", false)] {
+        let script = format!(
+            "#!/bin/sh\n[ \"$*\" = 'query default application/x-roblox-rbxl' ] && echo {answer}.desktop\n"
+        );
+        fs::write(&asks, script).unwrap();
+        fs::set_permissions(&asks, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(opens_place_files(), opens, "{answer}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn the_program_is_told_the_place_and_waited_for_until_its_window_shows_it() {
