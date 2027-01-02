@@ -1261,9 +1261,32 @@ impl MovedAcross {
                     vacated.push(held);
                 }
             }
-            let Some(SnapshotEntry::File(store)) = merged.entries.get(&path).cloned() else {
+            let Some(SnapshotEntry::File(mut store)) = merged.entries.get(&path).cloned() else {
                 continue;
             };
+            // What was put back can stand behind its namesakes there, which names
+            // their files. Studio gets them in the order of the files.
+            let ordered = match sides.editor.entries.get(&path) {
+                Some(SnapshotEntry::File(files)) => super::studio_order::named_as(files, &store)?,
+                _ => None,
+            };
+            if let Some(ordered) = ordered {
+                store = ordered.into();
+                let entry = SnapshotEntry::File(store.clone());
+                let named = script_paths_of(&scripts_document(Some(&entry))?, &path)?;
+                let moves = (paths.into_iter())
+                    .map(|(id, was)| (was, named[&id].clone()))
+                    .filter(|(was, now)| was != now)
+                    .filter_map(|(was, now)| {
+                        let source = merged.entries.remove(&was)?;
+                        vacated.push(was);
+                        Some((now, source))
+                    })
+                    .collect::<Vec<_>>();
+                placed.extend(moves.iter().map(|(now, _)| now.clone()));
+                merged.entries.extend(moves);
+                merged.entries.insert(path.clone(), entry);
+            }
             let same = |side: &ProjectSnapshot| match side.entries.get(&path) {
                 Some(SnapshotEntry::File(held)) => anyhow::Ok(matches!(
                     align_settings_bytes_to_reference(held, &store)?,

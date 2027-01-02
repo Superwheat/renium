@@ -12,6 +12,7 @@
 
 #include "renium_layout_windows.h"
 #include "renium_panels.h"
+#include "renium_someone_windows.h"
 
 namespace renium_panels
 {
@@ -175,26 +176,8 @@ static bool install()
     return installed = installed || redirect(parts);
 }
 
-static bool hasInput()
-{
-    constexpr DWORD kNow = 1000;
-    LASTINPUTINFO input{sizeof(input)};
-    return GetLastInputInfo(&input) && GetTickCount() - input.dwTime < kNow;
-}
-
 // Somebody types or points into this window.
-static bool isInHands() { return ::holdsForeground() && hasInput(); }
-
-// Somebody clicks or types into this window, which was in front already: one
-// that only came there, or that the pointer passes, is not used.
-static bool isUsed(bool& wasFront)
-{
-    bool pressed = false;
-    for (int key = 1; key < 0xff; ++key)
-        pressed |= GetAsyncKeyState(key) != 0;
-    const bool front = ::holdsForeground();
-    return std::exchange(wasFront, front) && front && pressed;
-}
+static bool isInHands() { return ::holdsForeground() && ::GetTickCount() - renium_someone::LastUsed() < 1000; }
 
 static bool isOnThisStack(const void* place)
 {
@@ -233,10 +216,9 @@ static void watch()
     std::thread([] {
         const HANDLE missing = CreateEventA(nullptr, TRUE, FALSE, "Local\\renium-panels-missing");
         const HANDLE coming = CreateEventA(nullptr, TRUE, FALSE, comingName().c_str());
-        bool wasFront = false;
         do
             Sleep(250);
-        while (!complete(isLookedAt(wasFront) || isWanted() || (lacksTools() && hasTools())));
+        while (!complete(isLookedAt() || isWanted() || (lacksTools() && hasTools())));
         CloseHandle(missing);
         CloseHandle(coming);
         watching = false;

@@ -1245,6 +1245,10 @@ fn main() {
             }
         });
     }
+    if target_os == "macos" {
+        // macOS looks every C++ symbol a program exports up at each start.
+        println!("cargo:rustc-link-arg-bins=-Wl,-exported_symbol,_main");
+    }
     match target_os.as_str() {
         "windows" => {
             let sign_in = Path::new("native/tests/sign_in_windows.cpp");

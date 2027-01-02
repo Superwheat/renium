@@ -4036,9 +4036,12 @@ Line 5: a line starts with the name of an instance"
     /// A store may hold the text of a script that has no file.
     #[test]
     fn a_script_gets_its_text_into_a_file_and_out_of_its_store() {
-        for files in [
-            ScriptFiles::TakenIn,
-            ScriptFiles::Moved(&[], &HashMap::new()),
+        let set = r#"[{"op":"set","path":"ServerStorage.A","source":"return 2"}]"#;
+        let renamed = r#"[{"op":"rename","path":"ServerStorage.A","name":"C"},{"op":"upsert","parent":"ServerStorage","name":"C","class":"ModuleScript","source":"return 2"}]"#;
+        for (files, ops, name) in [
+            (ScriptFiles::TakenIn, set, "A.luau"),
+            (ScriptFiles::Moved(&[], &HashMap::new()), set, "A.luau"),
+            (ScriptFiles::TakenIn, renamed, "C.luau"),
         ] {
             let root = scratch("renium-ba-own-text-");
             let add = r#"[{"parent":"ServerStorage","name":"B","class":"ModuleScript"}]"#;
@@ -4052,17 +4055,52 @@ Line 5: a line starts with the name of an instance"
             crate::tests::support::settings_document(vec![service, script])
                 .write_file(&store)
                 .unwrap();
-            let set = r#"[{"op":"set","path":"ServerStorage.A","source":"return 2"}]"#;
-            let ops = parse_batch_ops(set).unwrap();
+            let ops = parse_batch_ops(ops).unwrap();
             let stores = MappedStores::default();
             apply_store_batch(ops, &resolver(&root), files, &stores, false, false)
                 .map(|_| ())
                 .unwrap();
-            let file = beside.with_file_name("A.luau");
+            let file = beside.with_file_name(name);
             assert_eq!(fs::read_to_string(&file).unwrap(), "return 2");
             let held = SettingsBytecode::read_file(&store).unwrap();
             let source = &held.instances[1].properties["Source"];
             assert_eq!(source, EXTERNAL_SOURCE_MARKER);
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    /// Another tool that renamed the script did with its metadata what it
+    /// wanted to.
+    #[test]
+    fn metadata_goes_along_with_a_script_that_renium_renames_itself() {
+        for (by_renium, name) in [(true, "B.meta.json"), (false, "A.meta.json")] {
+            let root = scratch("renium-ba-metadata-");
+            let add = r#"[{"parent":"ServerStorage","name":"A","class":"ModuleScript"}]"#;
+            let made = run(&root, add).unwrap();
+            let file = PathBuf::from(made["ops"][0]["sourcePath"].as_str().unwrap());
+            fs::write(file.with_file_name("A.meta.json"), "{}").unwrap();
+            let listed = [file.clone()];
+            let (nowhere, now) = (HashMap::new(), file.with_file_name("B.luau"));
+            let files = match by_renium {
+                true => ScriptFiles::TakenIn,
+                false => {
+                    fs::rename(&file, &now).unwrap();
+                    ScriptFiles::Moved(&listed, &nowhere)
+                }
+            };
+            let rename = r#"[{"op":"rename","path":"ServerStorage.A","name":"B"}]"#;
+            let ops = parse_batch_ops(rename).unwrap();
+            let stores = MappedStores::default();
+            apply_store_batch(ops, &resolver(&root), files, &stores, false, false)
+                .map(|_| ())
+                .unwrap();
+            let left = fs::read_dir(file.parent().unwrap()).unwrap();
+            let left = left.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+            assert_eq!(
+                left.filter(|name| !name.ends_with(".renium"))
+                    .collect::<BTreeSet<_>>(),
+                BTreeSet::from(["B.luau".to_string(), name.to_string()])
+            );
             let _ = fs::remove_dir_all(&root);
         }
     }

@@ -515,12 +515,12 @@ fn tracker_reply(tracker: &Tracker, params: &Value, runtime: &str) -> Value {
 
 fn fixture_runtime(
     bridge: &BridgeServer,
-    runtime: &'static str,
+    (runtime, channel): (&'static str, usize),
     tracker: Arc<Mutex<Tracker>>,
 ) -> thread::JoinHandle<()> {
     let stream = crate::studio::bridge::routing_tests::connect(
         bridge,
-        0,
+        channel,
         crate::studio::bridge::routing_tests::edit_info(runtime, 20),
     );
     thread::spawn(move || {
@@ -646,7 +646,7 @@ impl Fixture {
         };
         let bridge = crate::studio::bridge::routing_tests::fixture();
         let tracker = Arc::new(Mutex::new(Tracker::default()));
-        let plugin = fixture_runtime(&bridge, "push-fixture", Arc::clone(&tracker));
+        let plugin = fixture_runtime(&bridge, ("push-fixture", 0), Arc::clone(&tracker));
         CAPTURES.with(|slot| {
             slot.borrow_mut()
                 .push_back(Box::new(|_| Ok(ProjectSnapshot::default())))

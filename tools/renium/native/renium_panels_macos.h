@@ -260,17 +260,6 @@ static bool hasInput()
 // Somebody types or points into this window.
 static bool isInHands() { return ReniumStudioIsActive() && hasInput(); }
 
-// Somebody clicks or types into this window, which was in front already: one
-// that only came there, or that the pointer passes, is not used.
-static bool isUsed(bool& wasFront)
-{
-    constexpr CGEventType kUses[] = {kCGEventKeyDown, kCGEventLeftMouseDown, kCGEventRightMouseDown, kCGEventScrollWheel};
-    const bool front = ReniumStudioIsActive();
-    return std::exchange(wasFront, front) && front && std::any_of(std::begin(kUses), std::end(kUses), [](CGEventType type) {
-        return CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, type) < 0.3;
-    });
-}
-
 // The calls between a load and its choice of panels take far less room.
 static bool isOnThisStack(const void* place)
 {
@@ -326,14 +315,13 @@ static void watch()
     if (watching.exchange(true))
         return;
     std::thread([] {
-        bool wasFront = false;
         bool whole = false;
         while (!whole)
         {
             usleep(250'000);
             @autoreleasepool
             {
-                whole = complete(isLookedAt(wasFront) || wanted || (lacksTools() && hasTools()));
+                whole = complete(isLookedAt() || wanted || (lacksTools() && hasTools()));
             }
         }
         watching = false;

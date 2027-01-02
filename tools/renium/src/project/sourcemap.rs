@@ -1936,7 +1936,7 @@ mod tests {
             assert_eq!(sourcemap_root_is_current(&root, &map), current, "{names:?}");
         }
         write_sourcemap_root(&root, map).unwrap();
-        for (service, class) in [("Lighting", "Lighting"), ("Workspace", "Changed")] {
+        let write = |service: &str, class: &str| {
             let writer = crate::snapshot::import::SourcemapWriter::start(root.clone(), false, None);
             let mut sent = node(service);
             sent.class_name = class.into();
@@ -1945,7 +1945,16 @@ mod tests {
             writer.sender().send(message).unwrap();
             writer.request_finish();
             writer.join().unwrap();
-        }
+        };
+        write("Lighting", "Lighting");
+        write("Workspace", "Changed");
+        let path = root.join("sourcemap.json");
+        let written = || std::fs::metadata(&path).unwrap().modified().unwrap();
+        let file = std::fs::File::options().append(true).open(&path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        drop(file);
+        write("Workspace", "Changed");
+        assert_eq!(written(), std::time::UNIX_EPOCH);
         let map = load_existing_sourcemap_root(&root).unwrap().unwrap();
         let held = map.children.iter().map(|node| node.class_name.as_str());
         assert_eq!(

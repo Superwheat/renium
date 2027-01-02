@@ -205,6 +205,26 @@ fn a_long_script_is_read_by_its_outline_and_parts() {
     }
 }
 
+/// Of scripts that share a name `--all` prints the short ones, and a very long
+/// one by its path alone.
+#[test]
+fn a_very_long_script_that_shares_its_name_prints_as_its_outline() {
+    let game = game("shared-name");
+    let long = (0..700).map(|line| format!("print({line})\n"));
+    let long = format!("local function draw()\n{}end\n", long.collect::<String>());
+    game.write("src/ServerStorage/Screen.luau", &long);
+    game.write("src/ReplicatedStorage/Screen.luau", "return \"config\"\n");
+    let both = game.run(&["sr", "Screen", "--all"]).out;
+    assert!(
+        both.contains("return \"config\"")
+            && both.contains("702 lines, outline only")
+            && !both.contains("print(350)"),
+        "{both}"
+    );
+    let whole = game.run(&["sr", "src/ServerStorage/Screen.luau", "--all"]);
+    assert!(whole.out.contains("print(350)"), "{}", whole.out);
+}
+
 #[test]
 fn a_read_of_what_is_not_there_says_what_is() {
     let game = game("nearest");

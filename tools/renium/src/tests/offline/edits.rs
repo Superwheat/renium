@@ -3601,18 +3601,11 @@ fn a_store_edit_prepares_studio_for_its_own_renames_and_moves_only() {
         SENT.with_borrow_mut(|sent| sent.push(done["renamed"].clone()));
         json!({"results": [done]})
     }));
-    fx.text(&[
-        "bs",
-        "-f",
-        &store,
-        "-i",
-        "first",
-        "-p",
-        "Name=Gate",
-        "--push",
-    ]);
+    for (target, name) in [("first", "Name=Gate"), ("Workspace.Spare", "Name=Hall")] {
+        fx.text(&["bs", "-f", &store, "-i", target, "-p", name, "--push"]);
+        assert_eq!(SENT.take(), [json!(1)], "{target}");
+    }
     crate::daemon::TEST_DAEMON.set(None);
-    assert_eq!(SENT.take(), [json!(1)]);
 }
 
 #[test]
@@ -4247,6 +4240,15 @@ fn property_batches_refuse_renaming_and_moving_what_holds_a_read_only_link() {
             "{scope} {property}"
         );
     }
+    let into_the_link = json!([{
+        "service": "ReplicatedStorage", "settingsId": other, "className": "Folder",
+        "pathSegments": ["ReplicatedStorage", "Other"], "pathOrdinals": [1, 1],
+        "scope": "metadata", "property": "Parent", "value": "editor:1",
+    }]);
+    fs::write(&batch, into_the_link.to_string()).unwrap();
+    let args = ["--project-root", &root, "--input", &batch];
+    let refused = fx.text(&[&["bytecode-apply-property-batch"], &args[..]].concat());
+    assert_eq!(refused.err(), NESTED_LINK_REFUSAL);
     assert_eq!(fs::read(fx.store("ReplicatedStorage")).unwrap(), before);
     assert_eq!(
         panel_edit("attribute", "Mark", "x", &[]).ok()["applied"],

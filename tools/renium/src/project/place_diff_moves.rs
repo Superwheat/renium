@@ -385,6 +385,53 @@ mod tests {
     }
 
     #[test]
+    fn each_in_a_renamed_folder_is_one_of_those_that_were_in_it() {
+        // More that look the same were deleted than are looked at for one.
+        let others = (0..MOST_ALIKE).map(|_| ("other", "Other", "Part", 0, "red"));
+        let mut before = vec![ROOT];
+        before.extend(others);
+        let folder = before.len();
+        before.extend([
+            ("folder", "Old", "Folder", 0, ""),
+            ("seat", "Seat", "Part", folder, "red"),
+            ("painted", "Seat", "Part", folder, "green"),
+        ]);
+        let after = [
+            ROOT,
+            ("1", "New", "Folder", 0, ""),
+            ("2", "Seat", "Part", 1, "red"),
+            ("3", "Seat", "Part", 1, "blue"),
+        ];
+        let wanted = ["root", "folder", "seat", "painted"];
+        assert_eq!(paired(&before, &after), wanted);
+
+        // One of them stands elsewhere now, and a copy of the other is new.
+        let before = [
+            ROOT,
+            ("folder", "Old", "Folder", 0, ""),
+            ("one", "Seat", "Part", 1, "red"),
+            ("two", "Seat", "Part", 1, "red"),
+        ];
+        let after = [
+            ROOT,
+            ("1", "Seat", "Part", 0, "red"),
+            ("2", "New", "Folder", 0, ""),
+            ("3", "Seat", "Part", 2, "red"),
+            ("4", "Seat", "Part", 2, "red"),
+        ];
+        let wanted = ["root", "one", "folder", "two", "4"];
+        assert_eq!(paired(&before, &after), wanted);
+    }
+
+    #[test]
+    fn a_service_is_nothing_that_moved() {
+        let before = [ROOT, ("old", "Old", "Part", 0, "red")];
+        let other = ("other", "Workspace", "Workspace", 0, "");
+        let after = [other, ("1", "Old", "Part", 0, "red")];
+        assert_eq!(paired(&before, &after), ["other", "old"]);
+    }
+
+    #[test]
     fn what_moved_with_its_folder_is_no_other_of_its_name() {
         let before = [
             ROOT,

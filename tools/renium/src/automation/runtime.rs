@@ -1103,6 +1103,8 @@ fn pull_once(
             let moved_in = lost_stores_moved_in(context, &synced, &parsed_services, &followed);
             guard = guard.with_moves_in(moved_in);
         }
+        let all = (sync_services().iter()).all(|service| parsed_services.contains(service));
+        guard = guard.reading_a_part(!live && !all);
         guard = guard.holding_back(Arc::clone(&held_back), synced.path.clone());
         args.guard = Some(guard.writing_again(gone));
     }
@@ -3739,7 +3741,7 @@ fn dispatch_after_lost_work(
     Ok(result)
 }
 
-fn automation_dispatch_managed(
+pub(super) fn automation_dispatch_managed(
     operation: u16,
     context: &automation::BoundContext,
     parameters: &Value,

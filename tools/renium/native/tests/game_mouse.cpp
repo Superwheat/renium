@@ -81,6 +81,7 @@ static void* focused() { return Studio::at(Studio::now->front); }
 static void* under() { return Studio::at(Studio::now->mouse); }
 static void focus(void* widget) { Studio::now->set(Studio::of(widget)); }
 static bool isGame(const void* widget) { return Studio::of(widget) == View; }
+static bool isShown(const void*) { return true; }
 static void* instead(const void*, void* before) { return Studio::at(before && !isGame(before) ? Studio::of(before) : Window); }
 static double seconds() { return Studio::now->time; }
 static void tell(bool plays) { Studio::now->told = plays; }
@@ -102,9 +103,11 @@ int main()
         Studio with{true, turns}, without{false, turns};
         renium_game_mouse::starts = false;
         renium_game_mouse::cameAt = 0;
-        renium_game_mouse::takes = renium_game_mouse::enters = false;
+        renium_game_mouse::takes = renium_game_mouse::enters = renium_game_mouse::waits = false;
+        renium_game_mouse::knows = renium_game_mouse::clicked = false;
+        renium_game_mouse::view = nullptr;
         std::string taken;
-        bool started = false, runs = false, own = false, theirs = false;
+        bool started = false, runs = false, own = false, theirs = false, inView = false;
         for (int at = 0, rest = order / 4; at < kLength; ++at, rest /= kChoices)
         {
             const char step = kSteps[rest % kChoices];
@@ -125,13 +128,18 @@ int main()
                     studio->clicked = studio->plays = false;
                     if (studio->renium)
                         renium_game_mouse::onStart();
+                    // A view that loses the focus leaves it to what stands beside it.
+                    if (studio->front == Window)
+                        studio->set(Panel);
+                    studio->set(View);
                     break;
                 case 'R':
                     if (!started)
                         break;
                     studio->plays = true;
                     studio->set(View);
-                    if (studio->renium)
+                    // Its server connects, and its player.
+                    for (int side = 0; studio->renium && side < 2; ++side)
                         renium_game_mouse::onJoin();
                     break;
                 case 'E': studio->test = studio->plays = false; break;
@@ -152,7 +160,8 @@ int main()
             }
             switch (step)
             {
-            case 'T': started = true, runs = own = theirs = false; break;
+            case 'T': started = true, runs = own = theirs = false, inView = had == View; break;
+            case 'p': inView = false; break;
             // Who is in a game that leaves the mouse alone is known as there.
             case 'R': theirs = theirs || (runs && !turns && with.front == View), runs = runs || started; break;
             case 'E': started = runs = own = false; break;
@@ -164,6 +173,8 @@ int main()
             const char* wrong = with.holds() && !may ? "a test has the mouse"
                 : !turns && runs && step == 'v' && with.front != View ? "a click does not bring somebody into a game that leaves the mouse alone"
                 : !turns && runs && step == 'c' && had == None && before == View && with.front != View ? "somebody is not back in a game that leaves the mouse alone"
+                : inView && started && with.front == Panel ? "a test hands the keys of somebody in the view to a panel"
+                : inView && !turns && runs && (step == 'R' || step == 'c') && with.front != None && with.front != View ? "somebody who was in the view is not in the game"
                 : (step == 'v' || step == 'p' || step == 'T') && with.told != (step == 'v') ? "what is told of who plays is wrong"
                 : turns && runs && theirs && step == 'v' && !with.holds() ? "a click into the game does not give it the mouse"
                 : turns && own && step == 'P' && with.holds() != (with.front != None) ? "a Play of theirs does not get the mouse"

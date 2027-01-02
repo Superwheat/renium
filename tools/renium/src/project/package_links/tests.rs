@@ -1456,6 +1456,29 @@ fn a_copy_that_stands_elsewhere_is_the_package_and_a_difference_is_named() {
     assert_eq!(fingerprint_value("Source", &carriage), json!("one\ntwo"));
 }
 
+#[test]
+fn a_copy_without_a_pivot_stands_where_its_first_part_does() {
+    let model = |places: [f64; 4]| {
+        let mut rows = vec![settings_instance("model", "Gate", "Model", None)];
+        for (name, x) in ["A", "B", "C", "D"].into_iter().zip(places) {
+            let mut part = settings_instance(name, name, "Part", Some(0));
+            let place = json!({"_type": "CFrame", "components": [
+                x, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+            ]});
+            part.properties.insert("CFrame".into(), place);
+            rows.push(part);
+        }
+        settings_document(rows)
+    };
+    let package = model([1.0, 2.0, 3.0, 4.0]);
+    let copy = model([11.0, 22.0, 33.0, 44.0]);
+    for _ in 0..20 {
+        let moved = model_placement_delta(&copy, 0, &package, 0).unwrap();
+        let moved = moved.unwrap().to_json(false);
+        assert_eq!(moved["components"][0], json!(10.0), "{moved}");
+    }
+}
+
 /// Parts of one name are told apart by what they hold, and each part of the
 /// package answers for one of the copy. The copy is the second of its name.
 #[test]
@@ -1607,6 +1630,7 @@ fn a_shared_copy_that_differs_names_what_differs() {
     assert!(status.get("drift").is_none(), "{status}");
     let clean = check();
     assert!(clean.contains("\"drift\":null"), "{clean}");
+    assert!(!clean.contains("\"drift\":{}"), "{clean}");
 
     let theme = |value: &'static str| {
         SharedFixture::edit_public_child(&fixture.race, "Panel", |panel| {
@@ -2767,6 +2791,54 @@ fn link_apply_file_target_respects_write_policy() {
         }
         set_path_readonly(&mirror, false).unwrap();
     }
+}
+
+/// Such an instance is found without reading the whole store.
+#[test]
+fn a_new_text_of_a_linked_file_names_the_instance_it_has() {
+    let dir = project_dir("link-file-text");
+    let service_dir = dir.join("src/ReplicatedStorage");
+    write_link_test_service(&service_dir);
+    let canonical = dir.join("links/Logger.luau");
+    fs::create_dir_all(canonical.parent().unwrap()).unwrap();
+    write_single_file_link_manifest(&dir, true);
+    let apply = |text: &str| {
+        fs::write(&canonical, text).unwrap();
+        capture_json_output(|| link_apply(test_link_apply_args(&dir))).unwrap()
+    };
+    let made = apply("return 1\n");
+    let id = (made["links"][0]["rootSettingsId"].as_str().unwrap()).to_owned();
+    let named = json!([format!("ReplicatedStorage/{id}")]);
+    for told in [made, apply("return 2\n")] {
+        assert_eq!(told["changedSettingsIds"], named, "{told}");
+    }
+
+    let store = service_settings_path(&service_dir);
+    let holds = |file: &str| {
+        let bytes = fs::read(&store).unwrap();
+        let structure = crate::settings::bytecode::blocks::BlockStore::open(&bytes)
+            .and_then(|store| store.structure())
+            .unwrap();
+        let path = service_dir.join(file);
+        let spec = crate::editor::paths::infer_editor_source_path_spec_in_service(
+            &service_dir,
+            "ReplicatedStorage",
+            &path,
+        );
+        commands::mirror_structure_matches_spec(&bytes, &structure, &spec.unwrap()).unwrap()
+    };
+    assert_eq!(holds("Logger.luau"), Some(id));
+    assert_eq!(holds("Logger.client.luau"), None);
+    assert_eq!(holds("Other.luau"), None);
+    let mut document = SettingsBytecode::read_file(&store).unwrap();
+    let logger = document
+        .instances
+        .iter_mut()
+        .find(|row| row.name == "Logger");
+    let client = crate::editor::paths::editor_run_context_value("Client");
+    (logger.unwrap().properties).insert("RunContext".into(), client);
+    document.write_file(&store).unwrap();
+    assert_eq!(holds("Logger.luau"), None, "what it was before stays there");
 }
 
 fn write_single_file_link_manifest(dir: &Path, read_only: bool) {

@@ -1801,10 +1801,52 @@ mod tests {
         assert_eq!(changes.told(true)["added"], json!(["c/two 2.0.0"]));
     }
 
+    /// What `rbx wally` tells where `sh install` runs in the place of
+    /// `wally install`.
+    #[cfg(unix)]
+    fn sync_with_sh(root: &Path, more: &[&str]) -> Value {
+        use clap::Parser as _;
+        let root = root.to_str().unwrap();
+        let typed = ["rbx", "wally", "--wally-path", "sh", "--project-root", root];
+        let crate::cli::Commands::SyncWallyPackages(args) =
+            crate::cli::Cli::try_parse_from([&typed, more].concat())
+                .unwrap()
+                .command
+        else {
+            panic!("that is not a wally command");
+        };
+        sync_wally_packages_result(args).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn packages_are_taken_again_only_when_they_changed_or_on_request() {
+        let root = crate::tests::support::project_dir("wally-again");
+        let service_dir = root.join("src/ReplicatedStorage");
+        fs::create_dir_all(&service_dir).unwrap();
+        let service = settings_instance("root", "ReplicatedStorage", "ReplicatedStorage", None);
+        settings_document(vec![service])
+            .write_file(&service_settings_path(&service_dir))
+            .unwrap();
+        fs::write(root.join("wally.toml"), "[package]\nname = \"a/b\"\n").unwrap();
+        let package = "Packages/_Index/a_lib@1.0.0/lib";
+        let link = r#"return require(script.Parent._Index["a_lib@1.0.0"]["lib"])"#;
+        let install = format!(
+            "mkdir -p {package}\necho 'return 1' > {package}/init.lua\necho '{link}' > Packages/Lib.lua\n"
+        );
+        fs::write(root.join("install"), install).unwrap();
+        let taken = |more: &[&str]| {
+            let told = sync_with_sh(&root, more);
+            ["appliedRealms", "skippedRealms"].map(|count| told[count].as_u64().unwrap())
+        };
+        assert_eq!(taken(&[]), [1, 0]);
+        assert_eq!(taken(&[]), [0, 1]);
+        assert_eq!(taken(&["--force"]), [1, 0]);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_mapped_packages_folder_is_filled_once_for_what_wally_asks() {
-        use clap::Parser as _;
         let root = temp_dir("wally-mapped");
         let save = |name: &str, text: &str| fs::write(root.join(name), text).unwrap();
         save(
@@ -1812,7 +1854,6 @@ mod tests {
             r#"{"schemaVersion":1,"tree":{"ReplicatedStorage":{"Packages":{"$path":"Packages"}}}}"#,
         );
         save("wally.toml", "[package]\nname = \"a/b\"\n");
-        // `sh install` runs this in the place of `wally install`.
         let install = |version: &str| {
             let text = format!(
                 "echo x >> runs\nrm -rf Packages\nmkdir -p Packages/_Index/a_lib@{version}\n"
@@ -1820,17 +1861,8 @@ mod tests {
             save("install", &text);
         };
         let sync = |more: &[&str]| {
-            let root = root.to_str().unwrap();
-            let typed = ["rbx", "wally", "--wally-path", "sh", "--project-root", root];
-            let crate::cli::Commands::SyncWallyPackages(args) =
-                crate::cli::Cli::try_parse_from([&typed, more].concat())
-                    .unwrap()
-                    .command
-            else {
-                panic!("that is not a wally command");
-            };
-            let told = sync_wally_packages_result(args).unwrap();
-            let runs = fs::read_to_string(Path::new(root).join("runs")).unwrap();
+            let told = sync_with_sh(&root, more);
+            let runs = fs::read_to_string(root.join("runs")).unwrap();
             (told, runs.lines().count())
         };
         install("1.0.0");

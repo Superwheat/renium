@@ -2009,6 +2009,21 @@ fn a_studio_that_opens_again_gets_longer_than_an_open_one() {
     }
 }
 
+/// Only the Workspace has the camera of whoever edits; the one of a
+/// ViewportFrame belongs to the game.
+#[cfg(test)]
+#[test]
+fn the_camera_of_a_viewport_is_no_view_of_the_editor() {
+    let database = rbx_reflection_database::get().unwrap();
+    for (class_name, is_managed) in [("Workspace", true), ("ViewportFrame", false)] {
+        assert_eq!(
+            is_engine_managed_editor_property(class_name, "CurrentCamera", database),
+            is_managed,
+            "{class_name}"
+        );
+    }
+}
+
 #[cfg(all(test, not(target_os = "linux")))]
 #[test]
 fn the_place_file_of_a_studio_without_a_window_is_known_by_its_process() {

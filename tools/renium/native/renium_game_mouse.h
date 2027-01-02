@@ -17,6 +17,7 @@ static void* focused();
 static void* under();
 static void focus(void* widget);
 static bool isGame(const void* widget);
+static bool isShown(const void* widget);
 // Where somebody goes on beside `game`: in what had the focus, or its window.
 static void* instead(const void* game, void* before);
 static double seconds();
@@ -28,8 +29,14 @@ static bool starts = false;
 static double cameAt = 0;
 // The game of this test has asked for the mouse.
 static bool takes = false;
-// Somebody came with a click into the game.
+// Somebody comes with a click into the game, or from the view it began in.
 static bool enters = false;
+// Somebody was in the view when a test took its place, and has clicked nowhere
+// else since.
+static bool waits = false;
+static void* view = nullptr;
+// Tests were started here, and somebody clicked into the game of the last one.
+static bool knows = false, clicked = false;
 
 static void onFocus(void* before, void* now)
 {
@@ -38,9 +45,18 @@ static void onFocus(void* before, void* now)
         cameAt = seconds();
     if (!now)
         enters = false;
-    const bool isLet = (comes || enters) && !starts && !takes;
-    if (now && !isLet && isWithheld() && isGame(now))
-        focus(instead(now, before));
+    if (!now || !isWithheld())
+        return;
+    if (isGame(now))
+    {
+        view = now;
+        const bool isLet = (comes || enters) && !starts && !takes;
+        if (!isLet)
+            focus(instead(now, waits ? nullptr : before));
+    }
+    // While Studio builds a test it hands the focus on from panel to panel.
+    else if (void* const window = instead(now, nullptr); waits && now != window)
+        starts ? focus(window) : void(waits = false);
 }
 
 static void onAsk()
@@ -48,7 +64,7 @@ static void onAsk()
     void* const game = focused();
     if (!isWithheld() || !isGame(game))
         return;
-    takes = true;
+    takes = waits = true;
     focus(instead(game, nullptr));
 }
 
@@ -59,29 +75,48 @@ static void onPress(double at)
     const bool inGame = isGame(under());
     tell(inGame);
     enters = false;
+    if (!inGame)
+        waits = false;
     if (!inGame || starts || !isWithheld())
         return;
     // The click that brings Studio to the front gives a game no mouse.
     if (at > cameAt && focused())
+    {
+        clicked = true;
         give();
+    }
     else
         enters = true;
 }
 
 static void onStart()
 {
-    starts = true;
-    takes = enters = false;
+    starts = knows = true;
+    takes = enters = clicked = false;
     tell(false);
-    if (void* game = focused(); isGame(game))
-        focus(instead(game, nullptr));
+    void* const now = focused();
+    if (!now)
+        return;
+    void* const window = instead(now, nullptr);
+    waits = isGame(now) || (waits && now == window);
+    if (isGame(now))
+        focus(window);
 }
 
-// Somebody can be in the game already: in a window that the test opened, or
-// after a restart of Renium.
 static void onJoin()
 {
-    if (!std::exchange(starts, false) && isGame(focused()))
-        give();
+    if (!std::exchange(starts, false))
+    {
+        // Somebody can be in the game already: in a window that the test
+        // opened, or after a restart of Renium.
+        if ((clicked || !knows) && isGame(focused()))
+            give();
+    }
+    else if (waits && view && isShown(view))
+    {
+        enters = true;
+        focus(view);
+        enters = false;
+    }
 }
 }

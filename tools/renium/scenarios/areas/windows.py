@@ -448,15 +448,18 @@ def _visit(ctx: Context, work: OwnWork, pid: int):
 
 def who_comes_to_a_game_is_in_it(ctx: Context):
     """WIN-008: a game that leaves the mouse alone has the keys of who comes to an agent's test at once, by the
-    taskbar and with the click into it that brings Studio to the front."""
+    taskbar and with the click into it that brings Studio to the front, and of who was in the 3D view as it began."""
     ctx.open_studio()
     if HEADLESS:
         return
     if not POINTER:
         raise ScenarioSkip("uses the system's own pointer: RENIUM_SCENARIO_POINTER=1")
-    ctx.rbx("play", "-s", timeout=300)
-    try:
+
+    def starts():
+        ctx.rbx("play", "-s", timeout=300)
         ctx.rbx("lc", "game:GetService('UserInputService').InputBegan:Connect(function(input) if input.KeyCode == Enum.KeyCode.W then workspace:SetAttribute('Keys', (workspace:GetAttribute('Keys') or 0) + 1) end end) return true", "1", timeout=60)
+
+    try:
         with OwnWork(ctx) as work:
             studio = work.studio(_edit(ctx))
             left, top, width, height = work.place(studio)
@@ -470,19 +473,33 @@ def who_comes_to_a_game_is_in_it(ctx: Context):
                     _hand(work.user, *move)
                     time.sleep(0.05)
 
-            for comes in (comes_by_the_taskbar, comes_with_a_click):
+            def leaves():
                 _hand(work.user, -1, work.window)
                 ctx.expect(_poll(ctx, lambda: work.user.GetForegroundWindow() == work.window, 5, 0.05), "the own window is in front")
+
+            def has_the_keys(how: str):
+                ctx.expect(_poll(ctx, lambda: work.user.GetForegroundWindow() == studio, 5, 0.05), f"Studio is in front: {how}")
                 ctx.rbx("lc", "workspace:SetAttribute('Keys', 0) return true", "1", timeout=60)
-                comes()
-                ctx.expect(_poll(ctx, lambda: work.user.GetForegroundWindow() == studio, 5, 0.05), f"Studio is in front: {comes.__name__}")
                 time.sleep(0.5)
                 _hand(work.user, -3, 87)
                 time.sleep(0.1)
                 _hand(work.user, -3, 87 | 256)
                 keys = lambda: ctx.rbx("lc", "return workspace:GetAttribute('Keys')", "1", timeout=60).get("results")[0]
-                ctx.expect(_poll(ctx, lambda: keys() > 0, 3, 0.2), f"{comes.__name__}: the game gets no key")
-            _hand(work.user, -1, work.window)
+                ctx.expect(_poll(ctx, lambda: keys() > 0, 3, 0.2), f"{how}: the game gets no key")
+
+            starts()
+            for comes in (comes_by_the_taskbar, comes_with_a_click):
+                leaves()
+                comes()
+                has_the_keys(comes.__name__)
+            ctx.rbx("play", "-x", timeout=120)
+            comes_with_a_click()
+            starts()
+            has_the_keys("was in the view as the test began")
+            leaves()
+            comes_by_the_taskbar()
+            has_the_keys("comes back to it")
+            leaves()
     finally:
         ctx.rbx("play", "-x", ok=None, timeout=120)
 

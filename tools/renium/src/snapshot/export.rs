@@ -502,14 +502,15 @@ impl ExportProjectStage {
         // temporary projection, tree nodes or mounts can read staged data too.
         // Only a plain layout copies its service directories while Studio
         // serializes; single files (configuration, stores) are copied now.
-        let is_mapped = loaded.as_ref().map_or(Ok(false), |loaded| {
-            Ok::<_, anyhow::Error>(
+        let is_mapped = match &loaded {
+            Some(loaded) if background_copy => {
                 !loaded.project.tree.is_empty()
                     || !loaded.project.mounts.is_empty()
-                    || config::project_requires_temporary_stage(loaded)?,
-            )
-        })?;
-        let is_pulled = stage_use == StageUse::Capture && background_copy && is_mapped;
+                    || config::project_requires_temporary_stage(loaded)?
+            }
+            _ => false,
+        };
+        let is_pulled = stage_use == StageUse::Capture && is_mapped;
         let background_copy = background_copy && !is_mapped;
         let stays = stage_use == StageUse::Push || is_pulled;
         let sent_as = stays.then(|| SentStage::of(project_root, services));
@@ -2233,7 +2234,82 @@ impl ExportProjectStage {
         found.gone.dedup();
         (found.kept, found.conflicts) = (kept, conflicts);
         self.name_as_the_files(guard, project_root, (current, staged), (&mut found, apart))?;
+        if guard.reads_a_part {
+            let sides = (current, &*staged);
+            self.leave_unseen(guard, project_root, &removed, sides, &naming, &mut found)?;
+        }
         Ok(found)
+    }
+
+    /// Has the last sync hold on to what the files removed and Studio no longer
+    /// has where it was: Studio may have it in a service that the pull did not
+    /// read, where it would seem new to the next one.
+    fn leave_unseen(
+        &self,
+        guard: &PullGuard,
+        project_root: &Path,
+        removed: &[PathBuf],
+        (current, staged): (&PathMap<PublishEntryState>, &PathMap<PublishEntryState>),
+        naming: &config::ProjectScriptNaming,
+        found: &mut Unsynced,
+    ) -> Result<()> {
+        let Some(files) = &guard.last_sync else {
+            return Ok(());
+        };
+        let removed = (removed.iter())
+            .filter_map(|path| script_instance(path, naming))
+            .collect::<HashSet<_>>();
+        let staged_store = |path: &Path| {
+            let file = Some(self.project_root.join(path)).filter(|file| file.is_file());
+            contents::read(&file.unwrap_or_else(|| project_root.join(path)))
+        };
+        let scope = ScopeSet::new(&self.publish_paths);
+        let stores = files.hashes.keys().filter(|path| {
+            is_store_path(path)
+                && scope.contains(path)
+                && current.contains_key(*path)
+                && staged.contains_key(*path)
+                && !found.kept.contains(path)
+                && (!removed.is_empty() || !guard.synced(path, current.get(*path)))
+        });
+        for path in stores.cloned().collect::<Vec<_>>() {
+            let now = staged_store(&path)?;
+            let now = match found.both.get(&path) {
+                Some(Some(digest)) if now.sha256() != digest => files.kept_as(&path, digest),
+                Some(None) => None,
+                _ => Some(now),
+            };
+            let (Some(was), Some(now)) = (files.kept(&path), now) else {
+                continue;
+            };
+            let here = contents::read(&project_root.join(&path))?;
+            if same_structure_frame(&was, &now) {
+                continue;
+            }
+            let scripts =
+                crate::automation::reconcile::script_paths_in(was.to_vec(), project_root, &path)?;
+            let is_gone = |path: &Path| {
+                script_instance(path, naming).is_some_and(|name| removed.contains(&name))
+            };
+            let gone = (scripts.iter().filter(|(_, path)| is_gone(path)))
+                .map(|(id, _)| id.clone())
+                .collect();
+            let others = staged.iter().filter(|(other, state)| {
+                is_store_path(other) && **other != path && current.get(*other) != Some(*state)
+            });
+            let seen = others.map(|(other, _)| staged_store(other));
+            let seen = seen.collect::<std::io::Result<Vec<_>>>()?;
+            let left =
+                crate::automation::reconcile::with_removed_unseen([was, here, now], &gone, &seen)?;
+            let Some((store, left)) = left else {
+                continue;
+            };
+            let digest = files.keep(&path, store)?;
+            found.both.insert(path, Some(digest));
+            let scripts = scripts.into_iter().filter(|(id, _)| left.contains(id));
+            found.gone.extend(scripts.map(|(_, path)| path));
+        }
+        Ok(())
     }
 
     /// The stores that had the scripts `removed` at the last sync and those
@@ -3621,6 +3697,8 @@ pub(crate) struct PullGuard {
     held_back: Option<(ToldSwitches, PathBuf)>,
     /// Whether the pull stops where something comes from a store it did not read.
     reads_together: bool,
+    /// Whether the pull leaves out services.
+    reads_a_part: bool,
 }
 
 pub(crate) type ToldSwitches = Arc<OnceLock<Option<HeldBack>>>;
@@ -3727,6 +3805,7 @@ impl PullGuard {
             unkept: None,
             held_back: None,
             reads_together: false,
+            reads_a_part: false,
         }
     }
 
@@ -3774,6 +3853,13 @@ impl PullGuard {
     pub(crate) fn holding_back(self, switches: ToldSwitches, state: PathBuf) -> Self {
         Self {
             held_back: Some((switches, state)),
+            ..self
+        }
+    }
+
+    pub(crate) fn reading_a_part(self, reads_a_part: bool) -> Self {
+        Self {
+            reads_a_part,
             ..self
         }
     }
@@ -3885,7 +3971,7 @@ impl PullGuard {
         let told = |(path, state): (&PathBuf, &PublishEntryState)| {
             is_source_path(path) && local.get(path) != Some(state)
         };
-        if gone.is_empty() || !incoming.iter().any(told) {
+        if gone.is_empty() || !self.reads_a_part && !incoming.iter().any(told) {
             return Vec::new();
         }
         gone
@@ -4069,6 +4155,7 @@ impl SyncedFiles {
             unkept: Some(self.unkept_path()),
             held_back: None,
             reads_together: false,
+            reads_a_part: false,
         }
     }
 
@@ -10199,6 +10286,23 @@ mod publication_tests {
             fs::read_to_string(fixture.root.join("sourcemap.json")).unwrap(),
             "{\"name\":\"Captured\"}"
         );
+    }
+
+    #[test]
+    fn a_stage_for_a_comparison_lists_the_project_once() -> Result<()> {
+        let mut fixture = Fixture::new();
+        drop(fixture.stage.take());
+        let listed = || crate::system::listing::LISTED.take();
+        listed();
+        ExportProjectStage::create_for_comparison(
+            &fixture.root,
+            Path::new("src"),
+            &["ReplicatedStorage".into()],
+        )?;
+        let source = fixture.root.join("src");
+        let times = listed().into_iter().filter(|folder| *folder == source);
+        assert_eq!(times.count(), 1);
+        Ok(())
     }
 
     #[test]

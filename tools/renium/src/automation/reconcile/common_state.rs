@@ -3855,6 +3855,49 @@ pub(super) fn with_moves_put_back(
     Ok(())
 }
 
+/// The store that both sides hold `now`, with what the files removed from it
+/// since it `was` and Studio no longer has there, and the ids of these. Of the
+/// scripts the `files` may still name those that are `gone`. What was `seen` in
+/// another store did not stay unseen.
+pub(crate) fn with_removed_unseen(
+    [was, files, now]: [FileBytes; 3],
+    gone: &HashSet<String>,
+    seen: &[FileBytes],
+) -> Result<Option<(FileBytes, HashSet<String>)>> {
+    let [was, files, now] = [was, files, now].map(Store::of);
+    let (stood, here, there) = (was.rows()?, files.rows()?, now.rows()?);
+    let removed = stood.at.keys().filter(|id| {
+        !there.at.contains_key(*id) && (!here.at.contains_key(*id) || gone.contains(*id))
+    });
+    let mut removed = removed.cloned().collect::<HashSet<_>>();
+    for store in seen {
+        if removed.is_empty() {
+            break;
+        }
+        let store = Store::of(store.clone());
+        let ids = &store.rows()?.at;
+        removed.retain(|id| !ids.contains_key(id));
+    }
+    if removed.is_empty() {
+        return Ok(None);
+    }
+    let mut values = was.values_of(&removed)?;
+    let store = now.changed(&[], |store| {
+        for row in parents_first(&stood.document) {
+            let id = &row.settings_id;
+            let Some(instance) = values.remove(id) else {
+                continue;
+            };
+            let mut above = std::iter::successors(stood.parent(id), |id| stood.parent(id));
+            if let Some(parent) = above.find(|id| store.at.contains_key(*id)) {
+                store.add(instance, parent);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(Some((store.bytes.clone(), removed)))
+}
+
 fn script_paths_in_store(store: &Store, path: &Path) -> Result<HashMap<String, PathBuf>> {
     let entry = SnapshotEntry::File(store.bytes.clone());
     script_paths_of(&scripts_document(Some(&entry))?, path)

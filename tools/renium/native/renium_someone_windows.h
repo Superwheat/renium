@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <atomic>
 #include <climits>
+#include <mutex>
 #include <utility>
 
 // Whether someone is at this Studio: its window is in front, and the keyboard or
@@ -20,6 +21,8 @@ inline bool AnyKeyPressed() {
 // When someone last used the keyboard or the mouse. Wine also says so of each
 // window that opens under a pointer at rest.
 inline DWORD LastUsed() {
+    static std::mutex turn;
+    const std::lock_guard lock(turn);
     static const bool wine = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr;
     static DWORD said = 0, used = ::GetTickCount() - kPresentMs;
     static POINT pointer{LONG_MIN, LONG_MIN};

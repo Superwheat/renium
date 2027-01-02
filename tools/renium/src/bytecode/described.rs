@@ -312,3 +312,17 @@ fn rows_after(
     }
     rows
 }
+
+/// A batch that removes many folders asks for each of them.
+#[test]
+fn the_project_is_read_once_for_all_the_folders_that_went() {
+    let root = crate::tests::support::project_dir("described-once");
+    let folder = root.join("src/Workspace/Shop");
+    fs::create_dir_all(&folder).unwrap();
+    let door = folder.join("Door.meta.json");
+    fs::write(&door, "{}").unwrap();
+    let mut moves = DescribedMoves::default();
+    assert_eq!(moves.within(&folder, 1).unwrap(), [door.as_path()]);
+    fs::write(root.join("renium.project.jsonc"), "{").unwrap();
+    assert_eq!(moves.within(&folder, 1).unwrap(), [door.as_path()]);
+}

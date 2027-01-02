@@ -29,6 +29,11 @@ static bool isGame(const void* widget)
     return renium_plugins::IsEngine(widget) && renium_plugins::Reads(widget, "objectName") == "QEngineWidget";
 }
 
+static bool isShown(const void* widget)
+{
+    return renium_plugins::Lives(widget) && renium_plugins::Holds(widget, "visible");
+}
+
 static void* instead(const void* game, void* before)
 {
     using namespace renium_plugins;

@@ -11,7 +11,7 @@ import time
 from ctypes import wintypes
 
 from areas.lifecycle import _env, _run
-from areas.play import _poll
+from areas.play import _own_test_windows, _poll
 from areas.windows import POINTER, OwnWork, _edit as edit_pid, _hand
 from run import HEADLESS, Context, Scenario, ScenarioSkip
 
@@ -274,8 +274,8 @@ workspace.CurrentCamera.CFrame = CFrame.lookAt(Vector3.new(0, 60, 0.1), Vector3.
 
 
 def panels_are_there_for_who_comes(ctx: Context):
-    """PERS-006: a test starts in the open Studio without its panels, and they are there within three seconds once
-    somebody comes to it and moves the mouse; the test starts behind their own work."""
+    """PERS-006: a test starts without Studio's panels, in the open Studio and in a player's own window, and they are
+    there soon once somebody comes to that window and moves the mouse; the test starts behind their own work."""
     ctx.open_studio()
     if not _has_hands():
         return
@@ -283,18 +283,29 @@ def panels_are_there_for_who_comes(ctx: Context):
         studio = work.studio(edit_pid(ctx))
         left, top, width, height = _come(work, studio)
         explorer = Screen(left + width * 86 // 100, top + height * 20 // 100, left + width * 98 // 100, top + height * 50 // 100)
+
+        def looks(window):
+            left, top, width, height = _come(work, window)
+            for step in range(4):
+                _hand(work.user, 0, left + width * 2 // 5 + 9 * step, top + height // 2)
+                time.sleep(0.05)
+
         try:
             before = len(set(explorer.colors()))
             if before < 12:
                 raise ScenarioSkip("no panel stands on the right in this Studio")
             _come(work, work.window)
             ctx.rbx("play", "-s", timeout=300)
-            _come(work, studio)
-            for step in range(4):
-                _hand(work.user, 0, left + width * 2 // 5 + 9 * step, top + height // 2)
-                time.sleep(0.05)
+            looks(studio)
             shown = _poll(ctx, lambda: len(set(explorer.colors())) * 2 > before, 3, 0.1)
             ctx.expect(shown, f"the panel has {len(set(explorer.colors()))} colors after 3 s, {before} in Edit")
+            ctx.rbx("play", "-x", timeout=120)
+            _come(work, work.window)
+            ctx.rbx("play", "-s", "-p", "2", timeout=300)
+            test = _own_test_windows(ctx, ctx.rbx("cs", timeout=60))
+            looks(work.studio(next(client["pid"] for client in test if client.get("role") == "play-client")))
+            shown = _poll(ctx, lambda: len(set(explorer.colors())) > 100, 10, 0.1)
+            ctx.expect(shown, f"the panels of a player's window have {len(set(explorer.colors()))} colors after 10 s")
         finally:
             explorer.close()
             ctx.rbx("play", "-x", ok=None, timeout=120)

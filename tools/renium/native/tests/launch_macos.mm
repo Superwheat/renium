@@ -29,9 +29,8 @@ static Played* inFront = [Played new];
 
 extern "C" bool ReniumStudioIsActive() { return studio.active; }
 
-static double pressedAgo = 5;
-// The pointer always moves.
-static double sinceLast(CGEventSourceStateID, CGEventType type) { return type == kCGEventMouseMoved ? 0 : pressedAgo; }
+static double usedAgo = 5;
+static double sinceLast(CGEventSourceStateID, CGEventType) { return usedAgo; }
 
 #define CGEventSourceSecondsSinceLastEventType sinceLast
 #define NSApp studio
@@ -144,20 +143,21 @@ static void aTestHasItOnlyOfSomebodyWhoClicked()
     leave();
 }
 
-// The pointer passes over a test window, or it only comes to the front: it loads
-// the panels for people with a click or key in it.
-static void panelsWaitForAClick()
+// The panels for people load once somebody comes to the window, without a click,
+// and not for a window that is in front with nobody there.
+static void panelsWaitForSomebody()
 {
 #if defined(__arm64__)
-    bool wasFront = false;
-    const struct { bool front, pressed, used; } looks[]{
-        {false, true, false}, {true, true, false}, {true, false, false}, {true, true, true}, {false, true, false}};
-    for (const auto& look : looks)
-    {
-        studio.active = look.front;
-        pressedAgo = look.pressed ? 0.1 : 5;
-        check(renium_panels::isUsed(wasFront) == look.used, "the panels for people come at the wrong moment");
-    }
+    for (const bool withTest : {false, true})
+        for (const bool front : {false, true})
+            for (const double ago : {0.1, 5.0})
+            {
+                renium_panels::cameWithTest = withTest;
+                studio.active = front;
+                usedAgo = ago;
+                check(renium_panels::isLookedAt() == (front && ago < 1), "the panels for people come at the wrong moment");
+            }
+    renium_panels::cameWithTest = false;
     studio.active = NO;
 #endif
 }
@@ -217,7 +217,7 @@ int main()
         originalUnhide = [](id, SEL) { --pointer.cursor; };
         thePointerIsOfWhoIsInFront();
         aTestHasItOnlyOfSomebodyWhoClicked();
-        panelsWaitForAClick();
+        panelsWaitForSomebody();
         windowsStayBehindUntilSomebodyComes();
     }
     return failures;

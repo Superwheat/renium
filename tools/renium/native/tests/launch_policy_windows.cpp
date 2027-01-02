@@ -21,6 +21,9 @@ static ULONGLONG observedTime = 1000;
 static bool observedWinKeyHeld = false;
 static int observedDigitKeyHeld = 0;
 static bool observedLeftButtonHeld = false;
+static DWORD observedTicks = 100'000;
+static DWORD observedLastInput = 0;
+static LONG observedPointer = 100;
 static bool observedWindowVisible = true;
 static LONG_PTR observedWindowStyle = 0;
 static LONG_PTR observedWindowExStyle = 0;
@@ -73,7 +76,7 @@ static BOOL WINAPI fakeGetCursorPos(LPPOINT point)
 {
     if (!point)
         return FALSE;
-    point->x = 100;
+    point->x = observedPointer;
     point->y = 100;
     return TRUE;
 }
@@ -91,6 +94,12 @@ static SHORT WINAPI fakeGetAsyncKeyState(int vKey)
     if (observedLeftButtonHeld && vKey == VK_LBUTTON)
         return static_cast<SHORT>(0x8000);
     return 0;
+}
+static DWORD WINAPI fakeTickCount() { return observedTicks; }
+static BOOL WINAPI fakeGetLastInputInfo(PLASTINPUTINFO input)
+{
+    input->dwTime = observedLastInput;
+    return TRUE;
 }
 static BOOL WINAPI fakeIsWindowVisible(HWND) { return observedWindowVisible ? TRUE : FALSE; }
 static HWND WINAPI fakeGetWindow(HWND, UINT) { return nullptr; }
@@ -128,6 +137,8 @@ static BOOL WINAPI fakeRemoveWindowSubclass(HWND, SUBCLASSPROC, UINT_PTR)
 #define WindowFromPoint fakeWindowFromPoint
 #define GetAncestor fakeGetAncestor
 #define GetAsyncKeyState fakeGetAsyncKeyState
+#define GetLastInputInfo fakeGetLastInputInfo
+#define GetTickCount fakeTickCount
 #define IsWindowVisible fakeIsWindowVisible
 #define GetWindowLongPtrW fakeGetWindowLongPtr
 #define GetWindow fakeGetWindow
@@ -698,18 +709,24 @@ int main()
     REQUIRE(Mouse::onHold(&middle) && holds && Mouse::onPoint(300, 250) && pointed == 1);
 
 #if defined(_M_X64)
-    // A test window loads the panels for people with a click or key in it, not
-    // when it comes to the front, with the click that does that, or by a pointer.
-    bool wasFront = false;
-    const struct { bool front, pressed, used; } looks[]{
-        {false, true, false}, {true, true, false}, {true, false, false}, {true, true, true}, {false, true, false}, {false, false, false}};
-    for (const auto& look : looks)
-    {
-        observedForegroundPid = look.front ? selfPid : selfPid + 1;
-        observedLeftButtonHeld = look.pressed;
-        REQUIRE(renium_panels::isUsed(wasFront) == look.used);
-    }
-    observedLeftButtonHeld = false;
+    // The panels for people load once somebody comes to the window, without a
+    // click, and not for a window that is in front with nobody there. The first look
+    // in Wine only learns where the pointer is.
+    renium_panels::isLookedAt();
+    for (const bool withTest : {false, true})
+        for (const bool front : {false, true})
+            for (const bool there : {false, true})
+            {
+                renium_panels::cameWithTest = withTest;
+                observedForegroundPid = front ? selfPid : selfPid + 1;
+                observedTicks += 60'000;
+                if (there)
+                {
+                    observedLastInput = observedTicks - 100;
+                    ++observedPointer;
+                }
+                REQUIRE(renium_panels::isLookedAt() == (front && there));
+            }
     observedForegroundPid = selfPid;
 #endif
 

@@ -238,7 +238,7 @@ fn a_push_goes_on_in_the_studio_that_opened_again() -> Result<()> {
     let (fixture, _) = project(&before, &before, &parts([0.5])?)?;
     let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
     let opened = Arc::new(Mutex::new(Tracker::default()));
-    let plugin = fixture_runtime(bridge, "opened-again", Arc::clone(&opened));
+    let plugin = fixture_runtime(bridge, ("opened-again", 0), Arc::clone(&opened));
     let closed = Arc::clone(&fixture.tracker);
     MUTATION.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(move |_, _| {

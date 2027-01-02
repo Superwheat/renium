@@ -1538,6 +1538,24 @@ fn the_editor_opens_searches_and_follows_the_tree() {
 }
 
 /// The Explorer of the editor follows the pointer with it during a drag.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_program_exports_nothing_that_macos_looks_up_at_each_start() {
+    let bytes = fs::read(scratch::renium()).unwrap();
+    let number = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let mut at = 32;
+    let mut exports = None;
+    for _ in 0..number(16) {
+        match number(at) {
+            0x22 | 0x8000_0022 => exports = Some(number(at + 44)),
+            0x8000_0033 => exports = Some(number(at + 12)),
+            _ => {}
+        }
+        at += number(at + 4) as usize;
+    }
+    assert!(exports.is_some_and(|size| size < 1024), "{exports:?}");
+}
+
 #[cfg(windows)]
 #[test]
 fn the_pointer_is_told_over_and_over() {
@@ -1567,12 +1585,15 @@ fn the_pointer_is_told_over_and_over() {
 #[test]
 fn a_rehearsed_script_changes_nothing_and_names_what_is_wrong() {
     let (scratch, game) = project("program-rehearsal");
+    // `sort` of Windows takes two bytes for one letter of UTF-16.
+    let copy = if cfg!(windows) { "type" } else { "cat" };
+    let copy = format!("{copy} seen.txt > used.txt");
     let lines = [
         "rbx tr Workspace > tree.txt",
         "rbx ba Workspace -n Made -c Folder",
         "rbx l \"return 1\" > one.txt",
         "rbx l \"return 5 + 5\" -o seen.txt",
-        "sort seen.txt > used.txt",
+        &copy,
         "rbx l \"return 5 + 5\" -o made.txt",
     ];
     fs::write(game.join("seen.txt"), "the real result\n").unwrap();

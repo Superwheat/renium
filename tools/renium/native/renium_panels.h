@@ -127,18 +127,16 @@ static std::vector<std::unique_ptr<Loader>>& loaders = *new std::vector<std::uni
 static bool isHeld();
 // Has the missing panels loaded once somebody comes.
 static void watch();
-// Whether somebody types or points into this window, and whether they use it.
+// Whether somebody types or points into this window.
 static bool isInHands();
-static bool isUsed(bool& wasFront);
 // Whether this window came with a test.
 static bool cameWithTest = false;
 
 static bool isTestWindow(std::string_view task) { return task == "StartServer" || task == "StartClient"; }
 
-// The Studio in which somebody works has its panels when they come there, but
-// not before a test has started, which that would hold up. A window that came
-// with a test gets them once it is used.
-static bool isLookedAt(bool& wasFront) { return cameWithTest ? isUsed(wasFront) : !isHeld() && isInHands(); }
+// Somebody who comes to a window finds its panels there, but not before a test
+// has started in it, which that would hold up.
+static bool isLookedAt() { return (cameWithTest || !isHeld()) && isInHands(); }
 static bool isOnThisStack(const void* place);
 
 // Panels of a loader on their way. Studio goes on with a load in another

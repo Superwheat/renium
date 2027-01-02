@@ -570,6 +570,24 @@ fn a_member_older_stores_lack_is_no_difference() {
             "Live.rbxl and Mine.rbxl hold the same; not compared: AlphaErosionOfTests"
         );
     }
+    // One that is new says it as little as those that were there.
+    let mut more = place(&[], 5.0);
+    let workspace = more.root().children()[0];
+    let sparks = InstanceBuilder::new("ParticleEmitter")
+        .with_name("Sparks")
+        .with_property("Rate", 7.0f32)
+        .with_property("AlphaErosionOfTests", 0.5f32);
+    more.insert(workspace, sparks);
+    let values = args(&["--values"]);
+    let more = compare(place(&[0, 1], 5.0), more, &services, &values).unwrap();
+    assert_eq!(more["added"], 1, "{more}");
+    assert_eq!(more["oneSidedProperties"]["AlphaErosionOfTests"], 7);
+    let told = more["differences"].to_string();
+    assert!(
+        told.contains("Rate") && !told.contains("AlphaErosion"),
+        "{told}"
+    );
+
     let edited = compare(place(&[], 5.0), place(&[1], 9.0), &services, &args(&[])).unwrap();
     assert_eq!(edited["changed"], 6, "{edited}");
     let mut tagged = place(&[1], 5.0);

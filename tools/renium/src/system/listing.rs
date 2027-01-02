@@ -191,6 +191,9 @@ impl Held {
 
 thread_local! {
     static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
+    /// The folders this thread listed, each time it did.
+    #[cfg(test)]
+    pub(crate) static LISTED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
 }
 
 /// While it lives, this thread lists each folder once and reads once what goes
@@ -496,6 +499,8 @@ impl Listing {
             return held;
         }
         let _span = crate::app::profile::span("folders listed");
+        #[cfg(test)]
+        LISTED.with_borrow_mut(|listed| listed.extend_from_slice(&folders));
         let read = Arc::new(Self::read(&folders));
         HELD.with_borrow_mut(|held| {
             if let Some(held) = held

@@ -1208,7 +1208,7 @@ struct MirrorLinkApply<'a> {
     changes: &'a mut LinkApplyChanges,
 }
 
-fn mirror_structure_matches_spec(
+pub(super) fn mirror_structure_matches_spec(
     raw_bytes: &[u8],
     structure: &SettingsBytecode,
     spec: &crate::editor::types::EditorSourcePathSpec,
