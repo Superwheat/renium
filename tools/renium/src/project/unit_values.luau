@@ -17,11 +17,13 @@ end
 
 -- BrickColor -----------------------------------------------------------------
 
+-- Studio has a byte as a share of 255 in half the digits.
+local SHARE = half(1 / 255)
 local byNumber, numbered, byName, palette = {}, {}, {}, {}
 for _, one in string.split(host.bricks(), "\n") do
 	local number, r, g, b, name = string.match(one, "^(%d+) (%d+) (%d+) (%d+) (.+)$")
 	if number then
-		local color = { Number = tonumber(number), Name = name, at = vector.create(r, g, b) }
+		local color = { Number = tonumber(number), Name = name, at = vector.create(r, g, b) * SHARE }
 		byNumber[color.Number] = color
 		table.insert(numbered, color)
 		byName[name] = byName[name] or color
@@ -30,8 +32,6 @@ end
 for index, number in string.split(PALETTE, " ") do
 	palette[index - 1] = byNumber[tonumber(number)]
 end
--- Studio has a byte as a share of 255 in half the digits.
-local SHARE = half(1 / 255)
 local brickMeta = { __type = "BrickColor" }
 local function brick(color)
 	if color.value == nil then
@@ -45,11 +45,11 @@ function brickMeta.__index(self, key)
 	if proper == "Number" or proper == "Name" then
 		return color[proper]
 	elseif proper == "Color" then
-		return Color3.new(color.at.x * SHARE, color.at.y * SHARE, color.at.z * SHARE)
+		return Color3.new(color.at.x, color.at.y, color.at.z)
 	end
 	local part = ({ R = "x", G = "y", B = "z" })[proper]
 	if part then
-		return half((if part == "x" then color.at.x elseif part == "y" then color.at.y else color.at.z) * SHARE)
+		return if part == "x" then color.at.x elseif part == "y" then color.at.y else color.at.z
 	end
 	error(`{key} is not a valid member of BrickColor`, 2)
 end
@@ -57,7 +57,7 @@ function brickMeta.__tostring(self)
 	return rawget(self, "of").Name
 end
 local function nearest(r, g, b)
-	local at, best, least = vector.create(r * 255, g * 255, b * 255), nil, math.huge
+	local at, best, least = vector.create(r, g, b), nil, math.huge
 	for _, color in numbered do
 		local gap = vector.dot(vector.abs(color.at - at), vector.one)
 		if gap < least then

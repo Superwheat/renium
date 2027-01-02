@@ -114,6 +114,7 @@ local function newSimulator()
 	return { device = "default", orientation = "LandscapeRight", scalingMode = "ScaleToPhysicalSize", density = 1 }
 end
 local simulator = newSimulator()
+local widest = math.huge
 local models = {}
 local changedAt = 0
 
@@ -200,7 +201,9 @@ local simulatorService = {
 		change({ scalingMode = value.Name })
 	end,
 	SetResolutionAsync = function(_, width, height)
-		change({ width = width, height = height })
+		if width <= widest then
+			change({ width = width, height = height })
+		end
 	end,
 	SetPixelDensityAsync = function(_, value)
 		change({ density = value })
@@ -328,7 +331,6 @@ local function dataModel(role)
 			end,
 		}),
 	}
-	local attributes = {}
 	local codec = {}
 	local RuntimeApi = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRuntimeApi.module.luau"), {
 		environment = {
@@ -338,12 +340,6 @@ local function dataModel(role)
 					return assert(services[name], name)
 				end,
 				FindService = function() end,
-				GetAttribute = function(_, name)
-					return attributes[name]
-				end,
-				SetAttribute = function(_, name, value)
-					attributes[name] = value
-				end,
 			},
 			workspace = {
 				CurrentCamera = setmetatable({}, {
@@ -464,6 +460,11 @@ local desktop = switch("HD 1080", "portrait")
 same(screen(desktop), "1651x1026 Landscape", "a desktop")
 same(desktop.deviceNote, "HD 1080 does not rotate", "an orientation for a desktop")
 same(simulator.orientation, "Portrait", "the orientation phones keep")
+local large = { action = "set", device = "hd_1080", width = 3840, height = 2160 }
+same(device(client, large).deviceNote, nil, "a size that is shown")
+widest = 3300
+same(device(client, large).deviceNote, "Studio shows 1651x1026 instead of 3840x2160", "a size that Studio does not show")
+widest = math.huge
 
 screenLock = "LandscapeSensor"
 local locked = switch("Samsung Galaxy A06", "portrait")

@@ -490,6 +490,38 @@ fn without_blocks(
 }
 
 #[test]
+fn a_cframe_prints_its_place_and_its_turn_in_degrees() {
+    let frame = |turn: [f64; 9]| {
+        let components = [&[1.0, 2.5, -3.0][..], &turn].concat();
+        value_text(
+            &json!({ "_type": "CFrame", "components": components }),
+            true,
+        )
+    };
+    let (half, side) = (0.5, 0.75_f64.sqrt());
+    for (turn, shown) in [
+        (
+            [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            "CFrame(1, 2.5, -3)",
+        ),
+        (
+            [half, 0.0, side, 0.0, 1.0, 0.0, -side, 0.0, half],
+            "CFrame(1, 2.5, -3, rot 0, 60, 0)",
+        ),
+        (
+            [1.0, 0.0, 0.0, 0.0, side, -half, 0.0, half, side],
+            "CFrame(1, 2.5, -3, rot 30, 0, 0)",
+        ),
+        (
+            [1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0],
+            "CFrame(1, 2.5, -3, rot 90, 0, 0)",
+        ),
+    ] {
+        assert_eq!(frame(turn), shown);
+    }
+}
+
+#[test]
 fn lists_and_tables_with_other_keys_print_as_lines_under_their_path() {
     let entry = |key: Value, value: Value| json!({ "key": key, "value": value });
     let door = json!({ "_type": "Instance", "path": "game.Workspace.Door" });

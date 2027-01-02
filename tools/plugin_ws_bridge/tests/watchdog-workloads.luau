@@ -1,7 +1,10 @@
 local fs = require("@lune/fs")
 local luau = require("@lune/luau")
 
-local warned = {}
+local console = {}
+local function toConsole(text)
+	table.insert(console, text)
+end
 local Watchdog = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeWatchdog.module.luau"), {
 	chunkName = "BridgeWatchdog",
 	environment = {
@@ -20,9 +23,8 @@ local Watchdog = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeWatchdog.mo
 		error = error,
 		ipairs = ipairs,
 		pairs = pairs,
-		warn = function(text)
-			table.insert(warned, text)
-		end,
+		warn = toConsole,
+		print = toConsole,
 	},
 })()
 
@@ -567,5 +569,5 @@ do
 	end
 end
 
-assert(#warned == 0, `Renium's own reports stand among the game's lines: {warned[1]}`)
+assert(#console == 0, `the console of the game shows {table.concat(console, ", ")}`)
 print("watchdog sandboxing, auto-yielding, circuit breaking and stall attribution work")

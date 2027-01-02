@@ -638,7 +638,7 @@ fn a_member_that_cannot_be_read_says_what_to_write_instead() {
     let bounds =
         failure("Runner:3: GetBoundingBox is not a valid member of Folder \"Workspace.Lobby\"");
     let code = bounds.split('`').nth(1).unwrap();
-    mlua::Compiler::new().compile(code).unwrap();
+    mlua::chunk::Compiler::new().compile(code).unwrap();
     assert!(code.contains("FOLDER:GetDescendants()"), "{bounds}");
     let reserved = failure("cannot read 'Technology' (lacking capability RobloxScript)");
     assert!(reserved.contains("rbx access read"), "{reserved}");

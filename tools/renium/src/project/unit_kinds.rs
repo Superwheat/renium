@@ -29,7 +29,7 @@ atoms! {
     VectorToWorldSpace VectorToObjectSpace GetComponents Dot Cross Lerp Max Min
 }
 
-unsafe extern "C-unwind" fn atom_of(text: *const c_char, length: usize) -> i16 {
+unsafe extern "C-unwind" fn atom_of(_: State, text: *const c_char, length: usize) -> i16 {
     let text = unsafe { slice::from_raw_parts(text.cast::<u8>(), length) };
     let known = ATOMS.iter().position(|(name, _)| name.as_bytes() == text);
     known.map_or(-1, |at| at as i16)
@@ -600,7 +600,7 @@ impl Kind for Pair {
     const CALLS: &'static [Atom] = &[Atom::Dot, Atom::Cross, Atom::Lerp];
 
     unsafe fn field(self, state: State, name: Atom) -> bool {
-        let [x, y] = self.0.map(f64::from);
+        let [x, y] = self.0;
         let size = (x * x + y * y).sqrt();
         unsafe {
             match name {
@@ -608,7 +608,8 @@ impl Kind for Pair {
                 Atom::Y | Atom::y => push_number(state, y),
                 Atom::Magnitude | Atom::magnitude => push_number(state, size),
                 Atom::Unit | Atom::unit => {
-                    Self([x, y].map(|part| (part / size) as f32)).push(state)
+                    let by = 1.0 / size;
+                    Self([x * by, y * by]).push(state);
                 }
                 _ => return false,
             }
@@ -621,17 +622,13 @@ impl Kind for Pair {
             return None;
         }
         unsafe {
-            let ([x, y], [a, b]) = (self.0.map(f64::from), Self::cast(state, 2).0.map(f64::from));
+            let (Self([x, y]), Self([a, b])) = (self, Self::cast(state, 2));
             match name {
                 Atom::Dot => push_number(state, x * a + y * b),
                 Atom::Cross => push_number(state, x * b - y * a),
                 _ => {
-                    let share = number(state, 3);
-                    let part = |from: f64, to: f64| {
-                        let by = f64::from((to - from) as f32) * share;
-                        (from + f64::from(by as f32)) as f32
-                    };
-                    Self([part(x, a), part(y, b)]).push(state);
+                    let share = number(state, 3) as f32;
+                    Self([x + (a - x) * share, y + (b - y) * share]).push(state);
                 }
             }
         }
@@ -640,17 +637,17 @@ impl Kind for Pair {
 }
 
 /// Vector2s, or one and a number for both of its parts.
-unsafe fn pairs(state: State, run: impl Fn(f64, f64) -> f64) -> c_int {
+unsafe fn pairs(state: State, run: impl Fn(f32, f32) -> f32) -> c_int {
     unsafe {
         let side = |at| match Pair::maybe(state, at) {
-            Some(Pair(pair)) => pair.map(f64::from),
+            Some(Pair(pair)) => pair,
             None if ffi::lua_type(state, at) == ffi::LUA_TNUMBER => {
-                [ffi::lua_tonumber(state, at); 2]
+                [ffi::lua_tonumber(state, at) as f32; 2]
             }
             None => refuse(state, at, Pair::NAME),
         };
         let (one, other) = (side(1), side(2));
-        Pair([0, 1].map(|at| run(one[at], other[at]) as f32)).push(state);
+        Pair([0, 1].map(|at| run(one[at], other[at]))).push(state);
         1
     }
 }
@@ -687,11 +684,16 @@ unsafe extern "C-unwind" fn pair_times(state: State) -> c_int {
 }
 
 unsafe extern "C-unwind" fn pair_over(state: State) -> c_int {
-    unsafe { pairs(state, |a, b| a / b) }
+    unsafe {
+        if ffi::lua_type(state, 2) != ffi::LUA_TNUMBER {
+            return pairs(state, |a, b| a / b);
+        }
+        pairs(state, |a, b| a * (1.0 / b))
+    }
 }
 
 unsafe extern "C-unwind" fn pair_whole(state: State) -> c_int {
-    unsafe { pairs(state, |a, b| f64::from((a as f32 / b as f32).floor())) }
+    unsafe { pairs(state, |a, b| (a / b).floor()) }
 }
 
 unsafe extern "C-unwind" fn pair_minus(state: State) -> c_int {
@@ -735,12 +737,8 @@ impl Kind for Color {
             return None;
         }
         unsafe {
-            let (other, share) = (Self::cast(state, 2), number(state, 3));
-            let part = |at: usize| {
-                let (from, to) = (f64::from(self.0[at]), f64::from(other.0[at]));
-                (from + (to - from) * share) as f32
-            };
-            Self([0, 1, 2].map(part)).push(state);
+            let (other, share) = (Self::cast(state, 2), number(state, 3) as f32);
+            Self(each(self.0, other.0, |a, b| a + (b - a) * share)).push(state);
         }
         Some(1)
     }
@@ -781,14 +779,20 @@ impl Kind for Side {
     }
 }
 
-/// The two parts of a UDim, whose offset is whole.
+/// An offset is a whole number, so none of them is less than nothing and yet 0.
+fn whole(offset: f32) -> f32 {
+    offset.trunc() + 0.0
+}
+
+/// The two parts of a UDim.
 unsafe fn side_at(state: State, at: c_int) -> [f32; 2] {
-    unsafe { [loose(state, at), loose(state, at + 1).trunc()] }
+    unsafe { [loose(state, at), whole(loose(state, at + 1))] }
 }
 
 unsafe extern "C-unwind" fn side_minus(state: State) -> c_int {
     unsafe {
-        Side(Side::get(state, 1).0.map(|part| -part)).push(state);
+        let Side([scale, offset]) = Side::get(state, 1);
+        Side([-scale, whole(-offset)]).push(state);
         1
     }
 }
@@ -878,7 +882,7 @@ unsafe extern "C-unwind" fn sides_scale(state: State) -> c_int {
 
 unsafe extern "C-unwind" fn sides_offset(state: State) -> c_int {
     unsafe {
-        Sides([0.0, loose(state, 1).trunc(), 0.0, loose(state, 2).trunc()]).push(state);
+        Sides([0.0, whole(loose(state, 1)), 0.0, whole(loose(state, 2))]).push(state);
         1
     }
 }

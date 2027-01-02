@@ -1085,7 +1085,11 @@ impl Control {
         {
             self.fail("Live sync Studio observer panicked".to_string());
         }
-        self.status.lock_recover().running = false;
+        {
+            let mut status = self.status.lock_recover();
+            status.running = false;
+            status.terrain_observation = None;
+        }
         self.notify_sync_state();
         *self.finished.lock_recover() = true;
         self.finished_event.notify_all();
@@ -6248,6 +6252,15 @@ mod tests {
         bridge.retire_runtime("closed");
         live.stop_ended(&root, &bridge);
         assert!(live.control(7).is_none());
+    }
+
+    #[test]
+    fn a_session_that_ended_does_not_try_the_terrain_again() {
+        let session = Control::new("root".into(), true, false, PairMode::Reconcile, false);
+        session.status.lock_recover().terrain_observation = Some("retrying".into());
+        assert_eq!(session.snapshot()["terrainObservation"], "retrying");
+        session.finish();
+        assert!(session.snapshot()["terrainObservation"].is_null());
     }
 
     /// A pull beside Live Sync that finds nothing new names the files the

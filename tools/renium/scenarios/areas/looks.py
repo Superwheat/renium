@@ -4,6 +4,7 @@ what does a closed window show, what happened after an event; and tests that sav
 
 from __future__ import annotations
 
+import re
 import struct
 import time
 import zlib
@@ -538,10 +539,11 @@ def screen_beside_its_design(ctx: Context):
     ctx.rbx("mip", "StarterGui", "-m", str(design), "--push", timeout=120)
     names = ctx.luau("local t = {} for _, d in game.StarterGui:GetDescendants() do t[#t + 1] = d:GetFullName() .. ':' .. d.ClassName end return t")
     same = ctx.rbx("sc", "--preview", "StarterGui.Shop", "--like", str(design), timeout=120)
-    ctx.expect("Title" not in str(same.get("unlike")) , f"just made from it: {same.json} {names}")
+    ctx.expect(same.pointer("/design/checked") == 2 and same.pointer("/design/off") == [], f"just made from it: {same.json} {names}")
     ctx.luau("for _, d in game.StarterGui:GetDescendants() do if d.Name == 'Title' then d.Position += UDim2.fromOffset(37, 0) end end return true")
     moved = ctx.rbx("sc", "--preview", "StarterGui.Shop", "--like", str(design), timeout=120)
-    ctx.expect("Title" in str(moved.json) and "37" in str(moved.json), f"37 px to the right: {moved.json}")
+    # --like is exact to about a pixel: it takes up to two for no difference.
+    ctx.expect(re.search(r"Title: 3[678] px too far right", str(moved.json)), f"37 px to the right: {moved.json}")
     ctx.luau(
         "local w = Instance.new('ScreenGui') w.Name = 'Words' local l = Instance.new('TextLabel') l.Name = 'Title' l.Text = 'Buy' l.TextSize = 24 l.Size = UDim2.fromOffset(110, 30) l.Position = UDim2.fromOffset(200, 200) l.Parent = w w.Parent = game.StarterGui "
         "local t = Instance.new('LocalizationTable') t.Name = 'Words' t.SourceLocaleId = 'en-us' t:SetEntries({ { Key = '', Source = 'Buy', Context = '', Example = '', Values = { de = 'Jetzt im Angebot kaufen' } } }) t.Parent = game.LocalizationService return true"

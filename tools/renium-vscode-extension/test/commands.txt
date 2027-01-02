@@ -13,7 +13,7 @@ renium.collab.stop
 renium.collab.menu
   choose Renium Collaboration: $(broadcast) Start Collaboration, $(plug) Join Collaboration
 renium.installStudioPlugin
-  rbx setup
+  rbx setup --file HOME/assets/Renium.rbxm
   say Studio plugin installed. Restart Roblox Studio to load it.
 renium.retryPendingEditorChanges
   say No editor changes are pending.
