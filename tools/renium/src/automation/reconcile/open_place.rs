@@ -2376,8 +2376,12 @@ mod tests {
                     ("debug:2", "Old", "Folder"),
                     ("editor:7", "Deleted", "Model"),
                 ]);
-                let [opened, since] = [&opened, &since].map(encode_settings_bytecode);
-                let named = with_ids_since(&opened?, &since?)?.unwrap();
+                let without = store(&[("debug:2", "Old", "Folder")]);
+                let stores = [&opened, &since, &without].map(encode_settings_bytecode);
+                let [opened, since, without] = stores;
+                let opened = opened?;
+                assert_eq!(with_ids_since(&opened, &without?)?, None);
+                let named = with_ids_since(&opened, &since?)?.unwrap();
                 let named = decode_settings_bytecode(&named)?;
                 let ids = named.instances[1..].iter().map(|row| &*row.settings_id);
                 let ids = ids.collect::<Vec<_>>();

@@ -4297,9 +4297,9 @@ Grant(4)
             (
                 "Server",
                 "\
-local Names = require(script.Parent.Names)
+const Names = require(script.Parent.Names)
 local BUY = \"SHOP:Buy\"
-local PREFIX = \"SHOP:\"
+const PREFIX = \"SHOP:\"
 local sellAll = Remotes:WaitForChild(\"SellAll\")
 On(BUY, onBuy)
 On(Names.Sell, onSell)
@@ -4312,7 +4312,7 @@ mode = other
             ),
             (
                 "Docs",
-                "--[[\nTrade\n]]\nlocal x = 1 -- Trade\nlocal function Trade() end\n",
+                "--[[\nTrade\n]]\nlocal x = 1 -- Trade\nconst function Trade() end\n",
             ),
         ] {
             std::fs::create_dir_all(source.join("Net")).unwrap();
@@ -4375,7 +4375,7 @@ mode = other
             (
                 "Trade",
                 json!({ "scope": "Docs", "limit": 1 }),
-                "src/Net/Docs.luau 1 of 3\n5: local function Trade() end\n\
+                "src/Net/Docs.luau 1 of 3\n5: const function Trade() end\n\
                  1 of 3 lines shown; -l N shows more"
                     .to_owned(),
             ),

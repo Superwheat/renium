@@ -82,6 +82,7 @@ local source = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeServers.modul
 		DateTime = { now = function() return moment(utc() * 1000) end, fromUnixTimestampMillis = moment },
 		Random = { new = function() return { NextNumber = function(_, low, high) return low + (high - low) * 0.5 end } end },
 		Instance = Instance,
+		tick = function() return clock end,
 	},
 })()
 
@@ -508,6 +509,48 @@ during(function()
 		local sent = nil
 		env.fireClient({ FireClient = function(_, player) sent = player end }, ann)
 		assert(sent == ann, "the game's own way to send still runs")
+		return true
+	end)
+end)
+
+-- Players who are kicked, events that are waited for, and the timers and the
+-- clock of a server.
+during(function()
+	local server, skip = cloud()
+	local a, b = server(), server()
+	local ann, heard = a.join("Ann", 1), {}
+	a.Players.PlayerAdded:Once(function(player) table.insert(heard, `{player} once`) end)
+	local added = a.Players.PlayerAdded:Connect(function(player) table.insert(heard, `{player} came`) end)
+	task.spawn(function() table.insert(heard, `{a.Players.PlayerRemoving:Wait()} waited for`) end)
+	a.join("Bob", 2)
+	a.join("Carl", 3)
+	added:Disconnect()
+	a.join("Dora", 4)
+	table.sort(heard)
+	assert(table.concat(heard, ", ") == "Bob came, Bob once, Carl came", table.concat(heard, ", "))
+	assert(ann:IsA("Player") and not ann:IsA("Model") and ann:IsDescendantOf(a.Players))
+	ann:Kick("idle")
+	assert(heard[4] == "Ann waited for" and not ann:IsDescendantOf(a.Players) and #a.Players:GetPlayers() == 3, heard[4])
+	assert(a.said[1] == "Ann was kicked: idle", a.said[1])
+
+	a.game:GetService("DataStoreService"):GetGlobalDataStore():SetAsync("all", 9)
+	assert(b.game:GetService("DataStoreService"):GetGlobalDataStore():GetAsync("all") == 9, "every server has the same global store")
+	local news = 0
+	local subscribed = b.game:GetService("MessagingService"):SubscribeAsync("t", function() news += 1 end)
+	subscribed:Disconnect()
+	a.game:GetService("MessagingService"):PublishAsync("t", 1)
+	task.wait(1)
+	assert(news == 0, "who unsubscribed hears nothing")
+
+	a.require(function(env)
+		local began, ticked, rang = env.time(), env.tick(), {}
+		env.delay(600, function(name) table.insert(rang, name) end, "delay")
+		env.task.delay(600, function(name) table.insert(rang, name) end, "task.delay")
+		skip(599)
+		assert(#rang == 0, "a timer rings before its time")
+		skip(2)
+		env.task.wait()
+		assert(#rang == 2 and env.time() - began >= 601 and env.tick() - ticked >= 601, `{#rang} {env.time() - began} {env.tick() - ticked}`)
 		return true
 	end)
 end)

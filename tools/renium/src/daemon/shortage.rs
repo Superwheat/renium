@@ -105,7 +105,7 @@ fn is_short(memory: &Memory) -> bool {
 }
 
 /// Looks at the memory for as long as the daemon runs.
-pub(super) fn watch(bridge: Arc<BridgeServer>) {
+pub(crate) fn watch(bridge: Arc<BridgeServer>) {
     *WATCH.lock_recover() = Some(Watch::default());
     std::thread::spawn(move || {
         while bridge.alive.load(std::sync::atomic::Ordering::Relaxed) {

@@ -62,11 +62,11 @@ impl Asset {
         types.find_map(|(kind, property)| (self.kind == *kind).then_some(*property))
     }
 
-    /// The asset in a sentence: `901 is the decal "Coin"`.
     pub(crate) fn is_sound(&self) -> bool {
         self.kind.ends_with("Audio")
     }
 
+    /// The asset in a sentence: `901 is the decal "Coin"`.
     fn told(&self, id: u64) -> String {
         format!("{id} is the {} {:?}", self.kind.to_lowercase(), self.name)
     }
@@ -108,7 +108,7 @@ pub(super) fn public(url: &str) -> Result<Value> {
 
 fn public_within(url: &str, limit: Duration) -> Result<Value> {
     #[cfg(test)]
-    if !url.contains("//127.") {
+    if url.contains("/assets/") && !url.contains("//127.") {
         return tests::public_within(url, limit);
     }
     let asked = std::time::Instant::now();

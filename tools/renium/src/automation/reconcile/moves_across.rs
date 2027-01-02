@@ -7,8 +7,8 @@
 
 use super::common_state::PlacesTaken;
 use super::merge::{
-    paths_as_held, script_paths_of, scripts_document, settle_placed_scripts,
-    source_paths_by_settings_index,
+    paths_as_held, script_paths_by_settings_id, script_paths_of, scripts_document,
+    settle_placed_scripts, source_paths_by_settings_index,
 };
 use super::*;
 use crate::bytecode::ScriptFiles;
@@ -20,6 +20,7 @@ use crate::settings::bytecode::blocks::same_structure_frame;
 use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::export::is_store_path;
 use crate::system::files::create_unique_directory;
+use std::cell::OnceCell;
 
 /// What one folder of the files took from another service.
 struct Away {
@@ -65,9 +66,80 @@ impl Away {
 pub(super) struct MovedAcross {
     pub(super) files: ProjectSnapshot,
     pub(super) differences: Option<HashSet<PathBuf>>,
+    /// What both sides moved into one another: it goes back.
+    pub(super) circles: Vec<Conflict>,
+    /// Whose moves these are.
+    by: ConflictSide,
     away: Vec<Away>,
     /// The script files the files have for them.
     scripts: Vec<PathBuf>,
+}
+
+/// The stores that one of the sides changed: of the last sync and of the side
+/// that did not move.
+struct BothStores {
+    last: Documents,
+    other: Documents,
+}
+
+fn parent_in(stores: &Documents, id: &str) -> Option<String> {
+    stores.values().find_map(|store| {
+        let parent = store.instances[row_of(store, id)?].parent_index?;
+        Some(store.instances[parent].settings_id.clone())
+    })
+}
+
+impl BothStores {
+    /// `None` where the other side left every instance in its place.
+    fn read(sides: &SnapshotSides<'_>, last: &Documents) -> Result<Option<Self>> {
+        let Some(baseline) = sides.baseline else {
+            return Ok(None);
+        };
+        let mut both = Self {
+            last: last.clone(),
+            other: Documents::new(),
+        };
+        for (service, path) in store_paths(sides.studio) {
+            let stores = [sides.studio, baseline].map(|side| side.entries.get(path));
+            let [
+                Some(SnapshotEntry::File(other)),
+                Some(SnapshotEntry::File(was)),
+            ] = stores
+            else {
+                continue;
+            };
+            if !same_structure_frame(other, was) {
+                let read = SettingsBytecode::held_structure;
+                both.last.insert(service.clone(), read(was)?);
+                both.other.insert(service, read(other)?);
+            }
+        }
+        Ok((!both.other.is_empty()).then_some(both))
+    }
+
+    /// Whether one of `taken`, which moved below `parent` by the stores `now`,
+    /// holds that once both sides' moves are made.
+    fn are_circled(&self, now: &Documents, parent: &str, taken: &[String]) -> bool {
+        let mut met = HashSet::new();
+        let mut at = Some(parent.to_string());
+        while let Some(id) = at {
+            if taken.contains(&id) {
+                return true;
+            }
+            let was = parent_in(&self.last, &id);
+            let moved = |stores: &Documents| parent_in(stores, &id).filter(|_| was.is_some());
+            let moved = [now, &self.other].map(moved);
+            let mut moved = moved
+                .into_iter()
+                .flatten()
+                .filter(|to| Some(to) != was.as_ref());
+            at = moved.next().or_else(|| was.clone());
+            at = at
+                .or_else(|| parent_in(now, &id).or_else(|| parent_in(&self.other, &id)))
+                .filter(|_| met.insert(id));
+        }
+        false
+    }
 }
 
 pub(super) type Documents = BTreeMap<String, Arc<SettingsBytecode>>;
@@ -397,6 +469,84 @@ fn taken_across(
     None
 }
 
+/// Takes the files out of `merged` whose scripts went to another place: a side
+/// can have had one in the other form of its file than the last sync.
+fn drop_left_files(
+    away: &[Away],
+    sides: &SnapshotSides<'_>,
+    merged: &mut ProjectSnapshot,
+) -> Result<Vec<PathBuf>> {
+    let services = away.iter().flat_map(|away| [&away.from, &away.to[0]]);
+    let services = services.collect::<HashSet<_>>();
+    let stores = store_paths(merged).filter(|(service, _)| services.contains(service));
+    let stores = stores.map(|(_, path)| path.clone()).collect::<Vec<_>>();
+    let scripts = |side: &ProjectSnapshot| -> Result<HashSet<PathBuf>> {
+        let paths = (stores.iter()).map(|path| script_paths_by_settings_id(&side.entries, path));
+        let paths = paths.collect::<Result<Vec<_>>>()?;
+        Ok(paths.into_iter().flat_map(HashMap::into_values).collect())
+    };
+    let stand = scripts(merged)?;
+    let mut left = Vec::new();
+    for side in [sides.editor, sides.studio] {
+        for path in scripts(side)?.difference(&stand) {
+            if merged.entries.remove(path).is_some() {
+                left.push(path.clone());
+            }
+        }
+    }
+    Ok(left)
+}
+
+/// Whether two stores of `project` hold the same instance.
+pub(super) fn has_one_twice(project: &ProjectSnapshot) -> Result<bool> {
+    let mut met = HashSet::new();
+    for (_, path) in store_paths(project) {
+        let Some(SnapshotEntry::File(store)) = project.entries.get(path) else {
+            continue;
+        };
+        let rows = SettingsBytecode::held_structure(store)?.instances.clone();
+        if !rows.into_iter().all(|row| met.insert(row.settings_id)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// What is told of an instance that the side `by` moved to another service,
+/// below what the other side put into it. It stays where that has it.
+fn circle_of(
+    (path, by): (&Path, ConflictSide),
+    (last, now, both): (&SettingsBytecode, &SettingsBytecode, &BothStores),
+    id: &str,
+) -> Result<Conflict> {
+    let place =
+        |store: &SettingsBytecode| row_of(store, id).map(|row| names_to(store, row).join("."));
+    let was = place(last).context("A moved instance has a row")?;
+    let to = place(now).context("A moved instance has a row")?;
+    let there = both.other.values().find_map(|store| place(store));
+    let there = there.unwrap_or_else(|| was.clone());
+    let (side, others, other) = match by {
+        ConflictSide::Editor => ("the files", "Studio", ConflictSide::Studio),
+        ConflictSide::Studio => ("Studio", "the files", ConflictSide::Editor),
+    };
+    let detail = format!(
+        "{was}: {side} moved it to {to}, which {others} moved into it; deciding {} puts it at \
+         {there}, and {} cannot be chosen",
+        other.name(),
+        by.name()
+    );
+    let [was, to, there] = [was, to, there].map(Value::String);
+    let (files, studio) = match by {
+        ConflictSide::Editor => (&to, &there),
+        ConflictSide::Studio => (&there, &to),
+    };
+    Ok(Conflict::new(ConflictKind::Parent, path, detail)
+        .instance(id, was.as_str().unwrap_or_default().to_string())
+        .discriminated("circle")
+        .values(Some(&was), Some(files), Some(studio))
+        .only(other))
+}
+
 /// Those of `ids` that Studio has in `store` too: both sides moved them.
 fn moved_in_studio_too(
     store: &Path,
@@ -438,9 +588,10 @@ pub(super) fn crossed(last: &Documents, now: &Documents) -> BTreeSet<[String; 2]
         .collect()
 }
 
-/// Whether Studio has an instance in another service than the last sync, and
-/// the files removed it or what Studio put it under.
-pub(super) fn studio_moved_beside_a_removal(sides: &SnapshotSides<'_>) -> Result<bool> {
+/// Whether Studio has an instance in another service than the last sync, whose
+/// old one the files changed: `beside_a_removal`, only where these removed it
+/// or what Studio put it under.
+pub(super) fn studio_moved(sides: &SnapshotSides<'_>, beside_a_removal: bool) -> Result<bool> {
     let Some(baseline) = sides.baseline else {
         return Ok(false);
     };
@@ -460,8 +611,29 @@ pub(super) fn studio_moved_beside_a_removal(sides: &SnapshotSides<'_>) -> Result
         Some(SnapshotEntry::File(store)) => SettingsBytecode::held_structure(store),
         _ => Ok(Arc::default()),
     };
+    let here = changed(sides.editor);
+    if there.is_disjoint(&here) {
+        return Ok(false);
+    }
+    let mut came = HashSet::new();
+    for path in &there {
+        let (was, studio) = (read(baseline, path)?, read(sides.studio, path)?);
+        let was = ids(&was).collect::<HashSet<_>>();
+        came.extend((ids(&studio).filter(|id| !was.contains(id))).map(str::to_string));
+    }
+    for path in there.intersection(&here) {
+        if ids(&*read(baseline, path)?).any(|id| came.contains(id)) {
+            if !beside_a_removal {
+                return Ok(true);
+            }
+            break;
+        }
+    }
+    if !beside_a_removal {
+        return Ok(false);
+    }
     let mut removed = HashSet::new();
-    for path in there.intersection(&changed(sides.editor)) {
+    for path in there.intersection(&here) {
         let (was, files) = (read(baseline, path)?, read(sides.editor, path)?);
         let held = ids(&files).collect::<HashSet<_>>();
         removed.extend((ids(&was).filter(|id| !held.contains(id))).map(str::to_string));
@@ -498,6 +670,7 @@ impl MovedAcross {
     pub(super) fn find(
         sides: &SnapshotSides<'_>,
         differences: Option<&HashSet<PathBuf>>,
+        (by, are_circles_found): (ConflictSide, bool),
     ) -> Result<Option<Self>> {
         let Some(baseline) = sides.baseline else {
             return Ok(None);
@@ -525,10 +698,13 @@ impl MovedAcross {
         let mut found = Self {
             files: ProjectSnapshot::default(),
             differences: differences.cloned(),
+            circles: Vec::new(),
+            by,
             away: Vec::new(),
             scripts: Vec::new(),
         };
         let mut bench = None;
+        let both_stores = OnceCell::new();
         while let Some((from, to, parent, taken)) = taken_across(&last, &now, &stay) {
             let both = moved_in_studio_too(changed[&to], sides, sides.editor, &taken)?;
             if !both.is_empty() {
@@ -540,12 +716,23 @@ impl MovedAcross {
                 bench = Some(Bench::new(sides.editor)?);
             }
             let bench = bench.as_ref().expect("it is made above");
+            if are_circles_found && both_stores.get().is_none() {
+                let _ = both_stores.set(BothStores::read(sides, &last)?);
+            }
+            let circled = both_stores.get().and_then(Option::as_ref);
+            let circled = circled.filter(|both| both.are_circled(&now, &parent, &taken));
+            if let Some(both) = circled {
+                let path = changed[&from];
+                let circle = circle_of((path, by), (&last[&from], &now[&to], both), &taken[0])?;
+                found.circles.push(circle);
+            }
+            let is_circled = circled.is_some();
             let away = [from.clone(), to.clone()];
             found.take_back(
                 bench,
                 (&last[&from], from),
                 (&now[&to], &to),
-                (parent, taken),
+                (parent, taken, is_circled),
             )?;
             for service in away {
                 let store = bench.read(&service)?;
@@ -562,15 +749,18 @@ impl MovedAcross {
         Ok(Some(found))
     }
 
-    /// Puts what a folder of `to` took back into `from`.
+    /// Puts what a folder of `to` took back into `from`, for good where that is
+    /// circled.
     fn take_back(
         &mut self,
         bench: &Bench,
         (last, from): (&SettingsBytecode, String),
         (now, to): (&SettingsBytecode, &str),
-        (parent, taken): (String, Vec<String>),
+        (parent, taken, is_circled): (String, Vec<String>, bool),
     ) -> Result<()> {
-        let folder = format!("moved{}", short_hash(&format!("{from}\0{to}\0{parent}")));
+        // Both sides can have moved something from there to there.
+        let folder = format!("{:?}\0{from}\0{to}\0{parent}", self.by);
+        let folder = format!("moved{}", short_hash(&folder));
         let mark = format!("{folder}to");
         let mut ops = vec![
             json!({ "op": "add", "service": to, "parent": parent, "name": mark, "class": "Folder", "id": mark }),
@@ -581,6 +771,9 @@ impl MovedAcross {
                 .iter()
                 .map(|id| json!({ "op": "move", "service": to, "path": id, "parent": "#folder" })),
         );
+        if is_circled {
+            ops.remove(0);
+        }
         let files = bench.scripts(to, &taken)?;
         bench.change(&json!(ops))?;
         let (id, _) = bench
@@ -817,6 +1010,7 @@ impl MovedAcross {
                 changes.studio.insert(path);
             }
         }
+        vacated.extend(drop_left_files(&self.away, sides, merged)?);
         settle_placed_scripts(
             sides,
             &mut merged.entries,

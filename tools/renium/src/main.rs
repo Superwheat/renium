@@ -1307,7 +1307,7 @@ fn run_cli_from_args(
         .then(|| system::cores::give_way(std::process::id()));
     let result = cli::dispatch::dispatch(cli.command, project.as_deref())
         .map_err(|error| with_damaged_stores(error, project.as_deref()));
-    daemon::tell_last();
+    let result = result.and(daemon::tell_last());
     drop(running);
     drop(dispatched);
     match session {
@@ -1627,6 +1627,10 @@ fn is_agent_launcher() -> bool {
 }
 
 fn checks_agent_instructions(command: &Commands) -> bool {
+    // It runs in throwaway copies of a project too, whose guides nobody reads.
+    if matches!(command, Commands::Test(test) if test.offline.is_some()) {
+        return false;
+    }
     !matches!(
         command,
         Commands::Init(_)

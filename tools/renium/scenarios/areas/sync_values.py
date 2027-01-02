@@ -711,6 +711,105 @@ def filters_under_live_sync(ctx: Context):
     kept("under Live Sync again")
 
 
+def a_clamped_value_under_live_sync(ctx: Context):
+    """SYNC-326: Live Sync names a value that Studio clamps, also where it comes with a new instance, and that the instance
+    then is renamed and moved changes nothing about it: the files keep their value and no conflict comes of it."""
+    _offline(ctx)
+    _pull(ctx)
+    ctx.rbx("lon", "--wait", "60", timeout=200)
+    wrong = []
+
+    def until(told, expected, what: str):
+        end = time.monotonic() + 30
+        while (found := told()) != expected and time.monotonic() < end:
+            time.sleep(0.2)
+        if found != expected:
+            wrong.append(f"{what}: {found}, not {expected}")
+
+    def stands(service: str, place: str, what: str):
+        there = f"local at = game.{service} for _, name in string.split('{place}', '.') do at = at and at:FindFirstChild(name) end return at and at.Volume"
+        until(lambda: ctx.luau(there), 10, f"{what}, in Studio")
+        note = str(ctx.rbx("lst", "--wait", "60", timeout=120).pointer("/daemon/note"))
+        named = re.findall(r"[\w.]+\.Volume", note)
+        if named != [f"{service}.{place}.Volume"]:
+            wrong.append(f"{what}: the note is {note}")
+        until(lambda: _volume(ctx, service, place), 50, f"{what}, in the files")
+
+    ctx.rbx("ba", "Workspace", "-n", "Hum", "-c", "Sound", "-I", "Props", "-p", "Volume=50", timeout=60)
+    stands("Workspace", "Props.Hum", "a new sound")
+    ctx.luau("workspace.Props.Hum.Looped = true return true")
+    until(lambda: ctx.rbx("bg", "Workspace", "Props.Hum", "Looped", ok=None, timeout=60).json, True, "what Studio changed beside it")
+    stands("Workspace", "Props.Hum", "a sound that Studio changed since")
+    ctx.rbx("rn", "Workspace", "Tone", "-i", "Props.Hum", timeout=60)
+    stands("Workspace", "Props.Tone", "a renamed sound")
+    ctx.rbx("mv", "Workspace.Props.Tone", "ReplicatedStorage", timeout=60)
+    stands("ReplicatedStorage", "Tone", "a moved sound")
+    ctx.luau("game.ReplicatedStorage.Tone.Name = 'Chime' return true")
+    until(lambda: _volume(ctx, "ReplicatedStorage", "Chime") is not None, True, "the name of Studio")
+    stands("ReplicatedStorage", "Chime", "a sound that Studio renamed")
+    ctx.rbx("lof", timeout=60)
+    _pull(ctx)
+    until(lambda: _volume(ctx, "ReplicatedStorage", "Chime"), 50, "after a pull, in the files")
+    ctx.rbx("rm", "ReplicatedStorage", "Chime", ok=None, timeout=60)
+    pushed = ctx.rbx("ps", "--yes", ok=None, timeout=120)
+    if not pushed.ok or ctx.luau("return game.ReplicatedStorage:FindFirstChild('Chime') ~= nil"):
+        wrong.append(f"the removal: {str(pushed.json)[:900]}")
+    ctx.expect(not wrong, "; ".join(wrong))
+
+
+def _volume(ctx: Context, service: str, place: str):
+    return ctx.rbx("bg", service, place, "Volume", ok=None, timeout=60).json
+
+
+def what_leaves_a_folder_that_moves(ctx: Context):
+    """SYNC-327: the files take a folder out of another and move that one to another service, or delete it: Studio has
+    both with all they hold, by a push, by Live Sync that starts and by Live Sync that runs."""
+    wrong = []
+    there = """local all = {}
+for _, service in { game.ReplicatedStorage, game.ServerStorage } do
+    for _, at in service:GetDescendants() do
+        if string.match(at.Name, "^Out") then table.insert(all, at:GetFullName()) end
+    end
+end
+table.sort(all) return table.concat(all, " ")"""
+    for how in ("ps", "lon", "live"):
+        for goes in ("moves", "is removed"):
+            _offline(ctx)
+            _pull(ctx)
+            ctx.luau("""local function put(name, class, parent) local made = Instance.new(class) made.Name = name made.Parent = parent return made end
+local box = put("OutBox", "Folder", put("OutTop", "Folder", game.ReplicatedStorage))
+local kit = put("OutKit", "Folder", box)
+put("OutPart", "Part", kit) put("OutCode", "ModuleScript", kit) put("OutDeep", "Part", put("OutIn", "Folder", kit)) put("OutSide", "Part", box) return true""")
+            _pull(ctx)
+            if how == "live":
+                ctx.rbx("lon", "--wait", "60", timeout=200)
+            ctx.rbx("mv", "ReplicatedStorage.OutTop.OutBox.OutKit", "ReplicatedStorage", timeout=60)
+            if goes == "moves":
+                ctx.rbx("mv", "ReplicatedStorage.OutTop.OutBox", "ServerStorage", timeout=60)
+            else:
+                ctx.rbx("rm", "ReplicatedStorage", "OutTop.OutBox", timeout=60)
+            if how == "ps":
+                ctx.rbx("ps", "--yes", timeout=120)
+            elif how == "lon":
+                ctx.rbx("lon", "--wait", "60", timeout=200)
+            else:
+                ctx.rbx("lst", "--wait", "60", timeout=120)
+            kit = "ReplicatedStorage.OutKit"
+            expected = [kit, f"{kit}.OutCode", f"{kit}.OutIn", f"{kit}.OutIn.OutDeep", f"{kit}.OutPart", "ReplicatedStorage.OutTop"]
+            if goes == "moves":
+                expected += ["ServerStorage.OutBox", "ServerStorage.OutBox.OutSide"]
+            expected = " ".join(sorted(expected))
+            end = time.monotonic() + 10
+            while (found := ctx.luau(there)) != expected and time.monotonic() < end:
+                time.sleep(0.2)
+            if found != expected:
+                wrong.append(f"{how}, the folder {goes}: {found}")
+            _offline(ctx)
+            ctx.luau("for _, service in { game.ReplicatedStorage, game.ServerStorage } do for _, at in service:GetChildren() do if string.match(at.Name, '^Out') then at:Destroy() end end end return true")
+            _pull(ctx)
+    ctx.expect(not wrong, "; ".join(wrong))
+
+
 def a_file_that_holds_a_model(ctx: Context):
     """SYNC-322: a .model.json file that loses and gains children changes those in Studio, and what Studio alone has
     below the model and beside it stays."""
@@ -821,4 +920,6 @@ SCENARIOS = [
     Scenario("SYNC-323", "filters under Live Sync", "small", filters_under_live_sync),
     Scenario("SYNC-324", "a class Studio does not know", "small", a_class_studio_does_not_know),
     Scenario("SYNC-325", "a missing store for several", "small", a_missing_store_for_several),
+    Scenario("SYNC-326", "a clamped value under Live Sync", "small", a_clamped_value_under_live_sync),
+    Scenario("SYNC-327", "what leaves a folder that moves", "small", what_leaves_a_folder_that_moves),
 ]

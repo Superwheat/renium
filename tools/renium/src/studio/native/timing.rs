@@ -212,3 +212,26 @@ fn counter_intervals(
             .collect(),
     )
 }
+
+#[test]
+fn only_times_that_fit_into_the_wait_are_told() {
+    let started = Instant::now();
+    let received = started + Duration::from_millis(100);
+    let reply = |elapsed: f64, spans: serde_json::Value| {
+        let value = serde_json::json!({ "version": 1, "elapsedMs": elapsed, "spans": spans });
+        reply_intervals(started, received, &value)
+    };
+    let spans =
+        serde_json::json!([["read", 10, 30, { "instances": 7, "cacheHit": true, "other": 1 }]]);
+    let ms = Duration::from_millis;
+    let told = vec![("read instances=7 cacheHit=true".to_owned(), ms(10), ms(30))];
+    assert_eq!(reply(80.0, spans), Some((started + ms(20), ms(80), told)));
+    for (elapsed, span) in [
+        (120.0, serde_json::json!(["read", 10, 30])),
+        (-1.0, serde_json::json!(["read", 10, 30])),
+        (80.0, serde_json::json!(["read", 30, 10])),
+        (80.0, serde_json::json!(["read", 10, 90])),
+    ] {
+        assert_eq!(reply(elapsed, serde_json::json!([span])), None);
+    }
+}

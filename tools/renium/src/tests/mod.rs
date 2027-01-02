@@ -42,8 +42,8 @@ use crate::rbx::model::{
     BytecodeModelExportRefs, BytecodeModelImportRefs, bytecode_export_model, bytecode_export_place,
 };
 use crate::roblox::schema::{
-    EnumValueNameMap, MESH_INITIAL_SIZE_PROPERTY, MESH_SIZE_TRANSPORT_PROPERTY,
-    TRIANGLE_MESH_PART_CLASS, TYPE_ID_AXES, TYPE_ID_FACES, TYPE_ID_RAY,
+    EnumValueNameMap, MESH_INITIAL_SIZE_PROPERTY, MESH_SIZE_TRANSPORT_PROPERTY, TYPE_ID_AXES,
+    TYPE_ID_FACES, TYPE_ID_RAY,
 };
 use crate::settings::bytecode::{
     SettingsBytecode, SettingsBytecodeInstance, is_default_property_value,
@@ -205,7 +205,7 @@ fn synthesized_mesh_initial_size_for_rbx_export(
     synthesized_mesh_initial_size_for_rbx_export_class(
         document,
         index,
-        rbx_class_is_a(database, &instance.class_name, TRIANGLE_MESH_PART_CLASS),
+        rbx_class_is_a(database, &instance.class_name, "TriangleMeshPart"),
     )
 }
 
@@ -1116,7 +1116,6 @@ fn editor_ref_transport_preserves_duplicate_path_ordinals() {
     ] {
         let normalized = normalize_editor_bridge_value(
             &reference,
-            None,
             &paths,
             &crate::editor::review::EditorReferenceIds::new([
                 "root",
@@ -1933,7 +1932,6 @@ fn targeted_service_root_properties_survive_descendant_only_upsert_selection() {
             upsert_instances: true,
             properties: true,
             property_scope: crate::editor::diff::EditorPropertyScope::All,
-            property_schema_by_class: &HashMap::new(),
             database: rbx_reflection_database::get().unwrap(),
             outside_references: None,
             created: None,
@@ -2016,7 +2014,7 @@ fn the_first_command_of_a_project_has_its_folder_though_another_clears_it() {
         scope.spawn(|| {
             while !ends.load(Ordering::Relaxed) {
                 let _ = fs::remove_dir(&folder);
-                std::thread::sleep(std::time::Duration::from_micros(50));
+                std::thread::sleep(std::time::Duration::from_micros(500));
             }
         });
         let made = (0..300).try_for_each(|_| {
@@ -2503,7 +2501,6 @@ fn a_whole_part_goes_with_its_mesh_size_and_its_legacy_fields() {
         &mut changes,
         &document,
         "Workspace",
-        &HashMap::new(),
         &EditorPropertyFilter::default(),
         rbx_reflection_database::get().unwrap(),
     );

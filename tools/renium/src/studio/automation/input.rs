@@ -680,7 +680,7 @@ fn parse_gamepad_step(action: &InputAction) -> Result<ParsedGamepadStep> {
         InputActionKind::KeyPress => Ok(ParsedGamepadStep::ButtonPress(
             spec.name,
             spec.key_code,
-            action.ms.unwrap_or(60).min(MAX_KEY_HOLD_MS),
+            action.ms.unwrap_or(PRESS_MS).min(MAX_KEY_HOLD_MS),
         )),
         InputActionKind::Stick => Ok(ParsedGamepadStep::Stick(
             spec.name,
@@ -1591,73 +1591,42 @@ fn run_gamepad_sequence(
     Ok(result)
 }
 
+/// How long a button is down, and the time before another one. What two of them
+/// do in one frame reaches the game in an order of its own.
+const PRESS_MS: u64 = 60;
+
 fn queue_gamepad_step(state: &mut GamepadSequenceState, index: usize, step: ParsedGamepadStep) {
-    match step {
-        ParsedGamepadStep::ButtonDown(name, key_code) => {
-            state.pending_gamepad.push((
-                index,
-                GamepadAction::Button {
-                    name,
-                    key_code,
-                    pressed: true,
-                },
-            ));
-        }
-        ParsedGamepadStep::ButtonUp(name, key_code) => {
-            state.pending_gamepad.push((
-                index,
-                GamepadAction::Button {
-                    name,
-                    key_code,
-                    pressed: false,
-                },
-            ));
-        }
-        ParsedGamepadStep::ButtonPress(name, key_code, hold_ms) => {
-            state.pending_gamepad.push((
-                index,
-                GamepadAction::Button {
-                    name,
-                    key_code,
-                    pressed: true,
-                },
-            ));
-            if hold_ms > 0 {
-                state
-                    .pending_gamepad
-                    .push((index, GamepadAction::Wait { ms: hold_ms }));
-            }
-            state.pending_gamepad.push((
-                index,
-                GamepadAction::Button {
-                    name,
-                    key_code,
-                    pressed: false,
-                },
-            ));
-        }
-        ParsedGamepadStep::Stick(name, key_code, x, y) => {
-            state.pending_gamepad.push((
-                index,
-                GamepadAction::Stick {
-                    name,
-                    key_code,
-                    x,
-                    y,
-                },
-            ));
-        }
-        ParsedGamepadStep::Trigger(name, key_code, value) => {
-            state.pending_gamepad.push((
-                index,
-                GamepadAction::Trigger {
-                    name,
-                    key_code,
-                    value,
-                },
-            ));
-        }
+    let wait = |ms| GamepadAction::Wait { ms };
+    let button = |name, key_code, pressed| GamepadAction::Button {
+        name,
+        key_code,
+        pressed,
+    };
+    let actions = match step {
+        ParsedGamepadStep::ButtonDown(name, key_code) => vec![button(name, key_code, true)],
+        ParsedGamepadStep::ButtonUp(name, key_code) => vec![button(name, key_code, false)],
+        ParsedGamepadStep::ButtonPress(name, key_code, ms) => vec![
+            button(name, key_code, true),
+            wait(ms),
+            button(name, key_code, false),
+        ],
+        ParsedGamepadStep::Stick(name, key_code, x, y) => vec![GamepadAction::Stick {
+            name,
+            key_code,
+            x,
+            y,
+        }],
+        ParsedGamepadStep::Trigger(name, key_code, value) => vec![GamepadAction::Trigger {
+            name,
+            key_code,
+            value,
+        }],
+    };
+    let queue = &mut state.pending_gamepad;
+    if (queue.last()).is_some_and(|(_, last)| last.control() != actions[0].control()) {
+        queue.push((index, wait(PRESS_MS)));
     }
+    queue.extend(actions.into_iter().map(|action| (index, action)));
 }
 
 pub(super) fn names_key(name: &str) -> bool {
@@ -2110,44 +2079,6 @@ fn os_input_result_at(
     Ok(result)
 }
 
-/// The plugin build from which a GUI path in an input list is resolved,
-/// checked and clicked by the client when its turn comes. An older plugin
-/// reads such an action as the point 0,0 or as a button it does not find.
-const GUI_PATH_INPUT_BUILD_UNIX: i64 = 1_794_366_810;
-
-fn names_gui_path(actions: &[InputAction]) -> bool {
-    actions.iter().any(|action| {
-        [action.path.as_deref(), action.to_path.as_deref()]
-            .into_iter()
-            .flatten()
-            .any(|path| !is_world_path(path))
-    })
-}
-
-/// The plugin build from which pointer events are paced a frame apart, so a
-/// pressed button stays down while the pointer moves, and `drag` exists.
-const HELD_POINTER_BUILD_UNIX: i64 = 1_795_662_400;
-
-fn holds_a_button(actions: &[InputAction]) -> bool {
-    actions.iter().any(|action| {
-        matches!(
-            action.action,
-            InputActionKind::MouseDown | InputActionKind::Drag
-        )
-    })
-}
-
-fn predates(clients: &[Value], build: i64) -> bool {
-    clients
-        .iter()
-        .filter_map(|client| client.get("bridgeBuildUnix").and_then(Value::as_i64))
-        .any(|client| client < build)
-}
-
-fn predates_gui_path_input(clients: &[Value]) -> bool {
-    predates(clients, GUI_PATH_INPUT_BUILD_UNIX)
-}
-
 fn virtual_input_result_at(
     request: &InputRequest,
     bridge: &BridgeServer,
@@ -2155,18 +2086,6 @@ fn virtual_input_result_at(
     allow_strict: bool,
     sent: &mut bool,
 ) -> Result<Value> {
-    if names_gui_path(&request.actions) && predates_gui_path_input(&bridge.list_bridge_clients()) {
-        bail!(
-            "A connected Studio runs an older Renium plugin than input on GUI paths needs; restart Studio to load the installed one"
-        );
-    }
-    if holds_a_button(&request.actions)
-        && predates(&bridge.list_bridge_clients(), HELD_POINTER_BUILD_UNIX)
-    {
-        bail!(
-            "A connected Studio runs an older Renium plugin than a held mouse button needs; restart Studio to load the installed one"
-        );
-    }
     let player = request.player.as_deref();
     let mut commands = virtual_input_commands(&request.actions, step_offset, allow_strict)?;
     if request.time_action
@@ -2357,12 +2276,19 @@ mod tests {
         let mut tap = GamepadSequenceState::default();
         let press = ParsedGamepadStep::ButtonPress("DPadDown", 1018, 60);
         queue_gamepad_step(&mut tap, 0, press);
+        queue_gamepad_step(&mut tap, 1, press);
+        queue_gamepad_step(&mut tap, 2, ParsedGamepadStep::ButtonUp("ButtonR1", 1005));
         assert!(matches!(
             tap.pending_gamepad[..],
             [
-                (_, GamepadAction::Button { pressed: true, .. }),
-                (_, GamepadAction::Wait { ms: 60 }),
-                (_, GamepadAction::Button { pressed: false, .. }),
+                (0, GamepadAction::Button { pressed: true, .. }),
+                (0, GamepadAction::Wait { ms: 60 }),
+                (0, GamepadAction::Button { pressed: false, .. }),
+                (1, GamepadAction::Button { pressed: true, .. }),
+                (1, GamepadAction::Wait { ms: 60 }),
+                (1, GamepadAction::Button { pressed: false, .. }),
+                (2, GamepadAction::Wait { ms: 60 }),
+                (2, GamepadAction::Button { pressed: false, .. }),
             ]
         ));
     }
@@ -2429,6 +2355,94 @@ mod tests {
             .map(|command| command["hotbar"] == true)
             .collect();
         assert_eq!(marked, [true, true, false, false, false]);
+    }
+
+    #[test]
+    fn what_cannot_be_pressed_is_refused_before_anything_is() {
+        let told = |given: Value| {
+            let action = serde_json::from_value(given).unwrap();
+            core_gui_command(&action).map_err(|error| error.to_string())
+        };
+        let label = json!({"action": "press", "text": "Leave"});
+        assert_eq!(told(label), Ok(json!({"type": "press", "label": "Leave"})));
+        let point = json!({"action": "dismiss", "x": 4, "y": 5});
+        assert_eq!(told(point), Ok(json!({"type": "dismiss", "x": 4, "y": 5})));
+        let anywhere = json!({"action": "dismiss"});
+        assert_eq!(told(anywhere), Ok(json!({"type": "dismiss"})));
+        let why = "press needs a button label or x/y";
+        assert_eq!(told(json!({"action": "press"})), Err(why.into()));
+        let why = "x and y must be supplied together";
+        assert_eq!(told(json!({"action": "press", "x": 4})), Err(why.into()));
+
+        let panel = |given: &[Value]| panel_commands(given, || Ok(1000.0));
+        let click = json!({"action": "click", "x": 100, "y": 50, "ofWidth": 500});
+        let clicked = panel(&[click]).unwrap();
+        assert_eq!([&clicked[0]["x"], &clicked[0]["y"]], [200, 100]);
+        for given in [
+            json!({"action": "press", "text": "Leave"}),
+            json!({"action": "touch", "finger": 1, "x": 4, "y": 5}),
+        ] {
+            let told = panel(&[json!({"action": "wait", "ms": 1}), given]).unwrap_err();
+            assert!(
+                (told.to_string()).starts_with("The panels of plugins take mouse and keyboard"),
+                "{told}"
+            );
+        }
+
+        let bridge = crate::studio::bridge::routing_tests::fixture();
+        let wait = json!({"action": "wait", "ms": 1});
+        for (given, why) in [
+            (
+                json!({"actions": []}),
+                "input requires 1 through 256 actions",
+            ),
+            (
+                json!({"actions": vec![wait.clone(); 257]}),
+                "input requires 1 through 256 actions",
+            ),
+            (
+                json!({"actions": [wait], "profileSeconds": 11}),
+                "with 0.25 through 10 seconds",
+            ),
+        ] {
+            let told = input_result(&given, &bridge, &|_| unreachable!()).unwrap_err();
+            assert!(told.to_string().ends_with(why), "{told}");
+        }
+    }
+
+    #[test]
+    fn a_list_that_stops_tells_what_ran_and_what_did_not() {
+        let actions: Vec<InputAction> = serde_json::from_value(json!([
+            { "action": "click", "path": "Shop.Buy" },
+            { "action": "drag", "path": "Shop.Item", "toPath": "Bag.1" },
+            { "action": "key-press", "key": "E" },
+            { "action": "wait", "ms": 5 },
+        ]))
+        .unwrap();
+        let told = |step, actions: &[InputAction]| {
+            let message = "it is hidden".to_owned();
+            stopped_chain_error(VirtualInputFailure { message, step }.into(), actions).to_string()
+        };
+        for (step, before) in [
+            (1, "Action 1 of 4 (click Shop.Buy) failed; nothing ran"),
+            (
+                2,
+                "Action 2 of 4 (drag Shop.Item to Bag.1) failed; action 1 ran, actions 3-4 did not",
+            ),
+            (
+                3,
+                "Action 3 of 4 (key E) failed; actions 1-2 ran, action 4 did not",
+            ),
+            (4, "Action 4 of 4 (wait) failed; actions 1-3 ran"),
+        ] {
+            assert_eq!(
+                told(Some(step), &actions),
+                format!("{before}: it is hidden")
+            );
+        }
+        for (step, count) in [(None, 4), (Some(5), 4), (Some(1), 1)] {
+            assert_eq!(told(step, &actions[..count]), "it is hidden");
+        }
     }
 
     #[test]

@@ -77,6 +77,8 @@ inline std::uint16_t PeerOf(Socket socket, const sockaddr* to) {
     return PortOf(to ? to : reinterpret_cast<sockaddr*>(&peer));
 }
 
+inline void SlowDown(double times);
+
 class Lines {
 public:
     /// `rate` in bytes a second, 0 for as much as there is. Port 0 stands for
@@ -87,7 +89,7 @@ public:
         rates_[port] = rate;
         if (rate <= 0) lines_.erase(port);
         limits_ = std::ranges::any_of(rates_, [](const auto& rate) { return rate.second > 0; });
-        watches_ = limits_ || asks_;
+        Watch();
     }
 
     /// Called for all that Studio sends. True: it is on its way.
@@ -100,7 +102,7 @@ public:
         const auto [inside, isNew] = inside_.try_emplace(port);
         if (isNew) inside->second = IsOwn(port);
         if (inside->second) return false;
-        if (asks_) Note(socket);
+        if (asks_ || slower_ > 1) Note(socket);
         const auto own = rates_.find(port);
         const double rate = own != rates_.end() ? own->second : rates_[0];
         if (rate <= 0) return false;
@@ -135,8 +137,17 @@ public:
         asks_ = watches_ = true;
         noted_.wait_for(lock, std::chrono::seconds(2), [this] { return !asks_; });
         asks_ = false;
-        watches_ = limits_;
+        Watch();
         return own_;
+    }
+
+    /// Has the process work so many times slower from the next packet on, which
+    /// is the first one of a player that is not in its game yet.
+    void SlowFromNext(double times) {
+        const std::lock_guard lock(mutex_);
+        if (times > 1) inside_.clear();
+        slower_ = times;
+        Watch();
     }
 
     Told Tell(std::uint16_t port) {
@@ -168,7 +179,10 @@ private:
         std::vector<std::uint32_t> seconds;
     };
 
+    void Watch() { watches_ = limits_ || asks_ || slower_ > 1; }
+
     void Note(Socket socket) {
+        if (slower_ > 1) SlowDown(std::exchange(slower_, 1));
         sockaddr_storage own{};
         Length length = sizeof(own);
         if (getsockname(socket, reinterpret_cast<sockaddr*>(&own), &length)) return;
@@ -200,6 +214,7 @@ private:
     std::condition_variable changed_, noted_;
     std::atomic<bool> watches_{false};
     bool limits_ = false, asks_ = false, runs_ = false;
+    double slower_ = 1;
     std::uint16_t own_ = 0;
     std::map<std::uint16_t, bool> inside_;
     std::map<std::uint16_t, double> rates_;
@@ -254,6 +269,11 @@ private:
     /// ran: stopping many takes a while, and none runs at once when it may. It
     /// works only while the thread of `Run` does not, so both need one processor.
     void Gauge() {
+#ifdef __APPLE__
+        // As the threads that draw and run scripts: one that waits longer for a
+        // processor than they do counts too little of their time.
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
         auto last = Clock::now();
         for (int turn = turns_; runs_; Awake()) {
             const int now = turns_;
@@ -308,6 +328,7 @@ private:
     std::atomic<bool> runs_{false}, gauges_{false};
 };
 inline Processor& processor = *new Processor;
+inline void SlowDown(double times) { processor.Slow(times); }
 
 /// What Renium asks of a process, and the answer.
 enum class Ask : std::uint32_t { Limit, Own, Tell, Slow, Seconds, Count };
@@ -315,7 +336,11 @@ inline bool Do(Ask ask, std::uint16_t port, double value, std::uint64_t (&answer
     switch (ask) {
         case Ask::Limit: lines.Limit(port, value); return true;
         case Ask::Own: answer[0] = lines.Own(); return true;
-        case Ask::Slow: processor.Slow(value); return true;
+        // With a port, only from the first packet on.
+        case Ask::Slow:
+            lines.SlowFromNext(port ? value : 1);
+            if (!port) processor.Slow(value);
+            return true;
         case Ask::Tell: {
             const auto told = lines.Tell(port);
             answer[0] = std::uint64_t{told.ageMs} << 32 | static_cast<std::uint32_t>(told.carried / 1000);

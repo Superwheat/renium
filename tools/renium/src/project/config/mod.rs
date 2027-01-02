@@ -26,11 +26,12 @@ use crate::project::experience::{
 };
 use crate::rbx::encode::stored_property_values;
 use crate::rbx::model::ServiceFolders;
+use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 use crate::settings::bytecode::SettingsBytecode;
 use crate::settings::instance::PropertyScope;
 use crate::system::files::{
-    absolutize_for_daemon as absolute_path, atomic_write_file, canonical_path, discard_directory,
-    ends_with_ignore_ascii_case, exact_path_key as path_slash, home_directory,
+    OnDrop, absolutize_for_daemon as absolute_path, atomic_write_file, canonical_path,
+    discard_directory, ends_with_ignore_ascii_case, exact_path_key as path_slash, home_directory,
     is_windows_reserved_name, note_reach, path_extension_is, path_word, resolve_by_name,
     service_settings_path, write_utf8_file,
 };
@@ -4150,6 +4151,40 @@ pub fn load_project(explicit: Option<&Path>, start: Option<&Path>) -> Result<Loa
     try_load_project(explicit, start)?.ok_or_else(|| no_project(start))
 }
 
+/// The file that a folder of a project's files would have, while a command
+/// takes the folder for a project without one.
+static TAKEN: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+fn is_taken(project_file: &Path) -> bool {
+    (TAKEN.lock_recover().as_ref()).is_some_and(|taken| {
+        let folder = project_file.parent().and_then(|it| canonical_path(it).ok());
+        taken.parent() == folder.as_deref() && taken.file_name() == project_file.file_name()
+    })
+}
+
+/// The project, or what would be one if a folder of its files, such as a copy
+/// of them, had a project file. It is one until the guard drops.
+pub(crate) fn load_project_or_files(
+    project: Option<&Path>,
+) -> Result<(LoadedProject, Option<OnDrop<impl FnOnce() + use<>>>)> {
+    if let Some(loaded) = try_load_project(project, None)? {
+        return Ok((loaded, None));
+    }
+    let named = crate::app::context::named_root();
+    let start = canonical_path(&resolution_start(named.as_deref())?)?;
+    let mut folders = start
+        .ancestors()
+        .take(if named.is_some() { 1 } else { usize::MAX });
+    let folder = folders.find(|folder| {
+        let mut services = DEFAULT_SYNC_SERVICES.iter();
+        services.any(|service| folder.join("src").join(service).is_dir())
+    });
+    let folder = folder.ok_or_else(|| no_project(None))?;
+    *TAKEN.lock_recover() = Some(folder.join(PROJECT_FILE_NAME));
+    let guard = OnDrop::new(|| *TAKEN.lock_recover() = None);
+    Ok((load_project(Some(folder), None)?, Some(guard)))
+}
+
 /// What decides which project a load gives, while its files stay as they are.
 #[derive(PartialEq)]
 struct AskedProject {
@@ -4375,7 +4410,11 @@ fn load_project_schema(
     path: &Path,
     convert_rojo: fn(&Path, Value) -> Result<ReniumProject>,
 ) -> Result<ReniumProject> {
-    schema_of(path, read_jsonc(path)?, convert_rojo)
+    let value = match is_taken(path) {
+        true => json!({ "schemaVersion": 1 }),
+        false => read_jsonc(path)?,
+    };
+    schema_of(path, value, convert_rojo)
 }
 
 /// The project that the file at `path` says with `value`.
@@ -4688,7 +4727,7 @@ pub(crate) fn renium_project_file(directory: &Path) -> Result<Option<PathBuf>> {
             PROJECT_FILE_NAME,
             PROJECT_JSON_FILE_NAME
         ),
-        (false, false) => Ok(None),
+        (false, false) => Ok(Some(jsonc).filter(|file| is_taken(file))),
     }
 }
 
@@ -4883,7 +4922,10 @@ pub(crate) fn user_headless_program() -> Result<Option<PathBuf>> {
 /// The kind of Studio that a turn opens for itself, where the user chose one.
 pub(crate) fn user_turn_studio() -> Option<crate::studio::renium::Kind> {
     let config = read_json_object_or_empty(&user_config_path().ok()?).ok()?;
-    (config["studioHeadlessTurns"] == true).then_some(crate::studio::renium::Kind::Headless)
+    Some(match config["studioHeadlessTurns"].as_bool()? {
+        true => crate::studio::renium::Kind::Headless,
+        false => crate::studio::renium::Kind::Usual,
+    })
 }
 
 fn user_program(key: &str) -> Result<Option<String>> {
@@ -5795,7 +5837,7 @@ fn writable_user_config_path() -> Result<PathBuf> {
     Ok(path)
 }
 
-fn user_config_path() -> Result<PathBuf> {
+pub(crate) fn user_config_path() -> Result<PathBuf> {
     if cfg!(windows) {
         return Ok(current_user_config(
             windows_user_config_path()?,

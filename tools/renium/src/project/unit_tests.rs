@@ -26,7 +26,8 @@ use crate::studio::automation::trial::{self, Changed};
 use crate::studio::automation::{nil_at, save_long_text, shown_luau_text};
 use crate::system::files::{canonical_path, path_key};
 
-const LONGEST_RUN: Duration = Duration::from_secs(120);
+/// How long the tests may work, whatever else the computer does meanwhile.
+const LONGEST_RUN: Duration = Duration::from_secs(if cfg!(test) { 6 } else { 120 });
 /// The lines of a failed run of all tests that are shown, the last ones.
 const PRINTED: usize = 20;
 /// The characters shown of what scripts asked for by name print and return.
@@ -284,7 +285,8 @@ fn chunk(
     is_native: bool,
 ) -> mlua::Result<mlua::Function> {
     let code = compiled.join().expect("the compiler ends")?;
-    unit_engine::load_code(lua, name, &code, &lua.globals(), is_native)
+    let name = format!("{}{name}", unit_engine::OWN);
+    unit_engine::load_code(lua, &name, &code, &lua.globals(), is_native)
 }
 
 fn number(value: impl Into<f64>) -> Value {
@@ -530,7 +532,7 @@ fn host(lua: &Lua, place: &Rc<RefCell<Place>>, warms: bool) -> mlua::Result<Tabl
     host.set(
         "compile",
         lua.create_function(
-            move |lua, (name, source, env): (String, mlua::String, Table)| {
+            move |lua, (name, source, env): (String, mlua::LuaString, Table)| {
                 let source = source.as_bytes();
                 let is_hot = !warms && unit_engine::is_native(&source);
                 unit_engine::load(lua, &name, &source, &env, is_hot)
@@ -895,7 +897,7 @@ pub(crate) fn check(asked: &[PathBuf], with: &[String], loaded: &LoadedProject) 
 
 pub(crate) fn run(asked: &[PathBuf], with: &[String], project: Option<&Path>) -> Result<()> {
     let own = ["tests", "instances", "services"].map(compiled);
-    let loaded = config::load_project(project, None)?;
+    let (loaded, _taken) = config::load_project_or_files(project)?;
     let folder = loaded.root.clone();
     let wanted = Asked::of(asked, with, &loaded)?;
     let (root, files) = (&wanted.root, &wanted.files);
@@ -934,14 +936,27 @@ pub(crate) fn run(asked: &[PathBuf], with: &[String], project: Option<&Path>) ->
         tests.push(test);
     }
     let scripts = tests.len();
-    let _watch = unit_engine::Watch::over(&lua, LONGEST_RUN, !measures)?;
+    let watch = unit_engine::Watch::over(&lua, LONGEST_RUN, !measures)?;
     let [tests_code, instances, services] = own;
     let host = host(&lua, &Rc::new(RefCell::new(place)), !measures)?;
     host.set("instances", chunk(&lua, "instances", instances, false)?)?;
     host.set("services", chunk(&lua, "services", services, false)?)?;
     host.set("globals", lua.globals())?;
-    let code = chunk(&lua, "rbx test", tests_code, false)?;
-    let report: Table = code.call((host, tests))?;
+    let code = chunk(&lua, "test", tests_code, false)?;
+    let ended = code.call::<()>((&host, tests));
+    drop(watch);
+    let report = match (host.get::<Option<Table>>("report")?, ended) {
+        (Some(report), Ok(())) => report,
+        (Some(report), Err(error)) => {
+            let failure = lua.create_table()?;
+            failure.set("test", report.get::<String>("at")?)?;
+            let why = unit_engine::ended().unwrap_or_else(|| error.to_string());
+            failure.set("error", format!("{why}; no test after it ran"))?;
+            report.get::<Table>("failures")?.push(failure)?;
+            report
+        }
+        (None, ended) => return Err(ended.expect_err("a run that ends has a report").into()),
+    };
     let source = |file: &str| {
         let mut changed = wanted.changed.iter();
         match changed.find(|script| script.file == file) {

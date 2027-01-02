@@ -150,7 +150,8 @@ def pictures_in_the_answer(ctx: Context):
 
 def kept_checks(ctx: Context):
     """TOOL-001: do --keep keeps commands as a check once they pass; do NAME says that nothing changed, then
-    names what did after the game was changed, and --accept takes that as right."""
+    names what did after the game was changed, and --accept takes that as right. With other scripts of a trial only
+    their own differences are named."""
     ctx.open_studio()
     ctx.write(UTIL, "return { price = function(n) return n * 5 end }\n")
     ctx.rbx("ps", "--yes", timeout=120)
@@ -167,6 +168,18 @@ def kept_checks(ctx: Context):
     ctx.expect(changed.code != 0 and "18" in told and "15" in told, f"the change is named: {told[:600]}")
     ctx.rbx("do", "price", "--accept", timeout=300)
     ctx.rbx("do", "price", timeout=300)
+
+    steps = "play -s\nl --server 'return require(game.ReplicatedStorage.Shared.Util).price(3)'\nplay -x\n"
+    ctx.rbx("do", "--keep", "sold: three cost eighteen in Play", stdin=steps, timeout=300)
+    other = ctx.root.parent / f"{ctx.root.name}-trial.luau"
+    other.write_text("return { price = function(n) return n * 7 end }\n", encoding="utf-8")
+    try:
+        tried = ctx.rbx("do", "sold", "--with", f"{UTIL}={other}", ok=None, json_mode=False, timeout=300)
+    finally:
+        other.unlink()
+    told = tried.stdout + tried.stderr
+    ctx.expect(tried.code != 0 and "21" in told, f"the trial's answer is named: {told[:600]}")
+    ctx.expect("Changed since" not in told and "--accept" not in told, f"a trial changed nothing of the project: {told[:900]}")
 
 
 def kept_checks_stay_true(ctx: Context):

@@ -22,8 +22,9 @@ export INCLUDE="$sdk/crt/include;$sdk/sdk/include/ucrt;$sdk/sdk/include/um;$sdk/
 export LIB="$sdk/crt/lib/$arch;$sdk/sdk/lib/um/$arch;$sdk/sdk/lib/ucrt/$arch"
 suffix=$(printf %s "$target" | tr - _)
 flags="--target=$target -Wno-everything -fuse-ld=lld-link"
-# clang-cl names the exception type of Microsoft's headers without the underscore.
+# clang-cl names the exception type of Microsoft's headers without the underscore,
+# and does not know the flag that .cargo/config.toml has for ARM processors.
 export "CC_$suffix=clang-cl" "CXX_$suffix=clang-cl" "AR_$suffix=llvm-lib" \
-  "CFLAGS_$suffix=$flags" "CXXFLAGS_$suffix=$flags /EHsc -D_ThrowInfo=ThrowInfo"
+  "CFLAGS_$suffix=$flags" "CXXFLAGS_$suffix=$flags /EHsc -D_ThrowInfo=ThrowInfo /clang:-ffp-contract=off"
 export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static -C linker=lld-link -C linker-flavor=lld-link"
 exec cargo "$command" --target "$target" "$@"

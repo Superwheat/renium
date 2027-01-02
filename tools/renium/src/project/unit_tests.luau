@@ -191,6 +191,10 @@ Enum = setmetatable({}, {
 	end,
 })
 
+-- Studio rounds each step to single precision.
+local function single(number)
+	return vector.create(number, 0, 0).x
+end
 local vectorMembers = {
 	Dot = vector.dot,
 	Cross = vector.cross,
@@ -203,7 +207,9 @@ local vectorMembers = {
 	Floor = vector.floor,
 	Ceil = vector.ceil,
 	Sign = vector.sign,
-	Angle = vector.angle,
+	Angle = function(one, other, axis)
+		return single(vector.angle(one, other, axis))
+	end,
 	FuzzyEq = function(one, other, off)
 		return vector.magnitude(one - other) <= (off or 1e-5)
 	end,
@@ -270,7 +276,7 @@ local makeVector2 = heldType("Vector2", { "X", "Y" }, {
 	hasOldNames = true,
 	methods = {
 		Angle = function(self, other, isSigned)
-			local angle = math.atan2(self:Cross(other), self:Dot(other))
+			local angle = single(math.atan2(self:Cross(other), self:Dot(other)))
 			return if isSigned then angle else math.abs(angle)
 		end,
 		FuzzyEq = function(self, other, off)
@@ -306,18 +312,24 @@ local makeColor = heldType("Color3", { "R", "G", "B" }, {
 			return string.format("%02x%02x%02x", byte(self.R), byte(self.G), byte(self.B))
 		end,
 		ToHSV = function(self)
-			local high, low = math.max(self.R, self.G, self.B), math.min(self.R, self.G, self.B)
-			local span, hue = high - low, 0
-			if span > 0 then
-				if high == self.R then
-					hue = (self.G - self.B) / span % 6
-				elseif high == self.G then
-					hue = (self.B - self.R) / span + 2
-				else
-					hue = (self.R - self.G) / span + 4
-				end
+			local red, green, blue = self.R, self.G, self.B
+			local high, low = math.max(red, green, blue), math.min(red, green, blue)
+			local span = single(high - low)
+			if span == 0 then
+				return 0, 0, high
 			end
-			return hue / 6, if high == 0 then 0 else span / high, high
+			local function off(part)
+				return single(single(high - part) / span)
+			end
+			local hue
+			if high == red then
+				hue = if low == green then 5 + off(blue) else 1 - off(green)
+			elseif high == green then
+				hue = if low == blue then 1 + off(red) else 3 - off(blue)
+			else
+				hue = if low == red then 3 + off(green) else 5 - off(red)
+			end
+			return single(single(hue) / 6), single(span / high), high
 		end,
 	},
 })
@@ -339,11 +351,16 @@ Color3 = library("Color3", {
 		return makeColor((number // 65536) / 255, (number // 256 % 256) / 255, (number % 256) / 255)
 	end,
 	fromHSV = function(hue, saturation, value)
-		local function part(offset)
-			local at = (offset + hue * 6) % 6
-			return value - value * saturation * math.clamp(math.min(at, 4 - at), 0, 1)
+		saturation, value = single(saturation), single(value)
+		local sixths = single(single(hue) * 6)
+		local whole = math.floor(sixths)
+		local share = single(sixths - whole)
+		local function less(by)
+			return single(value * single(1 - single(saturation * by)))
 		end
-		return makeColor(part(5), part(3), part(1))
+		local low, falling, rising = less(1), less(share), less(single(1 - share))
+		local reds = { value, falling, low, low, rising, value }
+		return makeColor(reds[whole % 6 + 1], reds[(whole + 4) % 6 + 1], reds[(whole + 2) % 6 + 1])
 	end,
 })
 
@@ -358,7 +375,7 @@ makeUDim2 = heldType("UDim2", { "X", "Y" }, {
 		Lerp = function(self, other, share)
 			local function between(one, two)
 				return makeUDim(
-					one.Scale + (two.Scale - one.Scale) * share,
+					one.Scale + single(single(two.Scale - one.Scale) * single(share)),
 					math.round(one.Offset + (two.Offset - one.Offset) * share)
 				)
 			end
@@ -410,7 +427,7 @@ local function anglesOf(frame, order)
 	else
 		angles[a], angles[c] = math.atan2(way * at(c, b), at(b, b)), 0
 	end
-	return angles[0], angles[1], angles[2]
+	return single(angles[0]), single(angles[1]), single(angles[2])
 end
 function frameMethods.ToEulerAngles(frame, order)
 	return anglesOf(frame, order)
@@ -621,8 +638,9 @@ local function drawn(state, range)
 		local number = draw(state)
 		return (number * (range // 65536) + number * (range % 65536) // 65536) // 65536
 	end
+	-- Of so many, Studio never draws the last one.
 	local low = draw(state)
-	return host.wide(low, draw(state), range)
+	return host.wide(low, draw(state), range - 1)
 end
 local randomMethods = {}
 function randomMethods.NextNumber(self, low, high)
@@ -635,7 +653,7 @@ function randomMethods.NextNumber(self, low, high)
 		first, second = draw(state), draw(state)
 	end
 	local share = first / 2 ^ 64 + second / 2 ^ 32
-	return if low then low + (high - low) * share else share
+	return if low then low * (1 - share) + high * share else share
 end
 function randomMethods.NextInteger(self, low, high)
 	if high < low then
@@ -652,10 +670,10 @@ function randomMethods.Shuffle(self, list)
 end
 function randomMethods.NextUnitVector(self)
 	local state = getmetatable(self).state
-	local angle = draw(state) / 2 ^ 32 * 2 * math.pi
-	local height = draw(state) / 2 ^ 32 * 2 - 1
-	local wide = math.sqrt(1 - height * height)
-	return vector.create(wide * math.cos(angle), wide * math.sin(angle), height)
+	local angle = single(single(draw(state) / 2 ^ 32) * single(2 * math.pi))
+	local height = single(single(draw(state) / 2 ^ 32) * 2 - 1)
+	local wide = single(math.sqrt(single(1 - single(height * height))))
+	return vector.create(wide * single(math.cos(angle)), wide * single(math.sin(angle)), height)
 end
 local function newRandom(numbers, at)
 	return setmetatable({}, {
@@ -680,7 +698,7 @@ Random = library("Random", {
 	end,
 })
 
-local kit = { FRAME = 1 / 60, fieldsOf = setmetatable({}, { __mode = "k" }) }
+local kit = { fieldsOf = setmetatable({}, { __mode = "k" }) }
 kit.host, kit.rawType, kit.typeof, kit.type = host, rawType, typeof, type
 kit.valueType, kit.library, kit.enumOf, kit.needsStudio, kit.realOs = valueType, library, enumOf, needsStudio, os
 local makers = {
@@ -784,9 +802,9 @@ local sleeping, sleeperOf = {}, setmetatable({}, { __mode = "k" })
 -- What runs once the script that runs now rests: `task.defer` and the events
 -- of a place with deferred signals, in one line.
 local waiting, waitingFrom, waitingTo, depth = {}, 1, 0, 0
-local FRAME = kit.FRAME
+local frame = 1 / 60
 -- How many hear of frames; without any, time jumps to the next who wakes.
-local listeners, frameAt = 0, FRAME
+local listeners, frameAt = 0, frame
 local PATIENCE, FRAMES_PATIENCE = 24 * 3600, 3600
 local DEEPEST = 80
 
@@ -804,7 +822,7 @@ local function isSooner(one, other)
 end
 local function sleep(thread, seconds, ...)
 	order += 1
-	local one = { at = now + math.max(seconds, FRAME), order = order, thread = thread, given = table.pack(...) }
+	local one = { at = now + math.max(seconds, frame), order = order, thread = thread, given = table.pack(...) }
 	sleeperOf[thread] = one
 	local at = #sleeping + 1
 	while at > 1 and isSooner(one, sleeping[at // 2]) do
@@ -877,8 +895,8 @@ local function step()
 	local first = nextSleeper()
 	if listeners > 0 then
 		now = math.max(now, frameAt)
-		frameAt = now + FRAME
-		kit.beforeWaits(FRAME)
+		frameAt = now + frame
+		kit.beforeWaits(frame)
 		local last = order
 		first = nextSleeper()
 		while first and first.at <= now + 1e-6 and first.order <= last do
@@ -886,7 +904,7 @@ local function step()
 			drain()
 			first = nextSleeper()
 		end
-		kit.afterWaits(FRAME)
+		kit.afterWaits(frame)
 		return true
 	elseif first == nil then
 		return false
@@ -897,7 +915,7 @@ local function step()
 end
 -- Runs what is due now, and hands over the errors no test has claimed yet.
 local function takeStray()
-	local last = now + FRAME
+	local last = now + frame
 	for _ = 1, 1000 do
 		local first = nextSleeper()
 		if waitingFrom > waitingTo and not (listeners == 0 and first and first.at <= last) then
@@ -909,19 +927,31 @@ local function takeStray()
 	stray = {}
 	return taken
 end
+-- Where a script waits, as far as it is not one of Renium's own.
+local function placeIn(thread)
+	local level = 0
+	repeat
+		level += 1
+		local source, line = debug.info(thread, level, "sl")
+		if source and line > 0 and string.sub(source, 1, 4) ~= "rbx " then
+			return `{source}:{line}`
+		end
+	until source == nil
+	return "it"
+end
 -- Runs a function to its end, whatever it waits for.
 local function complete(run, ...)
 	local outcome
-	resume(
-		coroutine.create(function(...)
-			outcome = table.pack(xpcall(run, located, ...))
-		end),
-		...
-	)
+	local thread = coroutine.create(function(...)
+		outcome = table.pack(xpcall(run, located, ...))
+	end)
+	resume(thread, ...)
 	local since = now
 	while outcome == nil do
-		if not step() or now - since > (if listeners > 0 then FRAMES_PATIENCE else PATIENCE) then
-			return false, "it waits for something that never happens offline"
+		if not step() then
+			return false, `{placeIn(thread)} waits for something that never happens offline`
+		elseif now - since > (if listeners > 0 then FRAMES_PATIENCE else PATIENCE) then
+			return false, `{placeIn(thread)} still waits after {math.round((now - since) / 3600)} h of the test's time, in which {if listeners > 0 then "every frame came" else "every wait ended"}`
 		end
 	end
 	return table.unpack(outcome, 1, outcome.n)
@@ -989,7 +1019,7 @@ function kit.count()
 end
 function kit.joinFrames()
 	if listeners == 0 then
-		frameAt = now + FRAME
+		frameAt = now + frame
 	end
 	listeners += 1
 end
@@ -1238,7 +1268,8 @@ for name, value in framework do
 	globals[name] = value
 end
 
-local loaded
+-- A module that a test stands in for makes the next file load all anew.
+local loaded, isFaked
 local load
 local SIDES = {
 	StarterPlayer = "client",
@@ -1307,7 +1338,8 @@ end
 local function bodyPart(find)
 	return function(who)
 		who = who or kit.playerAt(1)
-		return find(if who:IsA("Player") then who.Character else who)
+		local model = if who:IsA("Player") then who.Character else who
+		return model and find(model)
 	end
 end
 -- How long a function takes, or each of several that take turns, in
@@ -1364,13 +1396,27 @@ end
 local names = {
 	took = took,
 	fire = kit.fireAny,
-	fake = kit.fake,
+	fake = function(node, members)
+		if typeof(node) == "Instance" and node:IsA("ModuleScript") then
+			loaded[node], isFaked = { value = members }, true
+			return node
+		end
+		return kit.fake(node, members)
+	end,
+	-- From here on so many frames come in a second.
+	fps = function(rate)
+		if rawType(rate) ~= "number" or not (rate > 0) then
+			error(`fps takes the frames of a second, and got {show(rate)}`, 2)
+		end
+		frame = 1 / rate
+		frameAt = now + frame
+	end,
 	model = kit.model,
 	char = bodyPart(function(model)
 		return model
 	end),
 	root = bodyPart(function(model)
-		return model.HumanoidRootPart
+		return model:FindFirstChild("HumanoidRootPart")
 	end),
 	hum = bodyPart(function(model)
 		return model:FindFirstChildOfClass("Humanoid")
@@ -1470,11 +1516,17 @@ function load(node, route)
 	return loaded[node]
 end
 
-local report = { passed = 0, skipped = 0, failures = {}, returned = {} }
+-- Renium's side reads it as it is when a run ends before its time.
+local report = { passed = 0, skipped = 0, failures = {}, returned = {}, printed = printed, notes = notes }
+host.report = report
 failures = report.failures
 -- Each side has modules of its own, as in a game.
 local bySide = { client = {}, server = {} }
 for _, file in asked do
+	report.at, frame = file.name, 1 / 60
+	if isFaked then
+		bySide, isFaked = { client = {}, server = {} }, false
+	end
 	local own = file.id and nodeOf(file.id)
 	kit.side = sideOf(file, own)
 	loaded = bySide[if kit.side == "client" then "client" else "server"]
@@ -1533,6 +1585,7 @@ for _, file in asked do
 			report.skipped += 1
 			continue
 		end
+		report.at = titled(one.scope, one.name)
 		local scopes, problems = {}, {}
 		local above = one.scope
 		while above do
@@ -1566,7 +1619,7 @@ for _, file in asked do
 		if #problems == 0 then
 			report.passed += 1
 		else
-			fail(titled(one.scope, one.name), table.concat(problems, "\n"))
+			fail(report.at, table.concat(problems, "\n"))
 		end
 	end
 	for index = #entered, 1, -1 do
@@ -1582,5 +1635,3 @@ for _, file in asked do
 	end
 	scope = top
 end
-report.printed, report.notes = printed, notes
-return report

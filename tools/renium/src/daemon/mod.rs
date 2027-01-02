@@ -531,15 +531,30 @@ pub(crate) fn hears(hears: bool) -> impl Drop {
 }
 
 pub(crate) fn say_last(text: &str) {
-    LAST_WORDS.lock_recover().push(text.to_string());
+    let mut words = LAST_WORDS.lock_recover();
+    if !words.iter().any(|known| known == text) {
+        words.push(text.to_string());
+    }
 }
 
-/// Tells what `say_last` kept, once the command has printed its answer.
-pub(crate) fn tell_last() {
+/// Has the command fail once it has printed its answer.
+pub(crate) fn fail_last() {
+    FAILS.store(true, Ordering::Relaxed);
+}
+
+static FAILS: AtomicBool = AtomicBool::new(false);
+
+/// Tells what `say_last` kept, once the command has printed its answer, and
+/// fails where `fail_last` asked for it.
+pub(crate) fn tell_last() -> Result<()> {
     let words = std::mem::take(&mut *LAST_WORDS.lock_recover());
     if !words.is_empty() {
         let _ = io::stdout().flush();
         eprintln!("{}", words.join("\n"));
+    }
+    match FAILS.swap(false, Ordering::Relaxed) {
+        true => Err(crate::app::output::ReportedFailure.into()),
+        false => Ok(()),
     }
 }
 
@@ -747,6 +762,11 @@ pub(crate) fn emit_request_notice(text: &str) {
 /// Sends a notice that the caller tells after the answer.
 pub(crate) fn emit_last_notice(text: &str) {
     send_notice(|id| automation::Response::last_notice(id, text));
+}
+
+/// Has the caller's command fail after its answer, and tells it why.
+pub(crate) fn emit_failure(text: &str) {
+    send_notice(|id| automation::Response::failing(id, text));
 }
 
 fn send_notice(notice: impl FnOnce(u64) -> automation::Response) {
@@ -1817,6 +1837,17 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
+/// `TEST_DAEMON` for every thread of a test that has its process to itself.
+#[cfg(test)]
+pub(crate) static TEST_DAEMON_OF_ALL: std::sync::OnceLock<TestAnswer> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn test_daemon() -> Option<TestAnswer> {
+    TEST_DAEMON
+        .get()
+        .or_else(|| TEST_DAEMON_OF_ALL.get().copied())
+}
+
 #[cfg(not(test))]
 pub(crate) fn can_ask_daemon(start: bool) -> bool {
     start || shared_daemon_available()
@@ -1824,7 +1855,7 @@ pub(crate) fn can_ask_daemon(start: bool) -> bool {
 
 #[cfg(test)]
 pub(crate) fn can_ask_daemon(_: bool) -> bool {
-    TEST_DAEMON.get().is_some()
+    test_daemon().is_some()
 }
 
 pub(crate) fn daemon_control_request(
@@ -1904,7 +1935,7 @@ fn ask_daemon(
     begun: &mut bool,
 ) -> Result<Option<Value>> {
     #[cfg(test)]
-    if let Some(answer) = TEST_DAEMON.get() {
+    if let Some(answer) = test_daemon() {
         TEST_APPROVED.set(approved);
         let answer = answer(operation, &parameters);
         if let Some(reason) = answer["daemonRefuses"].as_str() {
@@ -2439,6 +2470,40 @@ mod named_daemon_port_tests {
             Some((9000, vec![9001, 9002]))
         );
         assert_eq!(ports("renium mcp --ports 8791,8792"), None);
+    }
+
+    #[test]
+    fn a_port_that_is_taken_says_who_may_have_it() {
+        let held = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let said = |error: io::Error| format!("{:#}", port_error(port, error));
+        let taken = said(TcpListener::bind(("127.0.0.1", port)).unwrap_err());
+        assert!(
+            taken.starts_with(&format!("Port {port} is held by another program")),
+            "{taken}"
+        );
+        let refused = said(io::ErrorKind::PermissionDenied.into());
+        assert!(
+            refused.starts_with(&format!("Could not listen on port {port}: ")),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn no_wait_helps_where_several_studios_fit() {
+        let failure = |detail: Option<Value>| {
+            anyhow::Error::from(automation::DaemonFailure {
+                code: "ambiguous_studio".into(),
+                message: "Two Studios fit".into(),
+                detail,
+            })
+            .context("Could not bind")
+        };
+        assert!(fits_several(&failure(Some(
+            json!({ "candidates": [1, 2] })
+        ))));
+        assert!(!fits_several(&failure(Some(json!({ "pid": 1 })))));
+        assert!(!fits_several(&failure(None)));
     }
 
     use super::*;

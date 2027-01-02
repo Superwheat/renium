@@ -6,7 +6,6 @@ local host, needsStudio, library, HELD = kit.host, kit.needsStudio, kit.library,
 local typeof, type, rawType = kit.typeof, kit.type, kit.rawType
 local of, methods, getters, setters, after = kit.of, kit.methods, kit.getters, kit.setters, kit.after
 local get, put, fire, tell, newNode, newSignal, isA = kit.get, kit.put, kit.fire, kit.tell, kit.newNode, kit.newSignal, kit.isA
-local FRAME = kit.FRAME
 
 local function service(name)
 	return of(methods, name), of(getters, name)
@@ -34,6 +33,44 @@ do
 	Assets[name] = function(_, ...)
 		editables = editables or host.part("editables")(kit)
 		return editables[name](...)
+	end
+end
+
+function Assets.CreateSurfaceAppearanceAsync(_, content)
+	local made = newNode("SurfaceAppearance")
+	for name, map in content do
+		put(made, `{name}Content`, map)
+	end
+	return made
+end
+
+local Stats, StatsGet = service("Stats")
+Stats.GetMemoryUsageMbForTag = gives(0)
+function StatsGet.InstanceCount()
+	return #game:GetDescendants() + 1
+end
+local isToldOfDrawing = false
+for _, name in
+	{
+		"FrameTime",
+		"RenderCPUFrameTime",
+		"RenderGPUFrameTime",
+		"SceneDrawcallCount",
+		"SceneTriangleCount",
+		"ShadowsDrawcallCount",
+		"ShadowsTriangleCount",
+		"UI2DDrawcallCount",
+		"UI2DTriangleCount",
+		"UI3DDrawcallCount",
+		"UI3DTriangleCount",
+	}
+do
+	StatsGet[name] = function()
+		if not isToldOfDrawing then
+			isToldOfDrawing = true
+			kit.note(`Nothing is drawn offline, so Stats.{name} and the like are 0: measure them in Play`)
+		end
+		return 0
 	end
 end
 
@@ -849,6 +886,15 @@ function Actions.GetBoundActionInfo(_, name)
 	return { inputTypes = table.clone(action.inputTypes), priorityLevel = action.priorityLevel, createTouchButton = action.createTouchButton }
 end
 
+service("ContentProvider").GetAssetFetchStatus = gives(Enum.AssetFetchStatus.None)
+local Materials = service("MaterialService")
+function Materials.GetBaseMaterialOverride(node, material)
+	return get(node, `{material.Name}Name`)
+end
+function Materials.SetBaseMaterialOverride(node, material, name)
+	put(node, `{material.Name}Name`, name)
+end
+
 -- Sounds and effects ---------------------------------------------------------
 
 local Sound = of(methods, "Sound")
@@ -1056,7 +1102,7 @@ end
 local Messages = service("MessagingService")
 local topics = {}
 local function needsServer()
-	if kit.side ~= "server" then
+	if kit.side == "client" then
 		error("MessagingService can only be executed by game server", 3)
 	end
 end
@@ -1094,7 +1140,7 @@ function Http.GenerateGUID(_, braces)
 	return if braces == false then text else `\{{text}}`
 end
 function Http.UrlEncode(_, text)
-	return (string.gsub(text, "[^%w%-_%.~]", function(letter)
+	return (string.gsub(text, "%W", function(letter)
 		return string.format("%%%02X", string.byte(letter))
 	end))
 end

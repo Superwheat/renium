@@ -687,6 +687,16 @@ fn an_upload_that_never_left_can_be_sent_again() {
 }
 
 #[test]
+fn a_file_that_an_upload_cannot_read_is_named() {
+    let root = crate::tests::support::project_dir("upload-missing");
+    let project = config::load_project(Some(&root.join("renium.project.jsonc")), None).unwrap();
+    let mut asked = json!({ "images": ["art/Gone.png"], "userId": 7 });
+    let refused = prepare_batch(&project, &BatchOptions::default(), &mut asked);
+    let refused = format!("{:#}", refused.unwrap_err());
+    assert!(refused.contains("Gone.png cannot be read: "), "{refused}");
+}
+
+#[test]
 fn model_files_of_other_programs_go_up_as_models() {
     for (source, expected) in [
         ("Chair.glb", Some("model/gltf-binary")),

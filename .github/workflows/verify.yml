@@ -622,6 +622,7 @@ jobs:
             Pop-Location
           }
           if (-not (Test-Path -LiteralPath $vsix -PathType Leaf)) { throw "VSIX was not produced" }
+          git diff --exit-code --stat -- "tools/renium-vscode-extension/assets/*.png"
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $archive = [System.IO.Compression.ZipFile]::OpenRead($vsix)
           try {

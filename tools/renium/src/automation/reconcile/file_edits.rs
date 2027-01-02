@@ -781,6 +781,7 @@ pub(super) fn edits_over_studio(
             paired: (std::ptr::eq(editor, project) && ordered.is_none()).then_some(&*prepared),
             aligned: Some(ordered.as_ref().unwrap_or(aligned)),
             lost: &[],
+            circles: &[],
             beside: None,
         };
         let mut merge =

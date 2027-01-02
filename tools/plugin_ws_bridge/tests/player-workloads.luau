@@ -145,6 +145,7 @@ local function client()
 		new("Humanoid", character, "Humanoid", {
 			Died = signal(),
 			HealthChanged = signal(),
+			AncestryChanged = signal(),
 			Health = 100,
 			MaxHealth = 100,
 			RootPart = root,
@@ -329,13 +330,18 @@ do
 	look()
 	root.Position = Vector3.new(0, -498, 0)
 	humanoid.Died.fire()
+	humanoid.Health = 0
+	humanoid.AncestryChanged.fire()
 	game.spawn(0)
 	look()
 	local lost = game.watcher.playerState({ within = 10 })
 	assert(lost.isFinal and lost.waiting == "fell out of the map and died", "a fall is not waited for again")
 	root = game.player.Character:FindFirstChild("HumanoidRootPart")
 	root.Position = Vector3.new(1, 2.504, 3)
-	game.player.Character:FindFirstChild("Humanoid").Died.fire()
+	humanoid = game.player.Character:FindFirstChild("Humanoid")
+	humanoid.AncestryChanged.fire()
+	humanoid.Health = 0
+	humanoid.AncestryChanged.fire()
 	assert(table.concat(told, "|") == "Player1 was hurt: health 60/100"
 		.. "|Player1 falls at 0,3,0, and nothing is below"
 		.. "|Player1 fell out of the map and died"

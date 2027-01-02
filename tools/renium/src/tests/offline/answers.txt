@@ -1,0 +1,463 @@
+$ co --follow --interval-ms 25 -c --level print,error
+< console?{"sinceSeq":0,"clear":true} {"ok":true,"epoch":"a","nextSeq":3,"entries":[{"seq":1,"type":"MessageOutput","message":"first","repeat":4},{"seq":2,"type":"MessageWarning","message":"careful"}]}
+< console?{"sinceSeq":3,"clear":false} ! connection reset by peer
+< console?{"sinceSeq":3} {"ok":true,"epoch":"b","nextSeq":9,"entries":[{"seq":8,"type":"MessageOutput","message":"read again from the start"}]}
+< console?{"sinceSeq":0,"fromOldest":true} {"ok":true,"epoch":"b","nextSeq":2,"truncated":true,"hasMore":true,"entries":[{"seq":1,"type":"MessageError","message":"no coins"}]}
+< console?{"sinceSeq":2,"fromOldest":false} ! No player matched 2: connection refused
+  [print] first (x4)
+  [error] no coins
+2 [renium] console history was truncated; continuing from the oldest retained line
+2 {"error":"No player matched 2: connection refused","ok":false}
+$ l --edit 'print("hi") warn("careful") return 1, "two", {a=1,b={2,3}}'
+< luau {"context":"edit","ok":true,"output":[{"message":"hi","type":"print"},{"message":"careful","type":"warn"}],"results":[1,"two",{"a":1,"b":[2,3]}]}
+  [print] hi
+  [warn] careful
+  1
+  two
+  {"a":1,"b":[2,3]}
+2 [renium] added the agent guides RENIUM.md and RENIUM/
+$ l --edit 'return Vector3.new(1,2,3), workspace.CurrentCamera, nil, 1.23456789'
+< luau {"context":"edit","ok":true,"output":[],"results":[{"_type":"Vector3","x":1,"y":2,"z":3},{"_type":"Instance","className":"Camera","name":"Camera","path":"game.Workspace.Camera"},{"_type":"Nil"},1.23456789]}
+  Vector3(1, 2, 3)
+  Workspace.Camera (Camera)
+  nil
+  1.235
+$ l --edit 'print("before") error("broke here")'
+< luau ! [Edit window] line 1: broke here
+2 error: [Edit window] line 1: broke here
+$ l --edit 'local function f() error({code=5}) end f()'
+< luau ! [Edit window] {"code":5}
+2 error: [Edit window] {"code":5}
+$ l --edit 'return'
+< luau {"context":"edit","ok":true,"output":[],"results":[]}
+  ok
+$ l --edit 'print("only printed")'
+< luau {"context":"edit","ok":true,"output":[{"message":"only printed","type":"print"}],"results":[]}
+  [print] only printed
+  ok
+$ l --edit --out ROOT/out.txt 'print("said") return {1,2,3}'
+< luau {"context":"edit","ok":true,"output":[{"message":"said","type":"print"}],"results":[[1,2,3]]}
+  [print] said
+  1 line (7 characters) written to ROOT/out.txt
+$ l --edit --times 20 'return #workspace:GetChildren()'
+< luau {"context":"edit","ok":true,"output":[],"results":[[{"answer":3,"times":20}]]}
+  [{"answer":3,"times":20}]
+$ l --server 'return 1'
+< luau ! No play server is connected: Play is stopped or still starting. Start it with rbx play -s, or drop --server to run in the Edit window
+2 error: No play server is connected: Play is stopped or still starting. Start it with rbx play -s, or drop --server to run in the Edit window
+$ co
+< console {"count":0,"entries":[],"epoch":"id1","hasMore":false,"nextSeq":21335,"ok":true,"truncated":false}
+  {"nextSeq":21335}
+$ co --grep careful
+< console {"count":0,"entries":[],"epoch":"id1","hasMore":false,"matched":0,"nextSeq":21335,"ok":true,"scanned":0,"truncated":false}
+  {"matched":0,"nextSeq":21335,"scanned":0}
+$ dev
+< device {"action":"status","ok":true,"playRunning":false,"playerEmulator":{"next":"In Studio's Player Emulator, enable Show Preroll Ad. Run rbx test --client-until 'game:IsLoaded()' to repeat the join check.","prerollReadable":false,"prerollWritable":false,"settings":[]},"simulating":false,"viewport":{"height":1080,"width":1920}}
+  {"action":"status","ok":true,"playRunning":false,"playerEmulator":{"next":"In Studio's Player Emulator, enable Show Preroll Ad. Run rbx test --client-until 'game:IsLoaded()' to repeat the join check.","prerollReadable":false,"prerollWritable":false,"settings":[]},"simulating":false,"viewport":{"height":1080,"width":1920}}
+$ net
+< network-simulation {"before":{"inDelay":0,"inJitter":0,"inLoss":0,"outDelay":0,"outJitter":0,"outLoss":0},"changed":[],"ok":true,"pid":700,"player":null,"preset":null,"runtimeId":"id1","scope":"studio-settings","settings":{"inDelay":0,"inJitter":0,"inLoss":0,"outDelay":0,"outJitter":0,"outLoss":0}}
+  {"active":false,"preset":null,"settings":{"inDelay":0,"inJitter":0,"inLoss":0,"outDelay":0,"outJitter":0,"outLoss":0}}
+$ net presets
+  {"presets":[{"name":"normal","settings":{"inDelay":15.0,"inJitter":2.0,"inLoss":0.0,"inRate":0.0,"outDelay":15.0,"outJitter":2.0,"outLoss":0.0,"outRate":0.0}},{"name":"mid","settings":{"inDelay":50.0,"inJitter":10.0,"inLoss":0.05,"inRate":0.0,"outDelay":50.0,"outJitter":10.0,"outLoss":0.05,"outRate":0.0}},{"name":"high","settings":{"inDelay":100.0,"inJitter":15.0,"inLoss":0.1,"inRate":0.0,"outDelay":100.0,"outJitter":15.0,"outLoss":0.1,"outRate":0.0}},{"name":"poor","settings":{"inDelay":100.0,"inJitter":30.0,"inLoss":0.5,"inRate":0.0,"outDelay":100.0,"outJitter":30.0,"outLoss":0.5,"outRate":0.0}},{"name":"mobile","settings":{"inDelay":40.0,"inJitter":15.0,"inLoss":0.1,"inRate":5.0,"outDelay":40.0,"outJitter":15.0,"outLoss":0.1,"outRate":1.5}},{"name":"slow","settings":{"inDelay":100.0,"inJitter":30.0,"inLoss":0.5,"inRate":1.0,"outDelay":100.0,"outJitter":30.0,"outLoss":0.5,"outRate":0.4}}],"units":{"delay":"ms per direction","jitter":"ms per direction","loss":"percent","rate":"megabits a second"}}
+$ gfx 5
+< render-quality {"before":{"edit":21,"game":10,"play":21},"changed":["edit","play"],"maximum":21,"ok":true,"pid":700,"player":null,"runtimeId":"id1","scope":"studio-settings","settings":{"edit":5,"game":10,"play":5}}
+  {"before":{"edit":21,"game":10,"play":21},"changed":["edit","play"],"maximum":21,"ok":true,"pid":700,"player":null,"runtimeId":"id1","scope":"studio-settings","settings":{"edit":5,"game":10,"play":5}}
+$ gfx auto
+< render-quality {"before":{"edit":5,"game":10,"play":5},"changed":["edit","play"],"maximum":21,"ok":true,"pid":700,"player":null,"runtimeId":"id1","scope":"studio-settings","settings":{"edit":0,"game":10,"play":0}}
+  {"before":{"edit":5,"game":10,"play":5},"changed":["edit","play"],"maximum":21,"ok":true,"pid":700,"player":null,"runtimeId":"id1","scope":"studio-settings","settings":{"edit":0,"game":10,"play":0}}
+$ access mode
+< property-access {"defaultMode":"ask","mode":"ask","ordinaryEditsUnaffected":true,"pid":700,"runtimeId":"id1","scope":"selected-runtime","warning":null}
+  {"defaultMode":"ask","mode":"ask","ordinaryEditsUnaffected":true,"pid":700,"runtimeId":"id1","scope":"selected-runtime"}
+$ access read Workspace Nope
+< property-access ! Class member 'Nope' resolved to 0 descriptors
+2 {"error":"Class member 'Nope' resolved to 0 descriptors","ok":false}
+$ access write Workspace Gravity 100
+< property-access {"intent":{"className":"Workspace","instanceId":"f6848d6ea04d7e1f9fc4490b02000000","operation":{"action":"write","value":100},"path":"Workspace","property":"Gravity"},"requestId":"S0h9evEcY6hGud_u_QA6Sg","status":"approval-required"}
+  {"intent":{"className":"Workspace","instanceId":"f6848d6ea04d7e1f9fc4490b02000000","operation":{"action":"write","value":100},"path":"Workspace","property":"Gravity"},"requestId":"S0h9evEcY6hGud_u_QA6Sg","status":"approval-required"}
+$ audio status
+< studio-audio {"muted":true,"note":"Studio without a window is never heard here; films of it have the sound","pid":700}
+  {"muted":true,"note":"Studio without a window is never heard here; films of it have the sound","pid":700}
+$ fps status
+< studio-fps {"note":"Studio without a window always runs at its full rate","pid":700,"unlocked":true}
+  {"note":"Studio without a window always runs at its full rate","pid":700,"unlocked":true}
+$ status
+< studio-status {"availableDataModels":["Edit"],"clients":[{"bridgeVersion":"0.8.2","pid":700,"placeFacts":"streaming off; max players 12","placeName":"Scenario.rbxl","role":"edit","runtimeId":"id1","teamCreate":false}],"memory":"63.6 of 99 GB free. Studio holds 0.4 GB.","nativeOperations":{"operations":[{"fallback":"plugin operations; native property access is unavailable","operation":"taskQueue","readings":{"allocator":{"bindings":[{"address":122302551304048,"iatRva":165409120,"name":"mi_free"},{"address":122302551298640,"iatRva":165409192,"name":"mi_malloc"},{"address":122302551312864,"iatRva":165409160,"name":"mi_malloc_aligned"}],"deallocatorCallGraphRvas":[69945216,69969600,145924582],"kind":"mimalloc","module":"mimalloc.dll"},"binding":{"consumerRva":85041328,"continuationAbi":"Tagged","managerField":48},"captureTaskContext":null,"childrenOffset":112,"dataModel":504989059408,"imageBase":140699025145856,"imageStamp":[3957228711,258392064,247161245],"instanceOffset":496,"owner":504886144768,"selfOffset":8,"submitTaskRva":54736640,"taskContext":506019971424,"taskContinuationAbi":2},"reason":"Read-only structural probe passed","verdict":"native"},{"fallback":"bridge commands where supported; `rbx save` works only in a Studio without a window","operation":"studioActions","readings":null,"reason":"Studio runs without a window here, and this is a command of its window","verdict":"unsupported"},{"fallback":"Studio default frame rate pacing","operation":"fpsUnlock","readings":null,"reason":"Not requested in this process session","verdict":"unprobed"}],"pid":700,"processAlive":true,"processIdentity":"14961082","readOnly":true},"persistence":"unsaved","placeVersion":0,"playState":"stopped","selected":"id1","studioState":{"changedAt":1798843049281,"isClient":true,"isEdit":true,"isServer":true,"ok":true,"placeVersion":0,"playRunning":false,"playStarting":false,"runState":"Enum.RunState.Stopped","running":false,"teamCreate":false},"studios":[{"bridgeVersion":"0.8.2","pid":700,"placeFacts":"streaming off; max players 12","placeName":"Scenario.rbxl","role":"edit","runtimeId":"id1","teamCreate":false}],"teamCreate":false}
+  {"clients":[{"pid":700,"placeFacts":"streaming off; max players 12","placeName":"Scenario.rbxl","role":"edit","teamCreate":false}],"memory":"63.6 of 99 GB free. Studio holds 0.4 GB.","native":{"native":1,"unprobed":1,"unsupported":1},"persistence":"unsaved","playState":"stopped"}
+$ st
+< live-start {"conflictResolution":"","daemon":{"mode":"reconcile","nativeCapture":[{"attempts":1,"fallback":null,"verdict":"native"}],"paused":false,"pendingCount":0,"pullChanges":true,"pulls":0,"pushes":0,"resolutionRequired":false,"running":true,"syncing":false},"dirtyServices":[],"fullSyncServices":[],"ok":true,"onlyCodeMode":false,"pendingChanges":0,"retainedPushProofLocal":false,"role":"edit","runtimeId":"id1","seq":18,"snapshotSeq":9,"trackedServices":18,"tracking":true,"twoWaySyncEnabled":true}
+  {"daemon":{"mode":"reconcile","nativeCapture":[{"attempts":1,"verdict":"native"}],"pendingCount":0,"running":true},"ok":true,"pendingChanges":0,"retainedPushProofLocal":false,"trackedServices":18,"tracking":true}
+$ lst --details
+< live-status {"changeCount":0,"changeTrackerVersion":4,"changes":[],"conflictResolution":"","connectedInstances":0,"daemon":{"mode":"reconcile","paused":false,"pendingPaths":[],"pullChanges":true,"pulls":0,"pushes":0,"resolutionRequired":false,"running":true,"syncing":false},"dirtyServices":[],"editorActionCount":0,"editorActions":[],"fullSyncServices":[],"itemChangedAvailable":true,"liveSyncLock":{"held":true,"teamCreate":false},"nativeRelayContinued":false,"ok":true,"onlyCodeMode":false,"persistentTracking":true,"propertyChangeCount":0,"propertyChanges":[],"pushProofContinues":false,"referencePathsMayChange":false,"restoredPendingServices":[],"retainedPushProofLocal":false,"role":"edit","runtimeId":"id1","runtimeSettingChangeCount":0,"seq":18,"snapshotSeq":11,"syncbackProperties":true,"tagSignalsAvailable":false,"trackedServices":18,"tracking":true,"trackingStarted":false,"twoWaySyncEnabled":true}
+  {"changeCount":0,"changeTrackerVersion":4,"changes":[],"conflictResolution":"","connectedInstances":0,"daemon":{"mode":"reconcile","pendingPaths":[],"running":true},"dirtyServices":[],"editorActionCount":0,"editorActions":[],"fullSyncServices":[],"itemChangedAvailable":true,"liveSyncLock":{"held":true,"teamCreate":false},"nativeRelayContinued":false,"ok":true,"persistentTracking":true,"propertyChangeCount":0,"propertyChanges":[],"pushProofContinues":false,"referencePathsMayChange":false,"restoredPendingServices":[],"retainedPushProofLocal":false,"runtimeId":"id1","runtimeSettingChangeCount":0,"seq":18,"snapshotSeq":11,"syncbackProperties":true,"tagSignalsAvailable":false,"trackedServices":18,"tracking":true,"trackingStarted":false}
+$ play -s
+< play-start {"action":"start","clients":[{"bridgeVersion":"0.8.2","launchNonce":"play-1","pid":700,"placeName":"Scenario.rbxl","playerName":"Ann","playerUserId":42,"role":"play-client","runtimeId":"id1"},{"bridgeVersion":"0.8.2","launchNonce":"play-1","pid":700,"placeName":"Scenario.rbxl","role":"play-server","runtimeId":"id2"}],"editPid":700,"editRuntimeId":"id3","launchNonce":"play-1","mode":"play","ok":true,"playersReady":true,"readySeconds":0.663,"serverReady":true}
+< ui {"count":1,"items":[{"c":"TextButton","h":60,"id":"1_60324","p":"Shop.Buy","t":"Buy","w":200,"x":140,"y":168}],"ok":true,"player":"Ann stands on Workspace.Props.Crate at 0,2.27,0","truncated":true}
+< console {"clients":[{"count":0,"entries":[],"epoch":"id4","hasMore":false,"leftOut":null,"matched":0,"nextSeq":21337,"ok":true,"player":1,"scanned":2,"truncated":false}],"ok":true,"server":{"count":1,"entries":[{"message":"ServerScriptService.Talks:1: no coins","seq":21342,"time":12.13,"type":"MessageError","unix":1798843052}],"epoch":"id5","hasMore":false,"leftOut":null,"matched":1,"nextSeq":21342,"ok":true,"scanned":7,"truncated":false}}
+  {"ok":true,"ready":["Ann stands on Workspace.Props.Crate at 0,2.27,0"]}
+  server console:
+  [error] ServerScriptService.Talks:1: no coins
+    -> src/ServerScriptService/Talks.server.luau:1 | print("server ready") warn("slow save") for i=1,3 do print("again") end task.spawn(function() error("no coins") end)
+  client 1 console: empty
+$ play
+< play-start {"action":"status","alreadyRunning":true,"changedAt":1798843049281,"clients":[{"bridgeVersion":"0.8.2","launchNonce":"play-1","pid":700,"placeName":"Scenario.rbxl","playerName":"Ann","playerUserId":42,"role":"play-client","runtimeId":"id1"},{"bridgeVersion":"0.8.2","launchNonce":"play-1","pid":700,"placeName":"Scenario.rbxl","role":"play-server","runtimeId":"id2"}],"engineRunning":true,"engineStarted":true,"executing":true,"launchNonce":"play-1","mode":"play","ok":true,"playersReady":true,"readySeconds":0.002,"restoringDevice":false,"runState":"Enum.RunState.Stopped","running":true,"serverReady":true,"startNote":"nothing was started: state from earlier calls remains; rbx play -r starts fresh. When it is another agent's, `-w 300` waits for its end","starting":false,"studioTest":{"editModeActive":false}}
+< console {"clients":[{"count":0,"entries":[],"epoch":"id3","hasMore":false,"leftOut":null,"matched":0,"nextSeq":21337,"ok":true,"player":1,"scanned":2,"truncated":false}],"earlier":["ServerScriptService.Talks:1: no coins"],"ok":true,"server":{"count":0,"entries":[],"epoch":"id4","hasMore":false,"leftOut":null,"matched":1,"nextSeq":21342,"ok":true,"scanned":7,"truncated":false}}
+< ui {"count":1,"items":[{"c":"TextButton","h":60,"id":"1_60324","p":"Shop.Buy","t":"Buy","w":200,"x":140,"y":168}],"ok":true,"player":"Ann stands on Workspace.Props.Crate at 0,3.56,0","truncated":true}
+  {"alreadyRunning":true,"changedAt":1798843049281,"ok":true,"ready":["Ann stands on Workspace.Props.Crate at 0,3.56,0"],"running":true,"startNote":"nothing was started: state from earlier calls remains; rbx play -r starts fresh. When it is another agent's, `-w 300` waits for its end"}
+$ co
+< console {"count":5,"entries":[{"message":"main","seq":21336,"time":12.13,"type":"MessageOutput","unix":1798843052},{"message":"server ready","seq":21337,"time":12.13,"type":"MessageOutput","unix":1798843052},{"message":"slow save","seq":21338,"time":12.13,"type":"MessageWarning","unix":1798843052},{"message":"again","repeat":3,"seq":21341,"time":12.13,"type":"MessageOutput","unix":1798843052},{"message":"ServerScriptService.Talks:1: no coins","seq":21342,"time":12.13,"type":"MessageError","unix":1798843052}],"epoch":"id1","folded":2,"hasMore":false,"nextSeq":21342,"ok":true,"truncated":false}
+  {"nextSeq":21342}
+  [print] main
+  [print] server ready
+  [warn] slow save
+  [print] again (x3)
+  [error] ServerScriptService.Talks:1: no coins
+    -> src/ServerScriptService/Talks.server.luau:1 | print("server ready") warn("slow save") for i=1,3 do print("again") end task.spawn(function() error("no coins") end)
+$ co -e
+< console {"clients":[{"count":0,"entries":[],"epoch":"id1","hasMore":false,"matched":0,"nextSeq":21337,"ok":true,"player":1,"scanned":2,"truncated":false}],"ok":true,"server":{"count":1,"entries":[{"message":"ServerScriptService.Talks:1: no coins","seq":21342,"time":12.13,"type":"MessageError","unix":1798843052}],"epoch":"id2","hasMore":false,"matched":1,"nextSeq":21342,"ok":true,"scanned":7,"truncated":false}}
+  server console:
+  [error] ServerScriptService.Talks:1: no coins
+    -> src/ServerScriptService/Talks.server.luau:1 | print("server ready") warn("slow save") for i=1,3 do print("again") end task.spawn(function() error("no coins") end)
+  client 1 console: empty
+  
+$ co --all
+< console {"clients":[{"count":2,"entries":[{"message":"client","seq":21336,"time":13.199,"type":"MessageOutput","unix":1798843053},{"message":"client ready","seq":21337,"time":13.405,"type":"MessageOutput","unix":1798843053}],"epoch":"id1","hasMore":false,"nextSeq":21337,"ok":true,"player":1,"truncated":false}],"ok":true,"server":{"count":5,"entries":[{"message":"main","seq":21336,"time":12.13,"type":"MessageOutput","unix":1798843052},{"message":"server ready","seq":21337,"time":12.13,"type":"MessageOutput","unix":1798843052},{"message":"slow save","seq":21338,"time":12.13,"type":"MessageWarning","unix":1798843052},{"message":"again","repeat":3,"seq":21341,"time":12.13,"type":"MessageOutput","unix":1798843052},{"message":"ServerScriptService.Talks:1: no coins","seq":21342,"time":12.13,"type":"MessageError","unix":1798843052}],"epoch":"id2","folded":2,"hasMore":false,"nextSeq":21342,"ok":true,"truncated":false}}
+  server console:
+  [print] main
+  [print] server ready
+  [warn] slow save
+  [print] again (x3)
+  [error] ServerScriptService.Talks:1: no coins
+    -> src/ServerScriptService/Talks.server.luau:1 | print("server ready") warn("slow save") for i=1,3 do print("again") end task.spawn(function() error("no coins") end)
+  client 1 console:
+  [print] client
+  [print] client ready
+  
+$ co --client
+< console {"count":2,"entries":[{"message":"client","seq":21336,"time":13.199,"type":"MessageOutput","unix":1798843053},{"message":"client ready","seq":21337,"time":13.405,"type":"MessageOutput","unix":1798843053}],"epoch":"id1","hasMore":false,"nextSeq":21337,"ok":true,"truncated":false}
+  {"nextSeq":21337}
+  [print] client
+  [print] client ready
+$ co --since 3
+< console {"count":5,"entries":[{"message":"main","seq":21336,"time":12.13,"type":"MessageOutput","unix":1798843052},{"message":"server ready","seq":21337,"time":12.13,"type":"MessageOutput","unix":1798843052},{"message":"slow save","seq":21338,"time":12.13,"type":"MessageWarning","unix":1798843052},{"message":"again","repeat":3,"seq":21341,"time":12.13,"type":"MessageOutput","unix":1798843052},{"message":"ServerScriptService.Talks:1: no coins","seq":21342,"time":12.13,"type":"MessageError","unix":1798843052}],"epoch":"id1","folded":2,"hasMore":false,"nextSeq":21342,"ok":true,"truncated":true}
+  {"nextSeq":21342,"truncated":true}
+  [print] main
+  [print] server ready
+  [warn] slow save
+  [print] again (x3)
+  [error] ServerScriptService.Talks:1: no coins
+    -> src/ServerScriptService/Talks.server.luau:1 | print("server ready") warn("slow save") for i=1,3 do print("again") end task.spawn(function() error("no coins") end)
+$ lc 'error("client broke")'
+< luau ! [play client] line 1: client broke
+2 error: [play client] line 1: client broke
+$ l --server --detach watch --lifetime 60 'state.a = 1 state.b = {x=2} print("watching") task.wait(20)'
+< luau {"background":false,"context":"server","detached":"watch","ok":true,"output":[{"message":"watching","type":"print"}],"path":"game.ServerScriptService.__ReniumServerRunner_3","runner":true,"running":true}
+  {"detached":"watch","ok":true,"output":[{"message":"watching","type":"print"}],"running":true,"timeoutSeconds":30.0}
+$ l --collect watch
+< luau {"context":"server","done":false,"elapsedSeconds":0.052,"name":"watch","ok":true,"output":[{"message":"watching","type":"print"}],"path":"game.ServerScriptService.__ReniumServerRunner_3","results":[],"state":{"a":1,"b":{"x":2}},"stopped":false}
+  {"context":"server","done":false,"elapsedSeconds":0.052,"name":"watch","ok":true,"output":[{"message":"watching","type":"print"}],"state":{"a":1,"b":{"x":2}},"stopped":false}
+$ l --collect watch --stop
+< luau {"context":"server","done":false,"elapsedSeconds":0.117,"name":"watch","ok":true,"output":[{"message":"watching","type":"print"}],"path":"game.ServerScriptService.__ReniumServerRunner_3","results":[],"state":{"a":1,"b":{"x":2}},"stopped":true}
+  {"context":"server","done":false,"elapsedSeconds":0.117,"name":"watch","ok":true,"output":[{"message":"watching","type":"print"}],"state":{"a":1,"b":{"x":2}},"stopped":true}
+$ l --collect watch
+< luau ! [Studio] No detached runner named "watch" is running here
+2 {"error":"[Studio] No detached runner named \"watch\" is running here","ok":false}
+$ cs
+< studios {"clients":[{"bridgeVersion":"0.8.2","localFile":"ROOT/Scenario.rbxl","pid":700,"placeFacts":"streaming off; max players 12","placeName":"Scenario.rbxl","role":"edit","runtimeId":"id1","teamCreate":false},{"bridgeVersion":"0.8.2","launchNonce":"play-1","pid":700,"placeName":"Scenario.rbxl","playerName":"Ann","playerUserId":42,"role":"play-client","runtimeId":"id2"},{"bridgeVersion":"0.8.2","launchNonce":"play-1","pid":700,"placeName":"Scenario.rbxl","role":"play-server","runtimeId":"id3"}],"selected":null,"studios":[{"bridgeVersion":"0.8.2","localFile":"ROOT/Scenario.rbxl","pid":700,"placeFacts":"streaming off; max players 12","placeName":"Scenario.rbxl","role":"edit","runtimeId":"id1","teamCreate":false}]}
+  {"clients":[{"pid":700,"placeFacts":"streaming off; max players 12","placeName":"Scenario.rbxl","role":"edit","teamCreate":false},{"playerName":"Ann","role":"play-client"},{"role":"play-server"}]}
+$ wait 'workspace:GetAttribute("Ready")' --server
+< wait {"action":"wait","condition":"workspace:GetAttribute(\"Ready\")","elapsedSeconds":0.02267235,"ok":true,"value":"true"}
+  {"value":"true"}
+$ wait 'shared.Never' --server -t 2
+< wait {"action":"wait","condition":"shared.Never","elapsedSeconds":2.0452420890000003,"error":"Timed out after 2s waiting for condition (last value: \"nil\"); read the state it depends on before waiting again, and raise -t only when the event is still on its way","ok":false,"timedOut":true,"value":"nil"}
+  {"elapsedSeconds":2.0,"error":"Timed out after 2s waiting for condition (last value: \"nil\"); read the state it depends on before waiting again, and raise -t only when the event is still on its way","ok":false,"timedOut":true,"value":"nil"}
+$ wait 'Shop.Buy' -p 1
+< wait {"action":"wait","condition":"Shop.Buy","elapsedSeconds":0.003326781,"ok":true,"value":"Shop.Buy is there"}
+  {"value":"Shop.Buy is there"}
+$ pr Shop.Buy -p 1
+< press {"action":"press","id":"1_60324","inputMethod":"virtual","matchedCount":1,"ok":true,"ordinalPath":"Shop.Buy","target":"Players.Ann.PlayerGui.Shop.Buy","viewportX":140.0,"viewportY":168.0}
+  {"action":"press","id":"1_60324","inputMethod":"virtual","matchedCount":1,"ok":true,"ordinalPath":"Shop.Buy","target":"Players.Ann.PlayerGui.Shop.Buy","viewportX":140.0,"viewportY":168.0}
+$ pr Shop.Nope -p 1
+< press ! Path segment 'Nope' matched nothing under Shop. Nearby: Shop.Buy, Shop.Box, Shop.Clicks. Run rbx ui "PlayerGui.Shop"
+2 {"error":"Path segment 'Nope' matched nothing under Shop. Nearby: Shop.Buy, Shop.Box, Shop.Clicks. Run rbx ui \"PlayerGui.Shop\"","ok":false}
+$ inp -p 1 key E wait 100 key E
+< input {"action":"input","actions":3,"changed":"nothing on screen or on the player","inputMethod":"virtual","keysObserved":{"E":true},"ok":true,"verifiedClicks":0}
+  {"changed":"nothing on screen or on the player"}
+$ inp -p 1 click Shop.Buy key E --read Shop.Buy.Text
+< input {"action":"input","actions":2,"changed":"nothing on screen or on the player","inputMethod":"virtual","keysObserved":{"E":true},"ok":true,"read":{"Shop.Buy.Text":"Sold"},"verifiedClicks":1}
+  {"changed":"nothing on screen or on the player","read":{"Shop.Buy.Text":"Sold"}}
+$ ui -p 1
+< ui {"count":2,"items":[{"c":"TextButton","h":60,"id":"1_60324","p":"Shop.Buy","t":"Sold","w":200,"x":140,"y":168},{"c":"TextBox","h":40,"id":"1_60325","p":"Shop.Box","t":"Hello","w":200,"x":140,"y":278}],"ok":true,"truncated":false}
+  {"count":2,"ok":true,"truncated":false}
+  items:
+  c h p t w x y
+  TextButton 60 Shop.Buy Sold 200 140 168
+  TextBox 40 Shop.Box Hello 200 140 278
+$ ui Shop -p 1 --depth 2 --include layout,overlaps
+< ui {"count":4,"items":[{"c":"ScreenGui","depth":0,"id":"1_60323","n":"Shop","p":"Shop","props":[]},{"c":"TextButton","depth":1,"displayOrder":0,"h":60,"id":"1_60324","n":"Buy","onScreen":true,"order":0,"overlaps":[],"p":"Shop.Buy","parent":0,"props":{"Position":{"_type":"UDim2","xOffset":40,"xScale":0,"yOffset":80,"yScale":0},"Size":{"_type":"UDim2","xOffset":200,"xScale":0,"yOffset":60,"yScale":0},"Text":"Sold"},"t":"Sold","visible":true,"w":200,"x":140,"y":168,"zIndex":1},{"c":"TextBox","depth":1,"displayOrder":0,"h":40,"id":"1_60325","n":"Box","onScreen":true,"order":0,"overlaps":[],"p":"Shop.Box","parent":0,"props":{"Position":{"_type":"UDim2","xOffset":40,"xScale":0,"yOffset":200,"yScale":0},"Size":{"_type":"UDim2","xOffset":200,"xScale":0,"yOffset":40,"yScale":0},"Text":"Hello"},"t":"Hello","visible":true,"w":200,"x":140,"y":278,"zIndex":1},{"c":"LocalScript","depth":1,"id":"1_60326","n":"Clicks","p":"Shop.Clicks","parent":0,"props":[]}],"looksWrong":["Shop.Buy, Shop.Box: its text is 8 px high, small on a PC's full screen"],"ok":true,"truncated":false}
+  Shop ScreenGui
+   Buy TextButton Position={0,40},{0,80} Size={0,200},{0,60} Text=Sold px=200x60@140,168 overlaps=[]
+   Box TextBox Position={0,40},{0,200} Size={0,200},{0,40} Text=Hello px=200x40@140,278 overlaps=[]
+   Clicks LocalScript
+  looks wrong:
+    Shop.Buy, Shop.Box: its text is 8 px high, small on a PC's full screen
+$ go --pos 10,5,10 -p 1
+< goto ! Did not reach 10.0,5.0,10.0: the character got stuck at 2.1,3.6,1.1 on Workspace.Props.Crate, 11.9 studs short: no way on by walking or by a jump (8.7 studs across on the level, 7.2 up)
+2 {"error":"Did not reach 10.0,5.0,10.0: the character got stuck at 2.1,3.6,1.1 on Workspace.Props.Crate, 11.9 studs short: no way on by walking or by a jump (8.7 studs across on the level, 7.2 up)","ok":false}
+$ go --pos 20,5,10 -p 1 --tp
+< goto {"elapsedSeconds":0,"ok":true,"reached":["teleported to 20.0,5.0,10.0"]}
+  {"elapsedSeconds":0,"reached":["teleported to 20.0,5.0,10.0"]}
+$ net set -p 1 --preset mid --in-delay 50
+< network-simulation {"before":{"inDelay":0,"inJitter":0,"inLoss":0,"outDelay":0,"outJitter":0,"outLoss":0},"changed":["inDelay","outDelay","inJitter","outJitter","inLoss","outLoss"],"ok":true,"pid":700,"player":"1","preset":"mid","runtimeId":"id1","scope":"client-process","settings":{"inDelay":50,"inJitter":10,"inLoss":0.05000000074505806,"outDelay":50,"outJitter":10,"outLoss":0.05000000074505806}}
+  {"before":{"inDelay":0,"inJitter":0,"inLoss":0,"outDelay":0,"outJitter":0,"outLoss":0},"changed":["inDelay","outDelay","inJitter","outJitter","inLoss","outLoss"],"ok":true,"pid":700,"player":"1","preset":"mid","runtimeId":"id1","scope":"client-process","settings":{"inDelay":50,"inJitter":10,"inLoss":0.05,"outDelay":50,"outJitter":10,"outLoss":0.05}}
+$ net
+< network-simulation {"before":{"inDelay":50,"inJitter":10,"inLoss":0.05000000074505806,"outDelay":50,"outJitter":10,"outLoss":0.05000000074505806},"changed":[],"ok":true,"pid":700,"player":null,"preset":null,"runtimeId":"id1","scope":"studio-settings","settings":{"inDelay":50,"inJitter":10,"inLoss":0.05000000074505806,"outDelay":50,"outJitter":10,"outLoss":0.05000000074505806}}
+  {"active":true,"preset":"mid","settings":{"inDelay":50,"inJitter":10,"inLoss":0.05,"outDelay":50,"outJitter":10,"outLoss":0.05}}
+$ net watch -p 1
+< network-simulation {"age":12.600583499995992,"line":null,"ok":true,"rows":[[0,110.5,11,35123,47,157],[1,29,13,35140,60,19],[2,9.9,9,35140,59,25],[3,3.3,16,35140,60,18],[4,1.2,15,35140,59,20],[5,0.8,17,35140,59,19],[6,0.5,16,35140,60,20],[7,0.4,6,35142,60,20],[8,0.4,5,35142,60,20],[9,0.5,8,35158,58,52],[10,0.4,12,35158,59,21],[11,0.5,11,35158,59,18]],"runtimeId":"id1"}
+  {"received":["0 s: about 110 KB/s, ping 11 ms, 35123 instances, 47 frames/s, longest 157 ms","1 s: about 29 KB/s, ping 13 ms, 35140 instances, 60 frames/s, longest 19 ms","2 s: about 10 KB/s, ping 9 ms, 35140 instances, 59 frames/s, longest 25 ms","3-11 s: about 1 KB/s, ping 17 ms, 35158 instances, 59 frames/s, longest 52 ms"]}
+$ net reset
+< network-simulation ! Use --player to change network simulation during Play
+2 {"error":"Use --player to change network simulation during Play","ok":false}
+$ net restore
+2 {"error":"Restore requires --player; it restores that client's pre-override settings","ok":false}
+$ dev set 'iPhone 14' -p 1
+< device {"action":"set","device":{"form":"Phone","id":"iphone_14","name":"iPhone 14"},"inputCapabilities":{"gamepad":false,"keyboard":false,"mouse":false,"preferred":"Touch","touch":true},"ok":true,"orientation":"LandscapeRight","playRunning":true,"scalingMode":"ScaleToPhysicalSize","simulating":true,"viewport":{"height":388,"width":749}}
+< ui {"ok":true,"values":[]}
+< ui {"count":1,"items":[{"c":"PlayerGui","depth":0,"id":"1_43346","more":5,"n":"PlayerGui","p":"","props":[]}],"looksWrong":["Shop.Buy, Shop.Box: its text is 8 px high, hard to read on a phone"],"ok":true,"truncated":false}
+  {"device":"iPhone 14","looksWrong":["Shop.Buy, Shop.Box: its text is 8 px high, hard to read on a phone"],"orientation":"LandscapeRight","touch":true,"viewport":{"height":388,"width":749}}
+$ dev off
+< device {"action":"stop","alreadyStopped":false,"inputCapabilities":{"gamepad":false,"keyboard":true,"mouse":true,"preferred":"KeyboardAndMouse","touch":false},"ok":true,"playRunning":true,"simulating":false,"viewport":{"height":1080,"width":1920}}
+< ui {"ok":true,"values":[]}
+  {"device":"off","touch":false,"viewport":{"height":1080,"width":1920}}
+$ gfx restore
+< render-quality {"before":{"edit":21,"game":10,"play":21},"maximum":21,"ok":true,"pid":700,"player":null,"restored":true,"runtimeId":"id1","scope":"studio-settings","settings":{"edit":21,"game":10,"play":21}}
+  {"before":{"edit":21,"game":10,"play":21},"maximum":21,"ok":true,"pid":700,"player":null,"restored":true,"runtimeId":"id1","scope":"studio-settings","settings":{"edit":21,"game":10,"play":21}}
+$ perf heap --server --top 5
+< performance-monitor {"hint":"unparentedInstanceReferences are Instances outside the DataModel that Luau still holds; heldBy leads from the table field to the script that keeps them. The file has every path (Refs) and the whole graph (Report.Graph); --top N lists more","ok":true,"path":"/srv/a/.headless/data/renium/captures/heap-eiw7xz7.json","summary":{"largestScripts":[{"name":"ServerScriptService.ChatServiceRunner.ChatChannel:1","totalSize":47795},{"name":"_LOADED","totalSize":45653},{"name":"ServerScriptService.ChatServiceRunner.ChatService:1","totalSize":37890},{"name":"ServerScriptService.ChatServiceRunner.Speaker:1","totalSize":32231},{"name":"array","totalSize":30577}],"leftOut":"chunks rbx ran: 76994 bytes, 0 instances held","luauBytes":523138,"memoryCategories":[{"count":1242,"name":"global","size":140183},{"count":455,"name":"ChatServiceRunner","size":63898},{"count":253,"name":"ChatChannel","size":50832},{"count":266,"name":"ChatService,FriendJoinNotifier","size":49073},{"count":239,"name":"DisplayNameHelpers,BridgeRun","size":40560}],"objectTags":[{"count":330,"name":"proto","size":257908},{"count":378,"name":"table","size":121744},{"count":1663,"name":"string","size":66022},{"count":862,"name":"function","size":43120},{"count":21,"name":"thread","size":27864}],"unparentedInstanceReferences":[{"count":10,"heldBy":"eSpeakerLeft > to Ann > ChatChannels > Chat.ChatModules.PrivateMessaging:70 DoWhisperCommand","instances":10,"name":"Event (BindableEvent)"},{"count":6,"heldBy":"eDestroyed > all > Channels > Ann > Speakers > system","instances":6,"name":"Event (BindableEvent)"},{"count":6,"heldBy":"eMessagePosted > system > Channels > Ann > Speakers","instances":6,"name":"Event (BindableEvent)"},{"count":6,"heldBy":"eDestroyed > Chat.ChatModules.TeamChat:161","instances":6,"name":"Event (BindableEvent)"},{"count":3,"heldBy":"eMuted > Ann > Speakers > system > Channels","instances":3,"name":"Event (BindableEvent)"}],"unparentedInstances":32,"userdata":[{"count":32,"name":"RBXScriptSignal","size":2048},{"count":32,"name":"BindableEvent","size":1024},{"count":19,"name":"ModuleScript","size":608},{"count":21,"name":"Color3","size":588},{"count":11,"name":"RemoteEvent","size":352}]},"target":"server"}
+  {"hint":"unparentedInstanceReferences are Instances outside the DataModel that Luau still holds; heldBy leads from the table field to the script that keeps them. The file has every path (Refs) and the whole graph (Report.Graph); --top N lists more","ok":true,"path":"/srv/a/.headless/data/renium/captures/heap-eiw7xz7.json","summary":{"leftOut":"chunks rbx ran: 76994 bytes, 0 instances held","luauBytes":523138,"unparentedInstances":32},"target":"server"}
+  summary.largestScripts:
+  name totalSize
+  ServerScriptService.ChatServiceRunner.ChatChannel:1 47795
+  _LOADED 45653
+  ServerScriptService.ChatServiceRunner.ChatService:1 37890
+  ServerScriptService.ChatServiceRunner.Speaker:1 32231
+  array 30577
+  summary.memoryCategories:
+  count name size
+  1242 global 140183
+  455 ChatServiceRunner 63898
+  253 ChatChannel 50832
+  266 ChatService,FriendJoinNotifier 49073
+  239 DisplayNameHelpers,BridgeRun 40560
+  summary.objectTags:
+  count name size
+  330 proto 257908
+  378 table 121744
+  1663 string 66022
+  862 function 43120
+  21 thread 27864
+  summary.unparentedInstanceReferences:
+  count heldBy instances name
+  10 "eSpeakerLeft > to Ann > ChatChannels > Chat.ChatModules.PrivateMessaging:70 DoWhisperCommand" 10 "Event (BindableEvent)"
+  6 "eDestroyed > all > Channels > Ann > Speakers > system" 6 "Event (BindableEvent)"
+  6 "eMessagePosted > system > Channels > Ann > Speakers" 6 "Event (BindableEvent)"
+  6 "eDestroyed > Chat.ChatModules.TeamChat:161" 6 "Event (BindableEvent)"
+  3 "eMuted > Ann > Speakers > system > Channels" 3 "Event (BindableEvent)"
+  summary.userdata:
+  count name size
+  32 RBXScriptSignal 2048
+  32 BindableEvent 1024
+  19 ModuleScript 608
+  21 Color3 588
+  11 RemoteEvent 352
+$ perf scene -p 1
+< performance-monitor {"undrawn":true}
+< luau {"background":false,"context":"client","detached":"perf-scene","held":"Studio has no window here and drew nothing meanwhile, so these frames do not count the drawing. Where there is a graphics card, `rbx perf -p 1 --seconds 5` does","ok":true,"output":[],"path":"game.Players.Ann.PlayerScripts.__ReniumClientRunner_6","results":[],"runner":true,"running":false}
+< performance-monitor {"pid":700,"undrawn":true}
+< luau {"background":false,"context":"client","ok":true,"output":[],"path":"game.Players.Ann.PlayerScripts.__ReniumClientRunner_7","results":[{"kinds":[{"holds":true,"name":"Lighting.ColorGrading","number":6,"things":1},{"holds":true,"name":"Lighting.Bloom","number":5,"things":1},{"holds":false,"name":"guis on the screen","number":4,"things":4}],"looks":[{"holds":false,"name":"Block Plastic","number":2,"things":2}],"now":[39.9154007609468,0,16,99,0],"seconds":0.053729800012661144,"things":[{"holds":true,"inner":[],"name":"Workspace","number":1,"things":2},{"holds":true,"inner":[{"holds":false,"name":"PlayerGui.BubbleChat","number":9,"things":1},{"holds":false,"name":"PlayerGui.Chat","number":10,"things":1},{"holds":false,"name":"PlayerGui.Freecam","number":11,"things":1},{"holds":false,"name":"PlayerGui.Shop","number":12,"things":1}],"name":"PlayerGui","number":3,"things":4}]}],"runner":true}
+< luau {"background":false,"context":"client","ok":true,"output":[],"path":"game.Players.Ann.PlayerScripts.__ReniumClientRunner_8","results":[{"seconds":0.0008298000029753894,"things":[{"holds":true,"name":"Workspace.Props","number":13,"things":2},{"holds":false,"name":"Workspace.Ann","number":14,"things":6}]}],"runner":true}
+< luau {"background":false,"context":"client","ok":true,"output":[],"path":"game.Players.Ann.PlayerScripts.__ReniumClientRunner_9","results":[{"less":[[7.318650052184239,0,-3,-26,0],[-23.184148914879188,0,-3,-26,0],[-38.984050072031096,0,-3,-26,0],[-11.330453067785127,0,-3,-26,0],[7.199650892289355,0,-3,-26,0],[-15.572652162518352,0,-3,-26,0],[-28.01294982782565,0,-3,-26,0]],"moved":0,"seconds":0.7732217000157107,"whole":[27.08685016841628,0,9,40.99999999999999,0]}],"runner":true}
+< luau {"background":false,"context":"client","ok":true,"output":[],"path":"game.Players.Ann.PlayerScripts.__ReniumClientRunner_10","results":[{"less":[[-0.8883502741809934,0,-3,-26,0],[-23.790049832314256,0,-3,-26,0],[-3.721349814441055,0,-3,-26,0],[2.158449817216024,0,-3,-26,0],[-7.965550204971805,0,-3,-26,0]],"moved":0,"seconds":0.8466450000123587,"whole":[27.08685016841628,0,9,41,0]}],"runner":true}
+< luau {"background":false,"context":"client","ok":true,"output":[],"path":"game.Players.Ann.PlayerScripts.__ReniumClientRunner_11","results":[{"seconds":0.000524500006577}],"runner":true}
+< performance-monitor {"pid":700}
+< luau {"context":"client","done":true,"elapsedSeconds":3.134,"name":"perf-scene","ok":true,"output":[],"path":"game.Players.Ann.PlayerScripts.__ReniumClientRunner_6","results":[],"state":[],"status":"ok","stopped":true}
+< luau {"background":false,"context":"client","ok":true,"output":[],"path":"game.Players.Ann.PlayerScripts.__ReniumClientRunner_12","results":[{"awakeParts":17,"characters":["Workspace.Ann: Freefall, 2 animations, 17 parts"],"humanoids":1,"models":["Workspace.Ann: 1 moving assemblies, 17 parts, 2 contacts"],"movingAssemblies":1,"restingAssemblies":0}],"runner":true}
+  {"drawing":{"looks":["1 smaller ones together: 0 draw calls, 0 triangles (2 things)"],"models":["6 smaller ones together: 0 draw calls, 0 triangles (12 things)"],"shadows":"counted for the kinds only: `--all` counts them for each thing","times":"left out: this computer has no graphics card, and how long the processor takes to draw says nothing about a player's computer","view":"9 draw calls, 41 triangles, 0 draw calls of shadows"},"physics":{"awakeParts":17,"characters":["Workspace.Ann: Freefall, 2 animations, 17 parts"],"humanoids":1,"models":["Workspace.Ann: 1 moving assemblies, 17 parts, 2 contacts"],"movingAssemblies":1,"restingAssemblies":0}}
+  drawing.kinds:
+  Lighting.ColorGrading: 0 draw calls, 0 triangles
+  Lighting.Bloom: 0 draw calls, 0 triangles
+  guis on the screen: 0 draw calls, 0 triangles (4 things)
+$ perf assets -p 1
+< performance-monitor {"animations":{"count":2,"largest":["0.2 MB http://www.roblox.com/asset/?id=507766388: Workspace.Ann.Humanoid.Animator","0.8 KB rbxassetid://114302219876492: Workspace.Ann.Humanoid.Animator"],"mb":0.2},"made":{"count":0,"largest":[],"mb":0},"meshes":{"count":16,"mb":0.7,"perhapsOneMesh":["2 IDs for size 0.721, 1.263, 0.854: rbxassetid://8650168545 of Workspace.Ann.LeftLowerLeg; rbxassetid://8650168540 of Workspace.Ann.RightLowerLeg","2 IDs for size 0.812, 1.161, 0.902: rbxassetid://8650168418 of Workspace.Ann.LeftLowerArm; rbxassetid://8650168400 of Workspace.Ann.RightLowerArm","2 IDs for size 0.781, 1.742, 0.854: rbxassetid://8650168539 of Workspace.Ann.LeftUpperLeg; rbxassetid://8650168571 of Workspace.Ann.RightUpperLeg","2 IDs for size 0.753, 0.891, 0.773: rbxassetid://8650168403 of Workspace.Ann.LeftHand; rbxassetid://8650168401 of Workspace.Ann.RightHand","2 IDs for size 0.721, 0.820, 1.243: rbxassetid://8650168537 of Workspace.Ann.LeftFoot; rbxassetid://8650168542 of Workspace.Ann.RightFoot"],"sameSize":5},"sounds":{"count":9,"largest":["1.7 MB rbxasset://sounds/action_falling.ogg: Workspace.Ann.HumanoidRootPart.FreeFalling","0.4 MB rbxasset://sounds/action_swim.mp3: Workspace.Ann.HumanoidRootPart.Swimming","0.2 MB rbxasset://sounds/action_footsteps_plastic.mp3: Workspace.Ann.HumanoidRootPart.Climbing","0.2 MB rbxasset://sounds/impact_water.mp3: Workspace.Ann.HumanoidRootPart.Splash","99.5 KB rbxassetid://10066921516: CoreGui.RobloxGui.ShutterSound","49.5 KB rbxasset://sounds/action_get_up.mp3: Workspace.Ann.HumanoidRootPart.GettingUp","29.2 KB rbxasset://sounds/action_jump.mp3: Workspace.Ann.HumanoidRootPart.Jumping","22.5 KB rbxasset://sounds/action_jump_land.mp3: Workspace.Ann.HumanoidRootPart.Landing","14.3 KB rbxasset://sounds/uuhhh.mp3: Workspace.Ann.HumanoidRootPart.Died and 1 more"],"mb":2.7},"textures":{"count":27,"largest":["5.3 MB rbxassetid://96037266319483: shown by nothing now, named by Workspace.Ann.Head","2.0 MB textures combined for characters: 1","1.7 MB rbxassetid://144076357: shown by nothing now, named by Workspace.Ann.Shirt","1.7 MB rbxassetid://144076759: shown by nothing now, named by Workspace.Ann.Pants","1.0 MB https://assetdelivery.roblox.com/v1/asset?hash=9648afba5d3d7f66550213469e074213: shown, named by no instance","0.7 MB rbxasset://textures/sky/sky512_bk.tex: shown, named by no instance","0.7 MB rbxasset://textures/sky/sky512_dn.tex: shown, named by no instance","0.7 MB rbxasset://textures/sky/sky512_lf.tex: shown, named by no instance","0.7 MB rbxasset://textures/sky/sky512_up.tex: shown, named by no instance","0.7 MB rbxasset://textures/sky/sky512_rt.tex: shown, named by no instance"],"mb":18.1,"shownByNothingMb":9.7}}
+  {"animations":{"count":2,"mb":0.2},"made":{"count":0,"largest":[],"mb":0},"meshes":{"count":16,"mb":0.7,"sameSize":5},"sounds":{"count":9,"mb":2.7},"textures":{"count":27,"mb":18.1,"shownByNothingMb":9.7}}
+  animations.largest:
+  0.2 MB http://www.roblox.com/asset/?id=507766388: Workspace.Ann.Humanoid.Animator
+  0.8 KB rbxassetid://114302219876492: Workspace.Ann.Humanoid.Animator
+  meshes.perhapsOneMesh:
+  2 IDs for size 0.721, 1.263, 0.854: rbxassetid://8650168545 of Workspace.Ann.LeftLowerLeg; rbxassetid://8650168540 of Workspace.Ann.RightLowerLeg
+  2 IDs for size 0.812, 1.161, 0.902: rbxassetid://8650168418 of Workspace.Ann.LeftLowerArm; rbxassetid://8650168400 of Workspace.Ann.RightLowerArm
+  2 IDs for size 0.781, 1.742, 0.854: rbxassetid://8650168539 of Workspace.Ann.LeftUpperLeg; rbxassetid://8650168571 of Workspace.Ann.RightUpperLeg
+  2 IDs for size 0.753, 0.891, 0.773: rbxassetid://8650168403 of Workspace.Ann.LeftHand; rbxassetid://8650168401 of Workspace.Ann.RightHand
+  2 IDs for size 0.721, 0.820, 1.243: rbxassetid://8650168537 of Workspace.Ann.LeftFoot; rbxassetid://8650168542 of Workspace.Ann.RightFoot
+  sounds.largest:
+  1.7 MB rbxasset://sounds/action_falling.ogg: Workspace.Ann.HumanoidRootPart.FreeFalling
+  0.4 MB rbxasset://sounds/action_swim.mp3: Workspace.Ann.HumanoidRootPart.Swimming
+  0.2 MB rbxasset://sounds/action_footsteps_plastic.mp3: Workspace.Ann.HumanoidRootPart.Climbing
+  0.2 MB rbxasset://sounds/impact_water.mp3: Workspace.Ann.HumanoidRootPart.Splash
+  99.5 KB rbxassetid://10066921516: CoreGui.RobloxGui.ShutterSound
+  49.5 KB rbxasset://sounds/action_get_up.mp3: Workspace.Ann.HumanoidRootPart.GettingUp
+  29.2 KB rbxasset://sounds/action_jump.mp3: Workspace.Ann.HumanoidRootPart.Jumping
+  22.5 KB rbxasset://sounds/action_jump_land.mp3: Workspace.Ann.HumanoidRootPart.Landing
+  14.3 KB rbxasset://sounds/uuhhh.mp3: Workspace.Ann.HumanoidRootPart.Died and 1 more
+  textures.largest:
+  5.3 MB rbxassetid://96037266319483: shown by nothing now, named by Workspace.Ann.Head
+  2.0 MB textures combined for characters: 1
+  1.7 MB rbxassetid://144076357: shown by nothing now, named by Workspace.Ann.Shirt
+  1.7 MB rbxassetid://144076759: shown by nothing now, named by Workspace.Ann.Pants
+  1.0 MB https://assetdelivery.roblox.com/v1/asset?hash=9648afba5d3d7f66550213469e074213: shown, named by no instance
+  0.7 MB rbxasset://textures/sky/sky512_bk.tex: shown, named by no instance
+  0.7 MB rbxasset://textures/sky/sky512_dn.tex: shown, named by no instance
+  0.7 MB rbxasset://textures/sky/sky512_lf.tex: shown, named by no instance
+  0.7 MB rbxasset://textures/sky/sky512_up.tex: shown, named by no instance
+  0.7 MB rbxasset://textures/sky/sky512_rt.tex: shown, named by no instance
+$ perf network -p 1
+< luau?{"player":"1"} {"background":false,"context":"client","held":"Studio has no window here and drew nothing meanwhile, so these frames do not count the drawing. Where there is a graphics card, `rbx perf -p 1 --seconds 5` does","ok":true,"output":[],"path":"game.Players.Ann.PlayerScripts.__ReniumClientRunner_16","results":[{"engine":{"dataToClient":{"kbPerSecond":0.41,"most":0.5},"dataToServer":{"kbPerSecond":0.48,"most":0.58}},"framesPerSecond":60,"remotes":{"kbPerSecond":0,"list":[],"perSecond":0}}],"runner":true}
+< luau?{"server":true} {"background":false,"context":"server","ok":true,"output":[],"path":"game.ServerScriptService.__ReniumServerRunner_12","results":[{"changes":{"kbPerSecond":0,"list":[],"perSecond":0},"engine":{"dataToClient":{"kbPerSecond":0.41,"most":0.49},"dataToServer":{"kbPerSecond":0.48,"most":0.56}},"framesPerSecond":60,"pingMs":{"Ann":109},"remotes":{"kbPerSecond":0,"list":[],"perSecond":0}}],"runner":true}
+  {"changes":{"kbPerSecond":0,"list":[],"perSecond":0},"engine":{"client":{"dataToClient":{"kbPerSecond":0.41,"most":0.5},"dataToServer":{"kbPerSecond":0.48,"most":0.58}},"server":{"dataToClient":{"kbPerSecond":0.41,"most":0.49},"dataToServer":{"kbPerSecond":0.48,"most":0.56}}},"framesPerSecond":60,"held":"Studio has no window here and drew nothing meanwhile, so these frames do not count the drawing. Where there is a graphics card, `rbx perf -p 1 --seconds 5` does","pingMs":{"Ann":109},"toClient":{"kbPerSecond":0,"list":[],"perSecond":0},"toServer":{"kbPerSecond":0,"list":[],"perSecond":0}}
+$ pf show
+< performance-profile {"backend":"unsupported","calibrated":false,"error":null,"limits":null,"memoryCapsCanCrashStudio":false,"phase":"off","selected":null,"studios":[]}
+  {"backend":"unsupported","calibrated":false,"memoryCapsCanCrashStudio":false,"phase":"off"}
+$ sc -p 1 -o ROOT/a.png
+< shot {"action":"shot","clickAs":"X,Y@1920","deviceSimulation":false,"height":1080,"looksWrong":["as told before: Shop.Buy"],"ok":true,"path":"ROOT/a.png","target":"play-client","width":1920,"window":"3D view of Studio PID 700, which has no window"}
+  {"clickAs":"X,Y@1920","looksWrong":["as told before: Shop.Buy"]}
+$ sc --client --size 512x512 --no-ui -o ROOT/b.png
+< shot {"action":"shot","deviceSimulation":false,"height":512,"ok":true,"path":"ROOT/b.png","target":"play-client","width":512,"window":"3D view of Studio PID 700, which has no window"}
+  {"height":512,"target":"play-client","width":512}
+$ play --probe
+< play-start {"action":"status","changedAt":1798843049281,"clients":[{"bridgeVersion":"0.8.2","launchNonce":"play-1","pid":700,"placeName":"Scenario.rbxl","playerName":"Ann","playerUserId":42,"role":"play-client","runtimeId":"id1"},{"bridgeVersion":"0.8.2","launchNonce":"play-1","pid":700,"placeName":"Scenario.rbxl","role":"play-server","runtimeId":"id2"}],"ended":null,"engineRunning":true,"engineStarted":true,"executing":true,"launchNonce":"play-1","mode":"play","ok":true,"outdated":false,"runState":"Enum.RunState.Stopped","running":true,"sessionDevice":{"action":"stop"},"starting":false,"studioTest":{"editModeActive":false}}
+  {"launchNonce":"play-1","outdated":false,"running":true,"saves":null}
+$ play --add-players 1
+< play-start ! This session is ordinary Play, which has one player: `rbx play -r -p 2` restarts it with 2
+2 {"error":"This session is ordinary Play, which has one player: `rbx play -r -p 2` restarts it with 2","ok":false}
+$ play -r --no-ready
+< play-stop {"action":"stop","device":"restored","ok":true,"sessionDevice":{"action":"stop"},"status":{"action":"status","changedAt":1798843049281,"endedLaunchNonce":"play-1","engineRunning":false,"engineStarted":true,"executing":false,"lastResult":true,"ok":true,"restoringDevice":true,"runState":"Enum.RunState.Stopped","running":false,"sessionDevice":{"action":"stop"},"starting":false,"studioTest":{"editModeActive":true}}}
+< live-status {"changeCount":0,"changeTrackerVersion":4,"changes":[],"conflictResolution":"","connectedInstances":0,"daemon":{"mode":"reconcile","paused":false,"pendingPaths":[],"pullChanges":true,"pulls":0,"pushes":0,"resolutionRequired":false,"running":true,"settled":true,"syncing":false,"terrainObservation":"waiting for Edit mode"},"dirtyServices":[],"editorActionCount":0,"editorActions":[],"fullSyncServices":[],"itemChangedAvailable":true,"liveSyncLock":{"held":true,"teamCreate":false},"nativeRelayContinued":false,"ok":true,"onlyCodeMode":false,"persistentTracking":true,"propertyChangeCount":0,"propertyChanges":[],"pushProofContinues":false,"referencePathsMayChange":false,"restoredPendingServices":[],"retainedPushProofLocal":false,"role":"edit","runtimeId":"id1","runtimeSettingChangeCount":0,"seq":18,"snapshotSeq":22,"syncbackProperties":true,"tagSignalsAvailable":false,"trackedServices":18,"tracking":true,"trackingStarted":false,"twoWaySyncEnabled":true}
+< play-start {"action":"start","clients":[{"bridgeVersion":"0.8.2","launchNonce":"play-1","pid":700,"placeName":"Scenario.rbxl","playerName":"Ann","playerUserId":42,"role":"play-client","runtimeId":"id2"},{"bridgeVersion":"0.8.2","launchNonce":"play-1","pid":700,"placeName":"Scenario.rbxl","role":"play-server","runtimeId":"id3"}],"device":{"alreadyStopped":true,"simulating":false},"editPid":700,"editRuntimeId":"id1","launchNonce":"play-1","mode":"play","network":{"Ann":"mid"},"ok":true,"restarted":false,"serverReady":true}
+< console {"clients":[{"count":0,"entries":[],"epoch":"id4","hasMore":false,"leftOut":null,"matched":0,"nextSeq":21338,"ok":true,"player":1,"scanned":3,"truncated":false}],"ok":true,"server":{"count":1,"entries":[{"message":"ServerScriptService.Talks:1: no coins","seq":21343,"time":47.24,"type":"MessageError","unix":1798843087}],"epoch":"id5","hasMore":false,"leftOut":null,"matched":1,"nextSeq":21343,"ok":true,"scanned":8,"truncated":false}}
+  {"clients":1,"device":{"alreadyStopped":true,"simulating":false},"network":{"Ann":"mid"},"ok":true,"restarted":true}
+  server console:
+  [error] ServerScriptService.Talks:1: no coins
+    -> src/ServerScriptService/Talks.server.luau:1 | print("server ready") warn("slow save") for i=1,3 do print("again") end task.spawn(function() error("no coins") end)
+  client 1 console: empty
+$ play -x --errors
+< console {"clients":[{"count":0,"entries":[],"epoch":"id1","hasMore":false,"leftOut":null,"matched":0,"nextSeq":21338,"ok":true,"player":1,"scanned":3,"truncated":false}],"earlier":["ServerScriptService.Talks:1: no coins"],"ok":true,"server":{"count":0,"entries":[],"epoch":"id2","hasMore":false,"leftOut":null,"matched":1,"nextSeq":21343,"ok":true,"scanned":8,"truncated":false}}
+< play-stop {"action":"stop","device":"restored","ok":true,"persistence":"unsaved","sessionDevice":{"action":"stop"},"status":{"action":"status","changedAt":1798843049281,"endedLaunchNonce":"play-1","engineRunning":false,"engineStarted":true,"executing":false,"lastResult":true,"ok":true,"restoringDevice":true,"runState":"Enum.RunState.Stopped","running":false,"sessionDevice":{"action":"stop"},"starting":false,"studioTest":{"editModeActive":true}}}
+  {"device":"restored","ok":true,"persistence":"unsaved","stopped":true}
+  server console: empty
+  client 1 console: empty
+$ play -x
+< console ! Play was stopped 0 s ago by `rbx play -x --errors`. `rbx play -s` starts one
+< play-stop {"action":"status","changedAt":1798843049281,"endedLaunchNonce":"play-1","engineRunning":false,"engineStarted":true,"executing":false,"lastResult":true,"ok":true,"persistence":"unsaved","restoringDevice":false,"runState":"Enum.RunState.Stopped","running":false,"starting":false,"studioTest":{"editModeActive":true}}
+  {"changedAt":1798843049281,"ok":true,"persistence":"unsaved","running":false}
+$ play --kill-orphans
+< studios {"action":"killOrphans","closed":[],"ok":true}
+  {"action":"killOrphans","closed":[],"ok":true}
+$ play -s --until 'shared.Nope' -t 15
+< play-start {"action":"start","clients":[{"bridgeVersion":"0.8.2","launchNonce":"play-1","pid":700,"placeName":"Scenario.rbxl","playerName":"Ann","playerUserId":42,"role":"play-client","runtimeId":"id1"},{"bridgeVersion":"0.8.2","launchNonce":"play-1","pid":700,"placeName":"Scenario.rbxl","role":"play-server","runtimeId":"id2"}],"editPid":700,"editRuntimeId":"id3","launchNonce":"play-1","mode":"play","ok":true,"playersReady":true,"readySeconds":0.8,"serverReady":true}
+< wait {"action":"wait","condition":"shared.Nope","elapsedSeconds":15.049265519,"error":"Timed out after 15s waiting for condition (last value: \"nil\"); read the state it depends on before waiting again, and raise -t only when the event is still on its way","ok":false,"timedOut":true,"value":"nil"}
+< ui {"count":1,"items":[{"c":"TextButton","h":60,"id":"1_471582","p":"Shop.Buy","t":"Buy","w":200,"x":140,"y":168}],"ok":true,"player":"Ann stands on Workspace.Props.Crate at 0,3.6,0","truncated":true}
+< console {"clients":[{"count":0,"entries":[],"epoch":"id4","hasMore":false,"leftOut":null,"matched":0,"nextSeq":21337,"ok":true,"player":1,"scanned":2,"truncated":false}],"ok":true,"server":{"count":1,"entries":[{"message":"ServerScriptService.Talks:1: no coins","seq":21342,"time":50.531,"type":"MessageError","unix":1798843091}],"epoch":"id5","hasMore":false,"leftOut":null,"matched":1,"nextSeq":21342,"ok":true,"scanned":7,"truncated":false}}
+  {"error":"--until: Timed out after 15s waiting for condition (last value: \"nil\"); read the state it depends on before waiting again, and raise -t only when the event is still on its way","ok":false,"ready":["Ann stands on Workspace.Props.Crate at 0,3.6,0"],"until":{"elapsedSeconds":15.0,"ok":false,"timedOut":true,"value":"nil"}}
+  server console:
+  [error] ServerScriptService.Talks:1: no coins
+    -> src/ServerScriptService/Talks.server.luau:1 | print("server ready") warn("slow save") for i=1,3 do print("again") end task.spawn(function() error("no coins") end)
+  client 1 console: empty
+$ play -s --setup 'shared.x = 1' --result 'return shared.x' --client-result 'return me.Name ~= nil' --console 5
+< play-start {"action":"start","clients":[{"bridgeVersion":"0.8.2","launchNonce":"play-1","pid":700,"placeName":"Scenario.rbxl","playerName":"Ann","playerUserId":42,"role":"play-client","runtimeId":"id1"},{"bridgeVersion":"0.8.2","launchNonce":"play-1","pid":700,"placeName":"Scenario.rbxl","role":"play-server","runtimeId":"id2"}],"editPid":700,"editRuntimeId":"id3","launchNonce":"play-1","mode":"play","ok":true,"playersReady":true,"readySeconds":0.68,"serverReady":true}
+< luau {"context":"server","ok":true,"output":[],"path":"game.ServerScriptService.__ReniumServerRunner_1","results":[],"runner":true}
+< luau {"background":false,"context":"server","ok":true,"output":[],"path":"game.ServerScriptService.__ReniumServerRunner_2","results":[1],"runner":true}
+< ui {"ok":true,"values":[]}
+< luau {"background":false,"context":"client","ok":true,"output":[],"path":"game.Players.Ann.PlayerScripts.__ReniumClientRunner_1","results":[true],"runner":true}
+< console {"count":3,"entries":[{"message":"slow save","seq":21338,"time":68.61,"type":"MessageWarning","unix":1798843109},{"message":"again","repeat":3,"seq":21341,"time":68.61,"type":"MessageOutput","unix":1798843109},{"message":"ServerScriptService.Talks:1: no coins","seq":21342,"time":68.61,"type":"MessageError","unix":1798843109}],"epoch":"id4","folded":2,"hasMore":false,"nextSeq":21342,"ok":true,"truncated":true}
+< console {"count":2,"entries":[{"message":"client","seq":21336,"time":69.747,"type":"MessageOutput","unix":1798843110},{"message":"client ready","seq":21337,"time":69.966,"type":"MessageOutput","unix":1798843110}],"epoch":"id5","hasMore":false,"nextSeq":21337,"ok":true,"truncated":false}
+< ui {"count":1,"items":[{"c":"TextButton","h":60,"id":"1_671833","p":"Shop.Buy","t":"Buy","w":200,"x":140,"y":168}],"ok":true,"player":"Ann stands on Workspace.Props.Crate at 0.3,3.6,0","truncated":true}
+  {"clientResult":true,"fixture":{"setup":null},"fixtureStarted":true,"ok":true,"ready":["Ann stands on Workspace.Props.Crate at 0.3,3.6,0"],"result":1}
+  server console:
+  [warn] slow save
+  [print] again (x3)
+  [error] ServerScriptService.Talks:1: no coins
+  client console:
+  [print] client
+  [print] client ready
+$ play -s --mode run
+< play-start {"action":"start","clients":[{"bridgeVersion":"0.8.2","launchNonce":"play-1","pid":700,"placeName":"Scenario.rbxl","role":"play-server","runtimeId":"id1"}],"editPid":700,"editRuntimeId":"id2","launchNonce":"play-1","mode":"run","ok":true,"serverReady":true}
+< console {"clients":[],"ok":true,"server":{"count":1,"entries":[{"message":"ServerScriptService.Talks:1: no coins","seq":21341,"time":71.819,"type":"MessageError","unix":1798843112}],"epoch":"id3","hasMore":false,"leftOut":null,"matched":1,"nextSeq":21342,"ok":true,"scanned":7,"truncated":false}}
+  {"clients":0,"mode":"run","ok":true}
+  server console:
+  [error] ServerScriptService.Talks:1: no coins
+    -> src/ServerScriptService/Talks.server.luau:1 | print("server ready") warn("slow save") for i=1,3 do print("again") end task.spawn(function() error("no coins") end)
+$ test --until 'workspace:GetAttribute("Ready")' --server 'return 1' --client 'return 2'
+< play-start {"action":"start","clients":[{"bridgeVersion":"0.8.2","launchNonce":"play-1","pid":700,"placeName":"Scenario.rbxl","playerName":"Ann","playerUserId":42,"role":"play-client","runtimeId":"id1"},{"bridgeVersion":"0.8.2","launchNonce":"play-1","pid":700,"placeName":"Scenario.rbxl","role":"play-server","runtimeId":"id2"}],"editPid":700,"editRuntimeId":"id3","launchNonce":"play-1","mode":"play","ok":true,"playersReady":true,"readySeconds":0.564,"serverReady":true}
+< wait {"action":"wait","condition":"workspace:GetAttribute(\"Ready\")","elapsedSeconds":0.018205617,"ok":true,"result":1,"value":"true"}
+< ui {"ok":true,"values":[]}
+< luau {"background":false,"context":"client","ok":true,"output":[],"path":"game.Players.Ann.PlayerScripts.__ReniumClientRunner_1","results":[2],"runner":true}
+< console {"clients":[{"count":0,"entries":[],"epoch":"id4","hasMore":false,"leftOut":null,"matched":0,"nextSeq":21337,"ok":true,"player":1,"scanned":2,"truncated":false}],"ok":true,"server":{"count":1,"entries":[{"message":"ServerScriptService.Talks:1: no coins","seq":21342,"time":73.601,"type":"MessageError","unix":1798843114}],"epoch":"id5","hasMore":false,"leftOut":null,"matched":1,"nextSeq":21342,"ok":true,"scanned":7,"truncated":false}}
+< play-stop {"action":"stop","ok":true,"persistence":"unsaved","status":{"action":"status","changedAt":1798843049281,"endedLaunchNonce":"play-1","engineRunning":false,"engineStarted":true,"executing":false,"lastResult":true,"ok":true,"restoringDevice":false,"runState":"Enum.RunState.Stopped","running":false,"starting":false,"studioTest":{"editModeActive":true}}}
+  {"clientResult":2,"clients":1,"ok":true,"result":1,"stopped":true,"until":"true","untilSeconds":0.0}
+  server console:
+  [error] ServerScriptService.Talks:1: no coins
+    -> src/ServerScriptService/Talks.server.luau:1 | print("server ready") warn("slow save") for i=1,3 do print("again") end task.spawn(function() error("no coins") end)
+  client 1 console: empty
+$ test --server 'error("the test fails")'
+< play-start {"action":"start","clients":[{"bridgeVersion":"0.8.2","launchNonce":"play-1","pid":700,"placeName":"Scenario.rbxl","playerName":"Ann","playerUserId":42,"role":"play-client","runtimeId":"id1"},{"bridgeVersion":"0.8.2","launchNonce":"play-1","pid":700,"placeName":"Scenario.rbxl","role":"play-server","runtimeId":"id2"}],"editPid":700,"editRuntimeId":"id3","launchNonce":"play-1","mode":"play","ok":true,"playersReady":true,"readySeconds":0.719,"serverReady":true}
+< luau ! [play server] line 1: the test fails
+< console {"clients":[{"count":0,"entries":[],"epoch":"id4","hasMore":false,"leftOut":null,"matched":0,"nextSeq":21337,"ok":true,"player":1,"scanned":2,"truncated":false}],"ok":true,"server":{"count":1,"entries":[{"message":"ServerScriptService.Talks:1: no coins","seq":21341,"time":76.719,"type":"MessageError","unix":1798843117}],"epoch":"id5","hasMore":false,"leftOut":null,"matched":1,"nextSeq":21342,"ok":true,"scanned":7,"truncated":false}}
+< play-stop {"action":"stop","ok":true,"persistence":"unsaved","status":{"action":"status","changedAt":1798843049281,"endedLaunchNonce":"play-1","engineRunning":false,"engineStarted":true,"executing":false,"lastResult":true,"ok":true,"restoringDevice":false,"runState":"Enum.RunState.Stopped","running":false,"starting":false,"studioTest":{"editModeActive":true}}}
+  {"clients":1,"error":"--server: [play server] line 1: the test fails\nHint: correct the chunk and run this again; with --keep-open the session stays for `rbx l`","ok":false,"stopped":true}
+  server console:
+  [error] ServerScriptService.Talks:1: no coins
+    -> src/ServerScriptService/Talks.server.luau:1 | print("server ready") warn("slow save") for i=1,3 do print("again") end task.spawn(function() error("no coins") end)
+  client 1 console: empty
+$ st --stop
+< live-stop {"changeCount":1,"conflictResolution":"","daemon":{"mode":"reconcile","paused":false,"pendingCount":0,"pullChanges":true,"pulls":1,"pushes":0,"resolutionRequired":false,"running":false,"syncing":false,"terrainObservation":"unavailable, Studio Terrain edits will not sync live; retrying automatically: Renium request was cancelled because its client disconnected"},"dirtyServices":["Workspace"],"fullSyncServices":["Workspace"],"ok":true,"onlyCodeMode":false,"pendingChanges":1,"role":"edit","runtimeId":"id1","seq":38,"snapshotSeq":36,"trackedServices":0,"tracking":false,"twoWaySyncEnabled":true}
+  {"changeCount":1,"daemon":{"mode":"reconcile","pendingCount":0,"pulls":1,"running":false,"terrainObservation":"unavailable, Studio Terrain edits will not sync live; retrying automatically: Renium request was cancelled because its client disconnected"},"dirtyServices":["Workspace"],"fullSyncServices":["Workspace"],"ok":true,"pendingChanges":1,"trackedServices":0,"tracking":false}
+$ ps --yes
+< push {"ok":true,"unchanged":true}
+  {"ok":true,"unchanged":true}
+$ save
+< studio-save {"file":"ROOT/Scenario.rbxl","ok":true,"persistence":"saved"}
+  {"file":"Scenario.rbxl","ok":true,"persistence":"saved"}
+$ sx --terminate
+< studio-close {"closed":true,"pid":700,"reopenTarget":{"file":"ROOT/Scenario.rbxl"}}
+  {"closed":true,"pid":700,"reopenTarget":{"file":"Scenario.rbxl"}}
+$ cs
+< studios {"clients":[],"selected":null,"studios":[]}
+  {"clients":[]}
+$ status
+< studio-status {"availableDataModels":[],"clients":[],"diagnosis":{"closed":"Scenario.rbxl","elsewhere":[1469802,1473460],"heldByPrompt":[],"lastProgress":null,"openFailures":[],"openHere":false,"openPlaces":[],"panelBlock":null,"permissionPrompts":[],"plugin":null,"signedOut":[],"starting":[],"startupHangs":[],"studioProcesses":[{"pid":1469802,"startedUnix":1798843073,"title":"/srv/a/live10old/live10old-9/P.rbxl"},{"pid":1473460,"startedUnix":1798843087,"title":"/srv/a/live10/live10-9/P.rbxl"}],"suspended":[],"testsLeft":[],"unconnectedHere":[],"undecided":false,"verdict":"Scenario.rbxl is not open in Studio; `rbx ro` opens it.","withoutPlugin":[]},"playState":"unknown","selected":null,"studios":[]}
+  {"diagnosis":{"verdict":"Scenario.rbxl is not open in Studio; `rbx ro` opens it."},"playState":"unknown"}
+$ lon --resolve 0a1b2c3d=studio
+< live-start?{"resolveConflicts":["0a1b2c3d=studio"]} {"ok":false,"error":"1 conflict has no decision","pendingChanges":0,"daemon":{"running":true,"resolutionRequired":true,"conflicts":["1b2c3d4e Workspace.Door Size: files 4,8,1, Studio 4,9,1"],"moreConflicts":12}}
+  {"conflicts":["1b2c3d4e Workspace.Door Size: files 4,8,1, Studio 4,9,1"],"error":"1 conflict has no decision","moreConflicts":12,"next":"Decide each conflict from its values: `rbx lon --resolve ID=studio|editor` (once per conflict; files = editor), or `rbx lon --prefer studio|editor` for all of them. A run that leaves any conflict open applies nothing and keeps no decision, so repeat earlier --resolve values with new ones. Ask the user only where both sides hold work you cannot account for. `rbx lof`, then a scoped push (-p/-f with -u), leaves the rest of Studio untouched. 12 more conflicts are not shown; `rbx lst --details` lists all.","ok":false}
+$ lon --prefer studio
+< live-start?{"resolveConflictPreference":"studio"} {"ok":false,"error":"Studio is in Play","daemon":{"running":true,"resolutionRequired":true}}
+2 {"error":"Studio is in Play","ok":false}
+$ lon
+< live-start {"ok":false,"daemon":{"running":true,"resolutionRequired":true}}
+2 {"error":"Studio and project files changed the same content\nResolve with one:\nrbx lon --prefer studio\nrbx lon --prefer editor\nrbx lof, then push only the paths you need (-p/-f with -u)","ok":false}
+$ lst
+< live-status {"ok":false,"error":"Studio and project files differ","daemon":{"running":true}}
+2 {"error":"Studio and project files differ; `rbx lst --details` lists the paths as push:/pull:","ok":false}
+$ lst
+< live-status {"ok":false,"error":"Studio and project files differ","daemon":{"running":true,"differences":["push: src/A.luau","pull: src/B.luau","counted whole"]}}
+2 {"error":"Studio and project files differ (2 paths; `rbx lst --details` lists them as push:/pull:)","ok":false}
+$ lst --details
+< live-status?{"compact":false} {"ok":false,"error":"Studio and project files differ","daemon":{"running":true,"differences":["push: src/A.luau","pull: src/B.luau","counted whole"]}}
+2 {"error":"Studio and project files differ\npush: src/A.luau\npull: src/B.luau\nStudio differs on 1 pull: path(s), the files on 1 push: path(s); `rbx lon --prefer studio` keeps Studio's version, `rbx lon --prefer editor` keeps the files","ok":false}
+$ play --kill-orphans
+< studios?{"killOrphans":true} {"action":"killOrphans","closed":[],"ok":true}
+  {"action":"killOrphans","closed":[],"ok":true}
+$ play --kill-orphans
+< studios {"action":"killOrphans","closed":[701],"failed":[702],"ok":false}
+  {"action":"killOrphans","closed":[701],"failed":[702],"ok":false}
+2 {"error":"1 orphaned Studio test process(es) could not be closed","ok":false}

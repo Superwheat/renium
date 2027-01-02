@@ -36,8 +36,8 @@ Without a window:
 - Nobody hears it, and recordings have its sound all the same. `achievedFps` tells how many frames a second the computer drew for them: without a graphics card that can be fewer than 15.
 - After 30 minutes without a command it closes. Changes that were not saved come back with the next `so --headless`; of a published place it names the copy they are in.
 - It keeps no undo history, so `ChangeHistoryService:Undo()` takes nothing back. `rbx rev` takes back pushes as always, and `rbx ps -s SERVICE --replace-studio` puts a service in Studio back to what the files have.
-- Commands of Studio's window (its menus, layout, publishing with Studio's login) say that there is none.
-- `rbx cfg set studioHeadlessTurns true` opens the further Studios of [`rbx turn --copy`](links.md) without a window, so more of them fit. `rbx perf` measures no frames there: `rbx turn NAME 5 WHY --copy --window` waits for one with a window.
+- Commands of Studio's window (its menus, layout, its own MCP server, publishing with Studio's login) say that there is none.
+- The further Studios of [`rbx turn --copy`](links.md) open without a window where the project's has none. `rbx cfg set studioHeadlessTurns true` opens them so beside a Studio with a window too, and more of them fit. `rbx perf` measures no frames there: `rbx turn NAME 5 WHY --copy --window` waits for one with a window.
 - It installs without administrator rights, and `rbx` finds it there, beside `rbx`, in `renium-engine` or on the PATH; `rbx cfg set studioHeadlessProgram PATH` names another place.
 - The user signs in once with `rodium --sign-in` in a terminal, best through the browser: a code can sign the account out on other computers. On Windows and Linux a sign-in of Renium Studio serves as well.
 - Its first start fetches Roblox Studio where no installed one fits, which takes a few minutes.

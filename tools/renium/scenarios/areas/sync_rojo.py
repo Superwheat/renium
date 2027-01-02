@@ -278,7 +278,7 @@ def mapped_folder_lost_in_studio(ctx: Context, project: Project):
 
 
 def clamped_value_stays_in_the_file(ctx: Context, project: Project):
-    """SYNC-506: a value Studio clamps stays as the files have it, through a second push, a pull and Live Sync, and each push that sends it names it, also for an instance that is new."""
+    """SYNC-506: a value Studio clamps stays as the files have it, through a second push, a pull and Live Sync, and each push that sends it names it, also for an instance that is new. What has one goes where the files remove or rename it."""
     sized = lambda size: lambda tree: tree["Workspace"]["RojoPad"]["$properties"].update(Size=[size, 1, 6])
 
     def pushed(what: str, name: str):
@@ -290,8 +290,9 @@ def clamped_value_stays_in_the_file(ctx: Context, project: Project):
     pushed("the push of the new part", "RojoPad")
     pushed("a second push", "RojoPad")
     project.in_studio("the clamped size", f"{PAD}.Size.X", 2048)
-    wide = '{"ClassName": "Folder", "Children": [%s]}\n' % ", ".join(
-        f'{{"Name": "P{n}", "ClassName": "Part", "Properties": {{"Size": [{size}, 1, 1]}}}}' for n, size in enumerate([4, 5, 7000, 6]))
+    parts = lambda sizes: '{"ClassName": "Folder", "Children": [%s]}\n' % ", ".join(
+        f'{{"Name": "{name}", "ClassName": "Part", "Properties": {{"Size": [{size}, 1, 1]}}}}' for name, size in sizes.items())
+    wide = parts({"P0": 4, "P1": 5, "P2": 7000, "P3": 6})
     project.write("src/kit/Wide.model.json", wide)
     pushed("the push of a model file with one such part", "Wide.P2")
     project.tree(sized(5001))
@@ -303,6 +304,14 @@ def clamped_value_stays_in_the_file(ctx: Context, project: Project):
     project.in_studio("an edit under Live Sync", f"{KIT}.Tool.Source", "return 'beside it'\n")
     project.settled()
     ctx.expect(project.read("default.project.json") == wrote and project.read("src/kit/Wide.model.json") == wide, "the files keep their values")
+    names = f"(function() local names = {{}} for _, part in {KIT}.Wide:GetChildren() do table.insert(names, part.Name) end table.sort(names) return table.concat(names, ' ') end)()"
+    project.write("src/kit/Wide.model.json", parts({"P0": 4, "P1": 5, "Q2": 7000, "P3": 6}))
+    project.in_studio("the renamed part under Live Sync", names, "P0 P1 P3 Q2")
+    project.settled()
+    project.rbx("lof", timeout=120)
+    project.write("src/kit/Wide.model.json", parts({"P0": 4, "P1": 5, "P3": 6}))
+    project.rbx("ps", "--yes", timeout=120)
+    project.in_studio("the parts without the removed one", names, "P0 P1 P3")
 
 
 def _keep_steps(ctx: Context):
@@ -588,6 +597,10 @@ def _held_by_the_daemon(ctx: Context) -> float:
     if os.name == "nt":
         row = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW).stdout
         return int(re.sub(r"\D", "", row.rsplit('","', 1)[-1])) / 1024
+    if sys.platform == "darwin":
+        # ps counts freed memory there until another program takes it.
+        told = subprocess.run(["footprint", "-f", "bytes", "-p", str(pid)], capture_output=True, text=True, timeout=30).stdout
+        return int(re.search(r"Footprint: (\d+) B", told)[1]) / (1 << 20)
     return int(subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True, timeout=30).stdout) / 1024
 
 
@@ -650,7 +663,14 @@ def small_edits_in_a_big_place_stay_quick(ctx: Context, project: Project):
 
 def _until(ctx: Context, what: str, holds, seconds: float = 60, pause: float = 0.1):
     deadline = time.monotonic() + seconds
-    while not holds():
+
+    def found() -> bool:
+        try:
+            return holds()
+        except PermissionError:  # Windows, at the moment in which the file is replaced
+            return False
+
+    while not found():
         if time.monotonic() > deadline:
             raise AssertionError(f"{what}: {ctx.rbx('lst', ok=None, timeout=60).stdout[:600]}")
         time.sleep(pause)

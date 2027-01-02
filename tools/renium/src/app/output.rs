@@ -638,7 +638,7 @@ fn a_member_that_cannot_be_read_says_what_to_write_instead() {
     let bounds =
         failure("Runner:3: GetBoundingBox is not a valid member of Folder \"Workspace.Lobby\"");
     let code = bounds.split('`').nth(1).unwrap();
-    mlua::Compiler::new().compile(code).unwrap();
+    mlua::chunk::Compiler::new().compile(code).unwrap();
     assert!(code.contains("FOLDER:GetDescendants()"), "{bounds}");
     let reserved = failure("cannot read 'Technology' (lacking capability RobloxScript)");
     assert!(reserved.contains("rbx access read"), "{reserved}");
@@ -1371,6 +1371,62 @@ pub(crate) fn automation_token(prefix: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_chunk_is_told_what_its_error_leaves_out() {
+        let failed = |context: &str| json!({ "context": context, "error": "a:1: attempt to index nil with 'Gold'" });
+        let clones = "return require(workspace.Shop:Clone())";
+        for (code, context, hint) in [
+            (clones, "edit", Some(CLONED_MODULE_HINT)),
+            (clones, "server", None),
+            ("return require(workspace.Shop)", "edit", None),
+        ] {
+            assert_eq!(luau_code_hint(code, &failed(context)), hint, "{code}");
+        }
+        let failure = |message: &str| LuauRunFailure {
+            message: message.to_string(),
+            console_errors: Vec::new(),
+        };
+        let late = format!("a:1: part.Touched:Wait()\nHint: {RUNNER_TIMEOUT_HINT}");
+        let told = failure(&late).with_event_wait_hint();
+        let told = told.with_hint(Some("no second")).in_context("server");
+        let waits = format!("[server] a:1: part.Touched:Wait()\nHint: {EVENT_WAIT_HINT}");
+        assert_eq!(told.to_string(), waits);
+        let slow = format!("a:1: task.wait(99)\nHint: {RUNNER_TIMEOUT_HINT}");
+        assert_eq!(failure(&slow).with_event_wait_hint().to_string(), slow);
+        let told = failure("broken").with_hint(None).with_hint(Some("do this"));
+        assert_eq!(told.to_string(), "broken\nHint: do this");
+    }
+
+    #[test]
+    fn named_fields_are_kept_in_each_record_with_its_error() {
+        let fields = ["name".to_string()];
+        let answer = json!({
+            "count": 2,
+            "rows": [{ "name": "A", "size": 1 }, { "size": 2, "error": "gone" }],
+        });
+        let kept = json!({ "rows": [{ "name": "A" }, { "error": "gone" }] });
+        assert_eq!(project_fields(&answer, &fields), kept);
+    }
+
+    #[test]
+    fn the_log_of_stalls_starts_anew_when_it_is_full() {
+        let path = crate::tests::support::temp_dir("watchdog").join("logs/stalls.jsonl");
+        append_watchdog_jsonl(&path, &json!({ "incident": 1 }));
+        append_watchdog_jsonl(&path, &json!({ "incident": 2 }));
+        let first = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(first, "{\"incident\":1}\n{\"incident\":2}\n");
+        let full = vec![b' '; WATCHDOG_LOG_LIMIT as usize + 1];
+        std::fs::write(&path, &full).unwrap();
+        append_watchdog_jsonl(&path, &json!({ "incident": 3 }));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{\"incident\":3}\n"
+        );
+        assert_eq!(std::fs::read(path.with_extension("jsonl.1")).unwrap(), full);
+    }
+
     #[test]
     fn a_store_edit_names_a_folder_that_changed_whole_once() {
         let root = crate::tests::support::temp_dir("folded-paths");
@@ -1419,8 +1475,6 @@ mod tests {
             );
         }
     }
-
-    use super::*;
 
     #[test]
     fn a_stall_names_what_was_open_and_not_a_culprit() {

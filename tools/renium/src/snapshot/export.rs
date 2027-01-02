@@ -43,7 +43,6 @@ use crate::project::structural::{
     MovedReference, NamedById, is_to_moved, moved_references_between_documents,
     rewrite_moved_references, store_paths,
 };
-use crate::roblox::schema::{configure_bridge_property_candidates, load_rbx_dom_property_schema};
 use crate::settings::bytecode::blocks::same_structure_frame;
 use crate::settings::bytecode::captured::{UNIQUE_ID, keep_unique_ids};
 use crate::settings::bytecode::property_edit::root_values;
@@ -5443,13 +5442,7 @@ pub(crate) fn capture_exported_services<T: Send>(
 ) -> Result<Vec<T>> {
     let prelude = export_snapshots_prelude(args)?;
     validate_bridge_info(bridge_info)?;
-    prepare_export_bridge(
-        args,
-        bridge,
-        bridge_info,
-        &prelude.project_root,
-        prelude.total_started,
-    )?;
+    prepare_export_bridge(args, bridge, bridge_info, prelude.total_started)?;
     let outputs = Mutex::new(Vec::with_capacity(prelude.services.len()));
     // Consume each exported service immediately. Waiting for the last export
     // before projecting the first would serialize two otherwise parallel stages.
@@ -5507,7 +5500,6 @@ fn prepare_export_bridge(
     args: &PullArgs,
     bridge: &BridgeServer,
     bridge_info: &BridgeInfoPayload,
-    project_root: &Path,
     total_started: Instant,
 ) -> Result<ExportBridgeSetup> {
     let export_all_properties = args.export_all_properties;
@@ -5524,12 +5516,6 @@ fn prepare_export_bridge(
         bridge.cache_export_options_for_target(BridgeTarget::Edit, export_all_properties);
     }
     let bridge_info_done_ms = elapsed_ms(total_started);
-    let property_schema_by_class = load_rbx_dom_property_schema(project_root)?.unwrap_or_default();
-    if !property_schema_by_class.is_empty() {
-        println!("[renium] configuring plugin property candidates from rbx-dom schema");
-        configure_bridge_property_candidates(bridge, &property_schema_by_class)
-            .context("Failed to configure plugin property candidates")?;
-    }
     let property_schema_ready_ms = elapsed_ms(total_started);
     let bridge_info_to_property_schema_ready_ms =
         (property_schema_ready_ms - bridge_info_done_ms).max(0.0);
@@ -5793,7 +5779,7 @@ fn export_snapshots_core(
     let ExportBridgeSetup {
         property_schema_ready_ms,
         bridge_info_to_property_schema_ready_ms,
-    } = prepare_export_bridge(args, bridge, bridge_info, &project_root, total_started)?;
+    } = prepare_export_bridge(args, bridge, bridge_info, total_started)?;
     let ExportExecutionSetup {
         mut project_stage,
         sourcemap_writer,
@@ -6078,13 +6064,8 @@ pub(crate) fn exported_parts_to_service_state(
     }
     let native_properties_by_instance = parts.native_properties_by_instance;
     let class_defaults_by_class = normalize_class_defaults(parts.class_defaults);
-    let mut state = build_service_state_from_instances(
-        service,
-        None,
-        parts.instances,
-        class_defaults_by_class,
-        true,
-    )?;
+    let mut state =
+        build_service_state_from_instances(service, parts.instances, class_defaults_by_class)?;
     if let Some(native_properties) = native_properties_by_instance {
         if native_properties.len() != state.instances.len() {
             bail!(
@@ -6951,7 +6932,6 @@ mod publication_tests {
         let context = crate::editor::paths::editor_run_context_value;
         let state = build_service_state_from_instances(
             service,
-            None,
             vec![
                 row(1, service, service, json!({})),
                 row(2, "Shared", "Folder", json!({})),
@@ -6969,7 +6949,6 @@ mod publication_tests {
                 ),
             ],
             HashMap::new(),
-            true,
         )?;
         import_service_state_with_sourcemap_virtual(
             state,
@@ -7069,7 +7048,6 @@ mod publication_tests {
                 let texts = if first { [own, file] } else { [file, own] };
                 let state = build_service_state_from_instances(
                     service,
-                    None,
                     vec![
                         row(1, service, service, ""),
                         row(2, "Shared", "Folder", ""),
@@ -7077,7 +7055,6 @@ mod publication_tests {
                         row(4, "Lib", "ModuleScript", texts[1]),
                     ],
                     HashMap::new(),
-                    true,
                 )?;
                 let copy = twice.then(|| {
                     let (root, source) = (&stage.import_project_root, &stage.import_src_dir);
@@ -7807,7 +7784,6 @@ mod publication_tests {
             };
             build_service_state_from_instances(
                 "ReplicatedStorage",
-                None,
                 vec![
                     SnapshotInstance {
                         name: "ReplicatedStorage".into(),
@@ -7820,7 +7796,6 @@ mod publication_tests {
                     module(4, "Added", "return 'added'\n"),
                 ],
                 HashMap::new(),
-                true,
             )
             .unwrap()
         };
@@ -8000,7 +7975,6 @@ mod publication_tests {
         let stage_src = stage.import_project_root.join(&stage.import_src_dir);
         let state = build_service_state_from_instances(
             "ReplicatedStorage",
-            None,
             vec![
                 SnapshotInstance {
                     name: "ReplicatedStorage".into(),
@@ -8021,7 +7995,6 @@ mod publication_tests {
                 },
             ],
             HashMap::new(),
-            true,
         )
         .unwrap();
         let store_gate = Mutex::new(());
@@ -8058,7 +8031,6 @@ mod publication_tests {
         let stage_src = stage.import_project_root.join(&stage.import_src_dir);
         let state = build_service_state_from_instances(
             "ReplicatedStorage",
-            None,
             vec![
                 SnapshotInstance {
                     name: "ReplicatedStorage".into(),
@@ -8079,7 +8051,6 @@ mod publication_tests {
                 },
             ],
             HashMap::new(),
-            true,
         )
         .unwrap();
         let store_gate = Mutex::new(());
