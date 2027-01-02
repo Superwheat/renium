@@ -817,246 +817,42 @@ pub(crate) fn resolve_direct_import_workers() -> usize {
 
 pub(crate) fn build_service_state_from_instances(
     service: &str,
-    root_path_from_manifest: Option<&str>,
-    mut instances: Vec<SnapshotInstance>,
+    instances: Vec<SnapshotInstance>,
     class_defaults_by_class: HashMap<String, Map<String, Value>>,
-    properties_default_elided: bool,
 ) -> Result<ServiceState> {
-    let instance_count = instances.len();
-    let can_use_dense_index_topology = properties_default_elided
-        && instances.iter().enumerate().all(|(index, instance)| {
-            instance.instance_index == Some(index + 1)
-                && instance
-                    .parent_index
-                    .is_none_or(|parent_index| parent_index > 0 && parent_index <= instances.len())
-        });
-    if can_use_dense_index_topology {
-        let service_root_index = instances
-            .iter()
-            .position(|instance| instance.instance_index == Some(1))
-            .with_context(|| format!("Snapshot missing root service instance: {service}"))?;
-        let children_by_index = build_children_by_index_from_dense_parent_indices(&instances);
-        let source_in_subtree = compute_source_in_subtree(&instances, &children_by_index);
-        return Ok(ServiceState {
-            instances,
-            native_properties_by_instance: None,
-            children_by_index,
-            source_in_subtree,
-            service_root_index,
-            class_defaults_by_class,
-            properties_default_elided,
-            dense_index_topology: true,
-        });
+    if instances.is_empty() {
+        bail!("Snapshot missing root service instance: {service}");
     }
-    let mut children_by_parent_index: HashMap<usize, Vec<usize>> =
-        HashMap::with_capacity(instance_count);
-    let mut children_by_parent_instance_id: HashMap<String, Vec<usize>> =
-        HashMap::with_capacity(instance_count);
-    let mut children_by_parent_debug: HashMap<String, Vec<usize>> =
-        HashMap::with_capacity(instance_count);
-    let mut index_by_instance_index: HashMap<usize, usize> = HashMap::with_capacity(instance_count);
-    let mut index_by_instance_id: HashMap<String, usize> = HashMap::with_capacity(instance_count);
-
-    for (index, instance) in instances.iter().enumerate() {
-        if let Some(instance_index) = instance.instance_index.filter(|value| *value > 0) {
-            index_by_instance_index
-                .entry(instance_index)
-                .or_insert(index);
-        }
-
-        if let Some(instance_id) = instance.instance_id.as_deref().filter(|s| !s.is_empty()) {
-            index_by_instance_id
-                .entry(instance_id.to_string())
-                .or_insert(index);
-        }
-
-        if let Some(parent_index) = instance.parent_index.filter(|value| *value > 0) {
-            children_by_parent_index
-                .entry(parent_index)
-                .or_default()
-                .push(index);
-        }
-
-        if let Some(parent_instance_id) = instance
-            .parent_instance_id
-            .as_deref()
-            .filter(|s| !s.is_empty())
-        {
-            children_by_parent_instance_id
-                .entry(parent_instance_id.to_string())
-                .or_default()
-                .push(index);
-        }
-
-        if let Some(parent_debug_id) = instance
-            .parent_debug_id
-            .as_deref()
-            .filter(|s| !s.is_empty())
-        {
-            children_by_parent_debug
-                .entry(parent_debug_id.to_string())
-                .or_default()
-                .push(index);
-        }
+    let count = instances.len();
+    let numbered = instances.iter().enumerate().all(|(index, instance)| {
+        instance.instance_index == Some(index + 1)
+            && (instance.parent_index).is_none_or(|parent| (1..=count).contains(&parent))
+    });
+    if !numbered {
+        bail!("The instances of {service} are not numbered in their order");
     }
-
-    let service_root_index = find_service_root_index(
-        service,
-        root_path_from_manifest,
-        &instances,
-        &index_by_instance_index,
-        &index_by_instance_id,
-    )
-    .with_context(|| {
-        format!(
-            "Snapshot missing root service instance: {service} (manifest root: {})",
-            root_path_from_manifest.unwrap_or("n/a")
-        )
-    })?;
-
-    let can_use_index_topology = properties_default_elided && !children_by_parent_index.is_empty();
-    let needs_path_rebuild = !can_use_index_topology
-        && instances
-            .iter()
-            .any(|instance| instance.path.is_empty() || instance.path_segments.is_empty());
-    if needs_path_rebuild
-        && (!children_by_parent_index.is_empty() || !children_by_parent_instance_id.is_empty())
-    {
-        rebuild_instance_paths_from_ids(
-            service,
-            service_root_index,
-            &children_by_parent_index,
-            &children_by_parent_instance_id,
-            &mut instances,
-        );
-    }
-
-    let mut children_by_parent_path: HashMap<String, Vec<usize>> = HashMap::new();
-
-    if !can_use_index_topology {
-        for (index, instance) in instances.iter().enumerate() {
-            let parent_path = instance
-                .parent_path
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .map(std::string::ToString::to_string)
-                .or_else(|| derive_parent_path(&instance.path));
-
-            if let Some(parent_path) = parent_path {
-                children_by_parent_path
-                    .entry(parent_path)
-                    .or_default()
-                    .push(index);
-            }
-        }
-    }
-
-    let children_by_index = build_children_by_index(
-        &instances,
-        &children_by_parent_index,
-        &children_by_parent_instance_id,
-        &children_by_parent_path,
-        &children_by_parent_debug,
-    );
+    let children_by_index = build_children_by_index(&instances);
     let source_in_subtree = compute_source_in_subtree(&instances, &children_by_index);
-
     Ok(ServiceState {
         instances,
         native_properties_by_instance: None,
         children_by_index,
         source_in_subtree,
-        service_root_index,
+        service_root_index: 0,
         class_defaults_by_class,
-        properties_default_elided,
-        dense_index_topology: false,
+        properties_default_elided: true,
+        dense_index_topology: true,
     })
 }
 
-fn build_children_by_index_from_dense_parent_indices(
-    instances: &[SnapshotInstance],
-) -> Vec<Vec<usize>> {
+fn build_children_by_index(instances: &[SnapshotInstance]) -> Vec<Vec<usize>> {
     let mut children_by_index = vec![Vec::new(); instances.len()];
     for (index, instance) in instances.iter().enumerate() {
-        let Some(parent_index) = instance.parent_index else {
-            continue;
-        };
-        if parent_index == 0 || parent_index > instances.len() {
-            continue;
+        if let Some(parent_index) = instance.parent_index {
+            children_by_index[parent_index - 1].push(index);
         }
-        children_by_index[parent_index - 1].push(index);
     }
     children_by_index
-}
-
-fn build_children_by_index(
-    instances: &[SnapshotInstance],
-    children_by_parent_index: &HashMap<usize, Vec<usize>>,
-    children_by_parent_instance_id: &HashMap<String, Vec<usize>>,
-    children_by_parent_path: &HashMap<String, Vec<usize>>,
-    children_by_parent_debug: &HashMap<String, Vec<usize>>,
-) -> Vec<Vec<usize>> {
-    (0..instances.len())
-        .map(|parent_index| {
-            resolve_child_indices_for_instance(
-                instances,
-                parent_index,
-                children_by_parent_index,
-                children_by_parent_instance_id,
-                children_by_parent_path,
-                children_by_parent_debug,
-            )
-        })
-        .collect()
-}
-
-fn resolve_child_indices_for_instance(
-    instances: &[SnapshotInstance],
-    parent_index: usize,
-    children_by_parent_index: &HashMap<usize, Vec<usize>>,
-    children_by_parent_instance_id: &HashMap<String, Vec<usize>>,
-    children_by_parent_path: &HashMap<String, Vec<usize>>,
-    children_by_parent_debug: &HashMap<String, Vec<usize>>,
-) -> Vec<usize> {
-    let Some(instance) = instances.get(parent_index) else {
-        return Vec::new();
-    };
-
-    let raw_children = instance
-        .instance_index
-        .filter(|value| *value > 0)
-        .and_then(|instance_index| children_by_parent_index.get(&instance_index))
-        .or_else(|| {
-            instance
-                .instance_id
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .and_then(|instance_id| children_by_parent_instance_id.get(instance_id))
-        })
-        .or_else(|| {
-            instance
-                .debug_id
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .and_then(|debug_id| children_by_parent_debug.get(debug_id))
-        })
-        .or_else(|| children_by_parent_path.get(&instance.path));
-
-    let Some(raw_children) = raw_children else {
-        return Vec::new();
-    };
-
-    let mut deduped: Vec<usize> = Vec::with_capacity(raw_children.len());
-    let mut seen_child_indices: HashSet<usize> = HashSet::with_capacity(raw_children.len());
-    for child_index in raw_children {
-        if *child_index >= instances.len() {
-            continue;
-        }
-        if seen_child_indices.insert(*child_index) {
-            deduped.push(*child_index);
-        }
-    }
-
-    deduped
 }
 
 fn compute_source_in_subtree(
@@ -1106,147 +902,6 @@ fn compute_source_in_subtree(
     source_flags
 }
 
-fn find_service_root_index(
-    service: &str,
-    root_path_from_manifest: Option<&str>,
-    instances: &[SnapshotInstance],
-    index_by_instance_index: &HashMap<usize, usize>,
-    index_by_instance_id: &HashMap<String, usize>,
-) -> Option<usize> {
-    if let Some(index) = index_by_instance_index.get(&1) {
-        return Some(*index);
-    }
-
-    if let Some(index) = index_by_instance_id.get("1") {
-        return Some(*index);
-    }
-
-    let mut root_candidates: Vec<String> = Vec::new();
-    if let Some(root_path) = root_path_from_manifest {
-        root_candidates.push(root_path.to_string());
-    }
-
-    let game_candidate = format!("game.{service}");
-    if !root_candidates.iter().any(|x| x == &game_candidate) {
-        root_candidates.push(game_candidate);
-    }
-    if !root_candidates.iter().any(|x| x == service) {
-        root_candidates.push(service.to_string());
-    }
-
-    if let Some(index) = root_candidates.iter().find_map(|candidate| {
-        instances
-            .iter()
-            .position(|instance| instance.path == *candidate)
-    }) {
-        return Some(index);
-    }
-
-    instances
-        .iter()
-        .position(|instance| {
-            instance.parent_index.is_none()
-                && instance
-                    .parent_instance_id
-                    .as_deref()
-                    .unwrap_or("")
-                    .is_empty()
-                && (instance.name == service || instance.path == service)
-        })
-        .or_else(|| {
-            instances.iter().position(|instance| {
-                instance.parent_index.is_none()
-                    && instance
-                        .parent_instance_id
-                        .as_deref()
-                        .unwrap_or("")
-                        .is_empty()
-            })
-        })
-}
-
-fn rebuild_instance_paths_from_ids(
-    service: &str,
-    root_index: usize,
-    children_by_parent_index: &HashMap<usize, Vec<usize>>,
-    children_by_parent_instance_id: &HashMap<String, Vec<usize>>,
-    instances: &mut [SnapshotInstance],
-) {
-    if root_index >= instances.len() {
-        return;
-    }
-
-    let root_name = if instances[root_index].name.is_empty() {
-        service.to_string()
-    } else {
-        instances[root_index].name.clone()
-    };
-    let mut stack: Vec<(usize, Vec<String>)> = vec![(root_index, vec![root_name])];
-    let mut visited = vec![false; instances.len()];
-
-    while let Some((index, proposed_segments)) = stack.pop() {
-        if index >= instances.len() || visited[index] {
-            continue;
-        }
-        visited[index] = true;
-
-        let effective_segments = if instances[index].path_segments.is_empty() {
-            proposed_segments
-        } else {
-            instances[index].path_segments.clone()
-        };
-        let path = effective_segments.join(".");
-
-        if instances[index].path_segments.is_empty() {
-            instances[index]
-                .path_segments
-                .clone_from(&effective_segments);
-        }
-        if instances[index].path.is_empty() {
-            instances[index].path.clone_from(&path);
-        }
-        if index != root_index
-            && instances[index]
-                .parent_path
-                .as_deref()
-                .unwrap_or("")
-                .is_empty()
-        {
-            instances[index].parent_path = (effective_segments.len() > 1)
-                .then(|| effective_segments[..effective_segments.len() - 1].join("."));
-        }
-
-        let child_indices = instances[index]
-            .instance_index
-            .filter(|value| *value > 0)
-            .and_then(|instance_index| children_by_parent_index.get(&instance_index))
-            .or_else(|| {
-                instances[index]
-                    .instance_id
-                    .as_deref()
-                    .filter(|value| !value.is_empty())
-                    .and_then(|instance_id| children_by_parent_instance_id.get(instance_id))
-            });
-        let Some(child_indices) = child_indices else {
-            continue;
-        };
-
-        for child_index in child_indices.iter().rev() {
-            if *child_index >= instances.len() {
-                continue;
-            }
-            let child_name = if instances[*child_index].name.is_empty() {
-                instances[*child_index].class_name.to_string()
-            } else {
-                instances[*child_index].name.clone()
-            };
-            let mut child_segments = effective_segments.clone();
-            child_segments.push(child_name);
-            stack.push((*child_index, child_segments));
-        }
-    }
-}
-
 pub(crate) fn normalize_class_defaults(raw: Value) -> HashMap<String, Map<String, Value>> {
     let mut out = HashMap::new();
     let Value::Object(class_defaults) = raw else {
@@ -1262,14 +917,6 @@ pub(crate) fn normalize_class_defaults(raw: Value) -> HashMap<String, Map<String
         }
     }
     out
-}
-
-fn derive_parent_path(path: &str) -> Option<String> {
-    let last_dot = path.rfind('.')?;
-    if last_dot == 0 {
-        return None;
-    }
-    Some(path[..last_dot].to_string())
 }
 
 /// Where each of the children has its files.
@@ -2253,8 +1900,7 @@ pub(crate) fn remember_pulled_encoding(bytes: &[u8], service: &str) -> Result<()
         instance_index: Some(1),
         ..Default::default()
     };
-    let state =
-        build_service_state_from_instances(service, None, vec![root], HashMap::new(), true)?;
+    let state = build_service_state_from_instances(service, vec![root], HashMap::new())?;
     let observed = pulled_digest_from_service_state(&state)?;
     remember_pull(
         Sha256::digest(bytes).into(),
@@ -3120,7 +2766,6 @@ mod projection_tests {
         };
         let state = build_service_state_from_instances(
             "ServerStorage",
-            None,
             vec![
                 instance(1, "ServerStorage", "ServerStorage"),
                 instance(2, "Old", "ModuleScript"),
@@ -3128,7 +2773,6 @@ mod projection_tests {
                 instance(4, "New", "ModuleScript"),
             ],
             HashMap::new(),
-            true,
         )?;
         let stage = root.join("stage");
         fs::create_dir_all(stage.join("ServerStorage"))?;
@@ -3200,7 +2844,7 @@ mod projection_tests {
                 ..Default::default()
             });
         }
-        build_service_state_from_instances("Workspace", None, instances, HashMap::new(), true)
+        build_service_state_from_instances("Workspace", instances, HashMap::new())
     }
 
     /// A label whose text is scaled and not wrapped is written wrapped by
@@ -3325,7 +2969,7 @@ mod projection_tests {
                 car
             }));
             import_service_state_with_sourcemap_virtual(
-                build_service_state_from_instances(SERVICE, None, instances, HashMap::new(), true)?,
+                build_service_state_from_instances(SERVICE, instances, HashMap::new())?,
                 &root,
                 &source,
                 None,
@@ -3417,13 +3061,8 @@ mod projection_tests {
                 });
             }
         }
-        let mut state = build_service_state_from_instances(
-            "ReplicatedStorage",
-            None,
-            instances,
-            HashMap::new(),
-            true,
-        )?;
+        let mut state =
+            build_service_state_from_instances("ReplicatedStorage", instances, HashMap::new())?;
         let mut native = vec![Vec::new(); state.instances.len()];
         for (index, instance) in state.instances.iter().enumerate() {
             if instance.class_name == "ObjectValue" {
@@ -3548,7 +3187,6 @@ mod projection_tests {
         };
         build_service_state_from_instances(
             "ReplicatedStorage",
-            None,
             vec![
                 SnapshotInstance {
                     name: "ReplicatedStorage".into(),
@@ -3569,7 +3207,6 @@ mod projection_tests {
                 module(7, "Fresh", 2, "return 1"),
             ],
             HashMap::new(),
-            true,
         )
     }
 

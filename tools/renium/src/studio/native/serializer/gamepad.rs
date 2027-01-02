@@ -47,9 +47,18 @@ pub(crate) enum GamepadAction {
     },
 }
 
-#[cfg(not(target_os = "linux"))]
 impl GamepadAction {
+    pub(crate) fn control(&self) -> Option<Control> {
+        match *self {
+            Self::Button { name, .. } | Self::Stick { name, .. } | Self::Trigger { name, .. } => {
+                Some(name)
+            }
+            Self::Wait { .. } => None,
+        }
+    }
+
     /// The same button, stick or trigger let go.
+    #[cfg(not(target_os = "linux"))]
     pub(super) fn let_go(self) -> Option<Self> {
         Some(match self {
             Self::Button { name, key_code, .. } => Self::Button {

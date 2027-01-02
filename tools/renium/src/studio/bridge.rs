@@ -5075,9 +5075,9 @@ impl BridgeServer {
         lease_id: Option<&str>,
     ) -> Result<BridgeResponse> {
         let _profile = crate::app::profile::span(&format!("bridge request {method}"));
-        if let Some(pid) = socket.studio_pid {
-            crate::studio::headless::note_use(pid);
-        }
+        let timeout = timeout.unwrap_or_else(|| bridge_response_timeout(method));
+        let _in_use =
+            (socket.studio_pid).and_then(|pid| crate::studio::headless::note_use(pid, timeout));
         #[cfg(not(target_os = "macos"))]
         let _settings_change = socket
             .studio_pid
@@ -5090,7 +5090,6 @@ impl BridgeServer {
                 OnDrop::new(note)
             });
         let started = Instant::now();
-        let timeout = timeout.unwrap_or_else(|| bridge_response_timeout(method));
         if timeout.is_zero() {
             return Err(BridgeResponseTimeout(format!(
                 "Bridge response timed out before {method}"

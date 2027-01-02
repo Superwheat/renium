@@ -1498,3 +1498,54 @@ fn client_info(runtime: &str, launch: &str) -> BridgeInfoPayload {
         ..Default::default()
     }
 }
+
+/// Once in a session, and again in the next one when nothing came of it.
+#[test]
+fn a_studio_that_connects_is_told_of_the_newest_release() {
+    if !crate::tests::support::runs_for_a_new_user(concat!(
+        "studio::bridge::routing_tests::",
+        "a_studio_that_connects_is_told_of_the_newest_release"
+    )) {
+        return;
+    }
+    let found = json!({
+        "schemaVersion": 2,
+        "checkedAtUnixMs": crate::app::timing::current_millis(),
+        "latestVersion": "99.0.1",
+    });
+    let state = update::lifecycle_state_dir().unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(state.join("update-check.json"), found.to_string()).unwrap();
+    let bridge = fixture();
+    let checked = Arc::new(Mutex::new(HashSet::new()));
+    let tell = || {
+        let (channel, next) = (&bridge.channels[0], &bridge.next_id);
+        let (channel, next) = (Arc::clone(channel), Arc::clone(next));
+        BridgeServer::check_for_update("one".into(), channel, next, Arc::clone(&checked));
+    };
+    let hears = |studio: TcpStream| {
+        let wait = Some(Duration::from_secs(10));
+        studio.set_read_timeout(wait).unwrap();
+        let client = tungstenite::protocol::Role::Client;
+        let mut studio = WebSocket::from_raw_socket(studio, client, None);
+        let asked: Value = serde_json::from_str(studio.read().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(asked["method"], "setUpdateStatus");
+        assert_eq!(asked["params"]["latestVersion"], "99.0.1");
+        studio
+    };
+
+    tell();
+    let began = Instant::now();
+    while !checked.lock().unwrap().is_empty() {
+        assert!(began.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(1));
+    }
+    let studio = connect(&bridge, 0, edit_info("one", 1));
+    tell();
+    let studio = hears(studio);
+    tell();
+    thread::sleep(Duration::from_millis(50));
+    studio.get_ref().set_nonblocking(true).unwrap();
+    let silent = studio.get_ref().peek(&mut [0; 1]).unwrap_err();
+    assert_eq!(silent.kind(), io::ErrorKind::WouldBlock);
+}

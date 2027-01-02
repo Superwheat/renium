@@ -57,6 +57,7 @@ do
 		refuses(api.insertAsset({ assetId = id }), "assetId must be a positive integer")
 	end
 	refuses(api.insertAsset({ assetId = 5, parentPath = "Nowhere.Made" }), "'Nowhere' of Nowhere.Made wasn't found")
+	refuses(api.insertAsset({ assetId = 5, parentPath = "Workspace..Made" }), "'' of Workspace..Made wasn't found")
 	for kind, class in { Image = "Decal", Audio = "Sound", Video = "VideoFrame", Animation = "Animation" } do
 		local made = api.insertAsset({ assetId = 5, assetType = kind, assetName = kind, parentPath = "Workspace.Made.Media" })
 		assert(made.ok, made.error)

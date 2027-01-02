@@ -87,7 +87,7 @@ export function start(): void {
   activate({
     extensionPath: root, extensionUri: Uri.file(root), extension: { packageJSON: { version: "0.0.1" } }, subscriptions,
     environmentVariableCollection: { prepend() {}, delete() {} }, workspaceState: state, globalState: state,
-    globalStorageUri: Uri.file(home), storageUri: Uri.file(home), logUri: Uri.file(home), asAbsolutePath: (at: string) => path.join(root, at),
+    globalStorageUri: Uri.file(home), storageUri: Uri.file(home), logUri: Uri.file(home), asAbsolutePath: (at: string) => path.join(home, at),
   });
 }
 export async function end(): Promise<void> {

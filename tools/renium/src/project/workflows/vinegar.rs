@@ -587,18 +587,14 @@ pub(crate) fn place_file(pid: u32) -> Option<PathBuf> {
         return session.place()?.file;
     }
     let locked = |handle: &Path| crate::studio::target::place_of_lock(&fs::read_link(handle).ok()?);
-    let mut locks = LOCKS.lock_recover();
-    let known = locks.get(&pid).and_then(|handle| locked(handle));
+    let known = LOCKS.lock_recover().get(&pid).cloned();
+    let known = known.and_then(|handle| locked(&handle));
     let found = known.or_else(|| {
-        let mut handles = fs::read_dir(format!("/proc/{pid}/fd")).ok()?.flatten();
-        let (place, handle) = handles.find_map(|handle| {
-            let handle = handle.path();
-            Some((locked(&handle)?, handle))
-        })?;
-        locks.insert(pid, handle);
+        let (place, handle) =
+            handles_of(pid)?.find_map(|handle| Some((locked(&handle)?, handle)))?;
+        LOCKS.lock_recover().insert(pid, handle);
         Some(place)
     });
-    drop(locks);
     found.or_else(|| {
         let line = arguments_in(Path::new(&format!("/proc/{pid}")))?;
         super::launched_place(&studio_command_line(&line)?)?.file
@@ -612,12 +608,16 @@ pub(crate) fn linux_path(path: &str) -> Option<PathBuf> {
         .then(|| PathBuf::from(path.replace('\\', "/")))
 }
 
+/// What the process has open.
+fn handles_of(pid: u32) -> Option<impl Iterator<Item = PathBuf>> {
+    let handles = fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+    Some(handles.flatten().map(|handle| handle.path()))
+}
+
 /// The log a running Studio writes.
 pub(crate) fn log_file(pid: u32) -> Option<PathBuf> {
-    fs::read_dir(format!("/proc/{pid}/fd"))
-        .ok()?
-        .flatten()
-        .filter_map(|open| fs::read_link(open.path()).ok())
+    handles_of(pid)?
+        .filter_map(|open| fs::read_link(open).ok())
         .find(|file| {
             file.file_name()
                 .and_then(OsStr::to_str)

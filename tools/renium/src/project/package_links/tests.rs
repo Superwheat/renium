@@ -1357,6 +1357,41 @@ fn link_add_unbreaks_matching_target() {
 }
 
 #[test]
+fn a_link_names_a_package_of_the_library_the_same_on_every_computer() {
+    if !crate::tests::support::runs_for_a_new_user(
+        "project::package_links::tests::a_link_names_a_package_of_the_library_the_same_on_every_computer",
+    ) {
+        return;
+    }
+    let dir = project_dir("link-add-library");
+    let package = renium_global_packages_dir().join("tools/pkg.renium");
+    fs::create_dir_all(package.parent().unwrap()).unwrap();
+    settings_document(vec![settings_instance("pkg:0", "Pkg", "Folder", None)])
+        .write_file(&package)
+        .unwrap();
+    link_add(LinkAddArgs {
+        project: ProjectSourceArgs {
+            project_root: dir.clone(),
+            src_root: PathBuf::from("src"),
+        },
+        manifest: PathBuf::from("renium-link.json"),
+        id: Some("pkg".into()),
+        source_type: "local".into(),
+        source: Some(package.to_string_lossy().into_owned()),
+        source_ref: None,
+        source_subpath: None,
+        target: link_target_args("ReplicatedStorage", r#"["ReplicatedStorage","Pkg"]"#),
+        pretty: false,
+    })
+    .unwrap();
+    let manifest = read_link_manifest(&dir.join("renium-link.json")).unwrap();
+    assert_eq!(
+        manifest.links[0].source.summary(),
+        "local:~global/tools/pkg.renium"
+    );
+}
+
+#[test]
 fn a_shared_folder_renamed_in_its_place_is_told_with_what_names_it_anew() {
     let fixture = shared_fixture("shared-link-renamed");
     share_public(&fixture, true);

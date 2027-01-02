@@ -36,6 +36,9 @@ pub struct Place {
     pub shown: (i32, i32, i32, i32),
 }
 
+/// Where the content of a window begins in it, and its size with the frame.
+pub(crate) type Frame = [(i32, i32); 2];
+
 impl Place {
     /// How many rows at the top of a view Studio's buttons may cover.
     pub(super) fn edge(scale: f64) -> i32 {
@@ -516,7 +519,7 @@ mod tests {
         let (pid, id) = (std::process::id(), view as i64);
         let height = || Some(platform::place_of(pid, id).unwrap()?.size.1);
         assert_eq!(height(), Some(300));
-        let region = || Some(super::super::view_place(pid, id).unwrap()?.shown);
+        let region = || Some(super::super::view_place(pid, id).unwrap()?.0.shown);
         let shown = platform::place_of(pid, id).unwrap().unwrap().shown;
         // Not every desktop gives a window outside of its screens a region.
         let drawn = region().is_some();

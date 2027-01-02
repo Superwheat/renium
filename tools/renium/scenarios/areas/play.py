@@ -395,8 +395,9 @@ def _trial(ctx, started, mode):
 
 def a_trial_runs_in_one_test_alone(ctx: Context):
     """PLAY-136: --with runs other scripts, a new one and none in place of the project's in one ordinary Play
-    or test with a server of its own, while the files and the Edit window keep theirs; --random gives two
-    starts the same numbers; play -r runs the project's, and keeps the process and the slowness of its player."""
+    or test with a server of its own, also of two players, while the files and the Edit window keep theirs; one
+    with a mistake starts nothing; --random gives two starts the same numbers; play -r runs the project's, and keeps
+    the process and the slowness of its player."""
     ctx.write(MAIN, 'print("own", math.random(1, 1e9))\n')
     lid = "src/ReplicatedStorage/Crate/Lid.luau"
     ctx.write(lid, 'return "held"\n')
@@ -406,12 +407,19 @@ def a_trial_runs_in_one_test_alone(ctx: Context):
         with tempfile.TemporaryDirectory() as other:
             tried = Path(other) / "src/ServerScriptService"
             tried.mkdir(parents=True)
-            (tried / "Main.server.luau").write_text('print("tried")\n', encoding="utf-8")
+            (tried / "Main.server.luau").write_text('print("tried"\n', encoding="utf-8")
             (tried / "Extra.server.luau").write_text('print("extra")\n', encoding="utf-8")
+            ctx.expect_in("Main.server.luau", ctx.rbx("play", "-s", "--with", other, ok=False, timeout=300).error, "a script with a mistake")
+            ctx.expect(ctx.rbx("status", timeout=60).get("availableDataModels") == ["Edit"], "a script with a mistake starts nothing")
+            (tried / "Main.server.luau").write_text('print("tried")\n', encoding="utf-8")
             for file, text in {"Kits/Art.luau": 'return "part"', "Kits/init.luau": "return { speed = 1, part = require(script.Art) }", "Crate/init.luau": "return require(script.Lid)"}.items():
                 module = Path(other) / "src/ReplicatedStorage" / file
                 module.parent.mkdir(parents=True, exist_ok=True)
                 module.write_text(text + "\n", encoding="utf-8")
+            _trial(ctx, ctx.rbx("play", "-s", "-p", "2", "--with", other, timeout=300), "multi")
+            joined = ctx.rbx("l", "--server", "return #game:GetService('Players'):GetPlayers()", timeout=60)
+            ctx.expect(joined.get("results") == [2], f"two players with other scripts: {joined.json}")
+            _stop(ctx)
             started = ctx.rbx("play", "-s", "--with", other, timeout=300)
             _trial(ctx, started, "play")
             apart = ctx.rbx("play", "-r", "-p", "1", "--mode", "play", "--with", other, timeout=300)
@@ -842,6 +850,19 @@ def text_results_are_short(ctx: Context):
     ctx.expect(any(line.startswith("... (") for line in shown) and not any("hint:" in line for line in shown), f"a cut result holds no hint: {shown[-2:]}")
 
 
+def chunk_many_times_at_once(ctx: Context):
+    """PLAY-190: --times runs a chunk that often at once and counts equal answers, errors among them."""
+    _play(ctx)
+    try:
+        code = "local by = ... shared.ran = (shared.ran or 0) + 1 local own = shared.ran task.wait(0.5) if own == %s then error('the last') end return shared.ran * by"
+        ran = ctx.rbx("l", "--server", "--times", "20", "-a", "2", code % 0, timeout=60)
+        ctx.expect(ran.get("results") == [[{"answer": 40, "times": 20}]], f"--times: {ran.json}")
+        ran = ctx.rbx("l", "--server", "--times", "20", "-a", "2", code % 40, ok=False, timeout=60)
+        ctx.expect("80 19" in ran.error and '"error: the last" 1' in ran.error, f"--times with one that fails: {ran.error}")
+    finally:
+        _stop(ctx)
+
+
 def captured_output(ctx: Context):
     """PLAY-045: a runner's print and warn come back in output and stay out of the console; a flood is cut in
     its middle, with a line that says how much is missing; Play runner prints stay out of the server
@@ -900,6 +921,48 @@ def luau_from_file_and_stdin(ctx: Context):
     ctx.expect(with_bom.get("results") == ["piped"], f"stdin with a BOM: {with_bom.json}")
     ctx.expect_in("Add the code, as in `rbx l 'return 1'`; -f FILE reads it from a file and - from stdin", ctx.rbx("l", ok=False, timeout=60).error, "l without code")
     ctx.expect_in("Failed to read", ctx.rbx("l", "-f", "nope.luau", ok=False, timeout=60).error, "l -f missing file")
+
+
+def a_play_fails_its_commands_once_the_game_raised_an_error(ctx: Context):
+    """PLAY-601: with --fail-on-errors every command in the Play answers and exits with 1 once a script of the
+    game raised an error, and with 0 before that, whatever Roblox's own scripts and the caller's chunks raise;
+    a restart keeps it, and a start without it does not."""
+    ctx.open_studio()
+    ctx.write("src/ServerScriptService/Breaks.server.luau",
+              'workspace:GetAttributeChangedSignal("Breaks"):Wait()\nerror("broken on purpose")\n')
+    ctx.rbx("ps", "--yes", timeout=120)
+
+    def answers():
+        told = ctx.rbx("l", "--server", "return 6 * 7", ok=None, timeout=60)
+        ctx.expect("42" in told.stdout, f"it answers: {told.stdout} {told.stderr}")
+        return told
+
+    def breaks():
+        ctx.rbx("l", "--server", 'workspace:SetAttribute("Breaks", true) return true', ok=None, timeout=60)
+        time.sleep(1)
+
+    try:
+        ctx.rbx("play", "-s", "--fail-on-errors", timeout=180)
+        ctx.rbx("l", "--server", 'error("of a chunk")', ok=None, timeout=60)
+        ctx.rbx("l", "--server", 'task.spawn(function() error("of a chunk") end) return 1', ok=None, timeout=60)
+        ctx.expect(answers().code == 0, "nothing of the game failed yet")
+        breaks()
+        told = answers()
+        ctx.expect(told.code == 1, "the error fails a command")
+        ctx.expect_in("broken on purpose", told.stderr, "which says why")
+        ctx.expect(ctx.rbx("play", "-x", ok=None, timeout=120).code == 1, "the end tells it too")
+        ctx.rbx("play", "-s", "--fail-on-errors", timeout=180)
+        breaks()
+        ctx.expect(ctx.rbx("play", "-r", timeout=180).code == 0, "the next Play begins clean")
+        ctx.expect(answers().code == 0, "and so do its commands")
+        breaks()
+        ctx.expect(answers().code == 1, "a restart keeps it")
+        ctx.rbx("play", "-x", ok=None, timeout=120)
+        ctx.rbx("play", "-s", timeout=180)
+        breaks()
+        ctx.expect(answers().code == 0, "a start without it")
+    finally:
+        ctx.rbx("play", "-x", ok=None, timeout=120)
 
 
 def luau_errors(ctx: Context):
@@ -1876,6 +1939,10 @@ def graphics_quality_show_set_restore(ctx: Context):
     try:
         changed = ctx.rbx("gfx", "set", "--edit", "5" if before[0] != 5 else "6", timeout=60)
         ctx.expect(changed.get("changed"), f"gfx set: {changed.json}")
+        plain = ctx.rbx("gfx", "7", timeout=60)
+        ctx.expect((plain.pointer("/settings/edit"), plain.pointer("/settings/play")) == (7, 7), f"gfx 7: {plain.json}")
+        play_only = ctx.rbx("gfx", "set", "--play", "9", timeout=60)
+        ctx.expect((play_only.pointer("/settings/edit"), play_only.pointer("/settings/play")) == (7, 9), f"gfx set --play 9: {play_only.json}")
         maxed = ctx.rbx("gfx", "max", timeout=60)
         ctx.expect((maxed.pointer("/settings/edit"), maxed.pointer("/settings/play")) == (21, 21), f"gfx max: {maxed.json}")
         auto = ctx.rbx("gfx", "auto", timeout=60)
@@ -2288,6 +2355,7 @@ def approval_expiry_and_revocation(ctx: Context):
 
 SCENARIOS = [
     Scenario("PLAY-001", "solo play starts and stops", "small", solo_play_starts_and_stops),
+    Scenario("PLAY-601", "a Play fails its commands once the game raised an error", "small", a_play_fails_its_commands_once_the_game_raised_an_error),
     Scenario("PLAY-002", "second start reports the running session", "small", second_start_reports_the_running_session),
     Scenario("PLAY-003", "--mode run and server", "small", run_and_server_modes),
     Scenario("PLAY-004", "play refusals before Studio", "small", play_refusals_before_studio),
@@ -2313,6 +2381,7 @@ SCENARIOS = [
     Scenario("PLAY-043", "lc argument mistakes", "small", lc_argument_mistakes),
     Scenario("PLAY-044", "value shapes", "small", value_shapes),
     Scenario("PLAY-045", "captured output", "small", captured_output),
+    Scenario("PLAY-190", "a chunk many times at once", "small", chunk_many_times_at_once),
     Scenario("PLAY-046", "Edit and Play lifetimes", "small", edit_and_play_lifetimes),
     Scenario("PLAY-047", "text results are short", "small", text_results_are_short),
     Scenario("PLAY-050", "luau from file and stdin", "small", luau_from_file_and_stdin),

@@ -447,7 +447,9 @@ impl Visitor for Shown {
 
 /// The texts of a script with their lines; none where it does not parse.
 fn texts_of(source: &str) -> Vec<(usize, String)> {
-    if !source.contains(['"', '\'', '`', '[']) || mlua::Compiler::new().compile(source).is_err() {
+    if !source.contains(['"', '\'', '`', '['])
+        || mlua::chunk::Compiler::new().compile(source).is_err()
+    {
         return Vec::new();
     }
     let read = crate::studio::automation::on_luau_parser_stack(|| {

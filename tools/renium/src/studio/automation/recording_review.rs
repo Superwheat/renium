@@ -6,8 +6,8 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use mp4::{MediaType, Mp4Reader, Mp4Track};
-use openh264::decoder::{DecodeOptions, Decoder, Flush};
-use openh264::formats::YUVSource;
+use openh264::decoder::Decoder;
+use openh264_sys2::SBufferInfo;
 use rayon::prelude::*;
 use serde_json::{Value, json};
 
@@ -230,38 +230,30 @@ impl Video {
     fn decode(
         &self,
         needed: &[(u32, Vec<u8>)],
-        mut show: impl FnMut(u32, &openh264::decoder::DecodedYUV) -> Result<()>,
+        mut show: impl FnMut(u32, &Drawn) -> Result<()>,
     ) -> Result<()> {
         let mut decoder = self.decoder()?;
-        let mut numbers = needed.iter().map(|(number, _)| *number).collect::<Vec<_>>();
-        numbers.sort_unstable();
-        let mut numbers = numbers.into_iter();
-        let mut take = |picture: &openh264::decoder::DecodedYUV| {
-            let number = numbers
-                .next()
-                .context("The recording has more frames than it says")?;
-            if picture.dimensions() != (self.width, self.height) {
+        let mut left = needed.iter().map(|(number, _)| *number).collect::<Vec<_>>();
+        let mut take = |picture: Drawn| {
+            let number = picture.number;
+            let at = left.iter().position(|one| *one == number);
+            left.swap_remove(at.context("The recording has more frames than it says")?);
+            if picture.size != (self.width, self.height) {
                 bail!("Recording dimensions changed at frame {number}");
             }
-            show(number, picture)
+            show(number, &picture)
         };
         for (number, bytes) in needed {
-            let options = DecodeOptions::new().flush_after_decode(Flush::NoFlush);
-            let picture = decoder
-                .decode_with_options(bytes, options)
-                .with_context(|| format!("Could not decode recording frame {number}"))?;
-            picture.iter().try_for_each(&mut take)?;
+            drawn(&mut decoder, Some((*number, bytes)))
+                .with_context(|| format!("Could not decode recording frame {number}"))?
+                .map_or(Ok(()), &mut take)?;
         }
-        loop {
-            let left = decoder
-                .flush_remaining()
-                .context("Could not decode the last recording frames")?;
-            if left.is_empty() {
-                break;
-            }
-            left.iter().try_for_each(&mut take)?;
+        while let Some(picture) =
+            drawn(&mut decoder, None).context("Could not decode the last recording frames")?
+        {
+            take(picture)?;
         }
-        match numbers.next() {
+        match left.iter().min() {
             Some(number) => bail!("Recording frame {number} produced no image"),
             None => Ok(()),
         }
@@ -312,15 +304,68 @@ impl Video {
     }
 }
 
+/// A frame as the decoder holds it until it gets the next one.
+struct Drawn<'a> {
+    number: u32,
+    size: (usize, usize),
+    /// Of the light, and of both colors.
+    strides: [usize; 2],
+    planes: [&'a [u8]; 3],
+}
+
+/// Gives the decoder a frame, or none once it has all of them, and takes one
+/// that it has ready. The decoder carries the number of each along, for it
+/// hands over those of a Mac's film in another order than they are shown in.
+fn drawn<'a>(decoder: &'a mut Decoder, frame: Option<(u32, &[u8])>) -> Result<Option<Drawn<'a>>> {
+    let mut planes = [std::ptr::null_mut::<u8>(); 3];
+    let mut info = SBufferInfo::default();
+    // SAFETY: the decoder writes three planes of this layout, which stay until
+    // it is used again, and nobody uses it while `Drawn` borrows it.
+    unsafe {
+        let api = decoder.raw_api();
+        let state = match frame {
+            Some((number, bytes)) => {
+                info.uiInBsTimeStamp = number.into();
+                let length = bytes.len().try_into()?;
+                api.decode_frame_no_delay(
+                    bytes.as_ptr(),
+                    length,
+                    planes.as_mut_ptr(),
+                    &raw mut info,
+                )
+            }
+            None => api.flush_frame(planes.as_mut_ptr(), &raw mut info),
+        };
+        ensure!(state == 0, "OpenH264 says {state:#x}");
+        if info.iBufferStatus == 0 || planes.iter().any(|plane| plane.is_null()) {
+            return Ok(None);
+        }
+        let shown = info.UsrData.sSystemBuffer;
+        let [width, height] = [shown.iWidth, shown.iHeight].map(|side| side as usize);
+        let strides = shown.iStride.map(|stride| stride as usize);
+        let plane = |at: usize, size| std::slice::from_raw_parts(planes[at], size);
+        Ok(Some(Drawn {
+            number: info.uiOutYuvTimeStamp as u32,
+            size: (width, height),
+            strides,
+            planes: [
+                plane(0, height * strides[0]),
+                plane(1, height / 2 * strides[1]),
+                plane(2, height / 2 * strides[1]),
+            ],
+        }))
+    }
+}
+
 /// `recording_picture` says which colors a recording has.
-fn write_rgb(picture: &impl YUVSource, rgb: &mut [u8]) {
-    let (width, _) = picture.dimensions();
-    let (luma, blue, red) = picture.strides();
-    let planes = (picture.y(), picture.u(), picture.v());
+fn write_rgb(picture: &Drawn, rgb: &mut [u8]) {
+    let (width, _) = picture.size;
+    let [luma, blue] = picture.strides;
+    let planes = picture.planes;
     let rows = rgb.par_chunks_exact_mut(width * 3).enumerate();
     rows.for_each(|(y, row)| {
-        let luma = &planes.0[y * luma..];
-        let (blue, red) = (&planes.1[y / 2 * blue..], &planes.2[y / 2 * red..]);
+        let luma = &planes[0][y * luma..];
+        let [blue, red] = [1, 2].map(|plane| &planes[plane][y / 2 * blue..]);
         for (x, pixel) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             let bright = (i32::from(luma[x]) - 16) * 76309 + 32768;
             let (b, r) = (i32::from(blue[x / 2]) - 128, i32::from(red[x / 2]) - 128);
