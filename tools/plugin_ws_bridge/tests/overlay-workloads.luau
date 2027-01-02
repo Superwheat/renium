@@ -34,7 +34,7 @@ end
 
 -- A Studio with one class of each property, whose new instances `fresh` gives.
 local function studio(schemas, fresh, exportAll)
-	local made = { overlays = 0, version = 0, ids = {}, settings = {}, unreadable = {} }
+	local made = { overlays = 0, pauses = 0, version = 0, ids = {}, settings = {}, unreadable = {} }
 	local game = {}
 	local encoding = {
 		Base64Encode = function(_, bytes) return buffer.fromstring(`b64:{buffer.tostring(bytes)}`) end,
@@ -42,8 +42,15 @@ local function studio(schemas, fresh, exportAll)
 		ComputeBufferHash = function(_, bytes) return buffer.fromstring(`hash of {buffer.tostring(bytes)}`) end,
 		CompressBuffer = function() return buffer.fromstring("z") end,
 	}
-	game.GetService = function() return encoding end
 	local config = { bridgeMethodHandlers = {} }
+	game.GetService = function(_, name)
+		return if name == "HttpService" then { JSONEncode = function(_, payload)
+			made.overlays += 1
+			made.payload = payload
+			return `payload {made.overlays}`
+		end } else encoding
+	end
+	local chunking = load("BridgeChunking", { game = game })
 	made.identity = load("BridgeIdentity", { game = game, typeof = kindOf })
 	made.handlers = config.bridgeMethodHandlers
 	local parts = {
@@ -80,15 +87,8 @@ local function studio(schemas, fresh, exportAll)
 			return false
 		end },
 		ConnectionModule = { profileStep = function() end, profileWaitObserver = function() return nil, function() end end },
-		ParallelModule = { newRequestBudget = function() return function() return false end end },
-		ChunkingModule = {
-			jsonEncodeTimed = function(payload)
-				made.overlays += 1
-				made.payload = payload
-				return `payload {made.overlays}`, 1
-			end,
-			chunkEncodedString = function(encoded, start) return { start = start, total = #encoded, nextStart = #encoded + 1, chunk = encoded } end,
-		},
+		ParallelModule = { newRequestBudget = function() return function() made.pauses += 1 return false end end },
+		ChunkingModule = chunking,
 		editorSync = {
 			matchedSettingsIdVersion = function() return made.version end,
 			matchedSettingsId = function(instance) return made.settings[instance] end,
@@ -453,7 +453,7 @@ do
 	more.knownPayloadHash = "b64:hash of another"
 	assert(select(2, there.overlay(asked, "combined", more)).chunk == "b64:z", "one of another time is")
 	more.maxLen = 3
-	assert(select(2, there.overlay(asked, "combined", more)).chunk == "payload 1", "packed it does not fit into the answer")
+	assert(select(2, there.overlay(asked, "combined", more)).chunk == "pay", "packed it does not fit into the answer")
 	more.maxLen, more.chunkStart = 100, 5
 	assert(select(2, there.overlay(asked, "combined", more)).start == 5, "the next part is taken from the plain text")
 	more.chunkStart = nil
@@ -465,6 +465,7 @@ do
 	_, _, payload = there.overlay(asked, "direct", { supportsStableInstanceIds = false })
 	assert(there.overlays == 4 and payload.debugIdBuffer == nil, "each question has its own answer")
 	for index = 1, 300 do there.overlay(asked, `v{index}`) end
+	assert(there.pauses > 300, "a long overlay leaves Studio frames of its own at each instance")
 	local kept = 0
 	for _ in state.batchCacheByKey do kept += 1 end
 	assert(kept == 256 and #state.batchCacheKeys == 256, `{kept} answers are kept`)
@@ -475,6 +476,9 @@ do
 		supportsStableInstanceIds = false, maxLen = 100, services = { { service = "Workspace" }, { service = "Lighting", chunkStart = 5 } } }
 	local answers = there.handlers.getEditorBinaryOverlayChunk(request)
 	assert(answers.ok and answers.overlays[1].chunk == "b64:z" and answers.overlays[2].start == 5)
+	request.maxLen = 2
+	assert(there.handlers.getEditorBinaryOverlayChunk(request).overlays[1] == false, "one that does not fit is asked for by itself")
+	request.maxLen = 100
 	for field, value in { overlayId = "", overlayCacheKey = "", overlayPropertiesByClass = false } do
 		local broken = table.clone(request)
 		broken[field] = value
