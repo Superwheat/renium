@@ -1450,7 +1450,7 @@ mod tests {
         assert!(!tap.state().active, "nobody listens any more");
         assert_eq!((packets.len(), known(pid)), (1, None));
         let (all, closed) = asked.join().unwrap();
-        assert_eq!(closed, 11, "each line with something prepared but the last");
+        assert_eq!(closed, 12, "each line with something prepared but the last");
         let wanted = wire::ASKED.iter().map(|(name, arguments, bytes)| {
             let arguments = serde_json::from_str(arguments).unwrap();
             (name.to_string(), arguments, *bytes)
