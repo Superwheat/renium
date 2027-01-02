@@ -328,6 +328,23 @@ def push_right_after_reopen_with_a_restored_tab(ctx: Context):
     ctx.expect(not verify.get("sourceVerifyFailed"), f"verify after reopen push: {verify.json}")
 
 
+def a_pull_beside_an_open_tab(ctx: Context):
+    """SYNC-525: a pull writes what somebody typed in a script's tab, and the source a script was given
+    while its open tab still shows the text before."""
+    ctx.open_studio()
+    tab = """local m, editor = game.ServerScriptService.Main, game:GetService("ScriptEditorService")
+        if not editor:FindScriptDocument(m) then editor:OpenScriptDocumentAsync(m) end
+        local d = editor:FindScriptDocument(m) """
+    last = "d:GetLineCount(), #d:GetLine(d:GetLineCount()) + 1"
+    typed = ctx.luau(f"{tab} assert(d:EditTextAsync('return 41', 1, 1, {last})) return m.Source", timeout=60)
+    ctx.rbx("pl", timeout=120)
+    ctx.expect(typed == "return 41" and ctx.read(MAIN) == typed, f"typed in the tab: {typed!r} in Studio, {ctx.read(MAIN)!r} in the file")
+    shown = ctx.luau(f"{tab} m.Source = 'return 42' return d:GetText()", timeout=60)
+    ctx.rbx("pl", timeout=120)
+    ctx.expect(shown == "return 41", f"the tab followed at once and proves nothing: {shown!r}")
+    ctx.expect(ctx.read(MAIN) == "return 42", f"the source beside a tab that shows {shown!r}: {ctx.read(MAIN)!r}")
+
+
 # ---------------------------------------------------------------- C. review
 
 
@@ -512,6 +529,7 @@ SCENARIOS = [
     Scenario("SYNC-070", "lon --wait returns settled", "small", lon_wait_settles),
     Scenario("SYNC-083", "independent edits merge on start", "small", independent_edits_merge_on_start),
     Scenario("SYNC-091", "reopen older save in verify, scoped push resolves", "small", reopen_older_in_verify_then_scoped_push),
+    Scenario("SYNC-525", "a pull beside an open script tab", "small", a_pull_beside_an_open_tab),
     Scenario("SYNC-093", "unsaved close bootstraps Studio from the files", "small", unsaved_close_bootstraps_studio_from_files),
     Scenario("SYNC-100", "file edit reaches Studio with nothing pending", "small", file_edit_reaches_studio),
     Scenario("SYNC-101", "ba --batch under Live Sync reaches Studio", "small", batch_creation_is_delivered),
