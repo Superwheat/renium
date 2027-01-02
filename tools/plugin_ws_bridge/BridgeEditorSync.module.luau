@@ -3067,7 +3067,6 @@ local function removeUnknownInstances(
 )
 	local descendants = service:GetDescendants()
 	local unknown = {}
-	local removedCount = 0
 	local pathSnapshot = BridgeIdentity.newPathSnapshot()
 	for _, instance in descendants do
 		if ctx.yieldForBudget and ctx.yieldForBudget() then
@@ -3075,10 +3074,16 @@ local function removeUnknownInstances(
 		end
 		local pathSegments, pathOrdinals = BridgeIdentity.getRefPathParts(instance, pathSnapshot)
 		local key = if pathSegments then pathCacheKey(pathSegments, pathOrdinals) else ""
-		if
+		if preserveKeys[key] then
+			-- It stays with all that it stands in.
+			local above = instance.Parent
+			while above ~= nil and unknown[above] do
+				unknown[above] = nil
+				above = above.Parent
+			end
+		elseif
 			key ~= ""
 			and not instance:IsA("PackageLink")
-			and not preserveKeys[key]
 			and includeManagedInstance(ctx, serviceName, instance)
 			and not shouldKeepInstanceByDesiredEntry(
 				serviceName,
@@ -3094,7 +3099,6 @@ local function removeUnknownInstances(
 			and not isEngineManagedContainerInstance(serviceName, instance)
 		then
 			unknown[instance] = true
-			removedCount += 1
 		end
 	end
 	for instance in unknown do
@@ -3104,8 +3108,8 @@ local function removeUnknownInstances(
 		if not unknown[instance.Parent] then
 			removeInstanceForUndo(instance, ctx)
 		end
+		stats.instanceDeleted += 1
 	end
-	stats.instanceDeleted += removedCount
 end
 
 local function applyInstanceReconcile(

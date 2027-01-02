@@ -662,6 +662,41 @@ def what_filters_keep_out_of_a_push(ctx: Context):
     ctx.expect(not gone.ok, f"a pull brings nothing back that the files removed: {gone.json}")
 
 
+def a_whole_service_beside_filters(ctx: Context):
+    """SYNC-526: `ps -s SERVICE --replace-studio` in a project with `filters` makes a service what the files hold, a
+    small one and one of more than 5,000 instances: what only Studio has goes, what the filters name stays with
+    what it stands in, and what both have is the same instance as before."""
+    _offline(ctx)
+    services = {"ReplicatedStorage": 3, "ServerStorage": 5200}
+    for service, count in services.items():
+        ctx.luau(f"""local many = Instance.new("Folder") many.Name = "Many"
+            for i = 1, {count} do local value = Instance.new("IntValue") value.Name = "V" .. i value.Value = i value.Parent = many end
+            local turned = Instance.new("Folder") turned.Name = "Turned" turned.Parent = many
+            many.Parent = game:GetService("{service}") return true""", timeout=120)
+    _pull(ctx)
+    ctx.write("renium.project.jsonc", """{ "schemaVersion": 1, "filters": [
+        { "action": "ignore", "direction": "files-to-studio", "name": "Guarded" },
+        { "action": "ignore", "direction": "files-to-studio", "glob": "**/Guarded/**" } ] }""")
+    shown = """local many = game:GetService("SERVICE").Many local function child(name) return many:FindFirstChild(name) end
+        local function below(name) local t = {} for _, inner in child(name) and child(name):GetDescendants() or {} do table.insert(t, inner.Name) end return table.concat(t, " ") end
+        return { #many:GetChildren(), child("V1").Value, child("Fresh") and child("Fresh").Value or false, child("Turned").ClassName,
+            child("Stray") ~= nil, below("Guarded"), below("Holder") }"""
+    same = """local many = game:GetService("SERVICE").Many return { many:GetDebugId(), many.V1:GetDebugId(), many.V3:GetDebugId() }"""
+    for service, count in services.items():
+        ctx.rbx("bs", service, "Many.V1", "-p", "Value", "--num", "-7", timeout=60)
+        ctx.rbx("ba", service, "Many", "-n", "Fresh", "-c", "IntValue", "-p", "Value=9", timeout=60)
+        ctx.rbx("rm", service, "Many.Turned", timeout=60)
+        ctx.rbx("ba", service, "Many", "-n", "Turned", "-c", "Configuration", timeout=60)
+        ctx.luau(f"""local many = game:GetService("{service}").Many for _, name in {{ "Stray", "Guarded" }} do
+            local folder = Instance.new("Folder") folder.Name = name Instance.new("IntValue", folder).Name = "Inner" folder.Parent = many end
+            local holder = many.Stray:Clone() holder.Name = "Holder" many.Guarded:Clone().Parent = holder holder.Parent = many return true""")
+        before = ctx.luau(same.replace("SERVICE", service))
+        _push(ctx, "-s", service, "--replace-studio")
+        told = ctx.luau(shown.replace("SERVICE", service))
+        ctx.expect(told == [count + 4, -7, 9, "Configuration", False, "Inner", "Guarded Inner"], f"{service} after the push: {told}")
+        ctx.expect(ctx.luau(same.replace("SERVICE", service)) == before, f"{service}: what both have was made anew")
+
+
 def filters_under_live_sync(ctx: Context):
     """SYNC-323: under Live Sync too, what `filters` keep from Studio stays there as it is and the files keep their
     work, while all else goes on."""
@@ -818,6 +853,7 @@ SCENARIOS = [
     Scenario("SYNC-320", "a linked file goes alone", "small", a_linked_file_goes_alone),
     Scenario("SYNC-321", "what filters keep out of a push", "small", what_filters_keep_out_of_a_push),
     Scenario("SYNC-322", "a file that holds a model", "small", a_file_that_holds_a_model),
+    Scenario("SYNC-526", "a whole service beside filters", "small", a_whole_service_beside_filters),
     Scenario("SYNC-323", "filters under Live Sync", "small", filters_under_live_sync),
     Scenario("SYNC-324", "a class Studio does not know", "small", a_class_studio_does_not_know),
     Scenario("SYNC-325", "a missing store for several", "small", a_missing_store_for_several),
