@@ -1137,9 +1137,12 @@ fn differences_in_words_name_the_tags_and_the_number_that_changed() {
         let workspace = InstanceBuilder::new("Workspace").with_child(lamp);
         WeakDom::new(InstanceBuilder::new("DataModel").with_child(workspace))
     };
-    let (before, after) = (place(["Lit", "Old"], 8.0), place(["Lit", "New"], 8.0002));
+    let (before, after) = (
+        place(["Lit", "Old"], 12.34561),
+        place(["Lit", "New"], 12.34562),
+    );
     let result = compare(before, after, &services, &args).unwrap();
     let text = crate::project::place_diff_words::text(&result, &sides, None);
-    assert!(text.contains("Size.y 8 -> 8.0002"), "{text}");
+    assert!(text.contains("Size.y 12.34561 -> 12.34562"), "{text}");
     assert!(text.contains("tags -#Old +#New"), "{text}");
 }
