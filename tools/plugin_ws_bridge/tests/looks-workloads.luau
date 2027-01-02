@@ -572,6 +572,12 @@ view = View.create({
 	move = function(instance, parent)
 		instance.Parent = parent
 	end,
+	unseen = function(change)
+		local camera = Workspace.CurrentCamera
+		local was = camera.FieldOfView
+		change()
+		camera.lenses = (camera.lenses or 0) + if camera.FieldOfView == was then 0 else 1
+	end,
 	pathOf = pathOf,
 	ground = function(x, z)
 		return if x < 1000 then Vector3.new(x, 7, z) else nil
@@ -1156,6 +1162,8 @@ local map = new("Folder", Workspace, { Name = "Map" })
 local crate = part(map, "Crate", Vector3.new(0, 2, -40), Vector3.new(4, 4, 4))
 part(crate, "Crate", Vector3.new(0, 2, -40), Vector3.new(4, 4, 4))
 local nested = view.cameraCapture({ action = "prepare", path = "Workspace.Crate", position = { 0, 10, -60 }, fov = 30 }, nil, nil)
+eye.lenses = 0
+assert(frame() and eye.lenses == 2, "Another lens for a frame is no edit of the place")
 assert(nested.ok and nested.lookAt == "Workspace.Map.Crate" and nested.at[3] == -40 and nested.fov == 30 and math.abs(nested.from[3] + 60) < 1e-3, "The only Crate in the place, from the given point")
 assert(view.release() == 1 and eye.FieldOfView == 70)
 for path, meant in { [false] = "0 6 60 to 0 6 40", ["Workspace.Map.Crate"] = "0 6 60 to 0 2 -40" } do
