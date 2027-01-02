@@ -51,7 +51,7 @@ Size small = baseplate fixture. All rows run on Windows, macOS and Linux.
 | MCP-002 | a failed step | text below a command; a wrong edit in the middle; `resume` | the text as it is; the reads still ran; the corrected step runs |
 | MCP-003 | registration | `mcp --install`, `--uninstall` with Claude Code, Codex and Cursor there | only Renium's entry comes and goes |
 | MCP-004 | pictures | edit, Luau and `sc` in one call; `images: none` | the picture inside the answer; only its path |
-| TOOL-001 | kept checks | `do --keep`, `do NAME`, a changed game, `--accept` | the changed answer named with the old one; accepted afterwards |
+| TOOL-001 | kept checks | `do --keep`, `do NAME`, a changed game, `--accept` | the changed answer named with the old one; accepted afterwards; of a trial `--with` another script only its answer |
 | TOOL-002 | a test in one call | `test --push --until --result`; an error in the game | the result; the session over; script and line of the error |
 | TOOL-003 | straight into Studio | `se`, `cp --push`, `bim --push`, `br --push`, `cmp studio` | Studio has each at once; no difference left |
 | TOOL-004 | save | `save` | the file has what only Studio had; Studio stays open |
