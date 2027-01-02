@@ -2349,7 +2349,7 @@ local function writePropertyForSync(
 		okBefore, before = readProperty(instance, propertyName)
 	end
 	local alone = followers ~= nil
-		and BridgeFollowers.beforeWrite(followers, instance, propertyName, value, readProperty, ctx.getPropertySchema)
+		and BridgeFollowers.beforeWrite(followers, instance, propertyName, value, readProperty, ctx.getPropertySchema, ctx.noteWriting)
 	local token = if ctx ~= nil then ctx.expectPropertyEvent(instance, propertyName, value) else nil
 	if token ~= nil then
 		-- An event that arrives inside the setter is of this write, also when
@@ -12558,7 +12558,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 
 			local followers = session.snapshot.followers
 			local function writePart(joint: Instance, name: string, part: Instance?)
-				BridgeFollowers.beforeWrite(followers, joint, name, part, readProperty, ctx.getPropertySchema)
+				BridgeFollowers.beforeWrite(followers, joint, name, part, readProperty, ctx.getPropertySchema, ctx.noteWriting)
 				BridgeEditorSync._partWriter(ctx)(joint, name, part)
 			end
 			local placesParts = followers.rowsPlace == true
@@ -12632,7 +12632,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 						ctx.expectPropertyEvent(instance, propName, desired)
 					end
 					local alone = mayLead
-						and BridgeFollowers.beforeWrite(followers, instance, propName, desired, readProperty, ctx.getPropertySchema)
+						and BridgeFollowers.beforeWrite(followers, instance, propName, desired, readProperty, ctx.getPropertySchema, ctx.noteWriting)
 					activeBulkWrite[1] = instance
 					activeBulkWrite[2] = propName
 					activeBulkWrite[3] = desired

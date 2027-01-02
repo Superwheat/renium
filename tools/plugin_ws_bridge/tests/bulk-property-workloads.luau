@@ -2018,9 +2018,13 @@ do
 end
 
 -- A part joined to others is turned and then moved, and Studio tells of it after
--- each. Neither is an edit of somebody else: the push goes through, and its
--- rollback leaves the part where it was.
-for _, case in { { ending = "commitTransaction", push = { "Seat", "Back" } }, { ending = "rollbackTransaction", push = { "Seat" } } } do
+-- each, as it does of the Seat, the root of the two, when the Back takes it
+-- along. None is an edit of somebody else: the push goes through, and
+-- its rollback leaves the parts where they were.
+for _, case in {
+	{ ending = "commitTransaction", push = { "Seat", "Back" } }, { ending = "rollbackTransaction", push = { "Seat" } },
+	{ ending = "commitTransaction", push = { "Back", "Seat" } }, { ending = "rollbackTransaction", push = { "Back" }, staysJoined = true },
+} do
 	local w = world({ fakes = WS, names = { "CFrame" }, dataType = "CFrame" })
 	local ws = w.roots.Workspace
 	local starts, ends, parts, isPushed = {}, {}, {}, true
@@ -2030,9 +2034,12 @@ for _, case in { { ending = "commitTransaction", push = { "Seat", "Back" } }, { 
 		local methods: any = tracked(`dbg-{name}`)
 		methods.Changed = nil
 		methods.GetConnectedParts = function() return { parts.Seat, parts.Back } end
-		parts[name] = fake({ Name = name, ClassName = "Part", Parent = ws, Archivable = true, CFrame = starts[name] }, methods, function(props, key, value)
+		parts[name] = fake({ Name = name, ClassName = "Part", Parent = ws, Archivable = true, CFrame = starts[name], AssemblyRootPart = parts.Seat }, methods, function(props, key, value)
 			if key == "moved" then
 				props.CFrame = value
+				if name == "Seat" then
+					w.itemChanged.fire(parts.Seat, "CFrame")
+				end
 				return
 			elseif key == "Position" then
 				value = props.CFrame.Rotation + value
@@ -2069,12 +2076,12 @@ for _, case in { { ending = "commitTransaction", push = { "Seat", "Back" } }, { 
 		assert(result.ok or result.state == "rolledBack", result.error)
 	end
 	send("applyChanges", { services = WS, propertyChanges = changes })
-	isPushed = false
+	isPushed = case.staysJoined
 	send(case.ending)
 	for name, part in parts do
 		local wanted = if case.ending == "commitTransaction" then ends[name] else starts[name]
 		assert((part.CFrame.Position - wanted.Position).Magnitude < 1e-4 and (part.CFrame.LookVector - wanted.LookVector).Magnitude < 1e-4,
-			`{case.ending}: {name} stands at {part.CFrame}, not {wanted}`)
+			`{case.ending} of {table.concat(case.push, " ")}: {name} stands at {part.CFrame}, not {wanted}`)
 	end
 end
 

@@ -217,13 +217,15 @@ function BridgeFollowers.beforeWrite(
 	name: string,
 	value: any,
 	read,
-	scaledNames: (string) -> { { any } }
+	scaledNames: (string) -> { { any } },
+	noteWriting: (Instance, string) -> ()
 ): boolean
 	if name == "CFrame" then
 		if not instance:IsA("BasePart") then
 			return false
 		end
-		for _, part in ipairs(watchAssembly(followers, instance)) do
+		local connected = watchAssembly(followers, instance)
+		for _, part in ipairs(connected) do
 			if hasMoved(followers, part) then
 				for _, joint in ipairs(instance:GetJoints()) do
 					if joint:IsA("JointInstance") then
@@ -232,6 +234,11 @@ function BridgeFollowers.beforeWrite(
 				end
 				return true
 			end
+		end
+		-- Of all the parts that it moves Studio tells of the root alone.
+		local root = if #connected > 1 then instance.AssemblyRootPart else nil
+		if root ~= nil and root ~= instance then
+			noteWriting(root, "CFrame")
 		end
 	elseif name == "Scale" then
 		if not instance:IsA("Model") then
