@@ -188,11 +188,12 @@ def choices_of_a_measurement(ctx: Context):
 def level_of_a_player_with_its_own_process(ctx: Context):
     """MEAS-108: a level given to a player with a process of its own stays with it while Edit is asked and given
     another, and ends with the test; perf says of an ordinary Play alone that its FPS are lower than a player's."""
+    ctx.open_studio()
+    if not HEADLESS:
+        ctx.rbx("gfx", "auto", timeout=60)
     _played(ctx, "-p", "1", "--mode", "play")
     level = lambda *player: ctx.rbx("gfx", *player, timeout=60).pointer("/settings/play")
     try:
-        if not HEADLESS:
-            ctx.rbx("gfx", "auto", timeout=60)
         before = level()
         ctx.rbx("gfx", "set", "--play", "21", "-p", "1", timeout=60)
         ctx.rbx("l", "--server", (
