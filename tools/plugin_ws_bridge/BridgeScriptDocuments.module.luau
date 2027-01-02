@@ -1,6 +1,8 @@
 local BridgeIdentity = require(script.Parent.BridgeIdentity)
 local ScriptEditorService = game:GetService("ScriptEditorService")
+local StudioService = game:GetService("StudioService")
 
+local MOST_LINES_GONE = 50
 local BridgeScriptDocuments = {}
 
 local function findScriptDocument(instance: Instance): any?
@@ -27,6 +29,29 @@ end
 
 function BridgeScriptDocuments.isOpen(instance: Instance): boolean
 	return findScriptDocument(instance) ~= nil
+end
+
+-- After a test Studio puts its 3D view in front of the script somebody was in.
+-- To be called before the test, and the answer once it is over. Studio opens its
+-- command bar again about a second earlier, right after the 3D view came.
+function BridgeScriptDocuments.keepFront(): () -> ()
+	local front = StudioService.ActiveScript
+	local opened: RBXScriptConnection
+	local function comeBack()
+		if not opened.Connected then
+			return
+		end
+		opened:Disconnect()
+		if front and StudioService.ActiveScript == nil and findScriptDocument(front) then
+			task.spawn(pcall, (ScriptEditorService :: any).OpenScriptDocumentAsync, ScriptEditorService, front)
+		end
+	end
+	opened = ScriptEditorService.TextDocumentDidOpen:Connect(function(document)
+		if document:IsCommandBar() then
+			comeBack()
+		end
+	end)
+	return comeBack
 end
 
 function BridgeScriptDocuments.close(instance: Instance)
@@ -111,36 +136,131 @@ local function restoreDocumentSelection(document: any, selection: { number }?)
 	pcall(document.ForceSetSelectionAsync, document, cursorLine, cursorCharacter, anchorLine, anchorCharacter)
 end
 
+-- The longest length up to `most` of which `fits` is still true.
+local function longest(most: number, fits: (number) -> boolean): number
+	local low, high = 0, most
+	while low < high do
+		local middle = (low + high + 1) // 2
+		if fits(middle) then
+			low = middle
+		else
+			high = middle - 1
+		end
+	end
+	return low
+end
+
+-- The line and the character behind the first `length` bytes, and whether the
+-- line has only letters of one byte until there.
+local function positionAfter(text: string, length: number): (number, number, boolean)
+	local line, start = 1, 1
+	for at in string.gmatch(string.sub(text, 1, length), "()\n") do
+		line += 1
+		start = (at :: any) + 1
+	end
+	return line, length - start + 2, string.find(string.sub(text, start, length), "[\128-\255]") == nil
+end
+
+-- What has to change to make `source` of the text of a tab, as the arguments of
+-- EditTextAsync. Somebody can be typing elsewhere in it.
+local function changedPart(current: string, source: string): (string, number, number, number, number)
+	local shorter = math.min(#current, #source)
+	local before = longest(shorter, function(length)
+		return string.sub(current, 1, length) == string.sub(source, 1, length)
+	end)
+	local after = longest(shorter - before, function(length)
+		return string.sub(current, -length) == string.sub(source, -length)
+	end)
+	local startLine, startCharacter, countable = positionAfter(current, before)
+	if not countable then
+		before -= startCharacter - 1
+		startCharacter = 1
+	end
+	local endLine, endCharacter
+	endLine, endCharacter, countable = positionAfter(current, #current - after)
+	if not countable then
+		local lineEnd = string.find(current, "\n", #current - after + 1, true)
+		if lineEnd then
+			after = #current - lineEnd
+			endLine, endCharacter = endLine + 1, 1
+		end
+	end
+	return string.sub(source, before + 1, #source - after), startLine, startCharacter, endLine, endCharacter
+end
+
+-- Which line of `new` a line of `old` is now: the one like it with the most like
+-- lines around it, and of those the nearest. Where it is gone, it is where it
+-- stood below the lines before it.
+local function lineNow(old: { string }, new: { string }, line: number): number
+	for above = 0, math.min(line - 1, MOST_LINES_GONE) do
+		local from = line - above
+		local best, most = nil, 0
+		for at, text in new do
+			if text == old[from] then
+				local like = 1 - math.abs(at - from) / (#old + #new)
+				for around = 1, 3 do
+					like += if old[from - around] == new[at - around] then 1 else 0
+					like += if old[from + around] == new[at + around] then 1 else 0
+				end
+				if like > most then
+					best, most = at, like
+				end
+			end
+		end
+		if best then
+			return best + above
+		end
+	end
+	return line
+end
+
 local function setOpenDocumentSource(document: any, source: string, ctx: { [string]: any }?, beforeWrite: (() -> ())?): (boolean, any)
 	local okText, currentText = pcall(document.GetText, document)
 	if okText and currentText == source then
 		return true, nil
 	end
 
-	local okLineCount, lineCount = pcall(document.GetLineCount, document)
-	if not okLineCount or type(lineCount) ~= "number" or lineCount < 1 then
-		return false, "open script document did not report a valid line count"
+	if not okText or type(currentText) ~= "string" then
+		return false, "open script document did not tell its text"
 	end
 
-	local selection = getDocumentSelection(document)
-	local endCharacter = documentLineEndCharacter(document, lineCount)
 	if ctx and ctx.assertSessionOwnership then
 		ctx.assertSessionOwnership()
 	end
 	if beforeWrite then
 		beforeWrite()
 	end
-	local okEdit, success, editErr = pcall(document.EditTextAsync, document, source, 1, 1, lineCount, endCharacter)
+	-- Studio keeps the cursor where text changes before or behind it, and puts it
+	-- to the end of a part that changes around it.
+	local selection = getDocumentSelection(document)
+	local text, startLine, startCharacter, endLine, endCharacter = changedPart(currentText, source)
+	if selection then
+		local within = false
+		for index = 1, 3, 2 do
+			local line, character = selection[index], selection[index + 1]
+			within = within
+				or (line > startLine or line == startLine and character > startCharacter)
+					and (line < endLine or line == endLine and character < endCharacter)
+		end
+		if within then
+			local old, new = string.split(currentText, "\n"), string.split(source, "\n")
+			selection[1], selection[3] = lineNow(old, new, selection[1]), lineNow(old, new, selection[3])
+		else
+			selection = nil
+		end
+	end
+	local okEdit, success, editErr =
+		pcall(document.EditTextAsync, document, text, startLine, startCharacter, endLine, endCharacter)
 	if not okEdit then
 		return false, success
 	end
 	if success == false then
 		return false, editErr or "EditTextAsync failed"
 	end
+	restoreDocumentSelection(document, selection)
 	if ctx and ctx.assertSessionOwnership then
 		ctx.assertSessionOwnership()
 	end
-	restoreDocumentSelection(document, selection)
 	return true, nil
 end
 
@@ -341,13 +461,17 @@ function BridgeScriptDocuments.apply(
 		if target == nil or not target:IsA("LuaSourceContainer") then
 			error("Could not restore open script document " .. table.concat(entry.pathSegments, "."))
 		end
+		-- Somebody can be typing in the tab that stays.
+		if findScriptDocument(target) == entry.document then
+			continue
+		end
 		local sourceChanged, source, selection =
 			sourceState(entry, target, changedSourceInstances, changedSourceKeys, allSourcesChanged)
 		local targetDocument = openScriptDocument(target)
 		if ctx and ctx.assertSessionOwnership then
 			ctx.assertSessionOwnership()
 		end
-		if not sourceChanged and targetDocument ~= entry.document then
+		if not sourceChanged then
 			local okWrite, writeError = setOpenDocumentSource(targetDocument, source, ctx)
 			if not okWrite then
 				error(`Could not restore open script document {target:GetFullName()}: {writeError}`)
@@ -357,9 +481,7 @@ function BridgeScriptDocuments.apply(
 		if ctx and ctx.assertSessionOwnership then
 			ctx.assertSessionOwnership()
 		end
-		if entry.document ~= targetDocument then
-			closeDocument(entry.document, "Could not close replaced script document")
-		end
+		closeDocument(entry.document, "Could not close replaced script document")
 	end
 end
 

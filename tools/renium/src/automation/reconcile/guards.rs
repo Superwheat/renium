@@ -703,24 +703,38 @@ pub(crate) fn capture_studio_project_for_comparison(
     })
 }
 
+/// How long work begins anew while somebody types or builds in Studio. Most of
+/// it fits into one of their pauses.
+const STUDIO_IS_USED: Duration = Duration::from_secs(5);
+
 /// Does `work` again, from what Studio holds by then, where Studio changed
 /// while it was done.
-pub(crate) fn retry_where_studio_changed<T>(mut work: impl FnMut() -> Result<T>) -> Result<T> {
-    match work() {
-        Err(error) if is_transient_studio_capture_change(&error) => {
-            log_global(
-                5,
-                format_args!("[renium] Studio changed meanwhile; going once more: {error:#}"),
-            );
-            work()
+pub(crate) fn retry_where_studio_changed<T>(work: impl FnMut() -> Result<T>) -> Result<T> {
+    retry_within(STUDIO_IS_USED, work)
+}
+
+/// Once more at least, and then until `limit` has passed.
+fn retry_within<T>(limit: Duration, mut work: impl FnMut() -> Result<T>) -> Result<T> {
+    let began = Instant::now();
+    let mut again = false;
+    loop {
+        match work() {
+            Err(error) if is_studio_change(&error) && !(again && began.elapsed() >= limit) => {
+                log_global(
+                    5,
+                    format_args!("[renium] Studio changed meanwhile; going once more: {error:#}"),
+                );
+                again = true;
+            }
+            result => return result,
         }
-        result => result,
     }
 }
 
-pub(crate) fn is_transient_studio_capture_change(error: &anyhow::Error) -> bool {
+fn is_studio_change(error: &anyhow::Error) -> bool {
     let message = format!("{error:#}");
-    message.contains("Studio changed ") && message.contains("retry the sync")
+    error.is::<crate::editor::sync::StudioChangedBeforePush>()
+        || message.contains("Studio changed ") && message.contains("retry the sync")
 }
 
 /// The services Studio changed since `checkpoint`, with those `edited` in the
@@ -886,4 +900,38 @@ fn push_services(
         super::open_place::add_note(&mut summary, format!("{message}."));
     }
     Ok(summary)
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn a_push_finds_the_pause_of_who_types_in_studio() {
+        let typed = || {
+            anyhow::anyhow!(
+                "Bridge method getEditorBinaryOverlayChunk failed: Studio changed ReplicatedStorage while native sync was staged: ReplicatedStorage.Shop (property Source); retry the sync"
+            )
+        };
+        let after = |letters: usize, limit, error: &dyn Fn() -> anyhow::Error| {
+            let mut tries = 0;
+            let sent = retry_within(limit, || {
+                tries += 1;
+                if tries > letters {
+                    Ok(())
+                } else {
+                    Err(error())
+                }
+            });
+            (sent.is_ok(), tries)
+        };
+        let long = Duration::from_secs(60);
+        assert_eq!(after(0, long, &typed), (true, 1));
+        assert_eq!(after(6, long, &typed), (true, 7));
+        let before = || crate::editor::sync::StudioChangedBeforePush.into();
+        assert_eq!(after(3, long, &before), (true, 4));
+        assert_eq!(after(9, Duration::ZERO, &typed), (false, 2), "it ends");
+        let other = || anyhow::anyhow!("Studio has no script Shop");
+        assert_eq!(after(1, long, &other), (false, 1));
+    }
 }

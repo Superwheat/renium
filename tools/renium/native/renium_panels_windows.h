@@ -236,7 +236,7 @@ static void watch()
         bool wasFront = false;
         do
             Sleep(250);
-        while (!complete(isUsed(wasFront) || isWanted() || (lacksTools() && hasTools())));
+        while (!complete(isLookedAt(wasFront) || isWanted() || (lacksTools() && hasTools())));
         CloseHandle(missing);
         CloseHandle(coming);
         watching = false;
@@ -247,7 +247,8 @@ static void watch()
 
 static void start(const std::string& task, const std::string& parent)
 {
-    if (install() && (task == "StartServer" || task == "StartClient") && isTold(heldName(parent)))
+    cameWithTest = isTestWindow(task);
+    if (install() && cameWithTest && isTold(heldName(parent)))
         CreateEventA(nullptr, TRUE, FALSE, heldName(std::to_string(GetCurrentProcessId())).c_str());
 }
 #endif

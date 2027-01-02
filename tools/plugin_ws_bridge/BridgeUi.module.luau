@@ -993,7 +993,6 @@ local function buildSettingsWidget(plugin)
 				paint()
 			end
 		end,
-		closeDropdowns = dropdownCtx.closeAll,
 		open = function()
 			dropdownCtx.closeAll()
 			widget.Enabled = true
@@ -2422,10 +2421,6 @@ function BridgeUi.create(plugin, bridgeInfo)
 			return { decided = true, decision = finished.decision }
 		end
 		return { decided = true, decision = "skip", error = "Review id was not found" }
-	end
-
-	function ui.pendingReviewCount()
-		return if reviewState ~= nil and reviewState.decision == nil then 1 else 0
 	end
 
 	ui.actions.review.Triggered:Connect(function()

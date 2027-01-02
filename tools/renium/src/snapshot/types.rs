@@ -21,8 +21,6 @@ pub(crate) struct SnapshotInstance {
     pub(crate) name: String,
     pub(crate) class_name: RbxUstr,
     pub(crate) properties: Map<String, Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) source_key: Option<String>,
     pub(crate) parent_path: Option<String>,
     pub(crate) attributes: Map<String, Value>,
     pub(crate) debug_id: Option<String>,

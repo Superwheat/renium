@@ -33,7 +33,7 @@ rbx play -s --until 'shared.Ready' --console 40 --shot --stop-after
 - A game that spawns nobody by itself, such as one that begins in a menu, is not waited for. `--no-ready` waits for no player at all.
 - `--at PATH` or `--at X,Y,Z` stands the first player there as `stand(me, ...)` does, and fails the start when they do not get there.
 - After a failed wait or chunk the session stays open. Repeat the corrected chunk with `rbx l --server` or `rbx lc`, not with another start.
-- While a session runs, `play -s` starts nothing (`alreadyRunning`). Its waits and chunks then run in that session, with all that earlier calls changed there. `play -r` starts fresh.
+- While a session runs, `play -s` starts nothing (`alreadyRunning`). Its waits and chunks then run in that session, with all that earlier calls changed there. `play -r` starts fresh. One that the user started in Studio is theirs: `play -r`, `play -x` and `test --push` leave it running and say so, and `-w 300` waits until they end it.
 
 ## Wait for a condition and read the result
 
@@ -120,7 +120,7 @@ rbx play -s --saves fresh                           # start over: the copy is re
 - `AwardBadge` returns true and awards nothing (`saves.badges`), while `UserHasBadge` gives the real answer. Without the copy the badge is really awarded.
 - Messages of a published place still reach its live servers. Purchases in Studio are always mocked.
 - Play does not start, and names the line, when the game uses something without a copy, such as `GetDistributedCounter`, `QueueService`, `SavePlaceAsync`, or HTTP requests that can change data on another site. `--block-http` starts it all the same: only GET requests work then.
-- For 40 s after such a test a Play the user starts in Studio still uses the copy.
+- A Play the user starts within about 3 s of the end of such a test still uses the copy, or within 40 s where the test never connected. A later one uses the real saves.
 
 In a place that is not published `--saves copy` works with stores that start empty, and `MessagingService` reaches the test's own server. Without it every store raises an error there and `MessagingService` calls never return, so call them in `task.spawn`. What several servers do together is tested in Edit with `server()` ([live Luau](runtime.md)).
 

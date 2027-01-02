@@ -381,7 +381,7 @@ def map_judged_and_set_down(ctx: Context):
 WALK = (
     "local q = Instance.new('KeyframeSequence') q.Name = 'Walk' q.Loop = true local function key(at, turn) local k = Instance.new('Keyframe') k.Time = at local function pose(name, into, by) local p = Instance.new('Pose') p.Name = name p.CFrame = by or CFrame.new() p.Parent = into return p end "
     "local root = pose('HumanoidRootPart', k) local low = pose('LowerTorso', root) for i, side in { 'Left', 'Right' } do local up = pose(side .. 'UpperLeg', low, CFrame.Angles(math.rad(if i == 1 then turn else -turn), 0, 0)) pose(side .. 'LowerLeg', up) end k.Parent = q end "
-    "key(0, 30) key(0.5, -30) key(1, {end}) q.Parent = game.ServerStorage return true"
+    "key(0, 30) key(0.5, -30) key(1, {end}) for name, at in { Step = 0, Hit = 0.5 } do local m = Instance.new('KeyframeMarker') m.Name = name for _, k in q:GetChildren() do if k.Time == at then m.Parent = k end end end q.Parent = game.ServerStorage return true"
 )
 
 
@@ -396,6 +396,7 @@ def animation_as_poses(ctx: Context):
         shown = ctx.rbx("sc", "--look-at", "R15", "--play", "ServerStorage.Walk", "-o", str(ctx.root / f"walk{end}.png"), timeout=180)
         width, height = _size(ctx.root / f"walk{end}.png")
         ctx.expect(width > 400 and height > 200 and shown.get("motion"), f"poses: {(width, height)} {str(shown.json)[:800]}")
+        ctx.expect("Step 0.00" in str(shown.get("motion")) and re.search(r"Step 0\.00.*Hit 0\.50", str(shown.get("motion"))), f"its markers in their order: {shown.get('motion')}")
         wrong = str(shown.get("looksWrong"))
         ctx.expect(("loop" in wrong) == jumps, f"a loop that ends at {end} degrees: {wrong}")
         ctx.expect(ctx.luau(count) == before, "nothing of it stays in Workspace")

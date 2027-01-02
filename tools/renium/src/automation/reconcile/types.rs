@@ -2166,7 +2166,7 @@ fn chosen_services(args: &crate::cli::PullArgs) -> Result<Option<BTreeSet<String
 
 /// Whether a pull writes what the export says of its services as it stands.
 fn pulls_the_export(args: &crate::cli::PullArgs) -> Result<bool> {
-    if args.export_all_properties || args.layout_src_root.is_some() {
+    if args.layout_src_root.is_some() {
         return Ok(false);
     }
     Ok(config::try_load_project(None, Some(&args.project_root))?
@@ -3527,6 +3527,7 @@ pub(crate) struct ReconcilePushPlan {
     pub(crate) previous_identities: HashMap<(String, String), String>,
     pub(crate) instance_deletes: Vec<EditorInstanceChange>,
     pub(crate) property_removals: Vec<EditorPropertyChange>,
+    pub(crate) removed_joints: Vec<EditorPropertyChange>,
     pub(crate) geometry_properties: HashMap<(String, String), Vec<String>>,
     pub(crate) attribute_only_instances: HashSet<(String, String)>,
     pub(crate) in_place_instances: HashSet<(String, String)>,

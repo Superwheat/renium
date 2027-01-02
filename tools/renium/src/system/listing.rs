@@ -6,7 +6,7 @@ use std::cell::{LazyCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -365,6 +365,45 @@ fn renamed_in_case<'a>(root: &Path, paths: &BTreeSet<&'a PathBuf>) -> HashSet<&'
     renamed
 }
 
+/// Those of `paths` of the folder `root` that are surely not there. Most of
+/// those a plan asks about are not, and one read of a folder tells it for all
+/// that would stand in it. What may be there under another spelling, and what
+/// a folder with much more in it holds, is left to a look of its own.
+fn surely_absent<'a>(root: &Path, paths: &BTreeSet<&'a PathBuf>) -> HashSet<&'a PathBuf> {
+    let mut beside = HashMap::<&Path, Vec<(&PathBuf, &str)>>::new();
+    for path in paths {
+        let name = path.file_name().and_then(|name| name.to_str());
+        let plain = |name: &&str| {
+            name.is_ascii() && !name.contains(['~', ':']) && !name.ends_with(['.', ' '])
+        };
+        let name = name.filter(plain);
+        if let (Some(name), Some(folder)) = (name, path.parent()) {
+            beside.entry(folder).or_default().push((path, name));
+        }
+    }
+    let mut absent = HashSet::new();
+    for (folder, asked) in beside.into_iter().filter(|(_, asked)| asked.len() >= 4) {
+        let most = asked.len() * 8;
+        let there = match fs::read_dir(root.join(folder)) {
+            Ok(entries) => (entries.take(most + 1))
+                .map(|entry| entry.ok()?.file_name().into_string().ok())
+                .map(|name| name.filter(|name| name.is_ascii()))
+                .map(|name| name.map(|name| name.to_ascii_lowercase()))
+                .collect::<Option<Vec<_>>>()
+                .filter(|there| there.len() <= most),
+            Err(error) if error.kind() == ErrorKind::NotFound => Some(Vec::new()),
+            Err(_) => None,
+        };
+        if let Some(there) = there {
+            let there = there.into_iter().collect::<HashSet<_>>();
+            let gone = asked.into_iter();
+            let gone = gone.filter(|(_, name)| !there.contains(&name.to_ascii_lowercase()));
+            absent.extend(gone.map(|(path, _)| path));
+        }
+    }
+    absent
+}
+
 /// What stands at and below `paths` of the folder `root`, each place once, by
 /// its path there.
 pub(crate) fn standing_at<'a>(
@@ -373,8 +412,9 @@ pub(crate) fn standing_at<'a>(
 ) -> Result<Vec<(PathBuf, Kind)>> {
     let (mut single, mut folders) = (Vec::new(), Vec::new());
     let paths = paths.into_iter().collect::<BTreeSet<_>>();
-    let renamed = renamed_in_case(root, &paths);
-    for path in paths.into_iter().filter(|path| !renamed.contains(path)) {
+    let mut left_out = renamed_in_case(root, &paths);
+    left_out.extend(surely_absent(root, &paths));
+    for path in paths.into_iter().filter(|path| !left_out.contains(path)) {
         let at = root.join(path);
         let look = unless_gone(fs::symlink_metadata(&at));
         let look = look.with_context(|| format!("Failed to inspect {}", at.display()))?;
@@ -757,6 +797,58 @@ fn take_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_asked_about_beside_each_other_stands_as_each_look_tells() {
+        let root = crate::tests::support::temp_dir("asked-beside");
+        let put = |file: &str| {
+            let file = root.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "").unwrap();
+        };
+        for file in ["few/A.luau", "few/B.meta.json", "few/Kit/init.luau", "file"] {
+            put(file);
+        }
+        for number in 0..120 {
+            put(&format!("many/{number}.luau"));
+        }
+        put("other/\u{212a}it.luau");
+        let names = [
+            "A.luau",
+            "a.LUAU",
+            "B",
+            "B.meta.json",
+            "B.meta.jsonc",
+            "Kit",
+            "kit",
+            "Kit.luau",
+            "59.luau",
+            "60.luau",
+            "kit.luau",
+            "A.luau.",
+            "KIT~1",
+            "\u{e9}.luau",
+            "file",
+        ];
+        for folder in ["few", "many", "other", "gone", "gone/deeper", ""] {
+            for asked in [&names[..3], &names[..]] {
+                let asked = asked.iter().map(|name| Path::new(folder).join(name));
+                let asked = asked.collect::<Vec<_>>();
+                let absent = surely_absent(&root, &asked.iter().collect());
+                for path in &asked {
+                    let is_there = fs::symlink_metadata(root.join(path)).is_ok();
+                    assert!(!is_there || !absent.contains(path), "{}", path.display());
+                }
+                let told = absent.len();
+                match (folder, asked.len()) {
+                    ("gone" | "gone/deeper", 15) => assert_eq!(told, 12),
+                    ("few", 15) => assert_eq!(told, 7),
+                    ("many" | "other", _) | (_, 3) => assert_eq!(told, 0),
+                    _ => assert!(told > 0),
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_folder_is_listed_once_while_a_read_lasts_and_in_the_order_of_its_paths() {

@@ -736,10 +736,12 @@ fn diff_paired<'a>(
         log_fallback(service, format_args!("extra rows exceed limit"));
         return Ok(BulkDiffOutcome::Fallback);
     }
-    // The rows left over are written later, and their MeshId changes the MeshType.
+    // The rows left over are written later, and their MeshId changes the
+    // MeshType. A joint gets another part together with the place it holds it at.
     edits.retain(|edit| {
-        let is_type = matches!(edit, BulkEdit::Property(_, name, _) if name == "MeshType");
-        !(is_type && left_observed[edit.row()])
+        let goes_along = matches!(edit, BulkEdit::Property(_, name, _)
+            if matches!(name.as_str(), "MeshType" | "C0" | "C1" | "Enabled"));
+        !(goes_along && left_observed[edit.row()])
     });
     let name_of = |row: &'a SettingsBytecodeInstance| (row.parent_index, row.name.as_str());
     let mut names: AHashSet<(bool, Option<usize>, &str)> = AHashSet::new();
@@ -4616,6 +4618,60 @@ mod tests {
             let named = patch.columns.iter().map(|column| &column.property_name);
             assert_eq!(named.collect::<Vec<_>>(), columns);
             assert_eq!(left == [2], is_left);
+        }
+    }
+
+    /// What a joint holds and where go to Studio together: a column would turn
+    /// the joint while it still holds the part it had before.
+    #[test]
+    fn a_joint_that_gets_another_part_keeps_its_place_beside_it() {
+        let row = |id: &str, class: &str, values: &[(&str, Value)]| {
+            let parent = (id != "ws").then_some(0);
+            let mut row = SettingsBytecodeInstance::new(id.into(), id.into(), class.into(), parent);
+            let values = values.iter().cloned();
+            row.properties
+                .extend(values.map(|(name, value)| (name.to_string(), value)));
+            row
+        };
+        let part = |id: &str| json!({"_type": "Ref", "settingsId": id});
+        let at = |x: f64| json!({"_type": "CFrame", "components": [x, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]});
+        let store = |held: &str, x: f64| {
+            let parts = ["torso", "left", "right"].map(|id| row(id, "Part", &[("CFrame", at(x))]));
+            let joint = [
+                ("Part0", part("torso")),
+                ("Part1", part(held)),
+                ("C0", at(x)),
+                ("C1", at(x)),
+                ("Enabled", json!(x == 0.0)),
+            ];
+            let mut instances = vec![row("ws", "Workspace", &[])];
+            instances.extend(parts);
+            instances.push(row("waist", "Motor6D", &joint));
+            encode_settings_bytecode(&SettingsBytecode {
+                version: SETTINGS_BINARY_VERSION,
+                instances,
+            })
+            .unwrap()
+        };
+        for (held, columns, left) in [
+            ("left", &["C0", "C1", "CFrame", "Enabled"][..], &[][..]),
+            ("right", &["CFrame"], &[4]),
+        ] {
+            let outcome =
+                diff_v12_bulk_plain_properties(&store(held, 2.0), &store("left", 0.0), "Workspace");
+            let (patch, rows) = match outcome.unwrap() {
+                BulkDiffOutcome::Patch(patch) => (patch, Vec::new()),
+                BulkDiffOutcome::Hybrid(hybrid) => {
+                    assert!(hybrid.bulk_handled_on_extra.is_empty(), "{held}");
+                    (hybrid.patch.unwrap(), hybrid.extra_desired_rows)
+                }
+                _ => panic!("no patch"),
+            };
+            let named = patch.columns.iter().map(|column| &column.property_name);
+            let mut named = named.collect::<Vec<_>>();
+            named.sort();
+            assert_eq!(named, columns, "{held}");
+            assert_eq!(rows, left, "{held}");
         }
     }
 

@@ -28,7 +28,7 @@ pub(crate) use batch::NativePropertyBatch;
 pub(super) mod input;
 #[path = "macos_packages.rs"]
 mod packages;
-pub(in super::super) use packages::{platform_package_action, platform_package_status};
+pub(in super::super) use packages::platform_package_action;
 
 #[path = "macos_texture_memory.rs"]
 mod texture_memory;

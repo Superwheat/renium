@@ -34,12 +34,4 @@ function BridgeChunking.chunkEncodedString(encoded, startIndex, maxLen, encodeMs
 	}
 end
 
-function BridgeChunking.getCompactInstanceBatchCacheKey(startIndex, maxCount)
-	return "compact:" .. tostring(startIndex or 1) .. ":" .. tostring(maxCount or 300)
-end
-
-function BridgeChunking.getSourceRangeBatchCacheKey(startIndex, maxCount)
-	return "range:" .. tostring(math.max(1, startIndex or 1)) .. ":" .. tostring(math.max(1, maxCount or 64))
-end
-
 return BridgeChunking
