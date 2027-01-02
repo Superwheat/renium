@@ -451,12 +451,12 @@ torso.CFrame = CFrame.Angles(0, 1, 0) torso.Parent = root root.Parent = frame fr
 SCENARIOS = [
     Scenario("PERS-001", "pushes leave who works in Studio", "small", pushes_leave_who_works_in_studio),
     Scenario("PERS-002", "pictures leave the view", "small", pictures_leave_the_view),
-    Scenario("PERS-003", "a test gives the script in front back", "small", a_test_gives_the_script_back),
+    Scenario("PERS-003", "a test gives the script in front back", "small", a_test_gives_the_script_back, exclusive="hands"),
     Scenario("PERS-004", "an agent leaves the user's Play", "small", an_agent_leaves_the_users_play),
-    Scenario("PERS-005", "the window keeps their view", "small", the_window_keeps_their_view, platforms=("nt",)),
-    Scenario("PERS-006", "panels are there for who comes", "small", panels_are_there_for_who_comes, platforms=("nt",)),
-    Scenario("PERS-007", "typing arrives whole beside agents", "small", typing_arrives_whole, platforms=("nt",)),
-    Scenario("PERS-008", "a drag goes where they drag", "small", a_drag_goes_where_they_drag, platforms=("nt",)),
+    Scenario("PERS-005", "the window keeps their view", "small", the_window_keeps_their_view, platforms=("nt",), exclusive="hands"),
+    Scenario("PERS-006", "panels are there for who comes", "small", panels_are_there_for_who_comes, platforms=("nt",), exclusive="hands"),
+    Scenario("PERS-007", "typing arrives whole beside agents", "small", typing_arrives_whole, platforms=("nt",), exclusive="hands"),
+    Scenario("PERS-008", "a drag goes where they drag", "small", a_drag_goes_where_they_drag, platforms=("nt",), exclusive="hands"),
     Scenario("PERS-009", "first pictures leave the undo", "small", first_pictures_leave_the_undo),
     Scenario("PERS-010", "a saved place stays saved", "small", a_saved_place_stays_saved),
 ]

@@ -1776,7 +1776,8 @@ do
 	assert(not original.Visible and not source.Enabled)
 	assert(prepared.assets.loaded == 1 and prepared.assets.pending == 1 and prepared.assets.failed == 1 and prepared.assets.warning)
 	assert(prepared.crop.x == 120 and prepared.crop.y == 153)
-	assert(cloned.Parent == coreGui and api.captureGui({ remove = prepared.token }).ok and cloned.Parent == nil)
+	assert(cloned.Parent == coreGui and api.previewOf(prepared.token) == cloned, "the picture finds its preview")
+	assert(api.captureGui({ remove = prepared.token }).ok and cloned.Parent == nil and api.previewOf(prepared.token) == nil)
 	assert(not api.captureGui({ preview = "Menu", overrides = { "Missing.Visible=false" } }).ok and cloned.Destroyed)
 	local set = { "Enabled=false", "StarterGui.Menu.DisplayOrder=7", "StarterGui.Menu.Panel.Visible=true", "Menu.Name=Shop", "Panel.Ok.Image=a.b=c" }
 	prepared = api.captureGui({ preview = "Menu", overrides = set, waitAssets = 0 })
@@ -1944,6 +1945,23 @@ engine.published = true
 local closing = worded("PurchasePromptApp", { "", "OK" }, nil)
 result = send({ { type = "dismiss", x = 640, y = 300 } })
 assert(#closing == 0 and result.coreGui.hidden ~= nil, "dismiss presses no OK that may buy; it hides the prompt")
+-- Where no click arrives although all there is hidden, it is shown again.
+do
+	reset()
+	local bar = new("Frame", new("ScreenGui", coreGui, { Name = "Reserved" }), { Name = "Bar", Active = true })
+	bar.AbsolutePosition, bar.AbsoluteSize = at(0, 0, 400, 200)
+	local menu = new("ImageLabel", bar, { Name = "Menu" })
+	menu.AbsolutePosition, menu.AbsoluteSize = at(0, 0, 90, 190)
+	local sends, hides = virtualInput.SendMousePosition, 0
+	virtualInput.SendMousePosition = function()
+		hides += if bar.Visible and menu.Visible then 0 else 1
+		error("VirtualInput::SendMousePosition: position (20.0, 70.0) hits CoreGUI.")
+	end
+	message = failure({ { type = "button", x = 20, y = INSET.Y + 20, down = true } })
+	virtualInput.SendMousePosition = sends
+	assert(string.find(message, "The engine reserves this point", 1, true), message)
+	assert(hides == 2 and bar.Visible and menu.Visible, "what was hidden for it")
+end
 for _, case in {
 	{ "PurchasePromptApp", { "OK" }, "OK" },
 	{ "PurchasePromptApp", { "", "OK" }, "OK" },
