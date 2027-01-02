@@ -940,6 +940,98 @@ mod tests {
     }
 
     #[test]
+    fn a_test_starts_only_once_its_requests_go_to_the_copy() {
+        use crate::studio::bridge::routing_tests::{connect_from, edit_info, fixture};
+        use tungstenite::{Message, WebSocket, protocol::Role};
+        const PATHS: [&str; 3] = ["v2/persistence", "v1/persistence", "ums-service"];
+        // What of Studio's three requests arrives here, and what it answers them.
+        let proved = |arrives: &'static [&'static str], answers: [&'static str; 3], published| {
+            let (bridge, pid) = (fixture(), u32::MAX - 9);
+            let session = Arc::new(Session {
+                pid,
+                process: None,
+                place: ("Trade".into(), None),
+                port: 1,
+                token: "own".into(),
+                copy: Stores::default(),
+                activity: Mutex::default(),
+            });
+            let peer = connect_from(pid, &bridge, 0, edit_info("edit", 1));
+            let asked = Arc::clone(&session);
+            let studio = thread::spawn(move || {
+                let mut peer = WebSocket::from_raw_socket(peer, Role::Client, None);
+                let Ok(Message::Text(text)) = peer.read() else {
+                    return;
+                };
+                let request: Value = serde_json::from_str(&text).unwrap();
+                let code = request["params"]["code"].as_str().unwrap();
+                let mut names = code.split('"').filter(|name| name.starts_with("renium"));
+                let name = names.next().unwrap();
+                for path in arrives {
+                    asked.answer(&Request {
+                        method: "GET".into(),
+                        target: format!("apis.roblox.com/{path}/{name}"),
+                        ..Request::default()
+                    });
+                }
+                let result = json!({"ok": true, "results": [answers]});
+                let answer = json!({"id": request["id"], "ok": true, "result": result});
+                (peer.send(Message::Text(answer.to_string().into()))).unwrap();
+            });
+            let told = session.prove(&bridge, published);
+            studio.join().unwrap();
+            let activity = session.activity.lock_recover();
+            (
+                told.map_err(|error| error.to_string()),
+                activity.started_from.clone(),
+            )
+        };
+        assert_eq!(
+            proved(&PATHS, [""; 3], true),
+            (Ok(()), "the real data".into())
+        );
+        // Studio read its stores, and nothing of it came by here.
+        for (arrives, kind) in [
+            (&PATHS[..0], "Data store"),
+            (&PATHS[..1], "Ordered data store"),
+            (&PATHS[..2], "Memory store"),
+        ] {
+            let why = format!("{kind} requests do not go to the separate copy. ");
+            assert_eq!(proved(arrives, [""; 3], true), (Err(why), String::new()));
+        }
+        let refused = ["403: Forbidden", "", ""];
+        let why = "Data store requests fail: 403: Forbidden";
+        assert_eq!(
+            proved(&PATHS, refused, false),
+            (Err(why.into()), String::new())
+        );
+        let from = "empty stores: Studio may not read the real data stores";
+        assert_eq!(proved(&PATHS, refused, true).1, from);
+    }
+
+    #[test]
+    fn a_play_that_runs_with_the_real_saves_is_not_taken_for_a_separate_one() {
+        use crate::studio::bridge::routing_tests::{connect_from, edit_info, fixture};
+        let bridge = fixture();
+        let _studio = connect_from(u32::MAX - 9, &bridge, 0, edit_info("edit", 1));
+        let told = |mode, seeds: &[Seed]| {
+            let told = ensure_running(&bridge, "edit", mode, seeds);
+            told.map_err(|error| error.to_string())
+        };
+        assert_eq!(told(SavesMode::Real, &[]), Ok(()));
+        let why = told(SavesMode::Copy, &[]).unwrap_err();
+        assert!(
+            why.starts_with("Play is already running with the real saves"),
+            "{why}"
+        );
+        let why = told(SavesMode::Fresh, &[]).unwrap_err();
+        assert!(why.contains("rbx play -r --saves fresh"), "{why}");
+        let seed = crate::cli::seed_argument("Coins/5=7").unwrap();
+        let why = told(SavesMode::Real, &[seed]).unwrap_err();
+        assert!(why.contains("Coins/5 was not put in place"), "{why}");
+    }
+
+    #[test]
     fn a_game_without_real_topics_hears_its_own_messages() -> Result<()> {
         let stream = TcpStream::connect(("127.0.0.1", server_port()?))?;
         let hub = "ws://csm.roblox.com/v1/router/?id=&universeId=0";

@@ -126,6 +126,53 @@ fn the_environment_goes_before_what_is_stored_and_a_flag_before_both() {
     assert_eq!(chosen(Some("flag"), None), None);
 }
 
+#[test]
+fn the_settings_of_a_project_stand_for_options_that_were_not_given() {
+    use clap::{CommandFactory as _, FromArgMatches as _};
+    let read = |line: &str, settings: Value| {
+        let words = ["rbx"].into_iter().chain(line.split(' '));
+        let matches = Cli::command().try_get_matches_from(words).unwrap();
+        let mut command = Cli::from_arg_matches(&matches).unwrap().command;
+        apply_command(&mut command, &matches, settings.as_object().unwrap()).unwrap();
+        command
+    };
+    let settings = || {
+        serde_json::json!({
+            "projectRoot": "game", "services": ["Workspace", "Lighting"], "bridgePorts": "9001",
+            "verifyEditorPushSources": true,
+            "liveSync": {
+                "initialSyncPriority": "verify", "initialConflictPreference": "studio",
+                "overridePackages": true,
+            },
+        })
+    };
+    for (line, root, services) in [
+        ("pl", "game", "Workspace,Lighting"),
+        ("pl -r other --services Teams", "other", "Teams"),
+    ] {
+        let Commands::Pull(args) = read(line, settings()) else {
+            unreachable!()
+        };
+        assert_eq!(args.project_root, PathBuf::from(root), "{line}");
+        assert_eq!(args.services.join(","), services, "{line}");
+        assert_eq!(args.bridge.ports, "9001", "{line}");
+    }
+    for (line, side) in [
+        ("lon", "studio"),
+        ("lon --initial-conflict-preference editor", "editor"),
+    ] {
+        let Commands::LiveStart(args) = read(line, settings()) else {
+            unreachable!()
+        };
+        assert_eq!(args.initial_sync_priority.as_deref(), Some("verify"));
+        assert_eq!(args.initial_conflict_preference.as_deref(), Some(side));
+    }
+    let Commands::PushEditorChanges(args) = read("ps", settings()) else {
+        unreachable!()
+    };
+    assert!(args.verify_sources && args.override_packages);
+}
+
 /// The folder the command line names as the project.
 pub(crate) fn named_root(matches: &clap::ArgMatches) -> Option<PathBuf> {
     ["project_root", "root"]

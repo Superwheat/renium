@@ -135,7 +135,8 @@ fn is_time_to_look(looked: &std::path::Path) -> Result<bool> {
         return Ok(false);
     }
     fs::create_dir_all(looked.parent().context("The cache has no folder")?)?;
-    fs::write(looked, "")?;
+    // Windows leaves the time of an empty file that is emptied again.
+    fs::write(looked, "\n")?;
     Ok(true)
 }
 

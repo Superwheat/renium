@@ -121,3 +121,39 @@ pub(crate) fn finalize_native_snapshot(
     })?;
     Ok(validated)
 }
+
+#[test]
+fn a_place_studio_wrote_in_part_replaces_no_file() {
+    use rbx_dom_weak::{InstanceBuilder, WeakDom};
+    let folder = crate::tests::support::temp_dir("native-snapshot");
+    let output = folder.join("Shop.rbxl");
+    fs::write(&output, "the place of before").unwrap();
+    let wrote = |services: &[&str], short: u64| {
+        let temporary = temporary_output_path(&output, 7).unwrap();
+        assert!(temporary.starts_with(&folder) && temporary != output);
+        let services = services.iter().map(|class| InstanceBuilder::new(*class));
+        let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_children(services));
+        let mut bytes = Vec::new();
+        rbx_binary::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
+        fs::write(&temporary, &bytes).unwrap();
+        let roots = NativeSnapshotRoots {
+            exact_service: None,
+            containing_service: Some("Lighting"),
+        };
+        let told = finalize_native_snapshot(&temporary, &output, bytes.len() as u64 - short, roots);
+        told.map(|(instances, _)| instances)
+            .map_err(|error| error.to_string())
+    };
+    let whole = ["Workspace", "Players", "MaterialService", "Lighting"];
+    for (services, short, why) in [
+        (&whole[..], 1, "bytes but wrote"),
+        (&whole[1..], 0, "omitted required service roots"),
+        (&whole[..3], 0, "omitted the Lighting service root"),
+    ] {
+        let told = wrote(services, short).unwrap_err();
+        assert!(told.contains(why), "{told}");
+        assert_eq!(fs::read(&output).unwrap(), b"the place of before");
+    }
+    assert_eq!(wrote(&whole, 0), Ok(4));
+    assert!(fs::read(&output).unwrap().starts_with(b"<roblox!"));
+}

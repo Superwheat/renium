@@ -826,6 +826,16 @@ fn setup_reaches_the_agents_before_studio_has_run() {
     ] {
         assert!(text.contains(said), "{text}");
     }
+
+    let broken = home.0.join(".codex/config.toml");
+    fs::write(&broken, "[mcp_servers.renium\n").unwrap();
+    let gone = setup(&["--uninstall"]);
+    let notes = home.0.join(".claude/CLAUDE.md");
+    assert_eq!(gone["removed"], Value::Null, "{gone}");
+    assert_eq!(gone["agentHintsRemoved"], json!([notes]), "{gone}");
+    assert_eq!(gone["mcpRemoved"], json!([home.0.join(".claude.json")]));
+    assert_eq!(gone["mcpFailed"][0]["path"], json!(broken), "{gone}");
+    assert!(!notes.exists());
 }
 
 #[test]

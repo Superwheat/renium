@@ -208,7 +208,6 @@ pub(crate) fn is_editor_method(method: &str) -> bool {
             "getStudioChangeState"
                 | "verifyPushProof"
                 | "requestProtectedWriteReview"
-                | "configurePropertyCandidates"
                 | "setExportOptions"
                 | "recordSyncCompletion"
         )
