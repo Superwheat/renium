@@ -8,6 +8,7 @@ import difflib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -727,6 +728,24 @@ def a_model_that_gets_another_scale(ctx: Context):
     ctx.rbx("lof", ok=None, timeout=60)
 
 
+def a_folder_without_its_record(ctx: Context):
+    """SYNC-528: a project folder without its `.renium`, as `git clone` gives it, knows after a push what both sides
+    hold, also in the services where that push changed nothing: the next edit of a file there goes to Studio."""
+    _offline(ctx)
+    _push(ctx)
+    for gravity, (kind, restarted) in enumerate((("first", False), ("second", False), ("first", True), ("second", True)), 120):
+        ctx.luau(f"game:GetService('Lighting').Brightness = {gravity / 100} return true")
+        if restarted:
+            ctx.rbx("dm", "stop", os.environ.get("RENIUM_DAEMON_NAME", "default"), ok=None, timeout=60)
+            time.sleep(1)
+        shutil.rmtree(ctx.root / ".renium")
+        for _ in range(1 if kind == "first" else 2):
+            _push(ctx, "--replace-studio")
+        ctx.rbx("bs", "Workspace", "-p", "Gravity", "--num", str(gravity), timeout=60)
+        pushed = ctx.rbx("ps", WORKSPACE, "--yes", ok=None, timeout=120)
+        ctx.expect(pushed.ok and ctx.luau("return workspace.Gravity") == gravity, f"an edit after the {kind} push (Renium started again: {restarted}): {pushed.error}")
+
+
 def filters_under_live_sync(ctx: Context):
     """SYNC-323: under Live Sync too, what `filters` keep from Studio stays there as it is and the files keep their
     work, while all else goes on."""
@@ -983,6 +1002,7 @@ SCENARIOS = [
     Scenario("SYNC-321", "what filters keep out of a push", "small", what_filters_keep_out_of_a_push),
     Scenario("SYNC-322", "a file that holds a model", "small", a_file_that_holds_a_model),
     Scenario("SYNC-526", "a whole service beside filters", "small", a_whole_service_beside_filters),
+    Scenario("SYNC-528", "a folder without its record", "small", a_folder_without_its_record),
     Scenario("SYNC-527", "a model that gets another scale", "small", a_model_that_gets_another_scale),
     Scenario("SYNC-323", "filters under Live Sync", "small", filters_under_live_sync),
     Scenario("SYNC-324", "a class Studio does not know", "small", a_class_studio_does_not_know),
