@@ -51,16 +51,33 @@ local function taskFor(owner)
 	}
 end
 
-local function complete(callback)
+local function resumeNext(till)
+	table.sort(waiting, function(left, right) return left.at < right.at end)
+	if waiting[1] == nil or waiting[1].at > till then
+		return false
+	end
+	local entry = table.remove(waiting, 1)
+	now = math.max(now, entry.at)
+	step(entry.thread, entry.owner)
+	return true
+end
+
+local function pass(seconds)
+	local till = now + seconds
+	while resumeNext(till) do end
+	now = till
+end
+
+local function complete(callback, after)
 	local result = nil
 	taskFor(nil).spawn(function()
 		result = callback()
 	end)
 	while result == nil do
-		table.sort(waiting, function(left, right) return left.at < right.at end)
-		local entry = table.remove(waiting, 1)
-		now = math.max(now, entry.at)
-		step(entry.thread, entry.owner)
+		assert(resumeNext(math.huge), "nothing waits any more")
+	end
+	if after then
+		after()
 	end
 	table.clear(waiting)
 	return result
@@ -288,8 +305,9 @@ local function run(role, code, timeoutSeconds, names, file, later)
 			by = "ann",
 			keepAliveSeconds = later and later.keepAliveSeconds,
 			detach = later and later.detach,
+			goesOn = later and later.goesOn,
 		})
-	end)
+	end, later and later.after and function() later.after(api) end)
 	return result, now - started, api
 end
 
@@ -376,5 +394,23 @@ for _, later in { { keepAliveSeconds = 60, lines = 1 }, { detach = "probe", line
 	printLater("after")
 	assert(answer.ok and #console == later.lines, `{later.detach}: {#console} lines in the console, {answer.error}`)
 	assert(#console == 0 or console[1] == "after", `{console[1]} in the console`)
+end
+-- What a chunk leaves running ends with its time to live, and whoever sent the chunk hears of it.
+for _, goesOn in { true, false } do
+	local runners = services.ServerScriptService.children
+	local before = #runners
+	run("play-server", "task.delay(3000, print)", 10, nil, "probe.luau", { keepAliveSeconds = 60, goesOn = goesOn, after = function(kept)
+		pass(59)
+		assert(#runners == before + 1, `{#runners - before} runners within the time`)
+		pass(2)
+		assert(#runners == before, `{#runners - before} runners after it`)
+		local told = {}
+		kept.news.hand(function(news)
+			told = news
+			return true
+		end)
+		assert(#told == (if goesOn then 1 else 0), `{#told} notes`)
+		assert(not goesOn or told[1].message == "probe.luau" and told[1].by == "ann", serde.encode("json", told))
+	end })
 end
 print("Luau runs last as long as their limit and keep their output")

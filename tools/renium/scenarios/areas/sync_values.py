@@ -697,6 +697,36 @@ def a_whole_service_beside_filters(ctx: Context):
         ctx.expect(ctx.luau(same.replace("SERVICE", service)) == before, f"{service}: what both have was made anew")
 
 
+def a_model_that_gets_another_scale(ctx: Context):
+    """SYNC-527: files from before a model was scaled scale it back in Studio, by a push and with Live Sync on:
+    its parts have the sizes of the files, and nothing of it counts as an edit of somebody in Studio."""
+    _offline(ctx)
+    ctx.luau("""local model = Instance.new("Model") model.Name = "Tower" for i = 1, 3 do local part = Instance.new("Part") part.Name = "P" .. i part.Anchored = true part.Size = Vector3.new(2, 2, 2)
+        part.Position = Vector3.new(0, 500 + 2 * i, 0) part.Parent = model end model.PrimaryPart = model.P1 model.Parent = workspace return true""", timeout=60)
+    _pull(ctx)
+    store = ctx.root / WORKSPACE
+    before = store.read_bytes()
+    for live in (False, True):
+        ctx.luau("workspace.Tower:ScaleTo(2) return true")
+        _pull(ctx)
+        ctx.expect(store.read_bytes() != before, "the files of the larger one")
+        if live:
+            ctx.rbx("lon", timeout=120)
+        store.write_bytes(before)
+        if not live:
+            _push(ctx)
+        told = None
+        for _ in range(60):
+            told = ctx.luau("local m = workspace.Tower return { m:GetScale(), m.P3.Size.X, math.round(m.P3.Position.Y - m.P1.Position.Y) }")
+            if told == [1, 2, 4]:
+                break
+            time.sleep(0.25)
+        ctx.expect(told == [1, 2, 4], f"scaled back (live {live}): {told}")
+        time.sleep(1)
+        ctx.expect(not ctx.rbx("st", timeout=60).get("pendingChanges") and store.read_bytes() == before, f"what Studio did with the scale is no edit there (live {live})")
+    ctx.rbx("lof", ok=None, timeout=60)
+
+
 def filters_under_live_sync(ctx: Context):
     """SYNC-323: under Live Sync too, what `filters` keep from Studio stays there as it is and the files keep their
     work, while all else goes on."""
@@ -953,6 +983,7 @@ SCENARIOS = [
     Scenario("SYNC-321", "what filters keep out of a push", "small", what_filters_keep_out_of_a_push),
     Scenario("SYNC-322", "a file that holds a model", "small", a_file_that_holds_a_model),
     Scenario("SYNC-526", "a whole service beside filters", "small", a_whole_service_beside_filters),
+    Scenario("SYNC-527", "a model that gets another scale", "small", a_model_that_gets_another_scale),
     Scenario("SYNC-323", "filters under Live Sync", "small", filters_under_live_sync),
     Scenario("SYNC-324", "a class Studio does not know", "small", a_class_studio_does_not_know),
     Scenario("SYNC-325", "a missing store for several", "small", a_missing_store_for_several),

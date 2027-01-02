@@ -199,10 +199,10 @@ note(type(wait(0.1)))
 local own = setfenv(function() return answer end, { answer = 42 })
 note(own(), getfenv(own).answer)
 getfenv(0).ofThisChunk = true
-note(ofThisChunk, getfenv(1) == getfenv(0))
+note(ofThisChunk, getfenv(1).ofThisChunk)
 note(pcall(setfenv, own, getmetatable(getfenv(0)).__index))
 workspace.ChildAdded:Connect(function(child) if child.Name == "Ping" then _G.pings = (_G.pings or 0) + 1 end end)
-Instance.new("Folder", workspace).Name = "Ping"
+local ping = Instance.new("Folder") ping.Name = "Ping" ping.Parent = workspace
 task.wait()
 note("pings", _G.pings)
 return told"""
@@ -218,6 +218,77 @@ def threads_of_an_edit_chunk(ctx: Context):
     after = ctx.rbx("l", "--edit", """local last = workspace.Ping last:Destroy() local folder = Instance.new("Folder") folder.Name = "Ping" folder.Parent = workspace
         task.wait(0.1) folder:Destroy() return _G.pings, ofThisChunk""", timeout=60).get("results")
     ctx.expect(after == [1, {"_type": "Nil"}], f"the next chunk: {after}")
+
+
+OWN_WAYS = """local keys = Instance.new("Folder") keys.Name = "Keys"
+local function part(class, name, x, y, z, size) local p = Instance.new(class) p.Name = name p.Anchored = true p.Size = size p.Position = Vector3.new(600 + x, 100 + y, z) p.Parent = keys return p end
+part("Part", "Floor", 0, -0.5, 0, Vector3.new(160, 1, 160)) part("Part", "Goal", 0, 1, -40, Vector3.new(4, 2, 4)) part("Seat", "Chair", -20, 0.5, 20, Vector3.new(4, 1, 4)) part("Part", "Lift", 30, 2, 0, Vector3.one)
+keys.Parent = workspace
+local mover = Instance.new("LocalScript") mover.Name = "KeysMover"
+mover.Source = [[local input, me = game:GetService("UserInputService"), game.Players.LocalPlayer
+game:GetService("RunService").PreSimulation:Connect(function()
+	local root = me.Character and me.Character:FindFirstChild("HumanoidRootPart")
+	if root and me:GetAttribute("OwnKeys") and input:IsKeyDown(Enum.KeyCode.W) then
+		local look = workspace.CurrentCamera.CFrame.LookVector * Vector3.new(1, 0, 1)
+		root.AssemblyLinearVelocity = look.Unit * 16 + Vector3.yAxis * root.AssemblyLinearVelocity.Y
+	end
+end)]]
+mover.Parent = game.StarterPlayer.StarterPlayerScripts
+local back = Instance.new("Script") back.Name = "KeysBack"
+back.Source = [[local home, puts = {}, {}
+game:GetService("RunService").Heartbeat:Connect(function()
+	for _, player in game.Players:GetPlayers() do
+		local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+		if root and player:GetAttribute("NoTeleports") then
+			home[player] = home[player] or root.CFrame
+			if not puts[player] and (root.Position - home[player].Position).Magnitude > 20 then
+				puts[player] = true
+				task.delay(0.15, function() player.Character:PivotTo(home[player]) task.wait(1) puts[player] = nil end)
+			end
+		end
+	end
+end)]]
+back.Parent = game.ServerScriptService
+return true"""
+
+
+def a_game_with_ways_of_its_own(ctx: Context):
+    """PLAY-603: go presses W where a game moves its characters by the keys, and tells later when the game puts back
+    who was teleported; stand gets somebody out of a seat, rec follows a place, and wait compares with <=."""
+    ctx.open_studio()
+    ctx.rbx("l", "--edit", "-", stdin=OWN_WAYS, timeout=60)
+    ctx.rbx("play", "-s", timeout=300)
+    try:
+        _server(ctx, "stand(me, Vector3.new(600, 100, 30)) hum(me).WalkSpeed = 0 me:SetAttribute('OwnKeys', true) return true")
+        walked = ctx.rbx("go", "Workspace.Keys.Goal", "-p", "1", ok=None, timeout=120)
+        held = ctx.rbx("lc", "return game:GetService('UserInputService'):IsKeyDown(Enum.KeyCode.W), (root(me).Position - workspace.Keys.Goal.Position).Magnitude < 8", "1", timeout=60).get("results")
+        ctx.expect(walked.ok and held == [False, True], f"a walk by the keys: {held} {str(walked.json)[:800]} {walked.error[:600]}")
+
+        _server(ctx, "me:SetAttribute('OwnKeys', false) me:SetAttribute('NoTeleports', true) hum(me).WalkSpeed = 16 return true")
+        away = ctx.rbx("go", "600,100,60", "--tp", "-p", "1", ok=None, timeout=60)
+        time.sleep(1)
+        later = _server(ctx, "return (root(me).Position - workspace.Keys.Goal.Position).Magnitude < 8")
+        ctx.expect(away.ok and later.get("results") == [True] and "did not stay where" in later.stderr, f"put back by the game: {away.json} {away.error[:400]} then {later.json} {later.stderr[:600]}")
+    finally:
+        _stop(ctx)
+    ctx.rbx("play", "-s", timeout=300)
+    try:
+        sat = _server(ctx, """stand(me, Vector3.new(600, 100, 30)) workspace.Keys.Chair:Sit(hum(me)) till(function() return hum(me).SeatPart end, 3)
+            local seated = hum(me).SeatPart ~= nil
+            local stood = stand(me, workspace.Keys.Goal)
+            return seated, hum(me).SeatPart == nil, (root(me).Position - workspace.Keys.Goal.Position).Magnitude < 8, workspace.Keys.Chair.Position == Vector3.new(580, 100.5, 20), stood""").get("results")
+        ctx.expect(sat[:4] == [True, True, True, True], f"out of a seat: {sat}")
+        _server(ctx, "rec(function() return workspace.Keys.Lift.Position end) task.spawn(function() for i = 1, 20 do workspace.Keys.Lift.Position += Vector3.zAxis task.wait(0.05) end end) return true")
+        time.sleep(2)
+        kept = json.dumps(_server(ctx, "return rec()").json)
+        ctx.expect("walked 20 studs" in kept, f"the way of the place: {kept[:900]}")
+        _server(ctx, "me:SetAttribute('Coins', 5) task.delay(1, function() me:SetAttribute('Coins', 3) end) return true")
+        met = ctx.rbx("wait", "-p", "1", "me@Coins<=3", "-t", "10", ok=None, timeout=60)
+        missed = ctx.rbx("wait", "-p", "1", "me@Coins<=2", "-t", "1", ok=None, timeout=60)
+        ctx.expect(met.ok and not missed.ok, f"<= : {met.json} {met.error} {missed.json} {missed.error}")
+    finally:
+        _stop(ctx)
+        ctx.rbx("l", "--edit", "workspace.Keys:Destroy() game.StarterPlayer.StarterPlayerScripts.KeysMover:Destroy() game.ServerScriptService.KeysBack:Destroy() return true", ok=None, timeout=60)
 
 
 def saves_survive_the_end_of_play(ctx: Context):
@@ -1170,6 +1241,7 @@ SCENARIOS = [
     Scenario("PLAY-140", "many and cheating clients", "small", many_and_cheating_clients),
     Scenario("PLAY-141", "servers in one Edit chunk", "small", servers_in_one_edit_chunk),
     Scenario("PLAY-602", "threads of an Edit chunk", "small", threads_of_an_edit_chunk),
+    Scenario("PLAY-603", "a game with ways of its own", "small", a_game_with_ways_of_its_own, exclusive=True),
     Scenario("PLAY-142", "saves survive the end of Play", "small", saves_survive_the_end_of_play),
     Scenario("PLAY-143", "a start with everything", "small", a_start_with_everything),
     Scenario("PLAY-144", "ends of a start", "small", ends_of_a_start, exclusive=True),

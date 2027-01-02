@@ -46,6 +46,8 @@
 - **Scripts with `const`**, which Roblox takes as a word of Luau now. `rbx ck`, edits, `rbx l` and `rbx test --offline` called them invalid. Renium's own Luau is 0.728 now, it was 0.709.
 - **Single pictures of a film made on a Mac:** `rbx rf --frame`, `--at-ms` and the sheets show the one that was asked for. About every fifth time it was the one after it.
 - **`rbx re -o film.mp4`** puts the film there. It ended the recording and wrote nothing at that path. With an ending that is neither `.mp4` nor `.png` it now refuses and the recording goes on.
+- **`stand` for somebody who has just sat down:** they get up and the seat stays where it is. They stayed in it and took it along to the new place.
+- **`getfenv()` and `setfenv(1, ...)` in `rbx l --edit`** mean the chunk that calls them, as in any script. What a chunk set that way was gone for it.
 - **`rbx pl --export-all-properties`** is gone. It had no effect any more: a pull wrote the same files with and without it.
 - **Settings of older versions in the editor.** The extension no longer refuses a settings file that still holds one that is gone, such as `playTeleportNative`.
 - **Commit & Push in the editor works in a project without an `instances` folder.** It ended with "pathspec 'instances' did not match any files".

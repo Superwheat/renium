@@ -500,6 +500,10 @@ do
 	list.CanvasPosition, list.AbsoluteSize = Vector2.zero, Vector2.new(400, 400)
 	settle()
 
+	window.Enabled = false
+	press(find(plugin.widgets.ReniumStatus, "Action"))
+	assert(seen(window), "its notice opens the review")
+
 	local function decided() return ui.getEditorPushReviewDecision({ reviewId = asked.reviewId }) end
 	assert(decided().decided == false)
 	press(find(window, "Apply"))

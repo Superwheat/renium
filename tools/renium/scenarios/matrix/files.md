@@ -88,7 +88,8 @@ Size small = baseplate fixture. All rows run on Windows, macOS and Linux.
 | LOOK-102 | how much it shows | `sc --fov --level` at two widths | the same share of the height; camera and level as before |
 | LOOK-103 | light and eyes | `sc --lit` in a closed dark room, `--from spawn` with one spawn and with two | much brighter; Lighting as before; eyes above the spawn, of two the one beside what it looks at |
 | LOOK-104 | maps | `sc --look-at` a map with a table that floats, `bs --ground --push` | the table by name; table and cup lower in Studio; nothing floats |
-| LOOK-105 | animations | `--look-at R15 --play` of two KeyframeSequences | poses and `motion`; the loop that jumps; nothing left in Workspace |
+| LOOK-601 | a plugin's panel | `sc --preview PluginGuiService.NAME` of a red panel | the picture is red; the panel stays, its copy does not |
+| LOOK-105 | animations | `--look-at R15 --play` of two KeyframeSequences, one with markers | poses and `motion` with the markers in their order; with `--frames-ms` from its start; the loop that jumps; nothing left in Workspace |
 | LOOK-106 | a player's screen | `sc -p 1 --crop` with two forms of a path, `--annotate`, `--no-ui --wait-assets`, `inp click X,Y@480` | the element alone; no interface and no wait for its pictures; the click lands |
 | LOOK-107 | devices | `dev set` of phone, tablet, `1920x1200` and `4k`, `sc`, `dev set` of several with `--shot` | both lower corners of the screen in the picture; a picture of each; off at the end |
 | LOOK-108 | levels in Play | `gfx auto`, `gfx set --play` to neighbors, `sc --level`, `--size`, `rs --size`, a far `--look-at` | the level set a second later and after each |
