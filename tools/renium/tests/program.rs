@@ -875,17 +875,22 @@ fn an_update_replaces_the_installed_renium_or_leaves_it_as_it_was() {
             };
         }
         command = installed;
-        let done = command
+        command
             .env("PATH", format!("{}:{path}", programs.display()))
             .env("RENIUM_UPDATE_PUBLIC_KEY", &public)
-            .env("RENIUM_DAEMON_NAME", "program-test")
-            .output()
-            .unwrap();
-        let said = [done.stdout, done.stderr].concat();
-        (
-            done.status.success(),
-            String::from_utf8_lossy(&said).into_owned(),
-        )
+            .env("RENIUM_DAEMON_NAME", "program-test");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let done = command.output().unwrap();
+            let said = [done.stdout, done.stderr].concat();
+            let said = String::from_utf8_lossy(&said).into_owned();
+            // Nothing is installed while the daemon of a test beside this one
+            // has the usual ports.
+            let waits = said.contains("are still in use") && std::time::Instant::now() < until;
+            if !waits {
+                return (done.status.success(), said);
+            }
+        }
     };
 
     let update = |manifest: &str, more: &[&str]| update_of(&root.join("renium"), manifest, more);
