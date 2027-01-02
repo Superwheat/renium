@@ -4,6 +4,8 @@
 #include "../renium_weak_windows.cpp"
 #else
 #include <arpa/inet.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include "../renium_weak_macos.cpp"
 #endif
 #include <cstdio>
@@ -147,11 +149,20 @@ bool LeavesOwnPacketsAlone() {
 }
 #endif
 
+int longer = 1;
 double Works() {
-    volatile double value = 1;
-    const auto begun = Clock::now();
-    for (int at = 0; at < 40'000'000; ++at) value = value * 1.0000001;
-    return Seconds(Clock::now() - begun).count();
+    double took = 0;
+    std::thread([&] {
+#ifndef _WIN32
+        // As what draws and runs scripts in Studio, which comes before others.
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+        volatile double value = 1;
+        const auto begun = Clock::now();
+        for (int at = 0; at < 40'000'000 * longer; ++at) value = value * 1.0000001;
+        took = Seconds(Clock::now() - begun).count();
+    }).join();
+    return took;
 }
 
 void WorksSlowerFromItsFirstPacket() {
@@ -176,10 +187,43 @@ bool WorksSoMuchSlower() {
     IN_TIME(slowed > 3 && slowed < 8 && after < 1.5);
     return true;
 }
+
+#ifndef _WIN32
+// Other Studios keep every processor busy with threads that come before most.
+// A player has to stay as slow beside them.
+bool StaysSlowOnABusyComputer(const char* self) {
+    const auto busy = fork();
+    CHECK(busy >= 0);
+    if (!busy) {
+        execl(self, self, "busy", nullptr);
+        _exit(1);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    // So long that the turns of the others even out.
+    longer = 5;
+    const bool slow = WorksSoMuchSlower();
+    kill(busy, SIGKILL);
+    waitpid(busy, nullptr, 0);
+    return slow;
 }
 
-int main() {
-#ifdef _WIN32
+[[noreturn]] void KeepsBusy() {
+    alarm(20);
+    for (unsigned left = std::thread::hardware_concurrency(); left; --left)
+        std::thread([] {
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+            for (;;) Awake();
+        }).detach();
+    for (;;) pause();
+}
+#endif
+}
+
+int main(int argc, char** argv) {
+#ifndef _WIN32
+    if (argc > 1) KeepsBusy();
+#else
+    (void)argc, (void)argv;
     WSADATA winsock;
     CHECK(WSAStartup(MAKEWORD(2, 2), &winsock) == 0);
     // The other tests keep every processor busy meanwhile.
@@ -190,4 +234,8 @@ int main() {
     KnowsItsOwnPort();
     WorksSlowerFromItsFirstPacket();
     Try(WorksSoMuchSlower);
+#ifndef _WIN32
+    static const char* self = argv[0];
+    Try([] { return StaysSlowOnABusyComputer(self); });
+#endif
 }

@@ -705,6 +705,19 @@ do
 	graphics.comeBack()
 	same(renderSettings.QualityLevel.Value, 0, "automatic graphics after a test in which Edit was given a level")
 	assert(graphics.isLeft(), "what Studio saved of it ends with a simulated device")
+	same(graphics.told(), nil, "automatic graphics that Studio has not ended yet")
+	local function isTold(moment)
+		told = graphics.told()
+		assert(told and string.find(told, "Play draws at level 5 of 21, which Studio saved during a test", 1, true), `{moment}: {told}`)
+		assert(graphics.handle({ action = "restore" }).left, moment)
+	end
+	renderSettings.QualityLevel = levels[5]
+	isTold("the level that Studio goes back to")
+	graphics.forgetLeft()
+	renderSettings.QualityLevel = levels[5]
+	isTold("the same where no simulated device could end it")
+	savedLevel, renderSettings.QualityLevel = 0, levels[0]
+	same(graphics.told(), nil, "the level once it is automatic")
 	lentMark = nil
 	looking = false
 	advance(0.6)

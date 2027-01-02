@@ -9457,11 +9457,12 @@ pub(crate) fn stop_play_session(
         }
     }
     let had_device = session_device.is_object();
+    let restores_device = had_device && !own_processes;
     let leaves_level =
         [&result, &result["status"]].map(|status| status["restoringDevice"] == true) != [false; 2];
-    if !own_processes && (had_device || leaves_level) {
+    if restores_device || leaves_level {
         match device::restore(bridge, edit_runtime_id) {
-            Ok(()) if had_device => result["device"] = json!("restored"),
+            Ok(()) if restores_device => result["device"] = json!("restored"),
             Ok(()) => {}
             Err(error) => {
                 result["deviceError"] = json!(format!(

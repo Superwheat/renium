@@ -17,6 +17,8 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 	local beforeTest = {}
 	local lent = nil
 	local coming, unsaved = nil, nil
+	-- Whether the end of a simulated device was to make the level automatic.
+	local ended = false
 	local api = {}
 	local levelsByValue = {}
 	local maximum = 0
@@ -140,7 +142,7 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 				lend(service, value)
 				return
 			end
-			coming = nil
+			coming, ended = nil, false
 			if mark.read() and mark.inTest() then
 				markOwn(value)
 			else
@@ -174,10 +176,14 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 		end
 	end
 
-	-- Whether the daemon has to end the level that Studio saved, for automatic
-	-- graphics in Edit.
+	-- Whether Studio goes on with a level that it saved, where Edit is to have
+	-- automatic graphics. Without its bar of devices nothing ends that one.
 	local function isToEnd()
-		return if not frames and not mark.inTest() and api.isLeft() then true else nil
+		if frames or mark.inTest() then
+			return nil
+		end
+		ended = ended and read(getSettings()).play ~= 0
+		return if ended or api.isLeft() then true else nil
 	end
 
 	function api.handle(params)
@@ -298,6 +304,7 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 
 	function api.forgetLeft()
 		mark.write(nil)
+		ended = true
 	end
 
 	function api.isManual()
@@ -389,6 +396,9 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 				return `{if key == "play" then "Play" else "Edit"} draws at level {level} of {maximum} since \`rbx gfx\` set it, {if before == 0
 					then "automatic" else tostring(before)} before: \`rbx gfx restore\` puts it back`
 			end
+		end
+		if levels.play ~= 0 and isToEnd() then
+			return `Play draws at level {levels.play} of {maximum}, which Studio saved during a test, and not automatically as before: \`rbx gfx auto\` ends that in a Studio with a window`
 		end
 		return nil
 	end

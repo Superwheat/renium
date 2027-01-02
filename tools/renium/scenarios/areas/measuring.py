@@ -191,6 +191,8 @@ def level_of_a_player_with_its_own_process(ctx: Context):
     _played(ctx, "-p", "1", "--mode", "play")
     level = lambda *player: ctx.rbx("gfx", *player, timeout=60).pointer("/settings/play")
     try:
+        if not HEADLESS:
+            ctx.rbx("gfx", "auto", timeout=60)
         before = level()
         ctx.rbx("gfx", "set", "--play", "21", "-p", "1", timeout=60)
         ctx.rbx("l", "--server", (
@@ -212,7 +214,12 @@ def level_of_a_player_with_its_own_process(ctx: Context):
         ctx.expect(own.get("ordinaryPlay") is None, f"no note for a player of its own: {own.get('ordinaryPlay')}")
         _stop(ctx)
         time.sleep(3)
-        ctx.expect(level() == before, f"the level from before the test, {before}: {level()}")
+        if HEADLESS and before == 0 and level() != 0:
+            # Without a window nothing makes a level automatic that Studio has saved.
+            ctx.expect("which Studio saved during a test" in str(ctx.rbx("status", timeout=60).json), "status tells of the level that Studio saved")
+            ctx.expect_in("without a window", str(ctx.rbx("gfx", "restore", timeout=60).get("note")), "what gfx restore can't put back")
+        else:
+            ctx.expect(level() == before, f"the level from before the test, {before}: {level()}")
         _played(ctx)
         shared = ctx.rbx("perf", "-p", "1", "--seconds", "1", timeout=120)
         ctx.expect("more FPS than these" in str(shared.get("ordinaryPlay")), f"the note of an ordinary Play: {str(shared.json)[:600]}")

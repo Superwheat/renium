@@ -269,6 +269,11 @@ private:
     /// ran: stopping many takes a while, and none runs at once when it may. It
     /// works only while the thread of `Run` does not, so both need one processor.
     void Gauge() {
+#ifdef __APPLE__
+        // As the threads that draw and run scripts: one that waits longer for a
+        // processor than they do counts too little of their time.
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
         auto last = Clock::now();
         for (int turn = turns_; runs_; Awake()) {
             const int now = turns_;

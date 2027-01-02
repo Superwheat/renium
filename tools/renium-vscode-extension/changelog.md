@@ -14,6 +14,8 @@
 - **`rbx gfx auto` in Edit holds.** Studio went back to the level it had saved within two seconds. In a Studio without a window it still does, and the answer says so.
 - **A test that starts right after `rbx gfx`** draws at the new level. Within the first half second it could take the one that Studio had saved before.
 - **A graphics level set in Edit while a test runs** ends with the test. It stayed in Studio's settings for good. `rbx status` now tells of a level that `rbx gfx` set and nobody put back.
+- **Automatic graphics after a test whose player has a window of its own** come back. Where a Studio without a window keeps the level that it saved, `rbx status` and `rbx gfx restore` say so; `restore` only said `restored`.
+- **A player slowed by `rbx pf` on a busy Mac** stays as slow as asked. Beside other Studios it was hardly slower than usual, 1.0 to 1.8 times in place of 4.
 - **`rbx gfx` without `-p`, or Luau in Edit that sets a graphics level,** now says when the running player has a process of its own and keeps its level.
 - **`rbx perf` says when the FPS are not those of a player.** In an ordinary Play the server and the editor work in the same frames; `ordinaryPlay` names the command that gives the player a process of its own.
 - **Renium's own share of a measurement with many sounds.** It looked at every playing sound ten times a second, also while it measured and in players slowed by `rbx pf`, where that took a part of almost every frame.
