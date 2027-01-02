@@ -1309,6 +1309,137 @@ mod tests {
         assert!(told.contains("saved state is invalid"), "{told}");
     }
 
+    const SMALL: &str = "redmi-2-2015";
+
+    fn measured(key: String, single: f64, multi: f64) -> Calibration {
+        Calibration {
+            version: CALIBRATION_VERSION,
+            key,
+            created_unix_ms: 1,
+            baseline: BenchmarkSample::default(),
+            profiles: BTreeMap::from([(SMALL.to_string(), BenchmarkSample { single, multi })]),
+        }
+    }
+
+    #[test]
+    fn a_device_is_offered_once_this_computer_was_measured_for_it() {
+        let file = crate::tests::support::temp_dir("offered").join("performance-profile.json");
+        let manager = Manager::at(Some(file));
+        let told = |calibration: Option<Calibration>, name: &str| {
+            let state = StoredState {
+                calibration,
+                saved_profiles: BTreeMap::from([(
+                    "mine".to_string(),
+                    control(50, 1, GIB, Priority::Low),
+                )]),
+                ..StoredState::default()
+            };
+            let listed = manager.list(&state).unwrap();
+            let found = listed["profiles"].as_array().unwrap().iter();
+            let mut found = found.filter(|profile| profile["name"] == name);
+            (found.next().unwrap().clone(), listed["calibrated"].clone())
+        };
+        let here = platform::calibration_key;
+        for (calibration, reason) in [
+            (None, "Calibration required"),
+            (
+                Some(measured("another computer".into(), 0.1, 0.1)),
+                "Calibration required",
+            ),
+            (
+                Some(measured(here(), 0.0, 0.1)),
+                "Host cannot enforce this profile's processor count",
+            ),
+            (
+                Some(measured(here(), 0.1, 1.2)),
+                "Aggregate control plan exceeded native host performance during calibration",
+            ),
+        ] {
+            let (device, _) = told(calibration, SMALL);
+            assert_eq!(
+                [&device["available"], &device["reason"]],
+                [&json!(false), &json!(reason)]
+            );
+        }
+        let unmeasured = told(Some(measured(here(), 0.1, 0.1)), "iphone-6s").0;
+        assert_eq!(
+            unmeasured["reason"],
+            "Profile was not measured by the current calibration"
+        );
+        let (device, calibrated) = told(Some(measured(here(), 0.05, 0.1)), SMALL);
+        assert_eq!(calibrated, true);
+        assert_eq!(
+            [
+                &device["available"],
+                &device["reason"],
+                &device["cpuPercent"]
+            ],
+            [&json!(true), &Value::Null, &json!(8.0)]
+        );
+        assert_eq!(device["achievedSingleRatio"], 0.05);
+        assert_eq!(
+            told(None, "mine").0,
+            json!({"name": "mine", "saved": true, "available": true})
+        );
+    }
+
+    #[test]
+    fn a_device_measured_on_another_computer_limits_nothing_until_it_is_measured_here() {
+        let file = crate::tests::support::temp_dir("stale").join("performance-profile.json");
+        let ended = Enrollment {
+            pid: std::process::id(),
+            start_identity: "an older process of this number".into(),
+            backend_locator: "stale".into(),
+            generation: 1,
+            current_commit_bytes: 0,
+            original_affinity_mask: None,
+            original_priority_class: None,
+            residual_membership: false,
+            readback: AppliedReadback::default(),
+            error: None,
+        };
+        let state = StoredState {
+            desired: DesiredProfile::Builtin { name: SMALL.into() },
+            phase: TransitionPhase::Active,
+            calibration: Some(measured("another computer".into(), 0.1, 0.1)),
+            enrollments: vec![ended],
+            ..StoredState::default()
+        };
+        Manager::at(Some(file.clone())).save(&state).unwrap();
+
+        let manager = Manager::at(Some(file.clone()));
+        let asked = |action: &str| {
+            let told = manager.command_with_enrollments(&json!({ "action": action }), &[]);
+            told.unwrap()
+        };
+        let told = asked("show");
+        assert_eq!(
+            [&told["selected"], &told["phase"], &told["studios"]],
+            [&json!(SMALL), &json!("inactive"), &json!([])]
+        );
+        assert_eq!(told["error"], "Calibration is stale; run `rbx pf cal`");
+
+        // A Studio that opens then is known, and nothing of it is limited.
+        manager.enroll(std::process::id()).unwrap();
+        let told = asked("show");
+        let studios = told["studios"].as_array().unwrap();
+        assert_eq!(
+            (studios.len(), &studios[0]["pid"]),
+            (1, &json!(std::process::id()))
+        );
+        assert_eq!(studios[0]["cpuPercent"], Value::Null);
+        assert_eq!(told["phase"], "inactive");
+
+        let told = asked("off");
+        assert_eq!(
+            [&told["selected"], &told["phase"], &told["studios"]],
+            [&Value::Null, &json!("off"), &json!([])]
+        );
+        manager.enroll(std::process::id()).unwrap();
+        assert_eq!(asked("show")["studios"], json!([]), "without a profile");
+        drop(std::fs::remove_dir_all(file.parent().unwrap()));
+    }
+
     #[test]
     fn validates_saved_profile_names() {
         assert_eq!(normalize_saved_name("Low-End").unwrap(), "low-end");
