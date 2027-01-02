@@ -229,6 +229,9 @@ local trackerConfig = {
 	loadPendingStudioChanges = function() end, savePendingStudioChanges = function() end,
 	shouldIgnoreInstance = function() return false end, invalidateRuntimeExportCache = function() end,
 	collisionGroups = { haveChanged = function() return false end },
+	quietValues = { create = function()
+		return { came = function() end, wrote = function() end, look = function() end, glance = function() end }
+	end },
 	terrainProof = { colors = function() return "" end },
 }
 for _, finish in { "finishChangeJournal", "expireChangeJournal" } do
@@ -932,6 +935,39 @@ do
 	trackerConfig.collisionGroups = none
 end
 print("Collision groups: a change in Studio is told once, a push's own is not")
+
+do
+	local none = trackerConfig.quietValues
+	local told = { looks = 0 }
+	trackerConfig.quietValues = { create = function(_, isSynced, note)
+		told.isSynced, told.note = isSynced, note
+		local quiet = none.create()
+		quiet.look = function()
+			told.looks += 1
+		end
+		quiet.came = function(item) told.came = item end
+		quiet.wrote = function(item) told.wrote = item end
+		return quiet
+	end }
+	testGame.ItemChanged = signal()
+	tracker = trackerModule.create(trackerConfig, { ReplicatedStorage = true })
+	tracker.configurePropertyCandidates({ FloatCurve = { "Name" } })
+	local exported = {}
+	tracker.observeExports(function() end, function(item, property) table.insert(exported, `{item.Name}.{property}`) end)
+	tracker.getState({ services = { "ReplicatedStorage" } })
+	local curve = instance("FloatCurve", "Curve", storage)
+	assert(told.isSynced(curve) and not told.isSynced(instance("FloatCurve", "Loose", nil)))
+	local before = tracker.serviceGeneration("ReplicatedStorage")
+	told.note(curve, "ValuesAndTimes")
+	assert(#exported == 1 and exported[1] == "Curve.ValuesAndTimes", "an export must read the keys of the curve again")
+	assert(tracker.serviceGeneration("ReplicatedStorage") > before, "Live Sync must hear of the keys of a curve")
+	storage.DescendantAdded:Fire(curve)
+	tracker.expectPropertyEvent(curve, "Name", "Curve")
+	assert(told.came == curve and told.wrote == curve, "what comes and what is written must reach the comparison")
+	tracker.stop()
+	trackerConfig.quietValues = none
+end
+print("Values without events: a change reaches exports and Live Sync")
 
 for _, shared in { false, true } do
 	testGame.ItemChanged = if shared then signal() else nil
@@ -2481,7 +2517,7 @@ do
 	collection.GetTagged = function() return { localScript } end
 	collection.GetInstanceAddedSignal = function() return tagAdded end
 	collection.GetInstanceRemovedSignal = function() return tagRemoved end
-	for _, mode in { "attribute", "property", "document", "close", "unarm", "stop", "restart", "persistent", "tag-added", "tag-removed", "member-added", "member-removed" } do
+	for _, mode in { "attribute", "property", "quiet", "document", "close", "unarm", "stop", "restart", "persistent", "tag-added", "tag-removed", "member-added", "member-removed" } do
 		for _ = 1, 20 do
 			testGame.ItemChanged = signal()
 			local contentGeneration = 0
@@ -2489,6 +2525,15 @@ do
 			dependencies.BridgeScriptDocuments.unsaved = function() return table.clone(documents) end
 			local proofConfig = table.clone(trackerConfig)
 			proofConfig.exportProofGeneration = function() return contentGeneration end
+			local isQuietChange = false
+			proofConfig.quietValues = { create = function()
+				local quiet = trackerConfig.quietValues.create()
+				quiet.look = function()
+					contentGeneration += if isQuietChange then 1 else 0
+					isQuietChange = false
+				end
+				return quiet
+			end }
 			local observer = trackerModule.create(proofConfig, { ReplicatedStorage = true })
 			observer.getState({ services = { "ReplicatedStorage" }, trackingGuardId = "proof",
 				nativeAttributeRelay = true, deferNativeTracking = true })
@@ -2510,6 +2555,7 @@ do
 				assert(observer.attributeGeneration("ReplicatedStorage") > before,
 					"a copy of the service from before an attribute change passed for the newest")
 			elseif mode == "property" then contentGeneration += 1
+			elseif mode == "quiet" then isQuietChange = true
 			elseif mode == "document" then documents[localScript] = "outside edit"
 			elseif mode == "close" then documents = {}
 			elseif mode == "tag-added" then services.CollectionService.TagAdded:Fire("New")

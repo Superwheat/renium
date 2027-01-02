@@ -204,6 +204,22 @@ fn dated_windows() -> Vec<(Session, Option<SystemTime>)> {
         .collect()
 }
 
+/// The engine of the window that shows the place, where one came after
+/// `before`: the one that was started, or a newer build it handed over to.
+fn opened_since(
+    before: &[(Session, Option<SystemTime>)],
+    target: &StudioReopenTarget,
+) -> Result<Option<u32>> {
+    let mut windows = dated_windows();
+    windows.retain(|window| !before.contains(window));
+    if let Some(why) = windows.iter().find_map(|(window, _)| window.failure()) {
+        bail!("Renium Studio did not start: {why}");
+    }
+    let shows = |place| headless::same_place(&place, target);
+    let opened = (windows.iter()).find(|(window, _)| window.place().is_some_and(shows));
+    Ok(opened.and_then(|(window, _)| window.engine()))
+}
+
 /// Opens a place in a window that stays behind the others, and tells the pid
 /// of its engine.
 pub(crate) fn open(program: &Path, target: &StudioReopenTarget) -> Result<u32> {
@@ -224,15 +240,7 @@ pub(crate) fn open(program: &Path, target: &StudioReopenTarget) -> Result<u32> {
     let mut note = WaitNote::new();
     loop {
         let over = ended();
-        // It may have handed over to a newer build of itself.
-        let mut windows = dated_windows();
-        windows.retain(|window| !before.contains(window));
-        if let Some(why) = windows.iter().find_map(|(window, _)| window.failure()) {
-            bail!("Renium Studio did not start: {why}");
-        }
-        let shows = |place| headless::same_place(&place, target);
-        let opened = (windows.iter()).find(|(window, _)| window.place().is_some_and(shows));
-        if let Some(engine) = opened.and_then(|(window, _)| window.engine()) {
+        if let Some(engine) = opened_since(&before, target)? {
             return Ok(engine);
         }
         ensure!(
@@ -330,4 +338,58 @@ fn a_place_opens_in_the_studio_the_user_chose() {
     put("other/studio", "");
     assert_eq!(usual(), opens("other/studio", Kind::Renium));
     assert_eq!(opener(Kind::Headless), engine);
+}
+
+#[test]
+fn only_a_window_that_came_since_counts_as_the_one_that_opened_the_place() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    const NAME: &str =
+        "studio::renium::only_a_window_that_came_since_counts_as_the_one_that_opened_the_place";
+    if !crate::tests::support::runs_for_a_new_user(NAME) {
+        return;
+    }
+    let local = match cfg!(windows) {
+        true => PathBuf::from(env::var_os("LOCALAPPDATA").unwrap()),
+        false => {
+            let home = PathBuf::from(env::var_os("XDG_DATA_HOME").unwrap());
+            home.join("renium-studio/prefix/drive_c/users/me/AppData/Local")
+        }
+    };
+    let folder = local.join(WINDOWS);
+    fs::create_dir_all(&folder).unwrap();
+    // A window that shows this place in this engine.
+    let shows = |place: u32, engine: u32| {
+        let window = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = window.local_addr().unwrap().port();
+        let edit = serde_json::json!({ "name": "edit", "pid": engine, "unix_pid": engine });
+        let place = serde_json::json!({ "placeId": place, "universeId": 10 });
+        let status = serde_json::json!({ "result": { "place": place, "processes": [edit] } });
+        thread::spawn(move || {
+            for mut asks in window.incoming().flatten() {
+                let asked = BufReader::new(&asks).lines().nth(1);
+                assert!(asked.unwrap().unwrap().contains("status"));
+                writeln!(asks, "{status}").unwrap();
+            }
+        });
+        serde_json::json!({ "port": port, "token": "secret", "pid": 1 })
+    };
+    let write = |name: &str, said: Value| fs::write(folder.join(name), said.to_string()).unwrap();
+    let target = StudioReopenTarget {
+        file: None,
+        game_id: Some(10),
+        place_id: Some(5),
+    };
+    write("1.json", shows(5, 41));
+    let before = dated_windows();
+    assert_eq!(before.len(), 1);
+    let opened = || opened_since(&before, &target).map_err(|error| error.to_string());
+    assert_eq!(opened(), Ok(None), "it was open before");
+    write("2.json", shows(6, 42));
+    write("3.txt", shows(5, 43));
+    assert_eq!(opened(), Ok(None), "it shows another place");
+    write("4.json", shows(5, 44));
+    assert_eq!(opened(), Ok(Some(44)));
+    write("5.json", serde_json::json!({ "error": "no room" }));
+    let why = "Renium Studio did not start: no room";
+    assert_eq!(opened(), Err(why.to_owned()));
 }

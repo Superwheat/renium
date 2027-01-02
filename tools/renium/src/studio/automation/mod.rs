@@ -26,6 +26,7 @@ use crate::cli::{
     UiArgs, WaitUntilArgs,
 };
 use crate::daemon::{can_ask_daemon, daemon_control_request, shortage, try_daemon_control_request};
+use crate::editor::sync::keeps_out_of_undo;
 use crate::snapshot::import::parse_services;
 use crate::studio::bridge::{
     BRIDGE_ROLE_EDIT, BRIDGE_ROLE_PLAY_CLIENT, BRIDGE_ROLE_PLAY_SERVER, BridgeServer, BridgeTarget,
@@ -1134,7 +1135,7 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
         request["file"] = json!(file.map(|name| name.to_string_lossy()));
     }
     if args.own_edit {
-        request["nativeHistorySuppress"] = json!(crate::editor::sync::keeps_out_of_undo(bridge));
+        request["nativeHistorySuppress"] = json!(keeps_out_of_undo(bridge));
         request["tracking"] = json!(args.tracking);
     }
     let kept = request["keepAliveSeconds"].as_f64();
@@ -1741,6 +1742,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         "addPlayers": args.add_players,
         "leave": args.leave,
         "ownedLaunch":args.owned_launch,
+        "usersPlay": args.users_play,
         "mode": args.mode,
         "saves": args.saves,
         "seed": args.seed,
@@ -1763,6 +1765,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
     });
     // A stop names no players, so a session started with -p N stops too.
     let stop_parameters = json!({
+        "usersPlay": args.users_play,
         "mode": args.mode,
         "restart": args.restart,
         "bridgeWaitSeconds": args.bridge.wait_seconds,
@@ -3745,8 +3748,7 @@ fn play_result(
     if args.stop {
         let edit = bridge.runtime_pin_for_selector(BridgeTarget::Edit, None);
         let _stopping = edit.map(|edit| sessions::stopping(&edit.runtime_id, args.restart));
-        let stopped =
-            stop_studio_play_with_bridge_result(bridge, args.owned_launch.as_deref(), wait)?;
+        let stopped = stop_studio_play_with_bridge_result(bridge, Ends::by(&args), wait)?;
         if stopped["action"] == "stop"
             && let Ok(edit) = bridge.runtime_pin_for_selector(BridgeTarget::Edit, None)
         {
@@ -4910,6 +4912,28 @@ struct Saves {
 /// Starts a test in the Edit window the request selected. That window is
 /// resolved once, before the first wait; everything after it addresses the
 /// window by that runtime id.
+/// While the result lives, Studio leaves the panels out of a test that only a
+/// person looks at. It loads them once one comes after that.
+#[cfg(windows)]
+fn hold_panels(edit: Option<u32>) -> Option<impl Sized + use<>> {
+    edit.map(crate::project::workflows::windows_launch::without_panels)
+}
+
+#[cfg(unix)]
+fn hold_panels(edit: Option<u32>) -> Option<impl Sized + use<>> {
+    use crate::studio::native::serializer::hold_panels;
+    let edit = edit.filter(|edit| crate::studio::headless::of(*edit).is_none())?;
+    #[cfg(target_os = "macos")]
+    return hold_panels(edit).ok();
+    #[cfg(target_os = "linux")]
+    {
+        hold_panels(edit, true).ok()?;
+        Some(crate::system::files::OnDrop::new(move || {
+            let _ = hold_panels(edit, false);
+        }))
+    }
+}
+
 fn start_play_with_retries(
     bridge: &BridgeServer,
     plan: PlayLaunchPlan,
@@ -4936,6 +4960,7 @@ fn start_play_with_retries(
     let plan = if lent { PlayLaunchPlan::Multi(1) } else { plan };
     let windows = plan.players().map(|players| u64::from(players) + 1);
     shortage::before_play(edit.as_ref().ok().copied(), windows);
+    let _panels = hold_panels(edit.as_ref().ok().copied());
     if plan.players().is_none()
         && args.trial.is_none()
         && let Some(engine) = edit.ok().and_then(crate::studio::headless::of)
@@ -5085,13 +5110,19 @@ fn start_play_with_retries(
 }
 
 const ALREADY_RUNNING_NOTE: &str = "nothing was started: state from earlier calls remains; rbx play -r starts fresh. When it is another agent's, `-w 300` waits for its end";
+const USERS_PLAY_NOTE: &str = "nothing was started: the user started this Play in Studio, so read in it, change nothing and leave it running; `-w 300` waits until they end it";
 
 /// The answer of a start that found a session running: the controller's
 /// status, marked so the caller does not take what follows for a fresh
 /// session.
 fn already_running_result(mut status: Value, edit_runtime_id: &str) -> Value {
     let mut notes = sessions::news(edit_runtime_id, true);
-    notes.insert(0, ALREADY_RUNNING_NOTE.to_string());
+    let note = if status["launchNonce"].is_string() {
+        ALREADY_RUNNING_NOTE
+    } else {
+        USERS_PLAY_NOTE
+    };
+    notes.insert(0, note.to_string());
     status["alreadyRunning"] = json!(true);
     status["startNote"] = json!(notes.join(". "));
     status
@@ -5239,14 +5270,14 @@ fn start_attempt(
                     missed.find(|missed| !missed.is_empty())
                 });
                 if let Some(missed) = missed.flatten() {
-                    stop_play_session(bridge, edit, Some(&launch.nonce), wait)?;
+                    stop_play_session(bridge, edit, Ends::Launch(&launch.nonce), wait)?;
                     sessions::failed(edit);
                     let reason = format!("its server had another text of {}", missed.join(", "));
                     return Ok(AttemptOutcome::OtherScripts { reason, requested });
                 }
                 sessions::tries(edit, &trial.asked, &trial.said, launch.lent);
                 if let Err(error) = tried {
-                    stop_play_session(bridge, edit, Some(&launch.nonce), wait)?;
+                    stop_play_session(bridge, edit, Ends::Launch(&launch.nonce), wait)?;
                     sessions::failed(edit);
                     return Err(error.context(format!(
                         "The session was ended, for the scripts of {} are not in it",
@@ -5582,32 +5613,6 @@ impl LaunchWatch {
         }))
     }
 
-    /// While the result lives, Studio leaves the panels out of a test that
-    /// only a person looks at, and loads them once one uses its window.
-    #[cfg(windows)]
-    fn hold_panels(&self) -> Option<impl Sized + use<>> {
-        self.edit_pid
-            .map(crate::project::workflows::windows_launch::without_panels)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn hold_panels(&self) -> Option<impl Sized + use<>> {
-        use crate::studio::native::serializer::hold_panels;
-        let has_window = |edit: &u32| crate::studio::headless::of(*edit).is_none();
-        let edit = self.edit_pid.filter(has_window)?;
-        hold_panels(edit, true).ok()?;
-        Some(crate::system::files::OnDrop::new(move || {
-            let _ = hold_panels(edit, false);
-        }))
-    }
-
-    #[cfg(target_os = "macos")]
-    fn hold_panels(&self) -> Option<impl Sized + use<>> {
-        let has_window = |edit: &u32| crate::studio::headless::of(*edit).is_none();
-        let edit = self.edit_pid.filter(has_window)?;
-        crate::studio::native::serializer::hold_panels(edit).ok()
-    }
-
     fn observe(&mut self, status: Option<&Value>, clients: &[Value]) {
         self.begun = self.begun
             || !clients.is_empty()
@@ -5817,7 +5822,6 @@ fn launch_play_session(
     let _child_guard = own_windows.then(|| watch.protect_children(together));
     let own_game = watch.edit_pid.filter(|_| !own_windows);
     let mouse = own_game.and_then(crate::studio::game_mouse::start);
-    let _panels = watch.hold_panels();
     if own_windows {
         watch.hold_last_test();
     }
@@ -6118,7 +6122,7 @@ fn restart_play_result(
     let (plan, note) = restart_plan(&args, previous, running);
     let _stopping = running.then(|| sessions::stopping(&edit_runtime_id, true));
     let stopped = if running {
-        stop_studio_play_with_bridge_result(bridge, None, wait)?
+        stop_studio_play_with_bridge_result(bridge, Ends::by(&args), wait)?
     } else {
         Value::Null
     };
@@ -6273,16 +6277,6 @@ fn play_virtual_input(
     player: Option<&str>,
     actions: Vec<Value>,
 ) -> Result<Value> {
-    #[cfg(target_os = "macos")]
-    let _shield = {
-        let pid = bridge.studio_pid_for_selector(BridgeTarget::Client, player)?;
-        input_inject::has_studio_window(pid)
-            .then(|| {
-                let viewport = client_viewport_size(bridge, player);
-                input_inject::input_shield(&input_inject::window_for_pid(pid, viewport)?)
-            })
-            .transpose()?
-    };
     let mut batches = VecDeque::from(
         if actions
             .first()
@@ -8177,7 +8171,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         && args.annotate.is_none();
     wanted.whole = windowless && any_size;
     let window = access.and_then(|()| capture_window(bridge, use_studio, gui_target, player));
-    let source = match window {
+    let mut source = match window {
         Ok(window) => gui_capture::Source::Window(Box::new(match size.filter(|_| any_size) {
             Some(size) => window.drawn_in(size),
             None => window,
@@ -8208,6 +8202,9 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         Some(output) => output.clone(),
         None => captures::new_file("shot", "png")?,
     };
+    if View::shows_another(&wanted) || args.preview.is_some() {
+        source.keep_still();
+    }
     let view = View::take(bridge, gui_target, player, &wanted, None)?;
     // A picture of one thing is about that thing; another one also says what
     // is wrong on the screen and with what was built since the last one.
@@ -8262,7 +8259,9 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     if let Some(before) = before {
         let token = view.as_ref().map(|view| &view.token);
         let compared = same_as((bridge, gui_target, player), &output, before, token, look);
-        view.map(|view| view.give_back(bridge, None)).transpose()?;
+        let said = view.map(|view| view.give_back(bridge, None)).transpose();
+        source.let_go();
+        said?;
         return compared;
     }
     let taken_from = view.as_ref().filter(|_| args.around.is_none());
@@ -8276,6 +8275,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             gui_capture::capture(args, bridge, gui_target, source, &output, taken_from, see)
         });
     let said = view.map(|view| view.give_back(bridge, None)).transpose();
+    source.let_go();
     let mut picture = picture?;
     picture.wrong.extend(lacks);
     let asked = args.view.look_at.is_some() || args.crop.is_some() || args.preview.is_some();
@@ -8402,6 +8402,12 @@ pub(super) struct View {
 }
 
 impl View {
+    /// Whether `args` ask for another view than the one Studio shows.
+    fn shows_another(args: &CameraArgs) -> bool {
+        let plain = !args.no_ui && !args.lit && args.level.is_none();
+        args.look_at.is_some() || args.from.is_some() || !plain
+    }
+
     /// None when `args` ask for nothing. `watched` is for a recording: the view
     /// outlives the request, up to that time, and what it shows is watched.
     pub(super) fn take(
@@ -8416,8 +8422,7 @@ impl View {
             args.fov.is_none() || !nothing,
             "--fov goes with --look-at or --from"
         );
-        let plain = !args.no_ui && !args.lit && args.level.is_none();
-        if nothing && plain && watched.is_none() {
+        if !Self::shows_another(args) && watched.is_none() {
             return Ok(None);
         }
         let point = args
@@ -8467,6 +8472,9 @@ impl View {
             .map(|(mut known, path)| (known["places"][path].take(), known["lacks"][path].take()));
         let (spots, lacks) = known.unwrap_or_default();
         let runtime = bridge.runtime_pin_for_selector(target, player)?.runtime_id;
+        if target == BridgeTarget::Edit {
+            keeps_out_of_undo(bridge);
+        }
         let mut said = bridge.call_for_selector_runtime_with_timeout(
             "cameraCapture",
             json!({
@@ -9538,14 +9546,14 @@ fn request_play_runtimes_to_stop(
 
 fn stop_studio_play_with_bridge_result(
     bridge: &BridgeServer,
-    owned: Option<&str>,
+    ends: Ends<'_>,
     wait: PollWait<'_>,
 ) -> Result<Value> {
     let edit_runtime_id = bridge
         .runtime_pin_for_selector(BridgeTarget::Edit, None)?
         .runtime_id;
     keep_behind(bridge, &edit_runtime_id)?;
-    stop_play_session(bridge, &edit_runtime_id, owned, wait)
+    stop_play_session(bridge, &edit_runtime_id, ends, wait)
 }
 
 // BindToClose gets 30 seconds; Studio's own teardown gets a further 10.
@@ -9574,6 +9582,28 @@ fn stop_waited_for(waits: &[String], game_ran: bool, began: SystemTime) -> Optio
     }
 }
 
+/// Which test a stop may end.
+#[derive(Clone, Copy)]
+pub(crate) enum Ends<'a> {
+    Any,
+    /// Only one that Renium started, for the user plays in any other.
+    Renium,
+    Launch(&'a str),
+}
+
+impl<'a> Ends<'a> {
+    fn by(args: &'a StartStopPlayArgs) -> Self {
+        let by_agent = crate::daemon::request_caller().is_some_and(|caller| caller.is_agent);
+        match args.owned_launch.as_deref() {
+            Some(launch) => Self::Launch(launch),
+            None if by_agent && !args.users_play => Self::Renium,
+            None => Self::Any,
+        }
+    }
+}
+
+const USERS_PLAY: &str = "The user started this Play in Studio: read in it, change nothing and leave it running. `-w 300` waits until they end it. Only when they asked you to end it: `rbx play -x --users-play`";
+
 /// Ends the test of an Edit window and returns once its DataModels are gone.
 /// A test DataModel drops its bridge channels when Studio unloads its plugins,
 /// after the game's close callbacks and data saves have finished. A test that
@@ -9582,7 +9612,7 @@ fn stop_waited_for(waits: &[String], game_ran: bool, began: SystemTime) -> Optio
 pub(crate) fn stop_play_session(
     bridge: &BridgeServer,
     edit_runtime_id: &str,
-    owned: Option<&str>,
+    ends: Ends<'_>,
     wait: PollWait<'_>,
 ) -> Result<Value> {
     let began = SystemTime::now();
@@ -9601,10 +9631,14 @@ pub(crate) fn stop_play_session(
         .filter(|nonce| !nonce.is_empty())
         .map(str::to_string)
         .or_else(|| single_play_launch_nonce(&state.running));
-    anyhow::ensure!(
-        !ask_runtimes || owned.is_none() || owned == launch_nonce.as_deref(),
-        "A different Play session is active. Check `rbx cs` before stopping it"
-    );
+    match ends {
+        Ends::Launch(launch) => anyhow::ensure!(
+            !ask_runtimes || launch_nonce.as_deref() == Some(launch),
+            "A different Play session is active. Check `rbx cs` before stopping it"
+        ),
+        Ends::Renium => anyhow::ensure!(!ask_runtimes || launch_nonce.is_some(), USERS_PLAY),
+        Ends::Any => {}
+    }
     recording::judge_ending(bridge, &state.running);
     let runtimes = state.running.iter().map(|client| &client["runtimeId"]);
     (runtimes.filter_map(Value::as_str)).for_each(fps::put_back_in);
@@ -10456,10 +10490,44 @@ mod play_state_tests {
     }
 
     #[test]
+    fn an_agent_ends_only_a_play_that_renium_started() {
+        for (launch, ends, ended) in [
+            (Some("play-1"), Ends::Renium, true),
+            (None, Ends::Renium, false),
+            (None, Ends::Any, true),
+        ] {
+            let bridge = fixture();
+            let runs = Arc::new(AtomicBool::new(true));
+            let running = Arc::clone(&runs);
+            data_model(&bridge, edit_info("edit", 20), move |params| {
+                if params["stop"] == true {
+                    running.store(false, Ordering::Relaxed);
+                }
+                json!({
+                    "ok": true,
+                    "running": running.load(Ordering::Relaxed),
+                    "mode": "play",
+                    "launchNonce": launch,
+                })
+            });
+            let result = stop_play_session(&bridge, "edit", ends, &thread::sleep);
+            assert_eq!(runs.load(Ordering::Relaxed), !ended, "{launch:?}");
+            match result {
+                Ok(result) => assert_eq!(result["action"], "stop"),
+                Err(error) => assert_eq!(error.to_string(), USERS_PLAY),
+            }
+        }
+        let note = |status| already_running_result(status, "users-play")["startNote"].take();
+        let note = |status| note(status).as_str().unwrap().to_string();
+        assert!(!note(json!({ "running": true })).contains("play -r"));
+        assert!(note(json!({ "launchNonce": "play-1" })).contains("play -r"));
+    }
+
+    #[test]
     fn a_stop_ends_the_test_once_and_returns_when_its_close_callbacks_have() {
         let (bridge, asked) = solo_session(false);
         let began = Instant::now();
-        let result = stop_play_session(&bridge, "edit", None, &thread::sleep).unwrap();
+        let result = stop_play_session(&bridge, "edit", Ends::Any, &thread::sleep).unwrap();
         assert!(began.elapsed() >= CLOSE_CALLBACKS);
         assert_eq!(result["action"], "stop");
         assert!(studio_play_clients(&bridge, "edit").is_empty());
@@ -10492,7 +10560,7 @@ mod play_state_tests {
             thread::sleep(Duration::from_millis(50));
         }
         let told = told_of_end(&|| {
-            stop_play_session(&bridge, "edit", None, &thread::sleep).unwrap();
+            stop_play_session(&bridge, "edit", Ends::Any, &thread::sleep).unwrap();
         });
         assert_eq!(told, None);
     }
@@ -10540,7 +10608,7 @@ mod play_state_tests {
                 studio.wait().unwrap();
                 window.shutdown(std::net::Shutdown::Both).unwrap();
             });
-            assert!(stop_play_session(&bridge, "edit", None, &thread::sleep).is_err());
+            assert!(stop_play_session(&bridge, "edit", Ends::Any, &thread::sleep).is_err());
         });
         assert!(began.elapsed() < STOP_TIMEOUT / 4);
     }
@@ -10578,7 +10646,7 @@ mod play_state_tests {
                 writeln!(stream, r#"{{"result":{{"play":"Stopped"}}}}"#).unwrap();
             }
         });
-        let result = stop_play_session(&bridge, "edit", None, &thread::sleep);
+        let result = stop_play_session(&bridge, "edit", Ends::Any, &thread::sleep);
         studio.kill().unwrap();
         studio.wait().unwrap();
         fs::remove_file(&file).unwrap();
@@ -10606,7 +10674,7 @@ mod play_state_tests {
                     "sessionDevice": { "action": "set", "device": "iphone_7" },
                 })
             });
-            let result = stop_play_session(&bridge, "edit", None, &thread::sleep).unwrap();
+            let result = stop_play_session(&bridge, "edit", Ends::Any, &thread::sleep).unwrap();
             assert_eq!(result["sessionDevice"]["device"], "iphone_7");
             (result["device"].clone(), restores.load(Ordering::Relaxed))
         };
@@ -10645,7 +10713,7 @@ mod play_state_tests {
         assert!(asked.lock().unwrap().is_empty());
 
         let (bridge, asked) = solo_session(true);
-        let result = stop_play_session(&bridge, "edit", None, &thread::sleep).unwrap();
+        let result = stop_play_session(&bridge, "edit", Ends::Any, &thread::sleep).unwrap();
         assert_eq!(result["action"], "stop");
         assert!(studio_play_clients(&bridge, "edit").is_empty());
         assert!(asked.lock().unwrap().is_empty());
@@ -10658,7 +10726,7 @@ mod play_state_tests {
             assert!(running.is_none(), "{running:?}");
         };
         let stop = |bridge: &BridgeServer| {
-            stop_play_session(bridge, "edit", None, &thread::sleep).unwrap();
+            stop_play_session(bridge, "edit", Ends::Any, &thread::sleep).unwrap();
         };
         for through in [&start as &dyn Fn(&BridgeServer), &stop] {
             let bridge = fixture();

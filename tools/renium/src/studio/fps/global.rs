@@ -197,7 +197,7 @@ fn needs_apply(process: &Process, setting: &Setting, running: bool) -> bool {
     process.revision != setting.revision || !running
 }
 
-fn is_permanent_apply_error(error: &str) -> bool {
+pub(super) fn is_permanent_apply_error(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
     lower.contains("renderschedulerstate")
         || lower.contains("expected 1 studio")

@@ -336,22 +336,31 @@ function BridgeView.create(context)
 		return shelf, note
 	end
 
-	-- In Play the game keeps its camera: ours is there only from the end of
-	-- PreRender to PreAnimation, while the frame is drawn, so neither the
-	-- player's controls nor a camera script notices.
+	-- The game and who works in Edit keep their camera: ours is there only from
+	-- the end of PreRender until the frame is drawn, so neither the controls nor a
+	-- camera script notices, and a part that is dragged goes by what its hand sees.
 	local function lend(view, camera, goal)
+		-- Studio asks to save a place only after a change of the lens.
+		local function set(place, focus, lens)
+			camera.CFrame, camera.Focus = place, focus
+			if camera.FieldOfView ~= lens then
+				context.unseen(function()
+					camera.FieldOfView = lens
+				end)
+			end
+		end
 		local own, mine
 		local function take()
 			if mine == nil or camera.CFrame ~= mine then
 				own = { camera.CFrame, camera.Focus, camera.FieldOfView }
 			end
-			camera.CFrame, camera.Focus, camera.FieldOfView = view.goal, CFrame.new(view.look), view.fov
+			set(view.goal, CFrame.new(view.look), view.fov)
 			mine = camera.CFrame
 		end
 		local function give()
 			if mine then
 				view.actual = camera.CFrame
-				camera.CFrame, camera.Focus, camera.FieldOfView = own[1], own[2], own[3]
+				set(table.unpack(own))
 				mine = nil
 			end
 		end
@@ -368,32 +377,14 @@ function BridgeView.create(context)
 		local name = `ReniumView {HttpService:GenerateGUID(false)}`
 		RunService:BindToRenderStep(name, Enum.RenderPriority.Last.Value + 1000, draw)
 		local drawing = RunService.RenderStepped:Connect(draw)
-		local drawn = RunService.PreAnimation:Connect(give)
+		-- Edit runs none of the steps of a game.
+		local drawn = (if RunService:IsRunning() then RunService.PreAnimation else RunService.Heartbeat):Connect(give)
 		table.insert(view.undo, function()
 			RunService:UnbindFromRenderStep(name)
 			drawing:Disconnect()
 			drawn:Disconnect()
 			give()
 		end)
-	end
-
-	local function hold(view, camera, goal)
-		local kind, frame, focus, fov = camera.CameraType, camera.CFrame, camera.Focus, camera.FieldOfView
-		table.insert(view.undo, function()
-			camera.CameraType = kind
-			camera.CFrame = frame
-			camera.Focus = focus
-			if camera.FieldOfView ~= fov then
-				context.set(camera, "FieldOfView", fov)
-			end
-		end)
-		view.goal = goal()
-		camera.CameraType = Enum.CameraType.Scriptable
-		camera.CFrame = view.goal
-		camera.Focus = CFrame.new(view.look)
-		if camera.FieldOfView ~= view.fov then
-			context.set(camera, "FieldOfView", view.fov)
-		end
 	end
 
 	local function undo(view)
@@ -585,11 +576,7 @@ function BridgeView.create(context)
 	end
 
 	local function show(view, camera, goal)
-		if RunService:IsRunning() and RunService:IsClient() then
-			lend(view, camera, goal)
-		else
-			hold(view, camera, goal)
-		end
+		lend(view, camera, goal)
 		drawn(view.frames)
 		return view.actual or camera.CFrame
 	end

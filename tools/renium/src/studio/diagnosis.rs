@@ -2161,6 +2161,25 @@ mod tests {
         assert!(verdict(None, false).contains("no Renium plugin has connected"));
     }
 
+    #[test]
+    fn a_wait_says_what_it_waits_for_and_a_held_studio_what_holds_it() {
+        use serde_json::json;
+        let awaited = |diagnosis| super::awaited(&diagnosis, 20.4);
+        let starting = json!({ "starting": [{ "pid": 7 }] });
+        assert_eq!(
+            awaited(starting),
+            "Waiting up to 20 s for Studio (pid 7), which is still starting, to connect"
+        );
+        assert_eq!(
+            awaited(json!({})),
+            "Waiting up to 20 s for the project's Studio to connect"
+        );
+        let held = json!({ "heldByPrompt": [7], "permissionPrompts": ["May Studio read?"] });
+        let told = super::held_by_prompt_verdict(&held, 7).unwrap();
+        assert!(told.starts_with("Studio (pid 7) is still opening its place. macOS is asking on this Mac's screen: May Studio read? Ask the user"));
+        assert_eq!(super::held_by_prompt_verdict(&held, 8), None);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn a_crash_notice_does_not_hide_the_documents_prompt() {

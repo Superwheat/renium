@@ -284,10 +284,6 @@ local function taggedInstances(): { [Instance]: boolean }
 	return tagged
 end
 
-local function trim(value: string): string
-	return string.gsub(value, "^%s*(.-)%s*$", "%1")
-end
-
 local function structuredPathKey(pathSegments: { string }?, pathOrdinals: { number }?): string
 	if pathSegments == nil then
 		return ""
@@ -322,23 +318,12 @@ local function normalizeServices(rawServices: any, allowedServices: AllowedServi
 		if itemCount ~= #rawServices then
 			error("Studio change services must be a dense array")
 		end
-	elseif type(rawServices) == "string" then
-		for token in string.gmatch(rawServices, "[^,]+") do
-			local serviceName = trim(token)
-			if not allowedServices[serviceName] then
-				error("Unsupported Studio change service: " .. serviceName)
-			end
-			if not seen[serviceName] then
-				seen[serviceName] = true
-				requested[#requested + 1] = serviceName
-			end
-		end
 	elseif rawServices ~= nil then
-		error("Studio change services must be an array or comma-separated string")
+		error("Studio change services must be an array of service names")
 	end
 
 	if #requested == 0 then
-		if rawServices ~= nil and not (type(rawServices) == "string" and trim(rawServices) == "") then
+		if rawServices ~= nil then
 			error("Studio change services cannot be empty")
 		end
 		for serviceName in pairs(allowedServices) do
@@ -828,6 +813,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		-- serialized, so everything else is read after that.
 		local terrainRequired = relay.services.Workspace == true
 		local terrainPending = deferTerrainProof == true and terrainRequired
+		api.quiet.look()
 		local terrain = if terrainPending then nil else proofTerrain(terrainRequired)
 		if terrain == nil and not terrainPending then return nil, "Terrain proof unavailable" end
 		local attributes = if localObservation == nil then api.nativeAttributeProof() else {}
@@ -937,6 +923,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		if proof == nil or proof.id ~= id then
 			return false, if proofById(id) ~= nil then "a later proof followed it" else "proof retired"
 		end
+		api.quiet.look()
 		local matches, reason = matchesPushState(proof)
 		if not matches then return false, reason end
 		if deferTerrainProof == true and proof.terrainPending == true then
@@ -1817,6 +1804,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				names[beside] = true
 			end
 			state.written[instance] = names
+			api.quiet.wrote(instance)
 			writings += 1
 			if writings == 1 then
 				forgetWritten(0) -- the setter is yet to run, and its signals come after the first look
@@ -2166,6 +2154,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			while not done and os.clock() < deadline do
 				task.wait(math.min(1, deadline - os.clock()))
 				api.noteCollisionGroups()
+				api.quiet.glance()
 			end
 			if not done then
 				timedOut = true
@@ -2528,16 +2517,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		return false, nil
 	end
 
-	local function encodeDirectPropertyValue(instance: Instance, propertyName: string): (boolean, any)
-		local ok, value = pcall(function()
-			return (instance :: any)[propertyName]
-		end)
-		if not ok then
-			return false, nil
-		end
-		return encodeDirectValue(value)
-	end
-
 	local function estimatedValueBytes(value: any, depth: number?): number
 		local currentDepth = depth or 0
 		if currentDepth > 8 then
@@ -2893,8 +2872,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		serviceName: string,
 		scope: string,
 		name: string,
-		capturedOk: boolean?,
-		capturedValue: any,
+		okValue: boolean,
+		value: any,
 		journalValueCaptured: boolean?,
 		journalValue: any
 	): boolean
@@ -2914,17 +2893,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				journalValueCaptured = journalValueCaptured, journalValue = journalValue,
 			})
 			return true
-		end
-		local okValue, value
-		if capturedOk ~= nil then
-			okValue = capturedOk
-			value = capturedValue
-		else
-			if scope == "attribute" then
-				okValue, value = encodeDirectValue(instance:GetAttribute(name))
-			else
-				okValue, value = encodeDirectPropertyValue(instance, name)
-			end
 		end
 		if
 			isExpectedChange(serviceName, {
@@ -3031,8 +2999,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		instance: Instance,
 		serviceName: string,
 		propertyName: string,
-		capturedOk: boolean?,
-		capturedValue: any,
+		okValue: boolean,
+		value: any,
 		journalValueCaptured: boolean?,
 		journalValue: any
 	): boolean
@@ -3041,8 +3009,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			serviceName,
 			"property",
 			propertyName,
-			capturedOk,
-			capturedValue,
+			okValue,
+			value,
 			journalValueCaptured,
 			journalValue
 		)
@@ -4853,6 +4821,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	local function connectDescendantAdded(service: Instance, serviceName: string, signals: any): RBXScriptConnection
 		return service.DescendantAdded:Connect(function(instance)
 			state.arrived, state.arrivedTags = instance, CollectionService:GetTags(instance)
+			api.quiet.came(instance)
 			local journal = state.changeJournal
 			local nativeAdditions = if journal then journal.nativeAdditions else nil
 			-- The end of an import tells a proof of the whole service at once.
@@ -5086,6 +5055,28 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			observePropertyChange(Workspace, "Workspace", "CollisionGroupData")
 		end
 	end
+
+	api.quiet = config.quietValues.create(function(): { Instance }
+		local services = {}
+		for serviceName in allowedServices do
+			table.insert(services, game:FindService(serviceName))
+		end
+		return services
+	end, function(instance: Instance): boolean
+		return proofServiceOf(instance) ~= nil
+	end, function(instance: Instance, propertyName: string)
+		if changedAt then
+			noteChange()
+		end
+		if exportPropertyObserver then
+			exportPropertyObserver(instance, propertyName)
+		end
+		local serviceName = proofServiceOf(instance)
+		if serviceName ~= nil and state.watchedServices[serviceName] and state.syncbackProperties
+			and not state.onlyCodeMode and not shouldIgnoreInstance(instance, serviceName) then
+			recordInstancePropertyChange(instance, serviceName, propertyName)
+		end
+	end)
 
 	function api.watchChanges()
 		api.noteCollisionGroups()
@@ -5737,7 +5728,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		config.invalidateRuntimeExportCache(serviceName)
 	end
 
-	local function unwatchService(serviceName: string, preservePending: boolean?)
+	local function unwatchService(serviceName: string)
 		if state.changeJournal and state.changeJournal.services[serviceName] then
 			return
 		end
@@ -5769,14 +5760,12 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		state.lazyObservedServices[serviceName] = nil
 		state.serviceRoots[serviceName] = nil
 		state.serviceNameByRoot[service] = nil
-		if not preservePending then
-			state.dirtySeqByService[serviceName] = nil
-			clearRestoredPendingService(serviceName)
-			state.fullSyncSeqByService[serviceName] = nil
-			clearPropertyChangesForService(serviceName)
-			clearChangeLogsForService(serviceName)
-			persistPendingServices()
-		end
+		state.dirtySeqByService[serviceName] = nil
+		clearRestoredPendingService(serviceName)
+		state.fullSyncSeqByService[serviceName] = nil
+		clearPropertyChangesForService(serviceName)
+		clearChangeLogsForService(serviceName)
+		persistPendingServices()
 	end
 
 	stopTracking = function(force: boolean?)

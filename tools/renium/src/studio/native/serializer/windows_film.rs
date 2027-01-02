@@ -1,6 +1,6 @@
 //! Studio hands Renium the pictures it draws, for as long as a `FilmHook` lives.
 use super::*;
-use crate::studio::film::{Clock, VERSION};
+use crate::studio::film::{Clock, Kind, VERSION};
 
 const HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/renium-film.dll"));
 /// Studio makes a graphics device for the first recording.
@@ -14,7 +14,7 @@ struct Request {
     host: u32,
     fps: f64,
     done: u32,
-    whole: u32,
+    kind: u32,
     name: [u16; 128],
     error: [u8; 256],
 }
@@ -30,19 +30,22 @@ pub(crate) struct FilmHook {
 
 // SAFETY: it owns its handle of the process, which any thread may use.
 unsafe impl Send for FilmHook {}
+// SAFETY: a shared one offers nothing to call.
+unsafe impl Sync for FilmHook {}
 
 impl FilmHook {
     /// `memory` is the name of what the pictures go to.
     pub(crate) fn start(pid: u32, memory: &str, fps: f64) -> Result<(Self, Clock)> {
-        Ok((Self::of(pid, memory, fps, false)?, Clock::now()))
+        Ok((Self::of(pid, memory, fps, Kind::Film)?, Clock::now()))
     }
 
-    /// The next picture goes to `memory` with all its colors.
-    pub(crate) fn whole(pid: u32, memory: &str) -> Result<Self> {
-        Self::of(pid, memory, 1.0, true)
+    /// One picture with all its colors goes to `memory`, or none while the
+    /// window keeps the one it shows.
+    pub(crate) fn single(pid: u32, memory: &str, kind: Kind) -> Result<Self> {
+        Self::of(pid, memory, 1.0, kind)
     }
 
-    fn of(pid: u32, memory: &str, fps: f64, whole: bool) -> Result<Self> {
+    fn of(pid: u32, memory: &str, fps: f64, kind: Kind) -> Result<Self> {
         let process = ProcessMemory::open_for(NativeOperation::Recording, pid)?;
         let path = helper_file("renium-film", HELPER)?;
         let entry = helper_export_rva(&path, c"ReniumFilm")?;
@@ -52,12 +55,12 @@ impl FilmHook {
             entry: base + entry,
             memory: memory.to_string(),
         };
-        hook.ask(Some((fps, whole)))?;
+        hook.ask(Some((fps, kind)))?;
         Ok(hook)
     }
 
-    fn ask(&self, start: Option<(f64, bool)>) -> Result<()> {
-        let (fps, whole) = start.unwrap_or_default();
+    fn ask(&self, start: Option<(f64, Kind)>) -> Result<()> {
+        let (fps, kind) = start.unwrap_or((0.0, Kind::Film));
         let mut request = Request {
             size: SIZE as u32,
             version: VERSION,
@@ -65,7 +68,7 @@ impl FilmHook {
             host: std::process::id(),
             fps,
             done: 0,
-            whole: whole.into(),
+            kind: kind as u32,
             name: [0; 128],
             error: [0; 256],
         };
@@ -104,4 +107,15 @@ pub(super) fn probe(loaded: &[ModuleEntry], from_file: bool) -> Result<serde_jso
         "This Studio does not draw with Direct3D 11"
     );
     Ok(serde_json::json!({"contract": "swap chains of Direct3D 11; no engine offsets"}))
+}
+
+#[cfg(test)]
+#[test]
+fn a_window_keeps_its_picture_while_others_are_drawn_and_taken() {
+    assert!(
+        crate::tests::support::native_test("renium-film-test")
+            .status()
+            .expect("run Windows picture regression")
+            .success()
+    );
 }

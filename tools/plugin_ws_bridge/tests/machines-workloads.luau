@@ -390,3 +390,13 @@ part(wreck, "Bumper", Vector3.new(0, 3, 6), Vector3.new(4, 1, 1))
 assert(told(wreck) == "Bumper is joined to nothing and falls off when the game runs", told(wreck))
 wreckSeat.Anchored = true
 assert(told(wreck) == "Seat is anchored, so Car stands still until a script unanchors it", told(wreck))
+
+-- A test of it begins with the same faults, the worst first.
+machines = studio(true)
+local cart = new("Model", Workspace, { Name = "Cart" })
+local body = part(cart, "Body", Vector3.new(0, 10, 0), Vector3.new(4, 1, 4))
+local wheel = part(cart, "Wheel", Vector3.new(0, 9.5, 0), Vector3.new(2, 2, 2))
+joint("SpringConstraint", body, wheel, { Stiffness = 0 })
+joint("HingeConstraint", body, wheel)
+local begun = run(machines.watch(cart), body, 1, function() return body.CFrame end)
+assert(string.find(begun, "^Wheel is inside Body and both collide[^\n]+\nSpringConstraint has Stiffness 0"), begun)

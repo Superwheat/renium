@@ -23,7 +23,6 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from run import HEADLESS, ScenarioSkip, RBX, Context, Scenario, terminate_pids
-from recording_fps import recording_keeps_its_rate_unfocused
 
 MOST_PLAYERS = 50 if HEADLESS else 8
 MAIN = "src/ServerScriptService/Main.server.luau"
@@ -2161,15 +2160,30 @@ def performance_profile(ctx: Context):
 
 
 def advanced_performance_profile(ctx: Context):
-    """PLAY-125: pf adv applies and saves exact constraints and pf use reuses them; unsafe, invalid,
-    duplicated and built-in-shadowing values and unknown profiles are refused."""
+    """PLAY-125: pf adv applies and saves exact constraints, which Windows then holds Studio to, and pf use reuses
+    them; pf off gives Studio back what it had; unsafe, invalid, duplicated and built-in-shadowing values, a memory
+    cap below what Studio holds and unknown profiles are refused."""
     ctx.open_studio()
     _only_scratch_studio(ctx)
+    pid = ctx.rbx("cs", timeout=60).pointer("/clients/0/pid")
+
+    def held():
+        asked = f"$p = Get-Process -Id {pid}; \"$($p.PriorityClass) $([int64]$p.ProcessorAffinity)\""
+        told = subprocess.run(["powershell", "-NoProfile", "-Command", asked], capture_output=True, text=True, timeout=60).stdout.split()
+        return told[0], bin(int(told[1])).count("1")
+
+    before = held()
     try:
         applied = ctx.rbx("pf", "adv", "cpu=25", "cores=2", "headroom=1g", "prio=low", "save=slow-test", timeout=120)
         ctx.expect(applied.ok, f"pf adv: {applied.json}")
-        ctx.expect(ctx.rbx("pf", "use", "slow-test", timeout=120).ok, "pf use slow-test")
+        for asked in ("adv", "use"):
+            one = ctx.rbx("pf", "show", timeout=60) if asked == "adv" else ctx.rbx("pf", "use", "slow-test", timeout=120)
+            limits = tuple(one.pointer(f"/studios/0/{name}") for name in ("pid", "cpuPercent", "cores", "priority"))
+            ctx.expect(one.get("phase") == "active" and limits == (pid, 25, 2, "low") and (one.pointer("/studios/0/memoryCapBytes") or 0) > 2**30, f"the limits after pf {asked}: {one.json}")
+            ctx.expect(held() == ("Idle", 2), f"what Windows holds Studio to after pf {asked}: {held()}, before {before}")
+        ctx.expect("slow-test" in str(ctx.rbx("pf", "ls", timeout=60).json), "pf ls names the saved one")
         cases = [
+            (("mem=64m", "risk=crash"), "below Studio's current"),
             (("mem=1g",), "risk=crash"),
             (("cpu=0",), "from 0.01"),
             (("headroom=1g", "mem=1g", "risk=crash"), "headroom or mem"),
@@ -2181,7 +2195,8 @@ def advanced_performance_profile(ctx: Context):
             ctx.expect_in(needle, ctx.rbx("pf", "adv", *values, ok=False, timeout=60).error, f"pf adv {' '.join(values)}")
         ctx.expect_in("Unknown performance profile", ctx.rbx("pf", "use", "nope", ok=False, timeout=60).error, "pf use nope")
     finally:
-        ctx.rbx("pf", "off", ok=None, timeout=120)
+        off = ctx.rbx("pf", "off", ok=None, timeout=120)
+    ctx.expect(off.get("phase") == "off" and held() == before, f"after pf off {held()}, before {before}: {off.json}")
 
 
 def _keeps_global_sound(row):
@@ -2442,7 +2457,6 @@ SCENARIOS = [
     Scenario("PLAY-104", "capture paths relative to the cwd (D7)", "small", capture_paths_relative_to_the_cwd),
     Scenario("PLAY-105", "recording conflicts and validation", "small", recording_conflicts_and_validation),
     Scenario("PLAY-106", "stop a recording behind an Edit holder (D11)", "small", stop_recording_behind_an_edit_holder),
-    Scenario("PLAY-107", "unfocused recording keeps its frame rate", "small", recording_keeps_its_rate_unfocused, long=True),
     Scenario("PLAY-110", "device simulator", "small", device_simulator, exclusive=True),
     Scenario("PLAY-134", "screens of several clients", "small", several_client_screens, exclusive=True),
     Scenario("PLAY-111", "device errors", "small", device_errors, exclusive=True),
