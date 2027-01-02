@@ -989,6 +989,85 @@ mod tests {
     }
 
     #[test]
+    fn windows_of_a_test_start_with_its_connection_and_the_own_one_comes_back() {
+        if !crate::tests::support::runs_for_a_new_user(
+            "studio::automation::network::tests::windows_of_a_test_start_with_its_connection_and_the_own_one_comes_back",
+        ) {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let user = "prefix/drive_c/users/me/AppData/Local/Roblox";
+            let folder = crate::studio::renium::data().unwrap().join(user);
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let file = studio_settings_file().unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        assert!(
+            lend(Preset::High).is_none(),
+            "a Studio that never ran has no settings"
+        );
+        let lines = Stored::NAMES.map(|(_, name)| format!("<float name=\"{name}\">0</float>\n"));
+        let own = format!("<roblox>\n{}</roblox>\n", lines.concat());
+        std::fs::write(&file, &own).unwrap();
+        let held = || std::fs::read_to_string(&file).unwrap();
+        let (first, second) = (lend(Preset::High).unwrap(), lend(Preset::Mid).unwrap());
+        assert_eq!(Stored::read(&held()), Some(Stored::of(Preset::Mid)));
+        drop(first);
+        assert_ne!(held(), own, "another window still starts with it");
+        drop(second);
+        assert_eq!(held(), own);
+    }
+
+    #[test]
+    fn a_connection_of_every_window_is_set_and_told_by_edit() {
+        use crate::studio::automation::play_state_tests::answering;
+        use crate::studio::bridge::routing_tests::{edit_info, fixture};
+        let bridge = fixture();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        let _edit = answering(
+            std::process::id(),
+            &bridge,
+            edit_info("edit", 20),
+            move |method, params| {
+                assert_eq!(method, "networkSimulation");
+                seen.lock().unwrap().push(params.clone());
+                let settings = match params["action"] == "reset" {
+                    true => Preset::Off.values(),
+                    false => Preset::High.values(),
+                };
+                json!({ "ok": true, "settings": settings.lag() })
+            },
+        );
+        let net = |parameters: Value| result(&parameters, &bridge, 1.0);
+        let set = net(json!({ "action": "set", "preset": "high" })).unwrap();
+        assert_eq!(
+            (&set["preset"], &set["player"]),
+            (&json!("high"), &Value::Null)
+        );
+        assert!(
+            set["note"]
+                .as_str()
+                .unwrap()
+                .contains("until `rbx net reset`")
+        );
+        let sent = asked.lock().unwrap().pop().unwrap();
+        assert_eq!(sent["values"], json!(Preset::High.values().lag()));
+        assert_eq!(
+            (&sent["action"], &sent["client"]),
+            (&json!("set"), &json!(false))
+        );
+        assert!(net(json!({ "action": "reset" })).unwrap()["note"].is_null());
+        assert!(net(json!({ "action": "show" })).unwrap()["note"].is_null());
+        let limited = net(json!({ "action": "set", "values": { "inRate": 2.0 } })).unwrap_err();
+        assert!(
+            limited.to_string().starts_with("Only a running test"),
+            "{limited}"
+        );
+    }
+
+    #[test]
     fn a_value_beside_a_preset_replaces_only_its_own() {
         let mut request: NetworkRequest = serde_json::from_value(
             json!({ "action": "set", "preset": "high", "values": { "inDelay": 7.0, "outRate": 2.0 } }),

@@ -86,3 +86,45 @@ fn answered(answer: &Value) -> Result<String> {
     anyhow::ensure!(answer["httpError"] != true, "Roblox answered {text}");
     Ok(text.to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::studio::bridge::routing_tests::{edit_info, fixture};
+    use play_state_tests::answering;
+
+    #[test]
+    fn a_login_is_used_only_while_its_studio_is_connected() {
+        let bridge = fixture();
+        assert!(StudioLogin::connect(&bridge).is_err());
+        let engine = |_: &str, _: &Value| json!({ "ok": true, "results": [{ "Enum": [1] }] });
+        let first = answering(std::process::id(), &bridge, edit_info("first", 20), engine);
+        let login = StudioLogin::connect(&bridge).unwrap();
+        assert_eq!(login.declared, json!({ "Enum": [1] }));
+        first.shutdown(std::net::Shutdown::Both).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !bridge.list_bridge_clients().is_empty() {
+            assert!(Instant::now() < deadline, "the closed Studio stays listed");
+            thread::yield_now();
+        }
+        let _second = answering(std::process::id(), &bridge, edit_info("second", 20), engine);
+        for refused in [
+            login.get("https://apis.roblox.com/a").unwrap_err(),
+            login
+                .post("https://apis.roblox.com/a", "application/json", b"{}")
+                .unwrap_err(),
+        ] {
+            assert!(
+                format!("{refused:#}").contains("No connected Studio bridge found"),
+                "{refused:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_roblox_refuses_is_an_error_with_its_answer() {
+        assert_eq!(answered(&json!({ "text": "{}" })).unwrap(), "{}");
+        let refused = answered(&json!({ "text": "403 no", "httpError": true }));
+        assert_eq!(refused.unwrap_err().to_string(), "Roblox answered 403 no");
+    }
+}

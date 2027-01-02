@@ -38,6 +38,8 @@ use crate::system::captures;
 use crate::system::cores;
 use crate::system::picture_diff::{Comparison, LOOKS_AGAIN, Picture, still_view};
 
+#[cfg(test)]
+mod command_tests;
 mod console;
 pub(crate) use console::is_of_roblox;
 pub(crate) mod device;
@@ -89,6 +91,8 @@ mod visits;
 mod wait_parts;
 mod watched_value;
 mod weak;
+#[cfg(test)]
+mod window_tests;
 
 pub(crate) use console::{
     console_entry_line, get_console_output_command, get_console_output_result,
@@ -9841,7 +9845,9 @@ pub(crate) struct TestLaunch {
 mod play_state_tests {
     use super::*;
     use crate::studio::bridge::BridgeInfoPayload;
-    use crate::studio::bridge::routing_tests::{connect, edit_info, fixture, play_info, runs_in};
+    use crate::studio::bridge::routing_tests::{
+        connect_from, edit_info, fixture, play_info, runs_in,
+    };
     use std::net::TcpStream;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -10360,8 +10366,20 @@ mod play_state_tests {
         info: BridgeInfoPayload,
         answer: impl Fn(&Value) -> Value + Send + 'static,
     ) -> TcpStream {
+        answering(std::process::id(), bridge, info, move |_, params| {
+            answer(params)
+        })
+    }
+
+    /// A `data_model` in the Studio `pid` that answers by method and params.
+    pub(super) fn answering(
+        pid: u32,
+        bridge: &BridgeServer,
+        info: BridgeInfoPayload,
+        answer: impl Fn(&str, &Value) -> Value + Send + 'static,
+    ) -> TcpStream {
         use tungstenite::{Message, WebSocket, protocol::Role};
-        let stream = connect(bridge, 0, info);
+        let stream = connect_from(pid, bridge, 0, info);
         let window = stream.try_clone().unwrap();
         thread::spawn(move || {
             let mut peer = WebSocket::from_raw_socket(stream, Role::Client, None);
@@ -10370,10 +10388,11 @@ mod play_state_tests {
                     continue;
                 };
                 let request: Value = serde_json::from_str(&text).unwrap();
+                let method = request["method"].as_str().unwrap_or_default();
                 let reply = json!({
                     "id": request["id"],
                     "ok": true,
-                    "result": answer(&request["params"]),
+                    "result": answer(method, &request["params"]),
                 });
                 if peer.send(Message::Text(reply.to_string().into())).is_err() {
                     break;

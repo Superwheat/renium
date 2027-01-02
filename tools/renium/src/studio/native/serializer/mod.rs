@@ -362,7 +362,32 @@ pub(crate) fn trigger_studio_action(
 /// Lists or uses the buttons, menus and questions of the plugins in the Studio
 /// window titled `studio_title`, as `renium_studio_plugins.h` takes it.
 pub(crate) fn studio_plugins(pid: u32, request: &str) -> Result<String> {
+    #[cfg(test)]
+    if let Some(window) = stand_in::of(pid) {
+        return window(request);
+    }
     platform_studio_plugins(pid, request)
+}
+
+/// What answers `studio_plugins` in tests for a Studio that is not there.
+#[cfg(test)]
+pub(crate) mod stand_in {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    type Window = dyn Fn(&str) -> anyhow::Result<String> + Send + Sync;
+    static WINDOWS: Mutex<BTreeMap<u32, Arc<Window>>> = Mutex::new(BTreeMap::new());
+
+    pub(crate) fn put(
+        pid: u32,
+        window: impl Fn(&str) -> anyhow::Result<String> + Send + Sync + 'static,
+    ) {
+        WINDOWS.lock().unwrap().insert(pid, Arc::new(window));
+    }
+
+    pub(super) fn of(pid: u32) -> Option<Arc<Window>> {
+        WINDOWS.lock().unwrap().get(&pid).cloned()
+    }
 }
 
 /// What the engines draw in these widgets of the Studio window titled
