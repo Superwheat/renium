@@ -3305,6 +3305,59 @@ fn day_fixture() -> Result<Fixture> {
     Ok(fixture)
 }
 
+/// A value the files have and Studio limits is named until one of them changes
+/// it, whatever else a pull brings of its instance.
+#[test]
+fn a_limited_value_stays_named_when_studio_changes_something_else() -> Result<()> {
+    let mut wrong = Vec::new();
+    for before in ["", KNOWN] {
+        for command in ["pl", "pl ReplicatedStorage", "lon"] {
+            for change in ["another value", "the name", "elsewhere"] {
+                let fixture = day_fixture()?;
+                let below = [
+                    ("lamp", "Lamp", "Folder", "root"),
+                    ("door", "Door", "Folder", "root"),
+                ];
+                let mut day = day_of(&fixture, &below)?;
+                day.edit_row(json!({
+                    "op": "set", "service": "ReplicatedStorage", "path": "lamp",
+                    "attrs": { LIMITED: "more" },
+                }))?;
+                day.run("ps")?;
+                let key = day.identity.pair_key();
+                let noted = || unkept_note(&day.root, &key);
+                let first = noted()?;
+                if !before.is_empty() {
+                    day.run(before)?;
+                }
+                {
+                    let mut studio = day.studio.borrow_mut();
+                    let id = ["lamp", "door"][usize::from(change == "elsewhere")];
+                    let node = studio.nodes.get_mut(id).context("no such instance")?;
+                    if change == "the name" {
+                        node.name = "Torch".into();
+                    } else {
+                        node.attributes.insert("Other".into(), "new".into());
+                    }
+                }
+                day.run_next(command)?;
+                let after = unkept_note(&day.root, &key)?;
+                let name = ["Lamp", "Torch"][usize::from(change == "the name")];
+                let names = |note: &Option<String>, name: &str| {
+                    note.as_ref().is_some_and(|note| note.contains(name))
+                };
+                if !names(&first, "Lamp") || !names(&after, name) {
+                    wrong.push(format!(
+                        "{before:?} {command}, {change}: {first:?}, {after:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
 #[test]
 fn a_script_edited_after_its_save_is_missed_when_the_place_opens_again() -> Result<()> {
     let fixture = day_fixture()?;
