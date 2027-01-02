@@ -3,7 +3,7 @@ use super::file_edits::is_lost_text;
 use super::kept_scripts::{with_kept_scripts, with_moved_scripts, with_synced_scripts};
 use super::lost_files::LostFiles;
 use super::lost_stores::are_script_and_folder;
-use super::moves_across::{MovedAcross, studio_moved_beside_a_removal};
+use super::moves_across::{MovedAcross, has_one_twice, studio_moved};
 use super::unlike_rows::unlike_rows;
 use super::*;
 use crate::snapshot::export::is_store_path;
@@ -42,6 +42,7 @@ pub(crate) fn merge_snapshots_with_changes(
         paired: None,
         aligned: None,
         lost: &[],
+        circles: &[],
         beside: None,
     };
     merge_snapshot_sides(&sides, decisions.into(), known_differences)
@@ -165,8 +166,69 @@ fn merge_sides_across(
     decisions: ConflictDecisions,
     known_differences: Option<&HashSet<PathBuf>>,
 ) -> Result<(ProjectSnapshot, Vec<Conflict>, MergeChanges)> {
-    if !studio_moved_beside_a_removal(sides)? {
-        return merge_files_across(sides, decisions, known_differences);
+    let studio_crossed = studio_moved(sides, false)?;
+    let merge = |follows_studio: bool| {
+        let merge = |circles, decisions| {
+            let how = (follows_studio, circles);
+            merge_moves_across(sides, how, decisions, known_differences)
+        };
+        let stands = |merged: &Result<(ProjectSnapshot, _, _)>| match merged {
+            Ok((project, ..)) => has_one_twice(project).map(|twice| !twice),
+            Err(_) => Ok(false),
+        };
+        // Only where the moves of both sides cannot all stand one of them is asked,
+        // along with what else is open.
+        let merged = merge(None, decisions.clone());
+        let is_open = merged.as_ref().is_ok_and(|(_, asked, _)| !asked.is_empty());
+        let settled = || {
+            let preference = ConflictPreference::Editor;
+            let by_id = decisions.by_id.clone();
+            stands(&merge(None, ConflictDecisions { preference, by_id }))
+        };
+        if merged.is_ok() && (!is_open || !studio_crossed || settled()?) {
+            return merged;
+        }
+        let asked = merge(Some(&[]), decisions.clone());
+        let asks = asked.as_ref().is_ok_and(|(_, asked, _)| !asked.is_empty());
+        if asks || stands(&asked)? {
+            asked
+        } else {
+            merged
+        }
+    };
+    let beside_a_removal = studio_moved(sides, true)?;
+    let merged = merge(beside_a_removal);
+    if beside_a_removal || !studio_crossed {
+        return merged;
+    }
+    // How much is asked, unless the merge fails or has an instance twice.
+    let asked = |merged: &Result<(ProjectSnapshot, Vec<Conflict>, _)>| match merged {
+        Ok((merged, asked, _)) if !has_one_twice(merged)? => anyhow::Ok(Some(asked.len())),
+        _ => Ok(None),
+    };
+    let asks = asked(&merged)?;
+    if asks == Some(0) {
+        return merged;
+    }
+    let followed = merge(true);
+    // What Studio moved away counts as removed until it is followed.
+    let is_plainer = |count: usize| asks.is_none_or(|asks| count <= asks);
+    if asked(&followed)?.is_some_and(is_plainer) {
+        followed
+    } else {
+        merged
+    }
+}
+
+/// `circles` has what both sides moved into one another, where that is looked for.
+fn merge_moves_across(
+    sides: &SnapshotSides<'_>,
+    (follows_studio, circles): (bool, Option<&[Conflict]>),
+    decisions: ConflictDecisions,
+    known_differences: Option<&HashSet<PathBuf>>,
+) -> Result<(ProjectSnapshot, Vec<Conflict>, MergeChanges)> {
+    if !follows_studio {
+        return merge_files_across(sides, circles, decisions, known_differences);
     }
     let turned = SnapshotSides {
         editor: sides.studio,
@@ -175,8 +237,13 @@ fn merge_sides_across(
         aligned: None,
         ..*sides
     };
-    let Some(moved) = MovedAcross::find(&turned, known_differences)? else {
-        return merge_files_across(sides, decisions, known_differences);
+    let Some(moved) = MovedAcross::find(
+        &turned,
+        known_differences,
+        circles.map(|_| ConflictSide::Editor),
+    )?
+    else {
+        return merge_files_across(sides, circles, decisions, known_differences);
     };
     let before = SnapshotSides {
         studio: &moved.files,
@@ -184,8 +251,12 @@ fn merge_sides_across(
         aligned: None,
         ..*sides
     };
-    let (mut merged, mut conflicts, mut changes) =
-        merge_files_across(&before, decisions, moved.differences.as_ref())?;
+    let (mut merged, mut conflicts, mut changes) = merge_files_across(
+        &before,
+        circles.map(|_| &*moved.circles),
+        decisions,
+        moved.differences.as_ref(),
+    )?;
     std::mem::swap(&mut changes.editor, &mut changes.studio);
     moved.settle(&turned, &mut merged, &mut conflicts, &mut changes)?;
     std::mem::swap(&mut changes.editor, &mut changes.studio);
@@ -195,10 +266,23 @@ fn merge_sides_across(
 
 fn merge_files_across(
     sides: &SnapshotSides<'_>,
+    circles: Option<&[Conflict]>,
     decisions: ConflictDecisions,
     known_differences: Option<&HashSet<PathBuf>>,
 ) -> Result<(ProjectSnapshot, Vec<Conflict>, MergeChanges)> {
-    let Some(moved) = MovedAcross::find(sides, known_differences)? else {
+    let other = circles.map(|_| ConflictSide::Studio);
+    let moved = MovedAcross::find(sides, known_differences, other)?;
+    let of_files = moved.iter().flat_map(|moved| &moved.circles);
+    let all = (circles.unwrap_or_default().iter().chain(of_files)).cloned();
+    let all = all.collect::<Vec<_>>();
+    if circles.is_some() && all.is_empty() {
+        bail!("No moves of both sides hold each other");
+    }
+    let sides = &SnapshotSides {
+        circles: &all,
+        ..*sides
+    };
+    let Some(moved) = moved else {
         return merge_sides_deciding(sides, decisions, known_differences);
     };
     let before = SnapshotSides {
@@ -374,6 +458,9 @@ fn merge_sides(
             Conflict::new(ConflictKind::Store, store, message).only(ConflictSide::Studio);
         conflict.absent = vec!["files".to_string()];
         conflicts.settle(conflict);
+    }
+    for circle in sides.circles {
+        conflicts.settle(circle.clone());
     }
     merge_each_path(sides, conflicts, known_differences)
 }

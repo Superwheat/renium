@@ -555,19 +555,26 @@ pub fn terminate_studio_process(pid: u32) -> Result<()> {
     Ok(())
 }
 
-/// Stops a Studio process where it stands, or lets it go on.
+/// Stops a Studio process where it stands, or lets it go on. Says whether it
+/// could: one that is ending goes on whatever it is told.
 #[cfg(windows)]
-pub fn hold_studio_process(pid: u32, held: bool) {
-    platform::hold_studio_process(pid, held);
+pub fn hold_studio_process(pid: u32, held: bool) -> bool {
+    platform::hold_studio_process(pid, held)
 }
 
 #[cfg(unix)]
-pub fn hold_studio_process(pid: u32, held: bool) {
+pub fn hold_studio_process(pid: u32, held: bool) -> bool {
+    #[cfg(target_os = "linux")]
+    let ends = || {
+        const PF_EXITING: u32 = 4;
+        let flags = crate::daemon::linux_stat(pid).and_then(|stat| stat[6].parse::<u32>().ok());
+        flags.is_none_or(|flags| flags & PF_EXITING != 0)
+    };
+    #[cfg(target_os = "macos")]
+    let ends = || !crate::daemon::is_process_alive(pid);
     let signal = if held { libc::SIGSTOP } else { libc::SIGCONT };
-    if let Ok(pid) = i32::try_from(pid) {
-        // SAFETY: a signal to a process touches no memory of this one.
-        unsafe { libc::kill(pid, signal) };
-    }
+    // SAFETY: a signal to a process touches no memory of this one.
+    i32::try_from(pid).is_ok_and(|id| unsafe { libc::kill(id, signal) } == 0) && !ends()
 }
 
 #[cfg(target_os = "macos")]
@@ -2387,19 +2394,20 @@ mod platform {
         Ok(())
     }
 
-    pub fn hold_studio_process(pid: u32, held: bool) {
+    pub fn hold_studio_process(pid: u32, held: bool) -> bool {
         // SAFETY: the calls take a handle this function opened, and no pointer.
         unsafe {
             let handle = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid);
             if handle.is_null() {
-                return;
+                return false;
             }
-            if held {
-                NtSuspendProcess(handle);
+            let status = if held {
+                NtSuspendProcess(handle)
             } else {
-                NtResumeProcess(handle);
-            }
+                NtResumeProcess(handle)
+            };
             CloseHandle(handle);
+            status >= 0 && crate::daemon::is_process_alive(pid)
         }
     }
 

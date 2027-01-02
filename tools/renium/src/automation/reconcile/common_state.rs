@@ -3914,6 +3914,7 @@ pub(crate) fn pulled_edits(
         paired: None,
         aligned: None,
         lost: &[],
+        circles: &[],
         beside: Some(beside),
     };
     let (mut files, open, changes) = merge_snapshot_sides(

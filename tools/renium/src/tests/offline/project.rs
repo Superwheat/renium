@@ -2351,6 +2351,7 @@ fn a_pull_into_a_folder_further_up_writes_nowhere_else() {
         "games/places/lobby",
         &["default.project.json", "src", "instances", ".renium"],
     );
+    crate::system::files::wait_for_discards();
     let left = walkdir::WalkDir::new(fx.path("games/places/lobby/.renium"));
     for entry in left {
         let entry = entry.unwrap();
