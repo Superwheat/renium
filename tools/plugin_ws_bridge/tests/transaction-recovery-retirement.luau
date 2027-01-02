@@ -198,6 +198,16 @@ do
 	h.r.beginOp(h.r.imports["open-2"])
 	ended = cancel("open-2")
 	assert(ended.found and not ended.released and h.r.imports["open-2"].cancelRequested, "one at work ends by itself")
+	local source = string.gsub(require("@lune/fs").readFile("tools/plugin_ws_bridge/BridgeEditorSync.module.luau"), "\r\n", "\n")
+	local first = assert(source:find("\t\tif nativeHeld ~= nil then\n\t\t\tbinaryImports[importId].onExpire", 1, true))
+	local held = { readerArmed = true }
+	require("@lune/luau").load(source:sub(first, assert(source:find("\t\treturn { ok = true, importId", first, true)) - 1), {
+		environment = { nativeHeld = held, binaryImports = h.r.imports, importId = "open-3" },
+	})()
+	local ok, result = pcall(cancel, "open-3")
+	assert(h.r.imports["open-3"] and not (ok and result.released), "one that Studio reads is kept")
+	held.readerFinished = true
+	assert(cancel("open-3").released and h.r.imports["open-3"] == nil, "it goes once Studio has read it")
 end
 
 -- A delayed retention callback belongs to a particular terminal transfer, not

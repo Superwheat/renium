@@ -117,9 +117,11 @@ end
 local Workspace = new("Workspace", nil, { Gravity = 196.2 })
 local camera = { CameraType = Enum.CameraType.Custom }
 Workspace.CurrentCamera = camera
+local joined = {}
 Workspace.DescendantAdded = {
-	Connect = function()
-		return { Disconnect = function() end }
+	Connect = function(_, call)
+		joined[call] = true
+		return { Disconnect = function() joined[call] = nil end }
 	end,
 }
 
@@ -853,6 +855,23 @@ somebody("Gardener", Vector3.new(0, 0, -10))
 local past = go({ "Bench" })
 arrives(past, 1, "around somebody in the open")
 assert(past.stoodStill == nil, "nobody waits for somebody in the open")
+
+-- Who joins while the character walks is gone around like all the others.
+garden(5)
+local late, aside = nil, 0
+world.onFrame = function()
+	aside = math.max(aside, math.abs(character.feet.X))
+	if late == nil and character.feet.Z < -2 then
+		late = somebody("Late", Vector3.new(0, 0, -11))
+		for call in joined do
+			for _, one in late.model:GetDescendants() do call(one) end
+		end
+	end
+end
+past = go({ "Bench" })
+arrives(past, 1, "around somebody who has just joined")
+assert(late and aside > 2 and character.jumps == 0 and past.stoodStill == nil, `{aside} studs aside, {character.jumps} jumps`)
+assert(next(joined) == nil, "nobody listens for people after the walk")
 
 garden(5)
 local guard = somebody("Guard", Vector3.new(0, 0, -20))

@@ -244,6 +244,13 @@ failMethod = false
 sockets[#sockets].MessageReceived:Fire('{"id":2,"method":"getBridgeInfo","params":{}}')
 assert(config.bridgeChannels[1].ready, "legacy daemons become ready after the successful handshake")
 
+do
+	local mine = config.getBridgeSettings()
+	assert(mine.autoReconnect == true and mine.logLevel == "off")
+	mine.autoReconnect = false
+	assert(config.getBridgeSettings().autoReconnect == true, "the settings are handed out as a copy")
+end
+
 -- What nobody asked for goes to the program by itself: another name of the
 -- place, a part of the plugin that hangs and what happens in a Play.
 do
@@ -488,6 +495,12 @@ config.startedInPlayMode = true
 context.ui.mount = function() error("Play created editor widgets") end
 Connection.create(context)
 assert(#sockets == previous + 3, "Play must connect without widgets")
+-- A plugin that is unloaded closes its line and tries no other one.
+sockets[#sockets].Opened:Fire()
+assert(config.hasOpenChannel())
+table.clear(timers)
+context.plugin.Unloading:Fire()
+assert(not config.hasOpenChannel() and #timers == 0 and sockets[#sockets].closes == 1, "the plugin is gone")
 
 local Status = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeStatus.module.luau"), {
 	environment = { DateTime = { fromUnixTimestamp = function()

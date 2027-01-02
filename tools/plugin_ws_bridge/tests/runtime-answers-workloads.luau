@@ -306,3 +306,267 @@ do
 	state = api.studioState()
 	equal(`{state.teamCreate} {state.graphics} {state.playRunning}`, "false nil true", "in a test")
 end
+
+-- An answer as it goes over the line: as JSON, and a piece of a file raw behind
+-- one line that says which piece it is.
+do
+	local serde = require("@lune/serde")
+	local HttpService = { JSONEncode = function(_, value)
+		if value.result == "odd" then error("no") end
+		return serde.encode("json", value)
+	end }
+	local transport = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeTransport.module.luau"), { environment = { game = { GetService = function() return HttpService end } } })()
+	local sent
+	local client = { Send = function(_, text) sent = text end }
+	local function answer(method, result, ms)
+		sent = nil
+		local ok, err = transport.sendSuccessResponse(3, client, 7, method, result, ms or 1.5)
+		return sent or `{ok} {err}`
+	end
+	local function piece(more)
+		local made = { chunk = "a\0b\n", start = 5, nextStart = 9, total = 20 }
+		for name, value in more or {} do made[name] = value end
+		return made
+	end
+	local plain = serde.decode("json", answer("getBridgeInfo", { name = "Arena" }))
+	equal(`{plain.id} {plain.ok} {plain.result.name} {plain.channel} {plain.timings.serverMs}`, "7 true Arena 3 1.5", "an answer")
+	equal(answer("getBridgeInfo", "odd"), "false Failed to encode bridge response", "one that is no JSON")
+	equal(answer("readPicture", piece()), "RBS2 7 5 9 20 1.500 0.000 0\na\0b\n", "a piece")
+	equal(answer("readPicture", piece({ serializationComplete = true, pluginEncodeMs = 2, payloadHash = "abc", payloadCacheHit = true })),
+		"RBS3 7 5 9 20 1.500 2.000 1 1 abc\na\0b\n", "a piece with the hash of the whole")
+	equal(answer("readPicture", piece({ compression = "zstd", uncompressedBytes = 99 })), "RBS4 7 5 9 20 1.500 0.000 0 0 - zstd 99\na\0b\n", "a packed one")
+	local head, body = answer("packModel", piece({ nativeProfile = { ms = 4 } })):match("^RBS5 ([^\n]+)\n(.*)$")
+	local told = serde.decode("json", head)
+	equal(`{told.id} {told.nativeProfile.ms} {told.nextStart} {told.chunk} {body}`, "7 4 9 nil a\0b\n", "one with the times of its making")
+	assert(answer("other", piece({ chunk = "x" })):sub(1, 1) == "{", "another method answers in JSON")
+	assert(answer("readPicture", { chunk = "x", nextStart = 1 }):sub(1, 1) == "{", "an answer without a total is no piece")
+	local large = string.rep("x", 8 * 1024 * 1024 + 1)
+	equal(answer("readPicture", piece({ chunk = large })), "false Bridge chunk exceeds safe size limit (8388609 bytes; maximum is 8388608)", "a piece that is too large")
+	client.Send = function() error("closed", 0) end
+	equal(answer("readPicture", piece()), "false closed", "a line that is gone")
+end
+
+source = string.gsub(fs.readFile("tools/plugin_ws_bridge/BridgePluginRuntime.module.luau"), "\r\n", "\n")
+
+-- What a push writes counts as no edit until it has ended, and a command that
+-- is broken off gives back all that it holds.
+do
+	local calls, later = {}, {}
+	local function call(name, answer) return function(...) table.insert(calls, `{name} {table.concat({ tostring((...)) }, "")}`) return answer end end
+	local config = {
+		studioChanges = { beginSuppress = function(_, params) table.insert(calls, `begin {params.services[1]}`) end, endSuppress = "end", cancelWait = call("wait") },
+		editorTransactionUploads = { cancelLease = call("uploads", 2) }, creatorApi = { cancelRequestLease = call("jobs", 1) }, view = { release = call("cameras", 3) },
+		afterBridgeExclusiveIdle = function(run) table.insert(calls, "idle") run() end,
+		cancelBridgeRequestLease = call("bridge", { active = false, queued = 4 }), bridgeMethodHandlers = {},
+	}
+	local expectations = {}
+	local begin, finish = luau.load(slice("\tlocal function beginEditorTransactionExpectation(", "\tlocal networkSimulation =")
+		.. slice("\tlocal function cancelRequestLeaseResources(", "\tConfig.bridgeMethodHandlers.setUpdateStatus =")
+		.. "return beginEditorTransactionExpectation, finishEditorTransactionExpectation", { environment = {
+		Config = config, transactionExpectations = expectations, task = { defer = function(what) table.insert(later, what) end },
+		leases = { cancel = call("lease", true) },
+		editorSync = { cancelRequestLease = call("edits"), finishRequestLeaseCancellation = function() return { transactionIds = { "push" } } end },
+	} })()
+	begin("push", { services = { "Workspace" } })
+	finish("other")
+	assert(expectations.push and #later == 0, "the end of another one")
+	finish("push")
+	assert(expectations.push == nil and #later == 1 and later[1] == "end", "its end")
+	finish("push")
+	equal(#later, 1, "it ends once")
+	begin("push", { services = { "Lighting" } })
+	table.clear(calls)
+	local answer = config.bridgeMethodHandlers.cancelRequestLease({ leaseId = "command" })
+	equal(`{answer.ok} {answer.active} {answer.queued} {answer.uploads} {answer.creatorJobs} {answer.cameras}`, "true true 4 2 1 3", "what was given back")
+	equal(table.concat(calls, ", "), "bridge command, wait command, lease command, edits command, uploads command, jobs command, cameras command, idle", "all that it held")
+	equal(next(expectations), nil, "its push")
+	for _, odd in { 5, "", string.rep("x", 129) } do
+		local ok, err = pcall(config.bridgeMethodHandlers.cancelRequestLease, { leaseId = odd })
+		assert(not ok and tostring(err):find("Invalid request lease id", 1, true), "a name that is none")
+	end
+end
+
+-- A sync that ended says when, and a place that changes says so.
+do
+	local stats, status, heard, told = {}, 0, {}, 0
+	local function holder(name) return { ClassName = name, GetPropertyChangedSignal = function(_, property) return { Connect = function(_, callback) heard[`{name}.{property}`] = callback return {} end } end } end
+	local players = holder("Players")
+	local place = holder("DataModel")
+	place.GetService = function(_, name) assert(name == "Players") return players end
+	local config = {
+		bridgeMethodHandlers = {}, updateStatusText = function() status += 1 end, notifyBridgeInfoChanged = function() told += 1 end,
+		watchdog = { wrapCallback = function(_, callback) return callback end },
+	}
+	local connections = {}
+	luau.load(slice("\tfunction Config.recordSyncCompletion()", "\tlocal refreshMatchedSettingsIds") .. slice("\tConfig.bridgeMethodHandlers.recordSyncCompletion = ", "\tConfig.bridgeMethodHandlers.getEditorBinaryOverlayChunk =")
+		.. slice("\tfor property, holder in {\n\t\tName = game", "\tpause()\n\tConnectionModule.create("), { environment = {
+		Config = config, editorSyncStats = stats, os = { time = function() return 1234 end }, lifetimeConnections = connections, game = place, workspace = holder("Workspace"),
+	} })()
+	assert(config.bridgeMethodHandlers.recordSyncCompletion().ok and stats.lastAtUnix == 1234 and stats.lastOk == true and status == 1, "the time of the sync")
+	equal(#connections, 6, "what is watched")
+	for _, name in { "DataModel.Name", "DataModel.PlaceId", "DataModel.GameId", "Workspace.StreamingEnabled", "Players.MaxPlayers", "Players.CharacterAutoLoads" } do
+		local before = told
+		heard[name]()
+		equal(told, before + 1, name)
+	end
+end
+
+-- The graphics level a test borrows is marked on Studio's own settings, so that
+-- it is given back whoever ends it. And what a player sees comes with who they
+-- are, where that is asked for.
+do
+	local marks, given = { ReniumLentLevel = true }, nil
+	local isEdit, testing = true, false
+	local service = { GetAttribute = function(_, name) return marks[name] end, SetAttribute = function(_, name, value) marks[name] = value end }
+	local function load()
+		luau.load("local api = api\n" .. slice("\tlocal renderSettings = ", "\tlocal BridgePerformance =") .. "RuntimeApi = api", { environment = {
+			RunService = { IsEdit = function() return isEdit end, IsClient = function() return true end, RenderStepped = "before", PreAnimation = "after" },
+			settings = function() return { GetService = function(_, name) assert(name == "RenderSettings") return service end } end, UserSettings = function() return { GetService = function(_, name) return name end } end,
+			Enum = { QualityLevel = { GetEnumItems = function() return { "one", "two" } end } }, api = { isInTest = function() return testing end },
+			requireChildModule = function(name) assert(name == "BridgeRenderQuality") return { create = function(...) given = { ... } return {} end } end,
+		} })()
+		return given[1](), given[2](), given[3], given[4], given[5]
+	end
+	local render, user, levels, frames, mark = load()
+	assert(render == service, "what sets the level in Edit")
+	equal(`{user} {#levels} {frames}`, "UserGameSettings 2 nil", "what sets it in a test")
+	equal(marks.ReniumLentLevel, nil, "a mark that was left behind")
+	mark.write(7)
+	equal(`{marks.ReniumLentLevel} {mark.read()} {mark.inTest()}`, "7 7 false", "a level that is lent")
+	testing, isEdit = true, false
+	_, _, _, frames, mark = load()
+	equal(`{frames.before} {frames.after} {mark.inTest()} {mark.read()}`, "before after true 7", "in a test")
+
+	local config = { bridgeMethodHandlers = {} }
+	local followed = 0
+	luau.load(slice("\t\tConfig.bridgeMethodHandlers.getGuiInventory = function(p)", "\t\tfor _, method in { \"executeLuau\""), { environment = {
+		Config = config, RuntimeApi = { getGuiInventory = function(p) return { items = p.items } end }, ownPlayer = { line = function() return "Ann, 100 health" end }, followScreen = function() followed += 1 end,
+	} })()
+	local listing = config.bridgeMethodHandlers.getGuiInventory({ items = 3, include = { "player" } })
+	equal(`{listing.items} {listing.player} {followed}`, "3 Ann, 100 health 1", "a screen with its player")
+	listing = config.bridgeMethodHandlers.getGuiInventory({ items = 3 })
+	equal(`{listing.items} {listing.player} {followed}`, "3 nil 1", "the screen alone")
+end
+
+-- What happens in a Play is told at once while it is new, and rarely once it
+-- comes again and again. What was told is not told twice.
+do
+	local later, flushed, told = {}, 0, {}
+	local news = require("./bridge-news")({ delay = function(_, call) table.insert(later, call) end }).create()
+	function news.flush()
+		flushed += 1
+		news.hand(function(list)
+			for _, one in list do table.insert(told, `{one.kind} {one.message} x{one.count}`) end
+			return true
+		end)
+	end
+	local function happens(kind, message, times)
+		for _ = 1, times do
+			news.add(kind, { message = message })
+			for _, call in table.clone(later) do call() end
+			table.clear(later)
+		end
+	end
+	news.add("player", { message = "Ann died" })
+	news.add("error", { message = "Shop:3: no coins" })
+	equal(#later, 1, "a burst is told at once, and together")
+	later[1]()
+	table.clear(later)
+	table.sort(told)
+	equal(table.concat(told, ", "), "error Shop:3: no coins x1, player Ann died x1", "what was told")
+	table.clear(told)
+	happens("error", "Shop:3: no coins", 98)
+	equal(`{flushed} {told[#told]}`, "10 error Shop:3: no coins x10", "one that comes again and again")
+	happens("error", "Shop:3: no coins", 1)
+	equal(`{flushed} {told[#told]}`, "11 error Shop:3: no coins x100", "with how often it came")
+	local held = {}
+	news.hand(function(list) held = list return true end)
+	equal(#held, 0, "nothing is told twice")
+	news.add("sound", { message = "Bell is silent" })
+	news.hand(function() return false end)
+	news.hand(function(list) held = list return true end)
+	equal(`{#held} {held[1].message}`, "1 Bell is silent", "what did not arrive is told again")
+end
+
+-- What a measurement asks the place for: whose script it is, how much memory
+-- the scripts hold, how far the players are and what is drawn.
+do
+	local function context(role, run, people, own)
+		local services = { Players = { LocalPlayer = own, GetPlayers = function() return people end }, ScriptProfilerService = "scripts", HeapProfilerService = "heap", MicroProfilerService = "micro", Stats = "stats" }
+		local given
+		luau.load(slice("\tlocal performance = BridgePerformance.create({", "\tfunction Config.applyBridgeRuntimeSettings("), { environment = {
+			BridgePerformance = { create = function(context) given = context return {} end }, BridgePace = {}, BRIDGE_VERSION = "1", studioVersion = "2",
+			RunService = "run", Config = { bridgeRole = role, bridgeRuntimeId = "here" }, gcinfo = function() return 50 end,
+			Enum = { DeveloperMemoryTag = { GetEnumItems = function() return {} end } }, task = require("@lune/task"), os = os,
+			requireChildModule = function() return { create = function(service) return service() end } end,
+			RuntimeApi = { executeLuau = run }, renderQuality = { handle = function() return { settings = { edit = 21, play = 0 } } end },
+			HttpService = { JSONDecode = function(_, text) return `read {text}` end, GenerateGUID = function(_, braces) return `id {braces}` end },
+			workspace = { CurrentCamera = { ViewportSize = { X = 800, Y = 600 } }, GetServerTimeNow = function() return 77 end },
+			game = { GetService = function(_, name) return services[name] end, FindFirstChild = function(_, name) return if name == "CoreGui" or name == "CorePackages" or name == "Workspace" then {} else nil end },
+		} })()
+		return given
+	end
+	local function player(name, ping) return { Name = name, GetNetworkPing = function() return ping end } end
+	local asked
+	local edit = context("edit", function() error("Edit has no runner") end, {})
+	equal(`{edit.isGame("Workspace.Shop.Main:3")} {edit.isGame("CoreGui.Menu")} {edit.isGame("CorePackages.One")} {edit.isGame("user_Plugin.rbxm.Main")}`, "true false false false", "whose script it is")
+	equal(`{edit.scriptMemoryKb()} {edit.viewport()} {edit.edit} {edit.client} {edit.trace}`, "50 800x600, quality 21 true false micro", "in Edit")
+	equal(`{edit.heapProfiler()} {edit.scriptProfiler()} {edit.decode("x")} {edit.newId()} {edit.serverTime()}`, "heap scripts read x id false 77", "what it uses")
+	local server = context("play-server", function(params) asked = params return { ok = true, results = { 90 } } end, { player("Ann", 0.0304), player("Bo", 0.1) })
+	equal(`{server.scriptMemoryKb()} {asked.context} {asked.code} {server.viewport()}`, "90 plugin return gcinfo() 800x600", "on the server")
+	local pings = server.pings()
+	equal(`{pings.Ann} {pings.Bo}`, "30 100", "how far everybody is")
+	local own = player("Ann", 0.02)
+	local client = context("play-client", function(params) asked = params return { ok = false } end, { own, player("Bo", 0.1) }, own)
+	equal(`{client.scriptMemoryKb()} {asked.context} {client.localPlayer() == own} {client.client}`, "nil client true true", "for a player")
+	pings = client.pings()
+	equal(`{pings.Ann} {pings.Bo}`, "20 nil", "a player knows only of itself")
+end
+
+-- What was read of a service holds until something in it changes: an instance
+-- that comes, goes or moves, a name, a value, and whether it is saved at all.
+do
+	local structure, value, cleared, noted = nil, nil, {}, {}
+	local function thing(className, parent) return { ClassName = className, Parent = parent, Archivable = true } end
+	local place = {}
+	local workspace, storage = thing("Workspace", place), thing("ServerStorage", place)
+	place.GetService = function(_, name) return if name == "Workspace" then workspace else storage end
+	local config = { studioChanges = {
+		observeExports = function(onStructure, onValue) structure, value = onStructure, onValue return true end,
+		trackedServiceRoot = function(one) return if one.tracked then workspace else nil end,
+		noteExportChange = function(service, _, name) table.insert(noted, `{service} {name}`) end, invalidateExportCache = function(service) table.insert(cleared, service) end,
+	} }
+	local function load(started)
+		config.startedInPlayMode = started
+		return luau.load(slice("\tlocal nativeStructureGenerationByService:", "\tfunction Config.updateStatusText()")
+			.. "return function() return `{hierarchyGeneration} {nativeStructureGenerationByService.Workspace} {nativeContentGenerationByService.Workspace} {nativeArchivableGenerationByService.Workspace or 0} {nativeLastChangeByService.Workspace}` end", { environment = {
+			Config = config, ALLOWED_SERVICES = { Workspace = true, ServerStorage = true }, game = place, PropertySchemaModule = { makeExportPropertyFilter = function() return function(_, name) return name ~= "Odd" end end },
+			includeExportInstance = function(_, one) return one.ClassName ~= "Player" end, typeof = function(one) return if type(one) == "table" then "Instance" else typeof(one) end,
+		} })()
+	end
+	local told = load(false)
+	local part = thing("Part", thing("Model", workspace))
+	assert(structure("Workspace", part) == true and told() == "1 1 1 0 hierarchy", told())
+	assert(structure("Workspace", thing("Player", workspace)) == false and told() == "2 1 1 0 hierarchy", `what no pull takes: {told()}`)
+	value(part, "Size")
+	equal(told(), "2 1 2 0 Size", "a value")
+	value(part, "Odd")
+	value(thing("Player", workspace), "Size")
+	value(thing("Part", nil), "Size")
+	value("no instance", "Size")
+	equal(told(), "2 1 2 0 Size", "what is no value of a pull")
+	value(part, "Name")
+	equal(`{told()} {table.concat(cleared, " ")}`, "3 2 3 0 Name Workspace", "a name")
+	value({ ClassName = "Part", tracked = true }, "Parent")
+	equal(`{told()} {#cleared}`, "4 3 4 0 Parent 2", "one that moves")
+	value(part, "Archivable")
+	equal(told(), "4 3 4 1 Archivable", "one that is saved no longer")
+	config.savedArchivable[part] = "writing"
+	value(part, "Archivable")
+	equal(told(), "4 3 4 1 Archivable", "what reading it writes for a moment")
+	equal(table.concat(noted, ", "), "Workspace Size, Workspace Name, Workspace Parent, Workspace Archivable", "what the tracker hears")
+	equal(`{config.exportProofGeneration("Workspace")} {(config.exportProofGeneration("ServerStorage"))}`, "5 0", "another service stays as it was read")
+	structure = nil
+	load(true)
+	equal(structure, nil, "nothing is watched in a test")
+end
