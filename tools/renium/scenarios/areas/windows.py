@@ -453,14 +453,19 @@ def _look_on(ctx: Context, work: OwnWork, pid: int):
     """Somebody is in the 3D view as a test begins, and clicks nowhere until it is over."""
     studio = work.studio(pid)
     left, top, width, height = work.place(studio)
-    ctx.rbx("l", "--edit", "workspace:SetAttribute('Keys', 0) game:GetService('UserInputService').InputBegan:Connect(function(input) if input.KeyCode == Enum.KeyCode.Q then workspace:SetAttribute('Keys', workspace:GetAttribute('Keys') + 1) end end) return true", timeout=60)
+    listens = "local keys = 0 game:GetService('UserInputService').InputBegan:Connect(function(input) if input.KeyCode == Enum.KeyCode.Q then keys += 1 end end) task.wait(4) return keys"
 
     def keys() -> int:
+        """How many of one key the 3D view gets. What a chunk in Edit connects ends with it."""
+        heard = []
+        listener = threading.Thread(target=lambda: heard.append(ctx.rbx("l", "--edit", listens, timeout=60).get("results")[0]))
+        listener.start()
+        time.sleep(2)
         for key in (81, 81 | 256):
             _hand(work.user, -3, key)
             time.sleep(0.1)
-        time.sleep(0.3)
-        return ctx.rbx("l", "--edit", "return workspace:GetAttribute('Keys')", timeout=60).get("results")[0]
+        listener.join()
+        return heard[0]
 
     _hand(work.user, -1, studio)
     ctx.expect(_poll(ctx, lambda: work.user.GetForegroundWindow() == studio, 5, 0.05), "Studio is in front")
@@ -475,7 +480,7 @@ def _look_on(ctx: Context, work: OwnWork, pid: int):
     ctx.rbx("play", "-x", timeout=120)
     time.sleep(1)
     after = keys()
-    ctx.expect(after == 2, f"after the test the 3D view gets {after - before} of one key")
+    ctx.expect(after == 1, f"after the test the 3D view gets {after} of one key")
 
 
 def who_comes_to_a_game_is_in_it(ctx: Context):

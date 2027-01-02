@@ -2324,8 +2324,9 @@ fn look_up_reordered(
         let by_place = (by_place.iter().flat_map(|change| &change.instances))
             .map(|row| row.settings_id.as_str());
         let ids = scripts.chain(by_place).collect::<HashSet<_>>();
-        if !ids.is_empty() {
-            let store = service_settings_path(&src_root.join(service));
+        let store = service_settings_path(&src_root.join(service));
+        // A lost one has no row of a script in a mapped folder either.
+        if !ids.is_empty() && store.is_file() {
             let store = store_with(&fs::read(store)?, &ids)?;
             let mut rows = crate::editor::diff::editor_rows_to_find(&store, service, &ids);
             for row in &mut rows {
@@ -12244,6 +12245,7 @@ pub(crate) mod sync_tests {
             properties: BTreeSet::new(),
         };
         let (files, studio) = (side(&["Given", "Held"]), side(&["Gone", "Held", "RBX_Own"]));
+        let both = side(&["Given", "Gone", "Held"]);
         let values = |names: &[&str]| -> Map<String, Value> {
             names
                 .iter()
@@ -12252,6 +12254,7 @@ pub(crate) mod sync_tests {
         };
         for (edited, named, held, given, deleted) in [
             (None, vec![], Some(&studio), vec!["Given"], vec!["Gone"]),
+            (None, vec![], Some(&both), vec!["Given"], vec!["Gone"]),
             (
                 None,
                 vec!["Gone", "Held"],

@@ -304,6 +304,14 @@ pub(crate) fn wait_for_starting_daemons() {
     }
 }
 
+const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
+
+/// For a process about to end, whose memory the system takes back at once: the
+/// allocator would first hand back what is free in it piece by piece.
+pub(crate) fn keep_freed_memory() {
+    unsafe { libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, -1) };
+}
+
 /// Freed memory goes back to the system after a tenth of a second. The next
 /// step of a command takes up what the one before it freed, where pages taken
 /// anew cost a seventh of the time of an edit in a place of 200,000 instances.
@@ -313,7 +321,6 @@ pub(crate) fn wait_for_starting_daemons() {
 /// `RENIUM_PURGE_DELAY_MS` sets another delay for measuring.
 pub(crate) fn release_freed_memory_when_idle() {
     const MI_OPTION_PURGE_DECOMMITS: libmimalloc_sys::mi_option_t = 5;
-    const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
     const PURGE_DELAY_MS: std::ffi::c_long = 100;
     unsafe {
         libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DECOMMITS, 1);

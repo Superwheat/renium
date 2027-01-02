@@ -135,6 +135,34 @@ impl State {
         let index = self.memory.partition_point(|(at, _, _)| *at < address);
         Rc::make_mut(&mut self.memory).insert(index, (address, size, value));
     }
+    /// What an exclusive or compared access or one to a vector structure may
+    /// have changed.
+    fn forget(&mut self, word: u32) {
+        let (dst, base) = (word & 31, (word >> 5 & 31) as usize);
+        let vector = word & (1 << 26) != 0;
+        let size = if vector {
+            64
+        } else if word & 0x00a0_0000 == 0x0020_0000 {
+            16
+        } else {
+            1 << (word >> 30)
+        };
+        if let Some(at) = self.registers[base].filter(|_| !vector || word & (1 << 22) == 0) {
+            self.store(at, size, None);
+        }
+        if vector {
+            for register in dst..dst + 4 {
+                self.vectors[(register & 31) as usize] = None;
+            }
+            if word & (1 << 23) != 0 {
+                self.registers[base] = None;
+            }
+        } else {
+            for register in [dst, word >> 10 & 31, word >> 16 & 31] {
+                self.set(register, None);
+            }
+        }
+    }
     /// Keeps what both paths agree on; true when that is less than before.
     fn merge(&mut self, other: &Self, join: u64) -> bool {
         let mut changed = false;
@@ -1090,17 +1118,13 @@ impl<'a> Flow<'a> {
             );
             return;
         }
-        if word & 0x3fff_fc00 == 0x08df_fc00 {
-            let at = state.registers[base as usize];
-            self.access(dst, at, 1 << (word >> 30), false, true, state, outcome);
+        if word & 0x3fbf_fc00 == 0x089f_fc00 {
+            let (at, load) = (state.registers[base as usize], word & (1 << 22) != 0);
+            self.access(dst, at, 1 << (word >> 30), false, load, state, outcome);
             return;
         }
         if word & 0x3a00_0000 != 0x3800_0000 {
-            // Other exclusive and ordered accesses and vector structures.
-            if !vector {
-                state.set(dst, None);
-                state.set(word >> 16 & 31, None);
-            }
+            state.forget(word);
             return;
         }
         let operation = word >> 22 & 3;
@@ -1359,6 +1383,210 @@ mod tests {
         assert_eq!(stack, Some(Value::constant(0x1000)), "an aligned stack");
     }
 
+    /// Registers, whole and by half, as the compiler hands them on.
+    #[test]
+    fn what_is_not_known_stays_what_it_is_or_is_unknown() {
+        let (first, second) = (Some(Value::argument(0)), Some(Value::argument(2)));
+        let further = Value::argument(1).add(5);
+        for (form, before, word, expected) in [
+            ("ubfx x0, x2, #0, #32", 0, 0xd340_7c40, second),
+            ("sxtw x0, w2", 0, 0x9340_7c40, second),
+            ("uxtb w0, w2", 0, 0x5300_1c40, None),
+            ("lsr w0, w2, #4", 0, 0x5304_7c40, None),
+            ("bfxil x0, x2, #0, #32", 0, 0xb340_7c40, None),
+            ("add x0, x9, x1", 5, 0x8b01_0120, Some(further)),
+            ("umull x0, w9, w9", 5, 0x9ba9_7d20, None),
+            ("umulh x0, x9, x9", 5, 0x9bc9_7d20, None),
+            ("mneg x0, x9, x9", 5, 0x9b09_fd20, None),
+            ("madd x0, x9, x9, x3", 5, 0x9b09_0d20, None),
+            ("fmov x0, d1", 0, 0x9e66_0020, None),
+            ("fcvtzs x0, d1", 0, 0x9e78_0020, None),
+            ("umov w0, v1.b[0]", 0, 0x0e01_3c20, None),
+            ("mov x0, v1.d[1]", 0, 0x4e18_3c20, None),
+            ("mrs x0, tpidrro_el0", 0, 0xd53b_d060, None),
+            ("fmov d0, x1", 0, 0x9e67_0020, first),
+            ("scvtf d0, x1", 0, 0x9e62_0020, first),
+            ("ucvtf d0, x1", 0, 0x9e63_0020, first),
+            ("dc zva, x0", 0, 0xd50b_7420, first),
+            ("ld1 {v0.16b}, [x1]", 0, 0x4c40_7020, first),
+            ("ldaddal x3, x0, [x1]", 0, 0xf8e3_0020, None),
+            ("ldxr x0, [x1]", 0, 0xc85f_7c20, None),
+            ("ldxp x3, x0, [x1]", 0, 0xc87f_0023, None),
+            ("stxr w0, x3, [x1]", 0, 0xc800_7c23, None),
+        ] {
+            assert_eq!(returned(&[set(9, before), word, RET]), expected, "{form}");
+        }
+        let nop = 0xd503_201f;
+        assert_eq!(returned(&[nop, mov(0, 3), RET]), Some(Value::argument(3)));
+        for (form, word) in [
+            ("bics x3, x9, x9", 0xea29_0123),
+            ("ccmp x1, #3, #4, eq", 0xfa43_0824),
+            ("cmp sp, w1, uxtw", 0xeb21_43ff),
+            ("cmp sp, x1, lsl #3", 0xeb21_6fff),
+        ] {
+            let asked = [set(9, 5), word, select(0, 2, 3), RET];
+            assert_eq!(returned(&asked), None, "{form}");
+        }
+        let small_buffer = [0xeb21_63ff, select(0, 2, 3), RET];
+        assert_eq!(returned(&small_buffer), Some(Value::argument(3)));
+    }
+
+    #[test]
+    fn a_vector_is_zero_only_while_nothing_else_is_put_there() {
+        let (zero, keep) = (0x6f00_e401, 0x3d80_07e1);
+        for (form, word, expected) in [
+            ("nop", 0xd503_201f, Some(Value::constant(0))),
+            ("movi v1.16b, #1", 0x4f00_e421, None),
+            ("neg v1.2d, v0.2d", 0x6ee0_b801, None),
+            ("orr v1.16b, v2.16b, v3.16b", 0x4ea3_1c41, None),
+            ("cmeq v1.2d, v2.2d, v2.2d", 0x6ee2_8c41, None),
+            ("ld1 {v1.16b}, [x0]", 0x4c40_7001, None),
+            ("ld1r {v1.2d}, [x0]", 0x4d40_cc01, None),
+            ("ld1 {v0.2d, v1.2d}, [x3]", 0x4c40_ac60, None),
+        ] {
+            let words = [sub(SP, SP, 32), zero, zero + 1, word, keep, load(0, SP, 16)];
+            let words = [&words[..], &[RET]].concat();
+            assert_eq!(returned(&words), expected, "{form}");
+        }
+        let (load_half, store_whole) = (0xfd40_07e3, 0x3d80_07e3);
+        let upper_half = [
+            sub(SP, SP, 64),
+            set(9, 5),
+            store(9, SP, 8),
+            load_half,
+            store_whole,
+            load(0, SP, 24),
+            RET,
+        ];
+        assert_eq!(returned(&upper_half), None);
+    }
+
+    /// Words of an object, of the program file and of a saved register.
+    #[test]
+    fn a_loaded_word_is_told_by_where_it_lies() {
+        let source_of = |words: &[u32]| {
+            let code = code(&[words]);
+            let mut flow = Flow::new(&code);
+            let outcome = flow.run(0, &[], &mut |_, _, _| true).unwrap();
+            flow.source_of(outcome.exit.unwrap().register(0).unwrap())
+        };
+        let object = Value::argument(1);
+        for (form, word, expected) in [
+            ("ldr x0, [x1, #8]", load(0, 1, 8), (object.add(8), 8)),
+            ("ldr w0, [x1, #8]", 0xb940_0820, (object.add(8), 4)),
+            ("ldrh w0, [x1, #8]", 0x7940_1020, (object.add(8), 2)),
+            ("ldar x0, [x1]", 0xc8df_fc20, (object, 8)),
+            ("ldarb w0, [x1]", 0x08df_fc20, (object, 1)),
+            ("ldr x0, 16 on", 0x5800_0080, (Value::constant(16), 8)),
+            ("ldr w0, 16 on", 0x1800_0080, (Value::constant(16), 4)),
+        ] {
+            assert_eq!(source_of(&[word, RET]), Some(expected), "{form}");
+        }
+        let (upper_half, frame) = (0xb940_0fe0, sub(SP, SP, 32));
+        let saved = |sum| [frame, load(9, 1, 8), sum, store(9, SP, 8), upper_half, RET];
+        assert_eq!(source_of(&saved(mov(9, 9))), Some((object.add(12), 4)));
+        assert_eq!(returned(&saved(add(9, 9, 8))), None, "half of a sum");
+        assert_eq!(source_of(&[load(9, 1, 8), add(0, 9, 8), RET]), None);
+        let half_saved = [frame, set(9, 5), 0xb900_0be9, load(0, SP, 8), RET];
+        assert_eq!(returned(&half_saved), None, "more than was saved");
+    }
+
+    #[test]
+    fn a_word_others_may_change_meanwhile_is_not_known_after() {
+        let left = |word| {
+            let words = [store(2, 1, 0), store(3, 1, 8), word, load(0, 1, 0)];
+            let outcome = run(&[&[&words[..], &[load(1, 1, 8), RET]].concat()]);
+            let exit = outcome.exit.unwrap();
+            ([0, 1].map(|at| exit.register(at)), outcome.stores.len())
+        };
+        let (second, third) = (Some(Value::argument(2)), Some(Value::argument(3)));
+        for (form, word, expected) in [
+            ("nop", 0xd503_201f, ([second, third], 2)),
+            ("ldaddal x3, xzr, [x1]", 0xf8e3_003f, ([None, third], 2)),
+            ("swpal x3, x0, [x1]", 0xf8e3_8020, ([None, third], 2)),
+            ("casal x9, x3, [x1]", 0xc8e9_fc23, ([None, third], 2)),
+            ("stxr w9, x3, [x1]", 0xc809_7c23, ([None, third], 2)),
+            ("stxp w9, x3, x4, [x1]", 0xc829_1023, ([None, None], 2)),
+            ("st1 {v0.2d}, [x1]", 0x4c00_7c20, ([None, None], 2)),
+            ("ld1 {v0.16b}, [x1]", 0x4c40_7020, ([second, third], 2)),
+            ("stlr x3, [x1]", 0xc89f_fc23, ([third, third], 3)),
+        ] {
+            assert_eq!(left(word), expected, "{form}");
+        }
+        let compared = [mov(9, 2), 0xc8e9_fc23, mov(0, 9), RET];
+        assert_eq!(returned(&compared), None, "what was there before");
+        let after_it = [0x4cdf_7001, RET];
+        assert_eq!(returned(&after_it), None, "an address counted on");
+    }
+
+    #[test]
+    fn what_a_loaded_word_is_compared_with_is_told() {
+        let compared = |between| {
+            let functions = [
+                &[call(0, 0x100), RET][..],
+                &[0xb940_0829, between, 0x7100_153f, RET],
+            ];
+            run(&functions).compared
+        };
+        let expected = BTreeSet::from([(Value::argument(1).add(8), 4, 5)]);
+        assert_eq!(compared(mov(10, 10)), expected);
+        assert_eq!(compared(add(9, 9, 8)), BTreeSet::new());
+    }
+
+    /// Two objects of its own, one it was given, the object it belongs to,
+    /// nothing, and a word that may be any of them.
+    #[test]
+    fn two_objects_are_told_apart_where_they_cannot_be_one() {
+        let [own, made, given, part, this, null, word] = [19, 20, 21, 22, 25, 26, 27];
+        let setup = [
+            mov(23, 3),
+            mov(24, 4),
+            mov(this, 0),
+            mov(given, 1),
+            add(part, 1, 8),
+            set(null, 0),
+            sub(SP, SP, 32),
+            add(own, SP, 8),
+            call(32, ALLOCATOR),
+            mov(made, 0),
+            load(word, given, 16),
+        ];
+        for (left, right, expected) in [
+            (own, made, Some(4)),
+            (own, given, Some(4)),
+            (own, null, Some(4)),
+            (made, null, Some(4)),
+            (made, given, Some(4)),
+            (given, part, Some(4)),
+            (this, null, Some(4)),
+            (word, word, Some(3)),
+            (own, word, None),
+            (made, word, None),
+            (given, null, None),
+            (given, this, None),
+            (given, word, None),
+            (null, word, None),
+        ] {
+            for (left, right) in [(left, right), (right, left)] {
+                let asked = [compare(left, right), select(0, 23, 24), RET];
+                let equal = returned(&[&setup[..], &asked].concat());
+                assert_eq!(equal, expected.map(Value::argument), "x{left} and x{right}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_function_ends_where_its_code_does() {
+        let never_returns = [mov(0, 2), skip_zero(1, 1), RET, call(12, UNKNOWN)];
+        assert_eq!(returned(&never_returns), Some(Value::argument(2)));
+        let goes_elsewhere = code(&[&[skip_zero(1, 99), RET]]);
+        let outcome = Flow::new(&goes_elsewhere).run(0, &[], &mut |_, _, _| true);
+        assert!(outcome.is_none());
+        let calls_itself = run(&[&[call(0, 0), RET]]);
+        let result = calls_itself.exit.unwrap().register(0);
+        assert_eq!(result, Some(Value::result(0, 0)));
+    }
+
     #[test]
     fn a_comparison_counts_where_every_path_made_it() {
         let paths = |number| {
@@ -1449,6 +1677,8 @@ mod tests {
         let word = Value::argument(1).add(8);
         let tested = [word, Value::argument(2), Value::argument(3)].map(|value| (value, 8));
         assert_eq!(outcome.tested, BTreeSet::from(tested));
+        let sum = run(&[&[load(9, 1, 8), add(9, 9, 8), skip_zero(9, 1), RET, RET]]);
+        assert_eq!(sum.tested, BTreeSet::new());
     }
 
     #[test]
@@ -1562,6 +1792,31 @@ mod tests {
                 jump(24, 12),
             ];
             assert_eq!(returned(&words), expected, "{form}");
+        }
+        let (word_of, upper_half) = (0xb900_0be9, 0xb940_0fe0);
+        for (form, more, both, read, expected) in [
+            ("besides", store(2, SP, 8), store(3, SP, 24), 24, Some(3)),
+            ("alone", store(2, SP, 8), store(3, SP, 24), 8, None),
+            ("longer", store(9, SP, 8), word_of, 12, None),
+        ] {
+            let read = if read == 12 {
+                upper_half
+            } else {
+                load(0, SP, read)
+            };
+            for paths in [[more, mov(9, 9)], [mov(9, 9), more]] {
+                let words = [
+                    sub(SP, SP, 32),
+                    both,
+                    skip_zero(1, 2),
+                    paths[0],
+                    jump(16, 24),
+                    paths[1],
+                    read,
+                    RET,
+                ];
+                assert_eq!(returned(&words), expected.map(Value::argument), "{form}");
+            }
         }
         let (at_28, at_20) = (0xf841_c3e0, 0xf841_43e0);
         for (kept, part) in [(2, at_28), (ZERO, at_20)] {
@@ -1710,6 +1965,15 @@ mod tests {
             jump(16, 4),
             RET,
         ]]);
+        let another_argument = [
+            mov(9, 1),
+            mov(0, 9),
+            mov(9, 2),
+            skip_zero(3, 1),
+            jump(16, 4),
+            RET,
+        ];
+        assert_eq!(returned(&another_argument), None);
         let exit = outcome.exit.unwrap();
         assert_eq!(exit.register(9), None);
         assert_eq!(exit.register(1), Some(Value::argument(1)));

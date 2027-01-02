@@ -411,6 +411,37 @@ impl Drop for Apple {
 }
 
 #[test]
+fn a_mac_codes_with_the_colors_of_a_screen_and_places_to_start_from() -> Result<()> {
+    let (width, height) = (320, 240);
+    let mut coder = Apple::start((width, height), 60.0, 0.6, 30)?;
+    let mut coded = Vec::new();
+    for picture in 0..100 {
+        let mut planes = vec![128; width * height / 2 * 3];
+        planes[width * 2 * picture..][..width * 40].fill(200);
+        coded.extend(coder.code(&planes)?);
+    }
+    while let Some(picture) = coder.rest()? {
+        coded.push(picture);
+    }
+    for (place, coded) in coded.iter().enumerate() {
+        assert!(place <= coded.picture + coder.ahead(), "{place}");
+    }
+    let parameters = |coded: &&Coded| coded.bytes[4] & 0x1f == 7;
+    let starts = coded.iter().filter(parameters).collect::<Vec<_>>();
+    let pictures = starts.iter().map(|start| start.picture).collect::<Vec<_>>();
+    assert!(pictures.len() == 4 && pictures[0] == 0, "{pictures:?}");
+    let far = |next: &[usize]| next[1] - next[0] > 30;
+    assert!(!pictures.windows(2).any(far), "{pictures:?}");
+    let high_profile = 100;
+    assert_eq!(starts[0].bytes[5], high_profile);
+    let bits = starts[0].bytes[4..50].iter();
+    let bits = bits.map(|byte| format!("{byte:08b}")).collect::<String>();
+    // No full range, and BT.709 for all three of its colors.
+    assert!(bits.contains("110101000000010000000100000001"), "{bits}");
+    Ok(())
+}
+
+#[test]
 fn recordings_on_a_mac_leave_no_memory_behind() {
     use crate::daemon::memory;
 

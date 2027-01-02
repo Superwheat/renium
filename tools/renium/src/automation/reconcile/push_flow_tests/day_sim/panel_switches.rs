@@ -672,11 +672,49 @@ fn run_all(how: [bool; 2]) {
     let decided = AtomicUsize::new(0);
     // Each of these lost something of Studio's or had it twice once.
     let named = [
-        120_744, 120_766, 160_028, 160_914, 160_921, 170_570, 304_471, 412_128, 416_924, 417_433,
-        418_540, 428_424, 429_415, 434_747, 435_087, 445_176, 462_669, 485_616, 489_759, 500_324,
-        502_824, 509_279, 514_828, 407_591, 460_315, 462_794, 467_461, 482_583, 483_764, 484_294,
-        501_102, 505_994, 515_395, 519_567, 603_389, 605_553, 609_673, 616_701, 620_586, 494_948,
+        120_744,
+        120_766,
+        160_028,
+        160_914,
+        160_921,
+        170_570,
+        304_471,
+        412_128,
+        416_924,
+        417_433,
+        418_540,
+        428_424,
+        429_415,
+        434_747,
+        435_087,
+        445_176,
+        462_669,
+        485_616,
+        489_759,
+        500_324,
+        502_824,
+        509_279,
+        514_828,
+        407_591,
+        460_315,
+        462_794,
+        467_461,
+        482_583,
+        483_764,
+        484_294,
+        501_102,
+        505_994,
+        515_395,
+        519_567,
+        603_389,
+        605_553,
+        609_673,
+        616_701,
+        620_586,
+        494_948,
         506_281,
+        3_500_000_965,
+        3_500_001_641,
     ];
     let seeds = run_seeds_and(120, &named, |seed, log| {
         let ended = run(seed, log, how);
@@ -1269,6 +1307,49 @@ fn a_value_studio_does_not_keep_leaves_what_a_switch_holds_back() -> Result<()> 
                 });
             }
         }
+    }
+    checks.run()
+}
+
+#[test]
+fn a_name_held_back_stays_after_an_edit_of_what_has_it() -> Result<()> {
+    let below = [
+        ("box", "Box", "Folder", "root2"),
+        ("kit", "Kit", "Folder", "root2"),
+        ("code", "Code", "ModuleScript", "root2"),
+    ];
+    let mut checks = Cases::default();
+    for attribute in [LIMITED, "Mine"] {
+        checks.add(move |wrong| {
+            let fixture = day_fixture()?;
+            let mut work = Work::of(day_of(&fixture, &below)?, Rng(1), [false, true]);
+            let edit = |work: &mut Work<'_>, path: &str, value: &str| {
+                work.day.edit_row(json!({
+                    "op": "set", "service": "ServerStorage", "path": path,
+                    "attributes": {attribute: value},
+                }))
+            };
+            work.day.run("lon")?;
+            work.day.run(KNOWN)?;
+            work.day.tracker.lock_recover().switches = [false, true];
+            edit(&mut work, "box", "over")?;
+            work.attempt("lon")?;
+            {
+                let mut studio = work.day.studio.borrow_mut();
+                studio.nodes.get_mut("box").unwrap().name = "Own".into();
+                let code = studio.nodes.get_mut("code").unwrap();
+                code.attributes.insert("New".into(), "1".into());
+            }
+            for (path, value) in [("kit", "over"), ("box", "over more"), ("kit", "over most")] {
+                edit(&mut work, path, value)?;
+                let went = work.attempt(LIVE)?.is_some();
+                let name = work.day.studio.borrow().nodes["box"].name.clone();
+                if !went || name != "Own" {
+                    wrong.push(format!("{attribute}, {value}: {went}, {name}"));
+                }
+            }
+            Ok(())
+        });
     }
     checks.run()
 }

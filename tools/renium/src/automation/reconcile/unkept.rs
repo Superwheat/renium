@@ -772,12 +772,12 @@ fn read_after_live_push(
 }
 
 /// Lets the values Studio did not keep stand as the files' in what was read
-/// of Studio.
+/// of Studio, which the files get from the `stage`.
 pub(super) fn stand_in(
     root: &Path,
     key: &str,
     files: &ProjectSnapshot,
-    studio: &mut ProjectSnapshot,
+    (stage, studio): (&ExportProjectStage, &mut ProjectSnapshot),
 ) -> Result<()> {
     let mut known = Known::read(unkept_path(root, key))?;
     if known.rows.is_empty() {
@@ -791,6 +791,7 @@ pub(super) fn stand_in(
         root,
         [&|path| store(files, path), &|path| store(studio, path)],
     )?;
+    let mut stood = HashSet::new();
     for (path, held) in &mut studio.entries {
         let (Some(SnapshotEntry::File(wanted)), SnapshotEntry::File(bytes)) =
             (files.entries.get(path), &*held)
@@ -802,8 +803,10 @@ pub(super) fn stand_in(
         }
         if let Some(bytes) = known.stand_in(path, || Ok(wanted.to_vec()), || Ok(bytes.to_vec()))? {
             *held = SnapshotEntry::file(bytes);
+            stood.insert(path.clone());
         }
     }
+    apply_snapshot_paths(&stage.project_root, &stood, studio)?;
     known.save()
 }
 

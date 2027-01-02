@@ -256,6 +256,7 @@ fn main() -> ExitCode {
     system::files::wait_for_discards();
     drop(discarding);
     report_profile(started);
+    daemon::keep_freed_memory();
     code
 }
 
@@ -664,6 +665,44 @@ fn lost_quotes(command_line: &str) -> bool {
     !regex::Regex::new(&format!(r"\A[ \t]*(?:(?:{quoted}|{bare})(?:[ \t]+|\z))*\z"))
         .expect("valid argument pattern")
         .is_match(command_line)
+}
+
+/// The names `--fields` gives such a command are not for its whole answer.
+#[test]
+fn a_command_with_fields_of_its_own_takes_them_alone() {
+    for (line, is_own) in [
+        ("tr Workspace", true),
+        ("in Workspace", true),
+        ("f Door", true),
+        ("bb Workspace --ops []", true),
+        ("ls Workspace", false),
+        ("st", false),
+    ] {
+        let line = ["rbx"].into_iter().chain(line.split(' '));
+        let line = line.map(std::ffi::OsString::from).collect::<Vec<_>>();
+        let matches = {
+            let mut commands = cli::commands_for(&line[1..]);
+            commands.try_get_matches_from_mut(&line)
+        };
+        let matches = matches.unwrap_or_else(|error| panic!("{line:?}: {error}"));
+        assert_eq!(
+            command_projects_its_own_fields(&matches),
+            is_own,
+            "{line:?}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn the_command_line_is_read_as_windows_has_it() {
+    let line = raw_command_line();
+    let words = std::env::args().collect::<Vec<_>>();
+    assert!(line.contains(&words[0]) && !line.contains('\0'));
+    assert!(
+        line.trim_end_matches(['"', ' '])
+            .ends_with(&words[words.len() - 1])
+    );
 }
 
 #[test]

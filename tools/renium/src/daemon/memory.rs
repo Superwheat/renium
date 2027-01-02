@@ -95,6 +95,9 @@ fn what_makes_the_next_sync_fast_goes_after_five_minutes_without_one() {
     let held = || bridge_text_payload_known("slot").is_some();
     bridge_text_payload_insert("slot", "hash".into(), "what Studio sent last");
     note_work_finished();
+    *LAST_FINISHED.lock_recover() = Instant::now().checked_sub(IDLE_BEFORE_RELEASE);
+    release_when_idle();
+    assert!(!RELEASE_PENDING.load(Ordering::Relaxed));
     release_after(Duration::from_secs(5 * 60 - 1));
     assert!(held());
     release_after(Duration::from_secs(5 * 60));

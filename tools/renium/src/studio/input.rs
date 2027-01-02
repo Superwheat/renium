@@ -3057,6 +3057,39 @@ mod platform {
         Ok((found.0, found.1, [[x, y], place()?]))
     }
 
+    /// Whether the window of a place is known, so that its next look is short.
+    #[cfg(test)]
+    pub(super) fn knows_window(pid: u32) -> bool {
+        known_document_window(pid as i32).is_some()
+    }
+
+    /// Has macOS itself show a prompt for some seconds.
+    #[cfg(test)]
+    pub(super) fn show_prompt(text: &str, seconds: f64) {
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            fn CFUserNotificationDisplayNotice(
+                seconds: f64,
+                flags: usize,
+                icon: CFTypeRef,
+                sound: CFTypeRef,
+                words: CFTypeRef,
+                header: CFTypeRef,
+                message: CFTypeRef,
+                button: CFTypeRef,
+            ) -> i32;
+        }
+        let (text, none) = (cf_string(text), std::ptr::null());
+        // SAFETY: the text lives until the call is over, and the rest is left out.
+        let failed = unsafe {
+            let failed =
+                CFUserNotificationDisplayNotice(seconds, 0, none, none, none, text, none, none);
+            CFRelease(text);
+            failed
+        };
+        assert_eq!(failed, 0);
+    }
+
     /// The title of each window of `pid`, its position and its size.
     #[cfg(test)]
     pub(super) fn windows_of(pid: i32) -> Result<Vec<(String, [[f64; 2]; 2])>> {

@@ -618,7 +618,6 @@ impl MergeOutcome<'_> {
         for instance in &mut restored.instances {
             if restored_ids.contains(&instance.settings_id) {
                 places.name_in_values(&mut instance.properties);
-                places.name_in_values(&mut instance.attributes);
             }
         }
         self.rewrite_store(store, before, &restored)?;

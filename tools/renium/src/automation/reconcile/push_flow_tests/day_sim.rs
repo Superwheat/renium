@@ -3649,6 +3649,53 @@ fn a_limited_value_edited_again_is_no_conflict() -> Result<()> {
     Ok(())
 }
 
+/// A start that sends nothing gives the files what Studio changed, and not what Studio
+/// made of a value it does not keep.
+#[test]
+fn a_start_that_only_takes_leaves_values_studio_does_not_keep() -> Result<()> {
+    for (known, switches) in [
+        (false, [false; 2]),
+        (true, [false; 2]),
+        (false, [true, false]),
+        (true, [true, false]),
+    ] {
+        let fixture = day_fixture()?;
+        let below = [
+            ("lamp", "Lamp", "Folder", "root"),
+            ("door", "Door", "Folder", "root"),
+        ];
+        let mut day = day_of(&fixture, &below)?;
+        day.edit_row(json!({
+            "op": "set", "service": "ReplicatedStorage", "path": "lamp",
+            "attrs": { LIMITED: "more" },
+        }))?;
+        day.run("ps")?;
+        day.tracker.lock_recover().switches = switches;
+        if !known {
+            day.bridge.verified_full_pushes.lock_recover().clear();
+        }
+        for command in ["lon", "pl"] {
+            let mut studio = day.studio.borrow_mut();
+            assert_eq!(studio.nodes["lamp"].attributes[LIMITED], "most");
+            let mut new = studio.nodes["door"].clone();
+            new.name = format!("After {command}");
+            studio.nodes.insert(command.into(), new);
+            drop(studio);
+            day.run(command)?;
+            let what = format!("{command}, known {known}, {switches:?}");
+            let (_, lamp, _) =
+                row_in_files(&day, "ReplicatedStorage", "Lamp")?.context("no lamp")?;
+            assert_eq!(lamp[LIMITED], "more", "{what}");
+            let new = format!("After {command}");
+            assert!(
+                row_in_files(&day, "ReplicatedStorage", &new)?.is_some(),
+                "{what}"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn a_script_edited_after_its_save_is_missed_when_the_place_opens_again() -> Result<()> {
     let fixture = day_fixture()?;
@@ -4955,6 +5002,105 @@ fn what_went_with_a_lost_store_stays_when_a_script_leaves_its_service() -> Resul
                 );
                 assert_eq!(texts(&day), before, "{what}: {studio:?}");
             }
+        }
+    }
+    Ok(())
+}
+
+/// The files move a script to another service, where its namesake stands behind it
+/// by now and goes by another file than in Studio.
+#[test]
+fn a_script_moved_before_its_namesake_leaves_that_its_text() -> Result<()> {
+    for command in ["ps", "lon"] {
+        let (script, folder) = ("ModuleScript", "Folder");
+        for (is_new, class, parent) in [
+            (false, script, "root2"),
+            (true, script, "root2"),
+            (false, script, "box"),
+            (false, folder, "root2"),
+        ] {
+            let fixture = day_fixture()?;
+            let rows = [
+                ("moved", "Main", class, "root"),
+                ("its part", "Part", script, "moved"),
+                ("note", "Note", "StringValue", "root"),
+                ("box", "Box", "Folder", "root2"),
+                ("sign", "Sign", "StringValue", "root2"),
+                ("own", "Main", class, parent),
+                ("part", "Part", script, "own"),
+            ];
+            let mut day = day_of(&fixture, &rows[..rows.len() - 2 * usize::from(is_new)])?;
+            day.pull(&[])?;
+            day.move_row("moved", ["ReplicatedStorage", "ServerStorage"], parent)?;
+            day.edit_row(match is_new {
+                true => json!({
+                    "op": "add", "service": "ServerStorage", "parent": parent,
+                    "name": "Main", "class": class, "id": "own",
+                }),
+                false => json!({
+                    "op": "move", "service": "ServerStorage", "path": "own", "parent": parent,
+                }),
+            })?;
+            for id in ["note", "sign"] {
+                let mut studio = day.studio.borrow_mut();
+                let node = studio.nodes.get_mut(id).context("Studio has it")?;
+                node.value = Some("5".into());
+            }
+            let text = |file: &str| format!("return '{file}'\n");
+            let files = day.scripts()?;
+            for file in &files {
+                fs::write(day.root.join(file), text(&file.display().to_string()))?;
+            }
+            let case = format!("{command}, {is_new}, {class}, {parent}");
+            let answer = day.run_next(command).with_context(|| case.clone())?;
+            assert_eq!(day.scripts()?, files, "{case}: {answer}");
+            for file in &files {
+                let held = fs::read_to_string(day.root.join(file))?;
+                assert_eq!(held, text(&file.display().to_string()), "{case}");
+            }
+            let studio = day.studio.borrow();
+            let texts = studio.nodes.values().filter_map(|node| node.source.clone());
+            let sent = files.iter().map(|file| text(&file.display().to_string()));
+            assert_eq!(
+                texts.collect::<BTreeSet<_>>(),
+                sent.collect(),
+                "{case}: {answer}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_push_of_one_script_makes_no_new_store_where_its_own_is_lost() -> Result<()> {
+    for script in ["Shop", "New"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("shop", "Shop", "ModuleScript", "root"),
+                ("level", "Level", "StringValue", "root"),
+            ],
+        )?;
+        let store = day.root.join(&day.scopes["ReplicatedStorage"][0]);
+        fs::remove_file(&store)?;
+        let file = format!("src/ReplicatedStorage/{script}.luau");
+        fs::write(day.root.join(&file), "return 5\n")?;
+        day.run(&format!("ps {file}"))?;
+        assert!(!store.exists(), "{script}");
+        {
+            let studio = day.studio.borrow();
+            let mut scripts = studio.nodes.values().filter(|node| node.name == script);
+            assert!(
+                scripts.all(|node| node.source.as_deref() == Some("return 5\n")),
+                "{script}"
+            );
+        }
+        day.run("ps")?;
+        let [_, studio] = day.stand()?;
+        for place in ["Level", script] {
+            let place = format!("ReplicatedStorage/{place}");
+            assert!(studio.contains(&place), "{script}: {studio:?}");
         }
     }
     Ok(())

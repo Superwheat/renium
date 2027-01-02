@@ -340,6 +340,12 @@ impl Bench {
             .collect())
     }
 
+    /// Where the project holds each script of `service`, by its id.
+    fn script_files(&self, service: &str) -> Result<HashMap<String, PathBuf>> {
+        let store = SnapshotEntry::file(reach(self.file(service), |at| fs::read(at))?);
+        script_paths_of(&scripts_document(Some(&store))?, &self.stores[service])
+    }
+
     /// Where the project holds the scripts at and below each of `tops`, in
     /// the same order wherever those stand.
     fn scripts(&self, service: &str, tops: &[String]) -> Result<Scripts> {
@@ -804,8 +810,7 @@ fn moved_along_too(
         let (own, Some(parent)) = (id(row), instance.parent_index) else {
             continue;
         };
-        let can_stay = studio.rows.contains_key(own) && was.contains_key(own);
-        if !can_stay || !files.is_moved(row) || taken.contains(own) || stay.contains(own) {
+        if !was.contains_key(own) || !files.is_moved(row) || stay.contains(own) {
             continue;
         }
         let above = |row: &usize| now.instances[*row].parent_index;
@@ -1034,19 +1039,30 @@ impl MovedAcross {
             ops.remove(0);
         }
         let files = bench.scripts(to, &taken)?;
+        let held = bench.script_files(to)?;
         bench.change(&json!(ops))?;
         let (id, _) = bench
             .named(to, &folder)?
             .context("The folder is made above")?;
         bench.across((to, &id), (&from, &root_id(&bench.read(&from)?)?))?;
-        for (was, stands) in files.into_iter().zip(bench.scripts(&from, &taken)?) {
-            let (Some(was), Some(stands)) = (was, stands) else {
-                continue;
-            };
-            let Some((was, source)) = script_taken(&mut self.files, was) else {
-                continue;
-            };
-            let folders = (stands.ancestors().skip(1)).take_while(|path| holds(path, &folder));
+        let moved = files.into_iter().zip(bench.scripts(&from, &taken)?);
+        let moved = moved.filter_map(|(was, stands)| Some((was?, stands?)));
+        // The namesakes they stood before have other files without them.
+        let mut left = bench.script_files(to)?;
+        let left = held
+            .into_iter()
+            .filter_map(|(id, was)| Some((was, left.remove(&id)?)))
+            .filter(|(was, now)| was != now && other_file_form(was).as_ref() != Some(now));
+        let texts = moved.chain(left).filter_map(|(was, stands)| {
+            let (was, source) = script_taken(&mut self.files, was)?;
+            Some((was, stands, source))
+        });
+        for (was, stands, source) in texts.collect::<Vec<_>>() {
+            let is_moved = holds(&stands, &folder);
+            let folders = (stands.ancestors().skip(1)).take_while(|path| match is_moved {
+                true => holds(path, &folder),
+                false => !was.starts_with(path),
+            });
             for path in folders {
                 (self.files.entries).or_insert(path.to_path_buf(), SnapshotEntry::Directory);
                 self.differences.iter_mut().for_each(|paths| {
@@ -1324,6 +1340,392 @@ impl MovedAcross {
 mod tests {
     use super::*;
     use crate::tests::support::{settings_document, settings_instance};
+
+    /// The stores of two services, each with the id of its root and the ids, the
+    /// classes and the parents of what stands in it. The names are the ids up to a `~`.
+    type Store<'a> = (&'a str, &'a [(&'a str, &'a str, usize)]);
+
+    fn side(stores: [Store<'_>; 2]) -> ProjectSnapshot {
+        let services = ["ReplicatedStorage", "ServerStorage"]
+            .into_iter()
+            .zip(stores);
+        let entries = services.map(|(service, (root, rows))| {
+            let root = settings_instance(root, service, service, None);
+            let rows = rows.iter();
+            let rows = rows.map(|(id, class, above)| {
+                let name = id.split('~').next().unwrap_or(id);
+                settings_instance(*id, name, *class, Some(*above))
+            });
+            let store = settings_document([root].into_iter().chain(rows).collect());
+            let store = SnapshotEntry::file(encode_settings_bytecode(&store).unwrap());
+            (
+                service_settings_path(&Path::new("src").join(service)),
+                store,
+            )
+        });
+        ProjectSnapshot {
+            entries: entries.collect(),
+        }
+    }
+
+    fn sides<'a>([last, files, studio]: [&'a ProjectSnapshot; 3]) -> SnapshotSides<'a> {
+        SnapshotSides {
+            baseline: Some(last),
+            editor: files,
+            studio,
+            paired: None,
+            aligned: None,
+            lost: &[],
+            circles: &[],
+            beside: None,
+        }
+    }
+
+    const KIT: (&str, &str, usize) = ("kit", "Folder", 0);
+    const BOX: (&str, &str, usize) = ("box", "Folder", 0);
+
+    #[test]
+    fn a_merge_holds_what_both_sides_have_and_that_once() -> Result<()> {
+        let both = side([("a", &[KIT, BOX]), ("b", &[])]);
+        let without = side([("a", &[BOX]), ("b", &[])]);
+        let twice = side([("a", &[KIT, BOX]), ("b", &[KIT])]);
+        let new = side([("a", &[BOX]), ("b", &[])]);
+        let roots = side([("a", &[KIT, BOX]), ("a", &[])]);
+        for (what, sides_of, merged, holds) in [
+            ("all of it", [&both, &both, &both], &both, true),
+            ("one twice", [&both, &both, &both], &twice, false),
+            ("a new one twice", [&new, &both, &new], &twice, true),
+            ("an id of two stores", [&twice, &both, &both], &twice, true),
+            (
+                "one that both have is gone",
+                [&both, &both, &both],
+                &without,
+                false,
+            ),
+            (
+                "one that Studio removed is gone",
+                [&both, &both, &without],
+                &without,
+                true,
+            ),
+            (
+                "two services of one id",
+                [&both, &both, &both],
+                &roots,
+                true,
+            ),
+        ] {
+            assert_eq!(holds_each_once(&sides(sides_of), merged)?, holds, "{what}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stores_share_ids_by_what_stands_in_them_alone() -> Result<()> {
+        let apart = side([("a", &[KIT]), ("b", &[BOX])]);
+        let roots = side([("a", &[KIT]), ("a", &[BOX])]);
+        let shared = side([("a", &[KIT]), ("b", &[KIT])]);
+        for (given, shares) in [
+            ([&apart, &apart, &apart], false),
+            ([&roots, &roots, &roots], false),
+            ([&shared, &apart, &apart], true),
+            ([&apart, &shared, &apart], true),
+            ([&apart, &apart, &shared], true),
+        ] {
+            assert_eq!(shares_ids(&sides(given))?, shares);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_what_the_project_lacks_is_new_on_the_bench() -> Result<()> {
+        let project = side([("a", &[KIT]), ("b", &[BOX])]);
+        let bench = Bench::new(&project)?;
+        assert!(bench.new_ids(&project)?.is_empty());
+        let service = "ServerStorage";
+        bench.change(&json!([
+            { "op": "add", "service": service, "parent": "box", "name": "Pin", "class": "Folder", "id": "pin" },
+        ]))?;
+        assert_eq!(bench.new_ids(&project)?, HashSet::from(["pin".into()]));
+        Ok(())
+    }
+
+    /// Of what goes back, one's parent stands in another service by now.
+    #[test]
+    fn what_goes_back_follows_its_parent_to_another_service() -> Result<()> {
+        let (tool, pin) = (("tool", "ModuleScript", 2), ("pin", "ModuleScript", 2));
+        let taken = ("taken", "Folder", 0);
+        let project = side([("a", &[KIT, taken, tool, pin]), ("b", &[BOX])]);
+        let bench = Bench::new(&project)?;
+        let above = [("tool", "box"), ("pin", "kit")];
+        let above =
+            above.map(|(id, parent)| (id.to_string(), vec![parent.to_string(), "a".into()]));
+        let away = Away {
+            from: "ReplicatedStorage".into(),
+            folder: "taken".into(),
+            mark: "mark".into(),
+            above: above.into(),
+            to: Vec::new(),
+            first: String::new(),
+            was: Vec::new(),
+        };
+        let mut held = vec!["tool".to_string(), "pin".to_string()];
+        let moved = bench.follow_parents(&away, &mut held)?;
+        let paths = [
+            "src/ReplicatedStorage/taken/tool.luau",
+            "src/ServerStorage/box/tool.luau",
+        ];
+        assert_eq!(moved, paths.map(|path| vec![Some(PathBuf::from(path))]));
+        assert_eq!(held, ["pin"]);
+        let there = bench.read("ServerStorage")?;
+        let row = there.instances.iter().position(|row| row.name == "tool");
+        let names = names_to(&there, row.context("It did not go there")?);
+        assert_eq!(names, ["ServerStorage", "box", "tool"]);
+        assert_eq!(bench.children("ReplicatedStorage", "taken")?, ["pin"]);
+        Ok(())
+    }
+
+    /// The other side can have an instance here by what it moved around it, which
+    /// this side left where it was.
+    #[test]
+    fn what_both_sides_moved_here_stays_where_each_moved_it() {
+        let store = |rows: &[(&str, usize)]| {
+            let root = settings_instance("root", "Workspace", "Workspace", None);
+            let rows = rows.iter();
+            let rows = rows.map(|(id, above)| settings_instance(*id, *id, "Folder", Some(*above)));
+            settings_document([root].into_iter().chain(rows).collect())
+        };
+        let was = HashMap::from([("pin", "kit"), ("kit", "far")]);
+        let alone = store(&[("pin", 0)]);
+        let (along, both) = (
+            store(&[("kit", 0), ("pin", 1)]),
+            store(&[("kit", 0), ("pin", 0)]),
+        );
+        for (other, stays) in [
+            (&alone, true),
+            (&along, false),
+            (&both, true),
+            (&store(&[]), false),
+        ] {
+            let [files, other] = [&alone, other].map(|store| Took::new(store, &was));
+            assert_eq!(files.stays_with(&other, "pin"), stays);
+        }
+    }
+
+    fn held(side: &ProjectSnapshot) -> (PathBuf, Arc<SettingsBytecode>) {
+        let (path, store) = side.entries.iter().next_back().unwrap();
+        let SnapshotEntry::File(store) = store else {
+            panic!("no store")
+        };
+        let store = SettingsBytecode::held_structure(store).unwrap();
+        (path.clone(), store)
+    }
+
+    /// The files moved a script before its namesake, each of which takes the file
+    /// of the other by that.
+    #[test]
+    fn a_script_moved_before_its_namesake_keeps_its_text() -> Result<()> {
+        let script = |id, above| (id, "ModuleScript", above);
+        let (moved, own, part) = (script("Main~1", 0), script("Main~2", 0), script("Part", 1));
+        let with_texts = |stores: [Store<'_>; 2]| -> Result<ProjectSnapshot> {
+            let mut side = side(stores);
+            for (path, id) in texts(&side)? {
+                let text = SnapshotEntry::file(format!("return '{id}'").into_bytes());
+                for folder in path
+                    .ancestors()
+                    .skip(1)
+                    .filter(|path| path.parent().is_some())
+                {
+                    (side.entries).insert(folder.to_path_buf(), SnapshotEntry::Directory);
+                }
+                side.entries.insert(path, text);
+            }
+            Ok(side)
+        };
+        let last = with_texts([("a", &[moved]), ("b", &[own, part])])?;
+        let files = with_texts([("a", &[]), ("b", &[moved, own, script("Part", 2)])])?;
+        let studio = with_texts([("a", &[moved]), ("b", &[own, part, ("New", "Folder", 0)])])?;
+        let (merged, asked, changes) = super::super::merge::merge_snapshots_with_changes(
+            Some(&last),
+            &files,
+            &studio,
+            ConflictPreference::None,
+            None,
+        )?;
+        assert!(asked.is_empty(), "{asked:?}");
+        let held = texts(&merged)?;
+        assert_eq!(held.len(), 3);
+        for (path, id) in held {
+            let text = SnapshotEntry::file(format!("return '{id}'").into_bytes());
+            assert!(merged.entries[&path] == text, "{}", path.display());
+        }
+        let paths = [&files, &studio]
+            .into_iter()
+            .flat_map(|side| side.entries.keys());
+        for path in paths.filter(|path| !is_store_path(path)) {
+            for (side, changed) in [(&files, &changes.editor), (&studio, &changes.studio)] {
+                let differs = side.entries.get(path) != merged.entries.get(path);
+                assert_eq!(changed.contains(path), differs, "{}", path.display());
+            }
+        }
+        Ok(())
+    }
+
+    /// The files of the scripts of `side` with their ids.
+    fn texts(side: &ProjectSnapshot) -> Result<Vec<(PathBuf, String)>> {
+        let mut texts = Vec::new();
+        for (_, path) in store_paths(side) {
+            let scripts = scripts_document(side.entries.get(path))?;
+            let paths = script_paths_of(&scripts, path)?;
+            texts.extend(paths.into_iter().map(|(id, path)| (path, id)));
+        }
+        Ok(texts)
+    }
+
+    #[test]
+    fn what_studio_moved_too_stays_whatever_its_id() -> Result<()> {
+        let last = side([("a", &[KIT]), ("b", &[BOX])]);
+        let files = side([("a", &[]), ("b", &[BOX, KIT])]);
+        let (store, now) = held(&files);
+        let was = HashMap::from([("kit", "a"), ("box", "b")]);
+        for (there, stays) in [("kit", true), ("kit~2", true), ("other", false)] {
+            let studio = side([("a", &[]), ("b", &[BOX, (there, "Folder", 0)])]);
+            let sides = sides([&last, &files, &studio]);
+            let both = moved_in_studio_too(&store, &sides, &was, &now, &["kit".into()])?;
+            assert_eq!(both.contains("kit"), stays, "{there}");
+        }
+        Ok(())
+    }
+
+    fn found(sides: &SnapshotSides<'_>) -> Result<MovedAcross> {
+        let found = MovedAcross::find(sides, None, (ConflictSide::Editor, false))?;
+        found.context("The files moved something to another service")
+    }
+
+    #[test]
+    fn what_both_sides_moved_into_a_moved_folder_is_taken_out_of_it_once() -> Result<()> {
+        let row = |id, above| (id, "Folder", above);
+        let last = side([("a", &[KIT]), ("b", &[BOX, row("pin", 0), row("rod", 0)])]);
+        let files = side([("a", &[]), ("b", &[BOX, KIT, row("pin", 2), row("rod", 3)])]);
+        let studio = side([("a", &[KIT]), ("b", &[BOX, row("pin", 1), row("rod", 1)])]);
+        let found = found(&sides([&last, &files, &studio]))?;
+        let from = found.away.iter().map(|away| away.from.as_str());
+        assert_eq!(
+            from.collect::<Vec<_>>(),
+            ["ServerStorage", "ReplicatedStorage"]
+        );
+        Ok(())
+    }
+
+    /// What the merge of the stores left of a move, and whether an instance would
+    /// stand twice by it, or none where it would stand in itself.
+    #[test]
+    fn what_a_merge_left_of_a_move_stands_once_or_says_so() -> Result<()> {
+        type Rows<'a> = &'a [(&'a str, &'a str, usize)];
+        let (new, home) = (("new", "Folder", 0), ("home", "Folder", 0));
+        let kit = ("kit", "Folder", 1);
+        let (in_box, in_new, in_home): (Rows<'_>, Rows<'_>, Rows<'_>) =
+            (&[BOX, kit], &[new, kit], &[home, kit]);
+        let cases: [(&str, [Rows<'_>; 2], Rows<'_>, Option<bool>); 3] = [
+            ("in itself", [&[KIT], &[BOX]], in_box, None),
+            ("both parents gone", [in_home, &[]], in_new, Some(false)),
+            ("there already", [&[KIT], &[BOX]], in_box, Some(true)),
+        ];
+        for (what, last, files, twice) in cases {
+            let last = side([("a", last[0]), ("b", last[1])]);
+            let files = side([("a", &[]), ("b", files)]);
+            let sides = sides([&last, &files, &last]);
+            let found = found(&sides)?;
+            let (folder, mark) = (found.away[0].folder.clone(), found.away[0].mark.clone());
+            let folder = (folder.as_str(), "Folder", 0);
+            let mark = |above| (mark.as_str(), "Folder", above);
+            let mut merged = match twice {
+                None => side([
+                    ("a", &[folder, kit, ("box", "Folder", 2), mark(3)]),
+                    ("b", &[]),
+                ]),
+                Some(false) => side([("a", &[folder, kit]), ("b", &[])]),
+                Some(true) => side([("a", &[folder, kit]), ("b", &[BOX, mark(1), KIT])]),
+            };
+            let mut changes = MergeChanges::default();
+            let settled = found.settle(&sides, &mut merged, &mut [], &mut changes);
+            let Some(twice) = twice else {
+                assert!(settled.unwrap_err().is::<Misplaced>(), "{what}");
+                continue;
+            };
+            settled.context(what)?;
+            assert_eq!(changes.stands_twice, twice, "{what}");
+        }
+        Ok(())
+    }
+
+    /// The files moved the kit here and others of this service into it, which Studio
+    /// moved in this service as well.
+    #[test]
+    fn what_goes_along_into_a_moved_folder_is_what_both_sides_moved() -> Result<()> {
+        let folder = |id, above| (id, "Folder", above);
+        let (pin, rod, own) = (folder("pin", 1), folder("rod", 1), folder("own", 1));
+        let last = side([("a", &[KIT]), ("b", &[BOX])]);
+        let studio = side([("a", &[]), ("b", &[BOX, pin, rod, own, folder("new", 1)])]);
+        let was = [
+            ("kit", "a"),
+            ("box", "b"),
+            ("pin", "b"),
+            ("rod", "b"),
+            ("own", "pin"),
+        ];
+        let was = HashMap::from(was);
+        let into = folder("kit", 0);
+        type Rows<'a> = &'a [(&'a str, &'a str, usize)];
+        type Along<'a> = Option<(&'a str, &'a [&'a str])>;
+        let cases: [(&str, Rows<'_>, &[&str], Along<'_>); 7] = [
+            (
+                "one",
+                &[BOX, into, folder("pin", 2)],
+                &[],
+                Some(("kit", &["pin"])),
+            ),
+            (
+                "one that stays already",
+                &[BOX, into, folder("pin", 2)],
+                &["pin"],
+                None,
+            ),
+            ("one elsewhere", &[BOX, into, folder("pin", 1)], &[], None),
+            ("a new one", &[BOX, into, folder("new", 2)], &[], None),
+            (
+                "two",
+                &[BOX, into, folder("pin", 2), folder("rod", 2)],
+                &[],
+                Some(("kit", &["pin", "rod"])),
+            ),
+            (
+                "one below the other",
+                &[BOX, into, folder("pin", 2), folder("rod", 3)],
+                &[],
+                Some(("kit", &["pin"])),
+            ),
+            (
+                "one that only came along",
+                &[BOX, into, folder("own", 4), folder("pin", 2)],
+                &[],
+                Some(("kit", &["pin"])),
+            ),
+        ];
+        for (what, rows, stay, along) in cases {
+            let files = side([("a", &[]), ("b", rows)]);
+            let (store, now) = held(&files);
+            let sides = sides([&last, &files, &studio]);
+            let stay = stay.iter().map(ToString::to_string).collect();
+            let found = moved_along_too(&store, &sides, &was, &now, (&["kit".into()], &stay))?;
+            let along = along.map(|(parent, ids)| {
+                let ids = ids.iter().map(ToString::to_string);
+                (parent.to_string(), ids.collect::<Vec<_>>())
+            });
+            assert_eq!(found, along, "{what}");
+        }
+        Ok(())
+    }
 
     /// What stood above the other at the last sync stands below it where the
     /// files took both.

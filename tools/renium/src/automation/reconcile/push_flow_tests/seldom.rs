@@ -60,15 +60,18 @@ fn reads_studio(fixture: &Fixture) {
     bridge.verified_full_pushes.lock_recover().clear();
 }
 
-/// Has the next capture find `value` in Studio, which it stages.
+/// Has the next capture find `values` in Studio, which it stages.
 fn studio_holds(
     last: &ProjectSnapshot,
-    value: f64,
+    values: &[f64],
     meanwhile: impl FnOnce() + 'static,
 ) -> Result<()> {
     let mut there = last.clone();
     let store = PathBuf::from(STORE);
-    (there.entries).insert(store.clone(), SnapshotEntry::file(parts([value])?));
+    (there.entries).insert(
+        store.clone(),
+        SnapshotEntry::file(parts(values.iter().copied())?),
+    );
     CAPTURES.with(|slot| {
         slot.borrow_mut().push_back(Box::new(move |_| {
             meanwhile();
@@ -279,24 +282,30 @@ fn a_push_goes_on_in_the_studio_that_opened_again() -> Result<()> {
 }
 
 /// A start writes what Studio holds as the files are written, where somebody
-/// changed it there after it was compared.
+/// changed it there after it was compared. A value that Studio does not keep stays.
 #[test]
 fn a_start_writes_what_studio_changed_meanwhile() -> Result<()> {
-    let before = parts([0.0])?;
-    let (fixture, last) = project(&before, &parts([0.25])?, &before)?;
+    let before = parts([0.0, 0.5])?;
+    let (fixture, last) = project(&before, &parts([0.25, 1.0])?, &before)?;
     reads_studio(&fixture);
     let (coordinator, mut setup) = pair(&fixture, &last)?;
+    let unkept = json!([{
+        "pathSegments": ["ReplicatedStorage", "Part1"], "className": "Part",
+        "name": "Transparency", "value": 0.5, "holds": 1.0, "differs": true,
+    }]);
+    let unkept_file = unkept_path(Path::new(&fixture.context.root), &setup.key);
+    crate::system::files::atomic_write_file(&unkept_file, unkept.to_string().as_bytes())?;
     let tracker = Arc::clone(&fixture.tracker);
     CAPTURES.with(|slot| slot.borrow_mut().clear());
-    studio_holds(&last, 0.25, move || {
+    studio_holds(&last, &[0.25, 1.0], move || {
         tracker.lock().unwrap().edits["ReplicatedStorage"] = json!(1);
     })?;
-    studio_holds(&last, 0.75, || ())?;
+    studio_holds(&last, &[0.75, 1.0], || ())?;
     let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
     coordinator.reconcile_with_gate_held(context, bridge, &mut setup)?;
     assert!(setup.error.is_none(), "{:?} {:?}", setup.error, setup.note);
     let written = fs::read(Path::new(&context.root).join(STORE))?;
-    assert_eq!(held(&SnapshotEntry::file(written))?, [0.75]);
+    assert_eq!(held(&SnapshotEntry::file(written))?, [0.75, 0.5]);
     assert!(CAPTURES.with(|slot| slot.borrow().is_empty()));
     Ok(())
 }
@@ -327,7 +336,7 @@ fn live_sync_takes_a_preference_of_the_panel() -> Result<()> {
         "nothing runs"
     );
     CAPTURES.with(|slot| slot.borrow_mut().clear());
-    studio_holds(&last, 0.25, || ())?;
+    studio_holds(&last, &[0.25], || ())?;
     live.fixture_writing(context.id, &root, context.runtime_id.as_deref());
     let status = update(ConflictPreference::Studio).context("the preference did not start")?;
     let status = status.context("the preference changed nothing")?;

@@ -1607,10 +1607,8 @@ fn built_in_twin<'a>(
     let below = instance
         .parent_index
         .map(|parent| &theirs.instances[parent]);
-    let built_in = below.is_none_or(|parent| {
-        parent.parent_index.is_none()
-            && is_engine_managed_container(&parent.class_name, &instance.class_name)
-    });
+    let built_in = below
+        .is_none_or(|parent| is_engine_managed_container(&parent.class_name, &instance.class_name));
     if !built_in {
         return None;
     }
@@ -3893,5 +3891,49 @@ mod tests {
         assert_eq!((rows.len(), at("Gone")), (3, None));
         let value = &rows[at("Pointer").unwrap()].properties["Value"];
         assert_eq!(*value, to(at("Back").unwrap() + 1));
+    }
+}
+
+#[cfg(test)]
+mod local_state_tests {
+    use super::*;
+    use crate::tests::support::{settings_document, settings_instance, temp_dir};
+
+    #[test]
+    fn the_folder_of_renium_is_made_at_once_or_tried_for_a_while() {
+        let root = temp_dir("local-state");
+        let took = || {
+            let started = Instant::now();
+            ensure_renium_local_state_ignored(&root).unwrap();
+            started.elapsed()
+        };
+        let fastest = (0..5).map(|_| took()).min().unwrap();
+        assert!(fastest < Duration::from_millis(150), "{fastest:?}");
+        assert!(root.join(".renium/.gitignore").is_file());
+        fs::remove_dir_all(root.join(".renium")).unwrap();
+        fs::write(root.join(".renium"), "").unwrap();
+        let started = Instant::now();
+        assert!(ensure_renium_local_state_ignored(&root).is_err());
+        assert!(started.elapsed() >= Duration::from_millis(200));
+    }
+
+    /// Only of a store that both sides add they are one.
+    #[test]
+    fn a_terrain_made_anew_replaces_the_one_both_sides_had() {
+        let store = |terrain: &str| {
+            settings_document(vec![
+                settings_instance("w", "Workspace", "Workspace", None),
+                settings_instance(terrain, "Terrain", "Terrain", Some(0)),
+            ])
+        };
+        let (had, anew) = (store("had"), store("anew"));
+        let mut edited = had.clone();
+        let gravity = json!(50);
+        (edited.instances[0].properties).insert("Gravity".into(), gravity);
+        let mut sides = VcSides::default();
+        let (merged, conflicts) = merge_settings_documents(&had, &edited, &anew, &mut sides);
+        let ids = merged.instances.iter().map(|row| &*row.settings_id);
+        assert_eq!(ids.collect::<Vec<_>>(), ["w", "anew"]);
+        assert!(conflicts.is_empty());
     }
 }

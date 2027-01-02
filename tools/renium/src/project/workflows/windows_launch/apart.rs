@@ -618,13 +618,14 @@ fn desktop() -> windows::core::Result<IDispatch> {
         VARIANT::from(0),
     ];
     let desktop = member(&windows, w!("FindWindowSW"), DISPATCH_METHOD, &mut given)?;
+    let desktop = IDispatch::try_from(&desktop)?;
     let mut owner = 0;
     // SAFETY: the number is written where it points to.
     unsafe { GetWindowThreadProcessId(window as isize as HWND, &mut owner) };
     if !has_own_rights(owner) {
         return Err(windows::Win32::Foundation::E_ACCESSDENIED.into());
     }
-    IDispatch::try_from(&desktop)
+    Ok(desktop)
 }
 
 /// Whether process `pid` may do just what this one may, so that a start
@@ -1220,7 +1221,10 @@ pub(super) mod tests {
         unsafe { GetWindowThreadProcessId(GetShellWindow(), &mut pid) };
         let is_like_this =
             is_raised(pid).is_some_and(|it| Some(it) == is_raised(std::process::id()));
-        (is_like_this && !crate::tests::support::is_wine()).then_some(pid)
+        // The Explorer of GitHub's Windows for ARM tells of no desktop.
+        let has_desktop =
+            !cfg!(target_arch = "aarch64") || with_com(|| desktop().map(drop)).is_ok();
+        (is_like_this && has_desktop && !crate::tests::support::is_wine()).then_some(pid)
     }
 
     /// Whether Explorer has to start programs here. That of Wine fails when it

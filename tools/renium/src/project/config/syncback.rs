@@ -37,8 +37,8 @@ use crate::snapshot::export::SyncedFiles;
 use crate::snapshot::refs::{remap_record_reference_ids, store_service};
 use crate::system::contents::read_own;
 use crate::system::files::{
-    atomic_write_file, discard_directory, make_folder, path_extension_is, reach,
-    read_file_if_present, retry_denied, service_settings_path, sha256_hex, unique_child_stem,
+    atomic_write_file, discard_directory, path_extension_is, reach, read_file_if_present,
+    retry_denied, service_settings_path, sha256_hex, unique_child_stem,
 };
 use crate::system::listing::Listing;
 use crate::system::path_map::PathMap;
@@ -1387,16 +1387,16 @@ impl PutBack {
 
     /// Takes away again what Studio has nothing of, which `unheld` tells of a project.
     fn settle(self, unheld: &mut Vec<Unheld>) -> Result<()> {
+        for script in &self.scripts {
+            if fs::read(script).is_ok_and(|text| text == NOT_IN_STUDIO.as_bytes()) {
+                reach(script, crate::system::files::remove_file)?;
+            }
+        }
         for ([folder, top], _) in &self.folders {
             let is_gone = |it: &Unheld| it.kind == UnheldKind::Gone && it.path == *folder;
             if unheld.iter().any(is_gone) {
                 unheld.retain(|it| !is_gone(it));
                 reach(folder, |at| fs::remove_dir_all(at))?;
-            }
-            for script in self.scripts.iter().filter(|it| it.starts_with(folder)) {
-                if fs::read(script).is_ok_and(|text| text == NOT_IN_STUDIO.as_bytes()) {
-                    reach(script, crate::system::files::remove_file)?;
-                }
             }
             let mut left = folder
                 .ancestors()
@@ -2368,14 +2368,10 @@ fn syncback_nested_owner(
             for child_index in children[root_index].iter().copied() {
                 let child = extract_projection_subtree(document, child_index)?;
                 let child_destination = root.join(&document.instances[child_index].name);
-                make_folder(&child_destination)?;
                 child.write_file(&service_settings_path(&child_destination))?;
                 for (source_path, source) in
                     reverse_script_plan(&child_destination, (&child, sources, &naming), &|_| false)?
                 {
-                    if let Some(parent) = source_path.parent() {
-                        make_folder(parent)?;
-                    }
                     atomic_write_file(&source_path, source.as_bytes())?;
                 }
             }
@@ -4241,4 +4237,142 @@ fn a_model_file_keeps_its_references_where_the_project_names_it_otherwise() -> R
     let text = String::from_utf8(before)?;
     assert_eq!(String::from_utf8(now)?, text.replace("before", "after"));
     Ok(())
+}
+
+#[cfg(test)]
+mod lost_folder_tests {
+    use super::*;
+    use crate::automation::reconcile::is_source_path;
+    use crate::system::files::sha256_hex;
+    use crate::system::listing::ListedOnce;
+    use crate::tests::support::{settings_document, settings_instance, temp_dir};
+
+    fn project(name: &str, file: &str, text: &str) -> Result<LoadedProject> {
+        let root = temp_dir(name);
+        // Only a folder that is there is mapped as one.
+        fs::create_dir(root.join("map"))?;
+        fs::write(root.join(file), text)?;
+        load_project(None, Some(&root))
+    }
+
+    #[test]
+    fn what_the_files_lost_is_put_back_until_it_is_known_what_studio_has() -> Result<()> {
+        let tree = r#"{"name":"P","tree":{"$className":"DataModel"}}"#;
+        let loaded = project("put-back", "default.project.json", tree)?;
+        let at = |path: &str| loaded.root.join(path);
+        fs::create_dir(at("old"))?;
+        let mut last = SyncedFiles {
+            path: at(".renium/reconcile/p.pull.rmp"),
+            ..SyncedFiles::default()
+        };
+        let library = r#"{"name":"Twin","tree":{"$path":"lib"}}"#;
+        let mut hashes = PathMap::default();
+        let files = [
+            ("libs/Twin/default.project.json", library),
+            ("libs/Twin/In.luau", "return 1"),
+            ("old/Kit/init.luau", "return 2"),
+            ("Half/init.luau", "return 3"),
+            ("Half/init.meta.json", "{ }"),
+        ];
+        for (path, text) in files {
+            let digest = match is_source_path(Path::new(path)) {
+                true => sha256_hex(text.as_bytes()),
+                false => last.keep(Path::new(path), text)?,
+            };
+            hashes.insert(path.into(), digest);
+        }
+        last.hashes = Arc::new(hashes);
+        last.lost = [("libs/Twin", true), ("old/Kit", false), ("Half", false)]
+            .map(|(folder, is_described)| (folder.into(), is_described))
+            .to_vec();
+        let _held = ListedOnce::begin();
+        let listed = || -> Result<Vec<String>> {
+            let listing = Listing::of(&loaded.root);
+            let files = listing.all_under(&loaded.root)?.iter();
+            let files = files.map(|file| path_slash(file.strip_prefix(&loaded.root).unwrap()));
+            Ok(files.filter(|file| file.contains('/')).collect())
+        };
+        let has = |listed: Vec<String>| files.map(|(file, _)| listed.iter().any(|it| it == file));
+        assert_eq!(has(listed()?), [false; 5]);
+
+        let lost = PutBack::of(&loaded, &last)?;
+        let folders = [
+            ([at("libs/Twin"), at("libs")], true),
+            ([at("old/Kit"), at("old/Kit")], false),
+            ([at("Half"), at("Half")], true),
+        ];
+        assert_eq!(lost.folders, folders);
+        assert_eq!(has(listed()?), [true; 5]);
+        for (path, text) in files {
+            let wanted = match is_source_path(Path::new(path)) {
+                true => NOT_IN_STUDIO,
+                false => text,
+            };
+            assert_eq!(fs::read_to_string(at(path))?, wanted, "{path}");
+        }
+        let described = ["libs", "libs/Twin", "libs/Twin/lib", "old", "Half"];
+        let described = described.map(|folder| lost.has_described_in(&at(folder)));
+        assert_eq!(described, [true, true, false, false, true]);
+
+        fs::write(at("Half/init.luau"), "return 4")?;
+        let told = |folder: &str, kind| Unheld {
+            service: "ReplicatedStorage".into(),
+            path: at(folder),
+            kind,
+            note: None,
+        };
+        let mut unheld = vec![
+            told("libs/Twin", UnheldKind::Gone),
+            told("Half", UnheldKind::Changed),
+            told("other", UnheldKind::Gone),
+        ];
+        lost.settle(&mut unheld)?;
+        let left = unheld.iter().map(|it| it.path.clone()).collect::<Vec<_>>();
+        assert_eq!(left, [at("Half"), at("other")]);
+        assert_eq!(has(listed()?), [false, false, false, true, true]);
+        assert!(!at("libs").exists() && at("old").is_dir() && !at("old/Kit").exists());
+        assert_eq!(fs::read_to_string(at("Half/init.luau"))?, "return 4");
+        Ok(())
+    }
+
+    /// A folder goes with its instance, unless something in it makes no
+    /// instance: that it stays is told then. Of one that files of instances
+    /// keep nothing is told.
+    #[test]
+    fn a_folder_studio_lacks_stays_for_files_that_make_no_instance() -> Result<()> {
+        let tree = r#"{"schemaVersion":1,"globIgnorePaths":["map/Skipped","map/Void"],
+            "syncRules":[{"pattern":"**/*.story","use":"txt"}],
+            "tree":{"Workspace":{"$path":"map"}}}"#;
+        let loaded = project("kept-folders", "renium.project.jsonc", tree)?;
+        let place = ProjectPlace::of_source(loaded.root.join("map"));
+        for file in [
+            "Doc/README.md",
+            "Known/README.md",
+            "Skipped/README.md",
+            "Code/Old.luau",
+            "Values/Part.meta.json",
+            "Said/Thing.story",
+            "Library/Kit.project.json",
+        ] {
+            let file = place.folder.join(file);
+            fs::create_dir_all(file.parent().unwrap())?;
+            fs::write(file, "{}")?;
+        }
+        for folder in ["Empty", "Void"] {
+            fs::create_dir(place.folder.join(folder))?;
+        }
+        let document = settings_document(vec![
+            settings_instance("w", "Workspace", "Workspace", None),
+            settings_instance("k", "Known", "Folder", Some(0)),
+        ]);
+        let mut plan = ReversePlan::default();
+        let found = Found::in_folder(&place.folder)?;
+        plan.drop_folders(&loaded, &place, &document, &found)?;
+        assert_eq!(plan.folders, [place.folder.join("Empty")]);
+        let told = plan.unheld.iter().map(|it| (&*it.service, &*it.path));
+        let doc = place.folder.join("Doc");
+        assert_eq!(told.collect::<Vec<_>>(), [("Workspace", &*doc)]);
+        assert!(plan.unheld[0].kind == UnheldKind::Absent);
+        Ok(())
+    }
 }

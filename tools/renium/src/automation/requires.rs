@@ -1502,7 +1502,6 @@ pub(super) fn astray_in(
         });
         let mut filed = filed.iter();
         filed.any(|path| target.names_path(path, is_filed_as))
-            || mapping.has_module_at(&target.names().join("."))
     };
     let read = scripts.par_iter().map(|script| {
         let path = place(script.file).map(|spec| spec.path_segments);
@@ -1539,6 +1538,10 @@ pub(super) fn astray_in(
             return now.leads_nowhere(target) && !before.leads_nowhere(target);
         }
         if is_filed(target) {
+            return false;
+        }
+        // Once the map is there, it tells of the mapped files as well.
+        if map.get().is_none() && mapping.has_module_at(&target.names().join(".")) {
             return false;
         }
         let map = map.get_or_init(|| {

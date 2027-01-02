@@ -56,6 +56,8 @@ pub(crate) fn dispatch(command: Commands, project: Option<&Path>) -> Result<()> 
             | Commands::Tree(_)
             | Commands::Inspect(_)
             | Commands::BytecodeGetProperty(_)
+            | Commands::ExplainPath(_)
+            | Commands::ExportModel(_)
     );
     let listed = reads.then(ListedOnce::begin);
     let result = run(command, project);
@@ -232,4 +234,29 @@ fn run(command: Commands, project: Option<&Path>) -> Result<()> {
         Commands::PlaceReorder(args) => commands::place_reorder(args, project),
         Commands::Help(args) => crate::cli::run_help(args),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn what_a_path_stands_for_is_told_from_one_listing() {
+    use crate::system::listing::LISTED;
+    let root = crate::tests::support::temp_dir("explained-once");
+    std::fs::create_dir_all(root.join("src/shared/In")).unwrap();
+    let script = root.join("src/shared/In/A.luau");
+    std::fs::write(&script, "return 1").unwrap();
+    let tree = r#"{"name":"x","tree":{"$className":"DataModel","ReplicatedStorage":{"Shared":{"$path":"src/shared"}}}}"#;
+    std::fs::write(root.join("default.project.json"), tree).unwrap();
+    let asked = config::ExplainPathArgs {
+        path: script,
+        project: Some(root.join("default.project.json")),
+        pretty: false,
+    };
+    LISTED.take();
+    dispatch(Commands::ExplainPath(asked), None).unwrap();
+    let mut listed = LISTED.take();
+    listed.retain(|folder| folder.starts_with(root.join("src")));
+    let times = listed.len();
+    listed.sort();
+    listed.dedup();
+    assert!(times > 0 && times == listed.len(), "{times} for {listed:?}");
 }

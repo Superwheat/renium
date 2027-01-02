@@ -211,8 +211,28 @@ mod tests {
         fs::remove_file(folder.join("Removed.luau"))?;
         let edited = ["Edited", "New", "Removed"].map(|name| kit.join(name).with_extension("luau"));
         assert_eq!(edited_aside(&root, "pair")?, BTreeSet::from(edited));
-        settle_aside(&root, "pair", &[kit], true)?;
+        settle_aside(&root, "pair", std::slice::from_ref(&kit), true)?;
         assert_eq!(edited_aside(&root, "pair")?, BTreeSet::new());
+
+        Aside::default().write(&state)?;
+        let hashes = digests(&root, &kit)?.into_iter().collect::<PathMap<_>>();
+        let last = SyncedFiles {
+            path: state.clone(),
+            hashes: Arc::new(hashes),
+            ..Default::default()
+        };
+        use config::UnheldKind::{Absent, Gone, Unsent};
+        for (kind, is_kept) in [(Absent, false), (Unsent, false), (Gone, true)] {
+            let mut unheld = [config::Unheld {
+                service: "Workspace".into(),
+                path: folder.clone(),
+                kind,
+                note: None,
+            }];
+            keep_aside(&last, &root, &BTreeSet::new(), &mut unheld)?;
+            let kept = Aside::read(&state)?.0.contains_key(&kit);
+            assert_eq!(kept, is_kept, "{kind:?}");
+        }
         Ok(())
     }
 }

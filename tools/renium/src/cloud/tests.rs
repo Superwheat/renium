@@ -880,6 +880,17 @@ fn files_of_a_manifest_go_up_once_and_are_compared_with_what_roblox_has() {
     let expected = [(json!(true), json!(true)), (json!(false), json!(false))];
     assert_eq!(compared, expected);
     assert!(web.asked().iter().all(|asked| asked.method == "GET"));
+    let batch = json!({
+        "files": [{ "source": "coin.png" }], "journal": root.join("other.json"),
+        "verify": false, "details": false,
+    });
+    let asked = json!({ "images": [], "batch": batch, "keyEnv": KEY_ENV });
+    let refused = super::assets::upload(&root, &asked, None).unwrap_err();
+    assert!(
+        refused.0.m.contains("No Studio is open to say who"),
+        "{}",
+        refused.0.m
+    );
 }
 
 #[test]

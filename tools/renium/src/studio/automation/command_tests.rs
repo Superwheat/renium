@@ -229,12 +229,209 @@ fn a_screen_that_just_got_its_size_has_time_to_lay_out() {
         (count.get(), bounds.unwrap()["refusal"].take())
     };
     let covered = "GUI element Row.Go is covered by Chat.Bar";
+    let began = Instant::now();
     assert_eq!(asked(&[covered, covered]), (3, Value::Null));
+    assert!(began.elapsed() >= CLICK_TARGET_POLL * 2);
     assert_eq!(asked(&[]), (1, Value::Null));
     let disabled = "Row.Go is disabled";
     assert_eq!(asked(&[disabled]), (1, json!(disabled)));
     let (often, refusal) = asked(&[covered; 1000]);
     assert!(often > 2 && refusal == covered, "{often} {refusal}");
+}
+
+/// A test whose client answers `method` with each of `answers` and then with
+/// the last of them, and has a screen of 1x1. Time passes there as it is asked
+/// to. With what was asked of `method`.
+fn without_a_size(method: &'static str, answers: Vec<Value>) -> (BridgeServer, Windows, Asked) {
+    let asked = Asked::default();
+    let seen = Arc::clone(&asked);
+    let (bridge, windows) = running_test(move |_, called, params| match called {
+        "getMouseLocation" => json!({ "ok": true, "viewportWidth": 1, "viewportHeight": 1 }),
+        "passTime" => {
+            let seconds = params["seconds"].as_f64().unwrap();
+            json!({ "ok": true, "skippedMs": seconds * 1000.0 })
+        }
+        _ if called == method => {
+            let mut seen = seen.lock().unwrap();
+            seen.push(params.clone());
+            assert!(seen.len() < 100, "{method} is asked again and again");
+            answers[seen.len().min(answers.len()) - 1].clone()
+        }
+        _ => json!({ "ok": true }),
+    });
+    (bridge, windows, asked)
+}
+
+const SCREEN: Option<(i32, i32)> = Some((800, 600));
+const NO_SCREEN: Option<(i32, i32)> = Some((1, 1));
+
+#[test]
+fn a_client_has_got_a_size_only_where_it_had_none() {
+    for (size, expected) in [
+        (None, false),
+        (NO_SCREEN, true),
+        (Some((1, 600)), true),
+        (Some((800, 0)), true),
+        (Some((2, 2)), false),
+        (SCREEN, false),
+    ] {
+        assert_eq!(without_size(size), expected, "{size:?}");
+    }
+    let (bridge, _windows, _) = without_a_size("", Vec::new());
+    for (recovered, expected) in [(SCREEN, true), (NO_SCREEN, false), (None, false)] {
+        RECOVERED.set(Some(recovered));
+        let gave = gave_client_a_size(&bridge, None).unwrap();
+        assert_eq!(gave, expected, "{recovered:?}");
+    }
+    let (bridge, _windows) =
+        running_test(|_, _, _| json!({ "ok": true, "viewportWidth": 800, "viewportHeight": 600 }));
+    RECOVERED.set(Some(SCREEN));
+    assert!(!gave_client_a_size(&bridge, None).unwrap());
+}
+
+/// What a click is told on its way, how often it is sent and how it ends.
+#[test]
+fn a_click_waits_for_what_a_new_screen_still_lays_out() {
+    let refusal = |reason: &str, more: Value| {
+        let error = format!("GUI element Shop.Buy {reason}");
+        let mut answer = json!({ "ok": false, "failedStep": 1, "error": error });
+        let more = more.as_object().unwrap().clone();
+        answer.as_object_mut().unwrap().extend(more);
+        answer
+    };
+    let covered = refusal("is covered by Chat.Bar", json!({}));
+    let under_menu = refusal("is covered by Menu", json!({ "open": "Menu is open" }));
+    let disabled = refusal("is disabled", json!({}));
+    let no_size = refusal("is without a size", json!({ "withoutSize": true }));
+    let late = refusal(
+        "is without a size",
+        json!({ "withoutSize": true, "skippedMs": 2_500 }),
+    );
+    let done = json!({ "ok": true });
+    let click = json!({ "type": "click", "path": "Shop.Buy", "step": 1 });
+    let key_down = json!({ "type": "key", "key": "W", "down": true });
+    let long_wait = json!({ "type": "wait", "ms": MAX_VIRTUAL_CALL_WAIT_MS });
+    let held_click = json!({ "type": "click", "path": "Shop.Buy", "step": 1, "holdMs": 1 });
+    for (recovered, actions, answers, sent, is_ok) in [
+        (None, vec![click.clone()], vec![&covered, &done], 2, true),
+        (None, vec![click.clone()], vec![&disabled, &done], 1, false),
+        (
+            None,
+            vec![click.clone()],
+            vec![&under_menu, &done],
+            1,
+            false,
+        ),
+        // The one that closes a menu is for after the window has its size.
+        (
+            SCREEN,
+            vec![click.clone()],
+            vec![&no_size, &under_menu, &done],
+            3,
+            true,
+        ),
+        (
+            NO_SCREEN,
+            vec![click.clone()],
+            vec![&no_size, &under_menu, &done],
+            2,
+            false,
+        ),
+        // A new screen gives the scripts the time of a new click.
+        (
+            SCREEN,
+            vec![click.clone()],
+            vec![&late, &covered, &done],
+            3,
+            true,
+        ),
+        // A refusal lets go of what an earlier call holds.
+        (
+            None,
+            vec![key_down, long_wait, held_click],
+            vec![&done, &covered, &done],
+            2,
+            false,
+        ),
+    ] {
+        let case = format!("{recovered:?} {actions:?} {answers:?}");
+        let answers = answers.into_iter().cloned().collect();
+        let (bridge, _windows, asked) = without_a_size("sendVirtualInput", answers);
+        RECOVERED.set(Some(recovered));
+        let ended = play_virtual_input(&bridge, None, actions);
+        assert_eq!(asked_since(&asked).len(), sent, "{case} {ended:?}");
+        assert_eq!(ended.is_ok(), is_ok, "{case}");
+    }
+
+    // One that the client still holds from before is let go of as well.
+    let held = json!({ "ok": true, "heldKeys": ["W"] });
+    let second = refusal("is covered by Chat.Bar", json!({ "failedStep": 2 }));
+    let (bridge, _windows, asked) = without_a_size("sendVirtualInput", vec![held, second, done]);
+    let wait = json!({ "type": "wait", "ms": 1 });
+    let click = json!({ "type": "click", "path": "Shop.Buy", "step": 2 });
+    play_virtual_input(&bridge, None, vec![wait, click.clone()]).unwrap_err();
+    assert_eq!(asked_since(&asked).len(), 2);
+
+    // A window that never gets a size is given up after the time of a busy computer.
+    let (bridge, _windows, asked) = without_a_size("sendVirtualInput", vec![no_size]);
+    RECOVERED.set(Some(NO_SCREEN));
+    play_virtual_input(&bridge, None, vec![click]).unwrap_err();
+    let most = DRAWN_TARGET_WAIT / CLICK_TARGET_POLL.as_secs_f64();
+    let sent = asked_since(&asked).len() as f64;
+    assert!((most / 2.0..most + 3.0).contains(&sent), "{sent}");
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_press_reads_its_target_again_once_the_screen_has_a_size() {
+    let at = |x: u32, size: i32| {
+        json!({
+            "ok": true, "fullName": "Shop.Buy", "x": x, "y": 5,
+            "viewportWidth": size, "viewportHeight": size,
+        })
+    };
+    let args = PressArgs::try_parse_from(["press", "Shop.Buy"]).unwrap();
+    for (recovered, first, expected) in [
+        (SCREEN, at(1, 1), 2),
+        (NO_SCREEN, at(1, 1), 1),
+        (SCREEN, at(1, 600), 1),
+    ] {
+        let (bridge, _windows, asked) = without_a_size("getGuiBounds", vec![first, at(2, 600)]);
+        RECOVERED.set(Some(recovered));
+        let pressed = press_result(&args, &bridge).unwrap();
+        assert_eq!(pressed["viewportX"], f64::from(expected), "{recovered:?}");
+        assert_eq!(asked_since(&asked).len(), expected as usize);
+    }
+    // What stays over it is told after the time of a click.
+    let mut covered = at(1, 1);
+    covered["refusal"] = json!("GUI element Shop.Buy is covered by Chat.Bar");
+    let (bridge, _windows, asked) = without_a_size("getGuiBounds", vec![covered]);
+    RECOVERED.set(Some(SCREEN));
+    let refused = press_result(&args, &bridge).unwrap_err().to_string();
+    assert!(refused.contains("is covered by Chat.Bar"), "{refused}");
+    assert!(asked_since(&asked).len() > 3);
+}
+
+#[test]
+fn the_ui_is_read_again_once_the_screen_has_a_size() {
+    let args = UiArgs::try_parse_from(["ui", "PlayerGui", "-p", "Ann"]).unwrap();
+    let no_size = json!({ "ok": true, "elements": 1, "withoutSize": true });
+    let [first, second] = [1, 2].map(|count| json!({ "ok": true, "elements": count }));
+    let refused = json!({ "ok": false, "error": "no PlayerGui" });
+    for (recovered, answers, expected) in [
+        (SCREEN, [&no_size, &second], Some(2)),
+        (NO_SCREEN, [&no_size, &second], Some(1)),
+        (SCREEN, [&first, &second], Some(1)),
+        (SCREEN, [&no_size, &refused], None),
+    ] {
+        let case = format!("{recovered:?} {answers:?}");
+        let answers = answers.map(Clone::clone).to_vec();
+        let (bridge, _windows, _) = without_a_size("getGuiInventory", answers);
+        RECOVERED.set(Some(recovered));
+        let read = ui_result(&args, &bridge).ok();
+        let read = read.map(|read| read["elements"].as_u64().unwrap());
+        assert_eq!(read, expected, "{case}");
+    }
 }
 
 #[cfg(not(target_os = "macos"))]

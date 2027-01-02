@@ -386,33 +386,37 @@ fn written_after(path: &Path, since: std::time::SystemTime) -> Result<bool> {
     Ok(false)
 }
 
-/// Gives the files that an edit named in another letter case, on a disk that
-/// takes both for one, their name and content back. Whether there were any.
-fn recased(root: &Path, entry: &SyncHistory) -> Result<bool> {
-    let files = &entry.record.files;
-    let mut any = false;
-    for (path, _) in files.iter().filter(|(_, [before, _])| before.is_none()) {
+/// The files that an edit named in another letter case, on a disk that takes
+/// both names for one: each by its name after it and before it.
+fn recased<'a>(root: &Path, files: &'a BTreeMap<PathBuf, Sides>) -> Vec<[&'a PathBuf; 2]> {
+    let named = files.iter().filter(|(_, [before, _])| before.is_none());
+    let pair = |(path, _): (&'a PathBuf, _)| {
         let key = case_folded_path_key(path);
-        let was = files.iter().find_map(|(other, [before, _])| {
-            let before = before.as_ref()?;
-            let is_it = other != path && case_folded_path_key(other) == key;
-            (is_it && crate::bytecode::same_file(&root.join(other), &root.join(path)))
-                .then_some((other, before))
-        });
-        let Some((was, before)) = was else {
-            continue;
-        };
-        let (path, was) = (root.join(path), root.join(was));
-        let bytes = reach(&path, |at| fs::read(at))?;
-        let pieces = KeptPieces::of(std::slice::from_ref(entry));
-        let whole = pieces.whole(before, [bytes.as_slice()]);
-        reach(&path, |at| fs::rename(at, &was))?;
-        if let Some(whole) = whole {
-            write_bytes_if_changed(&was, &whole)?;
+        let mut others = files.iter().filter(|(_, [before, _])| before.is_some());
+        let (was, _) = others.find(|(other, _)| {
+            case_folded_path_key(other) == key
+                && crate::bytecode::same_file(&root.join(other), &root.join(path))
+        })?;
+        Some([path, was])
+    };
+    named.filter_map(pair).collect()
+}
+
+/// Whether the disk spells `path` below `root` this way.
+fn is_spelled(root: &Path, path: &Path) -> Result<bool> {
+    let mut folder = root.to_path_buf();
+    for name in path {
+        let names = reach(&folder, |at| fs::read_dir(at))?.map(|entry| Ok(entry?.file_name()));
+        if !names
+            .collect::<io::Result<Vec<_>>>()?
+            .iter()
+            .any(|it| it == name)
+        {
+            return Ok(false);
         }
-        any = true;
+        folder.push(name);
     }
-    Ok(any)
+    Ok(true)
 }
 
 /// Gives the files of an edit what they held before it. One that somebody
@@ -421,8 +425,33 @@ fn recased(root: &Path, entry: &SyncHistory) -> Result<bool> {
 fn take_back(root: &Path, mut entry: SyncHistory, note: &EditNote) -> Result<bool> {
     let files = &entry.record.files;
     let (mut writes, mut removals) = (Vec::new(), Vec::new());
-    let (mut begun, mut ended, mut kept) = (recased(root, &entry)?, true, false);
+    let (mut begun, mut ended, mut kept) = (false, true, false);
+    let whole = |path: &Path, before: &Held, now: Option<&[u8]>| {
+        let whole = KeptPieces::of(std::slice::from_ref(&entry)).whole(before, now);
+        whole.with_context(|| format!("The history no longer has what {} held", path.display()))
+    };
+    let (recased, mut renames) = (recased(root, files), Vec::new());
+    for [path, was] in &recased {
+        if is_spelled(root, was)? {
+            ended = false;
+            continue;
+        }
+        begun = true;
+        let place = root.join(path);
+        let bytes = reach(&place, |at| fs::read(at))?;
+        let now = Some(held(&bytes).0);
+        let ([before, _], [_, after]) = (&files[*was], &files[*path]);
+        if now != *before && now != *after && note.earlier.get(*path) != Some(&now) {
+            kept = true;
+        } else if let Some(before) = before {
+            let whole = whole(was, before, Some(&bytes))?;
+            renames.push((place, root.join(was), whole));
+        }
+    }
     for (path, [before, after]) in files.iter().filter(|(_, [before, after])| before != after) {
+        if recased.iter().flatten().any(|recased| *recased == path) {
+            continue;
+        }
         let place = root.join(path);
         if place.is_symlink() || matches!(before, Some(Held::Link(_))) {
             continue;
@@ -440,14 +469,7 @@ fn take_back(root: &Path, mut entry: SyncHistory, note: &EditNote) -> Result<boo
         }
         match before {
             None => removals.push(place),
-            Some(before) => {
-                let pieces = KeptPieces::of(std::slice::from_ref(&entry));
-                let whole = pieces.whole(before, bytes.as_deref());
-                let whole = whole.with_context(|| {
-                    format!("The history no longer has what {} held", path.display())
-                })?;
-                writes.push((place, whole));
-            }
+            Some(before) => writes.push((place, whole(path, before, bytes.as_deref())?)),
         }
     }
     let remove_folders = || {
@@ -470,6 +492,10 @@ fn take_back(root: &Path, mut entry: SyncHistory, note: &EditNote) -> Result<boo
             }
         }
         return Ok(false);
+    }
+    for (path, was, bytes) in renames {
+        retry_denied(|| fs::rename(&path, &was))?;
+        writes.push((was, bytes));
     }
     for (path, bytes) in &writes {
         write_bytes_if_changed(path, bytes)?;
@@ -726,6 +752,61 @@ mod tests {
             // What a newer edit replaces is kept where it was.
             crate::system::files::wait_for_discards();
             assert_eq!(container.exists(), edited);
+        }
+        Ok(())
+    }
+
+    /// On a disk that ignores letter case both names of such a rename are one file.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn a_rename_in_letter_case_that_stopped_is_taken_back() -> Result<()> {
+        const OTHER: &str = "src/ServerStorage/User.luau";
+        for after in ["one", "two"] {
+            for (written, since) in (0..=3).map(|at| (at, None)).chain([(2, Some("mine"))]) {
+                let what = format!("{after}, {written} written, since {since:?}");
+                let (root, _cleanup) = project("unfinished-case")?;
+                let folder = root.join("src/ReplicatedStorage");
+                let (was, now) = (folder.join("Door.luau"), folder.join("door.luau"));
+                put(&was, Some("one"))?;
+                put(&root.join(OTHER), Some("old"))?;
+                let other = root.join(OTHER);
+                let sides = [
+                    (&was, [Some("one"), None]),
+                    (&now, [None, Some(after)]),
+                    (&other, [Some("old"), Some("new")]),
+                ];
+                let sides = sides.iter().map(|(path, sides)| {
+                    (path.as_path(), sides.map(|side| side.map(str::as_bytes)))
+                });
+                let notes = begin_writes(&keep_files(sides)?, 2, &[])?;
+                if written > 0 {
+                    fs::rename(&was, &now)?;
+                }
+                if written > 1 {
+                    fs::write(&now, since.unwrap_or(after))?;
+                }
+                if written > 2 {
+                    fs::write(&other, "new")?;
+                }
+                stop(notes);
+                let named = take_back_unfinished(&root)?;
+                assert_eq!(
+                    named.len(),
+                    usize::from((1..3).contains(&written)),
+                    "{what}"
+                );
+                let names = fs::read_dir(&folder)?.map(|entry| Ok(entry?.file_name()));
+                let names = names.collect::<io::Result<Vec<_>>>()?;
+                let (name, text) = match (written, since) {
+                    (3, _) => ("door.luau", after),
+                    (_, Some(since)) => ("door.luau", since),
+                    _ => ("Door.luau", "one"),
+                };
+                assert!(names.contains(&name.into()), "{what}: {names:?}");
+                assert_eq!(fs::read_to_string(&was)?, text, "{what}");
+                let stands = if written == 3 { "new" } else { "old" };
+                assert_eq!(fs::read_to_string(&other)?, stands, "{what}");
+            }
         }
         Ok(())
     }

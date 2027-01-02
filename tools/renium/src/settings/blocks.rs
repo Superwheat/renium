@@ -159,6 +159,11 @@ fn marker(hash: &[u8; 16]) -> String {
     format!("{}{:032x}", *MARK, u128::from_be_bytes(*hash))
 }
 
+#[cfg(test)]
+pub(crate) fn marker_of(hashed: &[u8]) -> String {
+    marker(&digest(&[hashed]))
+}
+
 /// The hash of the pool entry `text` stands for, where it is a marker.
 #[inline]
 fn marked(text: &str) -> Option<[u8; 16]> {
@@ -917,6 +922,10 @@ fn held_block<'s, 'b>(
 /// the block holds it.
 type Pooled<'a> = Vec<([u8; 16], Option<SettingsString<'a>>)>;
 
+/// From as many rows on, the tree and the values of a store are written by two
+/// threads at once: with fewer, the second one saves next to nothing.
+const ROWS_FOR_TWO: usize = 500;
+
 /// The file of the frame `structure` gives and of the block `block` gives for
 /// each of `ranges`, with the pool of the long strings the blocks name. Each
 /// block is framed as it is made, and a pool frame `previous` holds with the
@@ -934,8 +943,9 @@ fn write_store<'a, 's>(
             })
             .collect::<Result<Vec<_>>>()
     };
-    let (structure, written) = match ranges.len() {
-        0 | 1 => (structure(), blocks()),
+    let rows = ranges.iter().map(Range::len).sum::<usize>();
+    let (structure, written) = match rows {
+        ..ROWS_FOR_TWO => (structure(), blocks()),
         _ => rayon::join(structure, blocks),
     };
     let (structure, written) = (structure?, written?);

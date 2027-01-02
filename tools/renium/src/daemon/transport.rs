@@ -510,7 +510,11 @@ mod tests {
             assert!(own_process_holds(port, to));
             assert!(pid_for_tcp_connection(port, to ^ 1).is_err());
             assert!(ports_connected_from(std::process::id()).contains(&to));
+            #[cfg(windows)]
+            assert!(super::local_tcp_ports_owned_by_pid(std::process::id()).contains(&port));
         }
+        #[cfg(windows)]
+        assert!(super::local_tcp_ports_owned_by_pid(u32::MAX).is_empty());
         #[cfg(windows)]
         for (address, listens) in [(listener.local_addr(), true), (socket.local_addr(), false)] {
             assert_eq!(super::windows_listens(&address.unwrap()).unwrap(), listens);

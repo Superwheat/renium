@@ -2576,6 +2576,13 @@ mod tests {
         revert_sync(&root, Path::new("src"), "latest")?;
         assert!(link.is_symlink());
         assert_eq!(fs::read_to_string(&real)?, "before");
+        {
+            let _running = context::run_as("rm");
+            keep_files([(link.as_path(), [sides[0], None])])?;
+        }
+        fs::remove_dir_all(link.parent().unwrap())?;
+        revert_sync(&root, Path::new("src"), "latest")?;
+        assert_eq!(fs::read_link(&link)?, real, "its folder went too");
         Ok(())
     }
 

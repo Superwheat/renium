@@ -3529,6 +3529,43 @@ mod tests {
         assert!(stores.iter().all(|store| HeldTree::held(store).is_some()));
     }
 
+    #[test]
+    fn a_store_without_instances_has_no_patch() {
+        let none = crate::tests::support::settings_document(Vec::new());
+        let bytes = crate::settings::bytecode::encode_settings_bytecode(&none).unwrap();
+        let asked = [("Part".to_string(), "Transparency".to_string())];
+        let told = extract_v12_bulk_properties_for_classes(&bytes, "Workspace", &asked);
+        assert!(matches!(told.unwrap(), BulkExtractOutcome::Fallback));
+    }
+
+    /// Only an id tells which of two with one name is which.
+    #[test]
+    fn values_of_namesakes_are_compared_in_place_while_their_ids_stand() {
+        use crate::tests::support::{settings_document, settings_instance};
+        let store = |transparency: f64, ids: [u32; 2]| {
+            let mut rows = vec![settings_instance("w", "Workspace", "Workspace", None)];
+            rows.extend(ids.iter().enumerate().map(|(at, id)| {
+                let mut row = settings_instance(format!("p{at}"), "Twin", "Part", Some(0));
+                let id = json!({ "_type": "UniqueId", "value": format!("{id:032x}") });
+                row.properties.insert("UniqueId".into(), id);
+                (row.properties).insert("Transparency".into(), json!(transparency));
+                row
+            }));
+            let camera = json!({ "_type": "Ref", "settingsId": "p0" });
+            (rows[0].properties).insert("CurrentCamera".into(), camera);
+            (rows[0].properties).insert("Gravity".into(), json!(transparency));
+            let document = settings_document(rows);
+            crate::settings::bytecode::encode_settings_bytecode(&document).unwrap()
+        };
+        let studio = store(0.0, [1, 2]);
+        let told = |files: Vec<u8>| {
+            let told = diff_v12_bulk_plain_properties(&files, &studio, "Workspace");
+            matches!(told.unwrap(), BulkDiffOutcome::Patch(_))
+        };
+        assert!(told(store(0.5, [1, 2])));
+        assert!(!told(store(0.5, [2, 1])));
+    }
+
     fn patch_bulk_old_values_via_columns(
         base_bytes: &[u8],
         updates: &BTreeMap<String, Vec<(usize, Value)>>,

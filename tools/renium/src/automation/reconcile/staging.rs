@@ -746,3 +746,90 @@ pub(crate) fn services_named(
     }
     Ok(services_for_snapshot_paths(context, &relative_paths))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::package_links::{LinkEnforcement, ReadOnlyPackageEnforcement};
+    use crate::tests::support::{settings_document, settings_instance};
+
+    fn read_only_library() -> LinkEnforcement {
+        let package = settings_document(vec![settings_instance("l", "Lib", "Folder", None)]);
+        let mut links = LinkEnforcement::default();
+        links.read_only_packages.push(ReadOnlyPackageEnforcement {
+            link_id: "Lib".into(),
+            service: "ReplicatedStorage".into(),
+            target_segments: vec!["Lib".into()],
+            target_ordinals: vec![1],
+            expected_fingerprint: String::new(),
+            package: Some(package.into()),
+        });
+        links
+    }
+
+    fn store(service: &str) -> PathBuf {
+        let folder = Path::new("src").join(service);
+        folder.join(crate::system::files::SERVICE_SETTINGS_FILE_NAME)
+    }
+
+    /// A store of `service` with two folders, and what stands in these.
+    fn snapshot(service: &str, rows: [(&str, &str); 2]) -> Result<ProjectSnapshot> {
+        let mut instances = vec![
+            settings_instance("s", service, service, None),
+            settings_instance("l", "Lib", "Folder", Some(0)),
+            settings_instance("o", "Other", "Folder", Some(0)),
+        ];
+        for (at, (class, text)) in rows.into_iter().enumerate() {
+            let mut row = settings_instance(format!("r{at}"), "In", class, Some(at + 1));
+            if !text.is_empty() {
+                row.properties.insert("Source".into(), text.into());
+            }
+            instances.push(row);
+        }
+        let bytes = encode_settings_bytecode(&settings_document(instances))?;
+        Ok(ProjectSnapshot {
+            entries: PathMap::from([(store(service), SnapshotEntry::file(bytes))]),
+        })
+    }
+
+    #[test]
+    fn text_in_the_store_counts_for_scripts_of_read_only_links_alone() -> Result<()> {
+        const MARKER: &str = crate::settings::EXTERNAL_SOURCE_MARKER;
+        let links = read_only_library();
+        for (service, texts, wanted) in [
+            ("ReplicatedStorage", ["return 1", MARKER], true),
+            ("ReplicatedStorage", [MARKER, "return 1"], false),
+            ("ServerStorage", ["return 1", MARKER], false),
+        ] {
+            let editor = snapshot(service, texts.map(|text| ("ModuleScript", text)))?;
+            let has = has_inline_read_only_link_scripts(&links, &editor)?;
+            assert_eq!(has, wanted, "{service} {texts:?}");
+        }
+        Ok(())
+    }
+
+    /// The package has no PackageLink of its own, and neither has the copy in
+    /// the files: the one in Studio is no news.
+    #[test]
+    fn a_link_that_sharing_took_off_stays_out_of_the_comparison() -> Result<()> {
+        let (link, script) = (("PackageLink", ""), ("ModuleScript", "return 1"));
+        for (service, in_files, left) in [
+            ("ReplicatedStorage", script, vec!["Other"]),
+            ("ReplicatedStorage", link, vec!["Lib", "Other"]),
+            ("ServerStorage", script, vec!["Lib", "Other"]),
+        ] {
+            let editor = snapshot(service, [in_files, link])?;
+            let mut studio = snapshot(service, [link, link])?;
+            drop_stripped_package_links(&read_only_library(), &editor, &mut studio)?;
+            let Some(SnapshotEntry::File(bytes)) = studio.entries.get(store(service).as_path())
+            else {
+                panic!("the store went");
+            };
+            let rows = decode_settings_bytecode(bytes)?.instances;
+            let links = rows.iter().filter(|row| row.class_name == "PackageLink");
+            let above = links.map(|row| &*rows[row.parent_index.unwrap()].name);
+            assert_eq!(above.collect::<Vec<_>>(), left, "{service} {in_files:?}");
+        }
+        Ok(())
+    }
+}

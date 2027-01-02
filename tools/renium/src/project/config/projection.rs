@@ -2154,9 +2154,6 @@ pub(super) fn copy_directory_tree(source: &Path, destination: &Path) -> Result<(
         if entry.file_type().is_dir() {
             make_folder(&target)?;
         } else if entry.file_type().is_file() {
-            if let Some(parent) = target.parent() {
-                make_folder(parent)?;
-            }
             reach(entry.path(), |at| fs::copy(at, &target))?;
         }
     }
@@ -2647,7 +2644,6 @@ fn update_stage_instance(
     if ordinals.first().copied().unwrap_or(1) != 1 {
         bail!("Projection service roots always have ordinal 1");
     }
-    make_folder(stage.join(service))?;
     let mut document = take_service_document(stage, service)?;
     let mut parent_index = 0usize;
     for (position, name) in target.iter().enumerate().skip(1) {
@@ -2841,10 +2837,7 @@ fn import_model_at_target(stage: &Path, target: &[String], model: &Path) -> Resu
     let service = target.first().context("Model target has no service")?;
     let is_service = target.len() == 1;
     let parent = match is_service {
-        true => {
-            make_folder(stage.join(service))?;
-            target
-        }
+        true => target,
         false => ensure_stage_parent(stage, target)?,
     };
     let service_dir = stage.join(service);
@@ -4875,7 +4868,6 @@ impl SharedPlaces {
         (counts, projects): (HashMap<PathBuf, usize>, HashMap<PathBuf, bool>),
     ) -> Result<Self> {
         let folder = stage.join(service);
-        reach(&folder, |folder| fs::create_dir_all(folder))?;
         if projects.values().any(|is_last| *is_last) {
             stage_rows(&folder, service, below)?;
             for (place, _) in projects.iter().filter(|(_, is_last)| **is_last) {
@@ -6705,6 +6697,131 @@ mod tests {
             (&*shop.class_name, names),
             ("ModuleScript", vec!["Archivable"])
         );
+    }
+
+    #[test]
+    fn a_folder_is_copied_with_the_empty_ones_in_it() -> Result<()> {
+        let root = crate::tests::support::temp_dir("copied-folders");
+        let [from, to] = ["from", "to"].map(|name| root.join(name));
+        fs::create_dir_all(&from)?;
+        copy_directory_tree(&from, &to)?;
+        assert!(to.is_dir());
+        fs::create_dir_all(from.join("in/empty"))?;
+        fs::write(from.join("in/Main.luau"), "return 1")?;
+        copy_directory_tree(&from, &to)?;
+        assert!(to.join("in/empty").is_dir());
+        assert_eq!(fs::read_to_string(to.join("in/Main.luau"))?, "return 1");
+        Ok(())
+    }
+
+    #[test]
+    fn a_lent_script_is_a_file_of_the_copy_once_it_is_written_out() -> Result<()> {
+        let root = crate::tests::support::temp_dir("lent-scripts");
+        let (source, copy) = (root.join("Main.luau"), root.join("copy"));
+        fs::write(&source, "return 1")?;
+        fs::create_dir_all(copy.join("Kit"))?;
+        let script = copy.join("Kit/Main.luau");
+        lent::lend([(source, script.clone())]);
+        assert!(!script.is_file());
+        assert!(lent::write_out(&copy)?);
+        assert_eq!(fs::read_to_string(&script)?, "return 1");
+        assert!(!lent::write_out(&copy)?, "there are none left");
+        Ok(())
+    }
+
+    #[test]
+    fn a_folder_is_read_with_the_scripts_of_its_models() -> Result<()> {
+        let root = crate::tests::support::temp_dir("read-models");
+        let packages = root.join("Packages");
+        fs::create_dir_all(&packages)?;
+        let item = |class: &str, name: &str, more: &str| {
+            format!(
+                r#"<Item class="{class}" referent="{name}"><Properties><string name="Name">{name}</string>{more}"#
+            )
+        };
+        let source = r#"<ProtectedString name="Source">return 7</ProtectedString>"#;
+        let model = [
+            r#"<roblox version="4">"#.to_string(),
+            item("Folder", "Tool", "</Properties>"),
+            item("Folder", "Deep", "</Properties>"),
+            item("ModuleScript", "Main", source),
+            "</Properties></Item></Item></Item></roblox>".into(),
+        ];
+        fs::write(packages.join("Tool.rbxmx"), model.concat())?;
+        let main = json!({
+            "name": "Main", "className": "ModuleScript", "properties": { "Source": "return 7" },
+        });
+        let deep = json!({ "name": "Deep", "className": "Folder", "children": [main] });
+        let told = json!({ "className": "Folder", "children": [deep] });
+        fs::write(packages.join("Told.model.json"), told.to_string())?;
+        let read = read_folder(&root, &packages, "ReplicatedStorage", "Packages")?;
+        let scripts = read.scripts.iter().map(|script| {
+            let text = fs::read_to_string(&script.file)?;
+            Ok((path_slash(&script.place), text))
+        });
+        let text = |file: &str| (file.to_string(), "return 7".to_string());
+        assert_eq!(
+            scripts.collect::<Result<BTreeMap<_, _>>>()?,
+            ["Told/Deep/Main.luau", "Tool/Deep/Main.luau"]
+                .map(text)
+                .into()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_stage_keeps_one_init_file_of_a_folder() -> Result<()> {
+        let stage = crate::tests::support::temp_dir("staged-inits");
+        let source = stage.join("source");
+        let [server, client] =
+            ["init.server.luau", "init.client.luau"].map(|name| stage.join(name));
+        for [copied, left] in [[&server, &client], [&client, &server]] {
+            fs::write(left, "return 1")?;
+            let mut copies = vec![(&source, copied.clone())];
+            leave_one_init_file(&mut copies, std::slice::from_ref(left))?;
+            assert_ne!(left.is_file(), !copies.is_empty(), "{}", left.display());
+            let _ = fs::remove_file(left);
+        }
+        Ok(())
+    }
+
+    /// The store may still say what an instance was before its file went.
+    #[test]
+    fn a_script_without_its_file_is_the_folder_that_the_project_names() -> Result<()> {
+        use crate::tests::support::{settings_document, settings_instance};
+        let stage = crate::tests::support::temp_dir("script-turned-folder");
+        let service = "ReplicatedStorage";
+        let store = service_settings_path(&stage.join(service));
+        fs::create_dir_all(stage.join(service))?;
+        let target = [service, "Kit"].map(String::from);
+        for (held, named, turned) in [
+            ("ModuleScript", "Folder", true),
+            ("ModuleScript", "Model", false),
+            ("Model", "Folder", false),
+        ] {
+            let document = settings_document(vec![
+                settings_instance("root", service, service, None),
+                settings_instance("kit", "Kit", held, Some(0)),
+            ]);
+            crate::bytecode::write_store(&store, &document)?;
+            let none = Map::new();
+            let staged = crate::project::config::recording_stage(|| {
+                update_stage_instance(&stage, &target, named, None, &none, &none, None)?;
+                take_service_document(&stage, service)
+            });
+            let (document, record) = match staged {
+                Ok(staged) => staged,
+                Err(error) => {
+                    let error = format!("{error:#}");
+                    assert!(!turned && error.contains("already exists as"), "{error}");
+                    continue;
+                }
+            };
+            assert!(turned, "{held} became {named}");
+            assert_eq!(document.instances[1].class_name, "Folder");
+            assert_eq!(record.turned["kit"].0, "ModuleScript");
+        }
+        Ok(())
     }
 
     #[test]

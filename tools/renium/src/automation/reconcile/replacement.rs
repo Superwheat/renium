@@ -2965,12 +2965,22 @@ pub(crate) fn remove_path(path: &Path) -> Result<()> {
             return Err(error).with_context(|| format!("Failed to inspect {}", path.display()));
         }
     };
-    reach(path, |path| {
-        match metadata.is_dir() && !metadata.file_type().is_symlink() {
-            true => fs::remove_dir_all(path),
-            false => crate::system::files::remove_file(path),
-        }
+    reach(path, |path| match metadata.is_dir() {
+        true => fs::remove_dir_all(path),
+        false if leads_to_folder(&metadata) => fs::remove_dir(path),
+        false => crate::system::files::remove_file(path),
     })
+}
+
+/// Whether this is a link that goes as a folder does.
+#[cfg(windows)]
+fn leads_to_folder(link: &fs::Metadata) -> bool {
+    std::os::windows::fs::FileTypeExt::is_symlink_dir(&link.file_type())
+}
+
+#[cfg(unix)]
+fn leads_to_folder(_: &fs::Metadata) -> bool {
+    false
 }
 
 #[cfg(unix)]
@@ -3545,5 +3555,66 @@ mod heavy_delta_tests {
             sent(false).unwrap(),
             ChangedInstances::Imported(_)
         ));
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+    use crate::tests::support::{settings_document, settings_instance, temp_dir};
+
+    /// What a link leads to stays when the link goes.
+    #[test]
+    fn a_link_comes_with_its_folder_and_goes_alone() -> Result<()> {
+        let root = temp_dir("link-alone");
+        fs::create_dir(root.join("library"))?;
+        fs::write(root.join("library/Main.luau"), "return 1")?;
+        let link = PathBuf::from("packages/Library");
+        let target = SnapshotEntry::Symlink {
+            target: Path::new("..").join("library"),
+            directory: true,
+        };
+        let held = ProjectSnapshot {
+            entries: PathMap::from([(link.clone(), target)]),
+        };
+        let paths = HashSet::from([link.clone()]);
+        apply_snapshot_paths(&root, &paths, &held)?;
+        let through = root.join(&link).join("Main.luau");
+        assert_eq!(fs::read_to_string(through)?, "return 1");
+        apply_snapshot_paths(&root, &paths, &ProjectSnapshot::default())?;
+        assert!(fs::symlink_metadata(root.join(&link)).is_err());
+        assert!(root.join("library/Main.luau").is_file());
+        Ok(())
+    }
+
+    /// An id that stands for its value elsewhere tells no instance apart.
+    #[test]
+    fn an_import_takes_the_ids_of_the_files_only_where_they_are_read_whole() -> Result<()> {
+        let id = json!({ "_type": "UniqueId", "value": format!("{:032x}", 7) });
+        let root = || settings_instance("s", "ServerStorage", "ServerStorage", None);
+        let mut rows = vec![root()];
+        rows.extend((0..40).map(|at| {
+            let mut row = settings_instance(format!("i{at}"), format!("I{at}"), "Folder", Some(0));
+            if at == 5 {
+                row.properties.insert("UniqueId".into(), id.clone());
+            }
+            row
+        }));
+        let mut known = settings_instance("x", "X", "Model", Some(0));
+        known.properties.insert("UniqueId".into(), id.clone());
+        let previous = settings_document(vec![root(), known]);
+        let files = settings_document(rows);
+        let bytes = encode_settings_bytecode(&files)?;
+        let told = |files: Option<Vec<SettingsBytecodeInstance>>| {
+            replaced_store_beside(&bytes, previous.clone(), files)
+        };
+        let whole = told(None)?;
+        assert!(whole.is_some());
+        assert_eq!(told(Some(files.instances.clone()))?, whole);
+        let mut elsewhere = files.instances;
+        let stands = crate::settings::bytecode::blocks::marker_of(b"elsewhere");
+        elsewhere[6].properties["UniqueId"] = stands.into();
+        assert_eq!(told(Some(elsewhere))?, whole);
+        Ok(())
     }
 }

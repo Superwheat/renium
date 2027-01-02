@@ -96,7 +96,9 @@ fn a_window_of_studio_tells_its_place_and_grows_to_a_desktop_view() {
     let file = a_place("window-place");
     let Some(studio) = Windows::start(&format!(
         r#"shows("Renium", "", "Stay");
-shows("Shop – 1.rbxl - Roblox Studio", "", "Stay").representedURL = $.NSURL.fileURLWithPath($({:?}));"#,
+const place = shows("Shop – 1.rbxl - Roblox Studio", "", "Stay");
+place.representedURL = $.NSURL.fileURLWithPath($({:?}));
+place.setFrameOrigin($.NSMakePoint($.NSScreen.mainScreen.frame.size.width - 430, 200));"#,
         file.to_str().unwrap()
     )) else {
         return;
@@ -106,6 +108,9 @@ shows("Shop – 1.rbxl - Roblox Studio", "", "Stay").representedURL = $.NSURL.fi
     assert_eq!(title.unwrap(), "Shop – 1.rbxl - Roblox Studio");
     let shown = super::studio_document_path(studio.pid());
     assert_eq!(shown.unwrap(), file);
+    let place = crate::editor::review::local_place_path_for_pid(studio.pid());
+    assert_eq!(place, Some(file));
+    assert!(platform::knows_window(studio.pid()));
 
     let front = platform::frontmost_pid(|name| name == "osascript");
     assert_eq!(front, Some(studio.pid()));
@@ -113,14 +118,64 @@ shows("Shop – 1.rbxl - Roblox Studio", "", "Stay").representedURL = $.NSURL.fi
     let owners = ["RobloxStudio", "Roblox Studio", "Roblox"].map(platform::is_studio_owner);
     assert_eq!(owners, [true, true, false]);
 
-    let width = || {
+    let sides = || {
         let windows = platform::windows_of(studio.pid() as i32).unwrap();
-        let widths = windows.into_iter().map(|(_, [_, [width, _]])| width);
-        widths.fold(0.0, f64::max)
+        let mut windows = windows.into_iter();
+        let place = windows.find(|(title, _)| title.contains("Shop"));
+        let (_, [[left, _], [width, _]]) = place.unwrap();
+        (left, left + width)
     };
-    let before = width();
+    let before = sides();
     super::enlarge_small_view(studio.pid(), [400.0, 150.0]).unwrap();
-    assert!(width() > before + 200.0, "{before} {}", width());
+    let after = sides();
+    assert!(after.0 < before.0 - 200.0, "{before:?} {after:?}");
+    assert!(after.1 <= before.1 + 10.0, "{before:?} {after:?}");
+}
+
+#[test]
+fn looking_at_windows_leaves_no_memory_behind() {
+    let test = concat!(
+        "studio::input::macos_window_tests::",
+        "looking_at_windows_leaves_no_memory_behind"
+    );
+    let alone = SHOWS.lock_recover();
+    if !crate::tests::support::runs_in_its_own_process(test) {
+        return;
+    }
+    drop(alone);
+    let file = a_place("window-memory");
+    let Some(studio) = Windows::start(&format!(
+        r#"for (const title of ["Shop - Roblox Studio", "Town - Roblox Studio"])
+  shows(title, "", "Stay").representedURL = $.NSURL.fileURLWithPath($({:?}));"#,
+        file.to_str().unwrap()
+    )) else {
+        return;
+    };
+    studio.wait_for(&["Shop - Roblox Studio", "Town - Roblox Studio"]);
+    let look = || {
+        for _ in 0..200 {
+            super::studio_window_title(studio.pid()).unwrap_err();
+            super::studio_document_path(studio.pid()).unwrap();
+            super::enlarge_small_view(studio.pid(), [2000.0, 2000.0]).unwrap();
+            platform::frontmost_pid(|_| false);
+            platform::prompts_of("osascript");
+        }
+        // SAFETY: the numbers are plain ones, and no zone means all of them.
+        unsafe {
+            let mut all = std::mem::zeroed::<libc::malloc_statistics_t>();
+            libc::malloc_zone_statistics(std::ptr::null_mut(), &raw mut all);
+            all.size_in_use
+        }
+    };
+    look();
+    let mut held = look();
+    // What grows once is no leak, which grows with every look.
+    let grown = (0..4).map(|_| {
+        let before = std::mem::replace(&mut held, look());
+        held.saturating_sub(before)
+    });
+    let kept = grown.min().unwrap();
+    assert!(kept < 2000, "every 200 looks leave {kept} bytes in memory");
 }
 
 #[test]
@@ -214,6 +269,28 @@ fn a_prompt_of_macos_is_read_from_the_windows_on_the_screen() {
     assert!(platform::prompts_of("no such program").is_empty());
 }
 
+#[test]
+fn a_prompt_macos_itself_shows_is_told_until_it_goes() {
+    if !super::accessibility_granted() {
+        return;
+    }
+    let _alone = SHOWS.lock_recover();
+    let text = format!("Renium {} asks", std::process::id());
+    let told = || {
+        let mut prompts = super::system_prompts().into_iter().flatten();
+        prompts.any(|prompt| prompt.contains(&text))
+    };
+    assert!(!told());
+    platform::show_prompt(&text, 4.0);
+    for shown in [true, false] {
+        let until = Instant::now() + Duration::from_secs(20);
+        while told() != shown {
+            assert!(Instant::now() < until, "told {}", !shown);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
 /// What a Studio that tells no window was started with names its place.
 #[test]
 fn a_place_is_known_by_the_command_line_of_its_studio() {
@@ -258,7 +335,14 @@ fn a_place_is_known_by_the_command_line_of_its_studio() {
         format!("{both:#}").contains("2 absolute local place arguments"),
         "{both:#}"
     );
-    assert!(shown(&["Shop.rbxl"]).is_err());
+    let here = std::env::current_dir().unwrap();
+    let from_here = here.components().skip(1);
+    let relative = from_here.map(|_| "..").collect::<std::path::PathBuf>();
+    let relative = relative.join(place.trim_start_matches('/'));
+    assert!(relative.is_file());
+    for elsewhere in ["Shop.rbxl", relative.to_str().unwrap()] {
+        assert!(shown(&[elsewhere]).is_err(), "{elsewhere}");
+    }
 }
 
 /// A window of another program, as macOS shows one to ask for something.

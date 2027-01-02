@@ -583,7 +583,11 @@ pub(crate) fn publish_captured_studio(
     let (stage, studio) = if studio_guard_matches_state(context, guard, &confirmed) {
         (stage, studio)
     } else {
-        capture_studio_project(context, bridge)?
+        let (stage, mut studio) = capture_studio_project(context, bridge)?;
+        let key = PairIdentity::from_context(context, bridge)?.pair_key();
+        let read = (&stage, &mut studio);
+        super::unkept::stand_in(Path::new(&context.root), &key, captured_project, read)?;
+        (stage, studio)
     };
     publish_studio_paths(context, stage, studio_paths, captured_project)?;
     Ok(studio)

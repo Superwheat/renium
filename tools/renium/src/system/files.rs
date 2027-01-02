@@ -1161,11 +1161,21 @@ pub(crate) fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Whether two paths can change places on the volume of this test thread.
+    pub(crate) static EXCHANGES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
 /// Has what is at `path` and what is at `other` change places in one step, in
 /// which nobody finds either missing. Windows and some volumes cannot. A
 /// watcher of `path` on Linux is told that something left it and then that
 /// something came, as after two renames, for `path` is named first.
 pub(crate) fn exchange(path: &Path, other: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if !EXCHANGES.get() {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -1904,6 +1914,18 @@ mod reach_tests {
         exchange(&one, &other).unwrap();
         let held = [one, other].map(|path| fs::read_to_string(path).unwrap());
         assert_eq!(held, ["2", "1"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_deleted_without_what_it_leads_to() {
+        let folder = crate::tests::support::temp_dir("deleted-link");
+        let [file, link] = ["file", "link"].map(|name| folder.join(name));
+        fs::write(&file, "text").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        remove_file_if(&link, |_| Ok(())).unwrap();
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "text");
     }
 
     #[test]

@@ -531,11 +531,15 @@ mod platform {
         bytes.take(length as usize).collect()
     }
 
-    pub(super) fn groups() -> Vec<Group> {
+    fn caches() -> Vec<u8> {
         // SAFETY: `into` has room for `length` bytes.
-        read(&told(|into, length| unsafe {
+        told(|into, length| unsafe {
             GetLogicalProcessorInformationEx(RelationCache, into.cast(), length)
-        }))
+        })
+    }
+
+    pub(super) fn groups() -> Vec<Group> {
+        read(&caches())
     }
 
     /// The sleeping ones in what Windows tells: the length of each entry stands at
@@ -631,8 +635,13 @@ mod platform {
         };
         let [first, second] = [group(96 << 20, 0..16), group(32 << 20, 16..32)];
         assert_eq!(read(&told.concat()), [first, second]);
+        // Not every computer has a cache of level 3.
+        let mut all = caches();
+        assert_eq!(read(&all), groups());
+        let length = usize::from(all[4]);
+        all.chunks_mut(length).for_each(|one| one[8] = 3);
         let own = allowed(std::process::id()).unwrap();
-        let cached = groups().into_iter().flat_map(|group| group.processors);
+        let cached = read(&all).into_iter().flat_map(|group| group.processors);
         let cached = Vec::from_iter(cached);
         assert!(!own.is_empty() && own.iter().all(|one| cached.contains(one)));
 

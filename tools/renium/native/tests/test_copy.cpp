@@ -26,6 +26,20 @@ static void home(const fs::path& folder)
 #endif
 }
 
+// Windows can go on holding a file for a moment once it has its new name.
+static void renameSlowly(const fs::path& from, const fs::path& to)
+{
+#ifdef _WIN32
+    constexpr DWORD kAll = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    const HANDLE held = CreateFileW(from.c_str(), DELETE, kAll, nullptr, OPEN_EXISTING, 0, nullptr);
+#endif
+    fs::rename(from, to);
+    std::this_thread::sleep_for(50ms);
+#ifdef _WIN32
+    CloseHandle(held);
+#endif
+}
+
 static std::chrono::duration<double> started(const char* task)
 {
     const auto began = std::chrono::steady_clock::now();
@@ -127,10 +141,11 @@ int main()
                 std::this_thread::sleep_for(1ms);
             fs::rename(own / "place.rbxl", own / "taken.rbxl");
             std::string text;
-            std::ifstream(own / "taken.rbxl", std::ios::binary) >> text;
+            while (!(std::ifstream(own / "taken.rbxl", std::ios::binary) >> text))
+                std::this_thread::sleep_for(1ms);
             check(text == scripts, "Renium gets the copy as Studio wrote it");
             std::ofstream(own / "taken.rbxl", std::ios::binary | std::ios::trunc) << ready;
-            fs::rename(own / "taken.rbxl", own / "ready.rbxl");
+            renameSlowly(own / "taken.rbxl", own / "ready.rbxl");
         });
         check(studioPlays(scripts) == ready + "!" && !fs::exists(own), "an ordinary Play gets its copy back changed");
         puts.join();

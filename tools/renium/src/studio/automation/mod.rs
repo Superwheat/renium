@@ -6234,9 +6234,15 @@ fn without_size(viewport: Option<(i32, i32)>) -> bool {
     viewport.is_some_and(|(width, height)| width <= 1 || height <= 1)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The size that the window of a client has in a test once it is recovered.
+    static RECOVERED: std::cell::Cell<Option<Option<(i32, i32)>>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether the game had no size and has one now.
 fn gave_client_a_size(bridge: &BridgeServer, player: Option<&str>) -> Result<bool> {
-    if !cfg!(windows) {
+    if !cfg!(any(windows, test)) {
         return Ok(false);
     }
     let viewport = client_viewport_size(bridge, player);
@@ -6244,7 +6250,14 @@ fn gave_client_a_size(bridge: &BridgeServer, player: Option<&str>) -> Result<boo
         return Ok(false);
     }
     let pid = bridge.studio_pid_for_selector(BridgeTarget::Client, player)?;
-    let viewport = recover_client_viewport(bridge, player, pid, viewport)?;
+    let recover = || {
+        #[cfg(test)]
+        if let Some(size) = RECOVERED.get() {
+            return Ok(size);
+        }
+        recover_client_viewport(bridge, player, pid, viewport)
+    };
+    let viewport = recover()?;
     Ok(viewport.is_some() && !without_size(viewport))
 }
 

@@ -1622,3 +1622,28 @@ fn values_that_stay_behind_are_put_back_where_the_same_instance_stands() {
     now["children"][1]["children"] = json!([{"name": "Main", "ClassName": "LocalScript"}]);
     assert!(holds_code(&now));
 }
+
+#[cfg(test)]
+#[test]
+fn files_with_other_instances_than_the_sync_are_not_told_by_values_alone() -> Result<()> {
+    use crate::tests::support::{settings_document, settings_instance};
+    let store = |names: &[&str], transparency: f64| -> Result<FileBytes> {
+        let mut rows = vec![settings_instance("w", "Workspace", "Workspace", None)];
+        rows.extend(names.iter().map(|name| {
+            let mut row = settings_instance(*name, *name, "Part", Some(0));
+            let transparency = json!(transparency);
+            row.properties.insert("Transparency".into(), transparency);
+            row
+        }));
+        Ok(encode_settings_bytecode(&settings_document(rows))?.into())
+    };
+    let switches = HeldBack {
+        values: true,
+        beside_code: false,
+    };
+    let (synced, studio) = (store(&["A"], 0.0)?, store(&["A"], 0.5)?);
+    let told = |files| switches.given_in_place(&[synced.clone(), files, studio.clone()]);
+    assert!(told(synced.clone())?.is_some());
+    assert!(told(store(&["A", "B"], 0.0)?)?.is_none());
+    Ok(())
+}

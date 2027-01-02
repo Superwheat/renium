@@ -6103,11 +6103,9 @@ fn automation_execute_request_inner(
                     false,
                 );
             }
-            if state.context(context_id).is_some_and(|context| {
-                Path::new(&context.project)
-                    .file_name()
-                    .is_some_and(|name| name == "renium.experience.json")
-            }) && !studio_pid_request(request, state)
+            let context = state.context(context_id);
+            if context.is_some_and(|context| !context.initialized)
+                && !studio_pid_request(request, state)
             {
                 return Err(automation::Failure::new(
                     "no_project",
@@ -6171,14 +6169,6 @@ fn automation_execute_request_inner(
                 return serde_json::to_value(context).map_err(|error| {
                     automation::Failure::new("internal", error.to_string(), false, "bind")
                 });
-            }
-            if !context.initialized && !studio_pid_request(request, state) {
-                return Err(automation::Failure::new(
-                    "no_project",
-                    "No place of this experience is selected",
-                    false,
-                    "bind",
-                ));
             }
             if matches!(
                 operation.id,
@@ -9243,6 +9233,59 @@ mod tests {
     }
 
     #[test]
+    fn a_review_is_prepared_of_what_needs_one() {
+        let state = automation::State::default();
+        let mut context = automation::tests::context_in("root", "project", "1");
+        context.runtime_id = Some("edit".into());
+        let prepare = |operation: u16, asked: Value| {
+            let asked = json!({ "op": operation, "p": asked });
+            prepare_review(&context, &asked, &state).map_err(|failure| failure.0.m)
+        };
+        for (operation, asked, refusal) in [
+            (op::LUAU, json!({}), "luau does not require review"),
+            (op::PUSH, json!([]), "review-prepare p.p must be an object"),
+            (
+                op::PUSH,
+                json!({ "verify": true }),
+                "Read-only requests run directly without review",
+            ),
+        ] {
+            assert_eq!(prepare(operation, asked).unwrap_err(), refusal);
+        }
+        for (operation, runtime) in [(op::PLACE_PUBLISH, json!("edit")), (op::PUSH, Value::Null)] {
+            let review = prepare(operation, json!({})).unwrap();
+            let asked = state.reviewed(review["reviewId"].as_str().unwrap());
+            assert_eq!(asked.unwrap().1["runtimeId"], runtime);
+        }
+    }
+
+    /// A Studio that is named by its process needs no place.
+    #[test]
+    fn an_experience_without_a_selected_place_takes_only_requests_for_a_process() {
+        use crate::automation::authorization::signed_fixture_request;
+        let root = crate::tests::support::temp_dir("no-place-selected");
+        let experience = r#"{"schemaVersion":1,"places":{}}"#;
+        std::fs::write(root.join("renium.experience.json"), experience).unwrap();
+        let bridge = Arc::new(crate::studio::bridge::routing_tests::fixture());
+        let state = automation::State::default();
+        let asked = json!({ "root": root, "experienceOnly": true });
+        let bound = bound_context::bind(&state, &bridge, &asked).map_err(|failure| failure.0.m);
+        let context = bound.unwrap()["id"].clone();
+        let close = |asked: Value| {
+            let request = json!({
+                "v": 1, "id": 1, "op": op::REVIEW_PREPARE, "cx": context,
+                "p": { "op": op::STUDIO_CLOSE, "p": asked },
+            });
+            let request = signed_fixture_request(&state, request);
+            automation_parse_response_with_lease(&request, &state, &bridge, 0.1, None)
+        };
+        let refused = close(json!({})).e.unwrap();
+        assert_eq!(refused.c, "no_project", "{}", refused.m);
+        let prepared = close(json!({ "pid": u64::MAX })).r.unwrap();
+        assert!(prepared["reviewId"].is_string(), "{prepared}");
+    }
+
+    #[test]
     fn a_play_session_is_outdated_once_its_place_was_edited() {
         use crate::automation::authorization::signed_fixture_request;
         if !runs_in_its_own_process("a_play_session_is_outdated_once_its_place_was_edited") {
@@ -9273,6 +9316,12 @@ mod tests {
             .expect("the play start did not end")
             .unwrap();
         assert_eq!(session(91), (json!(true), json!(false)));
+        // Files that wait to be sent are newer than it too.
+        let live = studios.state.live_sync();
+        live.fixture_writing(studios.a, &studios.root, Some("gate-a"));
+        assert_eq!(session(93), (json!(true), json!(false)));
+        live.fixture_waiting(studios.a, "src/Shop.luau");
+        assert_eq!(session(94), (json!(true), json!(true)));
         studios.edit_request(studios.a, "gate-a").unwrap();
         assert_eq!(session(92), (json!(true), json!(true)));
         let _ = std::fs::remove_dir_all(&studios.root);

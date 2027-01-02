@@ -510,9 +510,8 @@ impl ExportProjectStage {
             }
             _ => false,
         };
-        let is_pulled = stage_use == StageUse::Capture && is_mapped;
         let background_copy = background_copy && !is_mapped;
-        let stays = stage_use == StageUse::Push || is_pulled;
+        let stays = stage_use == StageUse::Push || is_mapped;
         let sent_as = stays.then(|| SentStage::of(project_root, services));
         let left = sent_as.as_ref().and_then(SentStage::take);
         let is_left = left.is_some();
@@ -974,6 +973,16 @@ impl ExportProjectStage {
         (self.unheld.lock_recover()).append(&mut part.unheld.lock_recover());
     }
 
+    #[cfg(test)]
+    pub(crate) fn note_unheld(&self, kind: config::UnheldKind, path: &str) {
+        self.unheld.lock_recover().push(config::Unheld {
+            service: String::new(),
+            path: path.into(),
+            kind,
+            note: None,
+        });
+    }
+
     pub(crate) fn unheld_note(&self) -> Option<String> {
         config::unheld_note(&self.unheld.lock_recover())
     }
@@ -1330,9 +1339,6 @@ impl ExportProjectStage {
                     (None, None) => true,
                 };
                 self.publish_baseline.extend(baseline);
-                if let Some(parent) = staged_path.parent() {
-                    make_folder(parent)?;
-                }
                 if staged_path.is_file() {
                     let held = SnapshotEntry::file(reach(&staged_path, |at| fs::read(at))?);
                     studio.insert(relative.clone(), Some(held));
@@ -1567,7 +1573,6 @@ impl ExportProjectStage {
         log_phase("current+staged hashes", phase);
         ensure_publish_entries_unchanged(&self.publish_baseline, &current, &self.publish_paths)?;
         let backup_root = copy_root(&self.container.join("previous"), project_root);
-        make_folder(&backup_root)?;
         let mut settings_candidates = current
             .keys()
             .filter(|path| {
@@ -7062,6 +7067,497 @@ mod publication_tests {
         let files = files.unwrap();
         let told = [&built, Path::new(SOURCE)].map(|path| files.contains_key(path));
         assert_eq!(told, [true, false]);
+    }
+
+    /// A side of a sync: its files, each with what it holds.
+    type Side = BTreeMap<PathBuf, Vec<u8>>;
+
+    /// A service with these instances, each by its ID, name and class: its store
+    /// and the files of the scripts.
+    fn service(name: &str, instances: &[(&str, &str, &str)]) -> Side {
+        use crate::tests::support::{settings_document, settings_instance};
+        let rows = (instances.iter())
+            .map(|(id, name, class)| settings_instance(*id, *name, *class, Some(0)));
+        let root = settings_instance(name, name, name, None);
+        let store = settings_document(std::iter::once(root).chain(rows).collect());
+        let store = encode_settings_bytecode(&store).unwrap();
+        let scripts = instances.iter().filter(|it| it.2 == "ModuleScript");
+        let scripts = scripts.map(|(_, script, _)| {
+            let file = Path::new("src").join(name).join(format!("{script}.luau"));
+            (file, b"return 1".to_vec())
+        });
+        scripts.chain([(store_of(name), store)]).collect()
+    }
+
+    fn store_of(service: &str) -> PathBuf {
+        Path::new("instances").join(format!("{service}.renium"))
+    }
+
+    /// A pull between what both sides held at the last sync and what each holds.
+    struct Between {
+        fixture: Fixture,
+        stage: ExportProjectStage,
+        guard: PullGuard,
+        current: PathMap<PublishEntryState>,
+        staged: PathMap<PublishEntryState>,
+    }
+
+    fn between(services: &[&str], [last, files, studio]: [&Side; 3]) -> Result<Between> {
+        let mut fixture = Fixture::new();
+        drop(fixture.stage.take());
+        let put = |root: &Path, side: &Side| -> Result<()> {
+            for folder in ["src", "instances"].map(|folder| root.join(folder)) {
+                unless_gone(fs::remove_dir_all(&folder))?;
+                fs::create_dir_all(&folder)?;
+            }
+            for (path, bytes) in side {
+                fs::create_dir_all(root.join(path).parent().unwrap())?;
+                fs::write(root.join(path), bytes)?;
+            }
+            Ok(())
+        };
+        let all = ["src", "instances"].map(PathBuf::from);
+        put(&fixture.root, last)?;
+        let held = collect_publish_hashes(&fixture.root, &all)?;
+        let synced = SyncedFiles {
+            path: fixture.root.join(".renium/reconcile/pair.pull.rmp"),
+            ..Default::default()
+        };
+        let guard = (synced.remember(&all, &[], &held, SettledFiles::new())?).guard();
+        put(&fixture.root, files)?;
+        let services = services.iter().map(ToString::to_string);
+        let services = services.collect::<Vec<_>>();
+        let stage = ExportProjectStage::create(&fixture.root, Path::new("src"), &services)?;
+        put(&stage.project_root, studio)?;
+        let current = collect_publish_hashes(&fixture.root, &stage.publish_paths)?;
+        let staged = collect_publish_hashes(&stage.project_root, &stage.publish_paths)?;
+        Ok(Between {
+            fixture,
+            stage,
+            guard,
+            current,
+            staged,
+        })
+    }
+
+    const BOTH: [&str; 2] = ["ReplicatedStorage", "ServerStorage"];
+    const MAIN: (&str, &str, &str) = ("main", "Main", "ModuleScript");
+    const SECOND: (&str, &str, &str) = ("other", "Other", "ModuleScript");
+    const LOST: (&str, &str, &str) = ("lost", "Lost", "ModuleScript");
+
+    /// Both services, the first without the file of `MAIN`.
+    fn without_main(replicated: Side, server: Side) -> Side {
+        let mut files = replicated;
+        assert!(files.remove(&main_file()).is_some());
+        files.extend(server);
+        files
+    }
+
+    fn main_file() -> PathBuf {
+        ["src", "ReplicatedStorage", "Main.luau"].iter().collect()
+    }
+
+    fn joined(replicated: Side, server: Side) -> Side {
+        replicated.into_iter().chain(server).collect()
+    }
+
+    #[test]
+    fn a_script_the_files_removed_is_sought_in_the_stores_it_moved_between() -> Result<()> {
+        let [replicated, server] =
+            BOTH.map(|name| move |instances: &[(&str, &str, &str)]| service(name, instances));
+        let last = joined(replicated(&[MAIN, SECOND]), server(&[]));
+        let removed = || without_main(replicated(&[MAIN, SECOND]), server(&[]));
+        let noted = |mut side: Side, text: &str| {
+            side.insert("src/ServerStorage/notes.txt".into(), text.into());
+            side
+        };
+        let more = ("more", "More", "Folder");
+        for (case, files, studio, found) in [
+            (
+                "Studio moved it",
+                removed(),
+                joined(replicated(&[SECOND]), server(&[MAIN])),
+                true,
+            ),
+            (
+                "both moved it to one place",
+                noted(
+                    without_main(replicated(&[MAIN, SECOND]), server(&[MAIN])),
+                    "1",
+                ),
+                noted(joined(replicated(&[SECOND]), server(&[MAIN, more])), "2"),
+                false,
+            ),
+            (
+                "Studio removed it and moved another one",
+                removed(),
+                joined(replicated(&[]), server(&[SECOND])),
+                false,
+            ),
+            (
+                "both took it out of its store",
+                joined(replicated(&[SECOND]), server(&[])),
+                joined(replicated(&[SECOND]), server(&[MAIN])),
+                false,
+            ),
+        ] {
+            let pull = between(&BOTH, [&last, &files, &studio])?;
+            let stores = pull.stage.stores_of_moved(
+                &pull.guard,
+                &pull.fixture.root,
+                &[main_file()],
+                (&pull.current, &pull.staged),
+                &Default::default(),
+            )?;
+            let wanted = BOTH.map(store_of).into_iter().filter(|_| found);
+            assert_eq!(stores, wanted.collect(), "{case}");
+        }
+        Ok(())
+    }
+
+    /// The IDs in the store of ReplicatedStorage that the last sync holds after
+    /// it, if another than before, and the scripts it says are gone.
+    fn left_unseen(pull: &Between, found: &mut Unsynced) -> Result<Option<Vec<String>>> {
+        pull.stage.leave_unseen(
+            &pull.guard,
+            &pull.fixture.root,
+            &[main_file()],
+            (&pull.current, &pull.staged),
+            &Default::default(),
+            found,
+        )?;
+        let store = store_of("ReplicatedStorage");
+        assert!(found.both.keys().all(|path| *path == store));
+        let digest = found.both.get(&store).cloned().flatten();
+        let kept = digest.map(|digest| {
+            let files = pull.guard.last_sync.as_ref().unwrap();
+            let kept = files.kept_as(&store, &digest).unwrap();
+            let kept = crate::settings::bytecode::decode_settings_bytecode(&kept).unwrap();
+            let ids = kept.instances.into_iter().skip(1).map(|it| it.settings_id);
+            let mut ids = ids.collect::<Vec<_>>();
+            ids.sort_unstable();
+            ids
+        });
+        Ok(kept)
+    }
+
+    #[test]
+    fn what_the_files_removed_stays_known_unless_a_pull_saw_where_it_went() -> Result<()> {
+        let [replicated, server] =
+            BOTH.map(|name| move |instances: &[(&str, &str, &str)]| service(name, instances));
+        let was = || replicated(&[MAIN, SECOND, LOST]);
+        let last = joined(was(), server(&[("gone", "Gone", "ModuleScript")]));
+        let files = without_main(was(), server(&[]));
+        let taken_out = joined(replicated(&[SECOND, LOST]), server(&[]));
+        let studio = replicated(&[SECOND]);
+        let stays = |ids: &[&str]| Some(ids.iter().map(ToString::to_string).collect::<Vec<_>>());
+
+        // Studio's own removal of `LOST` is none of both sides.
+        let mut found = Unsynced::default();
+        let mut pull = between(&BOTH[..1], [&last, &files, &studio])?;
+        // ServerStorage, which also lost a script, is not of this pull.
+        let all = ["src", "instances"].map(PathBuf::from);
+        pull.current = collect_publish_hashes(&pull.fixture.root, &all)?;
+        for (path, state) in &pull.current {
+            if path.starts_with("src/ServerStorage") || *path == store_of("ServerStorage") {
+                pull.staged.insert(path.clone(), state.clone());
+            }
+        }
+        assert_eq!(left_unseen(&pull, &mut found)?, stays(&["main", "other"]));
+        assert_eq!(found.gone, [main_file()]);
+
+        // A store that stays as the files have it says nothing of Studio's.
+        let store = store_of("ReplicatedStorage");
+        let mut found = Unsynced {
+            kept: vec![store.clone()],
+            ..Default::default()
+        };
+        assert_eq!(left_unseen(&pull, &mut found)?, None);
+        assert!(found.gone.is_empty());
+
+        let moved = joined(replicated(&[SECOND, LOST]), server(&[MAIN]));
+        let pull = between(&BOTH, [&joined(was(), server(&[])), &files, &moved])?;
+        assert_eq!(left_unseen(&pull, &mut Unsynced::default())?, None);
+
+        // The stage has no copy of a store that Studio holds as the files do.
+        let mut pull = between(&BOTH[..1], [&last, &taken_out, &Side::new()])?;
+        assert_eq!(left_unseen(&pull, &mut Unsynced::default())?, None);
+        let state = pull.current.get(&store).unwrap().clone();
+        pull.staged.insert(store, state);
+        let mut found = Unsynced::default();
+        let left = left_unseen(&pull, &mut found)?;
+        assert_eq!(left, stays(&["lost", "main", "other"]));
+        assert_eq!(found.gone, [main_file()]);
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_pull_of_some_services_keeps_in_mind_what_both_sides_lost() -> Result<()> {
+        let [replicated, server] =
+            BOTH.map(|name| move |instances: &[(&str, &str, &str)]| service(name, instances));
+        let last = joined(replicated(&[MAIN, SECOND]), server(&[]));
+        let files = without_main(replicated(&[MAIN, SECOND]), server(&[]));
+        for (server_has, is_part, is_sought, stays) in [
+            (None, false, false, false),
+            (None, true, true, true),
+            (Some(("new", "New", "ModuleScript")), false, true, false),
+            // That Studio moved it is a conflict, which the last sync stays behind.
+            (Some(MAIN), false, true, true),
+        ] {
+            let case = format!("{server_has:?}, {is_part}");
+            let studio = joined(
+                replicated(&[SECOND]),
+                server(&server_has.into_iter().collect::<Vec<_>>()),
+            );
+            let mut pull = between(&BOTH, [&last, &files, &studio])?;
+            let project = pull.fixture.root.join("renium.project.jsonc");
+            let _selection = crate::app::context::select_automation_for_thread(None, project, None);
+            let guard = pull.guard.reading_a_part(is_part);
+            let (root, paths) = (&pull.fixture.root, &pull.stage.publish_paths);
+            let sought = guard.gone_on_both_sides(root, paths, [&pull.current, &pull.staged]);
+            assert_eq!(!sought.is_empty(), is_sought, "{case}");
+            assert!(sought.iter().all(|path| *path == main_file()), "{case}");
+            let found =
+                (pull.stage).unsynced_paths(&guard, root, &pull.current, &mut pull.staged)?;
+            let files = guard.last_sync.as_ref().unwrap();
+            let store = store_of("ReplicatedStorage");
+            let digest = match found.both.get(&store) {
+                Some(digest) => digest.clone(),
+                None => publish_digest(pull.staged.get(&store)).map(str::to_owned),
+            };
+            let held = digest.and_then(|digest| files.kept_as(&store, &digest));
+            let has_main = held.is_some_and(|held| {
+                let held = crate::settings::bytecode::decode_settings_bytecode(&held).unwrap();
+                held.instances.iter().any(|it| it.settings_id == MAIN.0)
+            });
+            assert_eq!(has_main, stays, "{case}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_folders_the_files_lost_are_those_that_were_an_instance() -> Result<()> {
+        let fixture = Fixture::new();
+        let mut files = SyncedFiles {
+            path: fixture.root.join(".renium/reconcile/pair.pull.rmp"),
+            ..Default::default()
+        };
+        let mut hashes = PathMap::new();
+        for (path, is_kept) in [
+            ("src/Kit/default.project.json", true),
+            ("src/Kit/low/init.luau", false),
+            ("src/Mod/init.luau", false),
+            ("src/Told/init.meta.json", true),
+            ("src/Unkept/init.meta.json", false),
+            ("src/Plain/a.luau", false),
+            ("src/Text/init.txt", false),
+            ("src/There/init.luau", false),
+            ("src/Came/init.luau", false),
+            ("src/Was/init.luau", false),
+            ("src/Was.luau", false),
+            ("else/Mod/init.luau", false),
+        ] {
+            let digest = match is_kept {
+                true => files.keep(Path::new(path), path.as_bytes().to_vec())?,
+                false => sha256_hex(path.as_bytes()),
+            };
+            hashes.insert(PathBuf::from(path), digest);
+        }
+        files.hashes = Arc::new(hashes);
+        let there = ["src/There/init.luau", "src/Came.luau", "src/Was.luau"];
+        let there = there.map(|path| (PathBuf::from(path), PublishEntryState::Directory));
+        let lost = files.lost_by(&there.into(), &["src".into()], &Default::default());
+        let lost = lost.into_iter().collect::<BTreeMap<_, _>>();
+        let wanted = [
+            ("Kit", true),
+            ("Mod", false),
+            ("Told", true),
+            ("Was", false),
+        ];
+        let wanted = wanted.map(|(name, is_told)| (Path::new("src").join(name), is_told));
+        assert_eq!(lost, wanted.into());
+
+        // The project's own folder is no instance that could go.
+        files.hashes = Arc::new([("init.luau".into(), sha256_hex(b""))].into());
+        let none = PathMap::new();
+        let lost = files.lost_by(&none, &["init.luau".into()], &Default::default());
+        assert!(lost.is_empty(), "{lost:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn what_studio_does_not_hold_is_taken_out_of_a_capture_file_by_file() -> Result<()> {
+        use crate::automation::reconcile::SnapshotEntry;
+        let mut fixture = Fixture::new();
+        let stage = fixture.stage.take().unwrap();
+        let unheld = |path: &str, kind| config::Unheld {
+            service: "ReplicatedStorage".into(),
+            path: path.into(),
+            kind,
+            note: None,
+        };
+        *stage.unheld.lock_recover() = vec![
+            unheld("", config::UnheldKind::Changed),
+            unheld("src/Absent", config::UnheldKind::Absent),
+            unheld("src/Changed", config::UnheldKind::Changed),
+        ];
+        let paths = ["src/Absent/README.md", "src/Changed/a.json", "src/b.luau"];
+        let entries = paths.map(|path| (PathBuf::from(path), SnapshotEntry::file("1")));
+        let mut captured = ProjectSnapshot {
+            entries: entries.into(),
+        };
+        stage.settle_unheld(&mut captured, None)?;
+        let left = captured.entries.keys().map(|path| path.to_str().unwrap());
+        assert_eq!(left.collect::<Vec<_>>(), [paths[0], paths[2]]);
+        assert_eq!(stage.absent(), [Path::new("src/Absent")]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_rollback_leaves_what_was_saved_where_it_moved_something_aside() -> Result<()> {
+        let mut fixture = Fixture::new();
+        let stage = fixture.stage.take().unwrap();
+        for (case, backup, saved) in [
+            ("a file, now a folder", false, true),
+            ("a folder, now a file", true, false),
+            ("a folder both times", true, true),
+            ("a file both times", false, false),
+        ] {
+            let root = fixture.container.join(case);
+            let [aside, there] = ["aside", "there"].map(|name| root.join(name));
+            for (path, is_folder) in [(&aside, backup), (&there, saved)] {
+                let name = path.file_name().unwrap();
+                fs::create_dir_all(if is_folder { path } else { &root })?;
+                let file = if is_folder {
+                    path.join(name)
+                } else {
+                    path.clone()
+                };
+                fs::write(file, name.to_str().unwrap())?;
+            }
+            let swap = Swap {
+                destination: there.clone(),
+                relative: "there".into(),
+                backup: Some(aside),
+                placed: false,
+            };
+            (stage.undo_swap(&root, &swap, &PathMap::new())).context(case)?;
+            let held = if saved {
+                there.join("there")
+            } else {
+                there.clone()
+            };
+            assert_eq!(fs::read_to_string(held)?, "there", "{case}");
+            assert_eq!(there.join("aside").exists(), backup && saved, "{case}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_folder_that_still_holds_something_stays_without_a_word() -> Result<()> {
+        let root = crate::tests::support::temp_dir("removed-empty");
+        for folder in ["empty", "full"] {
+            fs::create_dir(root.join(folder))?;
+        }
+        fs::write(root.join("full/a"), "")?;
+        remove_empty(&root.join("empty"))?;
+        remove_empty(&root.join("full"))?;
+        let there = ["empty", "full"].map(|folder| root.join(folder).exists());
+        assert_eq!(there, [false, true]);
+        assert!(remove_empty(&root.join("empty")).is_err());
+        Ok(())
+    }
+
+    /// As where a mapped folder lies outside of the project.
+    #[test]
+    fn a_stage_that_cannot_be_brought_up_to_date_begins_empty() -> Result<()> {
+        let fixture = Fixture::new();
+        let staged = fixture.container.join("staged");
+        fs::create_dir(&staged)?;
+        fs::write(staged.join("old.luau"), "")?;
+        let outside = [PathBuf::from("../project/src")];
+        assert!(!stands_again((&fixture.root, &staged), &outside, None)?);
+        assert_eq!(fs::read_dir(&staged)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_stage_has_the_folders_of_the_project_that_hold_nothing() -> Result<()> {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.root.join("src/ReplicatedStorage/Empty"))?;
+        fs::create_dir(fixture.root.join("src/ServerStorage"))?;
+        fs::write(fixture.root.join("src/ServerStorage/Only.luau"), "")?;
+        let (source, services) = (Path::new("src"), BOTH.map(str::to_owned));
+        let stage = ExportProjectStage::create_selective_background(
+            &fixture.root,
+            source,
+            &services,
+            &services,
+            None,
+        )?;
+        stage.wait_for_copy()?;
+        let folder = stage.project_root.join("src/ReplicatedStorage/Empty");
+        assert!(folder.is_dir());
+        // Studio may hold no script of it any more.
+        let service = stage.project_root.join("src/ServerStorage");
+        assert!(service.is_dir() && !service.join("Only.luau").exists());
+        let stage =
+            ExportProjectStage::create_with_background_copy(&fixture.root, source, &services)?;
+        assert!(stage.virtual_scripts.is_some());
+        assert!(stage.project_root.join("src/ReplicatedStorage").is_dir());
+
+        let root = fixture.container.join("nothing");
+        fs::create_dir(&root)?;
+        let stage = ExportProjectStage::create(&root, source, &services)?;
+        assert!(stage.project_root.is_dir());
+        Ok(())
+    }
+
+    /// Its files say more than a script each, which is read from the whole copy.
+    #[test]
+    fn a_project_with_metadata_is_copied_before_studio_is_read() -> Result<()> {
+        let fixture = Fixture::new();
+        let (source, services) = (Path::new("src"), ["ReplicatedStorage".to_string()]);
+        for (has_metadata, is_apart) in [(false, true), (true, false)] {
+            if has_metadata {
+                let file = fixture.root.join("src/ReplicatedStorage/Mod.meta.json");
+                fs::write(file, r#"{"attributes":{"A":1}}"#)?;
+            }
+            let stage =
+                ExportProjectStage::create_with_background_copy(&fixture.root, source, &services)?;
+            assert_eq!(stage.virtual_scripts.is_some(), is_apart);
+            assert_eq!(stage.project_root.join(SOURCE).is_file(), !is_apart);
+        }
+        Ok(())
+    }
+
+    /// Some volumes of a network or a stick are of that kind.
+    #[test]
+    fn a_pull_also_replaces_files_where_two_paths_cannot_change_places() -> Result<()> {
+        let mut fixture = Fixture::new();
+        let stage = fixture.stage.take().unwrap();
+        crate::system::files::EXCHANGES.set(false);
+        stage.publish(&fixture.root, false)?;
+        let source = fs::read_to_string(fixture.root.join(SOURCE))?;
+        assert_eq!(source, "return 'captured'\n");
+        let map = fs::read_to_string(fixture.root.join("sourcemap.json"))?;
+        assert_eq!(map, "{\"name\":\"Captured\"}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_first_pull_makes_the_folder_of_the_stores() -> Result<()> {
+        let mut fixture = Fixture::new();
+        let stage = fixture.stage.take().unwrap();
+        let (path, store) = (service("ReplicatedStorage", &[]).into_iter())
+            .find(|(path, _)| is_store_path(path))
+            .unwrap();
+        assert!(!fixture.root.join("instances").exists());
+        fs::create_dir_all(stage.project_root.join("instances"))?;
+        fs::write(stage.project_root.join(&path), &store)?;
+        stage.publish(&fixture.root, false)?;
+        assert!(fixture.root.join(path).is_file());
+        Ok(())
     }
 
     /// An editor that shows a file is told of its new text, also where the

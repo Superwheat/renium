@@ -7036,6 +7036,16 @@ mod stored_name_tests {
     use super::*;
 
     #[test]
+    fn a_script_file_is_changed_by_another_text_alone() -> Result<()> {
+        let file = crate::tests::support::temp_dir("written-source").join("Main.luau");
+        for (text, changed) in [("one", true), ("one", false), ("two", true)] {
+            assert_eq!(write_source(&file, text)?, changed, "{text}");
+            assert_eq!(fs::read_to_string(&file)?, text);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_property_is_named_as_its_instance_holds_it() {
         let named = |held: &str, asked: &str| {
             let root =

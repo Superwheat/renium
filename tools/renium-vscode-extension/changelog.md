@@ -11,8 +11,11 @@
 
 ### Fixes
 
+- **Values that Studio does not keep stay in the files when Live Sync starts.** Where the files hold a value that Studio caps or rounds, and Studio had changed something else in that service, a start of Live Sync wrote Studio's value over it. It now leaves it as it is, as every push does.
+- **A rename in letter case alone that was stopped halfway.** Where Renium or the computer was ended while it renamed `Door.luau` to `door.luau` beside other files, the next command could delete the script on Windows and Mac as it took the edit back. Now the script has its old name and text again. An edit that had come to its end stays.
+- **`rbx ps FILE` for a script of a mapped folder whose service lost its store file.** It failed with "No such file or directory" since 0.7.8.
+- **A script that you moved in front of one of its name in another service.** Where Studio had changed something too, the merge kept both scripts but lost the text of the second one.
 - **References to a script that left a service whose store file is gone.** When a script was moved to another service in the files and the old service's `instances/SERVICE.renium` was missing as Live Sync started, references to that script kept its old place in the files, also after the next push. They now name where it stands. In a place opened from its file, such a script could also take a number that another instance has in its new service, and the store could not be read any more.
-- **Scripts below scripts when Git takes a store file away.** After a branch without `instances/SERVICE.renium`, `rbx ps` of another service or of chosen files deleted them in Studio where a script had moved between the services. They stay now.
 - **`rbx test --offline` on a busy computer:** a run ends once it has worked for 120 s itself, whatever else the computer does meanwhile. What came until then is kept: results, prints, the test it was in and the line it was at. Before, all of it was lost.
 - **Waits that never end in `rbx test --offline`:** the error names the line that waits, and says whether frames came meanwhile.
 - **More members in `rbx test --offline`:** `Bone.TransformedCFrame` and `TransformedWorldCFrame`, the counts and times of `Stats` (0, with a note that nothing is drawn), base material overrides, persistent players, `GetAssetFetchStatus` and `CreateSurfaceAppearanceAsync`.
@@ -152,8 +155,10 @@
 - **Values Studio limits, under Live Sync:** Live Sync did not say that Studio took a smaller value than the files have, such as a `Sound.Volume` of 50, where it came with a new instance, and a later pull could put Studio's value into the files. After the files renamed an instance with such a value, the next `rbx ps` stopped with a conflict that nobody had caused, and so did Live Sync when the files changed the value again while something changed in Studio. Live Sync now names the value with `rbx lst`, and it stays known when its instance is renamed or moved.
 - **A call that an agent's client gave up:** asking Renium's MCP server for its rest answers at once; it waited for good. The server also goes back to its small size after such a call.
 - **Players that join a running test on Linux:** while the sign-in was about to be renewed they start one after the other, and another Studio that opened at that moment counted as the player. The next one then started too early, which could sign you out.
+- **Trying other scripts in an ordinary Play on Windows.** Once in a while `rbx play -s --with` and `--random` said that the scripts were in the test while the Play ran with the old ones.
 - **Closing a place of another project.** When a command in one project's folder had worked in a place of another one with `--place`, and that place was then closed, every later command there without a place looked for the closed one. Now the project keeps its own.
 - **`rbx rs --when` with `--place`.** It waited for the event in the project's own Studio, not in the one that it films. Now it waits in the one it films.
+- **Links to folders on Windows.** Where a link to a folder had to go or was made anew, Renium stopped with "Access is denied". The link goes now, and what it leads to stays.
 
 ## 0.8.2 - 2027-01-01
 

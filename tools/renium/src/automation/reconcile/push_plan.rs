@@ -2670,82 +2670,100 @@ mod review_threshold_tests {
         }
     }
 
+    /// What the last push sent is not what Studio has where that lacks something of
+    /// it, and not what the files had where a folder is new.
+    #[test]
+    fn the_last_push_tells_what_was_there_only_where_all_of_it_stands() -> Result<()> {
+        use config::UnheldKind::{Absent, Gone};
+        let root = crate::tests::support::temp_dir("last-push-stands");
+        let _cleanup = crate::system::files::OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        fs::create_dir_all(config::remembered_files(&root))?;
+        fs::create_dir_all(root.join("src/shared/Kept"))?;
+        fs::write(root.join("src/shared/Main.luau"), "return 1")?;
+        fs::write(root.join("src/shared/Note.txt"), "a")?;
+        fs::write(
+            root.join("default.project.json"),
+            r#"{"name":"x","tree":{"$className":"DataModel","ReplicatedStorage":{"Shared":{"$path":"src/shared"}}}}"#,
+        )?;
+        let services = ["ReplicatedStorage".to_string()];
+        let create = || ExportProjectStage::create(&root, Path::new("src"), &services);
+        config::services_to_send((&create()?.project_root, &root), &services, &[])?;
+        let held = capture_snapshot(&root, &["src".into()])?;
+        fs::write(root.join("src/shared/Note.txt"), "b")?;
+        let described = HashSet::from([PathBuf::from("src/shared/Note.txt")]);
+        let is_known = |lacks, new: Option<&str>| -> Result<bool> {
+            let stage = create()?;
+            if let Some(kind) = lacks {
+                stage.note_unheld(kind, "src/shared/Gone");
+            }
+            let mut changed = described.clone();
+            if let Some(new) = new {
+                fs::create_dir_all(root.join(new))?;
+                fs::create_dir_all(stage.project_root.join(new))?;
+                changed.insert(new.into());
+            }
+            let folders = (stage.project_root.as_path(), root.as_path());
+            let files = (&described, &changed);
+            Ok(last_sent(&stage, folders, &held, files, &services)?.is_some())
+        };
+        assert!(is_known(None, None)?);
+        assert!(!is_known(Some(Gone), None)?);
+        assert!(!is_known(Some(Absent), None)?);
+        assert!(!is_known(None, Some("src/shared/New"))?);
+        Ok(())
+    }
+
     /// Only the files that describe instances are taken back to what they were to
-    /// tell what these change: what a store or a library that stays has now is no
-    /// change of theirs.
+    /// tell what these change: what a store holds now is no change of theirs.
     #[test]
     fn a_described_file_tells_nothing_of_what_changed_beside_it() -> Result<()> {
         const SERVICE: &str = "ReplicatedStorage";
-        const LIBRARY: &str = "src/shared/Lib/default.project.json";
         let root = crate::tests::support::temp_dir("described-beside");
         let _cleanup = crate::system::files::OnDrop::new(|| {
             let _ = fs::remove_dir_all(&root);
         });
         fs::create_dir_all(config::remembered_files(&root))?;
-        fs::create_dir_all(root.join("src/shared/Lib/lib"))?;
+        fs::create_dir_all(root.join("src/shared"))?;
         fs::create_dir_all(root.join("instances"))?;
         fs::write(
             root.join("default.project.json"),
             r#"{"name":"x","tree":{"$className":"DataModel","ReplicatedStorage":{"Shared":{"$path":"src/shared"}}}}"#,
         )?;
-        for (path, text) in [
-            ("src/shared/Main.luau", "return 1"),
-            ("src/shared/Note.txt", "a"),
-            ("src/shared/Lib/lib/init.luau", "return 1"),
-            ("src/shared/Lib/lib/In.luau", "return 1"),
-            (LIBRARY, r#"{"name":"Lib","tree":{"$path":"lib"}}"#),
-        ] {
-            fs::write(root.join(path), text)?;
-        }
+        fs::write(root.join("src/shared/Main.luau"), "return 1")?;
         let services = [SERVICE.to_string()];
         let store = PathBuf::from("instances/ReplicatedStorage.renium");
+        let note = PathBuf::from("src/shared/Note.txt");
         let mut made = config::composed_services(&root, &services, &[])?[SERVICE].clone();
-        let mut mark = |value: u8| -> Result<()> {
+        let mut write = |value: u8| -> Result<()> {
             let row = made.instances.iter_mut().find(|row| row.name == "Main");
             let attributes = &mut row.context("No Main")?.attributes;
             attributes.insert("N".into(), json!(value));
-            made.write_file(&root.join(&store)).map(drop)
+            made.write_file(&root.join(&store))?;
+            Ok(fs::write(root.join(&note), value.to_string())?)
         };
-        mark(1)?;
+        write(1)?;
         let held = capture_snapshot(&root, &["src".into(), "instances".into()])?;
-        mark(2)?;
-        fs::write(root.join("src/shared/Main.luau"), "return 2")?;
-        fs::write(root.join("src/shared/Note.txt"), "b")?;
-        fs::write(
-            root.join(LIBRARY),
-            r#"{"name":"Lib","tree":{ "$path":"lib"}}"#,
-        )?;
-        fs::remove_file(root.join("src/shared/Lib/lib/In.luau"))?;
-        let described = ["src/shared/Note.txt", LIBRARY].map(PathBuf::from);
-        let described = HashSet::from(described);
-        let beside = [&*store, "src/shared/Main.luau".as_ref()];
-        let changed = beside.into_iter().map(Path::to_path_buf);
-        let changed = changed.chain(described.iter().cloned());
-        let changed = changed
-            .chain(["src/shared/Lib/lib/In.luau".into()])
-            .collect::<HashSet<PathBuf>>();
+        write(2)?;
+        let described = HashSet::from([note]);
+        let changed = described.iter().cloned().chain([store]).collect();
         let stage = ExportProjectStage::create(&root, Path::new("src"), &services)?;
         let folders = (stage.project_root.as_path(), root.as_path());
         let was = services_as_held(&stage, folders, &held, (&described, &changed), &services)?;
-        let now = config::services_to_send(folders, &services, &[])?;
-        let rows = |documents: &HashMap<String, SettingsBytecode>| {
-            let rows = documents[SERVICE].instances.iter();
-            let rows = rows.filter(|row| row.name != "Note");
-            let rows = rows.map(|row| {
-                let (own, values) = (&row.name, (&row.properties, &row.attributes));
-                format!("{own} {values:?}")
-            });
-            rows.collect::<Vec<_>>()
-        };
-        assert_eq!(rows(&was), rows(&now));
-        let note = |documents: &HashMap<String, SettingsBytecode>| {
-            let rows = documents[SERVICE].instances.iter();
-            let mut notes = rows.filter(|row| row.name == "Note");
-            notes.next().map(|row| row.properties["Value"].clone())
+        let value = |name: &str| {
+            let rows = was[SERVICE].instances.iter();
+            let row = rows.clone().find(|row| row.name == name);
+            row.and_then(|row| {
+                row.attributes
+                    .get("N")
+                    .or(row.properties.get("Value"))
+                    .cloned()
+            })
         };
         assert_eq!(
-            [note(&was), note(&now)],
-            [Some(json!("a")), Some(json!("b"))]
+            [value("Note"), value("Main")],
+            [Some(json!("1")), Some(json!(2))]
         );
         Ok(())
     }

@@ -226,7 +226,7 @@ impl HeldAtStart {
         let mut now = super::unlike_rows::with_the_files_ids(&own, &now, ids);
         for (path, there) in &mut studio {
             let sides = [&mut own, &mut now].map(|side| side.entries.get_mut(path));
-            if is_store_path(path) && !take_ids_of(files.entries.get(path), sides)? {
+            if !take_ids_of(files.entries.get(path), sides)? {
                 return Ok(None);
             }
             if let [
@@ -1008,7 +1008,8 @@ fn stands_as_synced(
     capture: &mut ReconcileCapture,
 ) -> Result<bool> {
     let root = Path::new(&context.root);
-    unkept::stand_in(root, key, &capture.editor, &mut capture.studio)?;
+    let read = (&capture.stage, &mut capture.studio);
+    unkept::stand_in(root, key, &capture.editor, read)?;
     (capture.stage).settle_unheld(&mut capture.studio, Some(&capture.editor))?;
     if let Some(switches) = HeldBack::told(studio_state) {
         let state = pull_state_path(root, key);
@@ -1815,7 +1816,7 @@ fn synced_alone(record: &PairRecord) -> Option<(&StoredSnapshot, &StudioCheckpoi
 }
 
 /// `Coordinator::hold_last_sync` of a baseline that was taken. False where it is
-/// left as it was.
+/// left as it was, or holds the files alone where nothing tells what Studio has.
 fn hold_as_synced(
     held: &mut VerifiedFullPush,
     (context, key, (bridge, runtime)): (&BoundContext, &str, (&BridgeServer, &str)),
@@ -1901,7 +1902,9 @@ fn hold_as_synced(
         }
     }
     let root = Path::new(&context.root);
-    hold_last_sync_in(held, (root, key), (baseline, at_hand), there)?;
+    if hold_last_sync_in(held, (root, key), (baseline, at_hand), there)?.is_none() {
+        return not_kept("nothing tells what Studio has beside the last sync");
+    }
     held.left.stands = studio_order::kept_namesakes(&pull_state_path(root, key))?;
     held.proof = proof.clone();
     held.renew();
@@ -1910,13 +1913,14 @@ fn hold_as_synced(
 
 /// Has `held` take what the pair `key` synced since: its files become the last
 /// sync's. `there` are the stores that Studio holds otherwise by now. Answers
-/// whether it held other stores than that sync has.
+/// whether it held other stores than that sync has; `None` where nothing tells
+/// what Studio holds now, and it is of no use but for its files.
 fn hold_last_sync_in(
     held: &mut VerifiedFullPush,
     (root, key): (&Path, &str),
     (last_sync, at_hand): (&StoredSnapshot, Option<&ProjectSnapshot>),
     there: Option<(HeldBack, HeldEntries)>,
-) -> Result<bool> {
+) -> Result<Option<bool>> {
     if held.held_at_pull().is_some() || there.is_some() {
         held.exchange_left();
     }
@@ -1962,11 +1966,9 @@ fn hold_last_sync_in(
             }
             let now = edited_in_studio([sides[0], sides[1], there.as_ref()])?;
             let Some(now) = now else {
-                // Nothing tells what Studio holds there now.
                 (held.proof, held.sourcemap, held.pulled) = (Value::Null, None, None);
-                held.held_back = None;
-                held_back = None;
-                break;
+                (held.left, held.held_back) = (LeftAlone::default(), None);
+                return Ok(None);
             };
             *there = Some(now);
         }
@@ -1978,7 +1980,7 @@ fn hold_last_sync_in(
     if let Some(held_back) = held_back {
         held.hold_back(held_back, told.unwrap_or_default());
     }
-    Ok(moved_stores)
+    Ok(Some(moved_stores))
 }
 
 /// The fields a push's summary says Studio deferred: those of instances it
@@ -3817,7 +3819,8 @@ impl Coordinator {
             let is_told = switches.is_none() || there.is_some() || held.held_at_pull().is_some();
             // Where a switch is set that can be Studio's own.
             let last_sync = (&last_sync, None);
-            if hold_last_sync_in(&mut held, (root, key), last_sync, there)? && !is_told {
+            let moved = hold_last_sync_in(&mut held, (root, key), last_sync, there)?;
+            if moved == Some(true) && !is_told {
                 (held.proof, held.sourcemap, held.pulled) = (Value::Null, None, None);
             }
         }
@@ -3929,6 +3932,7 @@ impl Coordinator {
                 };
             let there = match is_held {
                 true => Ok(HeldEntries::new()),
+                false if held.since().is_null() => return Ok(None),
                 false => stores_moved_since(context, studio, &mut held, None)?,
             };
             let mut there = match there {
@@ -6050,6 +6054,105 @@ mod prepared_tests {
                 assert_eq!(*was, json!(0.7));
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::super::push_flow_tests::Fixture;
+    use super::*;
+    use crate::tests::support::{settings_document, settings_instance};
+
+    const STORE: &str = "instances/ReplicatedStorage.renium";
+
+    /// A start tells what Studio holds only where the stores say which instance is which:
+    /// not where one of Studio's own has an id that the files gave another one.
+    #[test]
+    fn a_start_tells_nothing_where_an_instance_of_studio_has_an_id_of_the_files() -> Result<()> {
+        let store = |rows: &[(&str, &str)]| {
+            let service = "ReplicatedStorage";
+            let mut all = vec![settings_instance("root", service, service, None)];
+            all.extend(
+                (rows.iter()).map(|(id, name)| settings_instance(*id, *name, "Part", Some(0))),
+            );
+            encode_settings_bytecode(&settings_document(all))
+        };
+        let of = |store: &[u8]| {
+            let entry = SnapshotEntry::file(store.to_vec());
+            ProjectSnapshot {
+                entries: PathMap::from_iter([(PathBuf::from(STORE), entry)]),
+            }
+        };
+        let held = |side: &ProjectSnapshot| -> HeldEntries {
+            let entries = side.entries.iter();
+            entries
+                .map(|(path, entry)| (path.clone(), Some(entry.clone())))
+                .collect()
+        };
+        let (was, files) = (store(&[("old", "Part")])?, store(&[("new", "Part")])?);
+        let fixture = Fixture::new()?;
+        let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+        let switches = HeldBack::told(&json!({"syncbackProperties": false})).unwrap();
+        let (was, files) = (of(&was), of(&files));
+        for (own, tells) in [("own", true), ("new", false)] {
+            let there = of(&store(&[("old", "Part"), (own, "Own")])?);
+            let studio = held(&there);
+            let in_stores = HeldAtPull { switches, studio };
+            let start = HeldAtStart {
+                last: SyncedFiles::default(),
+                there: there.clone(),
+                in_stores: Some(in_stores.clone()),
+            };
+            let root = Path::new(&context.root);
+            let left = start.left_there(root, &there, [&was, &files])?;
+            assert_eq!(left.is_some(), tells, "{own}");
+            let known = known_from_start(
+                context,
+                bridge,
+                (json!({"id": 1}), in_stores),
+                (&held(&was), &files),
+            )?;
+            assert_eq!(
+                known.err(),
+                (!tells).then(|| format!("nothing pairs the instances of {STORE}")),
+                "{own}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Two copies with the same ids in the same places stand for the same instances, whatever
+    /// else tells them apart.
+    #[test]
+    fn ids_stay_where_two_stores_have_the_same() -> Result<()> {
+        let twins = |unique: [&str; 2]| {
+            let mut rows = vec![settings_instance(
+                "root",
+                "ReplicatedStorage",
+                "ReplicatedStorage",
+                None,
+            )];
+            for (id, unique) in ["one", "two"].into_iter().zip(unique) {
+                let mut part = settings_instance(id, "Part", "Part", Some(0));
+                (part.properties).insert(
+                    "UniqueId".into(),
+                    json!({"_type": "UniqueId", "value": unique}),
+                );
+                rows.push(part);
+            }
+            anyhow::Ok(SnapshotEntry::file(encode_settings_bytecode(
+                &settings_document(rows),
+            )?))
+        };
+        let ids = [
+            "00000000000000000000000000000001",
+            "00000000000000000000000000000002",
+        ];
+        let (files, was) = (twins(ids)?, twins([ids[1], ids[0]])?);
+        let mut now = was.clone();
+        assert!(take_ids_of(Some(&files), [Some(&mut now), None])?);
+        assert!(now == was);
         Ok(())
     }
 }

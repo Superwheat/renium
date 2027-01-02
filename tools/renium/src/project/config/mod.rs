@@ -6846,6 +6846,105 @@ mod tests {
         Ok(())
     }
 
+    /// The folders of a staged copy and its files but for the stores, with the
+    /// text of its scripts.
+    fn staged_files(stage: &ProjectionStage) -> Result<BTreeMap<PathBuf, Option<String>>> {
+        let mut held = BTreeMap::new();
+        for entry in walkdir::WalkDir::new(stage.root()).min_depth(1) {
+            let path = entry?.into_path();
+            if path.extension().is_none_or(|kind| kind != "renium") {
+                let text = path.is_file().then(|| fs::read_to_string(&path));
+                let place = path.strip_prefix(stage.root())?.to_path_buf();
+                held.insert(place, text.transpose()?);
+            }
+        }
+        for (source, place) in lent::below(stage.root()) {
+            held.insert(place, Some(fs::read_to_string(source)?));
+        }
+        Ok(held)
+    }
+
+    #[test]
+    fn a_kept_copy_follows_its_files_as_a_new_one_has_them() -> Result<()> {
+        let root = crate::tests::support::temp_dir("followed-copy");
+        let shared = root.join("src/shared");
+        fs::create_dir_all(shared.join("Kit"))?;
+        let tree = r#"{ "name": "x", "tree": { "$className": "DataModel", "ReplicatedStorage": { "Shared": { "$path": "src/shared" } }, "ServerStorage": { "Own": { "$path": "src/own" } } } }"#;
+        fs::write(root.join("default.project.json"), tree)?;
+        fs::create_dir_all(root.join("src/own"))?;
+        for file in [
+            "shared/T.txt",
+            "shared/Kit/Old.luau",
+            "shared/Kit/Main.luau",
+            "own/T.txt",
+        ] {
+            fs::write(root.join("src").join(file), "return 1")?;
+        }
+        let loaded = load_project(None, Some(&root))?;
+        let kept = || stage_pushed(&loaded, &root, || Ok(None));
+        let first = kept()?.root().to_path_buf();
+        type Step<'a> = (&'a str, &'a dyn Fn() -> std::io::Result<()>);
+        let steps: [Step<'_>; 5] = [
+            ("removed", &|| fs::remove_file(shared.join("Kit/Old.luau"))),
+            ("new folder", &|| fs::create_dir(shared.join("Empty"))),
+            ("edited", &|| {
+                fs::write(shared.join("Kit/Main.luau"), "return 23")
+            }),
+            ("folder in place of a file", &|| {
+                fs::remove_file(shared.join("Kit/Main.luau"))?;
+                fs::create_dir(shared.join("Kit/Main.luau"))
+            }),
+            ("removed folder", &|| fs::remove_dir_all(shared.join("Kit"))),
+        ];
+        for (what, step) in steps {
+            step()?;
+            crate::system::listing::list_again();
+            let stage = kept()?;
+            assert_eq!(stage.root(), first, "{what}");
+            let anew = stage_project(&loaded)?;
+            assert_eq!(staged_files(&stage)?, staged_files(&anew)?, "{what}");
+        }
+
+        // A command changed a store there, and another one failed halfway.
+        let service = |name: &str| Some(BTreeSet::from([name.to_string()]));
+        let stage = kept()?;
+        let store = service_settings_path(&stage.root().join("ReplicatedStorage"));
+        let stores = BTreeMap::from([("ReplicatedStorage".to_string(), b"changed".to_vec())]);
+        rewrite_staged_stores(&stage, stores)?;
+        assert_eq!(fs::read(&store)?, b"changed");
+        drop(stage);
+        let other = root.join("other");
+        let stage = stage_pushed(&loaded, &other, || Ok(service("ReplicatedStorage")))?;
+        let begun = stage.root().join("ServerStorage/Begun.luau");
+        drop(stage);
+        fs::create_dir_all(begun.parent().unwrap())?;
+        fs::write(&begun, "return 1")?;
+        let stage = stage_pushed(&loaded, &other, || Ok(service("ServerStorage")))?;
+        assert!(begun.starts_with(stage.root()) && !begun.is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn a_service_without_a_folder_is_staged_by_what_the_project_says() -> Result<()> {
+        let model = r#"<roblox version="4"><Item class="Folder" referent="a"><Properties><string name="Name">a</string></Properties><Item class="Model" referent="b"><Properties><string name="Name">Kit</string></Properties></Item></Item></roblox>"#;
+        for node in [
+            json!({ "Kit": { "$className": "Model" } }),
+            json!({ "$path": "all.rbxmx" }),
+        ] {
+            let root = crate::tests::support::temp_dir("service-by-its-project");
+            fs::write(root.join("all.rbxmx"), model)?;
+            let tree = json!({ "$className": "DataModel", "ReplicatedStorage": node });
+            let project = json!({ "name": "x", "tree": tree });
+            fs::write(root.join("default.project.json"), project.to_string())?;
+            let stage = stage_project(&load_project(None, Some(&root))?)?;
+            let store = service_settings_path(&stage.root().join("ReplicatedStorage"));
+            let store = SettingsBytecode::read_file(&store)?;
+            let kit = store.instances.iter().find(|row| row.name == "Kit");
+            assert_eq!(kit.context("no Kit")?.class_name, "Model", "{node}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_push_of_one_service_leaves_the_kept_copy_of_another() -> Result<()> {
         let root = crate::tests::support::temp_dir("copy-of-each");
@@ -8556,6 +8655,8 @@ mod tests {
         let [a, b, c] = files();
         assert!(a.is_some_and(|text| text.contains('2')));
         assert_eq!((b.as_deref(), c), (Some("return 'mine'"), None));
+        build(&[], false)?;
+        assert_eq!((&files()[0], baseline()), (&None, None));
         Ok(())
     }
 
@@ -8865,5 +8966,48 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    /// Of a project whose stores hold all, also what went goes from the copy without the
+    /// service being composed again.
+    #[test]
+    fn a_kept_copy_of_a_mapped_folder_follows_what_came_and_went() -> Result<()> {
+        let root = crate::tests::support::temp_dir("followed-mapped-copy");
+        fs::create_dir_all(root.join("lib/Kit"))?;
+        fs::create_dir_all(root.join("src"))?;
+        let project = r#"{"schemaVersion":1,"sourceRoot":"src","mounts":[{"source":"lib","target":"ReplicatedStorage.Lib"}]}"#;
+        fs::write(root.join("renium.project.jsonc"), project)?;
+        for file in ["Old.luau", "Kit/Main.luau"] {
+            fs::write(root.join("lib").join(file), "return 1")?;
+        }
+        let (service, mapped) = ("ReplicatedStorage.renium", "ReplicatedStorage/Lib.renium");
+        for store in [service, mapped].map(|store| root.join("instances").join(store)) {
+            fs::create_dir_all(store.parent().unwrap())?;
+            let rows = crate::bytecode::add_batch::new_store_document(&store, "")?;
+            crate::bytecode::write_store(&store, &rows)?;
+        }
+        crate::bytecode::take_in_script_files(&root.join("instances").join(mapped))?;
+        let loaded = load_project(None, Some(&root))?;
+        let kept = || stage_pushed(&loaded, &root, || Ok(None));
+        let first = kept()?.root().to_path_buf();
+        let lib = root.join("lib");
+        type Step<'a> = (&'a str, &'a dyn Fn() -> std::io::Result<()>);
+        let steps: [Step<'_>; 3] = [
+            ("new folder", &|| fs::create_dir(lib.join("Empty"))),
+            ("removed", &|| fs::remove_file(lib.join("Old.luau"))),
+            ("removed folder", &|| fs::remove_dir_all(lib.join("Kit"))),
+        ];
+        for (what, step) in steps {
+            step()?;
+            crate::system::listing::list_again();
+            let stage = kept()?;
+            assert_eq!(stage.root(), first, "{what}");
+            assert_eq!(
+                staged_files(&stage)?,
+                staged_files(&stage_project(&loaded)?)?,
+                "{what}"
+            );
+        }
+        Ok(())
     }
 }

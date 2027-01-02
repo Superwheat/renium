@@ -1305,9 +1305,6 @@ fn write_service_settings_file(
     // A cloned project can retain its store without an empty script folder.
     // Fresh scripts do not imply a fresh store or disposable instance IDs.
     let fresh_stage = fresh_stage && !settings_path.exists();
-    if let Some(parent) = settings_path.parent() {
-        make_folder(parent)?;
-    }
     track_expected_file(expected_paths, &settings_path);
     if !fresh_stage {
         track_expected_file(
@@ -1982,18 +1979,11 @@ impl SourceOutput {
                         "[renium] warning: missing fetched Source for {}; writing an empty script",
                         target_path.display()
                     );
-                    if !stage.baseline_empty
-                        && let Some(parent) = target_path.parent()
-                    {
-                        make_folder(parent)?;
-                    }
-                    write_import_source_file(&target_path, b"", true)?;
-                    batch
-                        .virtual_entries
-                        .push((rel, crate::snapshot::export::file_publish_state(b"")));
-                    return Ok(());
                 }
-                let bytes = source.as_bytes();
+                let bytes = match source {
+                    EXTERNAL_SOURCE_MARKER => b"",
+                    source => source.as_bytes(),
+                };
                 let state = crate::snapshot::export::file_publish_state(bytes);
                 if let Some((_, existing)) = existing_baseline
                     && existing == &state

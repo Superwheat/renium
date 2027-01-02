@@ -23,8 +23,7 @@ use crate::settings::equivalence::{
 use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::export::SyncedFiles;
 use crate::system::files::{
-    atomic_write_file, exact_path_key, make_folder, reach, read_file_if_present, sanitize_name,
-    sha256_hex,
+    atomic_write_file, exact_path_key, reach, read_file_if_present, sanitize_name, sha256_hex,
 };
 
 use super::adapter_format::{AdapterFormat, localization_json_to_csv};
@@ -718,10 +717,7 @@ fn with_files<T>(
 ) -> Result<T> {
     let put = |path: &Path, bytes: Option<&[u8]>| -> Result<()> {
         match bytes {
-            Some(bytes) => {
-                make_folder(path.parent().unwrap_or(path))?;
-                atomic_write_file(path, bytes)
-            }
+            Some(bytes) => atomic_write_file(path, bytes),
             None if path.is_file() => reach(path, |at| fs::remove_file(at)),
             None => Ok(()),
         }
@@ -1360,7 +1356,7 @@ fn model_node(
         node.insert(key_for(&node, "className"), json!(held.instance.class_name));
     }
     let id = &held.instance.settings_id;
-    if named.contains(id) && !node.contains_key("id") && !node.contains_key("$id") {
+    if named.contains(id) && !node.contains_key("$id") {
         node.insert("id".to_string(), json!(id));
     }
     let as_made = made.map(|(lookup, index)| lookup.held(index));
@@ -1723,5 +1719,148 @@ pub(super) fn short(value: &Value) -> Value {
                 .collect(),
         ),
         _ => value.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::projection_references::given_again;
+    use super::super::syncback::syncback_project_projection;
+    use super::*;
+    use crate::system::files::service_settings_path;
+    use crate::tests::support::{settings_document, settings_instance, temp_dir};
+
+    fn row(id: &str, above: Option<usize>, to: Option<Value>) -> SettingsBytecodeInstance {
+        let mut row = settings_instance(id, id, "ObjectValue", above);
+        row.properties
+            .extend(to.map(|to| ("Value".to_string(), to)));
+        row
+    }
+
+    #[test]
+    fn instances_of_a_model_go_by_the_ids_of_its_file() {
+        let by_id = |id: &str| json!({ "_type": "Ref", "settingsId": id });
+        let outward = json!({ "_type": "Ref", "settingsId": "new", "pathSegments": ["A"] });
+        let (again, own) = (given_again("door", 1), |time: usize| {
+            projection_settings_id("model-json-added", &format!("Map/new/{time}"))
+        });
+        let mut made = settings_document(vec![
+            row("map", None, Some(by_id(&again))),
+            row(&again, Some(0), None),
+            row(&own(0), Some(0), None),
+        ]);
+        let mut held = settings_document(vec![
+            row("map", None, Some(by_id(&again))),
+            row(&again, Some(0), Some(by_id("new"))),
+            row("new", Some(0), Some(outward.clone())),
+        ]);
+        give_ids(&mut made, &mut held, "Map");
+        let told = |document: &SettingsBytecode| {
+            let rows = document.instances.iter();
+            rows.map(|row| {
+                (
+                    row.settings_id.clone(),
+                    row.properties.get("Value").cloned(),
+                )
+            })
+            .collect::<Vec<_>>()
+        };
+        let map = ("map".to_string(), Some(by_id("door")));
+        let wanted = [map.clone(), ("door".to_string(), None), (own(0), None)];
+        assert_eq!(told(&made), wanted);
+        let door = ("door".to_string(), Some(by_id(&own(1))));
+        assert_eq!(told(&held), [map, door, (own(1), Some(outward))]);
+    }
+
+    /// Two of one name are told apart by their place among the others alone.
+    #[test]
+    fn a_model_keeps_the_order_and_the_ids_its_file_has() -> Result<()> {
+        let start = r#"{"className":"Model","children":[
+            {"name":"P","className":"ObjectValue","$id":"one"},
+            {"name":"P","className":"ObjectValue","$id":"two"}]}"#;
+        let named = |id: &str, value| {
+            let mut row = row(id, Some(0), value);
+            row.name = "P".to_string();
+            row
+        };
+        let root = || settings_instance("m", "M", "Model", None);
+        let made = settings_document(vec![root(), named("one", None), named("two", None)]);
+        let to_two = json!({ "_type": "Ref", "settingsId": "two" });
+        let held = settings_document(vec![root(), named("two", None), named("one", Some(to_two))]);
+        let text = String::from_utf8(model_as_held(
+            start.as_bytes(),
+            &made,
+            &held,
+            &["M".into()],
+        )?)?;
+        let model = parse_jsonc_value(&text)?;
+        let children = model["children"].as_array().unwrap();
+        let ids = children
+            .iter()
+            .map(|child| (&child["$id"], child.get("id")));
+        let wanted = [(&json!("one"), None), (&json!("two"), None)];
+        assert_eq!(ids.collect::<Vec<_>>(), wanted, "{text}");
+        assert!(children[0].to_string().contains("two") && children.len() == 2);
+        Ok(())
+    }
+
+    /// Studio's own id would name nothing once the place is opened again.
+    #[test]
+    fn a_new_instance_gets_an_id_of_its_own_in_a_model() -> Result<()> {
+        let root = temp_dir("model-ids");
+        let project = json!({
+            "schemaVersion": 1,
+            "tree": {"ReplicatedStorage": {"Kit": {"$path": "kit"}}},
+            "syncRules": [
+                {"pattern": "**/*.model.json", "suffix": ".model.json", "use": "model-json"},
+            ],
+        });
+        fs::create_dir(root.join("kit"))?;
+        fs::write(root.join("renium.project.jsonc"), project.to_string())?;
+        let model = root.join("kit/Map.model.json");
+        let child = r#"{"Name":"One","ClassName":"ObjectValue"}"#;
+        let text = format!(r#"{{"ClassName":"Model","Children":[{child}]}}"#);
+        fs::write(&model, text)?;
+        let loaded = load_project(None, Some(&root))?;
+        let stage = super::super::stage_project(&loaded)?.dated();
+        let staged = service_settings_path(&stage.root().join("ReplicatedStorage"));
+        let mut document = SettingsBytecode::read_file(&staged)?;
+        let at = |name| (document.instances.iter()).position(|row| row.name == name);
+        let (map, one) = (at("Map"), at("One").unwrap());
+        let two = settings_instance("studio:1", "Two", "Folder", map);
+        let to_two = json!({ "_type": "Ref", "settingsId": "studio:1" });
+        (document.instances[one].properties).insert("Value".into(), to_two);
+        document.instances.push(two);
+        document.write_file(&staged)?;
+        syncback_project_projection(&loaded, &stage, None, &mut Default::default())?;
+        let taken = super::super::read_jsonc(&model)?;
+        let children = &taken["Children"];
+        let id = children[1]["id"].as_str().unwrap();
+        assert!(id.starts_with("projection:"), "{taken}");
+        assert_eq!(children[0]["Properties"]["Value"]["settingsId"], id);
+        Ok(())
+    }
+
+    #[test]
+    fn files_of_another_time_stand_only_while_they_are_read() -> Result<()> {
+        let root = temp_dir("another-time");
+        let tree = r#"{"name":"P","tree":{"$className":"DataModel"}}"#;
+        fs::write(root.join("default.project.json"), tree)?;
+        fs::write(root.join("now.txt"), "now")?;
+        let loaded = load_project(None, Some(&root))?;
+        let at = |path: &str| loaded.root.join(path);
+        let files = Files::from([
+            (at("gone/deep/then.txt"), Some(b"then".to_vec())),
+            (at("now.txt"), None),
+            (at("never.txt"), None),
+        ]);
+        with_files(&loaded, &files, |_| {
+            assert_eq!(fs::read_to_string(at("gone/deep/then.txt"))?, "then");
+            assert!(!at("now.txt").exists());
+            Ok(())
+        })?;
+        assert_eq!(fs::read_to_string(at("now.txt"))?, "now");
+        assert!(!at("gone").exists() && !at("never.txt").exists());
+        Ok(())
     }
 }

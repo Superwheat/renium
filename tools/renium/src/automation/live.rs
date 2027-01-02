@@ -1354,6 +1354,12 @@ impl Manager {
         self.aliases.lock_recover().insert(context_id, alias);
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixture_waiting(&self, context_id: u64, file: &str) {
+        let control = self.control(context_id).unwrap();
+        (control.status.lock_recover().pending_paths).push(file.into());
+    }
+
     pub(crate) fn note_editor(&self, context_id: u64) {
         if let Some(control) = self.control(context_id) {
             control.note_editor();

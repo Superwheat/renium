@@ -39,9 +39,14 @@ template<class Done>
 static void await(const std::filesystem::path& taken, Done done)
 {
     const auto began = std::chrono::steady_clock::now();
+    auto limit = 5s;
     std::error_code error;
-    while (!done() && std::chrono::steady_clock::now() - began < (std::filesystem::exists(taken, error) ? 120s : 5s))
+    while (!done() && std::chrono::steady_clock::now() - began < limit)
+    {
+        if (std::filesystem::exists(taken, error))
+            limit = 120s;
         std::this_thread::sleep_for(2ms);
+    }
 }
 
 static void start(const renium_players::Arguments& server)
@@ -120,16 +125,22 @@ static void change(Text& copy, const std::filesystem::path& folder)
     const auto ready = folder / "ready.rbxl";
     leave(folder / "place.rbxl", {copy.text, copy.size});
     std::error_code error;
-    await(folder / "taken.rbxl", [&] { return std::filesystem::exists(ready, error) || !std::filesystem::exists(folder, error); });
+    std::ifstream file;
+    // Windows lets nobody read it before the rename that put it there is through.
+    await(folder / "taken.rbxl", [&] {
+        file.open(ready, std::ios::binary);
+        return file.is_open() || !std::filesystem::exists(folder, error);
+    });
     const auto size = std::filesystem::file_size(ready, error);
-    if (!error)
+    if (file.is_open() && !error)
     {
         const Text changed = Text::of(size);
-        const bool whole = changed.text && std::ifstream(ready, std::ios::binary).read(changed.text, static_cast<std::streamsize>(size));
+        const bool whole = changed.text && file.read(changed.text, static_cast<std::streamsize>(size));
         if (whole)
             changed.text[size] = 0;
         (whole ? std::exchange(copy, changed) : changed).free();
     }
+    file.close();
     std::filesystem::remove_all(folder, error);
 }
 
