@@ -443,7 +443,9 @@ pub(super) fn write_full_record(
     write_record(context, key, record)?;
     settle_aside(Path::new(&context.root), key, synced, false)?;
     let path = pull_state_path(Path::new(&context.root), key);
-    reach(path, |at| unless_gone(fs::remove_file(at)).map(drop))
+    reach(path, |at| {
+        unless_gone(crate::system::files::remove_file(at)).map(drop)
+    })
 }
 
 pub(crate) fn write_record(context: &BoundContext, key: &str, record: &PairRecord) -> Result<()> {

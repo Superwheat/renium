@@ -80,6 +80,8 @@ struct Day<'a> {
     taken_out: BTreeSet<String>,
     /// What moved on disk since the last command, from where and to where.
     moved: Vec<[PathBuf; 2]>,
+    /// The scripts deleted on disk since.
+    deleted: Vec<PathBuf>,
     sent: Rc<Cell<bool>>,
     tracker: Arc<Mutex<super::Tracker>>,
     /// What Git took away of a service.
@@ -471,6 +473,47 @@ fn names_down_to(document: &SettingsBytecode, row: usize) -> Vec<String> {
 
 /// `project` where a reference to an instance no store holds names none, as
 /// Studio has it once that is gone.
+/// Takes those scripts out of the stores of `studio` that hold nothing but
+/// their text, where the store of the `files` has no row for theirs: another
+/// branch has none, and a pull leaves that so.
+fn leave_rows_of_plain_scripts(
+    files: &ProjectSnapshot,
+    studio: &mut ProjectSnapshot,
+) -> Result<()> {
+    for (path, entry) in &mut studio.entries {
+        let Some(held) = files.entries.get(path) else {
+            continue;
+        };
+        if !crate::snapshot::export::is_store_path(path) || held == entry {
+            continue;
+        }
+        let (held, mut store) = (
+            settings_document(Some(held))?,
+            settings_document(Some(entry))?,
+        );
+        let known = (0..held.instances.len()).map(|row| names_down_to(&held, row));
+        let known = known.collect::<HashSet<_>>();
+        let above = store.instances.iter().filter_map(|row| row.parent_index);
+        let above = above.collect::<HashSet<_>>();
+        let paths = source_paths_by_settings_index(&store, path)?;
+        let plain = |row: &usize| {
+            let instance = &store.instances[*row];
+            let mut values = instance.properties.keys();
+            !known.contains(&names_down_to(&store, *row))
+                && !above.contains(row)
+                && instance.attributes.is_empty()
+                && values.all(|name| name == "UniqueId" || name == "Source")
+                && (paths[*row].as_ref()).is_some_and(|path| files.entries.contains_key(path))
+        };
+        let plain = (0..store.instances.len()).filter(plain).collect::<Vec<_>>();
+        if !plain.is_empty() {
+            crate::settings::instance::remove_instances_at_indices(&mut store, &plain, true)?;
+            *entry = SnapshotEntry::file(encode_settings_bytecode(&store)?);
+        }
+    }
+    Ok(())
+}
+
 fn without_dangling_references(mut project: ProjectSnapshot) -> Result<ProjectSnapshot> {
     let mut stores = Vec::new();
     let mut held = HashSet::new();
@@ -1100,6 +1143,7 @@ impl<'a> Day<'a> {
             revived: BTreeSet::new(),
             taken_out: BTreeSet::new(),
             moved: Vec::new(),
+            deleted: Vec::new(),
             sent: Rc::default(),
             tracker: fixture.tracker.clone(),
             copies: false,
@@ -1335,6 +1379,9 @@ impl<'a> Day<'a> {
         let mut studio = laid_out(self.context, &self.studio.borrow().snapshot(None))?;
         let files = self.found_by_session(&studio)?;
         self.stand_in(&files, &mut studio)?;
+        if self.switches {
+            leave_rows_of_plain_scripts(&files, &mut studio)?;
+        }
         // One that Studio did not take for want of its target stands in there.
         let mut files = without_dangling_references(files)?;
         studio = without_dangling_references(studio)?;
@@ -2142,6 +2189,28 @@ impl<'a> Day<'a> {
         Ok(marks)
     }
 
+    /// What stands above such a script and has no other.
+    fn folders_emptied(&self) -> Result<BTreeSet<String>> {
+        let scripts = self.scripts()?;
+        let mut emptied = BTreeSet::new();
+        for [store, folder] in self.scopes.values() {
+            if !self.root.join(store).is_file() {
+                continue;
+            }
+            let document = SettingsBytecode::read_file(&self.root.join(store))?;
+            for row in self.fileless(&document, store)? {
+                let names = names_down_to(&document, row);
+                for end in 2..names.len() {
+                    let place = folder.join(names[1..end].join("/"));
+                    if !scripts.iter().any(|script| script.starts_with(&place)) {
+                        emptied.insert(names[end - 1].clone());
+                    }
+                }
+            }
+        }
+        Ok(emptied)
+    }
+
     /// What stands above such a script without its folder.
     fn folders_gone(&self, document: &SettingsBytecode, row: usize) -> Vec<usize> {
         let above = |row: &usize| document.instances[*row].parent_index;
@@ -2268,6 +2337,7 @@ impl<'a> Day<'a> {
                 self.drop_row_marks(&script, true)?;
                 self.note_emptied(&script, &scripts);
                 fs::remove_file(self.root.join(&script))?;
+                self.deleted.push(script.clone());
                 format!("files: rm {}", script.display())
             }
             4 => {
@@ -2330,8 +2400,9 @@ impl<'a> Day<'a> {
                     self.leaving.extend(names_of(folder));
                 }
                 self.note_emptied(&from, &scripts);
-                // A folder in it that a move left without a script before.
-                for [gone, _] in &self.moved {
+                // A folder in it that was left without a script before.
+                let moved = self.moved.iter().map(|[gone, _]| gone);
+                for gone in moved.chain(&self.deleted) {
                     let within = gone.ancestors().skip(1);
                     for folder in within.take_while(|dir| dir.starts_with(&from) && *dir != from) {
                         if !scripts.iter().any(|script| script.starts_with(folder)) {
@@ -2585,8 +2656,10 @@ impl<'a> Day<'a> {
     /// nothing that moved on disk before.
     fn edit_by_command(&mut self, service: &str, store: &Path, fresh: u64) -> Result<String> {
         let before = self.file_marks(None)?;
+        let emptied = self.folders_emptied()?;
         crate::automation::reconcile::locked_in_line(store, || Ok(()))?;
         self.moved.clear();
+        self.deleted.clear();
         if !store.is_file() {
             return Ok("files: the moves left no store".into());
         }
@@ -2606,6 +2679,7 @@ impl<'a> Day<'a> {
         let mut op = json!({"service": service, "path": instance.settings_id});
         // A folder goes once its last script moved out of it.
         let mut drops = self.fileless_marks()?;
+        drops.extend(emptied);
         let script = |row: &usize| is_lua_source_class(&document.instances[*row].class_name);
         match self.rng.below(4) {
             0 => {
@@ -10592,6 +10666,7 @@ fn run_day(
         #[cfg(windows)]
         drop(scan);
         day.moved.clear();
+        day.deleted.clear();
         log.push(format!("  answered {}", answer.text));
         if std::env::var_os("RENIUM_SIM_DUMP").is_some() {
             log.push(day.dump()?);
@@ -12052,14 +12127,14 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 45] = [
+    const FAILED: [u64; 49] = [
         3400000428, 3100001318, 1800160134, 1800120159, 2600000757, 2600001010, 1910000050,
         1910000131, 1690000017, 1680000304, 1680000104, 1670000153, 1640000007, 1630000314,
         1610000621, 1610000213, 1542000210, 1570000274, 1580000279, 1610000307, 1610000338,
         1610000437, 1610000521, 8700000556, 8700001562, 8700002282, 8700003568, 8700003634,
         8700004094, 8700004153, 8900000087, 8900000282, 8900000303, 8900000786, 8900000914,
         1800050096, 1800030355, 1800080137, 1800060212, 1800100201, 1800130016, 2900000427,
-        3100000350, 3100000860, 366,
+        3100000350, 3100000860, 366, 3200000294, 3200000500, 3200000850, 3300000329,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))

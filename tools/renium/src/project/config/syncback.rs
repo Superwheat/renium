@@ -374,7 +374,7 @@ pub(super) fn build_adapters(loaded: &LoadedProject, check: bool) -> Result<()> 
                 if check {
                     changed.push(path_slash(&baseline_path));
                 } else {
-                    reach(&baseline_path, |at| fs::remove_file(at))?;
+                    reach(&baseline_path, crate::system::files::remove_file)?;
                 }
             }
         } else if !check {
@@ -482,7 +482,7 @@ fn prune_stale_adapter_targets(
             if check {
                 changed.push(path_slash(&previous_output));
             } else {
-                reach(&previous_output, |at| fs::remove_file(at))?;
+                reach(&previous_output, crate::system::files::remove_file)?;
             }
         }
     }
@@ -528,7 +528,7 @@ fn restore_file_snapshot(path: &Path, original: Option<&[u8]>) -> Result<()> {
     if let Some(bytes) = original {
         atomic_write_file(path, bytes)
     } else if path.is_file() {
-        reach(path, |at| fs::remove_file(at))
+        reach(path, crate::system::files::remove_file)
     } else {
         Ok(())
     }
@@ -962,7 +962,7 @@ fn remove_empty_folder(folder: &Path) -> std::io::Result<()> {
         return Ok(());
     }
     let mut files = held.iter();
-    files.try_for_each(|file| retry_denied(|| fs::remove_file(file)))?;
+    files.try_for_each(|file| retry_denied(|| crate::system::files::remove_file(file)))?;
     match retry_denied(|| fs::remove_dir(folder)) {
         Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(()),
         removed => removed,
@@ -1395,7 +1395,7 @@ impl PutBack {
             }
             for script in self.scripts.iter().filter(|it| it.starts_with(folder)) {
                 if fs::read(script).is_ok_and(|text| text == NOT_IN_STUDIO.as_bytes()) {
-                    reach(script, |at| fs::remove_file(at))?;
+                    reach(script, crate::system::files::remove_file)?;
                 }
             }
             let mut left = folder

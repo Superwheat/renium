@@ -4194,6 +4194,7 @@ fn seeded_starts_over_a_held_pull_end_as_a_capture_and_merge_do() {
             998_008_940,
             2_900_000_222,
             2_900_002_472,
+            3_100_000_617,
         ],
         run_drawn_start_seed,
     );

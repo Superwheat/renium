@@ -2031,7 +2031,9 @@ pub(super) fn stage_instance_stores(
         );
         let staged = stage.project_root.join(path);
         let Some(now) = now else {
-            crate::system::files::reach(&staged, |at| unless_gone(fs::remove_file(at)))?;
+            crate::system::files::reach(&staged, |at| {
+                unless_gone(crate::system::files::remove_file(at))
+            })?;
             continue;
         };
         if let Some(parent) = staged.parent() {

@@ -1908,6 +1908,7 @@ fn compact_positional_values_equivalent(
     let count = observed.document.instances.len();
     // Only a reference asks which row an id names.
     let (by_id, none) = (OnceLock::new(), [AHashMap::new(), AHashMap::new()]);
+    let service = store_service(&reference.document);
     let ids = |row: usize| {
         let holds_reference = reference.meta[row].has_ref || observed.meta[row].has_ref;
         let [left, right] = if holds_reference || kept_camera.is_some_and(|(at, _)| at == row) {
@@ -1922,7 +1923,7 @@ fn compact_positional_values_equivalent(
             &none
         };
         PairedStoreIds {
-            service: store_service(&reference.document),
+            service,
             left,
             right,
         }

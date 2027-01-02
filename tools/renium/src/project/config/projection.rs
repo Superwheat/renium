@@ -1885,7 +1885,7 @@ fn scripts_left<'a>(
             {
                 left.insert(entry.into_path());
             } else {
-                reach(entry.path(), |file| fs::remove_file(file))?;
+                reach(entry.path(), crate::system::files::remove_file)?;
             }
         }
     }

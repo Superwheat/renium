@@ -1771,7 +1771,10 @@ impl Manager {
         if enabled {
             write_enabled(&path, self.coordinator.target_key(context, bridge)?)
         } else {
-            reach(&path, |at| unless_gone(fs::remove_file(at))).map(drop)
+            reach(&path, |at| {
+                unless_gone(crate::system::files::remove_file(at))
+            })
+            .map(drop)
         }
     }
 

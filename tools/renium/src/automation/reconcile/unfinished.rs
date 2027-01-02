@@ -164,7 +164,7 @@ impl Unfinished {
     /// A note that somebody holds is emptied, which has it say nothing: left
     /// as it was, the next command would take the finished edit back.
     pub(crate) fn done(self) {
-        if retry_denied(|| fs::remove_file(&self.path)).is_err() {
+        if retry_denied(|| crate::system::files::remove_file(&self.path)).is_err() {
             let _ = self.file.set_len(0);
         }
     }
@@ -476,7 +476,7 @@ fn take_back(root: &Path, mut entry: SyncHistory, note: &EditNote) -> Result<boo
     }
     for path in &removals {
         crate::system::files::set_path_readonly(path, false)?;
-        reach(path, |at| fs::remove_file(at))?;
+        reach(path, crate::system::files::remove_file)?;
     }
     remove_folders();
     if !kept {

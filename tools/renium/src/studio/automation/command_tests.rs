@@ -142,6 +142,82 @@ fn input_waits_for_a_window_that_has_no_size_yet() {
 }
 
 #[test]
+fn a_window_that_never_gets_a_size_ends_the_wait_for_it() {
+    let asked = Asked::default();
+    let seen = Arc::clone(&asked);
+    let (bridge, _windows) = running_test(move |_, method, _| match method {
+        "sendVirtualInput" => {
+            json!({ "ok": false, "withoutSize": true, "error": "no size yet" })
+        }
+        "getGuiInventory" => {
+            seen.lock().unwrap().push(json!(method));
+            json!({ "ok": true, "withoutSize": true, "nodes": [] })
+        }
+        _ => json!({ "ok": true }),
+    });
+    for (viewport, without) in [
+        (None, false),
+        (Some((1, 1)), true),
+        (Some((800, 1)), true),
+        (Some((1, 600)), true),
+        (Some((2, 2)), false),
+    ] {
+        assert_eq!(without_size(viewport), without, "{viewport:?}");
+    }
+    let listed = ui_result(&UiArgs::try_parse_from(["ui"]).unwrap(), &bridge).unwrap();
+    assert!(listed.get("withoutSize").is_none(), "{listed}");
+    assert_eq!(asked_since(&asked).len(), 1);
+
+    let click = json!({ "type": "button", "button": "left", "down": true, "x": 4, "y": 5 });
+    let (end, ended) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _windows = _windows;
+        let refused = send_virtual_input(&bridge, None, vec![click]).unwrap_err();
+        end.send(refused.to_string()).unwrap();
+    });
+    let refused = ended.recv_timeout(Duration::from_secs(40)).unwrap();
+    assert_eq!(refused, "no size yet");
+}
+
+/// A refusal lets go of every key, so a click that is asked again would come
+/// without the keys that were held for it.
+#[test]
+fn a_refused_click_is_not_asked_again_while_something_is_held() {
+    let click = json!({ "type": "click", "path": "Row.Go", "step": 2, "holdMs": 1 });
+    let asks = |first: Vec<Value>, answer: Value| {
+        let asked = Asked::default();
+        let seen = Arc::clone(&asked);
+        let (bridge, _windows) = running_test(move |_, method, params| match method {
+            "sendVirtualInput" if params["actions"][0]["type"] == "click" => {
+                let mut seen = seen.lock().unwrap();
+                seen.push(params["actions"].clone());
+                match seen.len() {
+                    1 => json!({
+                        "ok": false, "failedStep": 2,
+                        "error": "GUI element Row.Go is covered by Chat.Bar",
+                    }),
+                    _ => json!({ "ok": true }),
+                }
+            }
+            "sendVirtualInput" => answer.clone(),
+            _ => json!({ "ok": true }),
+        });
+        let actions = first.into_iter().chain([click.clone()]).collect();
+        let done = send_virtual_input(&bridge, None, actions);
+        (asked_since(&asked).len(), done.is_ok())
+    };
+    let wait = json!({ "type": "wait", "ms": MAX_VIRTUAL_CALL_WAIT_MS });
+    let key = json!({ "type": "key", "key": "W", "down": true });
+    let ok = json!({ "ok": true });
+    assert_eq!(asks(vec![wait.clone()], ok.clone()), (2, true));
+    assert_eq!(asks(vec![key, wait.clone()], ok), (1, false));
+    for held in ["heldKeys", "heldButtons", "heldTouches"] {
+        let earlier = json!({ "ok": true, held: ["W"] });
+        assert_eq!(asks(vec![wait.clone()], earlier), (1, false), "{held}");
+    }
+}
+
+#[test]
 fn a_screen_that_just_got_its_size_has_time_to_lay_out() {
     let (bridge, _windows) = running_test(|_, _, _| json!({ "ok": true }));
     let asked = |refusals: &[&str]| {
@@ -157,6 +233,8 @@ fn a_screen_that_just_got_its_size_has_time_to_lay_out() {
     assert_eq!(asked(&[]), (1, Value::Null));
     let disabled = "Row.Go is disabled";
     assert_eq!(asked(&[disabled]), (1, json!(disabled)));
+    let (often, refusal) = asked(&[covered; 1000]);
+    assert!(often > 2 && refusal == covered, "{often} {refusal}");
 }
 
 #[cfg(not(target_os = "macos"))]

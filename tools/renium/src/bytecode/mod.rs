@@ -6282,7 +6282,7 @@ fn write_file_mutations(
             }
             if path.is_file() {
                 set_path_readonly(path, false)?;
-                retry_denied(|| fs::remove_file(path))
+                retry_denied(|| crate::system::files::remove_file(path))
                     .with_context(|| format!("Failed to remove {}", path.display()))?;
             }
         }
@@ -6326,7 +6326,7 @@ fn write_file_mutations(
             }
             write_bytes_if_changed(path, &original)
         } else if path.is_file() {
-            reach(path, |at| fs::remove_file(at))
+            reach(path, crate::system::files::remove_file)
         } else {
             Ok(())
         };

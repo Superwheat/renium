@@ -1050,7 +1050,7 @@ pub(super) fn join_forms<'a>(
         if unedited(&form)? {
             reach(path, |at| fs::rename(at, &form))?;
         } else if unedited(path)? {
-            reach(path, |at| fs::remove_file(at))?;
+            reach(path, crate::system::files::remove_file)?;
         } else {
             bail!(
                 "{} and {} are files of the same script, and both were edited; bring them together in one and remove the other",

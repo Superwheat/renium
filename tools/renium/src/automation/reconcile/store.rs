@@ -382,7 +382,7 @@ impl StoredSnapshot {
                     .and_then(|name| name.to_str())
                     .is_some_and(|name| !used.contains(name))
             {
-                reach(&path, |at| fs::remove_file(at))?;
+                reach(&path, crate::system::files::remove_file)?;
             }
         }
         Ok(())

@@ -430,6 +430,14 @@ mod tests {
         let told = processes.values().map(|studio| &studio.status.error);
         assert_eq!(told.collect::<Vec<_>>(), [&Some("Access is denied".into())]);
         assert!(processes.contains_key(&open.id()));
+
+        // One that takes it is not waited for.
+        let began = Instant::now();
+        let taken = |_, _| Ok(Status::default());
+        let live = BTreeMap::from([(open.id(), "ident".to_string())]);
+        step(&unlock, &live, &mut processes, &mut HashMap::new(), taken);
+        assert!(began.elapsed() < CLOSING / 2, "{:?}", began.elapsed());
+        assert_eq!(processes[&open.id()].status.error, None);
         open.kill().unwrap();
         open.wait().unwrap();
     }

@@ -49,7 +49,9 @@ impl Aside {
     pub(crate) fn write(&self, state: &Path) -> Result<()> {
         let path = aside_path(state);
         if self.0.is_empty() {
-            return reach(path, |at| unless_gone(fs::remove_file(at)).map(drop));
+            return reach(path, |at| {
+                unless_gone(crate::system::files::remove_file(at)).map(drop)
+            });
         }
         atomic_write_note(&path, &rmp_serde::to_vec(self)?)
     }

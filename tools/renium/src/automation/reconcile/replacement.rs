@@ -2968,7 +2968,7 @@ pub(crate) fn remove_path(path: &Path) -> Result<()> {
     reach(path, |path| {
         match metadata.is_dir() && !metadata.file_type().is_symlink() {
             true => fs::remove_dir_all(path),
-            false => fs::remove_file(path),
+            false => crate::system::files::remove_file(path),
         }
     })
 }

@@ -939,9 +939,11 @@ fn held_open(error: io::Error, path: &Path) -> anyhow::Error {
 /// Windows refuses to replace a file another process holds open for a
 /// moment (an antivirus scan of the file just written, a reader that has not
 /// closed yet) with "Access is denied"; the replacement is retried briefly.
-/// With its log full it did so for up to 2.6 s.
+/// With its log full it did so for up to 2.6 s. One that is mapped into memory,
+/// as by a scan that goes on after it closed the file, it replaces only once
+/// the file has a second name.
 fn rename_with_retries(from: &Path, to: &Path) -> io::Result<()> {
-    retry_while_denied(100, || match fs::rename(from, to) {
+    let rename = || match fs::rename(from, to) {
         Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
             let beside = to.with_file_name(from.file_name().unwrap_or_default());
             let moved = copy_flushed(from, &beside).and_then(|()| fs::rename(&beside, to));
@@ -949,7 +951,47 @@ fn rename_with_retries(from: &Path, to: &Path) -> io::Result<()> {
             moved
         }
         renamed => renamed,
-    })
+    };
+    let mut second_name = None;
+    let renamed = retry_while_denied(100, || match rename() {
+        Err(error) if is_denied(&error) && second_name.is_none() => {
+            let name = second_name.insert(aside_of(to));
+            fs::hard_link(to, name).map_err(|_| error)?;
+            rename()
+        }
+        renamed => renamed,
+    });
+    second_name.into_iter().for_each(remove_once_free);
+    renamed
+}
+
+/// Where the file at `path` goes until it can be removed.
+fn aside_of(path: &Path) -> PathBuf {
+    temp_path_for(&path.with_file_name("replaced"))
+}
+
+/// Removes a file of ours that Windows may not let go yet, without waiting for
+/// it. One that outlasts this process goes with the next (`remove_stale_temps`).
+fn remove_once_free(path: PathBuf) {
+    if fs::remove_file(&path).is_err_and(|error| is_denied(&error)) {
+        std::thread::spawn(move || retry_while_denied(1200, || fs::remove_file(&path)));
+    }
+}
+
+/// `fs::remove_file` also for a file that is mapped into memory, which Windows
+/// lets nobody remove but moves.
+pub(crate) fn remove_file(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error)
+            if is_denied(&error) && fs::symlink_metadata(path).is_ok_and(|it| it.is_file()) =>
+        {
+            let aside = aside_of(path);
+            fs::rename(path, &aside).map_err(|_| error)?;
+            remove_once_free(aside);
+            Ok(())
+        }
+        removed => removed,
+    }
 }
 
 /// Copies a file to another volume than the project's local state is on.
@@ -1342,7 +1384,7 @@ pub(crate) fn remove_file_if(path: &Path, check: impl Fn(&Path) -> Result<()>) -
         let _ = fs::remove_file(&removed);
         return checked;
     }
-    reach(path, |path| unless_gone(fs::remove_file(path)))?;
+    reach(path, |path| unless_gone(remove_file(path)))?;
     Ok(())
 }
 
@@ -1914,6 +1956,56 @@ mod reach_tests {
         write_utf8_file(&file, "return 1").unwrap();
         assert!(fs::symlink_metadata(&file).unwrap().is_file());
         assert!(root.join("folder/kept").is_file());
+    }
+
+    /// As a virus scan leaves a file that it closed and still looks through.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_mapped_into_memory_is_replaced_and_removed_at_once() {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use std::ptr::null;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY, UnmapViewOfFile,
+        };
+        // Wine replaces no such file, whatever it is named.
+        if crate::tests::support::is_wine() {
+            return;
+        }
+        let root = crate::tests::support::project_dir("mapped");
+        fs::create_dir_all(root.join(".renium")).unwrap();
+        fs::write(root.join(".renium/.gitignore"), "*").unwrap();
+        let file = root.join("Main.luau");
+        let map = || {
+            let file = File::open(&file).unwrap();
+            // SAFETY: the view is only ever unmapped.
+            unsafe {
+                let held = file.as_raw_handle();
+                let mapping = CreateFileMappingW(held, null(), PAGE_READONLY, 0, 0, null());
+                assert!(!mapping.is_null());
+                let _closed = OwnedHandle::from_raw_handle(mapping);
+                let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+                assert!(!view.Value.is_null());
+                view
+            }
+        };
+        fs::write(&file, "old").unwrap();
+        let started = Instant::now();
+        let first = map();
+        write_utf8_file(&file, "new").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "new");
+        let second = map();
+        remove_file(&file).unwrap();
+        assert!(!file.exists());
+        fs::write(&file, "again").unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        for view in [first, second] {
+            unsafe { UnmapViewOfFile(view) };
+        }
+        let left = || files_in(Some(&root.join(".renium"))).len() > 1;
+        while left() && started.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!left(), "{:?}", files_in(Some(&root.join(".renium"))));
     }
 
     /// What another program reads is moved aside and replaced once it is done.

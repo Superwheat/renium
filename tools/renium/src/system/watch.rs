@@ -7,9 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use notify::event::{AccessKind, AccessMode, ModifyKind};
-use notify::{
-    Config, ErrorKind, Event, EventKind, PathOp, RecommendedWatcher, UpdatePathsError, Watcher,
-};
+use notify::{Config, ErrorKind, Event, EventKind, PathOp, RecommendedWatcher, Watcher};
 
 use crate::system::LockRecover;
 use crate::system::files::{canonical_path, path_key};
@@ -230,6 +228,35 @@ pub(crate) fn watch_error(error: notify::Error) -> anyhow::Error {
     anyhow!(error)
 }
 
+/// Why a change of what is watched failed, the one it was, and those after it.
+type Refused = (notify::Error, Option<PathOp>, Vec<PathOp>);
+
+/// Has `update` make the `changes`. Linux is given the folders below each one by
+/// one, and one that is removed meanwhile ends that, so they are walked again
+/// without it.
+fn apply_all(
+    mut changes: Vec<PathOp>,
+    mut update: impl FnMut(Vec<PathOp>) -> Option<Refused>,
+) -> Result<()> {
+    let mut tries = 0;
+    while let Some((source, origin, remaining)) = update(changes) {
+        changes = remaining;
+        match origin {
+            Some(PathOp::Unwatch(_)) => {}
+            Some(change) if is_gone(&source) && change.as_path().exists() && tries < 100 => {
+                tries += 1;
+                changes.insert(0, change);
+            }
+            Some(change) => {
+                let root = change.as_path().display().to_string();
+                return Err(watch_error(source).context(format!("Failed to watch {root}")));
+            }
+            None => return Err(watch_error(source)),
+        }
+    }
+    Ok(())
+}
+
 impl FileWatcher {
     pub(crate) fn new(capacity: usize) -> Result<Self> {
         let (sender, receiver) = mpsc::sync_channel(capacity);
@@ -277,33 +304,12 @@ impl FileWatcher {
         Ok(())
     }
 
-    /// All at once, as a Mac begins its watch of all folders anew each time. Linux
-    /// is given the folders below each one by one, and one that is removed
-    /// meanwhile ends that, so they are walked again without it.
-    fn watch(&mut self, mut changes: Vec<PathOp>) -> Result<()> {
-        let mut tries = 0;
-        while let Err(error) = self.watcher.update_paths(changes) {
-            let UpdatePathsError {
-                source,
-                origin,
-                remaining,
-                ..
-            } = error;
-            changes = remaining;
-            match origin {
-                Some(PathOp::Unwatch(_)) => {}
-                Some(change) if is_gone(&source) && change.as_path().exists() && tries < 100 => {
-                    tries += 1;
-                    changes.insert(0, change);
-                }
-                Some(change) => {
-                    let root = change.as_path().display().to_string();
-                    return Err(watch_error(source).context(format!("Failed to watch {root}")));
-                }
-                None => return Err(watch_error(source)),
-            }
-        }
-        Ok(())
+    /// All at once, as a Mac begins its watch of all folders anew each time.
+    fn watch(&mut self, changes: Vec<PathOp>) -> Result<()> {
+        apply_all(changes, |changes| {
+            let refused = self.watcher.update_paths(changes).err()?;
+            Some((refused.source, refused.origin, refused.remaining))
+        })
     }
 
     /// Watches these inputs and no other, with what the links in them lead to,
@@ -396,6 +402,21 @@ impl FileWatcher {
         if self.marks.is_there() {
             roots.insert(self.marks.0.clone(), false);
         }
+        let changes = self.changes_to(&roots, renewed);
+        self.watch(changes)?;
+        self.roots = roots;
+        #[cfg(target_os = "macos")]
+        {
+            let watched = self.roots.contains_key(&self.marks.0);
+            self.marks.1.store(watched, Ordering::Release);
+            self.marks.tell_again();
+        }
+        Ok(())
+    }
+
+    /// What makes the watched folders be `roots`. Those that stay are all that
+    /// is known as watched until it is done.
+    fn changes_to(&mut self, roots: &BTreeMap<PathBuf, bool>, renewed: bool) -> Vec<PathOp> {
         let gone =
             (self.roots.iter()).filter(|(root, recursive)| roots.get(*root) != Some(*recursive));
         let mut changes = gone
@@ -408,15 +429,7 @@ impl FileWatcher {
             true => PathOp::watch_recursive(root),
             false => PathOp::watch_non_recursive(root),
         }));
-        self.watch(changes)?;
-        self.roots = roots;
-        #[cfg(target_os = "macos")]
-        {
-            let watched = self.roots.contains_key(&self.marks.0);
-            self.marks.1.store(watched, Ordering::Release);
-            self.marks.tell_again();
-        }
-        Ok(())
+        changes
     }
 
     /// The next event. Windows ends a wait for one at a tick of its clock, of
@@ -523,6 +536,102 @@ mod tests {
             let error = notify::Error::new(kind);
             assert_eq!(is_gone(&error), gone, "{error:?}");
         }
+    }
+
+    #[test]
+    fn a_watch_that_fails_begins_again_only_where_a_folder_below_it_went() {
+        let root = crate::tests::support::temp_dir("watch-refused");
+        let gone = || notify::Error::new(ErrorKind::PathNotFound);
+        let full = || notify::Error::new(ErrorKind::MaxFilesWatch);
+        let told = |changes: &[PathOp]| {
+            let told = changes.iter().map(|change| {
+                let name = change.as_path().strip_prefix(&root).unwrap();
+                let watches = !matches!(change, PathOp::Unwatch(_));
+                (watches, name.to_str().unwrap().to_owned())
+            });
+            told.collect::<Vec<_>>()
+        };
+        // How often the first change is refused, by what, and how often all are asked for.
+        let refused = |first: PathOp, times: usize, error: &dyn Fn() -> notify::Error| {
+            let mut asked = Vec::new();
+            let next = PathOp::watch_recursive(root.join("next"));
+            let outcome = apply_all(vec![first, next], |mut changes| {
+                asked.push(told(&changes));
+                if asked.len() > times {
+                    return None;
+                }
+                let first = changes.remove(0);
+                Some((error(), Some(first), changes))
+            });
+            (outcome.map_err(|error| format!("{error:#}")), asked)
+        };
+        let here = |name: &str| (true, name.to_owned());
+        std::fs::create_dir(root.join("there")).unwrap();
+        let there = || PathOp::watch_recursive(root.join("there"));
+        let all = vec![here("there"), here("next")];
+        assert_eq!(refused(there(), 3, &gone), (Ok(()), vec![all.clone(); 4]));
+        let (outcome, asked) = refused(there(), usize::MAX, &gone);
+        assert_eq!(asked, vec![all.clone(); 101]);
+        let named = format!("Failed to watch {}", root.join("there").display());
+        assert!(outcome.unwrap_err().contains(&named));
+        let (outcome, asked) = refused(there(), 1, &full);
+        assert_eq!(asked, [all]);
+        assert!(outcome.unwrap_err().contains(&named));
+        let (outcome, asked) = refused(PathOp::watch_recursive(root.join("went")), 1, &gone);
+        assert_eq!(asked, [vec![here("went"), here("next")]]);
+        assert!(outcome.unwrap_err().contains("went"));
+        // What is no longer watched is no longer watched either way.
+        let (outcome, asked) = refused(PathOp::unwatch(root.join("went")), 1, &full);
+        assert_eq!(outcome, Ok(()));
+        let unwatched = (false, "went".to_owned());
+        assert_eq!(asked, [vec![unwatched, here("next")], vec![here("next")]]);
+    }
+
+    #[test]
+    fn only_what_changed_is_watched_anew_and_what_left_no_longer() {
+        let root = canonical_path(&crate::tests::support::temp_dir("watch-changes")).unwrap();
+        let folders = ["old", "new"].map(|name| root.join(name));
+        for folder in &folders {
+            std::fs::create_dir(folder).unwrap();
+        }
+        let mut watcher = FileWatcher::new(64).unwrap();
+        for folder in &folders {
+            let inputs = BTreeSet::from([folder.clone()]);
+            watcher.set_inputs(&BTreeSet::new(), &inputs).unwrap();
+        }
+        while (watcher.receiver())
+            .recv_timeout(Duration::from_millis(300))
+            .is_ok()
+        {}
+        // The one that left says nothing before the one that is watched does.
+        std::fs::write(folders[0].join("a.luau"), "").unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        std::fs::write(folders[1].join("b.luau"), "").unwrap();
+        let mut told = Vec::new();
+        while !told.contains(&folders[1].join("b.luau")) {
+            let event = watcher.receiver().recv_timeout(Duration::from_secs(10));
+            told.extend(event.unwrap().unwrap().paths);
+        }
+        assert!(!told.contains(&folders[0].join("a.luau")), "{told:?}");
+
+        let roots = watcher.roots.clone();
+        assert!(roots.contains_key(&folders[1]) && !roots.contains_key(&folders[0]));
+        assert!(watcher.changes_to(&roots, false).is_empty());
+        assert_eq!(watcher.changes_to(&roots, true).len(), roots.len());
+    }
+
+    /// The caller lists the folder after this, and what came since is told.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_comes_into_a_new_folder_is_told_once_it_is_covered() {
+        let root = crate::tests::support::temp_dir("watch-covered");
+        std::fs::create_dir(root.join("below")).unwrap();
+        let mut watcher = FileWatcher::new(64).unwrap();
+        watcher.cover(&root).unwrap();
+        let file = root.join("below/a.luau");
+        std::fs::write(&file, "").unwrap();
+        let told = watcher.receiver().recv_timeout(Duration::from_secs(10));
+        assert_eq!(told.unwrap().unwrap().paths, [file]);
     }
 
     /// A pull that just ended still removes the copy it staged.

@@ -1659,7 +1659,7 @@ fn keep_changed_order(state: &Path, change: impl FnOnce(&mut KeptOrder)) -> Resu
         return Ok(());
     }
     if kept.is_empty() {
-        return reach(order_file(state), |at| fs::remove_file(at));
+        return reach(order_file(state), crate::system::files::remove_file);
     }
     atomic_write_file(&order_file(state), &rmp_serde::to_vec(&kept)?)
 }

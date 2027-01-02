@@ -276,6 +276,31 @@ impl Tree {
         ProjectSnapshot { entries }
     }
 
+    /// The files with what was edited since they held `before`: a reference
+    /// into another service names its target there by the id, as commands do.
+    fn edited_since(&self, before: &Self) -> ProjectSnapshot {
+        let mut files = self.snapshot(None);
+        for (path, entry) in &mut files.entries {
+            if !crate::snapshot::export::is_store_path(path) {
+                continue;
+            }
+            let mut document = settings_document(Some(entry)).unwrap();
+            for row in &mut document.instances {
+                let value = |tree: &Self| Some(tree.nodes.get(&row.settings_id)?.value.clone());
+                if value(self) == value(before) {
+                    continue;
+                }
+                visit_reference_objects_mut(&mut row.properties, |reference| {
+                    if let Some(id) = reference.remove("debugId") {
+                        reference.insert("settingsId".into(), id);
+                    }
+                });
+            }
+            *entry = SnapshotEntry::file(encode_settings_bytecode(&document).unwrap());
+        }
+        files
+    }
+
     fn service_snapshot(
         &self,
         root: &str,
@@ -4648,7 +4673,7 @@ pub(super) fn drawn_start(rng: &mut Rng, files_move: bool, log: &mut Vec<String>
         numbered_apart,
         older: older.snapshot(None),
         pulled: pulled.snapshot(None),
-        files: files.snapshot(None),
+        files: files.edited_since(&pulled),
         studio: studio.tree.snapshot((!files_move).then_some(rng)),
         scope,
     }

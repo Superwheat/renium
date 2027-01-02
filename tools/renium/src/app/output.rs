@@ -1372,6 +1372,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_capture_within_another_leaves_the_outer_one_as_it_was() {
+        let (ended, value, text) = capture_output(CaptureMode::Text, || {
+            write_stdout(format_args!("before"));
+            let (_, inner, lines) = capture_output(CaptureMode::Structured, || {
+                assert!(!compact_text_output());
+                write_stdout(format_args!("a line of a structured capture is printed"));
+                print_json_output(&json!({ "inner": 0.1f32 }), false)
+            });
+            assert_eq!(
+                (inner, lines.as_str()),
+                (Some(json!({ "inner": 0.1f32 })), "")
+            );
+            assert!(compact_text_output());
+            write_stdout(format_args!("after"));
+            print_json_output(&json!({ "outer": 0.1f32 }), false)
+        });
+        ended.unwrap();
+        assert_eq!(value, Some(json!({ "outer": 0.1 })));
+        assert_eq!(text, "before\nafter\n");
+        assert!(!output_is_captured());
+    }
+
+    #[test]
     fn a_failed_chunk_is_told_what_its_error_leaves_out() {
         let failed = |context: &str| json!({ "context": context, "error": "a:1: attempt to index nil with 'Gold'" });
         let clones = "return require(workspace.Shop:Clone())";

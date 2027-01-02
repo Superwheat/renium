@@ -323,3 +323,247 @@ impl Rows {
         Some(row)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::support::{project_dir, settings_document, settings_instance};
+
+    const SERVICE: &str = "instances/ReplicatedStorage.renium";
+    const SCRIPTS: &str = "src/ReplicatedStorage";
+
+    /// A store with these instances below its root, each `Name Class` below the last
+    /// one with a space less before it.
+    fn store(lines: &[&str]) -> SettingsBytecode {
+        let mut rows = vec![settings_instance(
+            "root",
+            "ReplicatedStorage",
+            "Folder",
+            None,
+        )];
+        let mut above = vec![(0, "root".to_owned())];
+        for line in lines {
+            let text = line.trim_start();
+            above.truncate(line.len() - text.len() + 1);
+            let (row, id) = above.last().unwrap();
+            let (row, id) = (*row, format!("{id}/{text}"));
+            let (name, class) = text.split_once(' ').unwrap();
+            above.push((rows.len(), id.clone()));
+            rows.push(settings_instance(id, name, class, Some(row)));
+        }
+        settings_document(rows)
+    }
+
+    fn told(document: &SettingsBytecode) -> String {
+        let rows = Rows::of(document.clone());
+        let told = (1..document.instances.len()).map(|row| {
+            let class = &rows.document.instances[row].class_name;
+            format!("{} {class}", rows.names(row)[1..].join("/"))
+        });
+        told.collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// The files of the service, where a name that ends with a slash is an empty
+    /// folder, and stores.
+    fn snapshot(files: &[&str], stores: &[(&str, &[&str])]) -> ProjectSnapshot {
+        let files = files.iter().map(|file| {
+            let text = match file.contains(".meta.json") {
+                true => r#"{"className":"Configuration"}"#,
+                false => "return 1",
+            };
+            let entry = match file.ends_with('/') {
+                true => SnapshotEntry::Directory,
+                false => SnapshotEntry::file(text.as_bytes().to_vec()),
+            };
+            (Path::new(SCRIPTS).join(file.trim_end_matches('/')), entry)
+        });
+        let stores = stores.iter().map(|(path, lines)| {
+            let bytes = encode_settings_bytecode(&store(lines)).unwrap();
+            (PathBuf::from(path), SnapshotEntry::file(bytes))
+        });
+        ProjectSnapshot {
+            entries: files.chain(stores).collect(),
+        }
+    }
+
+    fn selected() -> crate::app::context::Selection {
+        let project = project_dir("gone-folders").join("renium.project.jsonc");
+        crate::app::context::select_automation_for_thread(None, project, None)
+    }
+
+    /// What no store told of goes from that of Studio, and a store that did not know it
+    /// gets it as what the last sync had.
+    #[test]
+    fn a_folder_that_the_files_lost_is_no_news_of_studio() {
+        type Lines = &'static [&'static str];
+        let _selected = selected();
+        let told_of = |files: [Lines; 2], stores: [Option<Lines>; 3]| {
+            let [last, own, studio] = stores.map(|lines| lines.map(|lines| (SERVICE, lines)));
+            let studio = snapshot(&[], studio.as_slice());
+            let [last, own] = [(files[0], last), (files[1], own)]
+                .map(|(files, store)| snapshot(files, store.as_slice()));
+            let found = stores_with_gone_folders(&last, &own, &studio).unwrap();
+            let found = found.iter().map(|store| {
+                assert_eq!(store.path, Path::new(SERVICE));
+                [Some(&store.before), store.files.as_ref()].map(|store| store.map(told))
+            });
+            found.collect::<Vec<_>>()
+        };
+        // Without a store, where Studio has this.
+        let cases: [(Lines, Lines, Lines, Lines); 12] = [
+            (
+                &["Keep/K.luau", "N/Deep/In.luau"],
+                &["Keep/K.luau"],
+                &["Keep Folder", "N Folder", " Deep Folder", "V Part"],
+                &["Keep Folder, V Part"],
+            ),
+            (
+                &["N/Deep/In.luau"],
+                &[],
+                &["N Folder", " Deep Folder", "  Own Part"],
+                &[],
+            ),
+            (
+                &["N/Deep/In.luau"],
+                &[],
+                &["N Folder", " Deep Folder", " Own Part"],
+                &["N Folder, N/Own Part"],
+            ),
+            (&["N/In.luau"], &[], &["N Model"], &[]),
+            (
+                &["N/Deep/In.luau"],
+                &[],
+                &["N Model", " Deep Folder"],
+                &["N Model"],
+            ),
+            // One of several of its name is the folder by its class.
+            (&["N/In.luau"], &[], &["N Part", "N Folder"], &["N Part"]),
+            (&["N/A.luau", "N/B.luau"], &["N/B.luau"], &["N Folder"], &[]),
+            (
+                &["N/init.meta.jsonc", "M/init.meta.json"],
+                &[],
+                &["N Configuration", "M Folder"],
+                &["M Folder"],
+            ),
+            (&["N/In.luau"], &[], &["N Folder"], &[""]),
+            // Nothing in it was a file of its own.
+            (&["N/Deep/"], &[], &["N Folder"], &[]),
+            (&["N/Deep.renium"], &[], &["N Folder"], &[]),
+            (
+                &["N/In.luau", "N/Deep/"],
+                &[],
+                &["N Folder", " Deep Folder"],
+                &[],
+            ),
+        ];
+        for (last, own, studio, left) in cases {
+            let found = told_of([last, own], [None, None, Some(studio)]);
+            let meant = left.iter().map(|left| {
+                let studio = told(&store(studio));
+                [Some(studio), Some((*left).to_owned())]
+            });
+            assert_eq!(found, meant.collect::<Vec<_>>(), "{last:?} {studio:?}");
+        }
+
+        let gone: [Lines; 2] = [&["N/Deep/In.luau"], &[]];
+        let studio: Lines = &["N Folder", " Deep Folder", "V Part"];
+        let (known, unknown): (Lines, Lines) = (&["N Folder", " Deep Folder"], &["V Part"]);
+        assert_eq!(
+            told_of(gone, [Some(unknown), Some(unknown), Some(studio)]),
+            [[Some("N Folder, N/Deep Folder, V Part".to_owned()), None]]
+        );
+        for [last, own] in [[known, unknown], [unknown, known]] {
+            let found = told_of(gone, [Some(last), Some(own), Some(studio)]);
+            assert!(found.is_empty(), "{last:?} {own:?}");
+        }
+        // The one it is in is no instance that the last sync had.
+        let half: [Lines; 2] = [&["A/K.luau", "A/N/In.luau"], &["A/K.luau"]];
+        let studio: Lines = &["A Folder", " N Folder"];
+        let found = told_of(half, [Some(&[]), Some(&[]), Some(studio)]);
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    /// What is gone by its files stays where Studio has something in it that neither
+    /// they nor the last sync made.
+    #[test]
+    fn what_holds_something_of_studios_own_outlasts_its_files() {
+        let _selected = selected();
+        let left = |held: &[&str], given: &[&str], studio: &[(&str, &[&str])], changed: &str| {
+            let (held, mut given) = (store(held), store(given));
+            let changed = HashSet::from([Path::new(SCRIPTS).join(changed)]);
+            let studio = snapshot(&[], studio);
+            keep_what_holds_more(&mut given, (&held, "ReplicatedStorage"), &studio, &changed)
+                .unwrap();
+            told(&given)
+        };
+        let now: &[&str] = &["Box Folder", " N Folder", "  In ModuleScript", "  Own Part"];
+        assert_eq!(
+            left(
+                &["Gone Folder", now[0], now[1], now[2]],
+                &now[..1],
+                &[(SERVICE, now)],
+                "Box/N/In.luau"
+            ),
+            "Box Folder, Box/N Folder"
+        );
+        let same = [(SERVICE, &now[..3])];
+        assert_eq!(
+            left(&now[..3], &now[..1], &same, "Box/N/In.luau"),
+            "Box Folder"
+        );
+        let deep: &[&str] = &["N Folder", " Deep Folder", "  Own Part"];
+        assert_eq!(
+            left(&deep[..2], &[], &[(SERVICE, deep)], "N/Deep/In.luau"),
+            "N Folder, N/Deep Folder"
+        );
+
+        // A script of Studio's whose file went as well is none of its own.
+        for (file, stays) in [
+            ("N/Own.luau", false),
+            ("N/own.server.luau", false),
+            ("N/Own/init.luau", false),
+            ("N/Own.meta.json", true),
+            ("N/Owner.luau", true),
+            ("N/Own/Deep.luau", true),
+            ("M/Own.luau", true),
+        ] {
+            let studio: &[&str] = &["N Folder", " Own ModuleScript"];
+            let left = left(&["N Folder"], &[], &[(SERVICE, studio)], file);
+            assert_eq!(left, if stays { "N Folder" } else { "" }, "{file}");
+        }
+
+        let part: &[&str] = &["N Folder", " Own Part"];
+        let stays = left(&["N Folder"], &[], &[(SERVICE, part)], "N/Own.luau");
+        assert_eq!(stays, "N Folder");
+
+        // Another instance of its name or beside it does not count.
+        for studio in [
+            ["N Model", " Own Part", "N Folder"],
+            ["M Folder", " Own Part", "N Folder"],
+        ] {
+            assert_eq!(
+                left(&["N Folder"], &[], &[(SERVICE, &studio)], "N/In.luau"),
+                ""
+            );
+        }
+
+        // A folder that the project maps has a store of its own.
+        let mapped = "instances/ReplicatedStorage/Shared.renium";
+        let below = "instances/ReplicatedStorage/Shared/A/B/C.renium";
+        let more: &[&str] = &["N Folder", " Own Part"];
+        for (above, then) in [
+            ("Shared", "Shared Folder, Shared/N Folder"),
+            ("Other", "Other Folder"),
+        ] {
+            let above = format!("{above} Folder");
+            let stores = [(SERVICE, &[&*above][..]), (mapped, more), (below, more)];
+            assert_eq!(
+                left(&[&above, " N Folder"], &[&above], &stores, "N/In.luau"),
+                then
+            );
+        }
+    }
+}

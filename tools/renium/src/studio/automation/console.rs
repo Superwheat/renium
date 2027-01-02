@@ -1215,6 +1215,39 @@ mod tests {
     }
 
     #[test]
+    fn a_followed_console_ends_with_what_its_first_look_meets_and_waits_later() {
+        use crate::studio::bridge::BUSY;
+        type Asked = (Vec<Value>, Vec<Value>);
+        static DAEMON: std::sync::Mutex<Asked> = std::sync::Mutex::new((Vec::new(), Vec::new()));
+        let follow = |answers: &[Value]| {
+            let answers = answers.iter().rev().cloned().collect();
+            *DAEMON.lock().unwrap() = (answers, Vec::new());
+            crate::daemon::TEST_DAEMON.set(Some(|_, parameters| {
+                let (answers, asked) = &mut *DAEMON.lock().unwrap();
+                asked.push(json!([parameters["sinceSeq"], parameters["clear"]]));
+                let none = json!({ "daemonRefuses": "It was asked once more" });
+                answers.pop().unwrap_or(none)
+            }));
+            let args = asked(&["-f", "--clear", "--interval-ms", "25"]);
+            let error = follow_console_via_daemon(&args).unwrap_err();
+            crate::daemon::TEST_DAEMON.set(None);
+            (format!("{error:#}"), DAEMON.lock().unwrap().1.clone())
+        };
+        let busy = json!({ "daemonRefuses": BUSY });
+        let (error, asked) = follow(std::slice::from_ref(&busy));
+        assert!(error.contains(BUSY), "{error}");
+        assert_eq!(asked, [json!([0, true])]);
+        let (error, _) = follow(&[Value::Null]);
+        assert!(error.contains("did not accept"), "{error}");
+        let first = json!({ "epoch": "a", "nextSeq": 9, "hasMore": true });
+        let gone = json!({ "daemonRefuses": "No player matched 3" });
+        let (error, asked) = follow(&[first, Value::Null, busy, gone]);
+        assert!(error.contains("No player matched 3"), "{error}");
+        let [first, later] = [json!([0, true]), json!([9, false])];
+        assert_eq!(asked, [first, later.clone(), later.clone(), later]);
+    }
+
+    #[test]
     fn similar_messages_become_one_line_that_names_what_differs() {
         let failed = |id: usize| json!({ "type": "MessageError", "message": format!("Failed to load sound rbxassetid://{id}: no permission") });
         let lines = |ids: &[usize]| {

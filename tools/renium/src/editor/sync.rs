@@ -9402,7 +9402,7 @@ impl Drop for EditorSettingsTransaction {
         for (destination, backup) in self.published.iter().rev() {
             let _ = match backup {
                 Some(backup) => publish_temp(backup, destination),
-                None => reach(destination, |at| fs::remove_file(at)),
+                None => reach(destination, crate::system::files::remove_file),
             };
         }
         for temporary in &self.temporary {

@@ -818,7 +818,7 @@ impl ExportProjectStage {
             match is_folder {
                 _ if is_own(path) || stays(path, *is_folder) => {}
                 true => remove_empty(&at)?,
-                false => reach(&at, |at| fs::remove_file(at))?,
+                false => reach(&at, crate::system::files::remove_file)?,
             }
         }
         Ok(())
@@ -3356,7 +3356,7 @@ fn bring_up_to_date(
             (None, Some(None)) => {}
             (None, _) => reach(&at, |at| fs::remove_dir(at))?,
             // One that is a file still is written over.
-            (Some(_), None | Some(None)) => reach(&at, |at| fs::remove_file(at))?,
+            (Some(_), None | Some(None)) => reach(&at, crate::system::files::remove_file)?,
             _ => {}
         }
     }
