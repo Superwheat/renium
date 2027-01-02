@@ -1736,7 +1736,7 @@ fn plan_composed_services(
     plan: &mut ReversePlan,
 ) -> Result<BTreeMap<PathBuf, Option<Vec<u8>>>> {
     let services = documents.keys().cloned().collect();
-    let made = Composed::of(loaded, &services, Some(stage.root()))?;
+    let made = Composed::of(loaded, &services, (Some(stage.root()), false))?;
     for document in documents.values_mut() {
         canonicalize_projection_references(document)?;
     }
@@ -3098,7 +3098,7 @@ fn projection_sources(
     let paths = merge_editor_source_files_into_document(&mut reconciled, service, &service_dir)?;
     let mut output = HashMap::new();
     for (settings_id, path) in paths {
-        let text = fs::read_to_string(&path)
+        let text = super::lent::read_script(&path)
             .with_context(|| format!("Failed to read projected source {}", path.display()))?;
         let extension = path
             .extension()
@@ -4049,5 +4049,29 @@ fn a_store_keeps_its_hour_where_the_project_file_gives_it() -> Result<()> {
         assert_eq!(kept.remove("FogEnd"), Some(json!(9)));
         assert_eq!(Value::Object(kept), held);
     }
+    Ok(())
+}
+
+/// What a pull is compared with takes the scripts where they are. With files of
+/// another time in place for a moment it keeps their text.
+#[test]
+fn a_comparison_copies_scripts_only_where_their_files_change() -> Result<()> {
+    let root = crate::tests::support::temp_dir("compared-scripts");
+    let project = json!({"name": "a", "tree": {"$className": "DataModel", "ReplicatedStorage": {"Shared": {"$path": "shared"}}}});
+    fs::write(root.join("default.project.json"), project.to_string())?;
+    fs::create_dir(root.join("shared"))?;
+    let services = BTreeSet::from(["ReplicatedStorage".to_string()]);
+    let loaded = load_project(Some(&root), None)?;
+    for (copies, now) in [(false, "return 2"), (true, "return 1")] {
+        fs::write(root.join("shared/Main.luau"), "return 1")?;
+        let made = Composed::of(&loaded, &services, (None, copies))?;
+        let staged = made.stage.root().join("ReplicatedStorage/Shared/Main.luau");
+        assert_eq!(staged.exists(), copies);
+        fs::write(root.join("shared/Main.luau"), "return 2")?;
+        let sources = made.services.sources("ReplicatedStorage")?;
+        let texts = sources.values().map(|source| &*source.text);
+        assert_eq!(texts.collect::<Vec<_>>(), [now]);
+    }
+    fs::remove_dir_all(root)?;
     Ok(())
 }

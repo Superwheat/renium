@@ -1383,8 +1383,11 @@ struct StageRecord {
     /// Whether its scripts are left at their sources (`lent`).
     #[serde(skip)]
     lends: bool,
+    /// Whether a folder that a file makes a script is one at once.
+    #[serde(skip)]
+    sends: bool,
     /// Whether it has folders that a file makes scripts, which a copy that
-    /// `lends` has as those.
+    /// `sends` has as those.
     #[serde(default)]
     leaves_folders: bool,
     /// Whether files of one name are an instance each (`rows_of_folder`).

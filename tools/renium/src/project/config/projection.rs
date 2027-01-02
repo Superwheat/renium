@@ -630,7 +630,7 @@ pub fn stage_project(loaded: &LoadedProject) -> Result<ProjectionStage> {
         return Ok(unstaged_project(loaded));
     }
     let copy = projection_copy(loaded)?;
-    let services = stage_services(loaded, &copy.0, staged_services(loaded)?)?;
+    let services = stage_services(loaded, &copy.0, staged_services(loaded)?, false)?;
     let whole = !has_some_services(&loaded.root);
     complete_outward_references(&services, (&copy.0, &copy.0), whole)?;
     Ok(ProjectionStage::of_copy(copy, services))
@@ -679,7 +679,7 @@ pub(crate) fn read_folder(
     let loaded = LoadedProject::new(path, project_root.to_path_buf(), project);
     let copy = projection_copy(&loaded)?;
     let of_service = vec![(service.to_string(), HashSet::new())];
-    stage_services_over(&loaded, &copy.0, of_service, true)?;
+    stage_services_over(&loaded, &copy.0, of_service, (true, true))?;
 
     let service_dir = copy.0.join(service);
     let mut document = SettingsBytecode::read_file(&service_settings_path(&service_dir))?;
@@ -1016,10 +1016,11 @@ pub(super) fn stage_services(
     loaded: &LoadedProject,
     stage: &Path,
     services: BTreeSet<String>,
+    lends: bool,
 ) -> Result<BTreeMap<String, Arc<StageRecord>>> {
     let services = services.into_iter();
     let services = services.map(|service| (service, HashSet::new())).collect();
-    stage_services_over(loaded, stage, services, false)
+    stage_services_over(loaded, stage, services, (lends, false))
 }
 
 /// `stage_services` where some of their scripts stand in the stage already.
@@ -1027,12 +1028,12 @@ fn stage_services_over(
     loaded: &LoadedProject,
     stage: &Path,
     services: Vec<(String, HashSet<PathBuf>)>,
-    lends: bool,
+    (lends, sends): (bool, bool),
 ) -> Result<BTreeMap<String, Arc<StageRecord>>> {
     cache_script_naming(stage, loaded);
     let root = SourceRoot::of(loaded)?;
     let staged = |(service, standing): (String, HashSet<PathBuf>)| {
-        let record = stage_service(loaded, stage, &root, (&service, standing, lends))
+        let record = stage_service(loaded, stage, &root, (&service, standing, lends, sends))
             .with_context(|| format!("Failed to stage {service}"))?;
         Ok((service, Arc::new(record)))
     };
@@ -1048,12 +1049,12 @@ fn stage_service(
     loaded: &LoadedProject,
     stage: &Path,
     root: &SourceRoot,
-    (service, standing, lends): (&str, HashSet<PathBuf>, bool),
+    (service, standing, lends, sends): (&str, HashSet<PathBuf>, bool, bool),
 ) -> Result<StageRecord> {
     let _span = crate::app::profile::span("service composed");
     let ((), mut record) = recording_stage(|| {
         note_stage(|record| {
-            (record.standing, record.lends) = (standing, lends);
+            (record.standing, record.lends, record.sends) = (standing, lends, sends);
             record.apart = loaded.shares_with_rojo();
         });
         let target = std::slice::from_ref(&service.to_string()).to_vec();
@@ -1723,7 +1724,8 @@ impl CachedProjection {
                 }
                 services.push((service, standing.unwrap_or_default()));
             }
-            let staged = stage_services_over(loaded, &self.copy.0, services, self.lends)?;
+            let staged =
+                stage_services_over(loaded, &self.copy.0, services, (self.lends, self.lends))?;
             next = (staged.values().flat_map(|record| &record.outward))
                 .filter(|named| !apart(named))
                 .filter(|named| validate_filesystem_instance_name(named, "service").is_ok())
@@ -6263,7 +6265,8 @@ fn stage_rows(
     });
     let held = document.instances.len();
     let apart = super::cached_script_naming(service_dir).apart;
-    let rows = merge_source_only_document(&mut document, &made, (apart, is_lending()));
+    let sends = note_stage(|record| record.sends) == Some(true);
+    let rows = merge_source_only_document(&mut document, &made, (apart, sends));
     note_adopted(&document.instances[held..]);
     keep_stage_document(settings_path, document)?;
     Ok((rows, made))
@@ -6272,11 +6275,11 @@ fn stage_rows(
 /// Gives `destination` rows for the files and folders of `generated` that it
 /// lacks. Says which row each has. Those of one name are an instance each where
 /// they are `apart`, and a folder that a file makes a script is one at once
-/// where the copy `lends`: a push has it change in Studio.
+/// where the copy `sends`: a push has it change in Studio.
 fn merge_source_only_document(
     destination: &mut SettingsBytecode,
     source_rows: &crate::rbx::model::SourceRows,
-    (apart, lends): (bool, bool),
+    (apart, sends): (bool, bool),
 ) -> Vec<usize> {
     let (generated, _) = source_rows;
     let made = settings_children_by_parent(generated);
@@ -6317,10 +6320,10 @@ fn merge_source_only_document(
                     }
                     let is_folder =
                         held.class_name == "Folder" && is_lua_source_class(&made.class_name);
-                    if is_folder && !lends {
+                    if is_folder && !sends {
                         note_stage(|record| record.leaves_folders = true);
                     }
-                    if is_other || is_folder && lends {
+                    if is_other || is_folder && sends {
                         held.class_name.clone_from(&made.class_name);
                         let own = (made.class_name.clone(), made.properties.clone());
                         adopt_directory_properties(held, own);
