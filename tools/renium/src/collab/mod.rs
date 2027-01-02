@@ -31,7 +31,7 @@ const STATE_VERSION: u32 = 1;
 const SYNC_WAIT: Duration = Duration::from_secs(20);
 const AWARENESS_RENEWAL: Duration = Duration::from_secs(15);
 const AWARENESS_STALE_MS: u64 = 45_000;
-const TUNNEL_WAIT: Duration = Duration::from_secs(45);
+const TUNNEL_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 45 });
 const TUNNEL_LOOK: Duration = Duration::from_secs(2);
 /// How long joining waits for the room to answer.
 const ANSWER_WAIT: Duration = Duration::from_secs(15);
@@ -816,6 +816,101 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_tunnel_that_ended_is_opened_again_with_another_invite() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let test = "collab::tests::a_tunnel_that_ended_is_opened_again_with_another_invite";
+        if !crate::tests::support::runs_in_its_own_process(test) {
+            return;
+        }
+        let home = crate::tests::support::program_dir("tunnel-again");
+        let (tools, loaded) = (home.join("tools-on-path"), home.join("loaded"));
+        fs::create_dir(&tools).unwrap();
+        fs::create_dir(&loaded).unwrap();
+        let path = format!("{}:/usr/bin:/bin", tools.display());
+        for name in ["HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "PATH"] {
+            let value = if name == "PATH" {
+                path.as_ref()
+            } else {
+                home.as_os_str()
+            };
+            // SAFETY: this test is alone in its process.
+            unsafe { std::env::set_var(name, value) };
+        }
+        // Nobody has cloudflared at first: it comes from its releases.
+        let get = format!(
+            "#!/bin/sh
+            for word; do
+                case $was in -o) to=$word;; esac; was=$word
+                case $word in https:*) from=$word;; esac
+            done
+            echo \"$from\" >> '{0}/asked'
+            case $from in
+                *.tgz) tar -czf \"$to\" -C '{0}/loaded' cloudflared;;
+                *) cp '{0}/loaded/cloudflared' \"$to\";;
+            esac",
+            home.display()
+        );
+        let script = format!(
+            "#!/bin/sh\ncd '{}'
+            [ -e cut ] && {{ echo 'ERR no network' >&2; exit 1; }}
+            echo \"https://t$$.trycloudflare.com Registered tunnel connection\" >&2
+            while [ ! -e cut ]; do sleep 0.05; done; echo 'ERR Tunnel not found' >&2; sleep 60",
+            home.display()
+        );
+        for (program, text) in [
+            (tools.join("curl"), get),
+            (loaded.join("cloudflared"), script),
+        ] {
+            fs::write(&program, text).unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let root = home.join("game");
+        fs::create_dir(&root).unwrap();
+        fs::write(
+            root.join("renium.project.jsonc"),
+            "{\"schemaVersion\": 1}\n",
+        )
+        .unwrap();
+
+        let manager = Manager::default();
+        let options = StartOptions {
+            tunnel: true,
+            ..local()
+        };
+        let started = manager.start(&root, options).unwrap();
+        let invite = |status: &Value| {
+            let invite = status["invite"].as_str()?.to_string();
+            let is_right =
+                invite.starts_with("wss://t") && invite.contains(".trycloudflare.com/?token=");
+            assert!(is_right, "{invite}");
+            Some(invite)
+        };
+        let first = invite(&started).unwrap();
+        let asked = fs::read_to_string(home.join("asked")).unwrap();
+        let releases = "https://github.com/cloudflare/cloudflared/releases/latest/download/";
+        assert!(
+            asked.starts_with(&format!("{releases}cloudflared-")),
+            "{asked}"
+        );
+        fs::write(home.join("cut"), "").unwrap();
+        soon("nobody can come in", || {
+            let status = manager.status(&root).unwrap();
+            let error = status["error"].as_str().unwrap_or_default();
+            error.contains("Renium keeps trying") && invite(&status).is_none()
+        });
+        fs::remove_file(home.join("cut")).unwrap();
+        soon("there is another way in", || {
+            let status = manager.status(&root).unwrap();
+            status["error"].is_null() && invite(&status).is_some_and(|invite| invite != first)
+        });
+        manager.stop(&root).unwrap();
+        let asked_again = fs::read_to_string(home.join("asked")).unwrap();
+        assert_eq!(asked, asked_again, "it was loaded more than once");
+    }
+
     /// Two people share a project, both their programs start again, and the
     /// host ends it.
     #[test]
@@ -890,6 +985,18 @@ mod tests {
         soon("each sees the other", || {
             people(&host) == ["host", "guest"] && people(&guest) == ["guest", "host"]
         });
+        let looks = |at: Value| {
+            let state = json!({ "file": at, "busy": null });
+            let root = &guest;
+            (manager.set_awareness(root, state.as_object().unwrap())).unwrap();
+        };
+        let seen = || manager.status(&host).unwrap()["participants"][1].clone();
+        looks(json!(SCRIPT));
+        soon("where the guest is", || seen()["file"] == SCRIPT);
+        assert!(seen()["color"].is_string() && seen().get("busy").is_none());
+        looks(Value::Null);
+        soon("the guest is nowhere", || seen().get("file").is_none());
+        assert_eq!(seen()["user"], "guest");
         write(&host, SCRIPT, &LINES.replace("one", "host one"));
         soon("the host's edit", || {
             has(&guest, SCRIPT, &LINES.replace("one", "host one"))
