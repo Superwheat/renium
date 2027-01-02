@@ -152,6 +152,12 @@ runtime.start({
 	end },
 })
 assert(connected and connected.allowedMethods and connected.handleMethod, "The start ends without a connection")
+-- What the queues and the answers that are kept know by name has someone who does it.
+for _, list in { "bridgeExclusiveMethods", "bridgeSessionOwnedMethods", "bridgeReplayProtectedMethods", "methodsAfterDrag" } do
+	for method in luau.load(`return {assert(source:match(`Config.{list} = (%b\{})`))}`)() do
+		assert(connected.allowedMethods[method], `{list} names {method}, which nothing handles`)
+	end
+end
 assert(
 	table.concat(steps, ", ") == "long run, pause, changes, pause, pause, connection",
 	"The start does not pause between its heavy steps: " .. table.concat(steps, ", ")

@@ -246,7 +246,7 @@ end
 local function loadModule(name, environment)
 	return luau.load(fs.readFile(`tools/plugin_ws_bridge/{name}.module.luau`), { environment = environment })()
 end
-local watchdog = loadModule("BridgeWatchdog", { os = { clock = function() return now end }, task = taskFor(nil) })
+local watchdog = loadModule("BridgeWatchdog", { os = { clock = function() return now end, time = function() return 0 end }, task = taskFor(nil) })
 
 -- Lune gives a chunk only what its environment holds itself.
 local function flat(environment)
@@ -301,6 +301,7 @@ local function run(role, code, timeoutSeconds, names, file, later)
 	}
 	local api = loadModule("BridgeRuntimeApi", environment).create({}, {
 		bridgeRole = role,
+		watchdog = watchdog.new(),
 		changedAt = function() end,
 		undoStep = function() end,
 		ownEdit = function() end,

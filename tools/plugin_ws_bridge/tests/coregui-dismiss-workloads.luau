@@ -102,6 +102,9 @@ Fake.__index = function(instance, key)
 end
 Fake.__newindex = function(instance, key, value)
 	local props = rawget(instance, "props")
+	if key == "Visible" and props.Kept then
+		error("The current thread cannot write 'Visible'")
+	end
 	if key == "Parent" then
 		if props.Destroyed then
 			error(`The Parent property of {props.Name} is locked`)
@@ -1958,6 +1961,71 @@ engine.published = true
 local closing = worded("PurchasePromptApp", { "", "OK" }, nil)
 result = send({ { type = "dismiss", x = 640, y = 300 } })
 assert(#closing == 0 and result.coreGui.hidden ~= nil, "dismiss presses no OK that may buy; it hides the prompt")
+-- A dismissal presses the button that declines, tells it, and hides only what
+-- no button closes.
+do
+	local function prompt(buttons)
+		reset()
+		local layer = new("ScreenGui", coreGui, { Name = "AskPrompt" })
+		local position, size = at(440, 200, 400, 220)
+		local frame = new("Frame", layer, { Name = "Alert", Active = true, AbsolutePosition = position, AbsoluteSize = size })
+		local made = {}
+		for index, button in buttons do
+			position, size = at(460 + (index - 1) * 90, 360, 80, 48)
+			made[index] = new(button.class or "TextButton", frame, { Name = `Button{index}`, ContentText = button.text, AbsolutePosition = position, AbsoluteSize = size })
+			for name, value in button.props or {} do made[index][name] = value end
+			if button.press then made[index].Activated:Connect(function() button.press(layer) end) end
+		end
+		return layer, made
+	end
+	local function dismissed()
+		local started = virtualClock
+		local answer = send({ { type = "dismiss", x = 640, y = 300 } })
+		assert(answer.ok, answer.error)
+		return answer.coreGui, virtualClock - started
+	end
+	local taken = {}
+	local function goes(name) return function(layer) table.insert(taken, name); layer:Destroy() end end
+	prompt({
+		{ text = "Cancel", class = "TextLabel" }, { text = "No", props = { Visible = false } }, { text = "Later", press = goes("first") }, { text = "Later", press = goes("second") },
+	})
+	local told = dismissed()
+	assert(#told.pressed == 1 and told.pressed[1].button == "CoreGui.AskPrompt.Alert.Button3" and told.pressed[1].label == "Later", "which button it pressed")
+	assert(table.concat(taken, " ") == "first" and told.hidden == nil and told.pressError == nil, "and that alone")
+
+	local layer = prompt({ { text = "No" } })
+	told = dismissed()
+	assert(told.pressed == nil and told.pressError == "CoreGui.AskPrompt.Alert.Button1: the prompt stayed open after the click", told.pressError)
+	assert(told.hidden[1] == "CoreGui.AskPrompt" and not layer.Enabled and layer.Parent == coreGui, "a prompt that stays open is hidden")
+	prompt({ { text = "No", props = { Interactable = false } } })
+	local _, took = dismissed()
+	assert(took < 1, `no answer is waited for when nothing was clicked: {took} s`)
+
+	layer = prompt({ { text = "No", press = function(gone) gone.Parent = nil end } })
+	told = dismissed()
+	assert(#told.pressed == 1 and layer.Parent == nil, "a prompt that took itself out stays out")
+
+	layer = prompt({ { text = "No", press = function() api.requestCancellation() end } })
+	assert(not pcall(send, { { type = "dismiss", x = 640, y = 300 } }) and layer.Enabled and layer.Parent == coreGui, "a request that ends meanwhile hides nothing")
+
+	reset()
+	local box = new("TextBox", new("ScreenGui", coreGui, { Name = "ExperienceChat" }), { Name = "ChatBox" })
+	engine.focusedTextBox = box
+	told = dismissed()
+	assert(told.focusReleased == "CoreGui.ExperienceChat.ChatBox" and engine.focusedTextBox == nil, "the chat gives the keyboard back")
+	assert(told.holdsKeyboard == false and told.menuOpen == nil, "and nothing of Roblox has it")
+
+	reset()
+	local shared = new("ScreenGui", coreGui, { Name = "RobloxGui" })
+	local position, size = at(440, 200, 400, 220)
+	local list = new("Frame", shared, { Name = "List", Active = true, AbsolutePosition = position, AbsoluteSize = size })
+	local bar = new("Frame", shared, { Name = "Bar", Active = true })
+	new("TextButton", list, { Name = "Open", ContentText = "Open", AbsolutePosition = position, AbsoluteSize = size })
+	message = failure({ { type = "press", label = "Open" } })
+	assert(string.find(message, "CoreGui.RobloxGui.List.Open shares its ScreenGui with other Roblox UI and cannot be pressed; dismiss hides it", 1, true), message)
+	told = dismissed()
+	assert(told.hidden[1] == "CoreGui.RobloxGui.List" and not list.Visible and bar.Visible and shared.Enabled, "only the one of them")
+end
 -- Where no click arrives although all there is hidden, it is shown again.
 do
 	reset()
@@ -1972,7 +2040,7 @@ do
 	end
 	message = failure({ { type = "button", x = 20, y = INSET.Y + 20, down = true } })
 	virtualInput.SendMousePosition = sends
-	assert(string.find(message, "The engine reserves this point", 1, true), message)
+	assert(string.find(message, "The engine keeps this point", 1, true), message)
 	assert(hides == 2 and bar.Visible and menu.Visible, "what was hidden for it")
 end
 for _, case in {
@@ -2336,6 +2404,73 @@ hotbar()
 result = daemon(clickPoint(530, 660), true)
 assert(not result.ok and #chosen == 0 and delivered() == "" and send({ { type = "wait", ms = 0 } }).heldButtons == nil, "a slot that cannot be clicked is no click on the game")
 
+-- Roblox UI over a point: the overlays go first, then what stands there, one by
+-- one, and all of it is back after the batch.
+do
+	local function stands(name, x, y, width, height)
+		local position, size = at(x, y - INSET.Y, width, height)
+		return new("Frame", new("ScreenGui", coreGui, { Name = name }), { Name = "Bar", Active = true, AbsolutePosition = position, AbsoluteSize = size })
+	end
+	hotbar()
+	local stays = stands("TopBarApp", 860, 280, 80, 40)
+	local read, set, wrong = starterGui.GetCoreGuiEnabled, starterGui.SetCoreGuiEnabled, nil
+	starterGui.GetCoreGuiEnabled = function(self, kind)
+		if kind.Name == "Captures" then error("not for this one") end
+		return read(self, kind)
+	end
+	starterGui.SetCoreGuiEnabled = function(self, kind, enabled)
+		if type(enabled) ~= "boolean" then wrong = `{kind.Name} {enabled}` end
+		return set(self, kind, enabled)
+	end
+	result = daemon(chain(clickPoint(100, 100), clickPoint(900, 300, true)))
+	starterGui.GetCoreGuiEnabled, starterGui.SetCoreGuiEnabled = read, set
+	assert(result.ok and delivered() == `{GAME_CLICK},{GAME_CLICK}`, result.error or delivered())
+	assert(engine.overlays.Backpack.Visible and engine.overlays.Chat.Visible and stays.Visible, "all of it is back after two such points")
+	assert(wrong == nil, `what could not be read is set: {wrong}`)
+	local through = result.throughSystemUi[1]
+	assert(through.hid == "CoreGui.TopBarApp.Bar" and through.x == 900 and through.y == 300, "and the answer says what was in the way")
+
+	hotbar()
+	result = daemon(chain(clickPoint(100, 100), { press("W") }, clickPoint(100, 100)))
+	assert(result.ok and result.throughSystemUi == nil, "a key brings the overlays back, and the next point under them still works")
+
+	reset()
+	local top = stands("TopBarApp", 0, 10, 60, 40)
+	stands("Below", 0, 68, 60, 40)
+	result = daemon(clickPoint(30, 30))
+	assert(result.ok and result.throughSystemUi[1].hid == "CoreGui.TopBarApp.Bar" and top.Visible, result.error or "what stands at a point in the top bar, not what stands below it")
+
+	-- One that cannot be hidden is passed over, one that goes by itself meanwhile
+	-- is not brought back, and a click waits for the frame after each.
+	reset()
+	stands("Last", 880, 280, 40, 40)
+	local leaves = stands("Leaves", 880, 280, 40, 40)
+	local first = stands("First", 880, 280, 40, 40)
+	local held = stands("Held", 880, 280, 40, 40)
+	held.Active = false
+	rawget(held, "props").Kept = true
+	for index, name in { "Held", "First", "Leaves", "Last" } do
+		coreGui:FindFirstChild(name).DisplayOrder = 10 - index
+	end
+	local wait, sends = virtualTask.wait, virtualInput.SendMousePosition
+	local lastRefused, firstAfter
+	virtualTask.wait = function(seconds)
+		if not first.Visible then leaves.Visible = false end
+		return wait(seconds)
+	end
+	virtualInput.SendMousePosition = function(self, position)
+		if first.Visible then lastRefused = virtualClock else firstAfter = firstAfter or virtualClock end
+		return sends(self, position)
+	end
+	result = daemon({ { type = "move", x = 900, y = 300 } })
+	virtualTask.wait, virtualInput.SendMousePosition = wait, sends
+	assert(result.ok and result.throughSystemUi[1].hid == "CoreGui.Last.Bar", result.error or "the one whose going let it through is named")
+	assert(firstAfter > lastRefused, "the engine sees it gone a frame later")
+	assert(first.Visible and not leaves.Visible, "what went by itself stays away")
+end
+
+local workspace = services.Workspace
+local camera, userInput = workspace.CurrentCamera, services.UserInputService
 local workspace = services.Workspace
 local camera, userInput = workspace.CurrentCamera, services.UserInputService
 local scene
@@ -3364,6 +3499,63 @@ do
 		assert(result.verifiedClicks == 1, result.error)
 		assert(string.gsub(delivered(), "move,", "") == presses, delivered())
 	end
+end
+
+-- A walk and a look are actions of a batch like any other.
+do
+	guiStage()
+	local walk, ground = api.walk, api.ground
+	local answer
+	api.walk = function(way, hand)
+		assert(way == "north")
+		hand.key(true, Enum.KeyCode.W)
+		return answer
+	end
+	local function go(step) return { { type = "go", walk = "north", step = step } } end
+	answer = { ok = true, arrived = true }
+	result = send(go(2))
+	assert(result.walks[1] == answer and answer.step == 2 and table.concat(result.heldKeys, ",") == "W", "a key that the walk holds is known")
+	assert(api.walkCharacter("north") == answer, "a walk by itself answers as the walk does")
+	answer = { ok = false, error = "No part" }
+	rawget(workspace, "props").StreamingEnabled = true
+	result = send(go(2))
+	assert(result.error == "No part" and result.absent == nil and result.failedStep == 2 and engine.keysDown.W == nil, "a walk that fails lets go of it")
+	answer.absent = true
+	result = send(go(2))
+	assert(result.absent and result.error == "No part; if only the server has it, `rbx go` finds it", result.error)
+	assert(api.walkCharacter("north").error == "No part", "the daemon itself asks the server")
+	rawget(workspace, "props").StreamingEnabled = false
+	assert(send(go(2)).error == "No part", "where all is loaded the server has no more")
+	api.walk = walk
+
+	local create, firstPerson, within = Gaze.create, Gaze.isFirstPerson, Fake.IsDescendantOf
+	local crate = part("Crate", workspace, 640, 360, 100, 60)
+	local meanwhile
+	Gaze.create = function()
+		return { follow = function() end, stop = function() end, isHeld = function() return false end, settle = function() if meanwhile then meanwhile() end end }
+	end
+	Gaze.isFirstPerson = function() return false end
+	Fake.IsDescendantOf = function(instance, ancestor) return within(instance, if ancestor == runtimeGame then workspace else ancestor) end
+	api.ground = function() error("the height is given") end
+	assert(send({ { type = "look", at = { 640, 360, 100 } } }).looks[1].view == "on Workspace.Crate", "a point with its height")
+	local height
+	api.ground = function(x, y) return if x == 640 then Vector3.new(x, y, height) else nil end
+	height = 100
+	assert(send({ { type = "look", at = { 640, 360 } } }).looks[1].view == "on Workspace.Crate", "a point on the ground")
+	result = send({ { type = "look", at = { 9, 8 }, step = 4 } })
+	assert(not result.ok and result.error == "There is no ground at 9,8" and result.failedStep == 4, result.error)
+	result = send({ { type = "look", path = "Workspace.Crate" } })
+	assert(result.looks[1].view == "on Workspace.Crate", result.looks[1].view)
+	meanwhile = function() crate:Destroy() end
+	result = send({ { type = "look", path = "Workspace.Crate" } })
+	assert(result.ok and result.looks[1].view == nil, `one that was destroyed meanwhile: {result.error or result.looks[1].view}`)
+	Gaze.create, Gaze.isFirstPerson, Fake.IsDescendantOf, api.ground = create, firstPerson, within, ground
+
+	guiStage()
+	element("TextButton", new("ScreenGui", playerGui, { Name = "Shop" }), "Buy", 500, 192, 100, 50)
+	rawget(playerGui, "props").GetGuiObjectsAtPosition = function() return {} end
+	message = failure({ clickPath("Shop.Buy") })
+	assert(message == "GUI element Shop.Buy is not drawn yet: its window shows nothing of it at 550,275", message)
 end
 
 print("Renium CoreGui purchase-prompt guard, Roblox key, hotbar, world, GUI click and touch tests passed")

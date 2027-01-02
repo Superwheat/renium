@@ -72,7 +72,9 @@ local Connection = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeConnectio
 })()
 
 local function noop() end
-local config = { bridgeConnectSession = 0, bridgeConnectRequested = false }
+local tracker = { signalled = 0 }
+function tracker.signalChange() tracker.signalled += 1 end
+local config = { bridgeConnectSession = 0, bridgeConnectRequested = false, studioChanges = tracker }
 local sockets = {}
 local failSend = false
 local failMethod = false
@@ -192,6 +194,7 @@ for _, failure in { "success-send", "error-send", "error-event", "closed-event" 
 		socket.MessageReceived:Fire('{"id":1,"method":"test","params":{}}')
 	end
 	assert(not config.hasOpenChannel(), `{failure} must clear the dead channel`)
+	assert(config.bridgeConnectionStatus == "Connecting...", config.bridgeConnectionStatus)
 	assert(not config.programConnected("one"), "a Renium without a connection is gone")
 	assert(not config.bridgeChannels[1].ready, "reconnect must not retain the previous registration")
 	local reconnect = assert(reconnectTimer(), `{failure} must schedule one reconnect`)
@@ -501,6 +504,8 @@ assert(config.hasOpenChannel())
 table.clear(timers)
 context.plugin.Unloading:Fire()
 assert(not config.hasOpenChannel() and #timers == 0 and sockets[#sockets].closes == 1, "the plugin is gone")
+config.connectAll()
+assert(not config.bridgeConnectRequested, "and connects no more")
 
 local Status = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeStatus.module.luau"), {
 	environment = { DateTime = { fromUnixTimestamp = function()
@@ -555,8 +560,8 @@ do
 	assert(config.setBridgeSetting("noSuchSetting", 1) == nil)
 	assert(config.setBridgeSetting("changesThreshold", "7") == 7)
 	assert(config.setBridgeSetting("autoReconnect", false) == false)
-	assert(config.hasNewsForEditor(), "an editor that waits is told at once")
-	local later = { bridgeConnectSession = 0, bridgeConnectRequested = false }
+	assert(config.hasNewsForEditor() and tracker.signalled == 2, "an editor that waits is told at once")
+	local later = { bridgeConnectSession = 0, bridgeConnectRequested = false, studioChanges = tracker }
 	context.config = later
 	context.ui.mount = noop
 	Connection.create(context)
@@ -582,12 +587,38 @@ do
 	assert(#sockets == before + 1 and context.config.bridgeConnectRequested)
 	assert(context.config.bridgeConnectionStatus == "Connecting...")
 end
+-- A setting works at once and is told to the next editor under a number above
+-- all that were told before.
+do
+	local applied, stored = 0, 0
+	context.onRuntimeSettingsChanged = function() applied += 1 end
+	local setSetting = context.plugin.SetSetting
+	context.plugin.SetSetting = function(self, key, value)
+		stored += if key == "testpendingRuntimeSettingChanges" then 1 else 0
+		setSetting(self, key, value)
+	end
+	pluginSettings.testpendingRuntimeSettingChanges = { changes = { changesThreshold = { seq = 8, value = 9 }, gone = { seq = 12, value = true } } }
+	settings.autoConnect = false
+	local own = { bridgeConnectSession = 0, bridgeConnectRequested = false, studioChanges = tracker }
+	context.config = own
+	Connection.create(context)
+	local changes, newest, count = own.getPendingBridgeSettingChanges()
+	assert(count == 1 and newest == 8 and changes.changesThreshold == 9, "what a later Renium has no more is left out")
+	own.ackPendingBridgeSettingChanges(7)
+	assert(stored == 0, "an old answer stores nothing")
+	applied = 0
+	own.setBridgeSetting("autoReconnect", true)
+	assert(applied == 1, "it works at once")
+	changes, newest = own.getPendingBridgeSettingChanges()
+	assert(newest == 9 and changes.autoReconnect == true, `number {newest}`)
+	context.plugin.SetSetting = setSetting
+end
 
 -- A switch that turns connecting by itself on connects at once, once, and no
 -- other setting does.
 do
 	settings.autoConnect, settings.autoReconnect = false, true
-	local studio = { bridgeConnectSession = 0, bridgeConnectRequested = false }
+	local studio = { bridgeConnectSession = 0, bridgeConnectRequested = false, studioChanges = tracker }
 	context.config = studio
 	Connection.create(context)
 	local before = #sockets
@@ -607,7 +638,7 @@ end
 do
 	local loadPorts = context.settingsModule.loadPorts
 	context.settingsModule.loadPorts = function() return { 8781, 8782, 8783 } end
-	local studio = { bridgeConnectSession = 0, bridgeConnectRequested = false }
+	local studio = { bridgeConnectSession = 0, bridgeConnectRequested = false, studioChanges = tracker }
 	context.config = studio
 	Connection.create(context)
 	local channels, before = studio.bridgeChannels, #sockets
@@ -617,10 +648,13 @@ do
 	assert(#sockets == before + 3 and channels[2].client and channels[3].client, "the others follow it")
 	channels[3].client.Closed:Fire()
 	assert(channels[3].client == nil)
+	local again = table.clone(timers)
 	table.clear(timers)
 	channels[2].client.Opened:Fire()
 	assert(#sockets == before + 3 and channels[3].client == nil, "only the first line brings the others")
 	channels[1].client.Closed:Fire()
+	for _, timer in again do if timer.seconds < 30 then timer.callback() end end
+	assert(channels[3].client == nil, "a line that waited opens before the first is back")
 	table.clear(timers)
 	channels[2].client.Closed:Fire()
 	for _, timer in timers do assert(timer.seconds >= 30, "the second line tries again without the first") end

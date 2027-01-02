@@ -99,17 +99,16 @@ function BridgeGaze.turn(camera, look: Vector3)
 	RunService.RenderStepped:Wait()
 end
 
+function BridgeGaze.isFirstPerson(camera): boolean
+	return (camera.Focus.Position - camera.CFrame.Position).Magnitude < 1.5
+end
+
 -- Where the view turns around: the head of who is watched from behind, or the
 -- eye itself.
 function BridgeGaze.pivot(camera): Vector3
 	local eye, focus = camera.CFrame.Position, camera.Focus.Position
-	local behind = camera.CameraType ~= Enum.CameraType.Scriptable and (focus - eye).Magnitude > 1.5
+	local behind = camera.CameraType ~= Enum.CameraType.Scriptable and not BridgeGaze.isFirstPerson(camera)
 	return if behind and (focus - eye).Unit:Dot(camera.CFrame.LookVector) > 0.9 then focus else eye
-end
-
-function BridgeGaze.isFirstPerson(camera): boolean
-	local eye, focus = camera.CFrame.Position, camera.Focus.Position
-	return (focus - eye).Magnitude < 1.5
 end
 
 -- Where one looks to see all of a thing: somebody in the face.

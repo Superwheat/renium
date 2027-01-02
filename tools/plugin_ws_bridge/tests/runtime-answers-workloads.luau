@@ -111,6 +111,7 @@ do
 		Config = config,
 		sessionLock = { isLockInstance = function(one) return one.Name == "Lock" end, holdsLock = function(service) return service.Name == "ServerStorage" end },
 	} })()
+	equal(config.includeExportInstance, included, "who else asks for it")
 	local players, storage, shared = thing("Players", "Players"), thing("ServerStorage", "ServerStorage"), thing("ReplicatedStorage", "ReplicatedStorage")
 	local somebody, setting = thing("Player", "Somebody", players), thing("Folder", "Setting", players)
 	local theirs = thing("Folder", "Backpack", somebody)
@@ -125,10 +126,21 @@ do
 	assert(not takes("Players", somebody) and not takes("Players", theirs) and takes("Players", setting), "what stands below Players")
 	assert(not takes("ServerStorage", lock) and takes("ServerStorage", kit), "what stands below ServerStorage")
 	assert(not takes("ReplicatedStorage", thing("Status", "Status", shared)) and takes("ReplicatedStorage", thing("Folder", "Status", shared)), "what Studio never saves")
+	local statue = thing("Player", "Statue", shared)
+	assert(takes("ReplicatedStorage", statue) and #excluded("ReplicatedStorage", shared) == 0, "a player that is none of those who play")
 	equal(config.exportInclusionUnder("Players", players), nil, "players are looked at one by one")
 	equal(config.exportInclusionUnder("ServerStorage", storage), nil, "a service with the lock too")
 	local all = config.exportInclusionUnder("ReplicatedStorage", shared)
 	assert(all(kit, "Folder") and not all(kit, "Status"), "elsewhere the class tells it")
+end
+
+-- Which of Studio's three programs this is.
+for role, runs in { edit = { true, false }, ["play-client"] = { false, true }, ["play-server"] = { false, false } } do
+	local config = {}
+	luau.load(slice("\tfunction Config.isPlayModeActiveForBridge()", "\tConfig.editorReviewUploads = {}"), { environment = {
+		Config = config, RunService = { IsEdit = function() return runs[1] end, IsClient = function() return runs[2] end },
+	} })()
+	equal(`{config.bridgeRole} {config.startedInPlayMode}`, `{role} {role ~= "edit"}`, "where it runs")
 end
 
 -- The state a program asks for: with Live Sync's claim on a shared place, and

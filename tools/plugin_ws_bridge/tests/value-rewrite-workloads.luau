@@ -56,7 +56,7 @@ local propertyEqual = luau.load(source:sub(first, last - 1) .. "\nreturn propert
 	environment = {
 		BridgeValueEquality = equality,
 		RbxDomModule = { findCanonicalPropertyDescriptor = function(_, name)
-			return { dataType = if name == "SoundId" then "ContentId" elseif name == "TextureContent" then "Content" else "String" }
+			return { dataType = if name == "SoundId" then "ContentId" elseif name == "TextureContent" then "Content" elseif name == "Transparency" then "Float32" else "String" }
 		end },
 	},
 })()
@@ -68,6 +68,8 @@ for _, name in { "SoundId", "TextureContent" } do
 	assert(not propertyEqual(instance("Sound"), name, canonical, "rbxassetid://124"), name)
 end
 assert(not propertyEqual(instance("StringValue"), "Value", canonical, "http://www.roblox.com/asset/?id=123"))
+assert(propertyEqual(instance("Part"), "Transparency", string.unpack("f", string.pack("f", 0.3)), 0.3), "what Studio keeps of a number in 32 bits")
+assert(not propertyEqual(instance("NumberValue"), "Value", 2.00000001, 2), "a number in 64 bits is kept whole")
 assert(propertyEqual(instance("Lighting"), "TimeOfDay", "13:24:40", "-10:35:20"))
 assert(propertyEqual(instance("Lighting"), "TimeOfDay", "01:00:00", "25:00"))
 assert(not propertyEqual(instance("Lighting"), "TimeOfDay", "13:24:40", "13:24:41"))

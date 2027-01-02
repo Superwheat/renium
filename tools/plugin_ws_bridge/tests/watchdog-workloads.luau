@@ -84,6 +84,26 @@ do
 	assert(checks == 5 + 3 + 1, `expected 9 loop checks, got {checks}`)
 end
 
+-- What only looks like a loop gets no check, whatever it stands in, and the code after it is read on as code.
+for source, loops in {
+	["for i = 1, 2 do end --[[ never closed do"] = 1,
+	["local s = [==[ never closed do"] = 0,
+	['while a ~= b.."x" do a = b.."x" end'] = 1,
+	["local s = `a\\` do do ` repeat until true"] = 1,
+	["local s = `x` for i = 1, 2 do end"] = 1,
+	["local s = `a {`b do`} do` repeat until true"] = 1,
+	["local s = `{({ ['do'] = 1 })[`do`]} do` repeat until true"] = 1,
+	["local s = `{1} \\{ {`do`} do` repeat until true"] = 1,
+} do
+	local instrumented, _, count = Watchdog.instrumentLuau(source, "__wd")
+	assert(count == loops, `{count} loops in {source}: {instrumented}`)
+end
+do
+	local marked = "\239\187\191for i = 1, 2 do end"
+	local instrumented = Watchdog.instrumentLuau(marked, "__wd")
+	assert(string.sub(instrumented, 1, 9) == "\239\187\191local ", "the mark of UTF-8 stays in front")
+end
+
 -- 3. Identifier collision avoidance.
 do
 	local src = "local __rwd_g = 10\nfor i = 1, 2 do __rwd_g += i end\nreturn __rwd_g"
@@ -250,6 +270,48 @@ do
 	assert(kind == "non_yieldable_stall", `expected non_yieldable_stall, got {tostring(kind)}`)
 end
 
+-- Each way a run ends names itself, where it was, and comes at once.
+do
+	local now, owned, yields = 0, true, true
+	local function guarded(after: number, pause: number?)
+		now, owned, yields = 0, true, true
+		local guard = Watchdog.createExecutionGuard({
+			timeoutSeconds = 10,
+			clock = function() return now end,
+			wait = function() now += pause or 0.01 end,
+			isYieldable = function() return yields end,
+			checkOwnership = function() return owned, "another window took over" end,
+		})
+		now = after
+		return guard, function()
+			local ok, problem = pcall(function() guard.check() end)
+			local kind, text = guard.classifyError(problem)
+			return if ok then "goes on" else `{kind}: {text}`, guard.finish()
+		end
+	end
+	local guard, check = guarded(9.99)
+	guard.noteYieldEnd()
+	now = 10.01
+	local told, summary = check()
+	assert(string.find(told, "timeout: Luau execution timed out after 10.0s", 1, true), `over the limit right after a yield: {told}`)
+	assert(summary.abortedKind == "timeout" and #summary.locations == 1 and string.find(summary.locations[1], "watchdog%-workloads.*:%d+$"), summary.locations[1])
+	_, check = guarded(9.5, 20)
+	told = check()
+	assert(string.find(told, "timeout: ", 1, true), `over the limit after the frame it let through: {told}`)
+	_, check = guarded(1)
+	owned = false
+	told, summary = check()
+	assert(told == "ownership: another window took over" and summary.abortedKind == "ownership", told)
+	_, check = guarded(3)
+	yields = false
+	told, summary = check()
+	assert(string.find(told, "non_yieldable_stall: Luau execution stalled for 3.00s", 1, true), told)
+	assert(summary.abortedKind == "non_yieldable_stall" and #summary.locations == 1, "a stall names where it was")
+	_, check = guarded(2.9)
+	yields = false
+	assert(check() == "goes on", "a short hold that cannot yield")
+end
+
 -- 7. Explicit yields keep max slice low with zero auto-yields and zero warnings.
 do
 	local now = 0
@@ -289,10 +351,6 @@ do
 		nowUnix = function()
 			return 1700000000
 		end,
-		slowSliceWarnSeconds = 0.5,
-		heartbeatStallSeconds = 1.0,
-		circuitErrorLimit = 3,
-		circuitCooldownSeconds = 10,
 		onIncident = function(inc)
 			table.insert(emitted, inc)
 		end,
@@ -301,15 +359,22 @@ do
 	wd.recordIncident({ kind = "auto_yield", source = "executeLuau" })
 	assert(emitted[1].kind == "auto_yield")
 
-	local runs = 0
+	local runs, fails = 0, true
 	local flaky = wd.wrapCallback("TestCallback", function()
 		runs += 1
-		error("boom")
-	end, { circuitBreaker = true })
-	for _ = 1, 5 do
+		if fails then error("boom") end
+	end)
+	for _ = 1, 4 do
 		flaky()
 	end
-	assert(runs == 3, `circuit breaker must stop invoking after 3 errors, ran {runs}`)
+	assert(emitted[2].kind == "callback_error" and string.find(emitted[2].error, "boom$"), `what failed: {emitted[2].error}`)
+	fails = false
+	flaky()
+	runs, fails = 0, true
+	for _ = 1, 8 do
+		flaky()
+	end
+	assert(runs == 5, `a callback rests after 5 errors in a row, ran {runs}`)
 	local sawCircuit = false
 	for _, inc in ipairs(emitted) do
 		if inc.kind == "circuit_open" and inc.source == "TestCallback" then
@@ -318,9 +383,9 @@ do
 	end
 	assert(sawCircuit, "expected a circuit breaker incident")
 
-	now += 11
+	now += 16
 	flaky()
-	assert(runs == 4, "circuit breaker must recover after cooldown")
+	assert(runs == 6, "circuit breaker must recover after cooldown")
 
 	-- Slow slice callback
 	local slow = wd.wrapCallback("SlowHandler", function()
@@ -408,6 +473,7 @@ do
 		end,
 		cancel = coroutine.close,
 	}
+	local incidents, environments = {}, {}
 	local function load(file: string, extra: { [string]: any }?): any
 		local environment: { [string]: any } = { os = virtualOs, task = virtualTask }
 		for key, value in extra or {} do
@@ -450,13 +516,20 @@ do
 		DescendantAdded = signal,
 		DescendantRemoving = signal,
 	}
+	local watchdog = load("BridgeWatchdog")
 	local api = load("BridgeRuntimeApi", {
 		game = game,
-		loadstring = function(source, name) return luau.load(source, { debugName = name }) end,
+		getfenv = function() return { wait = sleep } end,
+		setfenv = function(chunk, environment) environments[chunk] = environment end,
+		loadstring = function(source, name)
+			local chunk
+			chunk = function() return luau.load(source, { debugName = name, environment = environments[chunk] })() end
+			return chunk
+		end,
 		script = {
 			Parent = {
 				BridgeValueCodec = codec,
-				BridgeWatchdog = load("BridgeWatchdog"),
+				BridgeWatchdog = watchdog,
 				BridgeParallel = load("BridgeParallel", {
 					game = game,
 					settings = function() return { Studio = { ScriptTimeoutLength = 7 } } end,
@@ -490,6 +563,7 @@ do
 		end,
 	}, {
 		runtimeId = "watchdog-test",
+		watchdog = watchdog.new({ onIncident = function(incident) table.insert(incidents, incident) end }),
 		changedAt = function() end,
 		undoStep = function() return if step == "rbx (read)" then nil else step and string.gsub(step, " %(read%)$", "") end,
 		isSavedChange = function(item) return item ~= "window" end,
@@ -526,6 +600,25 @@ do
 	} do
 		local warning = warningOf(code)
 		assert(warning and string.find(warning, expected, 1, true), `{code}: {warning}`)
+	end
+	for code, expected in {
+		["for i = 1, 6 do hold(0.25) end"] = "auto_yield auto_yield",
+		["hold(2)"] = "slow_slice",
+		["for i = 1, 2 do hold(0.25) end wait(1)"] = "auto_yield auto_yield",
+		["wait(1) wait(1)"] = "",
+		["while true do hold(0.3) end"] = "auto_yield sandbox_abort",
+		["fetch(99)"] = "sandbox_abort",
+	} do
+		table.clear(incidents)
+		local run = api.executeLuau({ code = `local fetch, hold = plugin.fetch, plugin.hold {code}`, timeoutSeconds = 5 })
+		local kinds = {}
+		for _, incident in incidents do
+			table.insert(kinds, incident.kind)
+		end
+		assert(table.concat(kinds, " ") == expected, `{code}: {table.concat(kinds, " ")}`)
+		local isOver = string.find(expected, "abort", 1, true) ~= nil
+		assert((run.timedOut == true) == isOver and run.ok ~= isOver, `{code}: {run.error}`)
+		assert(not isOver or string.find(run.error, "^Luau execution timed out after 5.0s"), run.error)
 	end
 	-- Each run is an undo step; one that only reads keeps what the user can redo.
 	-- What Studio changed before it is named after the step below.

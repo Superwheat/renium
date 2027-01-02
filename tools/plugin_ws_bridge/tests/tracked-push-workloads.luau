@@ -132,6 +132,7 @@ do
 	made.main.Name = "Theirs"
 	equal(made.tracker.describeJournalChange("ReplicatedStorage"), "ReplicatedStorage.Wall (Transparency, attribute Team; live)", "how an edit is named")
 	equal(made.tracker.describeJournalChange("ServerStorage"), "no retained event", "a service nobody touched")
+	equal(made.tracker.getState({}).referencePathsMayChange, true, "a name that references go by")
 	local ok, err = pcall(made.api.commitTransaction, { transactionId = "t" })
 	assert(not ok and tostring(err):find("Studio changed ReplicatedStorage while", 1, true), `the push goes on: {err}`)
 	assert(tostring(err):find("ReplicatedStorage.Wall (property Transparency, attribute Team)", 1, true), err)
@@ -150,6 +151,7 @@ do
 	made.part.Transparency = 0.25
 	local lines, state = told(made)
 	equal(lines, "ReplicatedStorage.Speed Value, ReplicatedStorage.Wall Transparency", "two edits")
+	equal(state.referencePathsMayChange, false, "what refers to something still finds it")
 	made.part:SetAttribute("Team", "blue")
 	local changes = { row("ReplicatedStorage/Speed", "IntValue", { properties = { Value = 5 } }) }
 	made.begin({ services = { "ReplicatedStorage" }, propertyChanges = changes })
@@ -157,6 +159,39 @@ do
 	equal(made.api.commitTransaction({ transactionId = "t" }).state, "committed", "the end")
 	made.tracker.getState({ ackSeq = state.seq, runtimeId = "runtime" })
 	equal(told(made), "ReplicatedStorage.Wall Team", "what is left to tell")
+end
+
+-- What a place holds already is told of as it changes: the start goes through no
+-- references of it.
+do
+	local made = studio()
+	local points = put(made, "Points", "ObjectValue", made.storage, { Value = made.part })
+	local dom, asked = made.place.modules.RbxDom, 0
+	local names = dom.getReferencePropertyNames
+	function dom.getReferencePropertyNames(className)
+		asked += 1
+		return names(className)
+	end
+	made.tracker.getState({ services = { "ReplicatedStorage" } })
+	equal(asked, 0, "references looked up at the start")
+	points.Value = made.speed
+	equal(told(made), "ReplicatedStorage.Points Value", "one that changes")
+end
+
+-- Somebody removes a part while a push is under way, and Studio tells of what
+-- the push made once more though it stays as it was made.
+do
+	local made = studio()
+	made.tracker.configurePropertyCandidates({ Part = { "Name", "Parent", "Anchored", "Transparency" } })
+	made.tracker.getState({ services = { "ReplicatedStorage" } })
+	made.begin({ services = { "ReplicatedStorage" }, hasInstanceChanges = true })
+	local stats = made.api.applyChanges({ transactionId = "t", instanceChanges = { { service = "ReplicatedStorage", pathSegments = { "ReplicatedStorage" }, mode = "upsertInstances",
+		instances = { row("ReplicatedStorage/Fresh", "Part", { properties = { Anchored = true } }) } } } })
+	equal(stats.error, nil, "what went wrong")
+	for _, name in { "Anchored", "Transparency", "Parent" } do made.place.tell(made.storage.Fresh, name) end
+	equal(made.tracker.describeJournalChange("ReplicatedStorage"), "no retained event", "what the push made")
+	made.part.Parent = nil
+	equal(made.tracker.describeJournalChange("ReplicatedStorage"), "ReplicatedStorage.Wall (Parent=nil, hierarchy; detached original)", "what somebody removed")
 end
 
 -- Another set of services: the one that left is watched no longer.

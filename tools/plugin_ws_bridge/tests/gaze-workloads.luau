@@ -44,8 +44,10 @@ local function player(touch, dev, chosen)
 		end
 		return mode.Name == "Follow"
 	end
+	local frames = 0
 	local function frame()
 		clock += FRAME
+		frames += 1
 		for _, action in table.clone(bound) do
 			action(FRAME)
 		end
@@ -90,26 +92,28 @@ local function player(touch, dev, chosen)
 		},
 	})()
 	frame()
-	return { gaze = gaze, camera = camera, frame = frame, rests = function()
+	return { gaze = gaze, camera = camera, frame = frame, count = function() return frames end, rests = function()
 		return next(bound) == nil and #physics.connected + #heartbeat.connected == 0 and camera.CameraType == Enum.CameraType.Custom
 	end }
 end
 
 local Touch, Computer = Enum.DevTouchCameraMovementMode, Enum.DevComputerCameraMovementMode
 for name, case in {
-	["a phone"] = { true, Touch.UserChoice, Enum.TouchCameraMovementMode.Default },
-	["a phone whose player chose Follow"] = { true, Touch.UserChoice, Enum.TouchCameraMovementMode.Follow },
-	["a phone in a game that wants Follow"] = { true, Touch.Follow, Enum.TouchCameraMovementMode.Classic },
-	["a phone with the Classic camera"] = { true, Touch.Classic, Enum.TouchCameraMovementMode.Default },
-	["a computer"] = { false, Computer.UserChoice, Enum.ComputerCameraMovementMode.Default },
-	["a computer in a game that wants Follow"] = { false, Computer.Follow, Enum.ComputerCameraMovementMode.Default },
+	["a phone"] = { true, Touch.UserChoice, Enum.TouchCameraMovementMode.Default , pictures = 3 },
+	["a phone whose player chose Follow"] = { true, Touch.UserChoice, Enum.TouchCameraMovementMode.Follow , pictures = 3 },
+	["a phone in a game that wants Follow"] = { true, Touch.Follow, Enum.TouchCameraMovementMode.Classic , pictures = 3 },
+	["a phone with the Classic camera"] = { true, Touch.Classic, Enum.TouchCameraMovementMode.Default , pictures = 2 },
+	["a computer"] = { false, Computer.UserChoice, Enum.ComputerCameraMovementMode.Default , pictures = 2 },
+	["a computer in a game that wants Follow"] = { false, Computer.Follow, Enum.ComputerCameraMovementMode.Default , pictures = 3 },
 } do
 	local behind = Vector3.new(3, 4, 20)
 	local function sees(there)
 		return (behind - HEAD).Unit:Dot(there.camera.CFrame.LookVector) > 0.999
 	end
 	local there = player(table.unpack(case))
+	local from = there.count()
 	there.gaze.turn(there.camera, behind - HEAD)
+	assert(there.count() - from == case.pictures, `{name}: {there.count() - from} pictures until the turn is drawn`)
 	for _ = 1, 30 do
 		there.frame()
 	end
@@ -232,4 +236,43 @@ do
 	local before = stopped
 	local ok, told = pcall(hand.look, part)
 	assert(not ok and told == "stopped" and stopped == before + 1, "a run that ends gives the camera back")
+end
+-- A game that puts its camera back itself: that is found out, and the view is
+-- turned again once the game lets go of it. A camera that only shakes is no such.
+do
+	local there = player(false, Computer.UserChoice, Enum.ComputerCameraMovementMode.Default)
+	local camera, held, taken = there.camera, true, 0
+	local fixed = camera.CFrame
+	local function frame()
+		there.frame()
+		if held then camera.CFrame = fixed end
+	end
+	local toward = Vector3.new(6, 2, 3)
+	local gaze = there.gaze.create({ take = function() taken += 1 return false end, letGo = function() taken -= 1 end })
+	local function look() return toward end
+	gaze.follow(look, 0.16)
+	assert(not gaze.settle(2, frame) and gaze.isHeld() and there.count() < 30 and taken == 1, `given up on after {there.count()} frames`)
+	gaze.stop()
+	held = false
+	gaze.follow(look, 0.16)
+	gaze.follow(look, 0.16)
+	assert(gaze.settle(2, frame) and toward.Unit:Dot(camera.CFrame.LookVector) > 0.999, "turned once the game lets go")
+	local shakes = 1
+	for _ = 1, 120 do
+		frame()
+		shakes = -shakes
+		camera.CFrame = CFrame.lookAlong(camera.CFrame.Position, camera.CFrame.LookVector + Vector3.new(shakes * 2e-4, 0, 0))
+		gaze.check()
+	end
+	assert(not gaze.isHeld(), "a camera that shakes a little")
+	gaze.stop()
+	assert(there.rests() and taken == 0, "nothing stays connected")
+
+	local Gaze = there.gaze
+	local function seen(away, kind)
+		return { CameraType = kind, Focus = CFrame.new(HEAD), CFrame = CFrame.lookAlong(HEAD + Vector3.new(0, 0, away), Vector3.new(0, 0, -1)) }
+	end
+	local Custom, Scriptable = Enum.CameraType.Custom, Enum.CameraType.Scriptable
+	assert(Gaze.isFirstPerson(seen(0.5, Custom)) and not Gaze.isFirstPerson(seen(12, Custom)), "whose eyes it is seen through")
+	assert(Gaze.pivot(seen(12, Custom)) == HEAD and Gaze.pivot(seen(0.5, Custom)) ~= HEAD and Gaze.pivot(seen(12, Scriptable)) ~= HEAD, "what the view turns around")
 end

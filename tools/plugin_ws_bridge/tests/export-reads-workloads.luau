@@ -2,6 +2,7 @@
 -- services at once, by what it has already, and while Studio is still writing.
 local fs = require("@lune/fs")
 local luau = require("@lune/luau")
+local roblox = require("@lune/roblox")
 local source = fs.readFile("tools/plugin_ws_bridge/BridgeEditorSync.module.luau")
 
 local function slice(first: string, after: string): string
@@ -252,6 +253,9 @@ do
 	equal(read.done, nil, "an answer before the last service")
 	made.native.completePayload(session, "Chat", nil, true, buffer.fromstring("chat"))
 	equal(text(read.value), "teamchat", "both once they are there")
+	session.payloads.Teams = nil
+	local nextPiece = made.later(made.api.readBinaryExportBatch, { exportId = "many", services = { "Teams", "Chat" }, offset = 16, length = 4 })
+	assert(nextPiece.ok and text(nextPiece.value) == "chat", "the next piece comes from what was put together for the first")
 	local late = made.export("late", { Teams = "team", Chat = false })
 	read = made.later(made.api.readBinaryExportBatch, { exportId = "late", services = { "Teams", "Chat" }, offset = 0, length = 1, timeoutSeconds = 5 })
 	made.pass(6)
@@ -374,4 +378,38 @@ do
 		{ roots = { "one" }, nonArchivableInstances = { "x" }, instances = { 1, 2 } },
 		{ roots = { "two", "three" }, nonArchivableInstances = {}, instances = { 1, 2, 3 } },
 	} })), "A = A: one -x x2; A/2 = A: two three - x3", "one in parts")
+end
+
+-- The folder that stands for a service carries its attributes and tags as they are now.
+do
+	local native = {}
+	local store = {}
+	for _, name in { "GetTags", "HasTag", "AddTag", "RemoveTag" } do
+		store[name] = function(_, instance, ...) return instance[name](instance, ...) end
+	end
+	luau.load(slice("function NativeSerialization.snapshotMarker(", "function NativeSerialization.appendServiceJobs("), { environment = {
+		NativeSerialization = native, nativeSnapshotPools = {}, Instance = roblox.Instance, CollectionService = store,
+	} })()
+	local lighting = roblox.Instance.new("Folder")
+	lighting:SetAttribute("Night", true)
+	lighting:SetAttribute("Fog", 2)
+	lighting:AddTag("Weather")
+	lighting:AddTag("Old")
+	local function carries()
+		local marker = native.snapshotMarker("Lighting", lighting)
+		local tags, attributes = marker:GetTags(), {}
+		table.sort(tags)
+		for name, value in marker:GetAttributes() do table.insert(attributes, `{name}={value}`) end
+		table.sort(attributes)
+		return `{marker.Name}: {table.concat(attributes, " ")} / {table.concat(tags, " ")}`, marker
+	end
+	local first, marker = carries()
+	equal(first, "Lighting: Fog=2 Night=true / Old Weather", "what it has")
+	lighting:SetAttribute("Night", nil)
+	lighting:SetAttribute("Fog", 3)
+	lighting:RemoveTag("Old")
+	lighting:AddTag("New")
+	local now, same = carries()
+	equal(now, "Lighting: Fog=3 / New Weather", "after changes")
+	equal(same, marker, "the folder is made once")
 end

@@ -179,6 +179,7 @@ do
 	assert(find(status, "Version").Text == "v1.2.3")
 	local title, dot = find(status, "StatusTitle"), find(status, "Dot")
 	assert(title.Text == "Connecting..." and seen(ui.panelDisconnectButton) and not seen(ui.panelConnectButton))
+	assert(find(status, "StatusSubtitle").Text == " " and find(status, "SyncedAt").Text == "Waiting for sync", "nothing else is known yet")
 	assert(toolbar.active == true and not seen(options))
 	local colors = {}
 	for _, case in {
@@ -399,6 +400,7 @@ do
 	assert(not seen(card))
 	pass(11)
 	assert(seen(card) and find(card, "NotificationBody").Text == "three", "the newest comes back after five minutes")
+	for name, value in plugin.stored do assert(type(value) ~= "table" or value.review == nil, `{name} still puts it off`) end
 	press(button("Dismiss"))
 
 	notify("four")

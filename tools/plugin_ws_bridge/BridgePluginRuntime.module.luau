@@ -558,7 +558,6 @@ function BridgePluginRuntime.start(context)
 			return editorSync.ownEdit(expected)
 		end,
 		watchdog = Config.watchdog,
-		watchdogModule = WatchdogModule,
 		bridgePorts = function()
 			return Config.bridgePorts
 		end,
@@ -975,7 +974,7 @@ function BridgePluginRuntime.start(context)
 	end
 
 	lifetimeConnections[#lifetimeConnections + 1] = ui.actions.reveal.Triggered:Connect(
-		Config.watchdog.wrapCallback("ui.reveal", selectedScriptAction, { circuitBreaker = true })
+		Config.watchdog.wrapCallback("ui.reveal", selectedScriptAction)
 	)
 
 	-- Studio selects every object that undoing or redoing a waypoint restores.
@@ -1025,7 +1024,7 @@ function BridgePluginRuntime.start(context)
 					keepSelection = nil
 					restoreSelection(keep)
 				end
-			end, { circuitBreaker = true })
+			end)
 		)
 		local function onReniumWaypoint(name: string)
 			if type(name) ~= "string" or string.sub(name, 1, 7) ~= "Renium:" then
@@ -1040,10 +1039,10 @@ function BridgePluginRuntime.start(context)
 			end
 		end
 		lifetimeConnections[#lifetimeConnections + 1] = ChangeHistoryService.OnUndo:Connect(
-			Config.watchdog.wrapCallback("ChangeHistory.OnUndo", onReniumWaypoint, { circuitBreaker = true })
+			Config.watchdog.wrapCallback("ChangeHistory.OnUndo", onReniumWaypoint)
 		)
 		lifetimeConnections[#lifetimeConnections + 1] = ChangeHistoryService.OnRedo:Connect(
-			Config.watchdog.wrapCallback("ChangeHistory.OnRedo", onReniumWaypoint, { circuitBreaker = true })
+			Config.watchdog.wrapCallback("ChangeHistory.OnRedo", onReniumWaypoint)
 		)
 	end
 
@@ -3892,7 +3891,7 @@ function BridgePluginRuntime.start(context)
 		lifetimeConnections[#lifetimeConnections + 1] = holder:GetPropertyChangedSignal(property):Connect(
 			Config.watchdog.wrapCallback(`{holder.ClassName}.{property}`, function()
 				Config.notifyBridgeInfoChanged()
-			end, { circuitBreaker = true })
+			end)
 		)
 	end
 	pause()

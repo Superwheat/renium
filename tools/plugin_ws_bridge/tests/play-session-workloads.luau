@@ -47,6 +47,8 @@ local function studio(role)
 		AddPlayers = function(_, count)
 			table.insert(self.calls, `AddPlayers {count}`)
 		end,
+		CanLeaveTest = function() return assert(self.canLeave) == "yes" end,
+		LeaveTest = function() table.insert(self.calls, "LeaveTest") end,
 		EndTest = function()
 			table.insert(self.calls, "EndTest")
 			assert(self.endTestWorks, "EndTest: can only be called from the server DataModel")
@@ -185,6 +187,15 @@ do
 	server.play({ stop = true })
 	assert(table.concat(server.calls, ",") == "EndTest,EditModeActive,RunService.Stop",
 		`a refused EndTest falls back, got {table.concat(server.calls, ",")}`)
+
+	for answer, call in { yes = "LeaveTest", no = "EndTest", [false] = "EndTest" } do
+		for role, ends in { ["play-client"] = call, ["play-server"] = "EndTest" } do
+			local member = studio(role)
+			member.canLeave = answer
+			member.play({ stop = true })
+			assert(table.concat(member.calls, ",") == ends, `{role}, leaving: {answer}: {table.concat(member.calls, ",")}`)
+		end
+	end
 end
 
 do
@@ -207,6 +218,17 @@ do
 	assert(not ended.running and not ended.executing and ended.lastResult == true)
 	local second = edit.play({ start = true, launchNonce = "second" })
 	assert(second.launchNonce == "second" and edit.executions == 2, "the next test starts the moment the last one ended")
+
+	edit.finishTest()
+	edit.play({ stop = true })
+	assert(edit.play({}).endedLaunchNonce == "second", "a stop where nothing runs ends nothing")
+
+	edit = studio("edit")
+	edit.play({ start = true, launchNonce = "asked-twice" })
+	assert(edit.play({ start = true, launchNonce = "asked-twice" }).ok and edit.executions == 1, "a start that is asked for again while the test comes up")
+	edit.running = true
+	edit.frame()
+	assert(edit.play({ start = true, launchNonce = "asked-twice" }).ok and edit.executions == 1, "and while it runs")
 
 	edit = studio("edit")
 	edit.endTestWorks = false
@@ -271,6 +293,12 @@ do
 	edit.play({ stop = true, launchNonce = "stopped" })
 	edit.frame()
 	assert(edit.executions == 1 and not edit.play({}).running, "a stopped start is not tried again")
+	edit.refusals = 1
+	edit.play({ start = true, launchNonce = "after-a-stop" })
+	edit.frame()
+	assert(edit.executions == 3 and edit.play({}).executing, "the stop was for the start before this one")
+	edit.finishTest()
+	edit.refusals = math.huge
 
 	edit.play({ start = true, launchNonce = "stuck" })
 	edit.frame(6)

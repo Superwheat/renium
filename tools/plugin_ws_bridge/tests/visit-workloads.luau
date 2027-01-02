@@ -130,7 +130,8 @@ local function signal()
 		end }
 	end }
 end
-local running, player = false, { RequestStreamAroundAsync = function() end }
+local asked = 0
+local running, player = false, { RequestStreamAroundAsync = function() asked += 1 end }
 local RunService = {
 	IsRunning = function()
 		return running
@@ -229,6 +230,8 @@ end
 for text, expected in {
 	["@Kind=attic"] = "nothing in Workspace has @Kind=attic; Kind is Big Lab (2), office (2), hall (1)",
 	["@Type=lab"] = "nothing in Workspace has @Type=lab; the attributes there: Kind (5), Floor (4)",
+	["@Floor<1"] = "nothing in Workspace has @Floor<1; Floor is 1 (2), 2 (2)",
+	["@Floor>2"] = "nothing in Workspace has @Floor>2; Floor is 1 (2), 2 (2)",
 	["tag:Dangr"] = "nothing in Workspace has tag:Dangr; the tags there: Danger (1)",
 	["@Kind=office tag:Danger"] = "nothing in Workspace has @Kind=office and tag:Danger at once; @Kind=office alone: 2, tag:Danger alone: 1",
 	["Barn @Floor=2"] = "no Barn",
@@ -272,7 +275,7 @@ local humanoid = { Health = 100, HipHeight = 2, RootPart = root }
 character.humanoid, player.Character = humanoid, character
 local function spotOf(thing)
 	local position = thing:GetPivot().Position
-	return { position.X, position.Y, position.Z, #thing:QueryDescendants("BasePart") }
+	return { position.X, position.Y, position.Z, #thing:QueryDescendants("BasePart") + if thing:IsA("BasePart") then 1 else 0 }
 end
 local spots = { spotOf(far), spotOf(lab) }
 local kept = lab:GetChildren()
@@ -315,10 +318,14 @@ function world.step()
 		character:PivotTo(CFrame.new(home))
 	end
 end
-since = clock - 8
+since, asked = clock - 8, 0
 target, note, _, giveBack = bring("@Kind=hall", 1, { spotOf(hall) })
 giveBack()
 assert(target == hall and note == "", note)
+assert(asked == 1, `what is there already is asked for once, not {asked} times`)
+target, note, _, giveBack = bring("name:Bench", 1, { spotOf(hall.Bench) })
+giveBack()
+assert(target == hall.Bench and note == "", `a part is all of itself: {note}`)
 target, note, _, giveBack = bring("@Floor=2 @Kind=office", 1, { spotOf(far) })
 assert(string.find(note, "the game moved the player away from there, to 0, 3, 0", 1, true), note)
 giveBack()
@@ -383,4 +390,15 @@ assert(view and not view.isRoom, "a house of eight rooms is not one")
 solids = { walls[1] }
 assert(Visit.inside(CFrame.new(), size, {}, nil, 1.5) == nil, "a lawn is no room")
 
+-- Nobody stands where there is no floor, however high the walls are.
+do
+	solids = {
+		{ Vector3.new(-19.5, 0, 0), Vector3.new(1, 24, 24) }, { Vector3.new(19.5, 0, 0), Vector3.new(1, 24, 24) },
+		{ Vector3.new(0, 0, -11.5), Vector3.new(40, 24, 1) }, { Vector3.new(0, 0, 11.5), Vector3.new(40, 24, 1) },
+	}
+	local tall = Vector3.new(40, 24, 24)
+	assert(Visit.inside(CFrame.new(), tall, {}, nil, 1.5) == nil, "a shaft without a floor")
+	table.insert(solids, { Vector3.new(0, -11.5, 0), Vector3.new(40, 1, 24) })
+	assert(Visit.inside(CFrame.new(), tall, {}, nil, 1.5).feet.Y == -11, "the same with one")
+end
 print("Visits: things by what they are, a player brought to them and back, and a room seen from inside")

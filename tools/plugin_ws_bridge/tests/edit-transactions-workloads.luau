@@ -74,6 +74,24 @@ do
 	equal(stats.error, nil, "the one in the middle")
 	equal(made.api.storedInstance("ReplicatedStorage", "exact"), exact, "the one in the middle")
 
+	-- What Studio keeps of a number is not all that was sent.
+	put(made, "Glass", "Part", storage, { Transparency = 0.7 })
+	local pane = put(made, "Glass", "Part", storage, { Transparency = string.unpack("f", string.pack("f", 0.3)) })
+	stats = made.api.applyChanges({ transactionId = "t", instanceChanges = {
+		{ service = "ReplicatedStorage", pathSegments = { "ReplicatedStorage" }, mode = "upsertInstances", instances = {
+			row("ReplicatedStorage/Glass", "Part", { settingsId = "pane", ambiguousSiblings = true, matchProperties = { Transparency = 0.3 }, pathOrdinals = { 1, 9 } }),
+		} },
+	} })
+	equal(made.api.storedInstance("ReplicatedStorage", "pane"), pane, `the one whose value is nearly that: {stats.error}`)
+	local exactly = put(made, "Exact", "NumberValue", storage, { Value = 1 })
+	made.api.applyChanges({ transactionId = "t", propertyChanges = { row("ReplicatedStorage/Exact", "NumberValue", { properties = { Value = 1.00000001 } }) } })
+	equal(exactly.Value, 1.00000001, "a number that Studio keeps whole is written for its last digit")
+
+	refuses("preserve entries must be a bounded array", "what stays, given by name", function()
+		error(made.api.applyChanges({ transactionId = "t", instanceChanges = { { service = "ReplicatedStorage", pathSegments = { "ReplicatedStorage" }, mode = "upsertInstances",
+			instances = {}, preserveInstances = { Kit = row("ReplicatedStorage/Kit", "Folder") } } } }).error)
+	end)
+
 	-- One that goes into something Studio does not have stays where it is.
 	stats = made.api.applyChanges({ transactionId = "t", instanceChanges = { { service = "ReplicatedStorage", pathSegments = { "ReplicatedStorage" }, mode = "upsertInstances",
 		instances = { row("ReplicatedStorage/Nowhere/Coin", "IntValue", { previousPathSegments = { "ReplicatedStorage", "Coin" }, previousPathOrdinals = { 1, 1 } }) } } } })
@@ -282,6 +300,18 @@ do
 	equal(asked, 3, "a package is asked about once")
 	equal(table.concat(look(row("Workspace/A/Inner", "Part"), row("Workspace/A/Gone", "Part"), row("Workspace/A/Inner", "Folder")).missing, " "), "2 3", "what Studio does not have")
 	refuses("invalid service", "a service there is not", look, row("Nowhere/A", "Part"))
+
+	-- A push names the packages of what it really changes.
+	workspace.A.Inner:SetAttribute("Team", "red")
+	workspace.C.Inner:SetAttribute("Team", "blue")
+	for name, changes in { A = false, C = true } do
+		local began = made.api.beginTransaction({ transactionId = name, services = { "Workspace" }, nativePropertiesAvailable = false,
+			propertyChanges = { row(`Workspace/{name}/Inner`, "Part", { attributes = { Team = "red" } }) },
+			mutationPackageTargets = { row(`Workspace/{name}/Inner`, "Part", { kind = "property" }) } })
+		equal(`{began.ok} {began.packageMutation}`, `true {changes}`, `a push that gives {name} the value red`)
+		made.api.rollbackTransaction({ transactionId = name })
+	end
+
 	-- Nobody can say whose a group's package is where Roblox does not tell the
 	-- groups, and a group without a number is none.
 	for index, groups in { false, { {}, { Id = 8 } } } do
@@ -339,6 +369,26 @@ do
 	equal(table.concat(copies, ", "), "1 Model 0 true, 2 Part 0 true", "the copies")
 	equal(model.Archivable, false, "the instance itself")
 	refuses("is gone or stands elsewhere", "another one at its place", made.api.serializedCopies, { place("ReplicatedStorage/Gate", part) })
+end
+-- What an import says of itself is looked at before a byte of it comes.
+do
+	local made = editor({ "ReplicatedStorage" })
+	put(made, "Kit", "Model", made.place.game.ReplicatedStorage)
+	begin(made, "ReplicatedStorage", { nativeImport = true })
+	local function group(name, payload, more)
+		local one = { service = "ReplicatedStorage", targetPath = { "ReplicatedStorage" }, count = 1, payloadRootName = payload,
+			rootPaths = { { pathSegments = { "ReplicatedStorage", name }, pathOrdinals = { 1, 1 } } } }
+		for key, value in more or {} do one[key] = value end
+		return one
+	end
+	local function import(...)
+		return made.api.beginBinaryImport({ transactionId = "t", importId = "i", totalBytes = 10, totalChunks = 1, instanceCount = 2, externalReferencesPostApplied = false, groups = { ... } })
+	end
+	equal(import(group("One", "a"), group("Two", "b")).ok, true, "two roots")
+	refuses("Duplicate native import payload root", "two roots under one name", import, group("One", "a"), group("Two", "a"))
+	refuses("Invalid native import retained roots", "more that stays than comes", import, group("Kit", "a", { retainedRoots = { {}, {} } }))
+	refuses("require a Studio change generation", "a package that stays, without what it was made from", import,
+		group("Kit", "a", { retainedRoots = { { pathSegments = { "ReplicatedStorage", "Kit" }, pathOrdinals = { 1, 1 }, className = "Model", payloadIndex = 1, instanceCount = 1 } } }))
 end
 
 -- What Studio is asked to write for a pull: services in the order of their

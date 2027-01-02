@@ -379,4 +379,53 @@ do
 	assert(read and source == "print(5)", "a script is read without the editor's help")
 end
 
+-- A script that comes anew takes over the tab of the one it replaces: with the
+-- text and the place of that tab, or with what was known of it where Studio has
+-- closed it meanwhile.
+do
+	local parent = {}
+	local function script(name)
+		local made = { Name = name, Source = "", Parent = parent }
+		function made.IsA() return true end
+		function made.GetFullName() return `Workspace.{name}` end
+		return made
+	end
+	local open, documents, opened = {}, {}, 0
+	local function tab(text, ...)
+		local made = { text = text, cursor = { ... } }
+		function made.GetText() return assert(made.text, "the tab is closed") end
+		function made.GetSelection() return table.unpack(made.cursor) end
+		function made.GetLineCount() return #string.split(made.text, "\n") end
+		function made.GetLine(_, line) return string.split(made.text, "\n")[line] end
+		function made.RequestSetSelectionAsync(_, ...) made.cursor = { ... } return true end
+		function made.EditTextAsync(_, new) made.text = new return true end
+		function made.CloseAsync() made.closed = made.text return true end
+		return made
+	end
+	local service = {
+		FindScriptDocument = function(_, one) return open[one] end,
+		OpenScriptDocumentAsync = function(_, one) opened += 1 open[one] = tab("", 1, 1, 1, 1) return true end,
+		GetEditorSource = function(_, one) return one.Source end, GetScriptDocuments = function() return documents end,
+		UpdateSourceAsync = function(_, one, change) one.Source = change(one.Source) end,
+	}
+	local identity = { liveInstance = function(one) return if one and one.Parent then one else nil end, resolvePathSegments = function() return nil end }
+	local own = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeScriptDocuments.module.luau"), { environment = {
+		game = { GetService = function() return service end }, script = { Parent = {} }, require = function() return identity end,
+	} })()
+	for _, case in {
+		{ "a tab that is still there", "mine", nil, "mine", 1 },
+		{ "a tab that Studio has closed", nil, nil, "kept", 1 },
+		{ "a script whose tab is open already", "mine", true, "mine", 0 },
+	} do
+		local old, new = script("Main"), script("Main")
+		old.Parent, opened = nil, 0
+		table.clear(open)
+		if case[3] then open[new] = tab("", 1, 1, 1, 1) end
+		local document = tab(case[2], 1, 3, 1, 2)
+		documents = if case[2] then { document } else {}
+		own.apply({ { instance = old, document = document, key = "k", source = "kept", pathSegments = { "Workspace", "Main" } } }, nil, nil, { [old] = new })
+		assert(open[new].text == case[4], `{case[1]}: {open[new].text}`)
+		assert(opened == case[5] and document.closed == case[2], `{case[1]}: {opened} tabs opened`)
+	end
+end
 print("Script documents: a script gets the text its open tab already shows")

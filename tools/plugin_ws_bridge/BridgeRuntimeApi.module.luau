@@ -273,31 +273,13 @@ end
 
 local MODULE_LOADING = {}
 
+-- A chunk that Renium's checks would break runs without them.
 local function compileWithSandbox(source, chunkName, instrumentSource)
-	if type(instrumentSource) == "function" then
-		local instrumented, _, injected = instrumentSource(source)
-		if injected and injected > 0 then
-			local okInst, chunkInst = pcall(loadstring, instrumented, chunkName)
-			if okInst and chunkInst ~= nil then
-				return chunkInst, nil
-			end
-			if not okInst then
-				local okRetry, chunkRetry = pcall(loadstring, instrumented)
-				if okRetry and chunkRetry ~= nil then
-					return chunkRetry, nil
-				end
-			end
-		end
+	local chunk = loadstring(instrumentSource(source), chunkName)
+	if chunk then
+		return chunk
 	end
-	local loadOk, loadedChunk, loadedError = pcall(loadstring, source, chunkName)
-	if not loadOk then
-		local retryOk, retryChunk, retryError = pcall(loadstring, source)
-		if retryOk then
-			return retryChunk, retryError
-		end
-		return nil, retryChunk
-	end
-	return loadedChunk, loadedError
+	return loadstring(source, chunkName)
 end
 
 local function createRunRequire(env, baseRequire, instrumentSource, changeSource)
@@ -338,14 +320,11 @@ end
 
 local function createTrackedTaskProxy(trackedThreads, executionGuard, onError)
 	local proxy = table.clone(task)
-	if executionGuard ~= nil then
-		local baseWait = task.wait
-		proxy.wait = function(...)
-			executionGuard.noteYieldStart()
-			local res = table.pack(baseWait(...))
-			executionGuard.noteYieldEnd()
-			return table.unpack(res, 1, res.n)
-		end
+	proxy.wait = function(...)
+		executionGuard.noteYieldStart()
+		local res = table.pack(task.wait(...))
+		executionGuard.noteYieldEnd()
+		return table.unpack(res, 1, res.n)
 	end
 
 	local function schedule(scheduleCallback, callback, ...)
@@ -3784,8 +3763,7 @@ updateMouse()
 		-- Some system elements stay hittable with every overlay off. Hide the
 		-- elements under the point one at a time until the event passes, keep
 		-- them hidden until the batch ends, and report it: a player could not
-		-- have clicked there. The engine reserves the Roblox menu button's own
-		-- corner; nothing under it can be reached.
+		-- have clicked there.
 		local rememberPromptOf, rememberPromptAt, promptPressHint
 		local seenPromptButtons = {}
 		-- Set while `press` clicks a prompt's button in PlayerGui: that click
@@ -3833,33 +3811,29 @@ updateMouse()
 				end
 			end
 		end
+		local function coreGuiObjectsAt(position: Vector2): { GuiObject }
+			local insetX, insetY = guiScreenArea()
+			return CoreGui:GetGuiObjectsAtPosition(position.X - insetX, position.Y - insetY)
+		end
 		local function sendThroughSystemUi(position: Vector2, send: () -> (), press: boolean?): string?
 			rememberPromptAt(position)
 			if press then
 				refusePromptPress(position)
 			end
-			local okList, objects = pcall(CoreGui.GetGuiObjectsAtPosition, CoreGui, position.X, position.Y)
-			if not okList or type(objects) ~= "table" then
-				return nil
-			end
+			local objects = coreGuiObjectsAt(position)
 			for _, object in objects do
 				rememberPromptOf(object)
 			end
 			local hidden = {}
 			for _, object in objects do
-				if object:IsA("GuiObject") and object.Visible then
-					local okHide = pcall(function()
-						object.Visible = false
-					end)
-					if okHide then
-						hidden[#hidden + 1] = object
-						task.wait()
-						if pcall(send) then
-							for _, element in hidden do
-								hiddenSystemUi[#hiddenSystemUi + 1] = element
-							end
-							return object:GetFullName()
-						end
+				if object.Visible and pcall(function()
+					object.Visible = false
+				end) then
+					hidden[#hidden + 1] = object
+					task.wait()
+					if pcall(send) then
+						table.move(hidden, 1, #hidden, #hiddenSystemUi + 1, hiddenSystemUi)
+						return object:GetFullName()
 					end
 				end
 			end
@@ -3898,7 +3872,7 @@ updateMouse()
 			end
 			local element = sendThroughSystemUi(position, send, press)
 			if element == nil then
-				error(`{tostring(sendError)} The engine reserves this point (the Roblox menu button): a click there never reaches the game, not even a player's.`, 0)
+				error(`{tostring(sendError)} The engine keeps this point for Roblox's own interface: no click there reaches the game.`, 0)
 			end
 			throughSystemUi[#throughSystemUi + 1] = { x = position.X, y = position.Y, hid = element }
 		end
@@ -4537,12 +4511,6 @@ updateMouse()
 			)
 			return not okProbe and string.find(tostring(probeError), "hits CoreGUI", 1, true) ~= nil
 		end
-		local function coreGuiObjectsAt(position: Vector2)
-			local insetX, insetY = guiScreenArea()
-			local okList, objects =
-				pcall(CoreGui.GetGuiObjectsAtPosition, CoreGui, position.X - insetX, position.Y - insetY)
-			return if okList and type(objects) == "table" then objects else {}
-		end
 		-- The path of the hotbar element a click at `position` lands on: what
 		-- Roblox shows topmost there and hides with the backpack.
 		local function hotbarSlotAt(position: Vector2): string?
@@ -4766,11 +4734,7 @@ updateMouse()
 		-- it goes back if it is still open afterwards. A prompt that works on
 		-- its answer (a purchase) keeps the button for `answerSeconds` more.
 		local function pressCoreGuiButton(button, layer, answerSeconds: number): (boolean, string?)
-			local localPlayer = game:GetService("Players").LocalPlayer
-			local playerGui = if localPlayer then localPlayer:FindFirstChildOfClass("PlayerGui") else nil
-			if playerGui == nil then
-				return false, "PlayerGui is not available"
-			end
+			local playerGui = game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerGui")
 			local parent = layer.Parent
 			local displayOrder = layer.DisplayOrder
 			local topOrder = displayOrder
@@ -4833,10 +4797,7 @@ updateMouse()
 			local focused = robloxTextBox()
 			if focused then
 				local path = focused:GetFullName()
-				local okRelease, releaseError = pcall(focused.ReleaseFocus, focused)
-				if not okRelease then
-					error(`Could not release keyboard focus from {path}: {tostring(releaseError)}`, 0)
-				end
+				focused:ReleaseFocus()
 				report.focusReleased = path
 				RunService.Heartbeat:Wait()
 			end
@@ -5591,7 +5552,6 @@ updateMouse()
 			assert(not operation.cancelled, "Device simulation request expired")
 			assertOwned()
 		end
-		assertDeviceActive()
 		local action = string.lower(tostring(params.action or "status"))
 		local isClient = runtimeContext.bridgeRole == "play-client"
 		local playRunning = api.isPlayModeRunning()
@@ -5638,7 +5598,6 @@ updateMouse()
 		-- suspended, its eventual return cannot start another setter or rollback.
 		local service = setmetatable({}, { __index = function(_, method)
 			return function(_, ...)
-				assertDeviceActive()
 				local values = table.pack(engineService[method](engineService, ...))
 				assertDeviceActive()
 				return table.unpack(values, 1, values.n)
@@ -6252,27 +6211,18 @@ updateMouse()
 		editExecutionToken += 1
 		local executionToken = editExecutionToken
 		local watchdog = runtimeContext.watchdog
-		local watchdogModule = runtimeContext.watchdogModule or BridgeWatchdog
-		local executionGuard = if watchdogModule ~= nil
-			then watchdogModule.createExecutionGuard({
-				timeoutSeconds = timeoutSeconds,
-				chunkName = chunkName,
-				checkOwnership = function()
-					return pcall(assertOperationOwnership, operationGeneration)
-				end,
-				onIncident = function(incident)
-					if watchdog ~= nil then
-						watchdog.recordIncident(incident)
-					end
-				end,
-			})
-			else nil
+		local executionGuard = BridgeWatchdog.createExecutionGuard({
+			timeoutSeconds = timeoutSeconds,
+			chunkName = chunkName,
+			checkOwnership = function()
+				return pcall(assertOperationOwnership, operationGeneration)
+			end,
+			onIncident = watchdog.recordIncident,
+		})
 		local guardGlobalName = `__renium_wd_check_{executionToken}`
-		local instrumentSource = if watchdogModule ~= nil and executionGuard ~= nil
-			then function(source)
-				return watchdogModule.instrumentLuau(source, guardGlobalName, true)
-			end
-			else nil
+		local function instrumentSource(source)
+			return (BridgeWatchdog.instrumentLuau(source, guardGlobalName, true))
+		end
 
 		local chunk, compileError = compileWithSandbox(code, chunkName, instrumentSource)
 		if chunk == nil then
@@ -6283,10 +6233,7 @@ updateMouse()
 		local unnamed, threadError = nil, nil
 		local editWork = {}
 		local trackedTask = createTrackedTaskProxy(editWork, executionGuard, function(problem)
-			local _, stopped = nil, nil
-			if executionGuard ~= nil then
-				_, stopped = executionGuard.classifyError(problem)
-			end
+			local _, stopped = executionGuard.classifyError(problem)
 			threadError = threadError or stopped or problem
 		end)
 		local trackedCoroutine = createTrackedCoroutineProxy(editWork)
@@ -6300,29 +6247,24 @@ updateMouse()
 		env.coroutine = trackedCoroutine
 		env.spawn = trackedTask.spawn
 		env.delay = trackedTask.delay
-		if executionGuard ~= nil then
-			env[guardGlobalName] = executionGuard.check
-			env[guardGlobalName .. "_track"] = function(...)
-				local connection = ...
-				if typeof(connection) == "RBXScriptConnection" then
-					-- An already running callback can resume after disconnection.
-					if editWork.closed then
-						connection:Disconnect()
-					else
-						editWork[connection] = true
-					end
-				end
-				return ...
-			end
-			if type(baseEnv.wait) == "function" then
-				local baseLegacyWait = baseEnv.wait
-				env.wait = function(...)
-					executionGuard.noteYieldStart()
-					local res = table.pack(baseLegacyWait(...))
-					executionGuard.noteYieldEnd()
-					return table.unpack(res, 1, res.n)
+		env[guardGlobalName] = executionGuard.check
+		env[guardGlobalName .. "_track"] = function(...)
+			local connection = ...
+			if typeof(connection) == "RBXScriptConnection" then
+				-- An already running callback can resume after disconnection.
+				if editWork.closed then
+					connection:Disconnect()
+				else
+					editWork[connection] = true
 				end
 			end
+			return ...
+		end
+		env.wait = function(...)
+			executionGuard.noteYieldStart()
+			local res = table.pack(baseEnv.wait(...))
+			executionGuard.noteYieldEnd()
+			return table.unpack(res, 1, res.n)
 		end
 		env.print = output.print
 		env.warn = output.warn
@@ -6344,11 +6286,11 @@ updateMouse()
 		env.require = createRunRequire(env, baseEnv.require, instrumentSource)
 		setfenv(chunk, env)
 
-		local spanToken = if watchdog ~= nil then watchdog.pushSpan("luau", chunkName) else nil
+		local spanToken = watchdog.pushSpan("luau", chunkName)
 		local packed = nil
 		local finishedAt = nil
 		local deadline = os.clock() + timeoutSeconds
-		local cancelDeadline = if executionGuard ~= nil then deadline + 0.05 else deadline
+		local cancelDeadline = deadline + 0.05
 		local changedBefore = runtimeContext.changedAt()
 		local finishUndoStep = function() end
 		if params.nativeHistorySuppress == true then
@@ -6384,7 +6326,7 @@ updateMouse()
 				end
 				return BridgeRun.encodeAll(chunk())
 			end, function(message)
-				if executionGuard ~= nil and executionGuard.classifyError(message) ~= nil then
+				if executionGuard.classifyError(message) ~= nil then
 					return tostring(message)
 				end
 				return BridgeRun.trace(message)
@@ -6395,7 +6337,7 @@ updateMouse()
 		local cancellationError = nil
 		while packed == nil and os.clock() < cancelDeadline do
 			task.wait()
-			if packed == nil and executionGuard ~= nil then
+			if packed == nil then
 				executionGuard.noteSuspended()
 			end
 			local ownsOperation, ownershipError = pcall(assertOperationOwnership, operationGeneration)
@@ -6405,54 +6347,11 @@ updateMouse()
 			end
 		end
 		finishUndoStep()
-		if spanToken ~= nil and watchdog ~= nil then
-			watchdog.popSpan(spanToken)
-		end
-		local sandboxSummary = if executionGuard ~= nil then executionGuard.finish() else nil
-		local function watchdogPayload(summary)
-			if summary == nil then
-				return nil
-			end
-			return {
-				elapsedMs = summary.elapsedMs,
-				maxSliceMs = summary.maxSliceMs,
-				autoYields = summary.autoYields,
-				explicitYields = summary.explicitYields,
-				locations = summary.locations,
-			}
-		end
-		local function recordFinalWatchdog(summary, kindOverride)
-			if summary == nil or watchdog == nil then
-				return
-			end
-			if kindOverride ~= nil then
-				watchdog.recordIncident({
-					kind = kindOverride,
-					source = "executeLuau",
-					phase = chunkName,
-					elapsedMs = summary.elapsedMs,
-					maxSliceMs = summary.maxSliceMs,
-					autoYields = summary.autoYields,
-					locations = summary.locations,
-					error = summary.abortedReason,
-					traceback = summary.abortedTraceback,
-				})
-			elseif summary.warning ~= nil then
-				watchdog.recordIncident({
-					kind = if summary.autoYields > 0 then "auto_yield" else "slow_slice",
-					source = "executeLuau",
-					phase = chunkName,
-					elapsedMs = summary.elapsedMs,
-					maxSliceMs = summary.maxSliceMs,
-					autoYields = summary.autoYields,
-					locations = summary.locations,
-				})
-			end
-		end
-
+		watchdog.popSpan(spanToken)
+		local summary = executionGuard.finish()
 		activeEditExecutionThread = nil
 		local sandboxKind, problem = nil, cancellationError
-		if packed ~= nil and not packed[1] and executionGuard ~= nil then
+		if packed ~= nil and not packed[1] then
 			sandboxKind, problem = executionGuard.classifyError(packed[2])
 		end
 		local ownsOperation, ownershipError = pcall(assertOperationOwnership, operationGeneration)
@@ -6470,11 +6369,22 @@ updateMouse()
 		end
 		stopEditWork(editWork)
 		endLongRun()
-		recordFinalWatchdog(sandboxSummary, if timedOut or sandboxKind then "sandbox_abort" else nil)
+		if timedOut or sandboxKind or summary.warning then
+			watchdog.recordIncident({
+				kind = if timedOut or sandboxKind then "sandbox_abort" elseif summary.autoYields > 0 then "auto_yield" else "slow_slice",
+				source = "executeLuau",
+				phase = chunkName,
+				elapsedMs = summary.elapsedMs,
+				maxSliceMs = summary.maxSliceMs,
+				autoYields = summary.autoYields,
+				locations = summary.locations,
+				error = summary.abortedReason,
+				traceback = summary.abortedTraceback,
+			})
+		end
 		if problem == nil then
 			problem = if packed[1] then threadError else packed[2]
 		end
-		local warning = sandboxSummary and sandboxSummary.warning
 		return {
 			ok = problem == nil,
 			error = problem,
@@ -6486,8 +6396,14 @@ updateMouse()
 			output = output.lines(),
 			context = "edit",
 			changed = runtimeContext.changedAt() ~= changedBefore,
-			warning = warning,
-			watchdog = if warning then watchdogPayload(sandboxSummary) else nil,
+			warning = summary.warning,
+			watchdog = if summary.warning then {
+				elapsedMs = summary.elapsedMs,
+				maxSliceMs = summary.maxSliceMs,
+				autoYields = summary.autoYields,
+				explicitYields = summary.explicitYields,
+				locations = summary.locations,
+			} else nil,
 		}
 	end
 
@@ -6556,7 +6472,6 @@ updateMouse()
 	local function markPlayStopped()
 		playSession.active = false
 		playSession.starting = false
-		playSession.stopRequested = false
 		if playSession.launchNonce then
 			playSession.endedLaunchNonce = playSession.launchNonce
 			playSession.lastTest = if playSession.mode == "multi"

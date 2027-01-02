@@ -293,6 +293,18 @@ during(function()
 	full.ReservedServerId = "x"
 	refused(function() Dungeon.enter({ lobby.join("Gus", 7) }, full) end, "Incompatible Parameters")
 	refused(function() Dungeon.enter({ ann }) end, "Ann is not in this server")
+
+	-- Who could not go to a reserved server is sent there again, not anywhere else.
+	local reserved, hal = Instance.new(), lobby.join("Hal", 8)
+	reserved.ReservedServerId = "raid"
+	lobby.fail[hal] = 1
+	Dungeon.enter({ hal }, reserved)
+	task.wait(3)
+	assert(server("Hal").game.PrivateServerId == "raid" and Dungeon.retried[4] == "Hal Failure", server("Hal").game.PrivateServerId)
+	refused(function()
+		lobby.game:GetService("TeleportService"):TeleportToPrivateServer(9, "none", { lobby.join("Ida", 9) })
+	end, "no server is reserved with the access code none")
+	assert(server({ PrivateServerOwnerId = 42 }).game.PrivateServerOwnerId == 42 and lobby.game.PrivateServerOwnerId == 0, "whose private server it is")
 end)
 
 during(function()
@@ -313,6 +325,16 @@ during(function()
 		server().join("Ann", id)
 		assert(b.buy(b.Players:FindFirstChild("Ann"), 5) and b.require("Shop"):GetAsync(id).gems == 200 and b.calls.ProcessReceipt == 2)
 	end
+	-- A purchase that is still open waits for its own player.
+	local left, other = server(), server()
+	local ann = left.join("Ann", 21)
+	left.require("Shop")
+	left.lose.ProcessReceipt = 1
+	left.buy(ann, 5)
+	other.require("Shop")
+	other.join("Bob", 22)
+	task.wait(1)
+	assert(other.calls.ProcessReceipt == nil, "nobody gets the purchase of another player")
 	local a = server()
 	refused(function() a.buy(a.join("Bob", 9), 5) end, "ProcessReceipt")
 	local queue = a.game:GetService("MemoryStoreService"):GetQueue("Tickets")
@@ -388,6 +410,10 @@ during(function()
 	end
 	assert(first.wins:IncrementAsync(15, 2) == 3 and #first.wins:GetSortedAsync(true, 10, 3, 5):GetCurrentPage() == 2)
 	refused(function() first.wins:SetAsync(1, 1.5) end, "takes whole numbers")
+	assert(#first.wins:GetSortedAsync(true, 2):GetCurrentPage() == 2 and #first.wins:GetSortedAsync(true):GetCurrentPage() == 5, "pages as long as asked for")
+	for _, count in { 0, 101 } do
+		refused(function() first.wins:GetSortedAsync(true, count) end, "pages of 1 to 100 entries")
+	end
 	task.wait(1)
 	assert(#first.paid + #second.paid == 0)
 	c.crash()
@@ -641,7 +667,7 @@ during(function()
 		skip(599)
 		assert(#rang == 0, "a timer rings before its time")
 		skip(2)
-		env.task.wait()
+		assert(env.task.wait(0.5) >= 0.5, "a wait tells how long it was")
 		assert(#rang == 2 and env.time() - began >= 601 and env.tick() - ticked >= 601, `{#rang} {env.time() - began} {env.tick() - ticked}`)
 		return true
 	end)

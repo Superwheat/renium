@@ -38,8 +38,8 @@ end
 
 -- How far it is in the box from `spot` to its side in the direction `way`.
 local function toSide(half: Vector3, spot: Vector3, way: Vector3): number
-	local x = if math.abs(way.X) > 1e-6 then (math.sign(way.X) * half.X - spot.X) / way.X else math.huge
-	local z = if math.abs(way.Z) > 1e-6 then (math.sign(way.Z) * half.Z - spot.Z) / way.Z else math.huge
+	local x = (half.X - math.sign(way.X) * spot.X) / math.abs(way.X)
+	local z = (half.Z - math.sign(way.Z) * spot.Z) / math.abs(way.Z)
 	return math.min(x, z)
 end
 

@@ -127,6 +127,7 @@
 - **Windows installer without anybody to answer:** `install.ps1 -Interactive` ends with "Installation cancelled." once its input is over. It asked for the editor forever.
 - **`rbx fps unlock --global` with several Studios:** it could say that some windows could not apply it, where two of them needed Renium's helper at the same moment or one was just closing.
 - **`rbx native-probe --studio` on a Mac:** it called every operation degraded, for it read Renium's small launcher in front of Studio. Now it reads Studio itself.
+- **Clicks under Roblox's top bar:** `rbx inp click X,Y` and the other pointer inputs at a point there reach the game, and `throughSystemUi` in the answer names what was hidden for it. They failed with "The engine reserves this point", or hid a part of Roblox's interface that stood lower on the screen.
 - **A link in a project on Windows that leads nowhere:** a pull copies it like any other. It ended with an error.
 - **Values Studio limits, under Live Sync:** Live Sync did not say that Studio took a smaller value than the files have, such as a `Sound.Volume` of 50, where it came with a new instance, and a later pull could put Studio's value into the files. After the files renamed an instance with such a value, the next `rbx ps` stopped with a conflict that nobody had caused, and so did Live Sync when the files changed the value again while something changed in Studio. Live Sync now names the value with `rbx lst`, and it stays known when its instance is renamed or moved.
 

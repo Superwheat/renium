@@ -2,10 +2,10 @@
 
 local DEFAULT_LUAU_SLICE_SECONDS = 0.20
 local DEFAULT_NON_YIELDABLE_ABORT_SECONDS = 3.0
-local DEFAULT_SLOW_SLICE_WARN_SECONDS = 0.50
-local DEFAULT_HEARTBEAT_STALL_SECONDS = 1.0
-local DEFAULT_CIRCUIT_ERROR_LIMIT = 5
-local DEFAULT_CIRCUIT_COOLDOWN_SECONDS = 15.0
+local SLOW_SLICE_WARN_SECONDS = 0.50
+local HEARTBEAT_STALL_SECONDS = 1.0
+local CIRCUIT_ERROR_LIMIT = 5
+local CIRCUIT_COOLDOWN_SECONDS = 15.0
 local MAX_AUTO_YIELD_LOCATIONS = 5
 local CHECK_SECONDS = 0.001
 local MAX_STRIDE = 64
@@ -283,16 +283,10 @@ function BridgeWatchdog.instrumentLuau(
 	return table.concat(parts), guardLocal, #insertPositions
 end
 
-local function captureCallerLocation(): string
-	local src, line = debug.info(3, "sl")
-	if type(src) == "string" and type(line) == "number" and line > 0 then
-		return `{src}:{line}`
-	end
-	local src2, line2 = debug.info(2, "sl")
-	if type(src2) == "string" and type(line2) == "number" and line2 > 0 then
-		return `{src2}:{line2}`
-	end
-	return "unknown"
+-- Where the chunk called the guard.
+local function callerLocation(): string
+	local source, line = debug.info(3, "sl")
+	return `{source}:{line}`
 end
 
 function BridgeWatchdog.createExecutionGuard(options: {
@@ -386,7 +380,7 @@ function BridgeWatchdog.createExecutionGuard(options: {
 			maxNoYieldSeconds = sliceElapsed
 		end
 		if now >= deadline then
-			local loc = captureCallerLocation()
+			local loc = callerLocation()
 			recordLocation(loc)
 			abortedKind = "timeout"
 			abortedLocation = loc
@@ -402,7 +396,7 @@ function BridgeWatchdog.createExecutionGuard(options: {
 		end
 		local yieldable = if type(isYieldable) == "function" then isYieldable() else true
 		if yieldable then
-			local loc = captureCallerLocation()
+			local loc = callerLocation()
 			recordLocation(loc)
 			autoYieldCount += 1
 			if not reportedAutoYield and type(options.onIncident) == "function" then
@@ -445,7 +439,7 @@ function BridgeWatchdog.createExecutionGuard(options: {
 				error(TIMEOUT_MARKER .. abortedReason, 0)
 			end
 		elseif sliceElapsed >= nonYieldableAbortSeconds then
-			local loc = captureCallerLocation()
+			local loc = callerLocation()
 			recordLocation(loc)
 			abortedKind = "non_yieldable_stall"
 			abortedLocation = loc
@@ -509,19 +503,11 @@ end
 function BridgeWatchdog.new(options: {
 	clock: (() -> number)?,
 	nowUnix: (() -> number)?,
-	slowSliceWarnSeconds: number?,
-	heartbeatStallSeconds: number?,
-	circuitErrorLimit: number?,
-	circuitCooldownSeconds: number?,
 	onIncident: ((any) -> ())?,
 }?)
 	local opts = options or {}
 	local clock = opts.clock or os.clock
 	local nowUnix = opts.nowUnix or os.time
-	local slowSliceWarnSeconds = tonumber(opts.slowSliceWarnSeconds) or DEFAULT_SLOW_SLICE_WARN_SECONDS
-	local heartbeatStallSeconds = tonumber(opts.heartbeatStallSeconds) or DEFAULT_HEARTBEAT_STALL_SECONDS
-	local circuitErrorLimit = math.max(1, math.floor(tonumber(opts.circuitErrorLimit) or DEFAULT_CIRCUIT_ERROR_LIMIT))
-	local circuitCooldownSeconds = tonumber(opts.circuitCooldownSeconds) or DEFAULT_CIRCUIT_COOLDOWN_SECONDS
 	local onIncident = opts.onIncident
 
 	local incidentSeq = 0
@@ -557,7 +543,6 @@ function BridgeWatchdog.new(options: {
 		if type(onIncident) == "function" then
 			pcall(onIncident, entry)
 		end
-		return entry
 	end
 
 	function watchdog.pushSpan(kind: string, name: string): number
@@ -603,14 +588,10 @@ function BridgeWatchdog.new(options: {
 		return nil
 	end
 
-	function watchdog.wrapCallback(
-		name: string,
-		fn: (...any) -> ...any,
-		callbackOptions: { circuitBreaker: boolean? }?
-	): (...any) -> ()
-		local useCircuit = callbackOptions ~= nil and callbackOptions.circuitBreaker == true
+	-- A callback of the plugin that fails again and again rests for a while.
+	function watchdog.wrapCallback(name: string, fn: (...any) -> ...any): (...any) -> ()
 		return function(...: any)
-			local state = if useCircuit then circuitByName[name] else nil
+			local state = circuitByName[name]
 			if state ~= nil and state.openUntil > clock() then
 				return
 			end
@@ -634,33 +615,31 @@ function BridgeWatchdog.new(options: {
 					error = message,
 					traceback = trace,
 				})
-				if useCircuit then
-					if state == nil then
-						state = { errors = 0, openUntil = 0, trippedCount = 0 }
-						circuitByName[name] = state
-					end
-					state.errors += 1
-					if state.errors >= circuitErrorLimit then
-						state.errors = 0
-						state.trippedCount += 1
-						state.openUntil = clock() + circuitCooldownSeconds
-						watchdog.recordIncident({
-							kind = "circuit_open",
-							source = name,
-							error = message,
-							details = {
-								cooldownSeconds = circuitCooldownSeconds,
-								trippedCount = state.trippedCount,
-							},
-						})
-					end
+				if state == nil then
+					state = { errors = 0, openUntil = 0, trippedCount = 0 }
+					circuitByName[name] = state
+				end
+				state.errors += 1
+				if state.errors >= CIRCUIT_ERROR_LIMIT then
+					state.errors = 0
+					state.trippedCount += 1
+					state.openUntil = clock() + CIRCUIT_COOLDOWN_SECONDS
+					watchdog.recordIncident({
+						kind = "circuit_open",
+						source = name,
+						error = message,
+						details = {
+							cooldownSeconds = CIRCUIT_COOLDOWN_SECONDS,
+							trippedCount = state.trippedCount,
+						},
+					})
 				end
 				return
 			end
 			if state ~= nil then
 				state.errors = 0
 			end
-			if elapsed >= slowSliceWarnSeconds then
+			if elapsed >= SLOW_SLICE_WARN_SECONDS then
 				watchdog.recordIncident({
 					kind = "slow_slice",
 					source = name,
@@ -680,7 +659,7 @@ function BridgeWatchdog.new(options: {
 			local now = clock()
 			local gap = now - lastBeat
 			lastBeat = now
-			if gap >= heartbeatStallSeconds then
+			if gap >= HEARTBEAT_STALL_SECONDS then
 				local culprit = busySpan() or lastFrameSpan
 				if culprit ~= nil or #activeSpans > 0 then
 					watchdog.recordIncident({

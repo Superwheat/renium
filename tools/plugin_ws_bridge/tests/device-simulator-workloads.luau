@@ -1009,6 +1009,13 @@ do
 	same(coroutine.status(expiredWorker), "dead", "a worker that timed out")
 end
 
+edit.fault.stall = "GetDeviceInfoAsync"
+local lister = #spawned + 1
+refused(edit, { action = "list" }, "timed out after 1.5s")
+edit.fault.stall = nil
+advance(0.1)
+same(coroutine.status(spawned[lister]), "dead", "a worker that waited for devices Studio never told it of")
+
 edit.fault.stall = "GetDeviceAsync"
 taskLibrary.spawn(function()
 	waitFrame()
@@ -1022,6 +1029,32 @@ local callsAfterCancel = #edit.calls
 resume(cancelledWorker)
 same(#edit.calls, callsAfterCancel, "engine calls after the lease ended")
 same(coroutine.status(cancelledWorker), "dead", "a cancelled worker")
+
+authorized = true
+taskLibrary.spawn(function()
+	repeat waitFrame() until simulator.device == "iphone_11"
+	taskLibrary.wait(0.3)
+	authorized = false
+end)
+local workers = #spawned
+refused(edit, { action = "set", device = "iPhone 11" }, "cancelled lease")
+advance(0.1)
+same(coroutine.status(spawned[workers + 1]), "dead", "a worker that waited for the screen when its lease ended")
+authorized = true
+
+-- The first capture waits for the seconds in which Studio still sets itself up,
+-- unless a request has shown that it is past them.
+for _, fault in { "none", "fail", "stall" } do
+	local young = dataModel("edit")
+	local waits = device(young, { action = "status", includeSettle = true }).settleSeconds
+	assert(waits > 2 and waits < 4, waits)
+	if fault ~= "none" then
+		young.fault[fault] = "GetDeviceAsync"
+		refused(young, { action = "status" }, if fault == "fail" then "GetDeviceAsync failed" else "timed out after 1.5s")
+		young.fault[fault] = nil
+		same(device(young, { action = "status", includeSettle = true }).settleSeconds, 0, `what is left of them after a {fault}`)
+	end
+end
 
 authorized = true
 simulator = newSimulator()

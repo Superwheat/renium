@@ -131,6 +131,7 @@ local Overlay = load("BridgeReferenceOverlay").create({
 	end,
 	writePropertyForSync = function(instance, name, value)
 		if refused[instance] then return false, refused[instance] end
+		if refused[name] then return false, refused[name] end
 		if name == "Look" then looks[instance] = value
 		elseif name == "Scale" then instance:SetAttribute("testScale", value)
 		else instance[name] = value end
@@ -236,6 +237,26 @@ do
 	refused[there.pointer] = "Value is closed"
 	ok, problem = pcall(prepare, there)
 	assert(not ok and string.find(tostring(problem), "Could not retain 1 package references", 1, true), tostring(problem))
+	there = staged()
+	refused.Look = "no content"
+	ok, problem = pcall(prepare, there)
+	assert(not ok and string.find(tostring(problem), "Could not retain 1 package content references", 1, true), tostring(problem))
+	there = staged()
+	undo = prepare(there)
+	Overlay.commitNative(undo, ctx, function() end)
+	refused.Look = "no content"
+	ok, problem = pcall(Overlay.rollbackNative, undo, ctx)
+	assert(not ok and string.find(tostring(problem), "Could not roll back 1 native import content references", 1, true), tostring(problem))
+
+	-- So does an edit beside the push, by its name.
+	there = staged()
+	undo = prepare(there)
+	undo.generationsByService.ServerStorage = 4
+	ok, problem = pcall(Overlay.commitNative, undo, {
+		allowedServices = ctx.allowedServices, studioChangeGeneration = function() return 5 end,
+		describeJournalChange = function(name) return `{name}.Wall (Size; live)` end,
+	}, function() end)
+	assert(not ok and string.find(tostring(problem), "Studio changed ServerStorage while native import was staged: ServerStorage.Wall (Size; live)", 1, true), tostring(problem))
 end
 
 do

@@ -40,3 +40,20 @@ assert(rows()[5][1] == 4 and rows()[5][6] == 3000, "a frame of three seconds")
 assert(select(2, rows()) == 7, "how long ago the first second began")
 run(1000, 0.5)
 assert(#rows() == 900, "old seconds go")
+-- What arrives is looked at ten times a second, not in every frame.
+do
+	local looks, clock, beat = 0, 0, nil
+	local counted = setmetatable({}, { __index = function(_, name)
+		looks += if name == "DataReceiveKbps" then 1 else 0
+		return 0
+	end })
+	BridgeReceived.watch(counted, {}, { Connect = function(_, run) beat = run end }, function() return clock end)
+	clock = 0.1
+	beat(0.1)
+	assert(looks == 1, "the first look")
+	for _ = 1, 50 do
+		clock += 1 / 64
+		beat(1 / 64)
+	end
+	assert(looks >= 7 and looks <= 9, `{looks - 1} looks in 0.8 s`)
+end

@@ -2080,14 +2080,6 @@ local function resolveEntryInstance(
 	then
 		return previousPathInstance
 	end
-	-- Lookup-only ancestors still carry the reconciler's established identity.
-	-- Check it before falling back to a desired path that may have moved.
-	if entry.anchorOnly and not entry.ambiguousSiblings then
-		if instanceAtPath() ~= nil and not claimedInstances[instanceAtPath()] and classCompatible(instanceAtPath()) then
-			return instanceAtPath()
-		end
-		return nil
-	end
 	if
 		entry.exactPathIdentity
 		and instanceAtPath() ~= nil

@@ -403,7 +403,7 @@ function module.new(services: { string }, given: { [string]: any }?)
 		getContentPropertyAliases = function() return {} end,
 		findCanonicalPropertyDescriptor = function(className, name)
 			local class = CLASSES[className]
-			return if class and (class.values and class.values[name] ~= nil or class.references and table.find(class.references, name)) then { serialization = "Serializes" } else nil
+			return if class and (class.values and class.values[name] ~= nil or class.references and table.find(class.references, name)) then { serialization = "Serializes", dataType = if name == "Transparency" then "Float32" else nil } else nil
 		end,
 		getReferencePropertyNames = function(className) return CLASSES[className] and CLASSES[className].references or {} end,
 		getObjectContentPropertyNames = function() return {} end,

@@ -726,6 +726,9 @@ do
 	assert(not ok and tostring(err):find("original parent ServerStorage.Public.Cars.Car.AntiRoll is missing", 1, true),
 		"A missing nested parent must not flatten AntiRollBarFL into ServerStorage")
 	assert(calls == 0, "Rollback must resolve parent identity without guessing a path")
+	local outside = { service = "ServerStorage", parent = missing, properties = { Size = 1, Anchored = 1, Name = 1, CFrame = 1 }, structural = true }
+	ok, err = pcall(resolve, outside, {})
+	assert(not ok and tostring(err):find("original parent AntiRoll is missing during rollback (properties: Anchored, CFrame, Name, Size; structural: true)", 1, true), err)
 	available = true
 	assert(not pcall(resolve, record, {}), "A same-path replacement is not proof of parent identity")
 	local moved = { Parent = exact, IsDescendantOf = function() return true end }

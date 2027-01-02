@@ -1349,16 +1349,17 @@ def press_a_world_part(ctx: Context):
 
 def viewport_clicks(ctx: Context):
     """PLAY-084: inp click clicks viewport points through the game's input, and right-down, wait,
-    right-up hold the right button; the Roblox menu corner is refused. The throughSystemUi case is
-    not scripted: no probed point of the fixture's viewport lies under Roblox UI that the engine
-    reports (see the matrix row)."""
+    right-up hold the right button; a point under Roblox's top bar reaches the game too, and the
+    answer names what was hidden for it."""
     _play(ctx)
     try:
         clicked = ctx.rbx("inp", "-p", "1", "click", "450,323", timeout=60)
         ctx.expect(clicked.get("actions") == 1 and clicked.get("inputMethod") == "virtual", f"inp click: {clicked.json}")
         right = ctx.rbx("inp", "-p", "1", "right-down", "450,323", "wait", "200", "right-up", "450,323", timeout=60)
         ctx.expect(right.get("actions") == 3, f"inp right-down wait 200 right-up: {right.json}")
-        ctx.expect_in("The engine reserves this point (the Roblox menu button)", ctx.rbx("inp", "-p", "1", "click", "30,30", ok=False, timeout=60).error, "menu corner")
+        for point in ("30,30", "90,30"):
+            under = ctx.rbx("inp", "-p", "1", "click", point, timeout=60)
+            ctx.expect_in("TopBarApp", str(under.pointer("/throughSystemUi/0/hid")), f"inp click {point} under the top bar")
     finally:
         _stop(ctx)
 

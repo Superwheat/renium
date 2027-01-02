@@ -96,6 +96,24 @@ do
 	assert(not codec.decode({ _type = "EnumItem", name = "0", enumType = "Foreign" }, "InputSink"))
 end
 
+-- A content that is an instance, where Studio takes that instance for one.
+do
+	local codec = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeValueCodec.module.luau"), { environment = {
+		game = { GetService = function() return {} end }, Enum = {},
+		Content = { fromObject = function(object)
+			assert(object == "image", "Unable to cast to Content")
+			return { Object = object }
+		end },
+	} })()
+	local function content(name)
+		return codec.decode({ _type = "Content", value = { _type = "Ref", name = name } }, nil, function(raw) return raw.name end)
+	end
+	local ok, value = content("image")
+	assert(ok and value.Object == "image", value)
+	ok, value = content("folder")
+	assert(not ok and value == "Content value must be a URI or object reference", value)
+end
+
 first = assert(source:find("local function restoreMeshGeometry(", 1, true))
 last = assert(source:find("local function setTagForSync(", first, true))
 for _, failure in { false, true } do

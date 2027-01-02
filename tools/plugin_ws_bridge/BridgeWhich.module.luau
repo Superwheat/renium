@@ -118,7 +118,7 @@ local function insteadOf(trait, instances): string
 			for _, tag in instance:GetTags() do
 				others[tag] = (others[tag] or 0) + 1
 			end
-		elseif trait.name then
+		else
 			for name, value in instance:GetAttributes() do
 				others[name] = (others[name] or 0) + 1
 				if name == trait.name then

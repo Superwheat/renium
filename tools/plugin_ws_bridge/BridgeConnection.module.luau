@@ -167,9 +167,6 @@ function BridgeConnection.createTransactionOutcomeStore(ttlSeconds: number, maxR
 				retained[#retained + 1] = record
 			end
 		end
-		if #retained <= maxRecords then
-			return
-		end
 		table.sort(retained, function(a, b)
 			return a.completedAt < b.completedAt
 		end)
@@ -221,22 +218,12 @@ function BridgeConnection.create(context)
 	local pendingRuntimeSettingsKey = context.settingsPrefix .. "pendingRuntimeSettingChanges"
 	local pendingRuntimeSettingChanges = {}
 	local runtimeSettingsSeq = 0
-	do
-		local stored = plugin:GetSetting(pendingRuntimeSettingsKey)
-		if type(stored) == "table" then
-			runtimeSettingsSeq = math.max(0, math.floor(tonumber(stored.seq) or 0))
-			if type(stored.changes) == "table" then
-				for key, entry in pairs(stored.changes) do
-					if type(key) == "string" and type(entry) == "table" then
-						local seq = math.max(0, math.floor(tonumber(entry.seq) or 0))
-						local value = SettingsModule.normalizeRuntimeSetting(key, entry.value)
-						if seq > 0 and value ~= nil then
-							pendingRuntimeSettingChanges[key] = { seq = seq, value = value }
-							runtimeSettingsSeq = math.max(runtimeSettingsSeq, seq)
-						end
-					end
-				end
-			end
+	local untold = plugin:GetSetting(pendingRuntimeSettingsKey)
+	for key, entry in if untold then untold.changes else {} do
+		local value = SettingsModule.normalizeRuntimeSetting(key, entry.value)
+		if value ~= nil then
+			pendingRuntimeSettingChanges[key] = { seq = entry.seq, value = value }
+			runtimeSettingsSeq = math.max(runtimeSettingsSeq, entry.seq)
 		end
 	end
 	local channels = {}
@@ -335,10 +322,7 @@ function BridgeConnection.create(context)
 			plugin:SetSetting(pendingRuntimeSettingsKey, nil)
 			return
 		end
-		plugin:SetSetting(pendingRuntimeSettingsKey, {
-			seq = runtimeSettingsSeq,
-			changes = pendingRuntimeSettingChanges,
-		})
+		plugin:SetSetting(pendingRuntimeSettingsKey, { changes = pendingRuntimeSettingChanges })
 	end
 
 	local function queueRuntimeSettingChange(key, value)
@@ -349,9 +333,7 @@ function BridgeConnection.create(context)
 		}
 		savePendingRuntimeSettingChanges()
 		Config.newsForEditor += 1
-		if Config.studioChanges then
-			Config.studioChanges.signalChange()
-		end
+		Config.studioChanges.signalChange()
 	end
 
 	function Config.getBridgeSettings()

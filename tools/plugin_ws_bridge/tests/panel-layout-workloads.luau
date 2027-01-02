@@ -109,3 +109,16 @@ for _ = 1, 2 do
 	table.remove(frame)()
 	assert(arranged == 1, "and lays the row out once")
 end
+-- A row that is made in a narrow window has its control below its text from the
+-- first frame on.
+do
+	local function thing() return { GetPropertyChangedSignal = function() return { Connect = function() end } end, AbsoluteSize = { X = limit - 1 } } end
+	local first = assert(string.find(source, "local function makeRow(", 1, true))
+	local last = assert(string.find(source, "\nend\n", first, true))
+	local makeRow = luau.load(`{string.sub(source, first, last + 4)}\nreturn makeRow`, { environment = constants({
+		Instance = { new = thing }, makeText = thing, addPadding = function() end, addVerticalList = function() end, table = table,
+		Enum = { AutomaticSize = {} }, task = { defer = function() error("nothing has changed yet") end },
+	}) })()
+	local host = makeRow(thing(), "Port", "Where Renium listens", 1, { text = {}, dimmed = {}, dividers = {} }, true, 120)
+	assert(host.Parent.Name == "Left" and host.Position.xs == 0 and host.Parent.Size.X == 0, "below its text")
+end

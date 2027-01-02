@@ -595,6 +595,16 @@ do
 	equal(Status.view(state).subtitle, "Live Sync is paused. Changes will wait.", "paused watcher is explicit")
 end
 
+do
+	-- Of several instances of one name the one with the most of the values, unless two have as many.
+	local function has(one, name, value) return one[name] == value end
+	local most, less = { A = 1, B = 2 }, { A = 1 }
+	local function choose(candidates) return CandidateMatch.choose(candidates, { A = 1, B = 2, C = 3 }, {}, has, has, has) end
+	equal(choose({ most, less }), most, "the closest, though another fits in part")
+	equal(choose({ less, most }), most, "the closest, though it comes later")
+	equal(choose({ less, { A = 1 } }), nil, "two that fit as well")
+end
+
 local uploadedTransactions = {}
 local uploads = TransactionUpload.create(function(transaction)
 	uploadedTransactions[#uploadedTransactions + 1] = transaction
@@ -755,6 +765,11 @@ local reference = Identity.serializeRefValue(state, child)
 equal(reference._type, "Ref", "reference type")
 equal(reference.instanceId, "2a", "reference id")
 
+local notANumber = 0 / 0
+equal(ValueEquality.exactValuesEqual(notANumber, notANumber), true, "no number is the same as no number")
+equal(ValueEquality.exactValuesEqual(1, 1.0000001), false, "exact numbers")
+equal(ValueEquality.exactValuesEqual(roblox.CFrame.new(notANumber, 0, 0), roblox.CFrame.new(notANumber, 0, 0)), true, "a place that is no number")
+equal(ValueEquality.exactValuesEqual(roblox.CFrame.new(1, 0, 0), roblox.CFrame.new(1.0000002, 0, 0)), false, "exact places")
 equal(ValueEquality.valuesEqual(1, 1.00005), false, "small numeric edits remain changes")
 equal(ValueEquality.valuesEqual(1, 1.0000001), true, "f32 readback rounding")
 equal(ValueEquality.valuesEqual(1, 1.001), false, "number difference")

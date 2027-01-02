@@ -2375,6 +2375,7 @@ do
 			attributes.Removed = nil
 			relay.Changed:Fire(fresh)
 			observer.finishNativeImportObservations("relay", { ["relay-fresh"] = "Folder" })
+			assert(observer.describeJournalChange("ReplicatedStorage") == "RelayIncoming (attributes; native incoming)", observer.describeJournalChange("ReplicatedStorage"))
 			local records = observer.drainChangeJournal("relay")
 			assert(#records == 1 and records[1].attributesSnapshot.Keep == false
 				and records[1].attributesSnapshot.Removed == nil, "native snapshot lost false or deletion")
