@@ -8,27 +8,37 @@ use anyhow::{Context, Result};
 /// own plugins draws, which neither UI Automation nor the macOS accessibility
 /// tree can reach. Before Renium opens a place, its recovery files are moved to
 /// `AutoSaves/Archived` under the names Studio's Ignore gives them, so the
-/// dialog has nothing to ask about and the files stay recoverable.
-pub(crate) fn set_aside_recovery_files(place_name: &str) {
-    let Some(directory) = auto_saves_directory() else {
-        return;
-    };
+/// dialog has nothing to ask about and the files stay recoverable. Says so where
+/// the newest has work that the place, last saved at `saved`, lacks: nobody is
+/// asked about it any more.
+pub(crate) fn set_aside_recovery_files(
+    place_name: &str,
+    saved: Option<SystemTime>,
+) -> Option<String> {
+    let directory = auto_saves_directory()?;
     match archive_recovery_files(&directory, place_name, SystemTime::now()) {
-        Ok(0) => {}
-        Ok(moved) => crate::app::output::log_global(
-            2,
-            format_args!(
-                "[renium] Set aside {moved} Studio recovery file(s) for {place_name} in {}",
-                directory.join("Archived").display()
-            ),
-        ),
-        Err(error) => crate::app::output::log_global(
-            2,
-            format_args!(
-                "[renium] Could not set aside Studio recovery files for {place_name}: {error:#}"
-            ),
-        ),
+        Ok(moved) => tell(moved, saved),
+        Err(error) => {
+            crate::app::output::log_global(
+                2,
+                format_args!(
+                    "[renium] Could not set aside Studio recovery files for {place_name}: {error:#}"
+                ),
+            );
+            None
+        }
     }
+}
+
+fn tell(moved: Vec<(SystemTime, PathBuf)>, saved: Option<SystemTime>) -> Option<String> {
+    let (at, file) = moved.into_iter().max()?;
+    saved.is_none_or(|saved| at > saved).then(|| {
+        format!(
+            "Studio ended earlier with work in this place that nobody saved, and kept it as it was at {}: {}. If it is not yours, tell the user.",
+            crate::app::report::utc_stamp(at),
+            file.display()
+        )
+    })
 }
 
 fn auto_saves_directory() -> Option<PathBuf> {
@@ -42,17 +52,22 @@ fn auto_saves_directory() -> Option<PathBuf> {
     Some(roblox.join("RobloxStudio/AutoSaves"))
 }
 
-fn archive_recovery_files(directory: &Path, place_name: &str, now: SystemTime) -> Result<usize> {
+/// What it moved, and when Studio had written each.
+fn archive_recovery_files(
+    directory: &Path,
+    place_name: &str,
+    now: SystemTime,
+) -> Result<Vec<(SystemTime, PathBuf)>> {
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => {
             return Err(error).with_context(|| format!("Failed to read {}", directory.display()));
         }
     };
     let archive = directory.join("Archived");
     let stamp = archive_stamp(now);
-    let mut moved = 0;
+    let mut moved = Vec::new();
     for entry in entries.flatten() {
         let file_name = entry.file_name();
         let Some(stem) = file_name
@@ -64,6 +79,7 @@ fn archive_recovery_files(directory: &Path, place_name: &str, now: SystemTime) -
         fs::create_dir_all(&archive)
             .with_context(|| format!("Failed to create {}", archive.display()))?;
         let target = archive.join(format!("{stem}_{stamp}.rbxl"));
+        let written = entry.metadata().and_then(|file| file.modified());
         fs::rename(entry.path(), &target).with_context(|| {
             format!(
                 "Failed to move {} to {}",
@@ -71,7 +87,7 @@ fn archive_recovery_files(directory: &Path, place_name: &str, now: SystemTime) -
                 target.display()
             )
         })?;
-        moved += 1;
+        moved.push((written.unwrap_or(UNIX_EPOCH), target));
     }
     Ok(moved)
 }
@@ -145,7 +161,17 @@ mod tests {
             fs::write(directory.join(name), name).unwrap();
         }
         let now = UNIX_EPOCH + std::time::Duration::from_secs(1_790_730_945);
-        assert_eq!(archive_recovery_files(&directory, "place", now).unwrap(), 2);
+        let moved = archive_recovery_files(&directory, "place", now).unwrap();
+        assert_eq!(moved.len(), 2);
+        let before = moved[0].0 - std::time::Duration::from_secs(1);
+        let after = SystemTime::now() + std::time::Duration::from_secs(1);
+        let last = moved.iter().max().unwrap().1.display().to_string();
+        for saved in [None, Some(before)] {
+            let told = tell(moved.clone(), saved).unwrap();
+            assert!(told.contains(&last), "{told}");
+        }
+        assert_eq!(tell(moved, Some(after)), None, "the place has all of it");
+        assert_eq!(tell(Vec::new(), None), None);
         let archived = directory.join("Archived");
         assert_eq!(
             fs::read_to_string(archived.join("place_AutoRecovery_3_20260930_011545.rbxl")).unwrap(),

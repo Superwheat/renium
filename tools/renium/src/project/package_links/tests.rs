@@ -1173,6 +1173,400 @@ fn replacing_a_target_keeps_package_internal_references() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// What a linked car holds, as its package has it at `at` and turned by
+/// `turn` about the Y axis.
+fn placed_car(root: usize, at: [f64; 3], turn: f64) -> Vec<SettingsBytecodeInstance> {
+    let place = |own: [f64; 3]| {
+        let (sin, cos) = turn.sin_cos();
+        let (x, z) = (cos * own[0] + sin * own[2], cos * own[2] - sin * own[0]);
+        json!({"_type": "CFrame", "components": [
+            at[0] + x, at[1] + own[1], at[2] + z, cos, 0.0, sin, 0.0, 1.0, 0.0, -sin, 0.0, cos,
+        ]})
+    };
+    let mut car = settings_instance("car", "Car", "Model", (root > 0).then_some(0));
+    car.properties.insert("WorldPivot".into(), place([0.0; 3]));
+    car.properties
+        .insert("Tags".into(), json!(["Vehicle", "Ready"]));
+    let mut body = settings_instance("body", "Body", "Part", Some(root));
+    body.properties
+        .insert("CFrame".into(), place([0.0, 2.0, 0.0]));
+    body.properties.insert("Transparency".into(), json!(0.5));
+    let mut seat = settings_instance("seat", "Seat", "Part", Some(root));
+    seat.properties
+        .insert("CFrame".into(), place([1.0, 3.0, -4.0]));
+    let mut driver = settings_instance("driver", "Driver", "ObjectValue", Some(root));
+    driver.properties.insert(
+        "Value".into(),
+        json!({"_type": "Ref", "instanceIndex": root + 2, "settingsId": "seat"}),
+    );
+    let mut script = settings_instance("main", "Main", "ModuleScript", Some(root));
+    script
+        .properties
+        .insert("Source".into(), json!("local a = 1\nreturn a\n"));
+    vec![car, body, seat, driver, script]
+}
+
+/// A linked model may stand elsewhere, and Studio gives a copy ids, caches
+/// and an order of its own: none of it is an edit. What is one is named.
+#[test]
+fn a_copy_that_stands_elsewhere_is_the_package_and_a_difference_is_named() {
+    let package = settings_document(placed_car(0, [0.0; 3], 0.0));
+    let fingerprint = package_document_fingerprint(&package).unwrap();
+    let mut copy = settings_document(vec![settings_instance(
+        "root",
+        "ServerStorage",
+        "ServerStorage",
+        None,
+    )]);
+    copy.instances
+        .extend(placed_car(1, [5000.0, 10.0, -3000.0], 0.7));
+    let named = |document: &SettingsBytecode, name: &str| {
+        (document.instances.iter())
+            .position(|instance| instance.name == name)
+            .unwrap()
+    };
+    // Another order of the children, which the reference follows.
+    copy.instances.swap(2, 5);
+    copy.instances.swap(3, 4);
+    let seat = named(&copy, "Seat");
+    let driver = named(&copy, "Driver");
+    copy.instances[driver].properties["Value"]["instanceIndex"] = json!(seat);
+    for (index, instance) in copy.instances.iter_mut().enumerate() {
+        for id in ["UniqueId", "HistoryId"] {
+            instance.properties.insert(
+                id.into(),
+                json!({"_type": "UniqueId", "value": format!("{index:032x}")}),
+            );
+        }
+        instance
+            .attributes
+            .insert("RBX_Kept".into(), json!("by the engine"));
+    }
+    let car = &mut copy.instances[1].properties;
+    car["Tags"] = json!(["Ready", "Vehicle"]);
+    car.insert(
+        "SerializedOverrides".into(),
+        json!({"_type": "BinaryString", "base64": ""}),
+    );
+    let body = named(&copy, "Body");
+    let body_values = &mut copy.instances[body].properties;
+    body_values.insert("CanCollide".into(), json!(true));
+    let noisy = body_values["CFrame"]["components"][0].as_f64().unwrap() + 0.004;
+    body_values["CFrame"]["components"][0] = json!(noisy);
+    let main = named(&copy, "Main");
+    let text = &mut copy.instances[main].properties;
+    text["Source"] = json!("local a = 1\r\nreturn a\r\n");
+    text.insert(
+        "ScriptGuid".into(),
+        json!("{00000000-0000-0000-0000-000000000001}"),
+    );
+
+    let target = ["Car".to_string()];
+    let compare = |document: &SettingsBytecode| {
+        let at = ("ServerStorage", &target[..], &[1_usize][..]);
+        let difference = package_target_difference(document, at.0, at.1, at.2, &package).unwrap();
+        let matches =
+            package_target_matches(document, at.0, at.1, at.2, &package, &fingerprint).unwrap();
+        assert_eq!(matches, difference.is_none(), "{difference:?}");
+        difference
+    };
+    assert_eq!(compare(&copy), None);
+
+    type Edit = fn(&mut SettingsBytecode, usize);
+    let edits: [(&str, Edit, &[&str]); 6] = [
+        (
+            "Body",
+            |copy, at| copy.instances[at].properties["Transparency"] = json!(0.25),
+            &[
+                "Body",
+                "Part",
+                "property Transparency: target 0.25 vs package 0.5",
+            ],
+        ),
+        (
+            "Body",
+            |copy, at| {
+                let x = &mut copy.instances[at].properties["CFrame"]["components"][0];
+                *x = json!(x.as_f64().unwrap() + 0.1);
+            },
+            &["Body", "property CFrame"],
+        ),
+        (
+            "Seat",
+            |copy, at| {
+                copy.instances[at]
+                    .attributes
+                    .insert("Side".into(), json!("left"));
+            },
+            &["Seat", "attribute Side: target \"left\" vs package absent"],
+        ),
+        (
+            "Driver",
+            |copy, at| {
+                copy.instances[at].properties["Value"] =
+                    json!({"_type": "Ref", "instanceIndex": 1, "settingsId": "car"});
+            },
+            &["Driver", "property Value"],
+        ),
+        (
+            "Main",
+            |copy, at| copy.instances[at].properties["Source"] = json!("return 2\n"),
+            &["Main", "property Source", "return 2"],
+        ),
+        (
+            "Car",
+            |copy, at| {
+                let extra = settings_instance("extra", "Extra", "Folder", Some(at));
+                copy.instances.push(extra);
+            },
+            &["target has 6 instances, package 5"],
+        ),
+    ];
+    for (name, edit, words) in edits {
+        let mut edited = copy.clone();
+        edit(&mut edited, named(&copy, name));
+        let difference = compare(&edited).unwrap_or_default();
+        for word in words {
+            assert!(difference.contains(word), "{name}: {difference}");
+        }
+    }
+}
+
+/// A place whose store holds one id twice takes the link all the same: the
+/// copy keeps the ids it had, and takes another where its own is taken.
+#[test]
+fn a_copy_takes_fresh_ids_where_its_own_are_taken() {
+    let root = temp_dir("link-duplicate-ids");
+    let package = settings_document(placed_car(0, [0.0; 3], 0.0));
+    let mut instances = vec![settings_instance(
+        "root",
+        "ServerStorage",
+        "ServerStorage",
+        None,
+    )];
+    instances.extend(placed_car(1, [0.0; 3], 0.0));
+    instances.push(settings_instance("seat", "Elsewhere", "Folder", Some(0)));
+    let mut document = settings_document(instances);
+    materialize_package_target(
+        &mut document,
+        PackageMaterialization {
+            service_dir: &root.join("src").join("ServerStorage"),
+            service: "ServerStorage",
+            target_segments: &["Car".to_string()],
+            target_ordinals: &[],
+            package: &package,
+            label: "Package",
+            filesystem_target: true,
+            plans_removals: true,
+            external_references: &HashSet::new(),
+            displace_into: None,
+        },
+    )
+    .unwrap();
+    let id = |name: &str| {
+        let mut found = (document.instances.iter()).filter(|instance| instance.name == name);
+        let id = found.next().unwrap().settings_id.clone();
+        assert!(found.next().is_none(), "{name}");
+        id
+    };
+    assert_eq!(
+        [id("Elsewhere"), id("Car"), id("Body")],
+        ["seat", "car", "body"]
+    );
+    assert_ne!(id("Seat"), "seat");
+    let ids = (document.instances.iter())
+        .map(|instance| instance.settings_id.as_str())
+        .collect::<HashSet<_>>();
+    assert_eq!(ids.len(), document.instances.len());
+    let driver = (document.instances.iter())
+        .find(|instance| instance.name == "Driver")
+        .unwrap();
+    assert_eq!(driver.properties["Value"]["settingsId"], json!(id("Seat")));
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// The places of a shared link that differ are named with the instance and
+/// the property, and a file that somebody put into a copy counts too.
+#[test]
+fn a_shared_copy_that_differs_names_what_differs() {
+    let fixture = shared_fixture("shared-link-difference");
+    share_public(&fixture, false);
+    let check = || {
+        let mut args = test_link_apply_args(&fixture.race);
+        args.check = true;
+        match capture_json_output(|| link_apply(args)) {
+            Ok(result) => result.to_string(),
+            Err(error) => format!("{error:#}"),
+        }
+    };
+    let ok = json!({ "race": "ok" });
+    let differs = json!({ "race": "drift" });
+    assert_eq!(shared_status(&fixture.root)["places"], ok);
+    let clean = check();
+    assert!(clean.contains("\"drift\":null"), "{clean}");
+
+    let theme = |value: &'static str| {
+        SharedFixture::edit_public_child(&fixture.race, "Panel", |panel| {
+            panel.attributes["Theme"] = json!(value);
+        });
+    };
+    theme("light");
+    let status = shared_status(&fixture.root);
+    assert_eq!(status["places"], differs);
+    let said = "attribute Theme: target \"light\" vs package \"dark\"";
+    let named = status["drift"]["race"].as_str().unwrap();
+    assert!(named.contains("Panel") && named.contains(said), "{named}");
+    let checked = check();
+    assert!(checked.replace('\\', "").contains(said), "{checked}");
+    theme("dark");
+    assert_eq!(shared_status(&fixture.root)["places"], ok);
+
+    let public = fixture
+        .race
+        .join("src")
+        .join("ReplicatedStorage")
+        .join("Public");
+    let stray = public.join("Mine.luau");
+    fs::write(&stray, "return 'mine'").unwrap();
+    let status = shared_status(&fixture.root);
+    assert_eq!(status["places"], differs);
+    let named = status["drift"]["race"].as_str().unwrap();
+    assert!(
+        named.starts_with("stray file ") && named.ends_with("Mine.luau"),
+        "{named}"
+    );
+    let checked = check();
+    assert!(checked.contains("stray file "), "{checked}");
+    link_apply(test_link_apply_args(&fixture.race)).unwrap();
+    assert_eq!(shared_status(&fixture.root)["places"], ok);
+    assert!(!stray.exists());
+    let kept = fixture.race.join(".renium/link-replaced/public/Mine.luau");
+    assert_eq!(fs::read_to_string(kept).unwrap(), "return 'mine'");
+    let _ = fs::remove_dir_all(&fixture.root);
+}
+
+/// A script that somebody put into a read-only copy is not in the package:
+/// the check names its file, and the link waits until it is out of the way.
+#[test]
+fn a_file_beside_a_linked_copy_is_named_and_stays() {
+    let root = temp_dir("link-stray-file");
+    crate::tests::support::write_packed_link_project(&root);
+    link_apply(test_link_apply_args(&root)).unwrap();
+    let check = || {
+        let mut args = test_link_apply_args(&root);
+        args.check = true;
+        match capture_json_output(|| link_apply(args)) {
+            Ok(result) => result.to_string(),
+            Err(error) => format!("{error:#}"),
+        }
+    };
+    let clean = check();
+    assert!(clean.contains("\"drift\":null"), "{clean}");
+    let stray = root.join("src/ReplicatedStorage/Shared/Mine.luau");
+    fs::write(&stray, "return 'mine'").unwrap();
+    assert!(check().contains("stray file "), "{}", check());
+    assert_eq!(test_link_status(&root)["targets"][0]["drift"], json!(true));
+    let refused = link_apply(test_link_apply_args(&root)).unwrap_err();
+    let refused = format!("{refused:#}");
+    assert!(
+        refused.contains("an unowned file that Renium will not delete")
+            && refused.contains("Mine.luau"),
+        "{refused}"
+    );
+    assert_eq!(fs::read_to_string(&stray).unwrap(), "return 'mine'");
+    fs::remove_file(&stray).unwrap();
+    link_apply(test_link_apply_args(&root)).unwrap();
+    assert_eq!(check(), clean);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// However many copies a package has, a push reads it once.
+#[test]
+fn a_push_reads_a_package_with_many_copies_once() {
+    let root = temp_dir("link-package-reads");
+    crate::tests::support::write_packed_link_project(&root);
+    let store = root.join("instances").join("ReplicatedStorage.renium");
+    let mut document = SettingsBytecode::read_file(&store).unwrap();
+    let mut targets = vec![json!(["ReplicatedStorage", "Shared"])];
+    for copy in 0..12 {
+        let name = format!("Shared{copy}");
+        targets.push(json!(["ReplicatedStorage", &name]));
+        let at = document.instances.len();
+        document.instances.push(settings_instance(
+            format!("copy:{copy}"),
+            name,
+            "Folder",
+            Some(0),
+        ));
+        let mut util = document.instances[2].clone();
+        util.settings_id = format!("util:{copy}");
+        util.parent_index = Some(at);
+        document.instances.push(util);
+    }
+    document.write_file(&store).unwrap();
+    let targets = (targets.iter())
+        .map(|path| json!({"service": "ReplicatedStorage", "path": path}))
+        .collect::<Vec<_>>();
+    let link = json!({"version": 1, "broken": [], "links": [{
+        "id": "shared", "readOnly": true, "targets": targets,
+        "source": {"type": "local", "path": "links/shared.renium"},
+    }]});
+    fs::write(root.join("renium-link.json"), link.to_string()).unwrap();
+    READ_ONLY_PACKAGE_READS.set(0);
+    collect_editor_changes(&PushEditorChangesArgs {
+        changed_paths: vec![store],
+        ..PushEditorChangesArgs::new(
+            ProjectSourceArgs::at(&root),
+            BridgeConnectionArgs::local(0.0),
+        )
+    })
+    .unwrap();
+    assert_eq!(READ_ONLY_PACKAGE_READS.get(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A link whose copy was edited in the files stands in the way of what would
+/// push it, and of nothing else.
+#[test]
+fn a_push_asks_only_the_links_it_can_reach() {
+    let root = temp_dir("link-push-reach");
+    crate::tests::support::write_packed_link_project(&root);
+    let store = root.join("instances").join("ReplicatedStorage.renium");
+    let mut document = SettingsBytecode::read_file(&store).unwrap();
+    document.instances[1]
+        .attributes
+        .insert("Edited".into(), json!(true));
+    for (id, name, parent) in [("editor:3", "Free", 0), ("editor:4", "Leaf", 3)] {
+        document
+            .instances
+            .push(settings_instance(id, name, "Folder", Some(parent)));
+    }
+    document.write_file(&store).unwrap();
+    let push = |ids: &[&str]| {
+        collect_editor_changes(&PushEditorChangesArgs {
+            changed_paths: vec![store.clone()],
+            target_settings_ids: ids.iter().map(ToString::to_string).collect(),
+            ..PushEditorChangesArgs::new(
+                ProjectSourceArgs::at(&root),
+                BridgeConnectionArgs::local(0.0),
+            )
+        })
+        .map(drop)
+        .map_err(|error| format!("{error:#}"))
+    };
+    for free in [&["editor:3"][..], &["editor:4"], &["editor:3", "editor:4"]] {
+        assert_eq!(push(free), Ok(()), "{free:?}");
+    }
+    for linked in [&[][..], &["editor:0"], &["editor:1"], &["editor:2"]] {
+        let refused = push(linked).unwrap_err();
+        assert!(
+            refused.contains("Cannot edit read-only link \"shared\""),
+            "{linked:?}: {refused}"
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// A renamed copy of a script goes on as the copy it is, as a renamed package
 /// does; one that is gone, and whose id stands on another script, does not.
 #[test]

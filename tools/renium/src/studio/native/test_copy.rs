@@ -887,6 +887,61 @@ mod tests {
     }
 
     #[test]
+    fn only_the_test_that_asks_for_its_copy_has_the_scripts() {
+        const NAME: &str = "studio::native::test_copy::tests::only_the_test_that_asks_for_its_copy_has_the_scripts";
+        if !crate::tests::support::runs_for_a_new_user(NAME) {
+            return;
+        }
+        let swaps = [swap(
+            "ServerScriptService/Main",
+            "Script",
+            Some("print('main')"),
+            Some("tried"),
+        )];
+        let has_them = |place: &Path| {
+            told(&fs::read(place).unwrap()).contains(&"Script /Server/Main: tried".to_string())
+        };
+        let until = |done: &dyn Fn() -> bool| {
+            let begun = std::time::Instant::now();
+            while !done() {
+                assert!(begun.elapsed() < Duration::from_secs(20));
+                thread::sleep(Duration::from_millis(3));
+            }
+        };
+        let pid = 4_000_000_001;
+        // An ordinary Play names its copy, and goes on once the folder is gone.
+        try_scripts(pid, &swaps).unwrap();
+        let waits = crate::app::update::user_data_dir().unwrap();
+        let waits = waits.join(format!("test-copy-{pid}"));
+        let place = crate::tests::support::temp_dir("tried").join("server.rbxl");
+        fs::write(&place, copy()).unwrap();
+        let named = waits.join("naming");
+        fs::write(&named, place.to_str().unwrap()).unwrap();
+        fs::rename(named, waits.join("place")).unwrap();
+        until(&|| !waits.exists());
+        assert!(has_them(&place));
+        scripts_tried(pid).unwrap();
+        assert!(scripts_tried(pid).is_err());
+
+        // An engine without a window leaves the copy where it was told to.
+        let waits = try_in_engine(pid, &swaps).unwrap();
+        fs::write(waits.join("writing"), copy()).unwrap();
+        fs::rename(waits.join("writing"), waits.join("place.rbxl")).unwrap();
+        let ready = waits.join("ready.rbxl");
+        until(&|| ready.exists());
+        assert!(has_them(&ready));
+        scripts_tried(pid).unwrap();
+        assert!(!waits.exists());
+
+        // A test that did not ask runs without them, and the next ends its wait.
+        let unasked = try_in_engine(pid, &swaps).unwrap();
+        try_scripts(pid, &swaps).unwrap();
+        assert!(!unasked.exists());
+        let error = scripts_tried(pid).unwrap_err().to_string();
+        assert!(error.contains(NOT_ASKED), "{error}");
+    }
+
+    #[test]
     fn the_server_of_a_test_finds_the_scripts_in_its_copy() {
         let root = crate::tests::support::temp_dir("test-copy");
         let folder = root.join("waits");

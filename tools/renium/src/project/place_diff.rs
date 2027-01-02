@@ -87,7 +87,10 @@ fn engine_managed_property(class_name: &str, name: &str, value: &Value) -> bool 
                 | "Part0Internal"
                 | "Part1Internal"
         )
-        || class_name == "WeldConstraint" && name == "State"
+        // A weld whose State is 0 is switched off.
+        || class_name == "WeldConstraint"
+            && name == "State"
+            && crate::rbx::encode::json_i64(value) != Some(0)
         // Studio regenerates a rig's tables whenever it loads them; a table it
         // has not filled yet is saved as an empty string.
         || class_name == "AnimationRigData"

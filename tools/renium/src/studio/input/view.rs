@@ -37,6 +37,7 @@ pub struct Place {
 }
 
 /// Where the content of a window begins in it, and its size with the frame.
+#[cfg(not(target_os = "macos"))]
 pub(crate) type Frame = [(i32, i32); 2];
 
 impl Place {
@@ -228,9 +229,24 @@ impl View {
     }
 }
 
-/// One picture of the view, all of it where the window shows a part.
-pub(super) fn picture(view: &Mutex<View>, drawn_size: DrawnSize<'_>) -> Result<Pixels> {
+/// One picture of the view, all of it where the window shows a part. Where that
+/// goes on showing another one, which `still` tells, the plugin has waited until
+/// this one was drawn. An interface `opened` in it was drawn once or twice, and
+/// gets a frame more.
+pub(super) fn picture(
+    view: &Mutex<View>,
+    drawn_size: DrawnSize<'_>,
+    (still, opened): (Option<&film::Still>, bool),
+) -> Result<Pixels> {
     const LIMIT: Duration = Duration::from_secs(3);
+    if let Some(still) = still {
+        if opened {
+            still.picture()?;
+        }
+        if let Some(pixels) = still.picture()? {
+            return Ok(pixels);
+        }
+    }
     let mut view = view.lock_recover();
     let pid = view.pid;
     let taken = view.picture(drawn_size, LIMIT, |place| match place.is_cut() {
@@ -389,6 +405,30 @@ mod tests {
             },
             ..View::new(0, 1)
         }
+    }
+
+    #[test]
+    fn a_screen_larger_than_its_window_is_cut() {
+        let place = |size, shown, scale| Place {
+            view: 1,
+            window: 7,
+            size,
+            scale,
+            shown,
+        };
+        for (size, shown, scale, cut) in [
+            ((400, 300), (0, 0, 400, 300), 1.0, false),
+            ((400, 300), (0, 0, 399, 300), 1.0, true),
+            // Studio's buttons cover a few rows at the top.
+            ((400, 300), (0, 8, 400, 292), 1.0, false),
+            ((400, 300), (0, 9, 400, 291), 1.0, true),
+            ((800, 600), (0, 16, 800, 584), 2.0, false),
+        ] {
+            let place = place(size, shown, scale);
+            assert_eq!(place.is_cut(), cut, "{place:?}");
+        }
+        let even = place((401, 301), (3, 5, 401, 301), 1.0).even();
+        assert_eq!((even.shown, even.size), ((3, 5, 400, 300), (401, 301)));
     }
 
     #[test]

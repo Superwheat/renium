@@ -11,7 +11,6 @@ use crate::roblox::schema::{
     TYPE_ID_UDIM, TYPE_ID_UDIM2, TYPE_ID_VECTOR2, TYPE_ID_VECTOR3,
 };
 use crate::snapshot::types::NativeOverlayItem;
-use crate::studio::bridge::SourcesByIndex;
 use crate::studio::native::editor::decode_bridge_buffer;
 
 pub(crate) fn decode_native_overlay_debug_ids(
@@ -674,31 +673,6 @@ pub(crate) fn parse_native_overlay_class_groups(
     Ok(out)
 }
 
-pub(crate) fn parse_source_range_batch(raw: &Value) -> Result<SourcesByIndex> {
-    let items = raw
-        .get("items")
-        .and_then(Value::as_array)
-        .with_context(|| "Source range payload items must be an array")?;
-    if items.len() % 2 != 0 {
-        bail!("Source range payload items must contain index/source pairs");
-    }
-
-    items
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|[index, source]| {
-            let index = index
-                .as_u64()
-                .context("Source range index must be a non-negative integer")?;
-            let source = source
-                .as_str()
-                .context("Source range value must be a string")?;
-            Ok((index as usize, source.to_string()))
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -919,17 +893,5 @@ mod tests {
             assert!(read(text, count).is_err(), "{text:?} as {count}");
         }
         assert!(decode_native_overlay_debug_ids(&Value::Null, "other", 0, 0).is_err());
-    }
-
-    #[test]
-    fn script_texts_belong_to_the_script_they_came_with() {
-        let texts = parse_source_range_batch(&json!({"items": [3, "print(3)", 12, ""]})).unwrap();
-        assert_eq!(
-            texts,
-            SourcesByIndex::from([(3, "print(3)".to_string()), (12, String::new())])
-        );
-        for items in [json!([3]), json!(["id:3", "x"]), json!([3, 4]), json!(null)] {
-            assert!(parse_source_range_batch(&json!({"items": items})).is_err());
-        }
     }
 }

@@ -1,29 +1,14 @@
 type ServiceState = {
 	instances: { Instance },
-	nativeExportOnly: boolean,
-	nativeSnapshotRoot: boolean?,
-	nativeLiveSnapshot: boolean?,
 	chosen: boolean?,
-	exportedInstances: { [Instance]: boolean }?,
-	isExportedInstance: ((Instance, string) -> boolean)?,
-	nonArchivableInstance: Instance?,
 	nonArchivableInstances: { Instance },
 	originalNonArchivableInstances: { [Instance]: boolean }?,
 	nativeDebugIdBuffer: buffer?,
-	nativeRootPropertyValues: { [string]: any }?,
 	classNames: { string },
-	classIdByName: { [string]: number },
-	rootClassName: string,
-	pathByInstance: { [Instance]: string },
 	pathSegmentsByInstance: { [Instance]: { string } },
 	pathOrdinalsByInstance: { [Instance]: { number } },
 	debugIdByInstance: { [Instance]: string | boolean },
 	instanceIdByInstance: { [Instance]: string | number | boolean },
-	scriptObjects: { LuaSourceContainer },
-	scriptIndices: { number }?,
-	scriptSources: { [string]: string },
-	scriptSourcesByIndex: { [number]: string },
-	nativeLuaSourceIndices: { number }?,
 	nativeNonArchivableIndices: { number }?,
 	nativeStructureGeneration: number?,
 	nativeArchivableGeneration: number?,
@@ -31,20 +16,13 @@ type ServiceState = {
 	nativeHierarchyGeneration: number?,
 	outsideReferences: { [Instance]: boolean },
 	siblingOrdinalsByParent: { [Instance]: { [Instance]: number } }?,
-	matchedSettingsIds: { { index: number, id: string } }?,
+	matchedSettingsIds: { { any } },
 	matchedSettingsIdVersion: number?,
-	scriptInstancesByIndex: { [number]: LuaSourceContainer }?,
-	scriptKeyByInstance: { [Instance]: string },
 	batchCacheByKey: { [string]: string },
 	batchCacheKeys: { string },
-	sourceBatchCacheByKey: { [string]: string },
-	sourceBatchCacheKeys: { string },
-	servicePropertySchemaByClass: { [string]: { { any } } }?,
 	hotPropertySchemaByClass: { [string]: { [string]: any } }?,
-	nameByIndex: { [number]: string },
 	classNameByIndex: { [number]: string },
-	classValueByIndex: { [number]: any },
-	parentIndexByIndex: { [number]: number | boolean },
+	classValueByIndex: { number },
 	requiresPcallByClassProperty: { [string]: { [string]: boolean } },
 }
 
@@ -121,7 +99,6 @@ function BridgePluginRuntime.start(context)
 
 	local HttpService = game:GetService("HttpService")
 	local EncodingService = game:GetService("EncodingService")
-	local ScriptEditorService = game:GetService("ScriptEditorService")
 	local Selection = game:GetService("Selection")
 
 	if not plugin then
@@ -219,13 +196,11 @@ function BridgePluginRuntime.start(context)
 	local FAST_RECONNECT_WINDOW_SECONDS = 8.0
 	local CONNECT_SESSION_TIMEOUT_SECONDS = 2.0
 	local DEBUG_BRIDGE_CONNECTION = false
-	local PARALLEL_SOURCE_BATCH_MIN_ITEMS = 24
 	local BRIDGE_VERSION = "0.8.2"
 	local BRIDGE_PROTOCOL_VERSION = "compact-v5"
 	local BRIDGE_BUILD_UNIX = 1798814996
 	local MAX_ACTIVE_DEMAND_SERIALIZERS = 4
 	local PERFORMANCE_ANSWER_SECONDS = 30
-	local MAX_SOURCE_BATCH_PATHS = 1024
 	local COMPACT_TYPE_IDS = {
 		Absent = 0,
 		Bool = 1,
@@ -252,6 +227,7 @@ function BridgePluginRuntime.start(context)
 		Faces = 22,
 		Ray = 23,
 	}
+	-- How a value is compared with that of a new instance without encoding it.
 	local FAST_COMPARE_EQUAL = 1
 	local FAST_COMPARE_VECTOR2 = 2
 	local FAST_COMPARE_VECTOR3 = 3
@@ -262,6 +238,24 @@ function BridgePluginRuntime.start(context)
 	local FAST_COMPARE_ENUM_VALUE = 8
 	local FAST_COMPARE_CFRAME = 9
 	local FAST_COMPARE_RECT = 10
+	local FAST_COMPARE_FONT = 11
+	local FAST_COMPARE_MODES = {
+		[COMPACT_TYPE_IDS.Bool] = FAST_COMPARE_EQUAL,
+		[COMPACT_TYPE_IDS.Number] = FAST_COMPARE_EQUAL,
+		[COMPACT_TYPE_IDS.String] = FAST_COMPARE_EQUAL,
+		[COMPACT_TYPE_IDS.ContentId] = FAST_COMPARE_EQUAL,
+		[COMPACT_TYPE_IDS.BinaryString] = FAST_COMPARE_EQUAL,
+		[COMPACT_TYPE_IDS.Vector2] = FAST_COMPARE_VECTOR2,
+		[COMPACT_TYPE_IDS.Vector3] = FAST_COMPARE_VECTOR3,
+		[COMPACT_TYPE_IDS.UDim] = FAST_COMPARE_UDIM,
+		[COMPACT_TYPE_IDS.UDim2] = FAST_COMPARE_UDIM2,
+		[COMPACT_TYPE_IDS.Color3] = FAST_COMPARE_COLOR3,
+		[COMPACT_TYPE_IDS.BrickColor] = FAST_COMPARE_BRICKCOLOR,
+		[COMPACT_TYPE_IDS.EnumItem] = FAST_COMPARE_ENUM_VALUE,
+		[COMPACT_TYPE_IDS.CFrame] = FAST_COMPARE_CFRAME,
+		[COMPACT_TYPE_IDS.Rect] = FAST_COMPARE_RECT,
+		[COMPACT_TYPE_IDS.Font] = FAST_COMPARE_FONT,
+	}
 	Config.LUA_SOURCE_CLASS = {
 		Script = true,
 		LocalScript = true,
@@ -491,6 +485,7 @@ function BridgePluginRuntime.start(context)
 		return epoch
 	end
 	Config.collisionGroups = CollisionGroupsModule
+	Config.quietValues = requireChildModule("BridgeQuietValues")
 	Config.terrainProof = requireChildModule("BridgeTerrainProof").create(ConnectionModule.profileStep)
 	Config.studioChanges = forEditing("BridgeStudioChanges", Config, ALLOWED_SERVICES)
 	pause()
@@ -549,6 +544,9 @@ function BridgePluginRuntime.start(context)
 		isSavedChange = Config.studioChanges.isSavedChange,
 		networkSimulation = networkSimulation,
 		renderQuality = renderQuality,
+		keepFront = function()
+			return requireChildModule("BridgeScriptDocuments").keepFront()
+		end,
 		watchDrawing = watchDrawing,
 		runtimeId = Config.bridgeRuntimeId,
 		bridgeRole = Config.bridgeRole,
@@ -610,6 +608,9 @@ function BridgePluginRuntime.start(context)
 		move = function(instance, parent)
 			Config.moveQuietly(instance, parent)
 		end,
+		unseen = function(change)
+			Config.unseen(change)
+		end,
 	})
 	local effects = whenNeeded("BridgeEffects")
 	Config.looks = whenNeeded("BridgeLooks", {
@@ -645,15 +646,30 @@ function BridgePluginRuntime.start(context)
 	if RunService:IsEdit() then
 		Config.looks.watch()
 	end
-	function Config.moveQuietly(instance, parent)
+	-- What Renium changes for a moment is no edit, neither for the files nor for
+	-- the user's undo or for Studio, which would ask to save it.
+	function Config.unseen(change)
 		if not RunService:IsEdit() then
-			instance.Parent = parent
-			return
+			return change()
 		end
+		requireChildModule("BridgeRun").withoutTrace(change)
+	end
+	local function quietly(expect, change)
 		BridgePluginRuntime.withSuppression(Config.studioChanges, function()
-			Config.studioChanges.expectParentChange(instance, parent)
-			instance.Parent = parent
+			expect()
+			Config.unseen(change)
 		end)
+	end
+	function Config.moveQuietly(instance, parent)
+		local function move()
+			instance.Parent = parent
+		end
+		if not RunService:IsEdit() then
+			return move()
+		end
+		quietly(function()
+			Config.studioChanges.expectParentChange(instance, parent)
+		end, move)
 	end
 	function Config.followSounds()
 		return requireChildModule("BridgeSounds").follow(RuntimeApi.pathOf)
@@ -678,6 +694,7 @@ function BridgePluginRuntime.start(context)
 		sight = whenNeeded("BridgeVisit").sight,
 		inside = whenNeeded("BridgeVisit").inside,
 		move = Config.moveQuietly,
+		unseen = Config.unseen,
 		pathOf = RuntimeApi.pathOf,
 		level = function()
 			local settings = renderQuality.handle({}).settings
@@ -715,14 +732,15 @@ function BridgePluginRuntime.start(context)
 			return device
 		end,
 		set = function(instance, property, value)
-			if not RunService:IsEdit() then
+			local function set()
 				instance[property] = value
-				return
 			end
-			BridgePluginRuntime.withSuppression(Config.studioChanges, function()
+			if not RunService:IsEdit() then
+				return set()
+			end
+			quietly(function()
 				Config.studioChanges.expectPropertyEvent(instance, property, value)
-				instance[property] = value
-			end)
+			end, set)
 		end,
 	})
 	Config.creatorApi = whenNeeded("BridgeCreatorApi", {
@@ -794,109 +812,11 @@ function BridgePluginRuntime.start(context)
 		end
 	end
 
-	local PROPERTY_CANDIDATES = {
-		"Archivable",
-		"Enabled",
-		"RunContext",
-		"Disabled",
-		"LinkedSource",
-		"Value",
-		"Name",
-		"ClassName",
-		"Parent",
-		"Part0",
-		"Part1",
-		"Attachment0",
-		"Attachment1",
-		"AutoLocalize",
-		"RootLocalizationTable",
-		"BackgroundColor3",
-		"BackgroundTransparency",
-		"BorderColor3",
-		"BorderSizePixel",
-		"Position",
-		"Size",
-		"AnchorPoint",
-		"Rotation",
-		"Visible",
-		"Text",
-		"TextColor3",
-		"TextSize",
-		"TextScaled",
-		"FontFace",
-		"Image",
-		"ImageColor3",
-		"ImageTransparency",
-		"Color",
-		"Transparency",
-		"ZIndex",
-		"LayoutOrder",
-		"Active",
-		"Selectable",
-		"CanvasSize",
-		"ScrollBarThickness",
-		"AutomaticCanvasSize",
-		"RichText",
-		"LineHeight",
-		"MaxVisibleGraphemes",
-		"SliceCenter",
-		"ScaleType",
-		"TileSize",
-		"Padding",
-		"CellPadding",
-		"CellSize",
-		"FillDirection",
-		"SortOrder",
-		"HorizontalAlignment",
-		"VerticalAlignment",
-		"ApplyStrokeMode",
-		"Thickness",
-		"Color3",
-		"Material",
-		"BrickColor",
-		"CanCollide",
-		"CanQuery",
-		"CanTouch",
-		"Massless",
-		"Anchored",
-		"CastShadow",
-		"CFrame",
-		"Orientation",
-		"AssemblyLinearVelocity",
-		"AssemblyAngularVelocity",
-		"Shape",
-		"Reflectance",
-		"TopSurface",
-		"BottomSurface",
-		"LeftSurface",
-		"RightSurface",
-		"FrontSurface",
-		"BackSurface",
-		"LightInfluence",
-		"Brightness",
-		"ClockTime",
-		"FogColor",
-		"FogEnd",
-		"FogStart",
-		"GeographicLatitude",
-		"GlobalShadows",
-		"EnvironmentDiffuseScale",
-		"EnvironmentSpecularScale",
-		"Ambient",
-		"OutdoorAmbient",
-		"Technology",
-	}
-
 	local NO_DEFAULTS = {}
 	local NO_PROPERTIES = {}
-	local DEFAULT_PROPERTY_CACHE: { [string]: any } = {}
 	local DEFAULT_TRANSPORT_PROPERTY_CACHE: { [string]: any } = {}
-	local DEFAULT_TRANSPORT_FAST_COMPARE_CACHE: { [string]: any } = {}
 	local ENUM_VALUE_NAMES_BY_TYPE_CACHE: { [string]: any } = {}
-	local CLASS_PROPERTY_CANDIDATES_CACHE: { [string]: any } = {}
 	local CLASS_PROPERTY_SCHEMA_CACHE: { [string]: any } = {}
-	local configuredExportAllProperties = plugin:GetSetting(SETTINGS_PREFIX .. "exportAllProperties")
-	local EXPORT_ALL_PROPERTIES = configuredExportAllProperties == true
 	local PROPERTY_SCHEMAS_BY_CLASS: { [string]: { { any } } } =
 		PropertySchemaModule.buildSchemasFromRbxDom(RbxDomDatabase, COMPACT_TYPE_IDS, StudioApiSchemaModule)
 	local PROPERTY_CANDIDATES_BY_CLASS: { [string]: { string } } =
@@ -915,8 +835,6 @@ function BridgePluginRuntime.start(context)
 		if cached ~= nil then
 			table.clear(cached.batchCacheByKey)
 			table.clear(cached.batchCacheKeys)
-			table.clear(cached.sourceBatchCacheByKey)
-			table.clear(cached.sourceBatchCacheKeys)
 			cached.nativeContentGeneration = nil
 		end
 	end
@@ -1144,18 +1062,6 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeConnectionStatus = "Disconnected"
 
 	local editorSyncStats = {
-		requests = 0,
-		lastMs = 0,
-		sourceCreated = 0,
-		sourceUpdated = 0,
-		sourceDeleted = 0,
-		instanceCreated = 0,
-		instanceReplaced = 0,
-		instanceDeleted = 0,
-		propertyUpdated = 0,
-		attributeUpdated = 0,
-		noops = 0,
-		errors = 0,
 		lastAtUnix = 0,
 		lastOk = true,
 	}
@@ -1178,9 +1084,8 @@ function BridgePluginRuntime.start(context)
 		end)
 	end
 	local getClassPropertySchema
-	local encodeSchemaComparableValue
+	local comparableDefault
 	local propertyKey
-	local serializeAttributesCompactV5
 	local prepareService
 	local getState
 
@@ -1313,18 +1218,10 @@ function BridgePluginRuntime.start(context)
 	function Config.updateStatusText()
 		if not ui.updateStatus then return end
 		local statusState = {
-			bridgeVersion = BRIDGE_VERSION,
-			bridgeBuildUnix = BRIDGE_BUILD_UNIX,
-			codecVersion = CODEC_VERSION,
-			host = Config.bridgeHost,
-			ports = Config.bridgePorts,
 			connectionStatus = Config.bridgeConnectionStatus,
 			connectRequested = Config.bridgeConnectRequested,
 			channels = Config.bridgeChannels,
 			editorSyncStats = editorSyncStats,
-			runtimeId = Config.bridgeRuntimeId,
-			target = if game.PlaceId > 0 then `{game.Name} ({game.PlaceId})` else game.Name,
-			pendingReviewCount = ui.pendingReviewCount(),
 			pendingEditCount = Config.studioChanges.pendingChangeCount(),
 		}
 		ui.updateStatus(StatusModule.view(statusState))
@@ -1337,7 +1234,6 @@ function BridgePluginRuntime.start(context)
 	end
 
 	local refreshMatchedSettingsIds
-	local matchedSettingsIdsForRange
 	local function nativeExportGeneration(serviceName: string): number
 		-- ItemChanged covers ignored camera edits, but does not cover every
 		-- attribute event. The tracker covers those without another listener set.
@@ -1381,7 +1277,7 @@ function BridgePluginRuntime.start(context)
 		getState = function(serviceName: string)
 			return getState(serviceName)
 		end,
-		prepareNativeState = function(serviceName: string, scriptSourcesByInstance, chosenRoots: { Instance }?)
+		prepareNativeState = function(serviceName: string, chosenRoots: { Instance }?)
 			if chosenRoots ~= nil then
 				-- The first root is the snapshot's marker of the service.
 				local instances: { Instance } = { game:GetService(serviceName) }
@@ -1393,7 +1289,7 @@ function BridgePluginRuntime.start(context)
 						end
 					end
 				end
-				local _, state = prepareService(serviceName, true, nil, scriptSourcesByInstance, instances)
+				local state = prepareService(serviceName, true, instances)
 				state.chosen = true
 				return state
 			end
@@ -1414,34 +1310,17 @@ function BridgePluginRuntime.start(context)
 					table.clear(cached.batchCacheKeys)
 				end
 				cached.nativeHierarchyGeneration = hierarchyGeneration
-				table.clear(cached.sourceBatchCacheByKey)
-				table.clear(cached.sourceBatchCacheKeys)
-				table.clear(cached.scriptObjects)
-				table.clear(cached.scriptSourcesByIndex)
-				for _, instanceIndex in ipairs(cached.nativeLuaSourceIndices or {}) do
-					local instance = cached.instances[instanceIndex]
-					local source = if scriptSourcesByInstance then scriptSourcesByInstance[instance] else nil
-					if source ~= nil then
-						cached.scriptObjects[#cached.scriptObjects + 1] = instance
-						cached.scriptSourcesByIndex[instanceIndex] = source
-					end
-				end
 				if cached.nativeArchivableGeneration ~= archivableGeneration then
-					local nonArchivableInstances = cached.nonArchivableInstances or {}
-					local nonArchivableIndices = cached.nativeNonArchivableIndices or {}
-					table.clear(nonArchivableInstances)
-					table.clear(nonArchivableIndices)
-					local nonArchivableInstance = nil
+					local nonArchivableInstances = {}
+					local nonArchivableIndices = {}
 					if Config.studioChanges.hasNonArchivable(serviceName) ~= false then
 						for instanceIndex, instance in ipairs(cached.instances) do
 							if not instance.Archivable then
-								nonArchivableInstance = nonArchivableInstance or instance
 								nonArchivableInstances[#nonArchivableInstances + 1] = instance
 								nonArchivableIndices[#nonArchivableIndices + 1] = instanceIndex
 							end
 						end
 					end
-					cached.nonArchivableInstance = nonArchivableInstance
 					cached.nonArchivableInstances = nonArchivableInstances
 					cached.nativeNonArchivableIndices = nonArchivableIndices
 					cached.nativeArchivableGeneration = archivableGeneration
@@ -1454,7 +1333,7 @@ function BridgePluginRuntime.start(context)
 				return cached
 			end
 			local trackedInstances = Config.studioChanges.exportInstances(serviceName)
-			local _, state = prepareService(serviceName, true, nil, scriptSourcesByInstance, trackedInstances)
+			local state = prepareService(serviceName, true, trackedInstances)
 			state.nativeStructureGeneration = structureGeneration
 			state.nativeArchivableGeneration = archivableGeneration
 			state.nativeContentGeneration = contentGeneration
@@ -1488,9 +1367,6 @@ function BridgePluginRuntime.start(context)
 		end,
 		readRootProperties = function(serviceName: string, state: ServiceState)
 			return Config.readEditorBinaryRootProperties(serviceName, state)
-		end,
-		captureRootProperties = function(serviceName: string)
-			return Config.captureEditorBinaryRootProperties(serviceName)
 		end,
 		assertSessionOwnership = function(generation)
 			-- A plain source read runs outside the exclusive queue with no bound
@@ -1554,7 +1430,6 @@ function BridgePluginRuntime.start(context)
 		describeJournalChange = Config.studioChanges.describeJournalChange,
 		isStudioChangeTracking = Config.studioChanges.isTracking,
 		hasNonArchivable = Config.studioChanges.hasNonArchivable,
-		trackedExportInstances = Config.studioChanges.exportInstances,
 		attributeObservation = Config.studioChanges.attributeObservation,
 	})
 
@@ -1570,7 +1445,7 @@ function BridgePluginRuntime.start(context)
 				local settingsId = editorSync.matchedSettingsId(instance)
 				if settingsId ~= nil and not seen[settingsId] then
 					seen[settingsId] = true
-					rows[#rows + 1] = { index = index, id = settingsId }
+					rows[#rows + 1] = { index, settingsId }
 				end
 			end
 		end
@@ -1579,36 +1454,6 @@ function BridgePluginRuntime.start(context)
 		return true
 	end
 
-	matchedSettingsIdsForRange = function(
-		state: ServiceState,
-		startIndex: number,
-		count: number
-	): { { any } }?
-		refreshMatchedSettingsIds(state)
-		local finish = startIndex + count - 1
-		local rows = {}
-		local matched = state.matchedSettingsIds or {}
-		local low = 1
-		local high = #matched + 1
-		while low < high do
-			local middle = math.floor((low + high) / 2)
-			if matched[middle].index < startIndex then
-				low = middle + 1
-			else
-				high = middle
-			end
-		end
-		for index = low, #matched do
-			local row = matched[index]
-			if row.index > finish then
-				break
-			end
-			if row.index >= startIndex and row.index <= finish then
-				rows[#rows + 1] = { row.index - startIndex + 1, row.id }
-			end
-		end
-		return if #rows > 0 then rows else nil
-	end
 	local function tryReadModelPivotProperty(instance: Instance, propertyName: string): (boolean, any)
 		if not (instance:IsA("Model") or instance:IsA("WorldModel")) then
 			return false, nil
@@ -1695,16 +1540,6 @@ function BridgePluginRuntime.start(context)
 			end
 		end
 		return hasValue, value
-	end
-
-	function Config.getClassPropertyFallbackMap(state: ServiceState, className: string): { [string]: boolean }
-		local fallbackByClass = state.requiresPcallByClassProperty
-		local fallbackMap = fallbackByClass[className]
-		if fallbackMap == nil then
-			fallbackMap = {}
-			fallbackByClass[className] = fallbackMap
-		end
-		return fallbackMap
 	end
 
 	-- JSON carries text only; bytes that are not UTF-8 travel base64 encoded
@@ -1965,49 +1800,6 @@ function BridgePluginRuntime.start(context)
 			or (key == "runcontext" and className ~= "Script")
 	end
 
-	local function getDefaultSerializedProperties(className: string): any
-		local cached = DEFAULT_PROPERTY_CACHE[className]
-		if cached ~= nil then
-			if cached == NO_DEFAULTS then
-				return nil
-			end
-			return cached
-		end
-
-		local ok, probe = pcall(Instance.new, className)
-		if not ok or probe == nil then
-			DEFAULT_PROPERTY_CACHE[className] = NO_DEFAULTS
-			return nil
-		end
-
-		local defaults = {}
-		local classCandidates = {}
-		local candidateSource = PROPERTY_CANDIDATES_BY_CLASS[className] or PROPERTY_CANDIDATES
-		for _, propertyName in ipairs(candidateSource) do
-			if not shouldSkipStructuralTransportProperty(className, propertyName) then
-				local got, value = tryRead(probe, propertyName)
-				if got then
-					table.insert(classCandidates, propertyName)
-					if value ~= nil then
-						local serialized = serializeValue(value, nil)
-						if serialized ~= nil then
-							defaults[propertyName] = serialized
-						end
-					end
-				end
-			end
-		end
-		probe:Destroy()
-
-		if #classCandidates > 0 then
-			CLASS_PROPERTY_CANDIDATES_CACHE[className] = classCandidates
-		else
-			CLASS_PROPERTY_CANDIDATES_CACHE[className] = NO_PROPERTIES
-		end
-		DEFAULT_PROPERTY_CACHE[className] = defaults
-		return defaults
-	end
-
 	local function getDefaultTransportProperties(className: string): any
 		local cached = DEFAULT_TRANSPORT_PROPERTY_CACHE[className]
 		if cached ~= nil then
@@ -2020,82 +1812,27 @@ function BridgePluginRuntime.start(context)
 		local ok, probe = pcall(Instance.new, className)
 		if not ok or probe == nil then
 			DEFAULT_TRANSPORT_PROPERTY_CACHE[className] = NO_DEFAULTS
-			DEFAULT_TRANSPORT_FAST_COMPARE_CACHE[className] = NO_DEFAULTS
 			return nil
 		end
 
 		local defaults = {}
-		local fastDefaults = {}
 		local propertySchema = getClassPropertySchema(className) or {}
 		for _, schemaEntry in ipairs(propertySchema) do
 			local propertyName = schemaEntry[1]
 			local typeId = schemaEntry[2]
-			local enumType = if type(schemaEntry[3]) == "string" then schemaEntry[3] else nil
 			local got, value = tryRead(probe, propertyName)
 			-- Roblox changes which collision fidelity a new mesh part holds from
 			-- one Studio to the next, so a record that left it out would say
 			-- another thing after an update: every capture states it.
 			local alwaysStated = className == "MeshPart" and propertyName == "CollisionFidelity"
 			if got and value ~= nil and not alwaysStated then
-				local comparable = encodeSchemaComparableValue(typeId, enumType, value, nil)
-				if comparable ~= nil then
-					defaults[propertyName] = comparable
-					if typeId == COMPACT_TYPE_IDS.EnumItem and typeof(value) == "EnumItem" then
-						fastDefaults[propertyName] = value.Value
-					else
-						fastDefaults[propertyName] = comparable
-					end
-				end
+				defaults[propertyName] = comparableDefault(typeId, value)
 			end
 		end
 		probe:Destroy()
 
 		DEFAULT_TRANSPORT_PROPERTY_CACHE[className] = defaults
-		DEFAULT_TRANSPORT_FAST_COMPARE_CACHE[className] = fastDefaults
 		return defaults
-	end
-
-	local function getDefaultTransportFastCompareProperties(className: string): any
-		local cached = DEFAULT_TRANSPORT_FAST_COMPARE_CACHE[className]
-		if cached ~= nil then
-			if cached == NO_DEFAULTS then
-				return nil
-			end
-			return cached
-		end
-		getDefaultTransportProperties(className)
-		cached = DEFAULT_TRANSPORT_FAST_COMPARE_CACHE[className]
-		if cached == nil or cached == NO_DEFAULTS then
-			return nil
-		end
-		return cached
-	end
-
-	local function configureExportOptions(payload: any): { [string]: any }
-		if type(payload) ~= "table" then
-			error("setExportOptions expects an object")
-		end
-		for key, value in pairs(payload) do
-			if key ~= "__reniumProfileStarted" then
-				if key ~= "exportAllProperties" then
-					error("Unknown export option " .. tostring(key))
-				end
-				if type(value) ~= "boolean" then
-					error(key .. " must be a boolean")
-				end
-			end
-		end
-		if payload.exportAllProperties ~= nil and payload.exportAllProperties ~= EXPORT_ALL_PROPERTIES then
-			EXPORT_ALL_PROPERTIES = payload.exportAllProperties
-			table.clear(CLASS_PROPERTY_SCHEMA_CACHE)
-			table.clear(CLASS_PROPERTY_CANDIDATES_CACHE)
-			for _, serviceState in pairs(stateByService) do
-				serviceState.hotPropertySchemaByClass = nil
-			end
-			plugin:SetSetting(SETTINGS_PREFIX .. "exportAllProperties", EXPORT_ALL_PROPERTIES)
-		end
-		Config.updateStatusText()
-		return { exportAllProperties = EXPORT_ALL_PROPERTIES }
 	end
 
 	getClassPropertySchema = function(className: string): { { any } }?
@@ -2127,118 +1864,26 @@ function BridgePluginRuntime.start(context)
 					CLASS_PROPERTY_SCHEMA_CACHE[className] = external
 					cached = external
 				end
-			elseif EXPORT_ALL_PROPERTIES then
+			else
 				CLASS_PROPERTY_SCHEMA_CACHE[className] = NO_PROPERTIES
 				cached = NO_PROPERTIES
-			else
-				getDefaultSerializedProperties(className)
-				cached = CLASS_PROPERTY_SCHEMA_CACHE[className]
 			end
 		end
 		if cached == nil or cached == NO_PROPERTIES then
 			return nil
 		end
 		return cached
-	end
-
-	local function getClassPropertyCandidates(className: string): { string }?
-		local cached = CLASS_PROPERTY_CANDIDATES_CACHE[className]
-		if cached == nil then
-			local schema = getClassPropertySchema(className)
-			if schema ~= nil then
-				local names = table.create(#schema)
-				for i, schemaEntry in ipairs(schema) do
-					names[i] = schemaEntry[1]
-				end
-				CLASS_PROPERTY_CANDIDATES_CACHE[className] = names
-				cached = names
-			else
-				CLASS_PROPERTY_CANDIDATES_CACHE[className] = NO_PROPERTIES
-				cached = NO_PROPERTIES
-			end
-		end
-		if cached == nil or cached == NO_PROPERTIES then
-			return nil
-		end
-		return cached
-	end
-
-	local function ensureScriptRangeIndex(state: ServiceState)
-		if state.scriptIndices and state.scriptInstancesByIndex then
-			return
-		end
-		local scriptIndices = table.create(#state.scriptObjects)
-		local scriptInstancesByIndex = {}
-		for _, inst in ipairs(state.scriptObjects) do
-			local sourceIndex = IdentityModule.getCachedInstanceIndex(state, inst)
-			if sourceIndex then
-				scriptIndices[#scriptIndices + 1] = sourceIndex
-				scriptInstancesByIndex[sourceIndex] = inst
-			end
-		end
-		state.scriptIndices = scriptIndices
-		state.scriptInstancesByIndex = scriptInstancesByIndex
-	end
-
-	local function getServicePropertySchema(state: ServiceState): { [string]: { { any } } }
-		local cached = state.servicePropertySchemaByClass
-		if cached ~= nil then
-			return cached
-		end
-
-		local byClass = {}
-		for _, className in ipairs(state.classNames) do
-			local sourceSchema = getClassPropertySchema(className) or {}
-			local schemaEntries = table.create(#sourceSchema)
-			for i, schemaEntry in ipairs(sourceSchema) do
-				schemaEntries[i] = { schemaEntry[1], schemaEntry[2], schemaEntry[3] or false }
-			end
-			byClass[className] = schemaEntries
-		end
-
-		state.servicePropertySchemaByClass = byClass
-		return byClass
-	end
-
-	function Config.captureEditorBinaryRootProperties(serviceName: string): { [string]: any }
-		local service = game:GetService(serviceName)
-		local properties = {}
-		for _, propertyName in ipairs(getClassPropertyCandidates(service.ClassName) or {}) do
-			local okRead, value = tryRead(service, propertyName)
-			if okRead then
-				properties[propertyName] = value
-			end
-		end
-		if serviceName == "Workspace" then
-			properties.CollisionGroupData = CollisionGroupsModule.read()
-		end
-		return properties
 	end
 
 	function Config.readEditorBinaryRootProperties(serviceName: string, state: ServiceState): { [string]: any }
-		if state.nativeRootProperties ~= nil then
-			return state.nativeRootProperties
-		end
 		local service = game:GetService(serviceName)
-		local candidates = getClassPropertyCandidates(state.rootClassName or service.ClassName)
 		local properties = {}
-		if candidates == nil then
-			if state.nativeSnapshotRoot then
-				state.nativeRootProperties = properties
-			end
-			return properties
-		end
-		for _, propertyName in ipairs(candidates) do
+		for _, schemaEntry in ipairs(getClassPropertySchema(service.ClassName) or {}) do
+			local propertyName = schemaEntry[1]
 			if serviceName == "Workspace" and propertyName == "CollisionGroupData" then
 				continue
 			end
-			local okRead, value
-			if state.nativeRootPropertyValues ~= nil then
-				value = state.nativeRootPropertyValues[propertyName]
-				okRead = value ~= nil
-			else
-				okRead, value = tryRead(service, propertyName)
-			end
+			local okRead, value = tryRead(service, propertyName)
 			if okRead then
 				local serialized = serializeValue(value, state)
 				if serialized ~= nil then
@@ -2247,16 +1892,10 @@ function BridgePluginRuntime.start(context)
 			end
 		end
 		if serviceName == "Workspace" then
-			local collisionGroups = if state.nativeRootPropertyValues ~= nil
-				then state.nativeRootPropertyValues.CollisionGroupData
-				else CollisionGroupsModule.read()
-			properties.CollisionGroupData = CollisionGroupsModule.encode(collisionGroups)
+			properties.CollisionGroupData = CollisionGroupsModule.encode(CollisionGroupsModule.read())
 			-- Persist the viewport role as a reference, never as an editable setting.
 			-- Names and sibling ordinals cannot identify it after Studio reopens.
 			properties.CurrentCamera = serializeValue(service.CurrentCamera, state)
-		end
-		if state.nativeSnapshotRoot then
-			state.nativeRootProperties = properties
 		end
 		return properties
 	end
@@ -2309,25 +1948,6 @@ function BridgePluginRuntime.start(context)
 
 	Config.getEditorBinaryEnumValueNames = getEnumValueNames
 
-	local function getServiceEnumValueNamesByType(state: ServiceState): { [string]: any }
-		local out = {}
-		for _, className in ipairs(state.classNames) do
-			local sourceSchema = getClassPropertySchema(className) or {}
-			for _, schemaEntry in ipairs(sourceSchema) do
-				if schemaEntry[2] == COMPACT_TYPE_IDS.EnumItem and type(schemaEntry[3]) == "string" then
-					local enumType = schemaEntry[3]
-					if out[enumType] == nil then
-						local valueNames = getEnumValueNames(enumType)
-						if valueNames then
-							out[enumType] = valueNames
-						end
-					end
-				end
-			end
-		end
-		return out
-	end
-
 	function Config.neverEncodesProperty(className: string, propertyName: string): boolean
 		return className == "Texture" and propertyName == "Rotation"
 	end
@@ -2343,92 +1963,16 @@ function BridgePluginRuntime.start(context)
 			return cached
 		end
 
-		local sourceSchema = getClassPropertySchema(className) or {}
-		local propertyCount = #sourceSchema
-		local defaultProperties = getDefaultTransportProperties(className)
-		local defaultFastCompareProperties = getDefaultTransportFastCompareProperties(className)
-		local names = table.create(propertyCount)
-		local typeIds = table.create(propertyCount)
-		local enumTypes = table.create(propertyCount)
-		local defaults = table.create(propertyCount)
-		local fastDefaults = table.create(propertyCount)
-		local maskWordIndices = table.create(propertyCount)
-		local maskBitValues = table.create(propertyCount)
-		local fastCompareModes = table.create(propertyCount)
-		local compareFns = table.create(propertyCount)
-		local encodeFns = table.create(propertyCount)
-		local skipEncode = table.create(propertyCount)
-		for i, schemaEntry in ipairs(sourceSchema) do
-			local propertyName = schemaEntry[1]
-			local typeId = schemaEntry[2]
-			local enumType = if type(schemaEntry[3]) == "string" then schemaEntry[3] else false
-			local defaultComparable = if defaultProperties then defaultProperties[propertyName] else nil
-			local defaultFastComparable = if defaultFastCompareProperties
-				then defaultFastCompareProperties[propertyName]
-				else defaultComparable
-			names[i] = propertyName
-			typeIds[i] = typeId
-			enumTypes[i] = enumType
-			defaults[i] = defaultComparable
-			fastDefaults[i] = defaultFastComparable
-			maskWordIndices[i] = math.floor((i - 1) / 31) + 1
-			maskBitValues[i] = bit32.lshift(1, (i - 1) % 31)
-			if defaultComparable ~= nil then
-				if
-					typeId == COMPACT_TYPE_IDS.Bool
-					or typeId == COMPACT_TYPE_IDS.Number
-					or typeId == COMPACT_TYPE_IDS.String
-					or typeId == COMPACT_TYPE_IDS.ContentId
-					or typeId == COMPACT_TYPE_IDS.BinaryString
-				then
-					fastCompareModes[i] = FAST_COMPARE_EQUAL
-				elseif type(defaultComparable) == "table" then
-					if typeId == COMPACT_TYPE_IDS.Vector2 then
-						fastCompareModes[i] = FAST_COMPARE_VECTOR2
-					elseif typeId == COMPACT_TYPE_IDS.Vector3 then
-						fastCompareModes[i] = FAST_COMPARE_VECTOR3
-					elseif typeId == COMPACT_TYPE_IDS.UDim then
-						fastCompareModes[i] = FAST_COMPARE_UDIM
-					elseif typeId == COMPACT_TYPE_IDS.UDim2 then
-						fastCompareModes[i] = FAST_COMPARE_UDIM2
-					elseif typeId == COMPACT_TYPE_IDS.Color3 then
-						fastCompareModes[i] = FAST_COMPARE_COLOR3
-					elseif typeId == COMPACT_TYPE_IDS.CFrame and #defaultComparable == 12 then
-						fastCompareModes[i] = FAST_COMPARE_CFRAME
-					elseif typeId == COMPACT_TYPE_IDS.Rect then
-						fastCompareModes[i] = FAST_COMPARE_RECT
-					end
-				elseif typeId == COMPACT_TYPE_IDS.BrickColor then
-					fastCompareModes[i] = FAST_COMPARE_BRICKCOLOR
-				elseif typeId == COMPACT_TYPE_IDS.EnumItem then
-					fastCompareModes[i] = FAST_COMPARE_ENUM_VALUE
-				end
-			end
-			compareFns[i] = Config.compareDefaultValueV5ByTypeId[typeId] or false
-			encodeFns[i] = Config.encodeValueV5ByTypeId[typeId] or false
-			skipEncode[i] = Config.neverEncodesProperty(className, propertyName)
+		local defaultProperties = getDefaultTransportProperties(className) or {}
+		local hotSchema = { names = {}, typeIds = {}, defaults = {}, encodeFns = {} }
+		for i, schemaEntry in ipairs(getClassPropertySchema(className) or {}) do
+			local propertyName, typeId = schemaEntry[1], schemaEntry[2]
+			hotSchema.names[i] = propertyName
+			hotSchema.typeIds[i] = typeId
+			hotSchema.defaults[i] = defaultProperties[propertyName]
+			hotSchema.encodeFns[i] = not Config.neverEncodesProperty(className, propertyName)
+				and Config.encodeValueV5ByTypeId[typeId]
 		end
-
-		local hotSchema = {
-			className = className,
-			count = propertyCount,
-			maxMaskWords = math.ceil(propertyCount / 31),
-			names = names,
-			typeIds = typeIds,
-			enumTypes = enumTypes,
-			defaults = defaults,
-			fastDefaults = fastDefaults,
-			maskWordIndices = maskWordIndices,
-			maskBitValues = maskBitValues,
-			fastCompareModes = fastCompareModes,
-			compareFns = compareFns,
-			encodeFns = encodeFns,
-			skipEncode = skipEncode,
-			exporter = false,
-			exporterWithFallback = false,
-			fallbacksLearned = false,
-			usesFallbackMap = false,
-		}
 		cachedByClass[className] = hotSchema
 		return hotSchema
 	end
@@ -2438,9 +1982,9 @@ function BridgePluginRuntime.start(context)
 		instance: Instance,
 		className: string,
 		propertyNames: { string }
-	): boolean
-		local fallbackMap = Config.getClassPropertyFallbackMap(state, className)
-		local learned = false
+	): { [string]: boolean }
+		local fallbackMap = state.requiresPcallByClassProperty[className] or {}
+		state.requiresPcallByClassProperty[className] = fallbackMap
 		for _, propertyName in ipairs(propertyNames) do
 			if not fallbackMap[propertyName] then
 				local ok = pcall(function()
@@ -2448,11 +1992,10 @@ function BridgePluginRuntime.start(context)
 				end)
 				if not ok then
 					fallbackMap[propertyName] = true
-					learned = true
 				end
 			end
 		end
-		return learned
+		return fallbackMap
 	end
 
 	function Config.internBatchString(strings: { string }, stringIds: { [string]: number }, text: string): number
@@ -2466,305 +2009,27 @@ function BridgePluginRuntime.start(context)
 		return nextId
 	end
 
-	local function encodeComparableRefValue(state: ServiceState?, instance: Instance): any
-		if state ~= nil then
-			local instanceIndex = IdentityModule.getCachedInstanceIndex(state, instance)
-			if instanceIndex ~= nil then
-				return instanceIndex
-			end
+	local function encodeComparableRefValue(state: ServiceState, instance: Instance): any
+		local instanceIndex = IdentityModule.getCachedInstanceIndex(state, instance)
+		if instanceIndex ~= nil then
+			return instanceIndex
 		end
 
-		local pathSegments, pathOrdinals
-		if state ~= nil then
-			state.outsideReferences[instance] = true
-			pathSegments, pathOrdinals = IdentityModule.getCachedRefPathParts(state, instance)
-		else
-			pathSegments, pathOrdinals = IdentityModule.getRefPathParts(instance)
-		end
+		state.outsideReferences[instance] = true
+		local pathSegments, pathOrdinals = IdentityModule.getCachedRefPathParts(state, instance)
 		if pathSegments == nil or pathOrdinals == nil or #pathSegments == 0 then
 			return nil
 		end
 
 		local out = table.create(#pathSegments + 3)
 		out[1] = 0
-		local debugId = if state ~= nil
-			then IdentityModule.getCachedDebugId(state, instance)
-			else IdentityModule.getDebugId(instance)
-		out[2] = debugId or false
+		out[2] = IdentityModule.getCachedDebugId(state, instance) or false
 		out[3] = pathOrdinals
 		for i, segment in ipairs(pathSegments) do
 			out[i + 3] = segment
 		end
 		return out
 	end
-
-	encodeSchemaComparableValue = function(typeId: number, _enumType: string?, value: any, state: ServiceState?): any
-		if typeId == COMPACT_TYPE_IDS.Bool then
-			if type(value) == "boolean" then
-				return value
-			end
-		elseif typeId == COMPACT_TYPE_IDS.Number then
-			if type(value) == "number" then
-				return ValueCodecModule.encodeTransportNumber(value)
-			end
-		elseif typeId == COMPACT_TYPE_IDS.String or typeId == COMPACT_TYPE_IDS.BinaryString then
-			if type(value) == "string" then
-				return value
-			end
-		elseif typeId == COMPACT_TYPE_IDS.ContentId then
-			return serializeContentValue(value)
-		elseif typeId == COMPACT_TYPE_IDS.Vector2 and typeof(value) == "Vector2" then
-			return ValueCodecModule.encodeTransportComponents(value.X, value.Y)
-		elseif typeId == COMPACT_TYPE_IDS.Vector3 and typeof(value) == "Vector3" then
-			return ValueCodecModule.encodeTransportComponents(value.X, value.Y, value.Z)
-		elseif typeId == COMPACT_TYPE_IDS.UDim and typeof(value) == "UDim" then
-			return ValueCodecModule.encodeTransportComponents(value.Scale, value.Offset)
-		elseif typeId == COMPACT_TYPE_IDS.UDim2 and typeof(value) == "UDim2" then
-			return ValueCodecModule.encodeTransportComponents(
-				value.X.Scale,
-				value.X.Offset,
-				value.Y.Scale,
-				value.Y.Offset
-			)
-		elseif typeId == COMPACT_TYPE_IDS.Color3 and typeof(value) == "Color3" then
-			return ValueCodecModule.encodeTransportComponents(value.R, value.G, value.B)
-		elseif typeId == COMPACT_TYPE_IDS.BrickColor and typeof(value) == "BrickColor" then
-			return value.Number
-		elseif typeId == COMPACT_TYPE_IDS.NumberRange and typeof(value) == "NumberRange" then
-			return ValueCodecModule.encodeTransportComponents(value.Min, value.Max)
-		elseif typeId == COMPACT_TYPE_IDS.PhysicalProperties then
-			if value == false then
-				return false
-			end
-			local comparable = physicalPropertiesComparable(value)
-			return if comparable
-				then ValueCodecModule.encodeTransportComponents(table.unpack(comparable, 1, 6))
-				else nil
-		elseif typeId == COMPACT_TYPE_IDS.EnumItem and typeof(value) == "EnumItem" then
-			return value.Name
-		elseif typeId == COMPACT_TYPE_IDS.CFrame and typeof(value) == "CFrame" then
-			return ValueCodecModule.encodeTransportComponents(value:GetComponents())
-		elseif typeId == COMPACT_TYPE_IDS.Rect and typeof(value) == "Rect" then
-			return ValueCodecModule.encodeTransportComponents(value.Min.X, value.Min.Y, value.Max.X, value.Max.Y)
-		elseif typeId == COMPACT_TYPE_IDS.Font and typeof(value) == "Font" then
-			return { value.Family, tostring(value.Weight), tostring(value.Style) }
-		elseif typeId == COMPACT_TYPE_IDS.ColorSequence and typeof(value) == "ColorSequence" then
-			local out = table.create(#value.Keypoints * 4)
-			local writeIndex = 1
-			for _, keypoint in ipairs(value.Keypoints) do
-				local components = ValueCodecModule.encodeTransportComponents(
-					keypoint.Time,
-					keypoint.Value.R,
-					keypoint.Value.G,
-					keypoint.Value.B
-				)
-				out[writeIndex] = components[1]
-				out[writeIndex + 1] = components[2]
-				out[writeIndex + 2] = components[3]
-				out[writeIndex + 3] = components[4]
-				writeIndex += 4
-			end
-			return out
-		elseif typeId == COMPACT_TYPE_IDS.NumberSequence and typeof(value) == "NumberSequence" then
-			local out = table.create(#value.Keypoints * 3)
-			local writeIndex = 1
-			for _, keypoint in ipairs(value.Keypoints) do
-				local components =
-					ValueCodecModule.encodeTransportComponents(keypoint.Time, keypoint.Value, keypoint.Envelope)
-				out[writeIndex] = components[1]
-				out[writeIndex + 1] = components[2]
-				out[writeIndex + 2] = components[3]
-				writeIndex += 3
-			end
-			return out
-		elseif typeId == COMPACT_TYPE_IDS.Axes and typeof(value) == "Axes" then
-			return axesBitmask(value)
-		elseif typeId == COMPACT_TYPE_IDS.Faces and typeof(value) == "Faces" then
-			return facesBitmask(value)
-		elseif typeId == COMPACT_TYPE_IDS.Ray and typeof(value) == "Ray" then
-			return ValueCodecModule.encodeTransportComponents(
-				value.Origin.X,
-				value.Origin.Y,
-				value.Origin.Z,
-				value.Direction.X,
-				value.Direction.Y,
-				value.Direction.Z
-			)
-		elseif typeId == COMPACT_TYPE_IDS.Ref and typeof(value) == "Instance" then
-			return encodeComparableRefValue(state, value)
-		end
-
-		return nil
-	end
-
-	Config.encodeNumberV5 = ValueCodecModule.encodeTransportNumber
-
-	Config.compareDefaultValueV5ByTypeId = {
-		[COMPACT_TYPE_IDS.Bool] = function(value: any, defaultComparable: any): boolean
-			return type(value) == "boolean" and value == defaultComparable
-		end,
-		[COMPACT_TYPE_IDS.Number] = function(value: any, defaultComparable: any): boolean
-			return type(value) == "number" and value == defaultComparable
-		end,
-		[COMPACT_TYPE_IDS.String] = function(value: any, defaultComparable: any): boolean
-			return type(value) == "string" and value == defaultComparable
-		end,
-		[COMPACT_TYPE_IDS.ContentId] = function(value: any, defaultComparable: any): boolean
-			return serializeContentValue(value) == defaultComparable
-		end,
-		[COMPACT_TYPE_IDS.BinaryString] = function(value: any, defaultComparable: any): boolean
-			return type(value) == "string" and value == defaultComparable
-		end,
-		[COMPACT_TYPE_IDS.Vector2] = function(value: any, defaultComparable: any): boolean
-			return typeof(value) == "Vector2"
-				and type(defaultComparable) == "table"
-				and value.X == defaultComparable[1]
-				and value.Y == defaultComparable[2]
-		end,
-		[COMPACT_TYPE_IDS.Vector3] = function(value: any, defaultComparable: any): boolean
-			return typeof(value) == "Vector3"
-				and type(defaultComparable) == "table"
-				and value.X == defaultComparable[1]
-				and value.Y == defaultComparable[2]
-				and value.Z == defaultComparable[3]
-		end,
-		[COMPACT_TYPE_IDS.UDim] = function(value: any, defaultComparable: any): boolean
-			return typeof(value) == "UDim"
-				and type(defaultComparable) == "table"
-				and value.Scale == defaultComparable[1]
-				and value.Offset == defaultComparable[2]
-		end,
-		[COMPACT_TYPE_IDS.UDim2] = function(value: any, defaultComparable: any): boolean
-			return typeof(value) == "UDim2"
-				and type(defaultComparable) == "table"
-				and value.X.Scale == defaultComparable[1]
-				and value.X.Offset == defaultComparable[2]
-				and value.Y.Scale == defaultComparable[3]
-				and value.Y.Offset == defaultComparable[4]
-		end,
-		[COMPACT_TYPE_IDS.Color3] = function(value: any, defaultComparable: any): boolean
-			return typeof(value) == "Color3"
-				and type(defaultComparable) == "table"
-				and value.R == defaultComparable[1]
-				and value.G == defaultComparable[2]
-				and value.B == defaultComparable[3]
-		end,
-		[COMPACT_TYPE_IDS.BrickColor] = function(value: any, defaultComparable: any): boolean
-			return typeof(value) == "BrickColor" and value.Number == defaultComparable
-		end,
-		[COMPACT_TYPE_IDS.NumberRange] = function(value: any, defaultComparable: any): boolean
-			return typeof(value) == "NumberRange"
-				and type(defaultComparable) == "table"
-				and value.Min == defaultComparable[1]
-				and value.Max == defaultComparable[2]
-		end,
-		[COMPACT_TYPE_IDS.PhysicalProperties] = function(value: any, defaultComparable: any): boolean
-			if defaultComparable == false then
-				return value == false
-			end
-			local comparable = physicalPropertiesComparable(value)
-			return comparable ~= nil and deepEqual(comparable, defaultComparable)
-		end,
-		[COMPACT_TYPE_IDS.EnumItem] = function(value: any, defaultComparable: any): boolean
-			return typeof(value) == "EnumItem" and value.Name == defaultComparable
-		end,
-		[COMPACT_TYPE_IDS.CFrame] = function(value: any, defaultComparable: any): boolean
-			if typeof(value) ~= "CFrame" or type(defaultComparable) ~= "table" or #defaultComparable ~= 12 then
-				return false
-			end
-			local c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11 = value:GetComponents()
-			return c0 == defaultComparable[1]
-				and c1 == defaultComparable[2]
-				and c2 == defaultComparable[3]
-				and c3 == defaultComparable[4]
-				and c4 == defaultComparable[5]
-				and c5 == defaultComparable[6]
-				and c6 == defaultComparable[7]
-				and c7 == defaultComparable[8]
-				and c8 == defaultComparable[9]
-				and c9 == defaultComparable[10]
-				and c10 == defaultComparable[11]
-				and c11 == defaultComparable[12]
-		end,
-		[COMPACT_TYPE_IDS.Rect] = function(value: any, defaultComparable: any): boolean
-			return typeof(value) == "Rect"
-				and type(defaultComparable) == "table"
-				and value.Min.X == defaultComparable[1]
-				and value.Min.Y == defaultComparable[2]
-				and value.Max.X == defaultComparable[3]
-				and value.Max.Y == defaultComparable[4]
-		end,
-		[COMPACT_TYPE_IDS.Font] = function(value: any, defaultComparable: any): boolean
-			return typeof(value) == "Font"
-				and type(defaultComparable) == "table"
-				and value.Family == defaultComparable[1]
-				and tostring(value.Weight) == defaultComparable[2]
-				and tostring(value.Style) == defaultComparable[3]
-		end,
-		[COMPACT_TYPE_IDS.ColorSequence] = function(value: any, defaultComparable: any): boolean
-			if typeof(value) ~= "ColorSequence" or type(defaultComparable) ~= "table" then
-				return false
-			end
-			local keypoints = value.Keypoints
-			if #keypoints * 4 ~= #defaultComparable then
-				return false
-			end
-			local writeIndex = 1
-			for _, keypoint in ipairs(keypoints) do
-				if
-					keypoint.Time ~= defaultComparable[writeIndex]
-					or keypoint.Value.R ~= defaultComparable[writeIndex + 1]
-					or keypoint.Value.G ~= defaultComparable[writeIndex + 2]
-					or keypoint.Value.B ~= defaultComparable[writeIndex + 3]
-				then
-					return false
-				end
-				writeIndex += 4
-			end
-			return true
-		end,
-		[COMPACT_TYPE_IDS.NumberSequence] = function(value: any, defaultComparable: any): boolean
-			if typeof(value) ~= "NumberSequence" or type(defaultComparable) ~= "table" then
-				return false
-			end
-			local keypoints = value.Keypoints
-			if #keypoints * 3 ~= #defaultComparable then
-				return false
-			end
-			local writeIndex = 1
-			for _, keypoint in ipairs(keypoints) do
-				if
-					keypoint.Time ~= defaultComparable[writeIndex]
-					or keypoint.Value ~= defaultComparable[writeIndex + 1]
-					or keypoint.Envelope ~= defaultComparable[writeIndex + 2]
-				then
-					return false
-				end
-				writeIndex += 3
-			end
-			return true
-		end,
-		[COMPACT_TYPE_IDS.Axes] = function(value: any, defaultComparable: any): boolean
-			return typeof(value) == "Axes" and axesBitmask(value) == defaultComparable
-		end,
-		[COMPACT_TYPE_IDS.Faces] = function(value: any, defaultComparable: any): boolean
-			return typeof(value) == "Faces" and facesBitmask(value) == defaultComparable
-		end,
-		[COMPACT_TYPE_IDS.Ray] = function(value: any, defaultComparable: any): boolean
-			return typeof(value) == "Ray"
-				and type(defaultComparable) == "table"
-				and value.Origin.X == defaultComparable[1]
-				and value.Origin.Y == defaultComparable[2]
-				and value.Origin.Z == defaultComparable[3]
-				and value.Direction.X == defaultComparable[4]
-				and value.Direction.Y == defaultComparable[5]
-				and value.Direction.Z == defaultComparable[6]
-		end,
-		[COMPACT_TYPE_IDS.Ref] = function(value: any, defaultComparable: any, state: ServiceState?): boolean
-			return typeof(value) == "Instance"
-				and deepEqual(encodeSchemaComparableValue(COMPACT_TYPE_IDS.Ref, nil, value, state), defaultComparable)
-		end,
-	}
 
 	Config.encodeValueV5ByTypeId = {
 		[COMPACT_TYPE_IDS.Bool] = function(value: any): any
@@ -2774,7 +2039,7 @@ function BridgePluginRuntime.start(context)
 			return nil
 		end,
 		[COMPACT_TYPE_IDS.Number] = function(value: any): any
-			return Config.encodeNumberV5(value)
+			return ValueCodecModule.encodeTransportNumber(value)
 		end,
 		[COMPACT_TYPE_IDS.String] = function(
 			value: any,
@@ -2995,12 +2260,24 @@ function BridgePluginRuntime.start(context)
 		end,
 	}
 
-	local function compactPropertyMask(maskWords: { number }?, maskWordCount: number): any
-		if maskWords == nil or maskWordCount == 0 then
-			return false
+	-- The value of a new instance, as the values of others are compared with it.
+	comparableDefault = function(typeId: number, value: any): any
+		if typeId == COMPACT_TYPE_IDS.String or typeId == COMPACT_TYPE_IDS.BinaryString then
+			return if type(value) == "string" then value else nil
+		elseif typeId == COMPACT_TYPE_IDS.ContentId then
+			return serializeContentValue(value)
+		elseif typeId == COMPACT_TYPE_IDS.Font then
+			return if typeof(value) == "Font" then { value.Family, tostring(value.Weight), tostring(value.Style) } else nil
+		elseif typeId == COMPACT_TYPE_IDS.Ref then
+			return nil
 		end
+		local encode = Config.encodeValueV5ByTypeId[typeId]
+		return if encode then encode(value) else nil
+	end
+
+	local function compactPropertyMask(maskWords: { number }, maskWordCount: number): any
 		if maskWordCount == 1 then
-			return maskWords[1] or 0
+			return maskWords[1]
 		end
 		local denseMask = table.create(maskWordCount)
 		for index = 1, maskWordCount do
@@ -3009,76 +2286,30 @@ function BridgePluginRuntime.start(context)
 		return denseMask
 	end
 
-	local function buildCompactV5Row(
-		state: ServiceState,
-		instance: Instance,
-		instanceIndex: number,
-		classValue: any,
-		parentIndex: number?,
-		attributes: any,
-		propertyMask: any,
-		propertyValues: any,
-		compactOverlay: boolean?,
-		strings: { string },
-		stringIds: { [string]: number },
-		internString: (any, any, string) -> number
-	): any
-		local hasProperties = propertyMask or propertyValues
-		if compactOverlay then
-			if not hasProperties then
-				return if attributes then { classValue, attributes } else false
-			end
-			return if attributes
-				then { classValue, attributes, propertyMask, propertyValues }
-				else { classValue, false, propertyMask, propertyValues }
-		end
-
-		local nameId = internString(strings, stringIds, state.nameByIndex[instanceIndex] or instance.Name)
-		local parentValue = parentIndex or false
-		if not hasProperties then
-			return if attributes
-				then { nameId, classValue, parentValue, attributes }
-				else { nameId, classValue, parentValue }
-		end
-		return if attributes
-			then { nameId, classValue, parentValue, attributes, propertyMask, propertyValues }
-			else { nameId, classValue, parentValue, propertyMask, propertyValues }
-	end
-
-	function Config.buildCompactV5Exporter(className: string, hotSchema: { [string]: any }, useFallbackMap: boolean?)
+	-- What one instance holds of the properties of `hotSchema`: a mask of those that follow, and their values.
+	-- `fallbackMap` names the properties that reading throws for.
+	function Config.buildCompactV5Exporter(
+		className: string,
+		hotSchema: { [string]: any },
+		includeDefaults: boolean?,
+		fallbackMap: { [string]: boolean }?
+	)
 		local propertyCount = hotSchema.count
 		local propertyNames = hotSchema.names
 		local typeIds = hotSchema.typeIds
 		local defaults = hotSchema.defaults
-		local fastDefaults = hotSchema.fastDefaults
-		local maskWordIndices = hotSchema.maskWordIndices
-		local maskBitValues = hotSchema.maskBitValues
-		local fastCompareModes = hotSchema.fastCompareModes
-		local compareFns = hotSchema.compareFns
 		local encodeFns = hotSchema.encodeFns
-		local skipEncode = hotSchema.skipEncode
-		local shouldUseFallbackMap = not not useFallbackMap
-		local exportAllProperties = EXPORT_ALL_PROPERTIES
-		local getFallbackMap = Config.getClassPropertyFallbackMap
-		local internBatchString = Config.internBatchString
+		local nativeRefs = hotSchema.nativeRefs
+		local nativeRefReadIndices = hotSchema.nativeRefReadIndices
+		local comparesDefaults = not includeDefaults
 
 		return function(
 			state: ServiceState,
 			instance: Instance,
 			instanceIndex: number,
-			forceSafeReads: boolean,
 			strings: { string },
-			stringIds: { [string]: number },
-			compactOverlay: boolean?,
-			includeDefaults: boolean?
-		)
-			local classValue = state.classValueByIndex[instanceIndex]
-				or IdentityModule.compactClassValue(state, className)
-			local parentIndex = state.parentIndexByIndex[instanceIndex]
-			local attributes = if compactOverlay
-				then false
-				else serializeAttributesCompactV5(instance:GetAttributes(), state, strings, stringIds)
-			local fallbackMap = if shouldUseFallbackMap then getFallbackMap(state, className) else nil
+			stringIds: { [string]: number }
+		): (any, { any }?)
 			local maskWords = nil
 			local maskWordCount = 0
 			local valuesOut = nil
@@ -3086,15 +2317,11 @@ function BridgePluginRuntime.start(context)
 
 			for i = 1, propertyCount do
 				local propertyName = propertyNames[i]
+				local readIndices = nativeRefReadIndices[i]
 				local value = nil
 				local hasValue = false
-				if
-					not compactOverlay
-					or not hotSchema.nativeRefReadIndices
-					or not hotSchema.nativeRefReadIndices[i]
-					or Config.nativeRefSelectionContains(hotSchema.nativeRefReadIndices[i], instanceIndex)
-				then
-					if forceSafeReads or (fallbackMap and fallbackMap[propertyName]) then
+				if not readIndices or Config.nativeRefSelectionContains(readIndices, instanceIndex) then
+					if fallbackMap and fallbackMap[propertyName] then
 						local got, safeValue = tryRead(instance, propertyName)
 						if got then
 							value = safeValue
@@ -3105,11 +2332,7 @@ function BridgePluginRuntime.start(context)
 						hasValue = true
 					end
 				end
-				if
-					propertyName == "Archivable"
-					and state.originalNonArchivableInstances
-					and state.originalNonArchivableInstances[instance]
-				then
+				if propertyName == "Archivable" and state.originalNonArchivableInstances[instance] then
 					value = false
 					hasValue = true
 				end
@@ -3120,268 +2343,94 @@ function BridgePluginRuntime.start(context)
 					hasValue, value =
 						normalizeSchemaTransportValue(typeIds[i], propertyName, instance, hasValue, value)
 				end
+				-- The native capture holds the references within it.
 				if
-					compactOverlay
-					and hotSchema.nativeRefs
-					and hotSchema.nativeRefs[i]
-					and (not hotSchema.nativeRefReadIndices or not hotSchema.nativeRefReadIndices[i])
+					nativeRefs[i]
+					and not readIndices
 					and typeof(value) == "Instance"
 					and value ~= state.instances[1]
+					and not state.chosen
 					and value:IsDescendantOf(state.instances[1])
-					and (not state.chosen or state.instanceIdByInstance[value] ~= nil)
 				then
 					hasValue = false
 				end
 
 				if hasValue and value ~= nil then
+					local encodeFn = encodeFns[i]
+					local encoded = nil
 					local isDefault = false
-					if not exportAllProperties and not includeDefaults then
-						local defaultComparable = defaults[i]
-						local defaultFastComparable = fastDefaults[i]
-						local compareMode = fastCompareModes[i]
+					local default = defaults[i]
+					if comparesDefaults and default ~= nil and encodeFn then
+						local compareMode = FAST_COMPARE_MODES[typeIds[i]]
 						if compareMode == FAST_COMPARE_EQUAL then
-							isDefault = value == defaultFastComparable
+							isDefault = value == default
 						elseif compareMode == FAST_COMPARE_VECTOR2 then
-							isDefault = value.X == defaultFastComparable[1] and value.Y == defaultFastComparable[2]
+							isDefault = value.X == default[1] and value.Y == default[2]
 						elseif compareMode == FAST_COMPARE_VECTOR3 then
-							isDefault = value.X == defaultFastComparable[1]
-								and value.Y == defaultFastComparable[2]
-								and value.Z == defaultFastComparable[3]
+							isDefault = value.X == default[1] and value.Y == default[2] and value.Z == default[3]
 						elseif compareMode == FAST_COMPARE_UDIM then
-							isDefault = value.Scale == defaultFastComparable[1]
-								and value.Offset == defaultFastComparable[2]
+							isDefault = value.Scale == default[1] and value.Offset == default[2]
 						elseif compareMode == FAST_COMPARE_UDIM2 then
-							isDefault = value.X.Scale == defaultFastComparable[1]
-								and value.X.Offset == defaultFastComparable[2]
-								and value.Y.Scale == defaultFastComparable[3]
-								and value.Y.Offset == defaultFastComparable[4]
+							isDefault = value.X.Scale == default[1]
+								and value.X.Offset == default[2]
+								and value.Y.Scale == default[3]
+								and value.Y.Offset == default[4]
 						elseif compareMode == FAST_COMPARE_COLOR3 then
-							isDefault = value.R == defaultFastComparable[1]
-								and value.G == defaultFastComparable[2]
-								and value.B == defaultFastComparable[3]
+							isDefault = value.R == default[1] and value.G == default[2] and value.B == default[3]
 						elseif compareMode == FAST_COMPARE_BRICKCOLOR then
-							isDefault = value.Number == defaultFastComparable
+							isDefault = value.Number == default
 						elseif compareMode == FAST_COMPARE_ENUM_VALUE then
-							isDefault = value.Value == defaultFastComparable
+							isDefault = value.Value == default
 						elseif compareMode == FAST_COMPARE_CFRAME then
 							local c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11 = value:GetComponents()
-							isDefault = c0 == defaultFastComparable[1]
-								and c1 == defaultFastComparable[2]
-								and c2 == defaultFastComparable[3]
-								and c3 == defaultFastComparable[4]
-								and c4 == defaultFastComparable[5]
-								and c5 == defaultFastComparable[6]
-								and c6 == defaultFastComparable[7]
-								and c7 == defaultFastComparable[8]
-								and c8 == defaultFastComparable[9]
-								and c9 == defaultFastComparable[10]
-								and c10 == defaultFastComparable[11]
-								and c11 == defaultFastComparable[12]
+							isDefault = c0 == default[1]
+								and c1 == default[2]
+								and c2 == default[3]
+								and c3 == default[4]
+								and c4 == default[5]
+								and c5 == default[6]
+								and c6 == default[7]
+								and c7 == default[8]
+								and c8 == default[9]
+								and c9 == default[10]
+								and c10 == default[11]
+								and c11 == default[12]
 						elseif compareMode == FAST_COMPARE_RECT then
-							isDefault = value.Min.X == defaultFastComparable[1]
-								and value.Min.Y == defaultFastComparable[2]
-								and value.Max.X == defaultFastComparable[3]
-								and value.Max.Y == defaultFastComparable[4]
+							isDefault = value.Min.X == default[1]
+								and value.Min.Y == default[2]
+								and value.Max.X == default[3]
+								and value.Max.Y == default[4]
+						elseif compareMode == FAST_COMPARE_FONT then
+							isDefault = value.Family == default[1]
+								and tostring(value.Weight) == default[2]
+								and tostring(value.Style) == default[3]
 						else
-							local compareFn = compareFns[i]
-							if compareFn then
-								isDefault = compareFn(value, defaultComparable, state)
-							end
+							encoded = encodeFn(value, state, strings, stringIds)
+							isDefault = deepEqual(encoded, default)
 						end
 					end
-					if not isDefault then
-						if skipEncode[i] then
-							if includeDefaults then
-								error(`Failed to encode {className}.{propertyName} during package preflight`)
-							end
-						else
-							local encodeFn = encodeFns[i]
-							local encoded = if encodeFn then encodeFn(value, state, strings, stringIds) else nil
-							if encoded == nil then
-								if includeDefaults then
-									error(`Failed to encode {className}.{propertyName} during package preflight`)
-								end
-							else
-								if maskWords == nil then
-									maskWords = table.create(hotSchema.maxMaskWords)
-									valuesOut = table.create(math.min(8, propertyCount))
-								end
-								local wordIndex = maskWordIndices[i]
-								maskWords[wordIndex] = bit32.bor(maskWords[wordIndex] or 0, maskBitValues[i])
-								if wordIndex > maskWordCount then
-									maskWordCount = wordIndex
-								end
-								valueWriteIndex += 1
-								valuesOut[valueWriteIndex] = encoded
-							end
+					if encoded == nil and encodeFn and not isDefault then
+						encoded = encodeFn(value, state, strings, stringIds)
+					end
+					if encoded == nil and includeDefaults then
+						error(`Failed to encode {className}.{propertyName} during package preflight`)
+					end
+					if encoded ~= nil and not isDefault then
+						if maskWords == nil then
+							maskWords = table.create(math.ceil(propertyCount / 31))
+							valuesOut = table.create(math.min(8, propertyCount))
 						end
+						local wordIndex = math.floor((i - 1) / 31) + 1
+						maskWords[wordIndex] = bit32.bor(maskWords[wordIndex] or 0, bit32.lshift(1, (i - 1) % 31))
+						maskWordCount = wordIndex
+						valueWriteIndex += 1
+						valuesOut[valueWriteIndex] = encoded
 					end
 				end
 			end
 
-			local compactMask = compactPropertyMask(maskWords, maskWordCount)
-			local compactValues = if valuesOut ~= nil and valueWriteIndex > 0 then valuesOut else false
-			return buildCompactV5Row(
-				state,
-				instance,
-				instanceIndex,
-				classValue,
-				parentIndex,
-				attributes,
-				compactMask,
-				compactValues,
-				compactOverlay,
-				strings,
-				stringIds,
-				internBatchString
-			)
+			return if maskWords then compactPropertyMask(maskWords, maskWordCount) else nil, valuesOut
 		end
-	end
-
-	function Config.dynamicCompactTypeIdForValue(value: any): number?
-		local valueType = typeof(value)
-		if valueType == "boolean" then
-			return COMPACT_TYPE_IDS.Bool
-		elseif valueType == "number" then
-			return COMPACT_TYPE_IDS.Number
-		elseif valueType == "string" then
-			return COMPACT_TYPE_IDS.String
-		elseif valueType == "Vector2" then
-			return COMPACT_TYPE_IDS.Vector2
-		elseif valueType == "Vector3" then
-			return COMPACT_TYPE_IDS.Vector3
-		elseif valueType == "UDim" then
-			return COMPACT_TYPE_IDS.UDim
-		elseif valueType == "UDim2" then
-			return COMPACT_TYPE_IDS.UDim2
-		elseif valueType == "Color3" then
-			return COMPACT_TYPE_IDS.Color3
-		elseif valueType == "BrickColor" then
-			return COMPACT_TYPE_IDS.BrickColor
-		elseif valueType == "CFrame" then
-			return COMPACT_TYPE_IDS.CFrame
-		elseif valueType == "Rect" then
-			return COMPACT_TYPE_IDS.Rect
-		elseif valueType == "Font" then
-			return COMPACT_TYPE_IDS.Font
-		elseif valueType == "ColorSequence" then
-			return COMPACT_TYPE_IDS.ColorSequence
-		elseif valueType == "NumberSequence" then
-			return COMPACT_TYPE_IDS.NumberSequence
-		elseif valueType == "NumberRange" then
-			return COMPACT_TYPE_IDS.NumberRange
-		elseif valueType == "PhysicalProperties" then
-			return COMPACT_TYPE_IDS.PhysicalProperties
-		elseif valueType == "EnumItem" then
-			return COMPACT_TYPE_IDS.EnumItem
-		end
-		return nil
-	end
-
-	serializeAttributesCompactV5 = function(
-		attributes: { [string]: any },
-		state: ServiceState,
-		strings: { string },
-		stringIds: { [string]: number }
-	): any
-		if type(attributes) ~= "table" or not next(attributes) then
-			return false
-		end
-
-		local names = {}
-		for name, _ in pairs(attributes) do
-			names[#names + 1] = name
-		end
-		table.sort(names)
-
-		local out = {}
-		for _, name in ipairs(names) do
-			local value = attributes[name]
-			local typeId = Config.dynamicCompactTypeIdForValue(value)
-			if typeId ~= nil then
-				local encode = Config.encodeValueV5ByTypeId[typeId]
-				local encoded = if typeId == COMPACT_TYPE_IDS.EnumItem and typeof(value) == "EnumItem"
-					then {
-						Config.internBatchString(strings, stringIds, tostring(value.EnumType)),
-						Config.internBatchString(strings, stringIds, value.Name),
-					}
-					elseif encode then encode(value, state, strings, stringIds)
-					else nil
-				if encoded ~= nil then
-					out[#out + 1] = Config.internBatchString(strings, stringIds, name)
-					out[#out + 1] = typeId
-					out[#out + 1] = encoded
-				end
-			end
-		end
-
-		if #out == 0 then
-			return false
-		end
-		return out
-	end
-
-	function Config.exportCompactV5InstanceWithHotSchema(
-		state: ServiceState,
-		instance: Instance,
-		instanceIndex: number,
-		className: string,
-		hotSchema: { [string]: any },
-		forceSafeReads: boolean,
-		strings: { string },
-		stringIds: { [string]: number },
-		compactOverlay: boolean?,
-		includeDefaults: boolean?
-	): any
-		local useFallbackMap = forceSafeReads or hotSchema.usesFallbackMap
-		local cacheKey = if useFallbackMap then "exporterWithFallback" else "exporter"
-		local exporter = hotSchema[cacheKey]
-		if not exporter then
-			exporter = Config.buildCompactV5Exporter(className, hotSchema, useFallbackMap)
-			hotSchema[cacheKey] = exporter
-		end
-		return exporter(
-			state,
-			instance,
-			instanceIndex,
-			forceSafeReads,
-			strings,
-			stringIds,
-			compactOverlay,
-			includeDefaults
-		)
-	end
-
-	function Config.exportCompactV5InstanceIndexed(
-		state: ServiceState,
-		inst: Instance,
-		instanceIndex: number,
-		strings: { string },
-		stringIds: { [string]: number },
-		knownClassName: string?,
-		knownHotSchema: any?,
-		compactOverlay: boolean?,
-		includeDefaults: boolean?
-	)
-		local className = knownClassName or state.classNameByIndex[instanceIndex] or inst.ClassName
-		local hotSchema = knownHotSchema or Config.getHotPropertySchema(state, className)
-		if not hotSchema.fallbacksLearned then
-			Config.learnClassPropertyFallbacks(state, inst, className, hotSchema.names)
-			hotSchema.usesFallbackMap = not not next(Config.getClassPropertyFallbackMap(state, className))
-			hotSchema.fallbacksLearned = true
-		end
-		return Config.exportCompactV5InstanceWithHotSchema(
-			state,
-			inst,
-			instanceIndex,
-			className,
-			hotSchema,
-			false,
-			strings,
-			stringIds,
-			compactOverlay,
-			includeDefaults
-		)
 	end
 
 	function Config.acquireDemandSerializerSlot()
@@ -3398,15 +2447,10 @@ function BridgePluginRuntime.start(context)
 		demandSerializerGate:Fire()
 	end
 
-	prepareService = function(
-		serviceName: string,
-		nativeExportOnly: boolean?,
-		nativeSnapshot: { [string]: any }?,
-		nativeScriptSourcesOverride: { [Instance]: string }?,
-		nativeInstancesOverride: { Instance }?
-	): ({ [string]: any }?, ServiceState)
-		local nativeExport = nativeExportOnly == true
-		local yieldForBudget = if nativeExport and type(ParallelModule.newRequestBudget) == "function"
+	-- The instances of a service as they stand. A native export tells each by its place among them, which
+	-- `givenInstances` may hold already; an edit looks them up by it.
+	prepareService = function(serviceName: string, nativeExport: boolean?, givenInstances: { Instance }?): ServiceState
+		local yieldForBudget = if nativeExport
 			then ParallelModule.newRequestBudget()
 			else ParallelModule.newWorkBudget()
 		if not ALLOWED_SERVICES[serviceName] then
@@ -3414,13 +2458,9 @@ function BridgePluginRuntime.start(context)
 		end
 		local service = game:GetService(serviceName)
 		local generation = Config.studioChanges.serviceGeneration(serviceName)
-		local snapshotInstances = if nativeExport and nativeSnapshot then nativeSnapshot.instances else nil
-		local providedInstances = snapshotInstances
-		if providedInstances == nil and nativeExport and nativeInstancesOverride and nativeInstancesOverride[1] == service then
-			providedInstances = nativeInstancesOverride
-		end
-		local descendants = providedInstances or service:GetDescendants()
-		if not providedInstances then
+		local given = givenInstances ~= nil and givenInstances[1] == service
+		local descendants = if given then givenInstances else service:GetDescendants()
+		if not given then
 			local excludedRoots = excludedExportRoots(serviceName, service)
 			local descendantCount = #descendants
 			local includedCount = 0
@@ -3457,216 +2497,76 @@ function BridgePluginRuntime.start(context)
 				descendants[index] = nil
 			end
 		end
-		local expectedCount = if providedInstances then #providedInstances else #descendants + 1
-		local instances = table.create(expectedCount)
-		instances[1] = if providedInstances then providedInstances[1] else service
-		local instanceCount = 1
-
-		local scriptObjects = {}
-		local scriptCount = 0
-		local nativeLuaSourceIndices = if nativeExport then {} else nil
-		local nativeNonArchivableIndices = if nativeExport then {} else nil
-		local classNames = {}
-		local classIdByName = {}
-		local nameByIndex = if nativeExport then {} else table.create(expectedCount)
-		local classNameByIndex = table.create(expectedCount)
-		local classValueByIndex = table.create(expectedCount)
-		local parentIndexByIndex = if nativeExport then {} else table.create(expectedCount)
-		local unresolvedParentIndices = {}
-		local serviceClassName = if nativeSnapshot then tostring(nativeSnapshot.serviceClassName) else service.ClassName
-		local nativeScriptSources = if nativeSnapshot
-			then nativeSnapshot.scriptSourcesByInstance
-			else nativeScriptSourcesOverride
-		local serviceIsLuaSourceContainer = not not Config.LUA_SOURCE_CLASS[serviceClassName]
-		classNames[1] = serviceClassName
-		classIdByName[serviceClassName] = 0
-		local stateRoot = instances[1]
-		local pathByInstance = if nativeSnapshot then nativeSnapshot.pathByInstance else { [stateRoot] = serviceName }
-		local pathSegmentsByInstance = if nativeSnapshot
-			then nativeSnapshot.pathSegmentsByInstance
-			else { [stateRoot] = { serviceName } }
-		local pathOrdinalsByInstance = if nativeSnapshot
-			then nativeSnapshot.pathOrdinalsByInstance
-			else { [stateRoot] = { 1 } }
-		local debugIdByInstance: { [Instance]: string | boolean } = if nativeSnapshot
-			then nativeSnapshot.debugIdByInstance
-			else {}
-		local instanceIdByInstance: { [Instance]: string | number | boolean } = {}
-		local scriptKeyByInstance: { [Instance]: string } = {}
-		local scriptSourcesByIndex = {}
+		local instances = table.create(#descendants + 1)
+		local classNames = { service.ClassName }
+		local classNameByIndex = table.create(#descendants + 1)
+		local seenClasses = { [service.ClassName] = true }
+		local instanceIdByInstance: { [Instance]: string | number | boolean } = { [service] = 1 }
 		local nonArchivableInstances = {}
-		local nonArchivableInstance
+		local nonArchivableIndices = {}
 		-- To know it of a service may take a walk through all of it.
-		local descendantsAreArchivable = nativeExport
-			and not snapshotInstances
-			and #descendants > 1024
-			and Config.studioChanges.hasNonArchivable(serviceName) == false
-		if not snapshotInstances and not service.Archivable then
-			nonArchivableInstance = service
+		local descendantsAreArchivable = not nativeExport
+			or #descendants > 1024 and Config.studioChanges.hasNonArchivable(serviceName) == false
+		local instanceCount = 1
+		instances[1] = service
+		classNameByIndex[1] = service.ClassName
+		if not service.Archivable then
 			nonArchivableInstances[1] = service
-			if nativeNonArchivableIndices then
-				nativeNonArchivableIndices[1] = 1
-			end
-		end
-		local nativeDebugIdData = if nativeSnapshot then nativeSnapshot.debugIdBuffer else nil
-		instanceIdByInstance[stateRoot] = 1
-		nameByIndex[1] = serviceName
-		classNameByIndex[1] = serviceClassName
-		classValueByIndex[1] = 0
-		parentIndexByIndex[1] = false
-
-		if serviceIsLuaSourceContainer and not nativeExport then
-			scriptCount += 1
-			scriptObjects[scriptCount] = service
+			nonArchivableIndices[1] = 1
 		end
 
-		local firstDescendant = if providedInstances then 2 else 1
-		for descendantIndex = firstDescendant, #descendants do
+		for descendantIndex = if given then 2 else 1, #descendants do
 			if not nativeExport or descendantIndex % 1024 == 0 then
 				yieldForBudget()
 			end
-			local inst = descendants[descendantIndex]
+			local instance = descendants[descendantIndex]
 			instanceCount += 1
-			instances[instanceCount] = inst
+			instances[instanceCount] = instance
 			if not nativeExport then
-				instanceIdByInstance[inst] = instanceCount
+				instanceIdByInstance[instance] = instanceCount
 			end
-
-			local className = inst.ClassName
-			if classIdByName[className] == nil then
+			local className = instance.ClassName
+			if not seenClasses[className] then
+				seenClasses[className] = true
 				classNames[#classNames + 1] = className
-				classIdByName[className] = #classNames - 1
 			end
 			classNameByIndex[instanceCount] = className
-			classValueByIndex[instanceCount] = classIdByName[className] or className
-			if nativeExport then
-				if not descendantsAreArchivable and not inst.Archivable then
-					nonArchivableInstance = nonArchivableInstance or inst
-					nonArchivableInstances[#nonArchivableInstances + 1] = inst
-					nativeNonArchivableIndices[#nativeNonArchivableIndices + 1] = instanceCount
-				end
-				if Config.LUA_SOURCE_CLASS[className] then
-					nativeLuaSourceIndices[#nativeLuaSourceIndices + 1] = instanceCount
-					local source = if nativeScriptSources then nativeScriptSources[inst] else nil
-					if source ~= nil then
-						scriptCount += 1
-						scriptObjects[scriptCount] = inst
-						scriptSourcesByIndex[instanceCount] = source
-					end
-				end
-			else
-				local parent = inst.Parent
-				nameByIndex[instanceCount] = inst.Name
-				if parent ~= nil and parent ~= game then
-					local resolvedParentIndex = instanceIdByInstance[parent]
-					if resolvedParentIndex ~= nil then
-						parentIndexByIndex[instanceCount] = resolvedParentIndex
-					else
-						unresolvedParentIndices[#unresolvedParentIndices + 1] = instanceCount
-					end
-				else
-					parentIndexByIndex[instanceCount] = false
-				end
-
-				if Config.LUA_SOURCE_CLASS[className] then
-					scriptCount += 1
-					scriptObjects[scriptCount] = inst
-				end
+			if not descendantsAreArchivable and not instance.Archivable then
+				nonArchivableInstances[#nonArchivableInstances + 1] = instance
+				nonArchivableIndices[#nonArchivableIndices + 1] = instanceCount
 			end
 		end
 
-		-- Native debug ids are positional; a snapshot taken against a tree
-		-- that has since changed would stamp every later object with a
-		-- neighbour's identity. Sample the alignment before trusting it.
-		local nativeDebugIds = if nativeSnapshot then nativeSnapshot.debugIds else nil
-		if nativeDebugIds ~= nil and #instances > 0 then
-			for _, sampleIndex in ipairs({ 1, math.max(1, math.floor(#instances / 2)), #instances }) do
-				yieldForBudget()
-				local sampled = instances[sampleIndex]
-				if sampled ~= nil and nativeDebugIds[sampleIndex] ~= sampled:GetDebugId(32) then
-					warn("[renium] native debug ids do not match the exported tree; reading them directly")
-					nativeDebugIds = nil
-					break
-				end
-			end
-		end
 		local state: ServiceState = {
 			instances = instances,
-			nativeExportOnly = nativeExport,
-			nativeSnapshotRoot = snapshotInstances ~= nil,
-			nativeLiveSnapshot = if nativeSnapshot then nativeSnapshot.nativeLiveSnapshot == true else false,
-			exportedInstances = if nativeSnapshot then nativeSnapshot.exportedInstances else nil,
-			isExportedInstance = if nativeSnapshot then nativeSnapshot.isExportedInstance else nil,
-			nativeDebugIds = nativeDebugIds,
-			nonArchivableInstance = nonArchivableInstance,
 			nonArchivableInstances = nonArchivableInstances,
-			nativeDebugIdBuffer = nativeDebugIdData,
-			nativeRootPropertyValues = if nativeSnapshot then nativeSnapshot.rootPropertyValues else nil,
+			nativeDebugIdBuffer = nil,
 			classNames = classNames,
-			classIdByName = classIdByName,
-			rootClassName = serviceClassName,
-			pathByInstance = pathByInstance,
-			pathSegmentsByInstance = pathSegmentsByInstance,
-			pathOrdinalsByInstance = pathOrdinalsByInstance,
-			debugIdByInstance = debugIdByInstance,
+			pathSegmentsByInstance = { [service] = { serviceName } },
+			pathOrdinalsByInstance = { [service] = { 1 } },
+			debugIdByInstance = {},
 			instanceIdByInstance = instanceIdByInstance,
-			nameByIndex = nameByIndex,
 			classNameByIndex = classNameByIndex,
-			classValueByIndex = classValueByIndex,
-			parentIndexByIndex = parentIndexByIndex,
-			scriptObjects = scriptObjects,
-			scriptIndices = nil,
-			scriptSources = {},
-			scriptSourcesByIndex = scriptSourcesByIndex,
-			nativeLuaSourceIndices = nativeLuaSourceIndices,
-			nativeNonArchivableIndices = nativeNonArchivableIndices,
+			nativeNonArchivableIndices = nonArchivableIndices,
 			nativeStructureGeneration = nil,
 			nativeArchivableGeneration = nil,
 			outsideReferences = {},
 			siblingOrdinalsByParent = nil,
-			matchedSettingsIds = nil,
+			matchedSettingsIds = {},
 			matchedSettingsIdVersion = nil,
-			scriptInstancesByIndex = nil,
-			scriptKeyByInstance = scriptKeyByInstance,
 			batchCacheByKey = {},
 			batchCacheKeys = {},
-			sourceBatchCacheByKey = {},
-			sourceBatchCacheKeys = {},
-			servicePropertySchemaByClass = nil,
 			hotPropertySchemaByClass = nil,
 			requiresPcallByClassProperty = {},
 		}
 		refreshMatchedSettingsIds(state)
-
-		if nativeExport then
-			return nil, state
-		end
-
-		for _, index in ipairs(unresolvedParentIndices) do
-			yieldForBudget()
-			local parent = instances[index].Parent
-			if parent ~= nil and parent ~= game then
-				parentIndexByIndex[index] = instanceIdByInstance[parent] or false
-			else
-				parentIndexByIndex[index] = false
+		if not nativeExport then
+			if Config.studioChanges.serviceGeneration(serviceName) ~= generation then
+				error(`Studio changed {serviceName} while preparing the export; retry the sync`)
 			end
+			stateByService[serviceName] = state
 		end
-		for _, inst in ipairs(scriptObjects) do
-			yieldForBudget()
-			IdentityModule.getCachedScriptSourceKey(state, inst)
-		end
-		if Config.studioChanges.serviceGeneration(serviceName) ~= generation then
-			error(`Studio changed {serviceName} while preparing the export; retry the sync`)
-		end
-		stateByService[serviceName] = state
-		return {
-			instanceCount = instanceCount,
-			scriptCount = scriptCount,
-			classNames = state.classNames,
-			propertySchemaByClass = getServicePropertySchema(state),
-			enumValueNamesByType = getServiceEnumValueNamesByType(state),
-		},
-			state
+		return state
 	end
 
 	function Config.placeFacts(): string
@@ -3701,7 +2601,6 @@ function BridgePluginRuntime.start(context)
 			protocolVersion = BRIDGE_PROTOCOL_VERSION,
 			codecVersion = CODEC_VERSION,
 			bridgeRole = Config.bridgeRole,
-			exportAllProperties = EXPORT_ALL_PROPERTIES,
 			bulkPropertyPatch = true,
 			manyAtOnce = true,
 			countsCreated = true,
@@ -3710,29 +2609,10 @@ function BridgePluginRuntime.start(context)
 	end
 
 	getState = function(serviceName: string): ServiceState
-		local state = stateByService[serviceName]
-		if not state then
-			prepareService(serviceName)
-			state = stateByService[serviceName]
-		end
-		if not state then
-			error("State not prepared for service: " .. tostring(serviceName))
-		end
-		return state
-	end
-
-	function Config.boundedPositiveInteger(value: any, defaultValue: number, maximum: number): number
-		local numeric = tonumber(value)
-		if not numeric or numeric ~= numeric then
-			return defaultValue
-		end
-		return math.clamp(math.floor(numeric), 1, maximum)
+		return stateByService[serviceName] or prepareService(serviceName)
 	end
 
 	function Config.nativeRefSelectionContains(selection, instanceIndex: number): boolean
-		if selection.packed == nil then
-			return selection[instanceIndex]
-		end
 		local offset = selection.offset
 		local candidate = selection.candidate
 		local packed = selection.packed
@@ -3758,441 +2638,182 @@ function BridgePluginRuntime.start(context)
 			+ bit32.lshift(buffer.readu8(packed, offset + 2), 16)
 	end
 
-	local function decodeNativeRefSelection(rawSelection: { [any]: any }): any
-		if type(rawSelection.packed) == "string" then
-			local packed = EncodingService:Base64Decode(buffer.fromstring(rawSelection.packed))
-			local count = tonumber(rawSelection.count)
-			if not count or count < 1 or count % 1 ~= 0 or buffer.len(packed) ~= count * 3 then
-				error("Invalid native reference selection")
-			end
-			local indices = table.create(count)
-			for index = 1, count do
-				indices[index] = readPackedInstanceIndex(packed, (index - 1) * 3)
-			end
-			return {
-				packed = packed,
-				offset = 0,
-				candidate = indices[1],
-				indices = indices,
-			}
+	local function decodeNativeRefSelection(rawSelection: { [string]: any }): any
+		local packed = EncodingService:Base64Decode(buffer.fromstring(rawSelection.packed))
+		local count = tonumber(rawSelection.count)
+		if not count or count < 1 or count % 1 ~= 0 or buffer.len(packed) ~= count * 3 then
+			error("Invalid native reference selection")
 		end
-
-		local selection = {}
-		local selectedIndices = {}
-		for _, rawIndex in ipairs(rawSelection) do
-			local instanceIndex = tonumber(rawIndex)
-			if instanceIndex and instanceIndex % 1 == 0 and instanceIndex > 0 and not selection[instanceIndex] then
-				selection[instanceIndex] = true
-				selectedIndices[#selectedIndices + 1] = instanceIndex
-			end
+		local indices = table.create(count)
+		for index = 1, count do
+			indices[index] = readPackedInstanceIndex(packed, (index - 1) * 3)
 		end
-		if #selectedIndices == 0 then
-			return nil
-		end
-		table.sort(selectedIndices)
-		selection.indices = selectedIndices
-		return selection
-	end
-
-	local function requestedNativeOverlayProperties(propertyNames: { any }?): ({ [string]: number }, { [string]: any })
-		local requested = {}
-		local requestedNativeRefIndices = {}
-		if type(propertyNames) ~= "table" then
-			return requested, requestedNativeRefIndices
-		end
-		for _, propertyEntry in ipairs(propertyNames) do
-			if type(propertyEntry) == "string" then
-				requested[propertyEntry] = 1
-			elseif type(propertyEntry) == "table" and type(propertyEntry[1]) == "string" then
-				local propertyName = propertyEntry[1]
-				local selection = propertyEntry[2]
-				if selection == true then
-					requested[propertyName] = 2
-				elseif type(selection) == "table" then
-					local decodedSelection = decodeNativeRefSelection(selection)
-					if decodedSelection then
-						requested[propertyName] = 3
-						requestedNativeRefIndices[propertyName] = decodedSelection
-					end
-				else
-					requested[propertyName] = 1
-				end
-			end
-		end
-		return requested, requestedNativeRefIndices
-	end
-
-	function Config.getNativeOverlayHotSchema(
-		state: ServiceState,
-		className: string,
-		propertyNames: { any }?
-	): { [string]: any }
-		local source = Config.getHotPropertySchema(state, className)
-		local requested, requestedNativeRefIndices = requestedNativeOverlayProperties(propertyNames)
-		local fields = {
-			"typeIds",
-			"enumTypes",
-			"defaults",
-			"fastDefaults",
-			"fastCompareModes",
-			"compareFns",
-			"encodeFns",
-			"skipEncode",
+		return {
+			packed = packed,
+			offset = 0,
+			candidate = indices[1],
+			indices = indices,
 		}
+	end
+
+	-- The properties of a class that are asked for: each by its name, and a reference also by `true`, where
+	-- the native capture holds those within it, or by the places of the instances it is wanted of.
+	function Config.getNativeOverlayHotSchema(state: ServiceState, className: string, asked: { any }?): { [string]: any }
+		local source = Config.getHotPropertySchema(state, className)
+		local askedByName = {}
+		for _, entry in ipairs(asked or {}) do
+			if type(entry) == "string" then
+				askedByName[entry] = {}
+			elseif type(entry[2]) == "table" then
+				askedByName[entry[1]] = { nativeRef = true, places = decodeNativeRefSelection(entry[2]) }
+			else
+				askedByName[entry[1]] = { nativeRef = true }
+			end
+		end
 		local out = {
-			className = className,
 			count = 0,
-			maxMaskWords = 0,
 			names = {},
 			typeIds = {},
-			enumTypes = {},
 			defaults = {},
-			fastDefaults = {},
-			maskWordIndices = {},
-			maskBitValues = {},
-			fastCompareModes = {},
-			compareFns = {},
 			encodeFns = {},
-			skipEncode = {},
 			nativeRefs = {},
 			nativeRefReadIndices = {},
 			nativeRefCandidateIndices = {},
 			nativeRefSelectionOnly = true,
-			exporter = false,
-			exporterWithFallback = false,
-			fallbacksLearned = false,
-			usesFallbackMap = false,
 		}
+		local candidates = {}
 		for sourceIndex, propertyName in ipairs(source.names) do
-			local requestedMode = requested[propertyName]
-			if requestedMode then
-				local targetIndex = #out.names + 1
-				out.names[targetIndex] = propertyName
-				for _, field in ipairs(fields) do
-					out[field][targetIndex] = source[field][sourceIndex]
-				end
-				out.maskWordIndices[targetIndex] = math.floor((targetIndex - 1) / 31) + 1
-				out.maskBitValues[targetIndex] = bit32.lshift(1, (targetIndex - 1) % 31)
-				out.nativeRefs[targetIndex] = requestedMode >= 2
-				out.nativeRefReadIndices[targetIndex] = requestedNativeRefIndices[propertyName] or false
-				if requestedMode == 3 then
-					for _, instanceIndex in ipairs(requestedNativeRefIndices[propertyName].indices) do
-						out.nativeRefCandidateIndices[instanceIndex] = true
+			local entry = askedByName[propertyName]
+			if entry then
+				out.count += 1
+				local index = out.count
+				out.names[index] = propertyName
+				out.typeIds[index] = source.typeIds[sourceIndex]
+				out.defaults[index] = source.defaults[sourceIndex]
+				out.encodeFns[index] = source.encodeFns[sourceIndex]
+				out.nativeRefs[index] = entry.nativeRef or false
+				out.nativeRefReadIndices[index] = entry.places or false
+				if entry.places then
+					for _, instanceIndex in ipairs(entry.places.indices) do
+						candidates[instanceIndex] = true
 					end
 				else
 					out.nativeRefSelectionOnly = false
 				end
 			end
 		end
-		local candidateIndices = {}
-		for instanceIndex in pairs(out.nativeRefCandidateIndices) do
-			candidateIndices[#candidateIndices + 1] = instanceIndex
+		for instanceIndex in pairs(candidates) do
+			table.insert(out.nativeRefCandidateIndices, instanceIndex)
 		end
-		table.sort(candidateIndices)
-		out.nativeRefCandidateIndices = candidateIndices
-		out.count = #out.names
-		out.maxMaskWords = math.ceil(out.count / 31)
+		table.sort(out.nativeRefCandidateIndices)
 		return out
 	end
 
-	function Config.writeNativeOverlayDebugId(instance: Instance, values, offset: number)
-		values[offset] = instance:GetDebugId(32)
-	end
-
-	function Config.finishNativeOverlayDebugIds(values): (buffer?, number)
-		if values == nil then
-			return nil, 0
-		end
-		if typeof(values) == "buffer" then
-			return values, buffer.len(values)
-		end
-		local text = table.concat(values, "\0")
-		return buffer.fromstring(text), #text
-	end
-
-	function Config.groupNativeOverlayItems(items, count: number): { any }
-		local groups = {}
-		local groupsByClass = {}
-		for offset = 1, count do
-			local item = items[offset]
-			if item then
-				local classValue = item[1]
-				if classValue == nil then
-					error("Native overlay item is missing its class")
-				end
-				local group = groupsByClass[classValue]
-				if group == nil then
-					group = { classValue, {} }
-					groupsByClass[classValue] = group
-					groups[#groups + 1] = group
-				end
-				item[1] = offset
-				local rows = group[2]
-				rows[#rows + 1] = item
-			end
-		end
-		return groups
-	end
-
-	function Config.getCompactInstanceBatchVariantCacheKey(
-		startIndex: number?,
-		maxCount: number?,
-		stableIdsEnabled: boolean?,
-		overlayId: string?,
-		overlayVariant: string?,
-		overlayCacheKey: string?
-	): string
-		local key = ChunkingModule.getCompactInstanceBatchCacheKey(startIndex, maxCount)
-		if stableIdsEnabled then
-			key ..= ":stable-v1"
-		end
-		if type(overlayCacheKey) == "string" and overlayCacheKey ~= "" then
-			key ..= ":overlay-cache:" .. overlayCacheKey
-		elseif type(overlayId) == "string" and overlayId ~= "" then
-			key ..= ":overlay:" .. overlayId
-		end
-		if type(overlayVariant) == "string" and overlayVariant ~= "" then
-			key ..= ":variant:" .. overlayVariant
-		end
-		return key
-	end
-
-	function Config.getInstanceBatchCompact(
+	-- What the plugin adds to a native capture of a service, as JSON: the asked properties of its instances
+	-- where they differ from those of a new one, and with `withIds` the ids of all.
+	function Config.getNativeOverlay(
 		serviceName: string,
-		startIndex: number?,
-		maxCount: number?,
-		stableIdsEnabled: boolean?,
-		overlayPropertiesByClass: { [string]: { any } }?,
-		overlayId: string?,
-		overlayVariant: string?,
-		overlayCacheKey: string?,
-		stateOverride: ServiceState?
+		state: ServiceState,
+		propertiesByClass: { [string]: { any } },
+		propertiesKey: string,
+		variant: string,
+		withIds: boolean
 	): (string, number)
-		local observeWait = nil
-		local yieldForBudget = if type(overlayPropertiesByClass) == "table"
-				and type(ParallelModule.newRequestBudget) == "function"
-			then (function()
-				local requestBudget = ParallelModule.newRequestBudget()
-				return function()
-					return requestBudget(observeWait)
-				end
-			end)()
-			else ParallelModule.newWorkBudget(nil, function(started)
-				if observeWait then
-					observeWait(started)
-				end
-			end)
-		local generation = Config.studioChanges.serviceGeneration(serviceName)
-		local state = stateOverride or getState(serviceName)
-		local includeStableIds = not not stableIdsEnabled
 		if refreshMatchedSettingsIds(state) then
 			table.clear(state.batchCacheByKey)
 			table.clear(state.batchCacheKeys)
 		end
-		local key = Config.getCompactInstanceBatchVariantCacheKey(
-			startIndex,
-			maxCount,
-			includeStableIds,
-			overlayId,
-			overlayVariant,
-			overlayCacheKey
-		)
+		local key = `{propertiesKey}:{variant}:{withIds}`
 		local cachedPayload = state.batchCacheByKey[key]
 		if cachedPayload then
 			return cachedPayload, 0
 		end
 
+		local observeWait = nil
+		local requestBudget = ParallelModule.newRequestBudget()
+		local function yieldForBudget()
+			return requestBudget(observeWait)
+		end
 		local instances = state.instances
 		local total = #instances
-		local startPos = Config.boundedPositiveInteger(startIndex, 1, math.max(total + 1, 1))
-		local take = Config.boundedPositiveInteger(maxCount, 300, math.max(total, 1))
 
 		local function buildPayload(): { [string]: any }
-			if startPos > total then
-				return {
-					format = BRIDGE_PROTOCOL_VERSION,
-					codecVersion = CODEC_VERSION,
-					total = total,
-					strings = {},
-					debugIds = if includeStableIds then {} else nil,
-					settingsIds = nil,
-					items = {},
-				}
-			end
-
-			local finish = math.min(total, startPos + take - 1)
-			local count = finish - startPos + 1
-			local settingsIds = if includeStableIds
-				then matchedSettingsIdsForRange(state, startPos, count)
-				else nil
-			local items = table.create(count)
-			local strings = table.create(math.min(count * 2, 65536))
+			local strings = table.create(math.min(total * 2, 65536))
 			local stringIds = {}
-			local overlayHotSchemaByClass = nil
-			local nativeRefCandidateSchemas = nil
-			if type(overlayPropertiesByClass) == "table" then
-				overlayHotSchemaByClass = {}
-				local candidateSchemas = {}
-				local candidateCount = 0
-				local selectionOnly = true
-				for _, className in ipairs(state.classNames) do
-					yieldForBudget()
-					local hotSchema =
-						Config.getNativeOverlayHotSchema(state, className, overlayPropertiesByClass[className])
-					overlayHotSchemaByClass[className] = hotSchema
-					if hotSchema.count > 0 then
-						if hotSchema.nativeRefSelectionOnly then
-							candidateCount += #hotSchema.nativeRefCandidateIndices
-							candidateSchemas[#candidateSchemas + 1] = {
-								className = className,
-								hotSchema = hotSchema,
-							}
-						else
-							selectionOnly = false
-						end
-					end
-				end
-				if selectionOnly and candidateCount > 0 then
-					nativeRefCandidateSchemas = candidateSchemas
+			local groups = {}
+			local exporters = {}
+			local chosenOnly = true
+			for classIndex, className in ipairs(state.classNames) do
+				yieldForBudget()
+				local hotSchema = Config.getNativeOverlayHotSchema(state, className, propertiesByClass[className])
+				if hotSchema.count > 0 then
+					chosenOnly = chosenOnly and hotSchema.nativeRefSelectionOnly
+					local exportValues, rows = nil, nil
+					exporters[className] = {
+						places = hotSchema.nativeRefCandidateIndices,
+						export = function(index: number)
+							local instance = instances[index]
+							if exportValues == nil then
+								local fallbacks = Config.learnClassPropertyFallbacks(state, instance, className, hotSchema.names)
+								exportValues = Config.buildCompactV5Exporter(
+									className,
+									hotSchema,
+									variant == "package-preflight-defaults",
+									if next(fallbacks) then fallbacks else nil
+								)
+							end
+							local mask, values = exportValues(state, instance, index, strings, stringIds)
+							if mask then
+								if rows == nil then
+									rows = {}
+									groups[#groups + 1] = { classIndex - 1, rows }
+								end
+								rows[#rows + 1] = { index, false, mask, values }
+							end
+						end,
+					}
 				end
 			end
-			local snapshotDebugIds = if includeStableIds and overlayHotSchemaByClass then state.nativeDebugIds else nil
-			local precomputedNativeDebugIds = snapshotDebugIds == nil
-				and includeStableIds
-				and overlayHotSchemaByClass
-				and startPos == 1
-				and count == total
-				and state.nativeDebugIdBuffer ~= nil
-			local nativeDebugIdData = if snapshotDebugIds
-				then table.create(count)
-				elseif precomputedNativeDebugIds then state.nativeDebugIdBuffer
-				elseif includeStableIds and overlayHotSchemaByClass then table.create(count)
-				else nil
-			local debugIds = if includeStableIds and not nativeDebugIdData then table.create(count) else nil
-			if snapshotDebugIds then
-				for offset = 1, count do
-					yieldForBudget()
-					nativeDebugIdData[offset] = snapshotDebugIds[startPos + offset - 1] or ""
-				end
-			elseif nativeDebugIdData and not precomputedNativeDebugIds then
-				for offset = 1, count do
-					if offset % 1024 == 0 then
+			if withIds and state.nativeDebugIdBuffer == nil then
+				local ids = table.create(total)
+				for index, instance in ipairs(instances) do
+					if index % 1024 == 0 then
 						yieldForBudget()
 					end
-					Config.writeNativeOverlayDebugId(instances[startPos + offset - 1], nativeDebugIdData, offset)
+					ids[index] = instance:GetDebugId(32)
 				end
+				state.nativeDebugIdBuffer = buffer.fromstring(table.concat(ids, "\0"))
 			end
-			if nativeRefCandidateSchemas then
-				for _, candidateSchema in ipairs(nativeRefCandidateSchemas) do
-					yieldForBudget()
-					local className = candidateSchema.className
-					local hotSchema = candidateSchema.hotSchema
-					for _, i in ipairs(hotSchema.nativeRefCandidateIndices) do
+			if chosenOnly then
+				for className, exporter in pairs(exporters) do
+					for _, index in ipairs(exporter.places) do
 						yieldForBudget()
-						if state.nativeSnapshotRoot and i == 1 then
-							continue
+						if state.classNameByIndex[index] ~= className then
+							error("Native reference candidate class mismatch")
 						end
-						local offset = i - startPos + 1
-						if offset >= 1 and offset <= count then
-							local inst = instances[i]
-							local actualClassName = state.classNameByIndex[i] or inst.ClassName
-							if actualClassName ~= className then
-								error("Native reference candidate class mismatch")
-							end
-							if debugIds then
-								local debugId = IdentityModule.getCachedDebugId(state, inst)
-								debugIds[offset] = if debugId
-									then Config.internBatchString(strings, stringIds, debugId)
-									else false
-							end
-							items[offset] = Config.exportCompactV5InstanceIndexed(
-								state,
-								inst,
-								i,
-								strings,
-								stringIds,
-								className,
-								hotSchema,
-								true,
-								overlayVariant == "package-preflight-defaults"
-							)
-						end
+						exporter.export(index)
 					end
 				end
 			else
-				ParallelModule.runParallelChunks(count, 1, function(startOffset, endOffset)
-					local lastClassName = nil
-					local lastHotSchema = nil
-					for offset = startOffset, endOffset do
-						yieldForBudget()
-						local i = startPos + offset - 1
-						if state.nativeSnapshotRoot and i == 1 then
-							continue
-						end
-						local inst = instances[i]
-						local className = state.classNameByIndex[i] or inst.ClassName
-						local hotSchema = lastHotSchema
-						if debugIds then
-							local debugId = IdentityModule.getCachedDebugId(state, inst)
-							debugIds[offset] = if debugId
-								then Config.internBatchString(strings, stringIds, debugId)
-								else false
-						end
-						if className ~= lastClassName then
-							hotSchema = if overlayHotSchemaByClass
-								then overlayHotSchemaByClass[className]
-								else Config.getHotPropertySchema(state, className)
-							lastClassName = className
-							lastHotSchema = hotSchema
-						end
-						if not overlayHotSchemaByClass or hotSchema.count > 0 then
-							items[offset] = Config.exportCompactV5InstanceIndexed(
-								state,
-								inst,
-								i,
-								strings,
-								stringIds,
-								className,
-								hotSchema,
-								overlayHotSchemaByClass ~= nil,
-								overlayVariant == "package-preflight-defaults"
-							)
-						end
+				for index, className in ipairs(state.classNameByIndex) do
+					yieldForBudget()
+					local exporter = exporters[className]
+					if exporter then
+						exporter.export(index)
 					end
-				end)
-			end
-			if overlayHotSchemaByClass then
-				local classGroups = Config.groupNativeOverlayItems(items, count)
-				local debugIdBuffer, debugIdBufferBytes = Config.finishNativeOverlayDebugIds(nativeDebugIdData)
-				if
-					debugIdBuffer ~= nil
-					and not precomputedNativeDebugIds
-					and not snapshotDebugIds
-					and startPos == 1
-					and count == total
-				then
-					state.nativeDebugIdBuffer = debugIdBuffer
 				end
-				return {
-					format = "native-overlay-v3",
-					codecVersion = CODEC_VERSION,
-					total = total,
-					strings = strings,
-					debugIdBuffer = debugIdBuffer,
-					debugIdEncoding = if debugIdBuffer then "nul-text-v1" else nil,
-					debugIdBufferBytes = debugIdBufferBytes,
-					settingsIds = settingsIds,
-					items = classGroups,
-				}
 			end
+			local ids = if withIds then state.nativeDebugIdBuffer else nil
 			return {
-				format = BRIDGE_PROTOCOL_VERSION,
+				format = "native-overlay-v3",
 				codecVersion = CODEC_VERSION,
 				total = total,
 				strings = strings,
-				debugIds = debugIds,
-				settingsIds = settingsIds,
-				items = items,
+				debugIdBuffer = ids,
+				debugIdEncoding = if ids then "nul-text-v1" else nil,
+				debugIdBufferBytes = if ids then buffer.len(ids) else 0,
+				settingsIds = if withIds and #state.matchedSettingsIds > 0 then state.matchedSettingsIds else nil,
+				items = groups,
 			}
 		end
 
@@ -4212,7 +2833,7 @@ function BridgePluginRuntime.start(context)
 			if finishWork then
 				finishWork()
 			end
-			ConnectionModule.profileStep(`{serviceName}: build overlay rows`, buildStarted, { instances = math.min(take, total - startPos + 1) })
+			ConnectionModule.profileStep(`{serviceName}: build overlay rows`, buildStarted, { instances = total })
 			return built
 		end, debug.traceback)
 		state.siblingOrdinalsByParent = nil
@@ -4222,117 +2843,15 @@ function BridgePluginRuntime.start(context)
 		if not ok then
 			error(payload, 0)
 		end
-		if not state.nativeExportOnly and Config.studioChanges.serviceGeneration(serviceName) ~= generation then
-			error(`Studio changed {serviceName} while serializing the export; retry the sync`)
-		end
 		local encodeStarted = os.clock()
 		local encoded, encodeMs = ChunkingModule.jsonEncodeTimed(payload)
 		ConnectionModule.profileStep(`{serviceName}: encode overlay JSON`, encodeStarted, { bytes = #encoded })
 
-		Config.cacheBatchPayload(state.batchCacheByKey, state.batchCacheKeys, key, encoded, 256)
-		return encoded, encodeMs
-	end
-
-	function Config.cacheBatchPayload(
-		cacheByKey: { [string]: string },
-		cacheKeys: { string },
-		key: string,
-		payload: string,
-		limit: number
-	)
-		cacheByKey[key] = payload
-		cacheKeys[#cacheKeys + 1] = key
-		if #cacheKeys > limit then
-			local oldestKey = table.remove(cacheKeys, 1)
-			if oldestKey and oldestKey ~= key then
-				cacheByKey[oldestKey] = nil
-			end
+		state.batchCacheByKey[key] = encoded
+		table.insert(state.batchCacheKeys, key)
+		if #state.batchCacheKeys > 256 then
+			state.batchCacheByKey[table.remove(state.batchCacheKeys, 1)] = nil
 		end
-	end
-
-	function Config.readScriptSource(scriptInstance: Instance?, description: string): string
-		if not scriptInstance then
-			error(description .. " no longer exists in the export snapshot")
-		end
-		local ok, source =
-			pcall(ScriptEditorService.GetEditorSource, ScriptEditorService, scriptInstance :: LuaSourceContainer)
-		if not ok then
-			ok, source = pcall(function()
-				return scriptInstance.Source
-			end)
-		end
-		if not ok then
-			error(`Unable to read {description}: {source}`)
-		end
-		if type(source) ~= "string" then
-			error(description .. " returned a non-string Source value")
-		end
-		return source
-	end
-
-	function Config.getSourceForIndex(state: ServiceState, sourceIndex: number): string
-		local src = state.scriptSourcesByIndex[sourceIndex]
-		if src then
-			return src
-		end
-
-		local scriptInstance = state.scriptInstancesByIndex and state.scriptInstancesByIndex[sourceIndex] or nil
-		src = Config.readScriptSource(scriptInstance, "script source index " .. tostring(sourceIndex))
-		state.scriptSourcesByIndex[sourceIndex] = src
-		return src
-	end
-
-	function Config.getSourceRangeBatchCompact(
-		serviceName: string,
-		startIndex: number?,
-		maxCount: number?,
-		exportId: string?
-	): (string, number)
-		local state = if exportId and exportId ~= ""
-			then editorSync.getBinaryExportState(exportId, serviceName)
-			else getState(serviceName)
-		ensureScriptRangeIndex(state)
-		local total = state.scriptIndices and #state.scriptIndices or 0
-		local startPos = Config.boundedPositiveInteger(startIndex, 1, math.max(total + 1, 1))
-		local take = Config.boundedPositiveInteger(maxCount, 64, MAX_SOURCE_BATCH_PATHS)
-		local cacheKey = ChunkingModule.getSourceRangeBatchCacheKey(startPos, take)
-		local cachedPayload = state.sourceBatchCacheByKey[cacheKey]
-		if cachedPayload then
-			return cachedPayload, 0
-		end
-
-		local encoded: string
-		local encodeMs = 0
-		if startPos > total then
-			encoded, encodeMs = ChunkingModule.jsonEncodeTimed({
-				items = {},
-			})
-		else
-			local finish = math.min(total, startPos + take - 1)
-			local count = finish - startPos + 1
-			local indicesByIndex = table.create(count)
-			local sourcesByIndex = table.create(count)
-			local workerCount = ParallelModule.getParallelChunkWorkerCount(count, PARALLEL_SOURCE_BATCH_MIN_ITEMS)
-			ParallelModule.runParallelChunks(count, workerCount, function(startOffset, endOffset)
-				for offset = startOffset, endOffset do
-					local scriptIndex = startPos + offset - 1
-					local sourceIndex = state.scriptIndices and state.scriptIndices[scriptIndex] or 0
-					indicesByIndex[offset] = sourceIndex
-					sourcesByIndex[offset] = Config.getSourceForIndex(state, sourceIndex)
-				end
-			end)
-
-			local items = table.create(count * 2)
-			for offset = 1, count do
-				items[#items + 1] = indicesByIndex[offset]
-				items[#items + 1] = sourcesByIndex[offset]
-			end
-			encoded, encodeMs = ChunkingModule.jsonEncodeTimed({
-				items = items,
-			})
-		end
-
-		Config.cacheBatchPayload(state.sourceBatchCacheByKey, state.sourceBatchCacheKeys, cacheKey, encoded, 64)
 		return encoded, encodeMs
 	end
 
@@ -4372,125 +2891,29 @@ function BridgePluginRuntime.start(context)
 		}
 	end
 
-	local function removeBatchCacheEntry(state: ServiceState, cacheKey: string)
-		state.batchCacheByKey[cacheKey] = nil
-		for index, cachedKey in ipairs(state.batchCacheKeys) do
-			if cachedKey == cacheKey then
-				table.remove(state.batchCacheKeys, index)
-				return
-			end
-		end
-	end
-
-	local function buildInstanceBatchPayload(
+	function Config.getNativeOverlayChunk(
 		encoded: string,
 		encodeMs: number,
 		chunkStart: number?,
 		maxLen: number?,
-		compressedPayloadsEnabled: boolean?,
-		knownPayloadHash: string?,
-		payloadCacheEnabled: boolean?
+		knownPayloadHash: string?
 	): { [string]: any }
+		local payloadHash, hashMs = hashBatchPayload(encoded)
+		encodeMs += hashMs
 		local result
-		local payloadHash
-		if payloadCacheEnabled == true then
-			local hashMs
-			payloadHash, hashMs = hashBatchPayload(encoded)
-			encodeMs += hashMs
-			if payloadHash == knownPayloadHash then
-				result = {
-					start = 1,
-					nextStart = 1,
-					total = #encoded,
-					chunk = "",
-					pluginEncodeMs = encodeMs,
-					payloadHash = payloadHash,
-					payloadCacheHit = true,
-				}
-			end
-		end
-
-		local requestedStart = math.max(1, math.floor(tonumber(chunkStart) or 1))
-		local requestedLen = math.clamp(math.floor(tonumber(maxLen) or 2000), 1, 8 * 1024 * 1024)
-		if result == nil and compressedPayloadsEnabled == true and requestedStart == 1 then
-			result = tryCompressBatchPayload(encoded, requestedLen, encodeMs)
-		end
-		if result == nil then
-			result = ChunkingModule.chunkEncodedString(encoded, chunkStart, maxLen, encodeMs)
-		end
-		result.payloadHash = payloadHash
-		result.payloadCacheHit = result.payloadCacheHit == true
-		return result
-	end
-
-	function Config.getInstanceBatchCompactChunk(
-		serviceName: string,
-		startIndex: number?,
-		maxCount: number?,
-		chunkStart: number?,
-		maxLen: number?,
-		stableIdsEnabled: boolean?,
-		overlayPropertiesByClass: { [string]: { any } }?,
-		overlayId: string?,
-		overlayVariant: string?,
-		stateOverride: ServiceState?,
-		compressedPayloadsEnabled: boolean?,
-		knownPayloadHash: string?,
-		payloadCacheEnabled: boolean?,
-		overlayCacheKey: string?
-	): { [string]: any }
-		local encoded, encodeMs = Config.getInstanceBatchCompact(
-			serviceName,
-			startIndex,
-			maxCount,
-			not not stableIdsEnabled,
-			overlayPropertiesByClass,
-			overlayId,
-			overlayVariant,
-			overlayCacheKey,
-			stateOverride
-		)
-		local payloadStarted = os.clock()
-		local result = buildInstanceBatchPayload(
-			encoded,
-			math.max(0, encodeMs or 0),
-			chunkStart,
-			maxLen,
-			compressedPayloadsEnabled,
-			knownPayloadHash,
-			payloadCacheEnabled
-		)
-		ConnectionModule.profileStep(`{serviceName}: hash and chunk overlay payload`, payloadStarted, { bytes = #result.chunk, cacheHit = result.payloadCacheHit })
-		if
-			type(overlayId) == "string"
-			and overlayId ~= ""
-			and not (type(overlayCacheKey) == "string" and overlayCacheKey ~= "")
-			and (result.payloadCacheHit or result.nextStart > result.total)
-		then
-			local state = stateOverride or getState(serviceName)
-			local key = Config.getCompactInstanceBatchVariantCacheKey(
-				startIndex,
-				maxCount,
-				not not stableIdsEnabled,
-				overlayId,
-				overlayVariant,
-				overlayCacheKey
+		if payloadHash == knownPayloadHash then
+			result = { start = 1, nextStart = 1, total = #encoded, chunk = "", pluginEncodeMs = encodeMs }
+		elseif math.floor(tonumber(chunkStart) or 1) <= 1 then
+			result = tryCompressBatchPayload(
+				encoded,
+				math.clamp(math.floor(tonumber(maxLen) or 2000), 1, 8 * 1024 * 1024),
+				encodeMs
 			)
-			removeBatchCacheEntry(state, key)
 		end
+		result = result or ChunkingModule.chunkEncodedString(encoded, chunkStart, maxLen, encodeMs)
+		result.payloadHash = payloadHash
+		result.payloadCacheHit = payloadHash == knownPayloadHash
 		return result
-	end
-
-	function Config.getSourceRangeBatchCompactChunk(
-		serviceName: string,
-		startIndex: number?,
-		maxCount: number?,
-		chunkStart: number?,
-		maxLen: number?,
-		exportId: string?
-	): { [string]: any }
-		local encoded, encodeMs = Config.getSourceRangeBatchCompact(serviceName, startIndex, maxCount, exportId)
-		return ChunkingModule.chunkEncodedString(encoded, chunkStart, maxLen, encodeMs)
 	end
 
 	Config.bridgeMethodHandlers = {}
@@ -4564,7 +2987,6 @@ function BridgePluginRuntime.start(context)
 	end
 
 
-	Config.bridgeMethodHandlers.setExportOptions = configureExportOptions
 
 	Config.bridgeMethodHandlers.beginEditorPushReview = function(p)
 		pruneEditorReviewUploads()
@@ -4695,6 +3117,7 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.setEditorPushReviewDecision = ui.setEditorPushReviewDecision
 
 	Config.bridgeMethodHandlers.beginEditorBinaryExport = function(p)
+		Config.studioChanges.quiet.look()
 		return editorSync.beginBinaryExport(p)
 	end
 	Config.bridgeMethodHandlers.awaitEditorBinaryExport = editorSync.awaitBinaryExport
@@ -5161,9 +3584,6 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.collectLuauRunner = RuntimeApi.collectLuauRunner
 	Config.bridgeMethodHandlers.startStopPlay = RuntimeApi.startStopPlay
 	Config.bridgeMethodHandlers.getStudioState = RuntimeApi.studioState
-	Config.bridgeMethodHandlers.getWatchdogReport = function()
-		return { ok = true, report = Config.watchdog.getReport() }
-	end
 	Config.bridgeMethodHandlers.getCreatorContext = Config.creatorApi.creatorContext
 	Config.bridgeMethodHandlers.cameraCapture = Config.view.cameraCapture
 	local picture = whenNeeded("BridgePicture", ChunkingModule, {
@@ -5255,27 +3675,27 @@ function BridgePluginRuntime.start(context)
 			error("Invalid native export overlay id")
 		end
 		local overlayCacheKey = tostring(p.overlayCacheKey or "")
-		if #overlayCacheKey > 128 then
+		if overlayCacheKey == "" or #overlayCacheKey > 128 then
 			error("Invalid native export overlay cache key")
 		end
 		local function overlayOf(asked)
 			local serviceName = tostring(asked.service)
 			local state = editorSync.getBinaryExportState(overlayId, serviceName)
-			local result = Config.getInstanceBatchCompactChunk(
+			local encoded, encodeMs = Config.getNativeOverlay(
 				serviceName,
-				asked.startIndex,
-				asked.maxCount,
-				asked.chunkStart,
-				p.maxLen,
-				p.supportsStableInstanceIds ~= false,
-				p.overlayPropertiesByClass,
-				overlayId,
-				tostring(p.overlayVariant or ""),
 				state,
-				p.supportsCompressedPayload == true,
-				tostring(asked.knownPayloadHash or ""),
-				p.supportsPayloadCache == true,
-				overlayCacheKey
+				p.overlayPropertiesByClass,
+				overlayCacheKey,
+				tostring(p.overlayVariant or ""),
+				p.supportsStableInstanceIds ~= false
+			)
+			local payloadStarted = os.clock()
+			local result =
+				Config.getNativeOverlayChunk(encoded, encodeMs, asked.chunkStart, p.maxLen, asked.knownPayloadHash)
+			ConnectionModule.profileStep(
+				`{serviceName}: hash and chunk overlay payload`,
+				payloadStarted,
+				{ bytes = #result.chunk, cacheHit = result.payloadCacheHit }
 			)
 			editorSync.validateBinaryExportState(overlayId, serviceName)
 			return result
@@ -5290,17 +3710,6 @@ function BridgePluginRuntime.start(context)
 			overlays[index] = if overlay.payloadCacheHit or overlay.nextStart > overlay.total then overlay else false
 		end
 		return { ok = true, overlays = overlays }
-	end
-
-	Config.bridgeMethodHandlers.getSourceRangeBatchCompactChunk = function(p)
-		return Config.getSourceRangeBatchCompactChunk(
-			tostring(p.service),
-			p.startIndex,
-			p.maxCount,
-			p.chunkStart,
-			p.maxLen,
-			tostring(p.exportId or "")
-		)
 	end
 
 	Config.bridgeMethodHandlers.getLiveSourceBatch = function(p)
@@ -5326,6 +3735,9 @@ function BridgePluginRuntime.start(context)
 			or method == "cancelEditorReconcile"
 			or method == "cancelEditorPushReview"
 			or method == "finishEditorBinaryExport"
+		if Config.bridgeRole == "edit" and Config.methodsAfterDrag[method] and params.ownRead ~= true then
+			requireChildModule("BridgeRun").awaitDrag()
+		end
 		Config.studioChanges.noteCollisionGroups()
 		if params.serverChunks and Config.bridgeRole == "play-client" then
 			RuntimeApi.awaitServer(params.serverChunks)
@@ -5366,8 +3778,20 @@ function BridgePluginRuntime.start(context)
 		return answer
 	end
 
+	-- What changes the place, its history or what Studio shows.
+	Config.methodsAfterDrag = {
+		applyEditorChanges = true,
+		beginEditorTransaction = true,
+		commitEditorTransaction = true,
+		finishEditorBinaryImport = true,
+		executeLuau = true,
+		startStopPlay = true,
+		insertAsset = true,
+		generateModel = true,
+		placeMade = true,
+		multiEdit = true,
+	}
 	Config.bridgeExclusiveMethods = {
-		setExportOptions = true,
 		applyEditorChanges = true,
 		beginEditorTransaction = true,
 		beginEditorTransactionUpload = true,
@@ -5412,7 +3836,6 @@ function BridgePluginRuntime.start(context)
 		getEditorBinaryOverlayChunk = true,
 	}
 	Config.bridgeReplayProtectedMethods = {
-		setExportOptions = true,
 		applyEditorChanges = true,
 		beginEditorTransaction = true,
 		beginEditorTransactionUpload = true,

@@ -288,6 +288,93 @@ fn package_preflight_scopes_and_validates_snapshot_services() -> Result<()> {
 }
 
 #[test]
+fn what_the_file_of_a_package_leaves_out_is_read_from_its_instance_in_studio() -> Result<()> {
+    use crate::roblox::schema::{PropertySchemaEntry, TYPE_ID_NUMBER};
+
+    let named = |class: &str, name: &str| RbxInstanceBuilder::new(class).with_name(name);
+    let kit = named("Folder", "Kit").with_child(named("Part", "Door"));
+    let live = RbxWeakDom::new(named("DataModel", "Game").with_children([
+        named("Workspace", "Workspace").with_child(named("Part", "Other")),
+        named("ReplicatedStorage", "ReplicatedStorage").with_child(kit),
+    ]));
+    let door = (live.descendants())
+        .find(|instance| instance.name == "Door")
+        .unwrap()
+        .referent();
+    let group = |service: &str, count: usize| {
+        serde_json::from_value(json!({
+            "service": service, "targetPath": [service], "count": 1,
+            "instanceCount": count, "classNames": ["Folder", "Part"],
+        }))
+    };
+    let mut export = EditorBinaryExport {
+        #[cfg(not(target_os = "macos"))]
+        attribute_guard: None,
+        bytes: Vec::new(),
+        groups: vec![group("Workspace", 2)?, group("ReplicatedStorage", 3)?],
+        native_capture: false,
+        serialization_batches: Vec::new(),
+        export_id: Some("preflight".into()),
+        property_schema_by_class: Default::default(),
+        enum_value_names_by_type: Default::default(),
+    };
+    let schema = PropertySchemaMap::from([(
+        "Part".to_string(),
+        vec![PropertySchemaEntry {
+            name: "Transparency".into(),
+            type_id: TYPE_ID_NUMBER,
+            enum_type: None,
+        }],
+    )]);
+    let bridge = fixture();
+    let stream = connect(&bridge, 0, edit_info("package-values", 21));
+    let studio = std::thread::spawn(move || {
+        let mut socket = WebSocket::from_raw_socket(stream, Role::Client, None);
+        let mut asked = Vec::new();
+        while let Ok(Message::Text(text)) = socket.read() {
+            let request: Value = serde_json::from_str(&text).unwrap();
+            let params = &request["params"];
+            asked.push((
+                params["service"].clone(),
+                params["overlayPropertiesByClass"].clone(),
+            ));
+            let text = json!({
+                "format": crate::rbx::decode::NATIVE_OVERLAY_PROTOCOL_VERSION,
+                "codecVersion": "compact-v5-schema-9", "total": 3, "strings": [],
+                "items": [[0, [[2, false]]], [1, [[3, false, 1, [0.5]]]]],
+            })
+            .to_string();
+            let result = json!({
+                "start": 1, "nextStart": text.len() + 1, "total": text.len(), "chunk": text,
+            });
+            let answer = json!({ "id": request["id"], "ok": true, "result": result });
+            let answer = Message::Text(answer.to_string().into());
+            socket.send(answer).unwrap();
+        }
+        asked
+    });
+    let packages = HashSet::from(["ReplicatedStorage".to_string()]);
+    let read = |export: &EditorBinaryExport| {
+        fetch_package_preflight_overlay_properties(&bridge, export, &live, &schema, &packages)
+    };
+    let value = Map::from_iter([("Transparency".to_string(), json!(0.5))]);
+    assert_eq!(read(&export)?, HashMap::from([(door, value)]));
+    export.groups[1].instance_count = 4;
+    let error = read(&export).unwrap_err().to_string();
+    assert!(
+        error.contains("contains 3 instances; expected 4"),
+        "{error}"
+    );
+    drop(bridge);
+    let names = json!({ "Part": ["Transparency"] });
+    assert_eq!(
+        studio.join().unwrap(),
+        [(json!("ReplicatedStorage"), names)]
+    );
+    Ok(())
+}
+
+#[test]
 fn import_builder_preserves_reader_routes_packages_and_additive_identity() -> Result<()> {
     let root = crate::tests::support::temp_dir("import-builder-route");
     let _cleanup = crate::system::files::OnDrop::new(|| {

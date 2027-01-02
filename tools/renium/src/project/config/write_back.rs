@@ -116,7 +116,9 @@ pub(crate) fn composed_services(
         loaded.project.tree = serde_json::from_value(tree)?;
     }
     let services = services.iter().cloned().collect();
-    Ok(Composed::of(&loaded, &services, None)?.services.documents)
+    Ok(Composed::of(&loaded, &services, (None, false))?
+        .services
+        .documents)
 }
 
 /// `composed_services` of the stage at `root` that sends the project at
@@ -170,7 +172,7 @@ pub(crate) fn retain_unmade(root: &Path, places: &mut BTreeMap<Vec<String>, Stri
     }
     let services = places.keys().map(|target| target[0].clone());
     let services = services.collect::<BTreeSet<_>>();
-    let made = Composed::of(&load_project(None, Some(root))?, &services, None)?.services;
+    let made = Composed::of(&load_project(None, Some(root))?, &services, (None, false))?.services;
     let made = lookups(&made);
     places.retain(|target, _| {
         (made.get(target[0].as_str())).is_none_or(|made| made.at(target).is_none())
@@ -220,13 +222,15 @@ impl Given<'_> {
 }
 
 impl Composed {
+    /// Composes `services`, whose scripts stay where they are read unless
+    /// `copies`: with the files of another time in place for a moment.
     pub(super) fn of(
         loaded: &LoadedProject,
         services: &BTreeSet<String>,
-        studio: Option<&Path>,
+        (studio, copies): (Option<&Path>, bool),
     ) -> Result<Self> {
         let copy = projection_copy(loaded)?;
-        let records = stage_services(loaded, &copy.0, services.clone())?;
+        let records = stage_services(loaded, &copy.0, services.clone(), !copies)?;
         let folders = (copy.0.as_path(), studio.unwrap_or(&copy.0));
         complete_outward_references(&records, folders, false)?;
         let stage = ProjectionStage::of_copy(copy, records);
@@ -830,7 +834,7 @@ pub(super) fn as_last_synced(
         return Ok(None);
     }
     with_files(loaded, &before, |loaded| {
-        Composed::of(loaded, services, Some(now.stage.root())).map(Some)
+        Composed::of(loaded, services, (Some(now.stage.root()), true)).map(Some)
     })
 }
 
@@ -889,7 +893,7 @@ pub(super) fn described_as_held(
     let then = (!before.is_empty())
         .then(|| {
             with_files(loaded, &before, |loaded| {
-                Composed::of(loaded, services, Some(&root))
+                Composed::of(loaded, services, (Some(&root), true))
             })
             .ok()
         })
@@ -975,7 +979,7 @@ pub(super) fn described_as_held(
         return Ok((now, side, unheld.into_values().collect()));
     }
     let composed = with_files(loaded, &side, |loaded| {
-        Composed::of(loaded, services, Some(&root))
+        Composed::of(loaded, services, (Some(&root), true))
     });
     let composed = composed.context("The files as Studio holds their instances do not build")?;
     let files = composed.files();

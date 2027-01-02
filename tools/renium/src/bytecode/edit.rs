@@ -63,6 +63,7 @@ use crate::settings::bytecode::{
     SettingsBytecodeInstance, encode_settings_bytecode, settings_reference_index,
     strict_reference_path,
 };
+use crate::settings::equivalence::reconciliation_property_values_equal;
 use crate::settings::instance::{self as instance_api, AddInstanceSpec, PropertyScope};
 use crate::settings::tree::settings_children_by_parent;
 use crate::system::files::{ensure_existing_ancestor_inside, exact_path_key};
@@ -874,8 +875,8 @@ fn settles_changed_paths(args: &mut crate::cli::PushEditorChangesArgs, result: &
 
 /// Whether a read-back row shows the pushed instance: `Some(true)` when it has
 /// the stored class and every requested property and attribute equal to the
-/// store's value, `Some(false)` when it is missing or a value differs, `None`
-/// when a live value's shape cannot be compared. Where the edit gave it its
+/// store's value as a push counts it, `Some(false)` when it is missing or a
+/// value differs, `None` when a live value's shape cannot be compared. Where the edit gave it its
 /// name or its parent, these count too; of an instance elsewhere than at the
 /// path nothing tells the parent.
 pub(crate) fn read_back_verifies(
@@ -894,11 +895,19 @@ pub(crate) fn read_back_verifies(
         return Some(false);
     }
     let mut verified = (stands || !parents).then_some(true);
-    let mut compare = |expected: Option<&Value>, live: Option<&Value>| {
+    let class_name = &stored.class_name;
+    let mut compare = |name: &str, expected: Option<&Value>, live: Option<&Value>| {
         let Some(expected) = expected else {
             return;
         };
-        match live.and_then(|live| live_value_agrees(expected, live)) {
+        let agrees = |live: &Value| {
+            let (left, right) = (Some(expected), Some(live));
+            match reconciliation_property_values_equal(class_name, name, left, right) {
+                true => Some(true),
+                false => live_value_agrees(expected, live),
+            }
+        };
+        match live.and_then(agrees) {
             Some(true) => {}
             Some(false) => verified = Some(false),
             None => {
@@ -927,15 +936,14 @@ pub(crate) fn read_back_verifies(
         };
         let form = |value: &Value| place(value).unwrap_or_else(|| value.clone());
         compare(
+            name,
             expected.as_ref().map(form).as_ref(),
             row.get(name).map(form).as_ref(),
         );
     }
     for name in &read.attributes {
-        compare(
-            stored.attributes.get(name),
-            row.get(format!("@{name}").as_str()),
-        );
+        let key = format!("@{name}");
+        compare(&key, stored.attributes.get(name), row.get(&key));
     }
     verified
 }
@@ -3493,6 +3501,7 @@ mod read_back_tests {
             "CFrame".into(),
             json!({"_type": "CFrame", "components": [30.0, 0.5, 0.0, 1, 0, 0, 0, 1, 0, 0, 0, 1]}),
         );
+        (instance.properties).insert("Tags".into(), json!(["Shop", "Sale"]));
         instance.attributes.insert("MaxSpeed".into(), json!(16));
         instance
     }
@@ -3503,9 +3512,10 @@ mod read_back_tests {
             "class": "Part",
             "Anchored": true,
             "Transparency": transparency,
-            "Color": {"_type": "Color3", "r": 0.2, "g": 1, "b": 0.30000001},
+            "Color": {"_type": "Color3", "r": 0.2, "g": 1, "b": 77.0 / 255.0},
             "Material": {"_type": "EnumItem", "value": format!("Enum.Material.{material}")},
             "CFrame": {"_type": "CFrame", "position": [30, 0.5, 0]},
+            "Tags": ["Sale", "Shop"],
             "@MaxSpeed": 16,
         })
     }
@@ -3518,7 +3528,7 @@ mod read_back_tests {
             attributes: vec!["MaxSpeed".to_string()],
             places: HashMap::new(),
         };
-        let all = read(&["Anchored", "Transparency", "Color", "Material"]);
+        let all = read(&["Anchored", "Transparency", "Color", "Material", "Tags"]);
         let stored = stored();
         let verifies = |row: &Value, read: &ReadBack| {
             read_back_verifies(row, (&path, [true; 2]), &stored, read)

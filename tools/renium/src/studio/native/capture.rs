@@ -245,6 +245,36 @@ mod tests {
     }
 
     #[test]
+    fn the_reports_of_a_start_are_its_own() {
+        let report = |attempts| {
+            record_report(CaptureReport {
+                attempts,
+                verdict: "used",
+                fallback: None,
+                reason: None,
+            });
+        };
+        let attempts = |reports: Vec<CaptureReport>| {
+            let attempts = reports.iter().map(|report| report.attempts);
+            attempts.collect::<Vec<_>>()
+        };
+        report(1);
+        let (inner, outer) = collect_reports(|| {
+            report(2);
+            let (value, inner) = collect_reports(|| {
+                report(3);
+                "done"
+            });
+            assert_eq!(value, "done");
+            report(4);
+            inner
+        });
+        assert_eq!((attempts(inner), attempts(outer)), (vec![3], vec![2, 4]));
+        report(5);
+        assert!(collect_reports(|| ()).1.is_empty());
+    }
+
+    #[test]
     fn capture_deadlines_and_other_failures_do_not_replay_work() {
         let mut calls = 0;
         let error = retry_capture::<()>(

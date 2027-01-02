@@ -180,6 +180,46 @@ def servers_in_one_edit_chunk(ctx: Context):
     ctx.expect(fresh == [1], f"the next chunk begins empty: {fresh}")
 
 
+THREADS = """local told = {}
+local function note(...) local t = table.pack(...) for i = 1, t.n do t[i] = tostring(t[i]) end table.insert(told, table.concat(t, " ")) end
+task.defer(note, "deferred", 1)
+task.cancel(task.delay(0.05, note, "cancelled"))
+note("at once", #told)
+local made = coroutine.create(function(a) note("made", a) note("again", coroutine.yield(a + 1)) return "end" end)
+note(coroutine.resume(made, 1))
+note(coroutine.resume(made, 5))
+note(coroutine.status(made))
+local each = coroutine.wrap(function() coroutine.yield(1) coroutine.yield(2) error("worn out", 0) end)
+note(each(), each())
+note(pcall(each))
+local open = coroutine.create(coroutine.yield)
+coroutine.resume(open)
+note(coroutine.close(open), coroutine.status(open))
+note(type(wait(0.1)))
+local own = setfenv(function() return answer end, { answer = 42 })
+note(own(), getfenv(own).answer)
+getfenv(0).ofThisChunk = true
+note(ofThisChunk, getfenv(1) == getfenv(0))
+note(pcall(setfenv, own, getmetatable(getfenv(0)).__index))
+workspace.ChildAdded:Connect(function(child) if child.Name == "Ping" then _G.pings = (_G.pings or 0) + 1 end end)
+Instance.new("Folder", workspace).Name = "Ping"
+task.wait()
+note("pings", _G.pings)
+return told"""
+
+
+def threads_of_an_edit_chunk(ctx: Context):
+    """PLAY-602: a chunk in Edit has all of task, coroutine, wait, getfenv and setfenv, and can change neither the
+    globals of Renium's plugin nor those of the next chunk; what it connects ends with it."""
+    ctx.open_studio()
+    told = ctx.rbx("l", "--edit", "-", stdin=THREADS, timeout=60).get("results")[0]
+    ctx.expect(told[:13] == ["at once 0", "made 1", "true 2", "again 5", "true end", "dead", "1 2", "false worn out", "true dead", "deferred 1", "number", "42 42", "true true"], f"threads and globals: {told}")
+    ctx.expect(re.search("^false .*cannot be assigned", told[13]) and told[14:] == ["pings 1"], f"the plugin's globals and a listener: {told[13:]}")
+    after = ctx.rbx("l", "--edit", """local last = workspace.Ping last:Destroy() local folder = Instance.new("Folder") folder.Name = "Ping" folder.Parent = workspace
+        task.wait(0.1) folder:Destroy() return _G.pings, ofThisChunk""", timeout=60).get("results")
+    ctx.expect(after == [1, {"_type": "Nil"}], f"the next chunk: {after}")
+
+
 def saves_survive_the_end_of_play(ctx: Context):
     """PLAY-142: play -x lets PlayerRemoving and BindToClose finish their saves; saved reads them, also for a player
     who has left; --seed puts a save there, the copy goes on into the next start and --saves fresh empties it."""
@@ -351,7 +391,9 @@ def what_came_of_an_input(ctx: Context):
         ctx.expect(done.get("result") == 1 and "BuyButton" in json.dumps(done.get("read")) and _size(clicked)[0] > 300, f"click with --result, --read and --shot: {str(done.json)[:900]}")
         ctx.expect(done.get("changed"), f"what changed: {str(done.json)[:900]}")
         walked = ctx.rbx("inp", "-p", "1", "hold", "W", "600", "--sample", "hum(me).MoveDirection.Magnitude", timeout=60)
-        ctx.expect("1" in json.dumps(walked.get("samples")), f"--sample: {str(walked.json)[:900]}")
+        ctx.expect("1" in json.dumps(walked.get("samples")) and "first run" not in str(walked.get("samples")), f"--sample: {str(walked.json)[:900]}")
+        again = ctx.rbx("inp", "-p", "1", "hold", "W", "600", "--sample", "hum(me).MoveDirection.Magnitude", timeout=60)
+        ctx.expect("first run, " in str(again.get("samples")), f"the same again, beside the first run: {str(again.json)[:900]}")
         typed = ctx.rbx("inp", "-p", "1", "click", "Shop.Box", "text", "--hello", "key", "Return", "--result", "PlayerGui.Shop.Box.Text", timeout=60)
         ctx.expect(typed.get("result") == "--hello", f"text that begins with a hyphen: {str(typed.json)[:600]}")
         wrong = ctx.rbx("inp", "-p", "1", "click", "Shop.Covered", "--failure-shot", str(missed), ok=False, timeout=60)
@@ -1129,6 +1171,7 @@ SCENARIOS = [
     Scenario("PLAY-139", "names of every chunk", "small", names_of_every_chunk),
     Scenario("PLAY-140", "many and cheating clients", "small", many_and_cheating_clients),
     Scenario("PLAY-141", "servers in one Edit chunk", "small", servers_in_one_edit_chunk),
+    Scenario("PLAY-602", "threads of an Edit chunk", "small", threads_of_an_edit_chunk),
     Scenario("PLAY-142", "saves survive the end of Play", "small", saves_survive_the_end_of_play),
     Scenario("PLAY-143", "a start with everything", "small", a_start_with_everything),
     Scenario("PLAY-144", "ends of a start", "small", ends_of_a_start, exclusive=True),

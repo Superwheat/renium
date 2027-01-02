@@ -261,6 +261,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_slow_player_is_known_by_its_process_and_told_with_its_numbers() {
+        let own = std::process::id();
+        assert_eq!((of(own), note(own)), (Weak::NOT, None));
+        let slow = Weak {
+            slower: 4.0,
+            ..Weak::NOT
+        };
+        let told = set(own, own, slow, false).unwrap_err();
+        assert_eq!(told.to_string(), OWN_PROCESS);
+        assert_eq!(of(own), Weak::NOT, "what failed is not taken for done");
+
+        let mut players = PLAYERS.lock_recover();
+        let known = players.get_or_insert_default();
+        known.insert(key(own).unwrap(), (slow, 1, 0));
+        drop(players);
+        assert_eq!(of(own), slow);
+        assert!(
+            note(own)
+                .unwrap()
+                .contains("works 4 times slower than this computer")
+        );
+        assert!(line(own).is_none() && seconds(own).is_none());
+        set(own, own, slow, false).expect("it is so slow already");
+        *PLAYERS.lock_recover() = None;
+
+        let mut settings = json!({});
+        slow.write(&mut settings);
+        assert_eq!(settings, json!({"slower": 4.0}));
+        let line = Weak {
+            in_rate: 2.0,
+            ..slow
+        };
+        line.write(&mut settings);
+        assert_eq!(settings, json!({"slower": 4.0, "inRate": 2.0}));
+        assert_eq!(
+            [Weak::NOT, slow, line].map(|weak| (weak.is_limited(), weak.has_line())),
+            [(false, false), (true, false), (true, true)]
+        );
+        assert_eq!(rate(8.0), 1e6, "bytes a second");
+    }
+
+    #[test]
     fn a_line_that_is_not_slow_is_told() {
         let joins = |line, processor| Joins {
             ended: Arc::default(),

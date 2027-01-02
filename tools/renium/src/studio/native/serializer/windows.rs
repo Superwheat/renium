@@ -2288,10 +2288,6 @@ pub(super) fn file_build_number(path: &Path) -> Result<u32> {
     Ok(fixed.dwFileVersionMS & 0xffff)
 }
 
-pub(crate) fn history_diagnostic(pid: u32, title: &str) -> Result<serde_json::Value> {
-    properties::history_diagnostic(pid, title)
-}
-
 /// A package of a running Studio, looked up once until another takes its place.
 struct RunningPackage<'a> {
     memory: &'a ProcessMemory,
@@ -2432,18 +2428,6 @@ fn with_package<T>(
         data_model: &data_model,
         target,
         found: None,
-    })
-}
-
-/// Read-only: resolves a package root and reports its PackageLink status.
-pub(super) fn platform_package_status(
-    pid: u32,
-    studio_title: &str,
-    target: &super::PackageTarget,
-) -> Result<super::PackageActionResult> {
-    let memory = ProcessMemory::open(pid)?;
-    with_package(&memory, studio_title, target, |package| {
-        packages::status(package, target)
     })
 }
 

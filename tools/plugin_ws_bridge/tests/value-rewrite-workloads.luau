@@ -31,6 +31,24 @@ assert(equality.valuesEqual(content(canonical .. "&version=2"), "https://www.rob
 assert(not equality.valuesEqual(canonical, "http://www.roblox.com/asset/?id=123"), "ordinary strings keep their spelling")
 assert(not equality.valuesEqual({ SourceType = kinds.Object }, ""), "object content is not empty URI content")
 
+-- How a part takes up sound is one of its physical values, which an older Studio does not have.
+do
+	local function physical(density, acoustic)
+		return setmetatable({ kind = "PhysicalProperties", Density = density, Friction = 1, Elasticity = 1, FrictionWeight = 1, ElasticityWeight = 1 }, {
+			__index = function(_, name)
+				return if name == "AcousticAbsorption" and acoustic then acoustic else error(`{name} is not a valid member`)
+			end,
+		})
+	end
+	local values = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeValueEquality.module.luau"), { environment = {
+		Enum = { ContentSourceType = kinds }, game = { GetService = function() end },
+		typeof = function(value) return if type(value) == "table" then value.kind else typeof(value) end,
+	} })().valuesEqual
+	assert(values(physical(1, 0.5), physical(1, 0.5)) and values(physical(1), physical(1)))
+	assert(not values(physical(1, 0.5), physical(2, 0.5)) and not values(physical(1, 0.5), physical(1, 0.25)))
+	assert(not values(physical(1, 0.5), physical(1)) and not values(physical(1), physical(1, 0.5)))
+end
+
 local source = fs.readFile("tools/plugin_ws_bridge/BridgeEditorSync.module.luau")
 local first = assert(source:find("local valuesEqual = BridgeValueEquality.valuesEqual", 1, true))
 local last = assert(source:find("BridgeEditorSync.decodeValue =", first, true))
@@ -68,6 +86,48 @@ for _, row in { { { SourceType = kinds.None }, "", 0 }, { content(canonical), ""
 		writePropertyForSync = function() writes += 1 return true end,
 	} })()(instance("Model"), "ExplorerIconContent", row[2], nil, stats)
 	assert(writes == row[3] and stats.propertyUpdated == writes, "only content that differs is written")
+end
+-- What only functions read and write is known by the name it is saved under, and
+-- each value of a StyleRule is brought as one of its own.
+do
+	local parts: any = { Error = { Kind = {}, new = function(kind) return kind end } }
+	local environment = {
+		script = { Parent = parts, database = { Value = fs.readFile("tools/vendor/rbx-dom/rbx_dom_lua/src/database.json") } },
+		game = { GetService = function() return { JSONDecode = function(_, text) return serde.decode("json", text) end } end },
+		Enum = { Material = setmetatable({}, { __index = function() return {} end }) },
+		require = function(value) return value end,
+	}
+	for _, name in { "customProperties", "PropertyDescriptor" } do
+		parts[name] = luau.load(fs.readFile(`tools/plugin_ws_bridge/rbx_dom_lua/{name}.module.luau`), { environment = environment })()
+		environment.script[name] = parts[name]
+	end
+	environment.script.Error = parts.Error
+	local dom = luau.load(fs.readFile("tools/plugin_ws_bridge/rbx_dom_lua/init.module.luau"), { environment = environment })()
+	for className, values in parts.customProperties do
+		for name in values do
+			local found = dom.findCanonicalPropertyDescriptor(className, name)
+			assert(found ~= nil and found.name == name, `{className}.{name} is saved under another name`)
+		end
+	end
+	local decode = function(raw)
+		if type(raw) ~= "table" then return true, raw end
+		if raw._type ~= "Color3" then return false, "unknown" end
+		return true, `color {raw.r}`
+	end
+	first = assert(source:find("local function decodePropertyValue(", 1, true))
+	last = assert(source:find("local valuesEqual = BridgeValueEquality", first, true))
+	local decodeProperty = luau.load(source:sub(first, last - 1) .. "\nreturn decodePropertyValue", { environment = {
+		RbxDomModule = dom, decodeValue = decode, enumHintForProperty = function() return nil end,
+		BridgeEditorSync = { _quietValues = { isPacked = function() return false end } },
+	} })()
+	local rule = { ClassName = "StyleRule", props = { Gone = 1, Kept = 2 } }
+	function rule:GetProperties() return table.clone(self.props) end
+	function rule:SetProperty(name, value) self.props[name] = value end
+	local ok, value = decodeProperty(rule, "Properties", { Kept = 3, BackgroundColor3 = { _type = "Color3", r = 1 } }, {}, "ReplicatedStorage")
+	assert(ok and dom.writeProperty(rule, "Properties", value))
+	local _, held = dom.readProperty(rule, "Properties")
+	assert(equality.valuesEqual(held, { Kept = 3, BackgroundColor3 = "color 1" }) and equality.valuesEqual(rule.props, held), "the values of a rule")
+	assert(not decodeProperty(rule, "Properties", { Kept = { _type = "Other" } }, {}, "ReplicatedStorage"), "a value nobody knows")
 end
 -- A whole push asks what an instance holds that a new one does not.
 first = assert(source:find("TransactionState.defaultsByClass = {}", 1, true))

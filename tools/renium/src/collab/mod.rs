@@ -857,7 +857,7 @@ mod tests {
             "#!/bin/sh\ncd '{}'
             [ -e cut ] && {{ echo 'ERR no network' >&2; exit 1; }}
             echo \"https://t$$.trycloudflare.com Registered tunnel connection\" >&2
-            while [ ! -e cut ]; do sleep 0.05; done; echo 'ERR Tunnel not found' >&2; sleep 60",
+            while [ -e \"$0\" ] && [ ! -e cut ]; do sleep 0.05; done; echo 'ERR Tunnel not found' >&2; sleep 60",
             home.display()
         );
         for (program, text) in [

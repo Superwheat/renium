@@ -2766,6 +2766,40 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_explains_the_scopes_it_names_and_what_went_over_the_network() {
+        let question = question(None);
+        let mut study = Study::new();
+        study.segment(recorded(question.first), &question);
+        for (sent, kind, bytes) in [
+            (false, 1, 2048),
+            (false, 2, 1024),
+            (false, 12, 1),
+            (false, 17, 4096),
+            (true, 3, 512),
+            (true, 12, 1024),
+            (true, 99, 1024),
+        ] {
+            study.traffic.insert((sent, kind), (1, bytes));
+        }
+        assert_eq!(
+            study.traffic(1.0),
+            json!({
+                "receivedKbPerSecond": {"physics": 3.0, "streaming": 4.0},
+                "sentKbPerSecond": {"input": 0.5, "remotes": 1.0, "data": 1.0},
+            })
+        );
+        let study = study.summed();
+        let named = json!({"scopes": ["4 Render/Prepare", "2 Physics/worldStep"], "other": "Render/PrepareAll"});
+        let told = study.meanings(&named, 10);
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(told[0].starts_with("Render/Prepare: Top-level preparation"));
+        assert!(told[1].starts_with("Physics/worldStep: One full physics"));
+        assert_eq!(study.meanings(&named, 1), told[..1]);
+        let longer = json!({"scopes": ["Render/PrepareAll"]});
+        assert_eq!(study.meanings(&longer, 10), [""; 0]);
+    }
+
+    #[test]
     fn a_job_is_named_with_what_none_of_its_scopes_explains() {
         use Did::{Enter, Leave};
         let timers = [("Jobs", "Ticker(Default;Game)"), ("Physics", "worldStep")];
@@ -3383,9 +3417,9 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "all: CPU 5.01 ms",
-                "half: CPU 3.01 ms (-2 ±0)",
-                "same: CPU 5.01 ms (same ±0)"
+                "all: 100 FPS, CPU 5.01 ms",
+                "half: 100 FPS (same ±0), CPU 3.01 ms (-2 ±0)",
+                "same: 100 FPS (same ±0), CPU 5.01 ms (same ±0)"
             ]
             .map(|line| format!("{line}, 640 draw calls, 1.2M triangles"))
         );

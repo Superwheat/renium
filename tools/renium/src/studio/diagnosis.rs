@@ -635,8 +635,13 @@ pub(crate) fn blocked_launch() -> Option<String> {
 
 /// Whether macOS shows a question that may hold a window until it is answered.
 pub(crate) fn a_question_waits() -> bool {
-    let prompts = studio_permission_prompts();
-    prompts.unread > 0 || !prompts.named.is_empty()
+    studio_permission_prompts().wait()
+}
+
+impl PermissionPrompts {
+    fn wait(&self) -> bool {
+        self.unread > 0 || !self.named.is_empty()
+    }
 }
 
 /// How long a Studio's request to open its place must have stayed pending
@@ -2161,6 +2166,25 @@ mod tests {
         assert!(verdict(None, false).contains("no Renium plugin has connected"));
     }
 
+    #[test]
+    fn a_wait_says_what_it_waits_for_and_a_held_studio_what_holds_it() {
+        use serde_json::json;
+        let awaited = |diagnosis| super::awaited(&diagnosis, 20.4);
+        let starting = json!({ "starting": [{ "pid": 7 }] });
+        assert_eq!(
+            awaited(starting),
+            "Waiting up to 20 s for Studio (pid 7), which is still starting, to connect"
+        );
+        assert_eq!(
+            awaited(json!({})),
+            "Waiting up to 20 s for the project's Studio to connect"
+        );
+        let held = json!({ "heldByPrompt": [7], "permissionPrompts": ["May Studio read?"] });
+        let told = super::held_by_prompt_verdict(&held, 7).unwrap();
+        assert!(told.starts_with("Studio (pid 7) is still opening its place. macOS is asking on this Mac's screen: May Studio read? Ask the user"));
+        assert_eq!(super::held_by_prompt_verdict(&held, 8), None);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn a_crash_notice_does_not_hide_the_documents_prompt() {
@@ -2232,6 +2256,53 @@ mod tests {
     }
 
     #[test]
+    fn a_studio_is_known_by_what_its_own_log_says() {
+        use std::io::Write as _;
+        const NAME: &str = "studio::diagnosis::tests::a_studio_is_known_by_what_its_own_log_says";
+        if !crate::tests::support::runs_for_a_new_user(NAME) {
+            return;
+        }
+        // On Linux a Studio's log is the one it has open, wherever that lies.
+        let folder = match super::studio_log_directory() {
+            Some(folder) if !cfg!(target_os = "linux") => folder,
+            _ => crate::tests::support::temp_dir("own-log"),
+        };
+        std::fs::create_dir_all(&folder).unwrap();
+        let other = folder.join("0.1_20261224T000100Z_Studio_2_last.log");
+        let opened = "t,3 [telemetryLog] State: OpenPlaceSuccess\n";
+        std::fs::write(other, format!("t,0 for process '1'\n{opened}")).unwrap();
+        let mine = folder.join("0.1_20261224T000100Z_Studio_1_last.log");
+        let mut log = std::fs::File::create(mine).unwrap();
+        let mut says = |text: &str| log.write_all(text.as_bytes()).unwrap();
+        let pid = std::process::id();
+        let started = super::studio_process_started_unix(pid);
+        says(&format!(
+            "t,0.1 Constructing UIThreadNotifier for process '{pid}'\n"
+        ));
+        says("t,2.1 [FLog::PlaceManager] Start to open place\n");
+        assert_eq!(super::studio_place_open_pending(pid, started), Some(2));
+        assert!(!super::has_opened_its_place(pid));
+        says(opened);
+        assert_eq!(super::studio_place_open_pending(pid, started), None);
+        assert!(super::has_opened_its_place(pid));
+        assert!(!super::studio_process_signed_out(pid));
+        says("t,4 [FLog::StudioKeyEvents] show login dialog\n");
+        assert!(super::studio_process_signed_out(pid));
+
+        let main = "ServerScriptService.Main";
+        says(&line(
+            10,
+            "PlaySoloManager] initiatePlaySolo: StartingPlayTest",
+        ));
+        says(&error(11, main, "no Shop"));
+        says(&error(13, main, "heard"));
+        let until = super::UNIX_EPOCH + super::Duration::from_millis(1_798_070_472_900);
+        let errors = super::errors_before(pid, until);
+        let told = errors.iter().map(|error| error["message"].as_str());
+        assert_eq!(told.collect::<Vec<_>>(), [Some("no Shop")]);
+    }
+
+    #[test]
     fn a_slow_stop_names_what_it_waited_for() {
         let line = |second: u32, event: &str| {
             let clock = second + 100;
@@ -2263,6 +2334,27 @@ mod tests {
                 "BindToClose in ServerScriptService.Stats was still running after 30 s",
             ]
         );
+    }
+
+    #[test]
+    fn a_studio_held_by_a_question_of_macos_is_told_with_that_question() {
+        let question = "\"RobloxStudio\" would like to access files in your Documents folder.";
+        let diagnosis = serde_json::json!({ "heldByPrompt": [7], "permissionPrompts": [question] });
+        let told = super::held_by_prompt_verdict(&diagnosis, 7).unwrap();
+        for part in ["pid 7", super::PROMPT_LEAD, question, "answer the prompt"] {
+            assert!(told.contains(part), "{told}");
+        }
+        assert_eq!(super::held_by_prompt_verdict(&diagnosis, 8), None);
+
+        let mut prompts = PermissionPrompts::default();
+        assert!(!prompts.wait());
+        prompts.unread = 1;
+        assert!(prompts.wait(), "one that could not be read may hold it too");
+        prompts = PermissionPrompts {
+            named: vec![question.into()],
+            ..PermissionPrompts::default()
+        };
+        assert!(prompts.wait());
     }
 
     #[test]

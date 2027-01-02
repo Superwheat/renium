@@ -307,9 +307,7 @@ pub(crate) use properties::{
     capture_live_instances, observe_terrain, prepare_context, prepare_property, prepare_publish_as,
     prepare_terrain, register_history, set_permission, studio_post,
 };
-pub(super) use properties::{
-    platform_package_action, platform_package_status, platform_studio_drawn,
-};
+pub(super) use properties::{platform_package_action, platform_studio_drawn};
 pub(crate) use saves::{restore_saves, separate_saves, separate_saves_port};
 pub(crate) use undo_selection::keep_selection_across_undo;
 pub(crate) use weak::weaken;
@@ -693,10 +691,6 @@ pub(super) fn file_build_number(executable: &Path) -> Result<u32> {
         .context("The Studio executable is outside its bundle")?;
     let version = studio_bundle_version(bundle)?;
     u32::try_from(version / 10_000).context("Studio bundle version is out of range")
-}
-
-pub(crate) fn history_diagnostic(_pid: u32, _title: &str) -> Result<serde_json::Value> {
-    anyhow::bail!("history diagnostics are not available on macOS")
 }
 
 fn write_live_snapshot(

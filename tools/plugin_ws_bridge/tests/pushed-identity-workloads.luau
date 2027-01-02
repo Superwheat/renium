@@ -56,12 +56,17 @@ local prepareImport = luau.load(
 	} }
 )()
 local function captureRows(ctx)
-	return luau.load("local refreshMatchedSettingsIds, matchedSettingsIdsForRange\n"
+	local refresh = luau.load("local refreshMatchedSettingsIds\n"
 		.. slice(runtimeSource, "\trefreshMatchedSettingsIds = function(", "\tlocal function tryReadModelPivotProperty(")
-		.. "\nreturn matchedSettingsIdsForRange", { environment = { editorSync = {
+		.. "\nreturn refreshMatchedSettingsIds", { environment = { editorSync = {
 		matchedSettingsId = function(instance) return identity.captured(instance, ctx) end,
 		matchedSettingsIdVersion = function() return tonumber(ctx.matchedSettingsIdVersion) or 0 end,
 	} } })()
+	return function(instances)
+		local state = { instances = instances }
+		refresh(state)
+		return state.matchedSettingsIds
+	end
 end
 
 local overlay = Overlay.create({
@@ -109,7 +114,7 @@ assert(identity.captured(target, ctx) == "editor:6c71", "A pushed root keeps the
 target.Name = "RefTargetMoved"
 local newcomer = folder("RefTarget", replicated)
 assert(identity.captured(target, ctx) == "editor:6c71" and identity.captured(newcomer, ctx) == nil)
-local captured = rows({ instances = { replicated, target, newcomer } }, 1, 3)
+local captured = rows({ replicated, target, newcomer })
 assert(#captured == 1 and captured[1][1] == 2 and captured[1][2] == "editor:6c71",
 	"The capture names the renamed instance by its store id and the newcomer by none")
 
@@ -119,17 +124,17 @@ target.Parent = folder("Holder", replicated)
 assert(identity.captured(target, ctx) == "editor:6c71")
 target.Parent = server
 assert(identity.captured(target, ctx) == nil, "A store id is not reported into another service's capture")
-assert(rows({ instances = { server, target } }, 1, 2) == nil)
+assert(#rows({ server, target }) == 0)
 target.Parent = replicated
 assert(identity.captured(target, ctx) == "editor:6c71")
 target.Parent = nil
-assert(identity.captured(target, ctx) == nil and rows({ instances = { replicated, newcomer } }, 1, 2) == nil)
+assert(identity.captured(target, ctx) == nil and #rows({ replicated, newcomer }) == 0)
 
 -- A root pushed without an identity, and a Studio no push has reached.
 local plainContext = context()
 local plain = pushNewRoot("Plain", nil, plainContext)
 assert(plainContext.matchedSettingsIdVersion == nil and identity.captured(plain, plainContext) == nil)
-assert(captureRows(plainContext)({ instances = { replicated, newcomer, plain } }, 1, 3) == nil,
+assert(#captureRows(plainContext)({ replicated, newcomer, plain }) == 0,
 	"A capture without push knowledge carries no store ids")
 
 -- The files named one folder by a debug id of an earlier session, and later

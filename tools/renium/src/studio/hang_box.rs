@@ -5,7 +5,7 @@
 use std::time::{Duration, Instant};
 
 #[cfg(not(target_os = "linux"))]
-use processes::{answer_yes, boxes};
+use processes::{answer_yes, boxes, names_renium};
 
 #[cfg(not(target_os = "linux"))]
 use crate::studio::automation::test_processes::StudioProcess;
@@ -18,9 +18,10 @@ const LONG_RUN: Duration = Duration::from_secs(90);
 /// which ends the script that runs and nothing else.
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn stands(pid: u32, stop: bool) -> bool {
-    let boxes = boxes(|process, _| process.parent == pid);
+    let mut boxes = boxes(|process, _| process.parent == pid);
+    boxes.retain(|one| names_renium(one.pid));
     if stop {
-        boxes.iter().for_each(|pid| answer_yes(*pid));
+        boxes.iter().for_each(|one| answer_yes(one.pid));
     }
     !boxes.is_empty()
 }
@@ -52,15 +53,18 @@ fn is_left(process: &StudioProcess, all: &[StudioProcess]) -> bool {
         .any(|studio| studio.studio && studio.pid == process.parent)
 }
 
-/// Closes the boxes whose Studio has ended.
+/// Closes the boxes whose Studio has ended: every one that the Studio `ended`
+/// showed, whatever plugin it names, and those of others about Renium.
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn close_left() {
-    for pid in boxes(is_left) {
-        let _ = crate::studio::input::terminate_studio_process(pid);
+pub(crate) fn close_left(ended: u32) {
+    for one in boxes(is_left) {
+        if one.parent == ended || names_renium(one.pid) {
+            let _ = crate::studio::input::terminate_studio_process(one.pid);
+        }
     }
 }
 
-/// Closes the box that the Studio `pid` leaves behind. In Wine its helper does.
+/// Closes the boxes that the Studio `pid` leaves behind. In Wine its helper does.
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn close_after(pid: u32) {
     use crate::system::LockRecover;
@@ -70,11 +74,11 @@ pub(crate) fn close_after(pid: u32) {
         return;
     }
     std::thread::spawn(move || {
-        close_left();
+        close_left(pid);
         while crate::daemon::is_process_alive(pid) {
             std::thread::sleep(Duration::from_secs(1));
         }
-        close_left();
+        close_left(pid);
         WATCHED.lock_recover().remove(&pid);
     });
 }
@@ -91,7 +95,7 @@ mod processes {
 
     /// Whether a box is about Renium: its title names the plugin in every
     /// language. Wine does not tell what a program was started with.
-    fn names_renium(pid: u32) -> bool {
+    pub(super) fn names_renium(pid: u32) -> bool {
         #[cfg(windows)]
         let mut titles = window_titles(pid);
         #[cfg(target_os = "macos")]
@@ -99,19 +103,18 @@ mod processes {
         titles.any(|title| title.contains("user_Renium.rbxm"))
     }
 
-    /// The boxes about Renium among the processes that `belongs` takes.
-    pub(super) fn boxes(belongs: impl Fn(&StudioProcess, &[StudioProcess]) -> bool) -> Vec<u32> {
+    /// The boxes among the processes that `belongs` takes.
+    pub(super) fn boxes(
+        belongs: impl Fn(&StudioProcess, &[StudioProcess]) -> bool,
+    ) -> Vec<StudioProcess> {
         let all = studio_process_table();
-        let pids = all
-            .iter()
-            .filter(|process| !process.studio && belongs(process, &all))
-            .map(|process| process.pid);
-        pids.filter(|pid| {
-            process_executable_path(*pid)
-                .is_ok_and(|program| program.file_stem() == Some("NativeDialog".as_ref()))
-                && names_renium(*pid)
-        })
-        .collect()
+        let is_box = |process: &&StudioProcess| {
+            !process.studio
+                && belongs(process, &all)
+                && process_executable_path(process.pid)
+                    .is_ok_and(|program| program.file_stem() == Some("NativeDialog".as_ref()))
+        };
+        all.iter().filter(is_box).cloned().collect()
     }
 
     /// The box ends with what `MessageBoxW` returned.
@@ -192,10 +195,16 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(20));
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert_eq!(boxes(is_left), [own_box.id()]);
+        assert_eq!(boxes(is_left).len(), 2);
         assert!(own_box.try_wait().unwrap().is_none());
-        assert!(stands(own, true));
-        let answer = own_box.wait().unwrap();
+        end_chunk(own, Duration::ZERO);
+        let answer = loop {
+            if let Some(answer) = own_box.try_wait().unwrap() {
+                break answer;
+            }
+            assert!(started.elapsed() < Duration::from_secs(40));
+            std::thread::sleep(Duration::from_millis(50));
+        };
         #[cfg(windows)]
         assert_eq!(answer.code(), Some(6));
         #[cfg(unix)]
@@ -204,8 +213,9 @@ mod tests {
             Some(1)
         );
         assert!(!stands(own, false));
+        close_left(own + 1);
         assert!(other.try_wait().unwrap().is_none());
-        other.kill().unwrap();
+        close_left(own);
         other.wait().unwrap();
         std::fs::remove_dir_all(folder).unwrap();
     }

@@ -10454,6 +10454,26 @@ pub(crate) fn plugin_accesses_property_natively(
             || crate::rbx::decode::rbx_reflection_class_is_a(database, class_name, "AudioListener"))
 }
 
+/// Values that the plugin sets through functions of the class, as the keys of a
+/// curve, and reads back there. They are saved in a form of Studio's own, so a
+/// capture of the plugin alone has those of the last sync (`keep_unread`).
+pub(crate) fn plugin_unpacks_property(class_name: &str, name: &str) -> bool {
+    unpacked_fields(class_name).contains(&name)
+}
+
+/// Those values of a class.
+pub(crate) fn unpacked_fields(class_name: &str) -> &'static [&'static str] {
+    match class_name {
+        "FloatCurve" | "MarkerCurve" | "RotationCurve" | "ValueCurve" => &["ValuesAndTimes"],
+        "HapticEffect" => &["WaveformData"],
+        "HumanoidDescription" => &["EmotesDataInternal", "EquippedEmotesDataInternal"],
+        "Path2D" => &["PropertiesSerialize"],
+        "StyleQuery" => &["ConditionsSerialize"],
+        "StyleRule" => &["PropertyTransitionsSerialize"],
+        _ => &[],
+    }
+}
+
 pub(crate) fn reconciliation_property_is_unreadable(
     database: &rbx_reflection::ReflectionDatabase<'_>,
     class_name: &str,
@@ -10492,16 +10512,8 @@ pub(crate) fn reconciliation_property_is_unknown_when_absent(
     class_name: &str,
     name: &str,
 ) -> bool {
-    // Every capture and store spells a script's Disabled flag and a weld's
-    // State of 0 as Enabled and carries it only for a disabled one, so a record
-    // without it says it is enabled; reflection alone would call the field
-    // unserialized.
-    if name == "Enabled"
-        && (class_name == "WeldConstraint"
-            || database.is_some_and(|database| {
-                crate::rbx::decode::rbx_reflection_class_is_a(database, class_name, "BaseScript")
-            }))
-    {
+    // A record without a switch says it is on.
+    if database.is_some_and(|database| crate::rbx::decode::is_switch(database, class_name, name)) {
         return false;
     }
     // Every capture saves the Terrain, and one without voxels is an empty one.
@@ -10525,6 +10537,7 @@ pub(crate) fn reconciliation_property_is_unknown_when_absent(
         )
         || database.is_some_and(|database| {
             reconciliation_property_is_unreadable(database, class_name, name)
+                && !plugin_unpacks_property(class_name, name)
                 || crate::rbx::decode::is_unexposed_service_property(database, class_name, name)
                 || match crate::rbx::encode::rbx_property_descriptor(database, class_name, name) {
                     None => true,
@@ -10558,13 +10571,8 @@ pub(crate) fn reconciliation_property_value_is_default(
     let Ok(database) = rbx_reflection_database::get() else {
         return false;
     };
-    // Reflection knows the legacy Disabled=false default, not the canonical
-    // Enabled spelling; a legacy store that said Disabled=false arrives here
-    // as Enabled=true.
-    if name == "Enabled"
-        && value == &Value::Bool(true)
-        && crate::rbx::decode::rbx_reflection_class_is_a(database, class_name, "BaseScript")
-    {
+    // A legacy store that said Disabled=false arrives here as Enabled=true.
+    if value == &Value::Bool(true) && crate::rbx::decode::is_switch(database, class_name, name) {
         return true;
     }
     let Some(default) = reflection_default_settings_value(database, class_name, name) else {
@@ -11226,6 +11234,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A record names the switch of a constraint or a script only where it is
+    /// off, and one that does not name it says it is on.
+    #[test]
+    fn a_switch_that_is_off_differs_from_one_not_named() {
+        let database = rbx_reflection_database::get().unwrap();
+        for class in ["WeldConstraint", "Script", "LocalScript"] {
+            let is_default =
+                |on: bool| reconciliation_property_value_is_default(class, "Enabled", &json!(on));
+            assert!(is_default(true) && !is_default(false), "{class}");
+            assert!(!reconciliation_property_is_unknown_when_absent(
+                Some(database),
+                class,
+                "Enabled"
+            ));
+            assert!(crate::rbx::decode::property_has_serialized_form(
+                database, class, "Enabled"
+            ));
+        }
+    }
+
+    /// The files of a description whose emotes nobody set have none of them, and
+    /// a curve without keys holds no bytes: where the other side has some, they
+    /// differ.
+    #[test]
+    fn values_that_only_functions_set_differ_from_none() {
+        let database = rbx_reflection_database::get().unwrap();
+        let held = [
+            ("FloatCurve", "ValuesAndTimes"),
+            ("MarkerCurve", "ValuesAndTimes"),
+            ("RotationCurve", "ValuesAndTimes"),
+            ("ValueCurve", "ValuesAndTimes"),
+            ("HapticEffect", "WaveformData"),
+            ("HumanoidDescription", "EmotesDataInternal"),
+            ("HumanoidDescription", "EquippedEmotesDataInternal"),
+            ("Path2D", "PropertiesSerialize"),
+            ("StyleQuery", "ConditionsSerialize"),
+            ("StyleRule", "PropertyTransitionsSerialize"),
+        ];
+        for (class, name) in held {
+            let compares = |has: bool| {
+                let value = json!("some");
+                reconciliation_property_compares(Some(database), class, name, &value, has, !has)
+            };
+            assert!(compares(true) && compares(false), "{class}.{name}");
+        }
+        let count = |class: &&str| unpacked_fields(class).len();
+        let classes = held.map(|(class, _)| class);
+        let classes = std::collections::BTreeSet::from(classes);
+        assert_eq!(classes.iter().map(count).sum::<usize>(), held.len());
     }
 
     #[test]
