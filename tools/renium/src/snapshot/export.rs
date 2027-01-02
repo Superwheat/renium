@@ -270,7 +270,7 @@ pub(crate) struct ExportProjectStage {
     /// the container holds the only copy of one, which a stop or a panic
     /// leaves to recovery, and only a complete rollback sets it again.
     active: bool,
-    /// What it is left as for the next push.
+    /// What it is left as for the next push or pull.
     sent_as: Option<SentStage>,
 }
 
@@ -369,6 +369,11 @@ impl ExportProjectStage {
             None,
             None,
         )
+    }
+
+    /// Has the next pull make a stage of its own, where none is to be expected.
+    pub(crate) fn leave_nothing(&mut self) {
+        self.sent_as = None;
     }
 
     /// Like `create`, for a push that writes what it sends into the copy
@@ -512,7 +517,23 @@ impl ExportProjectStage {
     ) -> Result<Self> {
         let started = Instant::now();
         let clone_project_data = stage_use != StageUse::Comparison;
-        let sent_as = (stage_use == StageUse::Push).then(|| SentStage::of(project_root, services));
+        let (loaded, clone_paths, publish_paths) =
+            export_paths(project_root, src_dir, services, clone_project_data)?;
+        // Loading the staged project below reads its configuration files, and a
+        // temporary projection, tree nodes or mounts can read staged data too.
+        // Only a plain layout copies its service directories while Studio
+        // serializes; single files (configuration, stores) are copied now.
+        let is_mapped = loaded.as_ref().map_or(Ok(false), |loaded| {
+            Ok::<_, anyhow::Error>(
+                !loaded.project.tree.is_empty()
+                    || !loaded.project.mounts.is_empty()
+                    || config::project_requires_temporary_stage(loaded)?,
+            )
+        })?;
+        let is_pulled = stage_use == StageUse::Capture && background_copy && is_mapped;
+        let background_copy = background_copy && !is_mapped;
+        let stays = stage_use == StageUse::Push || is_pulled;
+        let sent_as = stays.then(|| SentStage::of(project_root, services));
         let left = sent_as.as_ref().and_then(SentStage::take);
         let is_left = left.is_some();
         let container = left.map_or_else(
@@ -522,8 +543,6 @@ impl ExportProjectStage {
         let mut cleanup = OnDrop::new(|| {
             let _ = fs::remove_dir_all(&container);
         });
-        let (loaded, clone_paths, publish_paths) =
-            export_paths(project_root, src_dir, services, clone_project_data)?;
         let staged_root = staged_root(&container, project_root)?;
         fs::create_dir_all(&staged_root)
             .with_context(|| format!("Failed to create {}", staged_root.display()))?;
@@ -532,18 +551,6 @@ impl ExportProjectStage {
             Some(baseline) => baseline(&publish_paths)?,
             None => collect_publish_entries(project_root, &publish_paths)?.0,
         };
-        // Loading the staged project below reads its configuration files, and a
-        // temporary projection, tree nodes or mounts can read staged data too.
-        // Only a plain layout copies its service directories while Studio
-        // serializes; single files (configuration, stores) are copied now.
-        let background_copy = background_copy
-            && loaded.as_ref().map_or(Ok(true), |loaded| {
-                Ok::<_, anyhow::Error>(
-                    loaded.project.tree.is_empty()
-                        && loaded.project.mounts.is_empty()
-                        && !config::project_requires_temporary_stage(loaded)?,
-                )
-            })?;
         let mut virtual_service_dirs: Vec<PathBuf> = services
             .iter()
             .map(|service| src_dir.join(sanitize_name(service)))
@@ -1951,6 +1958,7 @@ impl ExportProjectStage {
             previous: Some(PublishBackups {
                 root: backup_root,
                 container: self.container.clone(),
+                sent_as: self.sent_as.take(),
             }),
             publish_paths: std::mem::take(&mut self.publish_paths),
             settled: staged,
@@ -3035,6 +3043,8 @@ fn split_preserved_paths(
 pub(crate) struct PublishBackups {
     root: PathBuf,
     container: PathBuf,
+    /// What the stage in the container is left as.
+    sent_as: Option<SentStage>,
 }
 
 impl PublishBackups {
@@ -3052,7 +3062,13 @@ impl PublishBackups {
 
 impl Drop for PublishBackups {
     fn drop(&mut self) {
-        crate::system::files::discard_directory(&self.container);
+        let previous = self.container.join("previous");
+        let beside = self.container.parent().unwrap_or(&self.container);
+        let is_cleared = || crate::system::files::clear_directory(&previous, beside).is_ok();
+        match self.sent_as.take().filter(|_| is_cleared()) {
+            Some(sent) => sent.leave(std::mem::take(&mut self.container)),
+            None => crate::system::files::discard_directory(&self.container),
+        }
     }
 }
 
@@ -3070,8 +3086,9 @@ impl Drop for ExportProjectStage {
     }
 }
 
-/// The stage of a push stays for the next one of the same services, which
-/// copies only the files that are not in it as the project has them.
+/// The stage of a push, or of a pull into a project that maps its folders, stays
+/// for the next one of the same services, which copies only the files that are
+/// not in it as the project has them.
 #[derive(PartialEq)]
 struct SentStage {
     root: PathBuf,
@@ -7263,6 +7280,74 @@ mod publication_tests {
         drop_sent_stages();
         crate::system::files::wait_for_discards();
         assert!(!place.exists());
+    }
+
+    /// So does the stage of a pull, without the files that it replaced. That of a
+    /// project that maps nothing goes.
+    #[test]
+    fn a_pull_goes_on_in_the_stage_of_the_last_one() -> Result<()> {
+        let container = crate::tests::support::temp_dir("pulled-stage");
+        let services = ["ReplicatedStorage".to_string()];
+        let pull = |root: &Path| {
+            let src = Path::new("src");
+            let stage = ExportProjectStage::create_with_background_copy(root, src, &services)?;
+            stage.wait_for_copy()?;
+            anyhow::Ok(stage)
+        };
+        let plain = container.join("plain");
+        fs::create_dir_all(plain.join("src/ReplicatedStorage"))?;
+        let stage = pull(&plain)?;
+        let place = stage.container.clone();
+        drop(stage);
+        assert!(!place.exists());
+
+        let root = container.join("mapped");
+        let mapped = r#"{"name":"P","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"shared"}}}"#;
+        fs::create_dir_all(root.join("shared"))?;
+        fs::write(root.join("default.project.json"), mapped)?;
+        for name in ["A", "B", "C", "D"] {
+            fs::write(
+                root.join(format!("shared/{name}.luau")),
+                format!("return '{name}'"),
+            )?;
+        }
+        let first = pull(&root)?;
+        let place = first.container.clone();
+        let staged = first.project_root.join("shared");
+        fs::write(staged.join("A.luau"), "return 'Studio'")?;
+        fs::write(staged.join("New.luau"), "return 'new'")?;
+        fs::remove_file(staged.join("B.luau"))?;
+        let published = first.publish(&root, false)?;
+        let replaced = published.previous.as_ref().unwrap().root();
+        let replaced = fs::read_to_string(replaced.join("shared/A.luau"))?;
+        assert_eq!(replaced, "return 'A'");
+        drop(published);
+        assert!(!place.join("previous").exists());
+
+        fs::write(root.join("shared/C.luau"), "return 'an edit'")?;
+        let (next, beside) = (pull(&root)?, pull(&root)?);
+        assert_eq!(next.container, place);
+        assert_ne!(beside.container, place);
+        for stage in [&next, &beside] {
+            let texts = ["A", "B", "C", "D", "New"].map(|name| {
+                let script = stage.project_root.join(format!("shared/{name}.luau"));
+                fs::read_to_string(script).ok()
+            });
+            let wanted = [
+                Some("Studio"),
+                None,
+                Some("an edit"),
+                Some("D"),
+                Some("new"),
+            ];
+            let wanted = wanted.map(|text| text.map(|text| format!("return '{text}'")));
+            assert_eq!(texts, wanted);
+        }
+        drop((next, beside));
+        drop_sent_stages();
+        crate::system::files::wait_for_discards();
+        fs::remove_dir_all(container)?;
+        Ok(())
     }
 
     /// The stage that a comparison left holds for the next one what a new stage

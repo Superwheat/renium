@@ -11,6 +11,7 @@ import time
 from run import HEADLESS, RBX, Context, Scenario
 
 from areas.looks import _played, _stop
+from areas.play import _only_scratch_studio, _poll
 
 # Work of a script under a name, in a function of its own, while an attribute says so.
 WORK = (
@@ -288,14 +289,49 @@ def variants_over_an_event(ctx: Context):
     _played(ctx)
     event = "task.spawn(function() local t = os.clock() while os.clock() - t < 1 do local f = os.clock() while os.clock() - f < _G.cost / 1000 do end task.wait() end end)"
     compare = lambda a, b: ctx.rbx("perf", "-p", "1", "--seconds", "6", "--every", "1", "--since", event, "--a", f"_G.cost = {a}", "--b", f"_G.cost = {b}", timeout=300)
+    # What the event itself took more with B. Drawing can take less meanwhile and hide a part of it in cpuMs.
+    event_ms = lambda told: sum(float(line.split(" ")[0]) for line in told.get("changed") or [] if "Script/delayedThreads" in line)
+    # Without a graphics card there is no verdict, only the numbers.
+    says = lambda told, words: re.search(f"{words}|has no graphics card", str(told.get("answer"))) is not None
     try:
         other = compare(1, 40)
-        ctx.expect(other.pointer("/cpuMs/difference") > 20 and "instead of" in str(other.get("answer")), f"39 ms more with B: {str(other.json)[:1200]}")
+        ctx.expect(event_ms(other) > 30 and says(other, "instead of"), f"39 ms more with B: {str(other.json)[:1200]}")
         same = compare(3, 3)
-        # Without a card, and where the display sets the rate, there is no word on the frame rate.
-        ctx.expect(re.search("no difference (shown|that can be measured)", str(same.get("answer"))) is not None and abs(same.pointer("/cpuMs/difference")) < 10, f"the same twice: {str(same.json)[:1200]}")
+        # Where the display sets the rate, there is no word on the frame rate. Now and then three turns agree by chance
+        # on a difference that is none, then on a small one.
+        none = says(same, "no difference (shown|that can be measured)") or abs(same.pointer("/cpuMs/difference")) < 3
+        ctx.expect(abs(event_ms(same)) < 3 and none, f"the same twice: {str(same.json)[:1200]}")
     finally:
         _stop(ctx)
+
+
+def every_studio_unlocked(ctx: Context):
+    """MEAS-112: fps unlock --global reaches the Studio that is open and one that opens later, until default --global
+    takes it back; a number holds one window alone."""
+    ctx.open_studio()
+    ctx.expect_in("holds one window", ctx.rbx("fps", "30", "--global", ok=False, timeout=60).error, "a number for every Studio")
+    if HEADLESS:
+        return
+    _only_scratch_studio(ctx)
+    found = ctx.rbx("fps", "status", "--global", timeout=60).get("mode")
+
+    def own(*asked):
+        told = ctx.rbx("fps", *(asked or ("status",)), "--global", timeout=60)
+        pid = ctx.rbx("cs", timeout=60).pointer("/clients/0/pid")
+        return next((one for one in told.get("processes") or [] if one.get("pid") == pid), {})
+
+    try:
+        first = own("unlock")
+        ctx.expect(first.get("unlocked") and first.get("mode") == "unlock", f"the Studio that is open: {first}")
+        ctx.expect(ctx.rbx("fps", timeout=60).get("unlocked") is True, "fps of this window alone")
+        ctx.close_studio()
+        ctx.reopen_studio()
+        later = _poll(ctx, lambda: (lambda one: one if one.get("unlocked") else None)(own()), 20, 1)
+        ctx.expect(later and later["pid"] != first["pid"], f"the one that opened later: {later or own()}, before {first}")
+        back = own("default")
+        ctx.expect(not back.get("unlocked") and ctx.rbx("fps", timeout=60).get("mode") == "default", f"fps default --global: {back}")
+    finally:
+        ctx.rbx("fps", found if found in ("unlock", "default") else "default", "--global", ok=None, timeout=60)
 
 
 SCENARIOS = [
@@ -310,4 +346,5 @@ SCENARIOS = [
     Scenario("MEAS-109", "no more frames than asked", "small", no_more_frames_than_asked, exclusive=True),
     Scenario("MEAS-110", "slow from the join on", "small", slow_from_the_join_on, exclusive=True),
     Scenario("MEAS-111", "variants over an event", "small", variants_over_an_event),
+    Scenario("MEAS-112", "every Studio unlocked", "small", every_studio_unlocked, platforms=("nt",), exclusive=True),
 ]

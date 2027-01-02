@@ -42,7 +42,7 @@ use crate::snapshot::types::{
 use crate::studio::bridge::{BridgeChunk, BridgeServer, DEFAULT_EXPORT_CHUNK_SIZE};
 use crate::studio::native::editor::rbx_variant_referent;
 
-const NATIVE_OVERLAY_PROTOCOL_VERSION: &str = "native-overlay-v3";
+pub(crate) const NATIVE_OVERLAY_PROTOCOL_VERSION: &str = "native-overlay-v3";
 
 pub(crate) struct NativePropertyFilter {
     pub(crate) allowed: HashSet<String>,

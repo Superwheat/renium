@@ -746,6 +746,32 @@ mod tests {
     use crate::tests::support::{is_wine, runs_in_its_own_process};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 
+    /// The Studio has ended, so each call fails once what came with it is read.
+    #[test]
+    fn what_renium_on_linux_asks_is_read() {
+        if !runs_in_its_own_process(
+            "studio::native::serializer::host::tests::what_renium_on_linux_asks_is_read",
+        ) {
+            return;
+        }
+        let mut desk = Desk::new(4_000_000_012);
+        for (name, arguments, bytes) in wire::ASKED {
+            // The first is for a whole line, the second makes a folder of the user's.
+            if ["drop", "audio"].contains(name) {
+                continue;
+            }
+            let arguments = serde_json::from_str::<Value>(arguments).unwrap();
+            let arguments = wire::encode(&arguments).unwrap();
+            let Err(error) = desk.answer(name, &arguments, vec![Vec::new(); *bytes]) else {
+                continue;
+            };
+            let error = format!("{error:#}");
+            for unread in ["Could not read a native request", "does not know"] {
+                assert!(!error.contains(unread), "{name}: {error}");
+            }
+        }
+    }
+
     /// Without `set_up_window_classes` many of these starts stand still.
     #[test]
     fn the_helper_loads_the_launch_guard_while_its_threads_ask_for_windows() {

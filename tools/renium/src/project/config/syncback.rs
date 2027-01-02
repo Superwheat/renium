@@ -566,18 +566,20 @@ impl StagedServices {
         if loaded.project.filters.is_empty() {
             return Ok(());
         }
-        for service in self.documents.keys().cloned().collect::<Vec<_>>() {
-            self.sources(&service)?;
-            let document = self.documents.get_mut(&service);
-            let target = std::slice::from_ref(&service);
-            let baseline = made.documents.get(&service);
-            let left = document
-                .map(|document| apply_reverse_filters(loaded, target, document, baseline))
-                .transpose()?
-                .unwrap_or_default();
-            let sources = self.sources.get_mut(&service).and_then(OnceCell::get_mut);
-            if let Some(sources) = sources.filter(|_| !left.is_empty()) {
-                leave_sources(sources, &left, made.sources(&service)?);
+        for (service, document) in &mut self.documents {
+            let missing = || format!("Missing projected service {service}");
+            let sources = self.sources.get_mut(service).with_context(missing)?;
+            // The staged scripts stand where the instances do before that.
+            let read = |held: &SettingsBytecode| {
+                if sources.get().is_none() {
+                    *sources = OnceCell::from(projection_sources(&self.root, held)?);
+                }
+                Ok(())
+            };
+            let (target, baseline) = (std::slice::from_ref(service), made.documents.get(service));
+            let left = apply_reverse_filters(loaded, target, (document, baseline), read)?;
+            if let Some(sources) = sources.get_mut().filter(|_| !left.is_empty()) {
+                leave_sources(sources, &left, made.sources(service)?);
             }
         }
         Ok(())
@@ -1664,7 +1666,6 @@ fn reverse_parts(
         let baseline_output = baseline_document
             .map(|baseline| extract_projection_document(baseline, &target, &external_targets, None))
             .transpose()?;
-        apply_reverse_filters(loaded, &target, &mut output, baseline_output.as_ref())?;
         let place = ProjectPlace::of_service(loaded, service);
         restore_project_owned_fields(fields, &target, &place, &mut output)?;
         parts.push(ReversePart {
@@ -1709,7 +1710,6 @@ fn reverse_parts(
         let baseline_output = baseline_document
             .map(|baseline| extracted(baseline, &external_targets))
             .transpose()?;
-        apply_reverse_filters(loaded, &owner.target, &mut output, baseline_output.as_ref())?;
         if let Some(overlay) = overlay {
             output.instances[0] = overlay.root;
             output.instances[0].parent_index = None;
@@ -1736,7 +1736,7 @@ fn plan_composed_services(
     plan: &mut ReversePlan,
 ) -> Result<BTreeMap<PathBuf, Option<Vec<u8>>>> {
     let services = documents.keys().cloned().collect();
-    let made = Composed::of(loaded, &services, Some(stage.root()))?;
+    let made = Composed::of(loaded, &services, (Some(stage.root()), false))?;
     for document in documents.values_mut() {
         canonicalize_projection_references(document)?;
     }
@@ -2124,7 +2124,8 @@ fn syncback_nested_owner(
             allowed.as_ref(),
         )
     })?;
-    let left = apply_reverse_filters(&filtered, &root_target, &mut output, Some(&baseline_output))?;
+    let sides = (&mut output, Some(&baseline_output));
+    let left = apply_reverse_filters(&filtered, &root_target, sides, |_| Ok(()))?;
     let mut own = Cow::Borrowed(sources);
     if !left.is_empty() {
         leave_sources(own.to_mut(), &left, baseline_sources);
@@ -2189,8 +2190,8 @@ fn syncback_nested_owner(
         let left = apply_reverse_filters(
             &filtered,
             &target.segments(),
-            &mut owner_output,
-            Some(&owner_baseline),
+            (&mut owner_output, Some(&owner_baseline)),
+            |_| Ok(()),
         )?;
         if !left.is_empty() {
             leave_sources(own.to_mut(), &left, baseline_sources);
@@ -2711,21 +2712,23 @@ fn projection_filter_path(target: &[String], path: &[String]) -> String {
     filter_path_segments(&segments)
 }
 
-fn restore_filtered_baseline_deletions(
+/// The instances of the `baseline` that Studio's `document` lacks and the
+/// `rules` leave there, each with the id of its parent, and whether it only
+/// holds others of them.
+fn filtered_baseline_deletions(
     rules: &[FilterRule],
-    document: &mut SettingsBytecode,
+    document: &SettingsBytecode,
     baseline: Option<&SettingsBytecode>,
     baseline_by_id: &HashMap<String, BaselineFilterEntry>,
-    parent_ids: &mut Vec<Option<String>>,
-    allowed: &mut Vec<bool>,
-) -> Result<()> {
+) -> Result<Vec<(SettingsBytecodeInstance, Option<String>, bool)>> {
+    let mut lacking = Vec::new();
     let Some(baseline) = baseline else {
-        return Ok(());
+        return Ok(lacking);
     };
     let present = document
         .instances
         .iter()
-        .map(|instance| instance.settings_id.clone())
+        .map(|instance| &instance.settings_id)
         .collect::<HashSet<_>>();
     let mut restore = HashSet::new();
     for instance in &baseline.instances {
@@ -2773,11 +2776,9 @@ fn restore_filtered_baseline_deletions(
             output.properties.clear();
             output.attributes.clear();
         }
-        document.instances.push(output);
-        parent_ids.push(parent_id.clone());
-        allowed.push(is_anchor);
+        lacking.push((output, parent_id.clone(), is_anchor));
     }
-    Ok(())
+    Ok(lacking)
 }
 
 #[derive(Clone, Copy)]
@@ -2829,12 +2830,13 @@ fn apply_reverse_field_filters(
 
 /// Takes the instances and values of `document` that the filters of the
 /// project leave in Studio as the `baseline` has them, and gives the ids of
-/// those whose scripts go by it too.
+/// those whose scripts go by it too. Where there are any, or instances go or
+/// come, `before` gets the document as its instances stood.
 fn apply_reverse_filters(
     loaded: &LoadedProject,
     target: &[String],
-    document: &mut SettingsBytecode,
-    baseline: Option<&SettingsBytecode>,
+    (document, baseline): (&mut SettingsBytecode, Option<&SettingsBytecode>),
+    before: impl FnOnce(&SettingsBytecode) -> Result<()>,
 ) -> Result<Vec<String>> {
     if loaded.project.filters.is_empty() {
         return Ok(Vec::new());
@@ -2926,15 +2928,21 @@ fn apply_reverse_filters(
             )?;
         }
     }
+    let restored =
+        filtered_baseline_deletions(&loaded.project.filters, document, baseline, &baseline_by_id)?;
+    let stands = restored.is_empty() && !allowed.contains(&false);
+    if !stands || !left.is_empty() {
+        before(document)?;
+    }
+    if stands {
+        return Ok(left);
+    }
     let held = document.instances.len();
-    restore_filtered_baseline_deletions(
-        &loaded.project.filters,
-        document,
-        baseline,
-        &baseline_by_id,
-        &mut parent_ids,
-        &mut allowed,
-    )?;
+    for (instance, parent, is_anchor) in restored {
+        document.instances.push(instance);
+        parent_ids.push(parent);
+        allowed.push(is_anchor);
+    }
     let restored = document.instances[held..].iter();
     left.extend(restored.map(|instance| instance.settings_id.clone()));
     let mut keep = allowed.clone();
@@ -3090,7 +3098,7 @@ fn projection_sources(
     let paths = merge_editor_source_files_into_document(&mut reconciled, service, &service_dir)?;
     let mut output = HashMap::new();
     for (settings_id, path) in paths {
-        let text = fs::read_to_string(&path)
+        let text = super::lent::read_script(&path)
             .with_context(|| format!("Failed to read projected source {}", path.display()))?;
         let extension = path
             .extension()
@@ -3934,28 +3942,22 @@ fn export_hierarchical_model_json_node(
 
 pub(super) fn watch_adapters(loaded: &LoadedProject, interval_ms: u64) -> Result<()> {
     let project_path = loaded.path.clone();
-    let mut current = load_project(Some(&project_path), None)?;
-    validate_project(&current)?;
-    build_adapters(&current, false)?;
-    let mut announced = false;
-    loop {
-        let inputs = adapter_watch_inputs(&current)?;
-        if !announced {
-            println!("Watching {} adapter inputs", inputs.len());
-            announced = true;
-        }
-        let mut files = BTreeSet::new();
-        let mut directories = BTreeSet::new();
-        for input in &inputs {
-            if input.is_dir() {
-                directories.insert(input.clone());
-            } else {
-                files.insert(input.clone());
-            }
-        }
-        let mut watcher = FileWatcher::new(4_096)?;
+    let mut watcher = FileWatcher::new(4_096)?;
+    // Watched before they are read, so that an edit during a build has the next.
+    let build = |inputs: &mut BTreeSet<PathBuf>, watcher: &mut FileWatcher| {
+        let loaded = load_project(Some(&project_path), None)?;
+        validate_project(&loaded)?;
+        let now = adapter_watch_inputs(&loaded)?;
+        let (directories, files) = now.iter().cloned().partition(|input| input.is_dir());
         watcher.set_inputs(&files, &directories)?;
-        let debounce = Duration::from_millis(interval_ms.clamp(25, 60_000));
+        *inputs = now;
+        build_adapters(&loaded, false)
+    };
+    let mut inputs = BTreeSet::new();
+    build(&mut inputs, &mut watcher)?;
+    println!("Watching {} adapter inputs", inputs.len());
+    let debounce = Duration::from_millis(interval_ms.clamp(25, 60_000));
+    loop {
         let mut relevant = false;
         loop {
             if watcher.take_overflowed() {
@@ -3977,13 +3979,8 @@ pub(super) fn watch_adapters(loaded: &LoadedProject, interval_ms: u64) -> Result
             }
             break;
         }
-        match load_project(Some(&project_path), None).and_then(|next| {
-            validate_project(&next)?;
-            build_adapters(&next, false)?;
-            Ok(next)
-        }) {
-            Ok(next) => current = next,
-            Err(error) => eprintln!("Adapter build failed: {error:#}"),
+        if let Err(error) = build(&mut inputs, &mut watcher) {
+            eprintln!("Adapter build failed: {error:#}");
         }
     }
 }
@@ -4052,5 +4049,29 @@ fn a_store_keeps_its_hour_where_the_project_file_gives_it() -> Result<()> {
         assert_eq!(kept.remove("FogEnd"), Some(json!(9)));
         assert_eq!(Value::Object(kept), held);
     }
+    Ok(())
+}
+
+/// What a pull is compared with takes the scripts where they are. With files of
+/// another time in place for a moment it keeps their text.
+#[test]
+fn a_comparison_copies_scripts_only_where_their_files_change() -> Result<()> {
+    let root = crate::tests::support::temp_dir("compared-scripts");
+    let project = json!({"name": "a", "tree": {"$className": "DataModel", "ReplicatedStorage": {"Shared": {"$path": "shared"}}}});
+    fs::write(root.join("default.project.json"), project.to_string())?;
+    fs::create_dir(root.join("shared"))?;
+    let services = BTreeSet::from(["ReplicatedStorage".to_string()]);
+    let loaded = load_project(Some(&root), None)?;
+    for (copies, now) in [(false, "return 2"), (true, "return 1")] {
+        fs::write(root.join("shared/Main.luau"), "return 1")?;
+        let made = Composed::of(&loaded, &services, (None, copies))?;
+        let staged = made.stage.root().join("ReplicatedStorage/Shared/Main.luau");
+        assert_eq!(staged.exists(), copies);
+        fs::write(root.join("shared/Main.luau"), "return 2")?;
+        let sources = made.services.sources("ReplicatedStorage")?;
+        let texts = sources.values().map(|source| &*source.text);
+        assert_eq!(texts.collect::<Vec<_>>(), [now]);
+    }
+    fs::remove_dir_all(root)?;
     Ok(())
 }

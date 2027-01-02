@@ -1247,6 +1247,8 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::time::UNIX_EPOCH;
 
+    use serde_json::json;
+
     use super::*;
 
     /// A shell stands in for Wine's server and another one for Studio.
@@ -1261,7 +1263,10 @@ mod tests {
         let folder = root.join(format!("server-{:x}-{:x}", of.dev(), of.ino()));
         fs::create_dir(&folder).unwrap();
         let shell = crate::tests::support::program_dir("wine-stands").join("wine64-preloader");
-        fs::copy("/bin/sh", &shell).unwrap();
+        // Copied by a process of its own: a program another test starts meanwhile would hold the
+        // file open for writing, and the system runs none that is.
+        let copied = Command::new("cp").arg("/bin/sh").arg(&shell).status();
+        assert!(copied.unwrap().success());
         let wait = |folder: &Path| -> Child {
             let mut waits = Command::new(&shell);
             waits.args(["-c", "read line"]).current_dir(folder);
@@ -1301,6 +1306,321 @@ mod tests {
             process.kill().unwrap();
             process.wait().unwrap();
         }
+    }
+
+    type Asked = (String, Value, usize);
+
+    /// Stands in for the helper of the Studio `pid`: one `cat` hands on what it
+    /// is asked, another one what `said` gives for that. It ends where that is
+    /// to go to the address "the end", and tells what it was asked before, and
+    /// how many lines were closed.
+    fn stand_in(pid: u32, folder: &Path) -> thread::JoinHandle<(Vec<Asked>, usize)> {
+        let cat = || {
+            let mut cat = Command::new("cat");
+            let cat = cat.stdin(Stdio::piped()).stdout(Stdio::piped());
+            cat.process_group(0).spawn().unwrap()
+        };
+        let (mut asked, mut helper) = (cat(), cat());
+        let (mut says, answers) = (helper.stdin.take().unwrap(), helper.stdout.take().unwrap());
+        let host = Host {
+            requests: Mutex::new(asked.stdin.take().unwrap()),
+            lines: Arc::new(Mutex::new(Some(Lines::new()))),
+            next: AtomicU32::new(GREETING + 1),
+            free: Mutex::default(),
+            folder: folder.to_owned(),
+        };
+        let lines = Arc::clone(&host.lines);
+        thread::spawn(move || distribute(helper, answers, &lines));
+        let started = crate::app::update::process_start_identity(pid).unwrap();
+        let studio = Mutex::new(Some(Ok(Arc::new(host))));
+        STUDIOS
+            .lock_recover()
+            .push(((pid, started), Arc::new(studio)));
+        let folder = folder.to_owned();
+        thread::spawn(move || {
+            let (mut all, mut closed) = (Vec::new(), 0);
+            let mut heard = asked.stdout.take().unwrap();
+            while let Some((line, parts)) = wire::receive(&mut heard).unwrap() {
+                let [name, arguments, bytes @ ..] = &parts[..] else {
+                    closed += 1;
+                    continue;
+                };
+                let name = String::from_utf8(name.clone()).unwrap();
+                let mut arguments = wire::decode::<Value>(arguments).unwrap();
+                if arguments[0] == "the end" {
+                    break;
+                }
+                if name == "write_snapshot" {
+                    fs::write(folder.join(arguments[2].as_str().unwrap()), "a place").unwrap();
+                    arguments[2] = "snapshot.rbxl".into();
+                }
+                if name != "drop" {
+                    let said = Ok::<_, Problem>(said(&name, &arguments, bytes));
+                    wire::send(&mut says, line, &[&wire::encode(&said).unwrap()]).unwrap();
+                }
+                all.push((name, arguments, bytes.len()));
+            }
+            asked.kill().unwrap();
+            asked.wait().unwrap();
+            (all, closed)
+        })
+    }
+
+    fn said(name: &str, arguments: &Value, bytes: &[Vec<u8>]) -> Value {
+        let problem =
+            |text: &str| json!({ "Err": { "kind": "Other", "text": text, "context": [] } });
+        let tap = json!({ "active": true, "dropped": 0, "skipped_unknown": 0, "read_faults": 0 });
+        match name {
+            "property" => json!(["Part", "0_7"]),
+            "property.remaining" => json!({ "secs": 2, "nanos": 0 }),
+            "property.read" => json!("4, 1, 2"),
+            "property.write" => arguments[1].clone(),
+            "property.call" => json!([7]),
+            "terrain" | "batch.terrain" => json!("as it was"),
+            "terrain.expect" => json!("as it is to be"),
+            "terrain.lock" => json!("held"),
+            "terrain.write" => json!([true, String::from_utf8_lossy(&bytes.concat())]),
+            "batch.history" | "hang_box" | "mouse" => json!(true),
+            "batch.fields" => json!([
+                { "Ok": { "text": "4, 1, 2", "set": true } },
+                problem("Part has no Sise"),
+            ]),
+            "publish" => json!("Place - Roblox Studio"),
+            "publish.run" => json!("published"),
+            "fps.step" => json!({
+                "mode": "cap", "unlocked": false, "focused": true, "hookInstalled": true, "cap": 60,
+            }),
+            "audio.step" => json!({
+                "mode": "mute", "focused": false, "sessions": 2, "mutedSessions": 2, "pendingRestores": 0,
+            }),
+            "film" if arguments[1][1] == "Film" => json!([9, 1e7]),
+            "studio_post" => json!(String::from_utf8_lossy(&bytes[0])),
+            "write_snapshot" => json!({
+                "instance_count": 3, "output_size": 7, "trace_ms": 0.0, "discover_ms": 0.0,
+                "helper_ms": 0.0, "invoke_ms": 0.0, "validate_ms": 0.0, "context_ms": 0.0,
+                "collect_ms": 0.0, "serialize_ms": 0.0, "write_ms": 0.0, "elapsed_ms": 0.0,
+            }),
+            "play_gamepad" if arguments[1][0][0] == 5 => {
+                let mut failed = problem("no gamepad");
+                failed["Err"] = json!([5, failed["Err"]]);
+                failed
+            }
+            "play_gamepad" => json!({
+                "Ok": { "slot": "Gamepad1", "held_buttons": ["ButtonA"], "sticks": {}, "triggers": {} },
+            }),
+            "evidence" => json!({ "build": 748 }),
+            "platform_package_action" => json!({
+                "action": "desync", "changed": true, "path": "Workspace.Part", "status": "done", "version": 3,
+            }),
+            "platform_studio_drawn" => {
+                json!([{ "widget": "Toolbox", "size": [300.0, 200.0], "objects": [] }])
+            }
+            "tap" => tap,
+            "tap.drain" => json!([tap, [{
+                "qpc_ticks": -5, "stream_id": 1, "sample_rate": 48000, "frames": 1, "channels": 2,
+                "format": "F32", "silent": false, "payload": [1, 2],
+            }]]),
+            _ => Value::Null,
+        }
+    }
+
+    #[test]
+    fn what_the_helper_is_asked_and_what_it_answers_arrive() {
+        if !crate::tests::support::runs_in_its_own_process(
+            "studio::native::serializer::linux::tests::what_the_helper_is_asked_and_what_it_answers_arrive",
+        ) {
+            return;
+        }
+        let (pid, second) = (std::process::id(), Duration::from_secs(1));
+        let root = crate::tests::support::temp_dir("helper");
+        let asked = stand_in(pid, &root);
+        what_was_prepared_is_used_and_let_go(pid, second);
+        what_watches_studio_is_started_and_let_go(pid);
+        what_keeps_nothing_is_passed_on(pid, second, &root);
+
+        let mut tap = AudioTap::start(pid).unwrap();
+        let (before, mut packets) = (sound::qpc_now(), Vec::new());
+        tap.drain(&mut packets);
+        let played = packets[0].qpc_ticks;
+        assert!((before - 5..=sound::qpc_now() - 5).contains(&played));
+        tap.deactivate();
+        assert!(tap.state().active);
+
+        // The helper ends while it is asked for something.
+        let error = studio_post(pid, "Place", ("the end", ""), b"", &json!({})).unwrap_err();
+        assert_eq!(error.to_string(), ended().to_string());
+        tap.drain(&mut packets);
+        assert!(!tap.state().active, "nobody listens any more");
+        assert_eq!((packets.len(), known(pid)), (1, None));
+        let (all, closed) = asked.join().unwrap();
+        assert_eq!(closed, 12, "each line with something prepared but the last");
+        let wanted = wire::ASKED.iter().map(|(name, arguments, bytes)| {
+            let arguments = serde_json::from_str(arguments).unwrap();
+            (name.to_string(), arguments, *bytes)
+        });
+        for (asked, wanted) in all.iter().zip(wanted) {
+            assert_eq!(*asked, wanted);
+        }
+        assert_eq!(all.len(), wire::ASKED.len());
+    }
+
+    fn what_was_prepared_is_used_and_let_go(pid: u32, second: Duration) {
+        let path = ["Workspace", "Part"].map(String::from);
+        let mut property = prepare_property(pid, "Place", &path, &[1, 2], "Size", second).unwrap();
+        assert_eq!(property.class_name, "Part");
+        assert_eq!(property.instance_id, "0_7");
+        property.ensure_writable().unwrap();
+        assert_eq!(property.remaining().unwrap(), 2 * second);
+        assert_eq!(property.read().unwrap(), "4, 1, 2");
+        assert_eq!(property.write("1, 1, 1").unwrap(), "1, 1, 1");
+        let function = property.prepare_function(pid, "Place", "GetMass", &[json!(1)]);
+        function.unwrap();
+        assert_eq!(property.call_function_answer(second).unwrap(), json!([7]));
+        drop(property);
+
+        let mut terrain = prepare_terrain(pid, "Place", &path, &[1, 2], second).unwrap();
+        assert_eq!(terrain.fingerprint(), "as it was");
+        terrain.expect("voxels").unwrap();
+        assert_eq!(terrain.fingerprint(), "as it is to be");
+        terrain.lock_baseline("token").unwrap();
+        assert_eq!(terrain.fingerprint(), "held");
+        assert!(terrain.write("token", Some(b"smooth"), None).unwrap());
+        assert_eq!(terrain.fingerprint(), "smooth");
+        let both = terrain.write_after_clear("token", Some(b"smooth"), Some(b"+physics"));
+        assert!(both.unwrap());
+        assert_eq!(terrain.fingerprint(), "smooth+physics");
+        drop(terrain);
+
+        let paths = [NativePropertyPath {
+            segments: &path,
+            ordinals: &[1, 2],
+        }];
+        let mut batch = NativePropertyBatch::new(pid, "Place", &paths, second).unwrap();
+        let terrain = batch.prepare_terrain(0, "Place", second).unwrap();
+        assert_eq!(terrain.fingerprint(), "as it was");
+        drop(terrain);
+        for _ in 0..2 {
+            let registered = batch.register_history_token(pid, "Place", "token", true);
+            assert!(registered.unwrap(), "asked once, known then");
+        }
+        let field = NativeField {
+            target: 0,
+            class: "Part",
+            property: "Size",
+            text: Some("1, 1, 1"),
+        };
+        let misspelled = NativeField {
+            property: "Sise",
+            text: None,
+            ..field
+        };
+        let values = batch.run_fields(&[field, misspelled], Some("token"), second);
+        let values = values.unwrap();
+        assert!(values[0].as_ref().unwrap().set);
+        let error = values[1].as_ref().unwrap_err();
+        assert_eq!(error.to_string(), "Part has no Sise");
+    }
+
+    fn what_watches_studio_is_started_and_let_go(pid: u32) {
+        let path = ["Workspace", "Part"].map(String::from);
+        let mut guard = begin_attribute_guard(pid, "Place", &path[..1]).unwrap();
+        guard.finish().unwrap();
+        drop(guard);
+        drop(begin_attribute_relay(pid, "Place", &path[..1], &path).unwrap());
+
+        let prepared = prepare_publish_as(pid, "Place", 11, 12, true).unwrap();
+        assert_eq!(prepared.window_title, "Place - Roblox Studio");
+        assert_eq!(prepared.publish().unwrap(), "published");
+
+        let fps = FpsControl::open(pid).unwrap();
+        let held = fps.step(crate::studio::fps::Action::Cap(60)).unwrap();
+        assert_eq!((held.cap, held.hook_installed), (60, true));
+        drop(fps);
+        let audio = AudioControl::open(pid).unwrap();
+        let muted = audio.step(crate::studio::audio::Action::Mute).unwrap();
+        assert_eq!((muted.sessions, muted.muted_sessions), (2, 2));
+        drop(audio);
+        drop(hear(pid).unwrap());
+        assert!(hold_mouse(pid, true).unwrap().told);
+
+        let (film, clock) = FilmHook::start(pid, "memory", 60.0).unwrap();
+        assert_eq!((clock.ticks, clock.a_second), (9, 1e7));
+        drop(film);
+        drop(FilmHook::single(pid, "memory", Kind::Whole).unwrap());
+    }
+
+    fn what_keeps_nothing_is_passed_on(pid: u32, second: Duration, root: &Path) {
+        let to = ("address", "text/plain");
+        let posted = studio_post(pid, "Place", to, b"a body", &json!({ "declared": 1 }));
+        assert_eq!(posted.unwrap(), json!("a body"));
+
+        let files = root.join("saved");
+        let [place, service] = ["place.rbxl", "lighting.rbxl"].map(|name| files.join(name));
+        write_live_place(pid, "Place", &place).unwrap();
+        let written = write_live_service(pid, "Place", "Lighting", &service).unwrap();
+        assert_eq!(written.instance_count, 3);
+        for file in [&place, &service] {
+            assert_eq!(fs::read(file).unwrap(), b"a place");
+        }
+        let left = [root, &files].map(|folder| fs::read_dir(folder).unwrap().count());
+        assert_eq!(left, [1, 2], "the files written for Wine are gone");
+
+        let button = GamepadAction::Button {
+            name: "ButtonA",
+            key_code: 1000,
+            pressed: true,
+        };
+        let report = execute_gamepad_actions(pid, "client", &[(4, button)]).ok();
+        assert_eq!(report.unwrap().slot, "Gamepad1");
+        let (step, error) =
+            execute_gamepad_actions(pid, "client", &[(5, GamepadAction::Wait { ms: 5 })])
+                .err()
+                .unwrap();
+        assert_eq!((step, error.to_string().as_str()), (5, "no gamepad"));
+        let client = ["client".to_string()];
+        prune_gamepad_sessions(&client);
+        disconnect_gamepad_runtimes(&client);
+        release_native_inputs("client");
+        assert!(hang_box_stands(pid, true));
+        assert_eq!(known(pid), Some(json!({ "build": 748 })));
+
+        let target = PackageTarget {
+            path_segments: vec!["Workspace".into(), "Part".into()],
+            path_ordinals: vec![1, 2],
+            expected_version: 3,
+        };
+        let desynced =
+            super::super::run_package_action(pid, "Place", &target, PackageAction::Desync, second);
+        assert!(desynced.unwrap().changed);
+        let drawn = |widgets: &[String]| super::super::studio_drawn(pid, widgets).unwrap();
+        assert!(drawn(&[]).is_empty(), "without asking");
+        assert_eq!(drawn(&["Toolbox".into()])[0].widget, "Toolbox");
+    }
+
+    #[test]
+    fn what_the_helper_says_last_and_how_its_studio_ended_are_kept() {
+        let (ended, left) = (4_000_000_011, 4_000_000_012);
+        let hear = |pid: u32, said: &str| {
+            let said = BufReader::new(std::io::Cursor::new(said.to_owned()));
+            last_words(pid, std::iter::once(said))
+        };
+        let said = format!("wine: a fault\n{}3221225477\n\n", wire::ENDED);
+        assert_eq!(hear(ended, &said).as_deref(), Some("wine: a fault"));
+        assert_eq!(exit_code(ended), Some(0xC000_0005));
+        assert_eq!(hear(left, "[renium] it listens\n"), None);
+        assert_eq!(exit_code(left), None);
+        assert!(!EXIT_CODES.lock_recover().contains_key(&left));
+    }
+
+    #[test]
+    fn a_capture_that_does_not_arrive_leaves_the_way_through_the_plugin() {
+        // This process is no Studio in Wine, so no helper can read it.
+        let error = captured::<Value>(std::process::id(), "capture", &())
+            .err()
+            .unwrap();
+        let unavailable = error.downcast_ref::<CaptureUnavailable>().unwrap();
+        assert_eq!(unavailable.attempts, 1);
+        assert!(!unavailable.reason.is_empty());
     }
 
     #[test]

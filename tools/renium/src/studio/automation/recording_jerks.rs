@@ -968,6 +968,27 @@ mod tests {
     }
 
     #[test]
+    fn a_wide_picture_is_searched_at_a_part_of_its_size() {
+        for (width, by) in [(1280, 1), (1284, 2), (2564, 3)] {
+            let size = (width, 7);
+            // Every pixel tells in which square of pixels it is.
+            let of = |x: usize, y: usize| (x / by % 16 * 16 + y / by) as u8;
+            let luma = (0..width * 7).map(|at| of(at % width, at / width));
+            let small = Small::of(&luma.collect::<Vec<_>>(), size, (4, 5));
+            assert_eq!(
+                (small.size, small.frame, small.step),
+                ((width / by, 7 / by), 4, 5)
+            );
+            let squares = (0..small.size.0 * small.size.1)
+                .map(|at| of(at % small.size.0 * by, at / small.size.0 * by));
+            assert_eq!(small.pixels, squares.collect::<Vec<_>>(), "{width}");
+        }
+        // Four pixels of each square count, and all of them alike.
+        let luma = [10, 20, 30, 40, 50, 60, 70, 80];
+        assert_eq!(smaller(&luma, 4, 2), [35, 55]);
+    }
+
+    #[test]
     fn what_moves_evenly_is_no_jerk() {
         for pan in [0.0, 1.3] {
             let on = |picture: u32| row(3.0 * picture as f32);

@@ -408,6 +408,30 @@ mod tests {
     }
 
     #[test]
+    fn a_screen_larger_than_its_window_is_cut() {
+        let place = |size, shown, scale| Place {
+            view: 1,
+            window: 7,
+            size,
+            scale,
+            shown,
+        };
+        for (size, shown, scale, cut) in [
+            ((400, 300), (0, 0, 400, 300), 1.0, false),
+            ((400, 300), (0, 0, 399, 300), 1.0, true),
+            // Studio's buttons cover a few rows at the top.
+            ((400, 300), (0, 8, 400, 292), 1.0, false),
+            ((400, 300), (0, 9, 400, 291), 1.0, true),
+            ((800, 600), (0, 16, 800, 584), 2.0, false),
+        ] {
+            let place = place(size, shown, scale);
+            assert_eq!(place.is_cut(), cut, "{place:?}");
+        }
+        let even = place((401, 301), (3, 5, 401, 301), 1.0).even();
+        assert_eq!((even.shown, even.size), ((3, 5, 400, 300), (401, 301)));
+    }
+
+    #[test]
     fn a_picture_follows_the_view_that_play_replaces() {
         let mut view = view();
         let drawn = || Some((400, 300));

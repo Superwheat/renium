@@ -953,7 +953,7 @@ pub(crate) fn engine_path(path: &Path) -> String {
 }
 
 /// The file a path that the engine names leads to.
-fn own_path(path: &str) -> Option<PathBuf> {
+pub(crate) fn own_path(path: &str) -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     return crate::project::workflows::vinegar::linux_path(path);
     #[cfg(not(target_os = "linux"))]
