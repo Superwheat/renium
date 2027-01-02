@@ -12,12 +12,11 @@ use serde_json::{Value, json};
 use super::pushed::awaited_child;
 use super::{console_entry_level, explain_all_missing, play_news, wait_for_player_bridge};
 use crate::app::output::{ensure_plugin_api_ok, print_json_output};
-use crate::automation::op;
 use crate::automation::tools::{ScriptMapping, relative};
+use crate::automation::{DaemonFailure, op};
 use crate::cli::PluginConsoleOutputArgs;
 use crate::daemon::{daemon_control_request, try_daemon_control_request};
 use crate::project::config;
-use crate::snapshot::export::is_transient_bridge_error;
 use crate::studio::bridge::{
     BridgeServer, BridgeTarget, PlayRuntime, for_request, request_edit_runtime,
 };
@@ -771,7 +770,7 @@ fn follow_console_via_daemon(args: &PluginConsoleOutputArgs) -> Result<()> {
                 continue;
             }
             Ok(None) => bail!("Renium daemon did not accept the command"),
-            Err(error) if connected && is_transient_console_follow_error(&error) => {
+            Err(error) if connected && may_pass(&error) => {
                 thread::sleep(console_follow_interval(args));
                 continue;
             }
@@ -808,37 +807,14 @@ fn handle_console_follow_result(
     Ok(())
 }
 
-fn is_transient_console_follow_error(error: &anyhow::Error) -> bool {
-    if is_transient_bridge_error(error) {
-        return true;
-    }
-    let message = error
-        .chain()
-        .map(std::string::ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(": ")
-        .to_ascii_lowercase();
-    [
-        "connection reset",
-        "connection refused",
-        "broken pipe",
-        "unexpected eof",
-        "timed out",
-        "daemon control endpoint is unavailable",
-        "closed the control connection",
-        "did not finish co before the control timeout",
-    ]
-    .iter()
-    .any(|needle| message.contains(needle))
-        && ![
-            "multiple studio",
-            "match this command",
-            "player selector",
-            "no player matched",
-            "ambiguous",
-        ]
-        .iter()
-        .any(|needle| message.contains(needle))
+/// Whether Studio may answer the same question again after this.
+fn may_pass(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<DaemonFailure>()
+        .is_some_and(|failure| {
+            matches!(&*failure.code, "busy" | "bridge_off" | "timeout")
+                || BridgeServer::is_transport_error_text(&failure.message)
+        })
 }
 
 fn filtered_console_result(args: &PluginConsoleOutputArgs, mut result: Value) -> Result<Value> {
@@ -1021,6 +997,26 @@ mod tests {
             assert_eq!(told, kept, "{message}");
             let tells = entry["message"].as_str().unwrap().ends_with("no Chest");
             assert!(!kept || tells == (message == warning), "{entry}");
+        }
+    }
+
+    #[test]
+    fn a_followed_console_outlasts_only_what_passes() {
+        use crate::studio::bridge::{BUSY, NOT_YET};
+        for (message, passes) in [
+            (BUSY.to_string(), true),
+            (format!("The server of this Play {NOT_YET}"), true),
+            (
+                "Bridge closed while waiting for getConsoleOutput: the plugin was reloaded".into(),
+                true,
+            ),
+            ("No player matched 3".into(), false),
+            ("Multiple Studios match this command".into(), false),
+        ] {
+            let failure =
+                crate::automation::runtime::classify_failure(&anyhow::anyhow!(message.clone()));
+            let error = DaemonFailure::from(failure.0).into();
+            assert_eq!(may_pass(&error), passes, "{message}");
         }
     }
 

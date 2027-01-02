@@ -2779,6 +2779,34 @@ mod projection_tests {
     }
 
     #[test]
+    fn an_import_that_cannot_write_fails_with_the_reason() -> Result<()> {
+        let root = crate::tests::support::temp_dir("import-fails");
+        fs::write(root.join("src"), "no folder")?;
+        let roots = DirectImportRoots {
+            project_root: root,
+            src_dir: "src".into(),
+            layout_src_root: None,
+            virtual_scripts: None,
+            last_sync: None,
+        };
+        let import = DirectImportDispatcher::start(roots, 1, 1, None, Instant::now(), None)?;
+        let parts = ExportedSnapshotParts {
+            class_defaults: json!({}),
+            instances: Vec::new(),
+            native_properties_by_instance: None,
+            unread_root_fields: Vec::new(),
+            open_root_fields: Vec::new(),
+        };
+        import.enqueue_parts("ReplicatedStorage", parts)?;
+        let told = import.finish().err().unwrap().to_string();
+        assert!(
+            told.contains("Failed to create") && told.contains("src"),
+            "{told}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn store_gate_keeps_scripts_and_other_exports_running() -> Result<()> {
         let parent = std::env::temp_dir().join("renium-store-gate-tests");
         fs::create_dir_all(&parent)?;

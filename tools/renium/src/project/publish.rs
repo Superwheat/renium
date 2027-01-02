@@ -2002,6 +2002,151 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    fn context_at(root: &Path, place: i64) -> BoundContext {
+        let root = root.to_string_lossy().into_owned();
+        BoundContext {
+            id: 1,
+            initialized: true,
+            project: String::new(),
+            experience: root.clone(),
+            root,
+            source: String::new(),
+            resource_lease: None,
+            place_id: Some(place),
+            game_id: Some(10),
+            selector: String::new(),
+            runtime_id: Some("edit".into()),
+            plugin_build: None,
+            fingerprint: String::new(),
+        }
+    }
+
+    /// What was published is known afterwards by the window it was open in, or
+    /// by the file it was opened from.
+    #[test]
+    fn a_publish_through_studio_is_remembered_once_it_went_through() {
+        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture, respond};
+        use tungstenite::{WebSocket, protocol::Role};
+        let root = crate::tests::support::temp_dir("publish-open");
+        let context = context_at(&root, 20);
+        let publish = |answer: Value, asked: Value| {
+            let bridge = fixture();
+            let peer = connect(&bridge, 0, edit_info("edit", 20));
+            respond(WebSocket::from_raw_socket(peer, Role::Client, None), answer);
+            let told = studio_result(&context, &asked, &bridge);
+            assert!(UNDER_WAY.lock_recover().get("edit").is_none());
+            (told, bridge.published_at("edit").is_some())
+        };
+        let went = json!({ "ok": true, "published": true, "versionNumber": 9 });
+        let (told, known) = publish(went, json!({}));
+        assert_eq!((&told.unwrap()["versionNumber"], known), (&json!(9), true));
+        let tried = json!({ "ok": true, "published": false, "dryRun": true });
+        let (told, known) = publish(tried, json!({ "dryRun": true }));
+        assert_eq!((&told.unwrap()["published"], known), (&json!(false), false));
+        for (error, asked) in [
+            ("Nobody may publish here", json!({})),
+            ("Save Place API is refused", json!({ "dryRun": true })),
+        ] {
+            let (told, known) = publish(json!({ "ok": false, "error": error }), asked);
+            assert!(told.unwrap_err().to_string().contains(error));
+            assert!(!known);
+        }
+
+        let bridge = fixture();
+        let note = |file: &str| {
+            let mut result = json!({
+                "published": true, "method": PUBLISH_AS, "gameId": 10, "placeId": 21,
+            });
+            let file = Some(file.to_string());
+            note_published(&root, &bridge, "edit", file, SystemTime::now(), &mut result);
+            result["note"].as_str().map(str::to_string)
+        };
+        assert!(note("Shop.rbxl").unwrap().starts_with("From now on"));
+        assert_eq!(note("Shop.rbxl"), None);
+        assert_eq!(published_files(&root)["Shop.rbxl"], (10, 21));
+        assert!(bridge.published_at("edit").is_none());
+    }
+
+    #[test]
+    fn a_publish_the_log_gives_no_version_takes_the_one_roblox_lists_since() {
+        if !crate::tests::support::runs_for_a_new_user(
+            "project::publish::tests::a_publish_the_log_gives_no_version_takes_the_one_roblox_lists_since",
+        ) {
+            return;
+        }
+        // SAFETY: the test has this process to itself, and no other thread runs yet.
+        unsafe { std::env::set_var(cloud::DEFAULT_KEY_ENV, "the-key") };
+        let _web = Web::saying(|_| {
+            let version =
+                |version: u64, published| json!({ "version": version, "isPublished": published });
+            let all = [version(9, false), version(8, true), version(7, true)];
+            Some(json!({ "placeVersions": all }).into())
+        });
+        let context = |place: i64| context_at(Path::new(""), place);
+        let log = crate::tests::support::temp_dir("publish-version").join("studio.log");
+        fs::write(&log, "").unwrap();
+        let version = |place: i64, before: Option<Option<u64>>| {
+            let publishing = Publishing {
+                pid: 0,
+                log: log.clone(),
+                since: SystemTime::now(),
+                before,
+                asked: None,
+                result: json!({ "placeId": place }),
+            };
+            let told = publishing.told(&context(place), "edit", Outcome::Published(None));
+            told.unwrap()["versionNumber"].clone()
+        };
+        assert_eq!(version(20, Some(Some(7))), 8);
+        assert_eq!(version(20, Some(None)), 8);
+        // Nothing newer came, nobody knows what was there, or it is a file.
+        assert_eq!(version(20, Some(Some(8))), Value::Null);
+        assert_eq!(version(20, None), Value::Null);
+        assert_eq!(version(0, Some(None)), Value::Null);
+    }
+
+    #[test]
+    fn a_publish_through_studio_names_the_place_it_goes_to() {
+        crate::daemon::TEST_DAEMON.set(Some(|operation, parameters| match operation {
+            op::STUDIO_STATUS => json!({ "playRunning": false }),
+            op::LIVE_STATUS => json!({ "daemon": { "running": false } }),
+            op::PLACE_PUBLISH => json!({ "asked": parameters }),
+            op::PLACE_SNAPSHOT => {
+                json!({ "services": ["Workspace"], "place": "", "asked": parameters })
+            }
+            other => panic!("nothing asks for {other}"),
+        }));
+        for (typed, target, place, universe) in [
+            (
+                &["--as", "20", "--universe", "10"][..],
+                PublishAs::Place(20),
+                json!(20),
+                json!(10),
+            ),
+            (
+                &["--as", "new", "--dry-run"],
+                PublishAs::New,
+                Value::Null,
+                Value::Null,
+            ),
+        ] {
+            let args = args(&[&["rbx", "publish"], typed].concat());
+            let told = publish_as_from_studio(&args, None, target).unwrap();
+            let asked = &told["asked"];
+            assert_eq!(
+                [&asked["targetPlaceId"], &asked["targetUniverseId"]],
+                [&place, &universe]
+            );
+            assert_eq!(asked["newExperience"], json!(place.is_null()));
+            assert_eq!(asked["dryRun"], json!(place.is_null()));
+            assert_eq!(told["liveSync"], json!({ "running": false }));
+        }
+        let services = BTreeSet::from(["Workspace".to_string()]);
+        let copied = copy_open_place(Path::new("a.rbxl"), None, Some(services.clone()));
+        assert_eq!(copied.unwrap(), (Some(services), None));
+        crate::daemon::TEST_DAEMON.set(None);
+    }
+
     #[test]
     fn a_place_file_keeps_the_place_it_was_published_to() {
         let root = crate::tests::support::temp_dir("published-files");

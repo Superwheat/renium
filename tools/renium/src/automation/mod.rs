@@ -21,7 +21,6 @@ pub(crate) mod commands;
 pub(crate) mod context;
 mod kept_types;
 pub(crate) mod live;
-pub(crate) mod local;
 mod luau_constants;
 pub(crate) mod luau_names;
 pub(crate) mod luau_outline;
@@ -1154,7 +1153,7 @@ mod tests {
         let request = Request {
             v: 1,
             id: 1,
-            op: op::FIND,
+            op: op::PUSH,
             cx: None,
             p: json!({}),
         };

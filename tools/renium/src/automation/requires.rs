@@ -1896,7 +1896,7 @@ fn changes_to_requires(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tools::script_grep_at;
+    use super::super::tools::script_grep_shaped;
     use super::*;
 
     #[test]
@@ -1941,11 +1941,11 @@ mod tests {
             ("Close", "tools/probe.luau"),
             ("Bank", "RENIUM/checks/shop.txt"),
         ] {
-            let hits = script_grep_at(&root, &source, &json!({ "query": word }));
+            let hits = script_grep_shaped(&root, &source, &json!({ "query": word }), false);
             let hits = hits.map_err(|failure| failure.0.m).unwrap();
             assert_eq!(hits["results"][0]["path"], file, "{hits}");
         }
-        let answers = script_grep_at(&root, &source, &json!({ "query": "Sell" }));
+        let answers = script_grep_shaped(&root, &source, &json!({ "query": "Sell" }), false);
         let answers = answers.map_err(|failure| failure.0.m).unwrap();
         assert_eq!(answers["results"], json!([]));
     }

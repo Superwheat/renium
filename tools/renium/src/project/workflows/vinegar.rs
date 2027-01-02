@@ -838,6 +838,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_first_start_has_the_folders_and_links_that_studio_needs() {
+        let name = "project::workflows::vinegar::tests::a_first_start_has_the_folders_and_links_that_studio_needs";
+        if !crate::tests::support::runs_for_a_new_user(name) {
+            return;
+        }
+        let home = PathBuf::from(env::var_os("HOME").unwrap());
+        prepare_renium_prefix().unwrap();
+        let renium = user_directory_in(&renium_prefix().unwrap()).unwrap();
+        assert!(renium.is_dir());
+
+        let exported = home.join("flatpak/exports/share/applications");
+        fs::create_dir_all(&exported).unwrap();
+        let file = format!("{FLATPAK_APP}.desktop");
+        fs::write(exported.join(&file), "").unwrap();
+        for _ in 0..2 {
+            offer_to_the_browser().unwrap();
+            let offered = fs::read_link(home.join("applications").join(&file));
+            assert_eq!(offered.unwrap(), exported.join(&file));
+        }
+
+        let prefix = home.join("vinegar").join(PREFIX);
+        let roblox = prefix.join("drive_c/users/me/AppData/Local/Roblox");
+        fs::create_dir_all(&roblox).unwrap();
+        fs::create_dir(prefix.join("dosdevices")).unwrap();
+        symlink("../drive_c", prefix.join("dosdevices/c:")).unwrap();
+        symlink("/", prefix.join("dosdevices/z:")).unwrap();
+        let drive = fs::canonicalize(prefix.join("drive_c")).unwrap();
+        for (path, file) in [
+            (r"C:\Mine\Plugins", Some(drive.join("Mine/Plugins"))),
+            ("Z:/srv/plugins", Some("/srv/plugins".into())),
+            (r"D:\Plugins", None),
+            ("Plugins", None),
+        ] {
+            let file = file.map(|file| file.display().to_string());
+            assert_eq!(drive_path(&roblox, path), file, "{path}");
+        }
+    }
+
+    #[test]
     fn vinegar_opens_a_place_and_its_studio_is_found_and_closed() {
         for (name, program, script) in [
             ("vinegar", "vinegar", format!("shift; {STUDIO}")),

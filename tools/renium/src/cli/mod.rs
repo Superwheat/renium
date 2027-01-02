@@ -274,8 +274,6 @@ fn typed<'a>(commands: &'a clap::Command, operation: &'a str) -> &'a str {
         "play-stop" => "play -x",
         "push-lost" | "review-prepare" => "ps",
         "review-apply" => "rv apply",
-        "review-reject" => "rv skip",
-        "revert" => "rev",
         "ground-moves" => "bs",
         "play-model" => "mep",
         "place-snapshot" => "cmp studio",
@@ -305,10 +303,7 @@ fn an_operation_is_named_by_a_command_that_exists() {
     let operations = crate::automation::registry().iter();
     let unknown: Vec<_> = operations.map(|one| one.name).filter(unknown).collect();
     // No reply names these: they are parts of other requests.
-    assert_eq!(
-        unknown,
-        ["cap", "bind", "context", "unbind", "collab-awareness"]
-    );
+    assert_eq!(unknown, ["cap", "bind", "context", "collab-awareness"]);
 }
 
 /// The commands with the options of all: for a test, or an answer about many.

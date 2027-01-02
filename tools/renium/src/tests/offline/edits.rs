@@ -2167,6 +2167,144 @@ fn protected_fixture(tag: &str) -> Fixture {
     fx
 }
 
+/// `upl` takes the link of a package out of the open Studio and out of the
+/// files, each where it still has one, and leaves them to Live Sync where that
+/// writes them.
+#[test]
+fn a_package_is_unlinked_where_it_still_has_its_link() {
+    use crate::automation::op;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static STUDIO: RefCell<[Value; 2]> = const { RefCell::new([Value::Null, Value::Null]) };
+    }
+    let linked = |fx: &Fixture| fx.names("Workspace").contains(&"PackageLink".to_string());
+    let unlink = |found: Value, live: Value, in_files: bool| {
+        let fx = protected_fixture("unlink");
+        if !in_files {
+            let mut store = fx.read_store("Workspace");
+            store.instances.retain(|one| one.name != "PackageLink");
+            fx.write_store("Workspace", &store);
+        }
+        STUDIO.replace([found, live]);
+        crate::daemon::TEST_DAEMON.set(Some(|operation, parameters| {
+            let [found, live] = STUDIO.with_borrow(Clone::clone);
+            match operation {
+                op::LUAU => {
+                    assert!(parameters["code"].as_str().unwrap().contains("Pkg"));
+                    assert_eq!(parameters["changesPlace"], true);
+                    found
+                }
+                op::STUDIO_STATUS => json!({ "liveSync": live }),
+                op::LIVE_START => json!({ "ok": true }),
+                other => panic!("nothing asks for {other}"),
+            }
+        }));
+        let told = fx.json(&["upl", "Workspace.Pkg", "-r", &fx.path("")]);
+        crate::daemon::TEST_DAEMON.set(None);
+        (told, linked(&fx))
+    };
+    let found = |found: Value| json!({ "results": [found] });
+    let gone =
+        || found(json!({ "found": true, "link": true, "removed": true, "path": "Workspace.Pkg" }));
+    let off = || json!({ "running": false });
+
+    let (told, still) = unlink(gone(), off(), true);
+    assert_eq!(told.ok()["studio"], "unlinked Workspace.Pkg");
+    assert!(!still);
+    let (told, still) = unlink(gone(), json!({ "running": true, "mode": "sync" }), true);
+    let told = told.ok();
+    assert!(
+        told["files"]
+            .as_str()
+            .unwrap()
+            .starts_with("Live Sync pulls"),
+        "{told}"
+    );
+    assert!(still);
+    let review = json!({ "running": true, "mode": "verify", "resolutionRequired": true });
+    let (told, still) = unlink(gone(), review, true);
+    let told = told.ok();
+    assert!(
+        told["liveSync"]
+            .as_str()
+            .unwrap()
+            .starts_with("compared again"),
+        "{told}"
+    );
+    assert!(!still);
+    let (told, still) = unlink(gone(), json!({ "running": true, "mode": "verify" }), true);
+    assert_eq!(told.ok().get("liveSync"), None);
+    assert!(!still);
+
+    // One of the two has no link, or does not have the package.
+    let (told, _) = unlink(gone(), off(), false);
+    assert_eq!(told.ok()["files"], "already unlinked");
+    let (told, still) = unlink(found(json!({ "found": true, "link": false })), off(), true);
+    assert_eq!(told.ok()["studio"], "already unlinked");
+    assert!(!still);
+    let absent = json!({ "found": false, "missing": "Workspace.Pkg" });
+    for elsewhere in [
+        found(absent.clone()),
+        json!({ "daemonRefuses": format!("Shop {}", crate::studio::diagnosis::NOT_OPEN) }),
+    ] {
+        let (told, still) = unlink(elsewhere, off(), true);
+        assert_eq!(told.ok().get("studio"), None);
+        assert!(!still);
+    }
+    for (found, files, refusal) in [
+        (found(absent), false, "Workspace.Pkg is missing in Studio"),
+        (
+            found(json!({ "found": true, "link": true, "removed": false })),
+            true,
+            "Studio kept",
+        ),
+        (
+            json!({ "daemonRefuses": "The run failed" }),
+            true,
+            "The run failed",
+        ),
+    ] {
+        let (told, still) = unlink(found, off(), files);
+        let told = told.err();
+        assert!(told.contains(refusal), "{told}");
+        assert_eq!(still, files);
+    }
+}
+
+#[test]
+fn a_model_of_a_running_test_is_asked_from_the_side_that_was_named() {
+    let fx = Fixture::new("model-of-play");
+    crate::daemon::TEST_DAEMON.set(Some(
+        |operation, parameters| json!({ "asked": [operation, parameters] }),
+    ));
+    let root = fx.path("");
+    let asked = |side: &str, file: &str| {
+        fx.json(&[
+            "mep",
+            "Workspace",
+            "Map.Tower",
+            "-r",
+            &root,
+            "-o",
+            &fx.path(file),
+            side,
+        ])
+    };
+    for (side, client) in [("--server", false), ("--client", true)] {
+        let asked = asked(side, "map.rbxm").ok();
+        assert_eq!(
+            asked["asked"],
+            json!([
+                crate::automation::op::PLAY_MODEL,
+                { "path": "Workspace.Map.Tower", "client": client, "output": "<root>/map.rbxm" },
+            ])
+        );
+    }
+    assert!(asked("--server", "map.rbxmx").err().contains(".rbxm file"));
+    crate::daemon::TEST_DAEMON.set(None);
+}
+
 #[test]
 fn protected_containers_and_package_links_refuse_structural_edits() {
     let fx = protected_fixture("protected");

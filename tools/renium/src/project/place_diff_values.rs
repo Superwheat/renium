@@ -510,6 +510,17 @@ mod tests {
     }
 
     #[test]
+    fn a_blob_is_told_as_text_only_where_it_can_be_read() {
+        let told = |bytes: &[u8]| format_binary_blob("BinaryString", bytes);
+        assert_eq!(told(b"a\n\tb")["text"], "a\n\tb");
+        for bytes in [&b"a\0b"[..], b"\xff\xfe", b"CSGMDL\x01"] {
+            let told = told(bytes);
+            assert!(told["text"].is_null() && told["sha256"].is_string());
+        }
+        assert_eq!(told(b"CSGMDL\x01")["format"], "CSGMDL");
+    }
+
+    #[test]
     fn smooth_grid_diff_decodes_chunks_and_stud_bounds() {
         let before = json!({
             "_type": "BinaryString",

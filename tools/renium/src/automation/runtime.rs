@@ -11,7 +11,6 @@ use serde_json::{Map, Value, json};
 
 use crate::app::output::{ensure_plugin_api_ok, log_global};
 use crate::automation::context as bound_context;
-use crate::automation::local;
 use crate::automation::places;
 use crate::automation::presence::{self, DEFAULT_WAIT_SECONDS, waits_for_turn};
 use crate::automation::reconcile::{
@@ -168,7 +167,7 @@ pub(super) fn automation_failure_ref(error: &anyhow::Error) -> automation::Failu
     }
 }
 
-fn classify_failure(error: &anyhow::Error) -> automation::Failure {
+pub(crate) fn classify_failure(error: &anyhow::Error) -> automation::Failure {
     let review_code = if error.is::<crate::editor::sync::SlowImportRequired>() {
         Some("slow_import_required")
     } else if error.is::<automation::reconcile::SkippedPushReview>() {
@@ -3349,24 +3348,6 @@ fn automation_dispatch_operation(
         }
         op::PLACE_PUBLISH => crate::project::publish::studio_result(context, parameters, bridge),
         op::PLACE_SNAPSHOT => crate::project::publish::snapshot_result(context, parameters, bridge),
-        op::FIND
-        | op::TREE
-        | op::INSPECT
-        | op::GET_PROPERTY
-        | op::SET_PROPERTY
-        | op::SET_SOURCE
-        | op::ADD
-        | op::CLONE
-        | op::MOVE
-        | op::REMOVE
-        | op::REVERT
-        | op::IMPORT_MODEL
-        | op::EXPORT_MODEL
-        | op::EXPORT_PLACE
-        | op::SOURCEMAP
-        | op::PROJECT_INIT
-        | op::PROJECT_VALIDATE => local::execute(operation, context, parameters),
-        op::BATCH => automation_batch(context, parameters),
         op::LUAU => luau_operation(context, parameters, bridge, bridge_wait_seconds),
         op::CONSOLE => {
             let parsed = studio_args::console(parameters)?;
@@ -3552,17 +3533,7 @@ fn automation_retry_is_safe(
             || parameters.get("clear").and_then(Value::as_bool) != Some(true))
         && (matches!(
             operation,
-            op::FIND
-                | op::TREE
-                | op::INSPECT
-                | op::GET_PROPERTY
-                | op::SCRIPT_SEARCH
-                | op::SCRIPT_READ
-                | op::SCRIPT_GREP
-                | op::STUDIO_STATUS
-                | op::CONSOLE
-                | op::UI
-                | op::JOB_STATUS
+            op::STUDIO_STATUS | op::CONSOLE | op::UI | op::JOB_STATUS
         ) || (operation == op::PUSH
             && parameters.get("verify").and_then(Value::as_bool) == Some(true)))
 }
@@ -3880,19 +3851,8 @@ fn automation_dispatch_managed(
     let parameters = approved.as_ref().unwrap_or(parameters);
     let writes_project = matches!(
         operation,
-        op::PULL
-            | op::SET_SOURCE
-            | op::ADD
-            | op::CLONE
-            | op::MOVE
-            | op::REVERT
-            | op::IMPORT_MODEL
-            | op::PROJECT_INIT
-            | op::PLACE_ADD
-            | op::PLACE_RENAME
-            | op::PLACE_REORDER
-    ) || matches!(operation, op::SET_PROPERTY | op::REMOVE)
-        && parameters.get("editor").and_then(Value::as_bool) != Some(true);
+        op::PULL | op::PLACE_ADD | op::PLACE_RENAME | op::PLACE_REORDER
+    );
     let writes_studio_directly = matches!(operation, op::SET_PROPERTY | op::REMOVE)
         && parameters.get("editor").and_then(Value::as_bool) == Some(true);
     let sends = operation == op::PUSH || edit.is_some();
@@ -5177,7 +5137,6 @@ fn restore_studio_for_request(
             | op::PROPERTY_ACCESS
             | op::PERFORMANCE_MONITOR
             | op::STUDIOS
-            | op::UNBIND
             | op::CONTEXT
             | op::LIVE_START
             | op::LIVE_STOP
@@ -5191,7 +5150,6 @@ fn restore_studio_for_request(
             | op::PUSH_LOST
             | op::REVIEW_PREPARE
             | op::REVIEW_APPLY
-            | op::REVIEW_REJECT
     ) {
         return Ok(());
     }
@@ -5878,6 +5836,60 @@ fn automation_execute_request(
     result
 }
 
+/// Keeps what a reviewed request asks for until it is applied.
+fn prepare_review(
+    context: &automation::BoundContext,
+    parameters: &Value,
+    state: &automation::State,
+) -> std::result::Result<Value, automation::Failure> {
+    let object = automation_object(parameters)?;
+    let target = object
+        .get("op")
+        .and_then(Value::as_u64)
+        .and_then(|value| u16::try_from(value).ok())
+        .ok_or_else(|| {
+            automation::Failure::new(
+                "bad_req",
+                "review-prepare requires numeric p.op",
+                false,
+                "cap",
+            )
+        })?;
+    let target_operation = automation::opcode_by_id(target).map_err(|_| {
+        automation::Failure::new("bad_op", format!("Unknown opcode {target}"), false, "cap")
+    })?;
+    if !target_operation.review {
+        return Err(automation::Failure::new(
+            "bad_req",
+            format!("{} does not require review", target_operation.name),
+            false,
+            "cap",
+        ));
+    }
+    let mut asked = object.get("p").cloned().unwrap_or_else(|| json!({}));
+    if !asked.is_object() {
+        return Err(automation::Failure::new(
+            "bad_req",
+            "review-prepare p.p must be an object",
+            false,
+            "review-prepare",
+        ));
+    }
+    if target_operation.read_only_request(&asked) {
+        return Err(automation::Failure::new(
+            "bad_req",
+            "Read-only requests run directly without review",
+            false,
+            target_operation.name,
+        ));
+    }
+    if target == op::PLACE_PUBLISH {
+        asked["runtimeId"] = json!(context.runtime_id);
+    }
+    let review_id = state.prepare_review(context, target, asked);
+    Ok(json!({ "reviewId": review_id, "op": target, "name": target_operation.name }))
+}
+
 fn automation_execute_request_inner(
     request: &automation::Request,
     state: &automation::State,
@@ -6057,9 +6069,6 @@ fn automation_execute_request_inner(
             let context_id = request
                 .cx
                 .expect("validated requests after bind require cx");
-            if operation.id == op::UNBIND {
-                return Ok(json!({ "removed": state.remove_context(context_id) }));
-            }
             // Place registration/order edits belong to the experience manifest,
             // including when no place is selected or Studio is connected.
             if matches!(
@@ -6146,15 +6155,12 @@ fn automation_execute_request_inner(
                     automation::Failure::new("internal", error.to_string(), false, "bind")
                 });
             }
-            if !context.initialized
-                && !matches!(operation.id, op::PROJECT_INIT | op::PROJECT_VALIDATE)
-                && !studio_pid_request(request, state)
-            {
+            if !context.initialized && !studio_pid_request(request, state) {
                 return Err(automation::Failure::new(
                     "no_project",
-                    "This bootstrap context can only initialize or validate its project",
+                    "No place of this experience is selected",
                     false,
-                    "project-init",
+                    "bind",
                 ));
             }
             if matches!(
@@ -6172,15 +6178,6 @@ fn automation_execute_request_inner(
                     state,
                     bridge,
                     bridge_wait_seconds,
-                );
-            }
-            if operation.id == op::ASSET_SEARCH {
-                return crate::cloud::assets::search(
-                    &request.p,
-                    context
-                        .runtime_id
-                        .as_deref()
-                        .map(|runtime| (bridge.as_ref(), runtime)),
                 );
             }
             if operation.id == op::STUDIO_TOOL {
@@ -6216,84 +6213,8 @@ fn automation_execute_request_inner(
                     )
                 };
             }
-            match operation.id {
-                op::SCRIPT_SEARCH => {
-                    return crate::automation::tools::script_search(&context, &request.p);
-                }
-                op::SCRIPT_READ => {
-                    return crate::automation::tools::script_read(&context, &request.p);
-                }
-                op::SCRIPT_GREP => {
-                    return crate::automation::tools::script_grep(&context, &request.p);
-                }
-                _ => {}
-            }
             if operation.id == op::REVIEW_PREPARE {
-                let object = automation_object(&request.p)?;
-                let target = object
-                    .get("op")
-                    .and_then(Value::as_u64)
-                    .and_then(|value| u16::try_from(value).ok())
-                    .ok_or_else(|| {
-                        automation::Failure::new(
-                            "bad_req",
-                            "review-prepare requires numeric p.op",
-                            false,
-                            "cap",
-                        )
-                    })?;
-                let target_operation = automation::opcode_by_id(target).map_err(|_| {
-                    automation::Failure::new(
-                        "bad_op",
-                        format!("Unknown opcode {target}"),
-                        false,
-                        "cap",
-                    )
-                })?;
-                if !target_operation.review {
-                    return Err(automation::Failure::new(
-                        "bad_req",
-                        format!("{} does not require review", target_operation.name),
-                        false,
-                        "cap",
-                    ));
-                }
-                let mut parameters = object.get("p").cloned().unwrap_or_else(|| json!({}));
-                if !parameters.is_object() {
-                    return Err(automation::Failure::new(
-                        "bad_req",
-                        "review-prepare p.p must be an object",
-                        false,
-                        "review-prepare",
-                    ));
-                }
-                if target_operation.read_only_request(&parameters) {
-                    return Err(automation::Failure::new(
-                        "bad_req",
-                        "Read-only requests run directly without review",
-                        false,
-                        target_operation.name,
-                    ));
-                }
-                if target == op::PLACE_PUBLISH {
-                    parameters["runtimeId"] = json!(context.runtime_id);
-                }
-                let review_id = state.prepare_review(&context, target, parameters);
-                return Ok(
-                    json!({ "reviewId": review_id, "op": target, "name": target_operation.name }),
-                );
-            }
-            if operation.id == op::REVIEW_REJECT {
-                let object = automation_object(&request.p)?;
-                let review_id = automation_string(object, "reviewId").ok_or_else(|| {
-                    automation::Failure::new(
-                        "bad_req",
-                        "review-reject requires p.reviewId",
-                        false,
-                        "review-prepare",
-                    )
-                })?;
-                return Ok(json!({ "rejected": state.reject_review(&review_id) }));
+                return prepare_review(&context, &request.p, state);
             }
             if operation.id == op::REVIEW_APPLY {
                 if request.p.get("studioDecision").and_then(Value::as_bool) == Some(true) {
@@ -7071,7 +6992,6 @@ fn sync_review_pending(operation: u16, live_status: &Value, result: &Value) -> b
             | op::LIVE_STATUS
             | op::STUDIO_STATUS
             | op::BIND
-            | op::UNBIND
             | op::CONTEXT
             | op::STUDIOS
     ) {
@@ -7449,6 +7369,29 @@ mod tests {
             let failure = classify_failure(&anyhow!(message)).0;
             assert_eq!((failure.c.as_str(), failure.rt), ("no_studio", 0));
         }
+    }
+
+    #[test]
+    fn a_settings_id_leads_to_the_path_of_its_instance() {
+        let path = |instance: Value| resolved_instance_path(&instance).ok();
+        let segments = |names: &[&str]| names.iter().map(|name| (*name).to_string()).collect();
+        let inline = path(json!({ "path": "Workspace.Props.Sign[2].A[b]" }));
+        let names = segments(&["Workspace", "Props", "Sign", "A[b]"]);
+        assert_eq!(inline, Some((names, vec![1, 1, 2, 1])));
+        let apart = json!({ "path": ["Workspace", "A.B"], "ords": [1, 3] });
+        assert_eq!(
+            path(apart),
+            Some((segments(&["Workspace", "A.B"]), vec![1, 3]))
+        );
+        let first = json!({ "path": ["Workspace", "A.B"] });
+        assert_eq!(path(first), Some((segments(&["Workspace", "A.B"]), vec![])));
+        assert_eq!(path(json!({})), None);
+    }
+
+    #[test]
+    fn a_place_without_a_file_is_told_what_makes_one() {
+        let told = no_place_file(0);
+        assert!(told.contains("rbx publish --as") && told.contains("rbx bep"));
     }
 
     #[test]
@@ -8597,7 +8540,7 @@ mod tests {
             };
             let window = |operation| play_window(&request(operation), &self.state, &self.bridge);
             assert_eq!(window(op::RECORD_END).as_deref(), Some("gate-a"));
-            assert_eq!(window(op::TREE), None);
+            assert_eq!(window(op::PUSH), None);
             let request = request(operation);
             let _gates = edit_request_guard(&request, &self.state, &self.bridge, 0.1, None)
                 .map_err(|failure| failure.0.m)?;
@@ -9211,7 +9154,6 @@ mod tests {
             (op::REVIEW_APPLY, review(op::REMOVE, edited), true),
             (op::REVIEW_APPLY, review(op::REMOVE, json!({})), false),
             (op::REMOVE, json!({}), false),
-            (op::FIND, json!({}), false),
         ] {
             assert_eq!(enters("", &context, op, &parameters), !works, "{op}");
             assert!(enters("lamps", &context, op, &parameters), "{op}");
@@ -9443,7 +9385,6 @@ mod tests {
         ));
         for operation in [
             op::LUAU,
-            op::CLONE,
             op::MULTI_EDIT,
             op::PUSH,
             op::PACKAGE_PUBLISH,

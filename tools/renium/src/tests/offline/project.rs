@@ -901,6 +901,15 @@ probe.Position = Vector3.new(0, 10, -30)
 tell("part falls", workspace:Shapecast(probe, down))
 ball:Destroy()
 tell("gone", workspace:Raycast(Vector3.zero, along))
+local met = 0
+for step = 1, 20 do
+    part(Enum.PartType.Block, CFrame.new(step * 10, 0, 100), Vector3.one * 2)
+end
+for step = 1, 20 do
+    local hit = workspace:Raycast(Vector3.new(step * 10, 10, 100), down)
+    met += if hit and hit.Instance.Position.X == step * 10 then 1 else 0
+end
+table.insert(told, `each of a row: {met}`)
 return table.concat(told, "; ")
 "#;
     let told = [
@@ -918,6 +927,7 @@ return table.concat(told, "; ")
         "part in it: Ball",
         "part falls: Cylinder 6.75 (0, 1, 0)",
         "gone: nothing",
+        "each of a row: 20",
     ];
     assert_eq!(returned_by("unit-shapes", script), told.join("; "));
 }

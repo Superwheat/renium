@@ -96,28 +96,6 @@ pub(crate) fn note_sync_completion(bridge: &BridgeServer) {
     });
 }
 
-pub(crate) fn is_transient_bridge_error(err: &anyhow::Error) -> bool {
-    let message = err
-        .chain()
-        .map(std::string::ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(": ");
-    [
-        crate::studio::bridge::BUSY,
-        crate::studio::bridge::NOT_YET,
-        "Bridge call failed",
-        "Bridge send failed",
-        "Bridge read failed",
-        "Bridge closed while waiting",
-        "closed before hello",
-        "failed waiting for hello",
-        "No plugin bridge channels connected",
-        "Only ",
-    ]
-    .iter()
-    .any(|needle| message.contains(needle))
-}
-
 pub(crate) fn validate_bridge_info(info: &BridgeInfoPayload) -> Result<()> {
     if info.protocol_version != BRIDGE_PROTOCOL_VERSION {
         bail!(

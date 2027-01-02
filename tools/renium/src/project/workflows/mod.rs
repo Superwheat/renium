@@ -5681,6 +5681,93 @@ mod tests {
     }
 
     #[test]
+    fn a_project_begun_outside_a_repository_gets_one() -> Result<()> {
+        let root = crate::tests::support::temp_dir("init-kind-git");
+        let begin = |path: &Path, skip_git: bool| {
+            run_init(InitArgs {
+                kind: Some(RojoKind::Model),
+                skip_git,
+                path: path.to_path_buf(),
+                with: Vec::new(),
+                rojo: None,
+                guides: Guides::Never,
+                preview: false,
+            })?;
+            let set_up = [".git", ".gitattributes"];
+            anyhow::Ok(set_up.map(|name| path.join(name).exists()))
+        };
+        assert_eq!(begin(&root.join("none"), true)?, [false, false]);
+        let outer = root.join("game");
+        assert_eq!(begin(&outer, false)?, [true, true]);
+        assert_eq!(begin(&outer.join("tools/inner"), false)?, [false, false]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_lock_file_decides_which_package_manager_installs() {
+        let root = crate::tests::support::temp_dir("package-manager");
+        for (lock, name) in [
+            ("pnpm-lock.yaml", "pnpm"),
+            ("yarn.lock", "yarn"),
+            ("bun.lock", "bun"),
+            ("bun.lockb", "bun"),
+            ("package-lock.json", "npm"),
+        ] {
+            fs::write(root.join(lock), "").unwrap();
+            let chosen = match project_package_manager(&root) {
+                Ok(path) => path.file_stem().unwrap().to_string_lossy().into_owned(),
+                Err(missing) => missing.to_string(),
+            };
+            assert!(
+                chosen == name || chosen.starts_with(&format!("{name} is selected")),
+                "{lock}: {chosen}"
+            );
+            fs::remove_file(root.join(lock)).unwrap();
+        }
+    }
+
+    #[test]
+    fn roblox_ts_is_installed_only_where_the_project_asks_for_it() {
+        let root = crate::tests::support::temp_dir("roblox-ts-asked");
+        let asked = |package: &str, config: &str| {
+            fs::write(root.join("package.json"), package).unwrap();
+            fs::write(root.join("tsconfig.json"), config).unwrap();
+            validate_roblox_ts_project(&root).map_err(|error| error.to_string())
+        };
+        let uses = r#"{"devDependencies":{"roblox-ts":"^3"}}"#;
+        assert_eq!(asked(uses, "{}"), Ok(()));
+        let unused = asked("{}", "{}").unwrap_err();
+        assert!(unused.contains("must declare roblox-ts"), "{unused}");
+        for config in ["[]", "no"] {
+            let wrong = asked(uses, config).unwrap_err();
+            assert!(wrong.contains("tsconfig.json"), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn another_build_of_rbx_on_the_path_is_told() {
+        let root = crate::tests::support::temp_dir("stale-rbx");
+        let folders = ["own", "same", "old", "foreign", "none"].map(|name| root.join(name));
+        for (folder, text) in folders.iter().zip([
+            "RENIUM_AGENT_CLI new",
+            "RENIUM_AGENT_CLI new",
+            "RENIUM_AGENT_CLI old",
+            "another program",
+        ]) {
+            fs::create_dir(folder).unwrap();
+            fs::write(folder.join("rbx.exe"), text).unwrap();
+        }
+        let old = folders[2].join("rbx.exe");
+        let path = [&folders[..], &folders[2..3]].concat();
+        let stale = stale_rbx_copies(path, &folders[0].join("rbx.exe"));
+        assert_eq!(stale, std::slice::from_ref(&old));
+        let told = rbx_launcher_check(&stale);
+        assert_eq!(told.status, "warn");
+        assert!(told.detail.contains(&old.display().to_string()));
+        assert_eq!(rbx_launcher_check(&[]).status, "ok");
+    }
+
+    #[test]
     fn a_project_made_with_git_merges_its_stores() -> Result<()> {
         let root = crate::tests::support::temp_dir("init-with-git");
         let _clean = crate::system::files::OnDrop::new(|| {

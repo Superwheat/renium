@@ -2054,6 +2054,38 @@ fn a_change_names_an_instance_by_its_place_in_studio() {
     assert_eq!(known, BTreeSet::from(["second".to_string()]));
 }
 
+/// A store that is staged in Studio's order, whose references go on naming the
+/// same instances.
+#[test]
+fn a_store_is_staged_as_its_instances_stand_in_studio() -> Result<()> {
+    let store = |twins: [&str; 2], link: usize| {
+        let row = |id: &str, name: &str, class: &str, parent| {
+            SettingsBytecodeInstance::new(id.into(), name.into(), class.into(), parent)
+        };
+        let mut instances = vec![row("root", "Workspace", "Workspace", None)];
+        instances.extend(twins.map(|id| row(id, "Same", "Folder", Some(0))));
+        let mut value = row("link", "Link", "ObjectValue", Some(0));
+        let to = json!({ "_type": "Ref", "pathSegments": ["Workspace", "Same"], "pathOrdinals": [1, link] });
+        value.properties.insert("Value".into(), to);
+        instances.push(value);
+        let version = SETTINGS_BINARY_VERSION;
+        SettingsBytecode { version, instances }
+    };
+    let (files, studio) = (store(["a", "b"], 2), store(["b", "a"], 1));
+    let staged = crate::tests::support::temp_dir("staged-order").join("Workspace.renium");
+    let order = in_studios_order(&files, &studio).unwrap();
+    stage_in_order(&staged, &encode_settings_bytecode(&files)?, order)?;
+    let staged = SettingsBytecode::read_file(&staged)?;
+    let ids = staged.instances.iter().map(|one| &*one.settings_id);
+    assert_eq!(ids.collect::<Vec<_>>(), ["root", "b", "a", "link"]);
+    let studio = decode_settings_bytecode(&encode_settings_bytecode(&studio)?)?;
+    assert_eq!(
+        staged.instances[3].properties,
+        studio.instances[3].properties
+    );
+    Ok(())
+}
+
 /// An instance has other ordinals by its own place among its namesakes, by that
 /// of one above it, and by a move to a namesake of its parent.
 #[test]

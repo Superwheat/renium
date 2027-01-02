@@ -364,6 +364,87 @@ fn link_apply_writable_package_target_preserves_local_edits() {
     assert_eq!(fs::read_to_string(&code).unwrap(), "return 2");
 }
 
+/// A package with one script, as the link `pkg` brings it to `Pkg`.
+fn write_code_package(dir: &Path, source: &str) {
+    let mut script = settings_instance("pkg:1", "Code", "ModuleScript", Some(0));
+    script.properties.insert("Source".into(), json!(source));
+    let package = dir.join("links/pkg.renium");
+    fs::create_dir_all(package.parent().unwrap()).unwrap();
+    settings_document(vec![
+        settings_instance("pkg:0", "Pkg", "Folder", None),
+        script,
+    ])
+    .write_file(&package)
+    .unwrap();
+}
+
+#[test]
+fn a_target_noted_by_an_earlier_version_is_known_as_edited_or_not() {
+    let dir = project_dir("link-earlier-note");
+    let service_dir = dir.join("src/ReplicatedStorage");
+    write_link_test_service(&service_dir);
+    write_package_link_manifest(&dir, "ReplicatedStorage", false, &["Pkg"]);
+    write_code_package(&dir, "return 1");
+    link_apply(test_link_apply_args(&dir)).unwrap();
+    let code = service_dir.join("Pkg/Code.luau");
+    let note_as_before = |source: &str| {
+        let text = format!(
+            "path=[\"#root0\"];class=\"Folder\";properties={{}};attributes={{}}\npath=[\"#root0\",\"Code\"];class=\"ModuleScript\";properties={{\"Source\":\"{source}\"}};attributes={{}}\n"
+        );
+        let mut lock = read_link_lock(&dir).unwrap();
+        let files = &mut lock.entries.get_mut("pkg").unwrap().files;
+        let noted = files
+            .iter_mut()
+            .find(|(key, _)| key.starts_with("package-target:"));
+        *noted.unwrap().1 = fnv1a_hex(text.as_bytes());
+        write_link_lock(&dir, &lock).unwrap();
+    };
+    note_as_before("return 1");
+    write_code_package(&dir, "return 2");
+    link_apply(test_link_apply_args(&dir)).unwrap();
+    assert_eq!(fs::read_to_string(&code).unwrap(), "return 2");
+    note_as_before("return 2");
+    fs::write(&code, "return 'mine'").unwrap();
+    write_code_package(&dir, "return 3");
+    link_apply(test_link_apply_args(&dir)).unwrap();
+    assert_eq!(fs::read_to_string(&code).unwrap(), "return 'mine'");
+}
+
+#[test]
+fn a_package_deleted_with_its_uses_takes_their_instances_and_scripts() {
+    let dir = project_dir("link-delete-uses");
+    let service_dir = dir.join("src/ReplicatedStorage");
+    write_link_test_service(&service_dir);
+    write_package_link_manifest(&dir, "ReplicatedStorage", true, &["Pkg", "Again"]);
+    write_code_package(&dir, "return 1");
+    link_apply(test_link_apply_args(&dir)).unwrap();
+    let delete = |action: &str| {
+        capture_json_output(|| {
+            link_delete_package(LinkDeletePackageArgs {
+                project: ProjectSourceArgs {
+                    project_root: dir.clone(),
+                    src_root: PathBuf::from("src"),
+                },
+                manifest: PathBuf::from("renium-link.json"),
+                id: "pkg".into(),
+                action: action.into(),
+                pretty: false,
+            })
+        })
+    };
+    let scripts = ["Pkg/Code.luau", "Again/Code.luau"].map(|file| service_dir.join(file));
+    let used = delete("delete-unused").unwrap_err().to_string();
+    assert!(used.contains("2 active use(s)"), "{used}");
+    assert!(scripts.iter().all(|script| script.is_file()));
+    delete("delete-uses").unwrap();
+    assert!(scripts.iter().all(|script| !script.exists()));
+    assert!(!dir.join("links/pkg.renium").exists());
+    assert!(!dir.join("renium-link.json").exists());
+    let store = SettingsBytecode::read_file(&service_settings_path(&service_dir)).unwrap();
+    let left = store.instances.iter().map(|left| left.name.as_str());
+    assert_eq!(left.collect::<Vec<_>>(), ["ReplicatedStorage"]);
+}
+
 #[test]
 fn restoring_a_link_never_writes_an_empty_script_over_a_consumer_file() {
     let dir = temp_dir("externalize-missing-source");
@@ -1291,6 +1372,44 @@ fn link_apply_package_refuses_removing_instance_referenced_by_unloaded_v12_store
 }
 
 #[test]
+fn an_update_gives_a_reference_to_its_target_the_id_that_it_has_now() {
+    let dir = project_dir("link-stale-reference");
+    let [ws_store, rs_store] = ["Workspace", "ReplicatedStorage"].map(|service| {
+        let folder = dir.join("src").join(service);
+        fs::create_dir_all(&folder).unwrap();
+        service_settings_path(&folder)
+    });
+    write_link_test_service(&dir.join("src/ReplicatedStorage"));
+    write_package_link_manifest(&dir, "ReplicatedStorage", true, &["Pkg"]);
+    write_code_package(&dir, "return 1");
+    link_apply(test_link_apply_args(&dir)).unwrap();
+    let mut holder = settings_instance("ws-ref", "Holder", "ObjectValue", Some(0));
+    let value = json!({
+        "_type": "Ref",
+        "settingsId": "of-before",
+        "pathSegments": ["ReplicatedStorage", "Pkg", "Code"],
+        "pathOrdinals": [1, 1, 1],
+    });
+    holder.properties.insert("Value".into(), value);
+    settings_document(vec![
+        settings_instance("ws-root", "Workspace", "Workspace", None),
+        holder,
+    ])
+    .write_file(&ws_store)
+    .unwrap();
+    write_code_package(&dir, "return 2");
+    link_apply(test_link_apply_args(&dir)).unwrap();
+    let named = |store: &Path, name: &str| {
+        let store = SettingsBytecode::read_file(store).unwrap();
+        let mut instances = store.instances.into_iter();
+        instances.find(|instance| instance.name == name).unwrap()
+    };
+    let target = named(&rs_store, "Code").settings_id;
+    let held = &named(&ws_store, "Holder").properties["Value"];
+    assert_eq!(held["settingsId"], json!(target));
+}
+
+#[test]
 fn link_manifest_rejects_duplicate_ids() {
     let root = temp_dir("manifest-duplicate-id");
     let path = root.join("renium-link.json");
@@ -1389,6 +1508,41 @@ fn a_link_names_a_package_of_the_library_the_same_on_every_computer() {
         manifest.links[0].source.summary(),
         "local:~global/tools/pkg.renium"
     );
+}
+
+#[test]
+fn a_changed_copy_of_a_shared_folder_is_told_with_what_differs() {
+    let fixture = shared_fixture("shared-link-drift");
+    share_public(&fixture, false);
+    let differs = || {
+        let status = shared_status(&fixture.root);
+        let drift = status["drift"]["race"].as_str().map(str::to_string);
+        assert_eq!(drift.is_some(), status["places"]["race"] == "drift");
+        drift
+    };
+    assert_eq!(differs(), None);
+    let theme = |theme: &'static str| {
+        SharedFixture::edit_public_child(&fixture.race, "Panel", |panel| {
+            panel.attributes.insert("Theme".into(), json!(theme));
+        });
+    };
+    theme("light");
+    let panel = differs().unwrap();
+    assert!(panel.contains("Panel"), "{panel}");
+    theme("dark");
+    let loose = fixture.race.join("src/ReplicatedStorage/Public/Loose.luau");
+    fs::write(&loose, "return 0").unwrap();
+    let stray = differs().unwrap();
+    assert!(
+        stray.starts_with("stray file ") && stray.ends_with("Loose.luau"),
+        "{stray}"
+    );
+    fs::remove_file(loose).unwrap();
+    SharedFixture::edit_public_child(&fixture.race, "Config", |config| {
+        config.properties.insert("Source".into(), json!("return 1"));
+    });
+    let inside = differs().unwrap();
+    assert!(inside.contains("inside the store"), "{inside}");
 }
 
 #[test]
