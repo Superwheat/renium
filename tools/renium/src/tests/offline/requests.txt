@@ -96,7 +96,7 @@ perf -p 1 --seconds 0.5 --a 'a()' --b 'b()'
   luau {"code":"local undo = shared.reniumUndo shared.reniumUndo = nil if undo then undo() end; ","keepAliveSeconds":120.0,"player":"1","timeout":10.06}
   luau {"code":"local undo = shared.reniumUndo shared.reniumUndo = nil if undo then undo() end; ","keepAliveSeconds":120.0,"player":"1","timeout":10.06}
   luau {"code":"local undo = shared.reniumUndo shared.reniumUndo = nil if undo then undo() end; ","keepAliveSeconds":120.0,"player":"1","timeout":10.06}
-  luau {"code":"local undo = shared.reniumUndo shared.reniumUndo = nil if undo then undo() end; ","keepAliveSeconds":120.0,"player":"1","timeout":10.06}
+  luau {"code":"local undo = shared.reniumUndo shared.reniumUndo = nil if undo then undo() end; ","keepAliveSeconds":120.0,"player":"1","timeout":10.0}
   performance-monitor {"action":"stop","player":"1","server":false}
 perf -p 1 --seconds 0.5 --variant one '' --variant two 'c()'
   performance-monitor {"action":"start","player":"1","seconds":10.75,"server":false}
@@ -108,7 +108,7 @@ perf -p 1 --seconds 0.5 --variant one '' --variant two 'c()'
   luau {"code":"local undo = shared.reniumUndo shared.reniumUndo = nil if undo then undo() end; ","keepAliveSeconds":120.0,"player":"1","timeout":10.06}
   luau {"code":"local undo = shared.reniumUndo shared.reniumUndo = nil if undo then undo() end; ","keepAliveSeconds":120.0,"player":"1","timeout":10.06}
   luau {"code":"local undo = shared.reniumUndo shared.reniumUndo = nil if undo then undo() end; ","keepAliveSeconds":120.0,"player":"1","timeout":10.06}
-  luau {"code":"local undo = shared.reniumUndo shared.reniumUndo = nil if undo then undo() end; ","keepAliveSeconds":120.0,"player":"1","timeout":10.06}
+  luau {"code":"local undo = shared.reniumUndo shared.reniumUndo = nil if undo then undo() end; ","keepAliveSeconds":120.0,"player":"1","timeout":10.0}
   performance-monitor {"action":"stop","player":"1","server":false}
 perf -p 1 --repeat 30 'open()'
   luau {"code":"(function(run) local repeated = Instance.new('BindableFunction') repeated.OnInvo","detach":"perf-repeat","lifetime":126.0,"player":"1"}
