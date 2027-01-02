@@ -380,7 +380,6 @@ local livePath = { "Lighting" }
 local function cancel(_, token) if token then token.active = false end end
 local preparationGeneration = 1
 local onPrepareYield
-local windows = {}
 local sampled = {}
 local mesh = { ClassName = "MeshPart", MeshSize = { Magnitude = 0 } }
 local function inPlace(instance)
@@ -396,8 +395,6 @@ local fences = extract("\tlocal function captureStudioGenerations(", "\tfunction
 		studioChangeGeneration = function() return preparationGeneration end,
 		samplePropertyChange = function(instance, name) sampled[#sampled + 1] = `{instance.ClassName}.{name}` end,
 		expectPropertyEvent = function() return { active = true } end,
-		beginNativeRootWindow = function(services) windows[#windows + 1] = services end,
-		endNativeRootWindow = function() windows[#windows + 1] = "end" end,
 	},
 	assertTransactionLease = function() assert(leaseActive, "cancelled lease") end,
 	isNativeRootProperty = predicate,
@@ -474,18 +471,76 @@ local function fresh()
 	session.expireRequested = nil
 	session.nativeRootPreparation = nil
 	sessions.test = session
-	table.clear(windows)
 	table.clear(sampled)
+end
+
+-- Chunks of Terrain that the files no longer have are emptied, outside undo and
+-- without counting as an edit of somebody.
+do
+	local told = {}
+	local terrain = { FillRegion = function(_, region, resolution, material)
+		if region.from.X > 1000 then error("out of reach", 0) end
+		table.insert(told, `{region.from} to {region.to} by {resolution} {material}`)
+	end }
+	local clear = extract("\tlocal function clearTerrainChunks(", "\tfunction api.getTransactionState(", {
+		Workspace = { Terrain = terrain }, Region3 = { new = function(from, to) return { from = from, to = to } end }, Enum = { Material = { Air = "Air" } },
+		Vector3 = require("@lune/roblox").Vector3,
+		ctx = { beginOwnTerrainClear = function() table.insert(told, "begin") end, endOwnTerrainClear = function() table.insert(told, "end") end },
+		BridgeEditorSync = { _undoHistory = { withSuppressed = function(isSuppressed, work) assert(isSuppressed) work() end } },
+	}, "clearTerrainChunks")
+	local write = { instance = terrain, name = "SmoothGrid" }
+	local open = { pendingNativeRootWrites = { write } }
+	clear(open, write, { { 0, 0, 0 }, { -1, 0, 2 } })
+	assert(table.concat(told, "; ") == "begin; 0, 0, 0 to 128, 128, 128 by 4 Air; -128, 0, 256 to 0, 128, 384 by 4 Air; end", table.concat(told, "; "))
+	local function refused(why, ...)
+		table.clear(told)
+		local ok, problem = pcall(clear, ...)
+		assert(not ok and string.find(problem, why, 1, true), `{why}: {problem}`)
+		return table.concat(told, " ")
+	end
+	assert(refused("out of reach", open, write, { { 9, 0, 0 } }) == "begin end", "one that fails ends it too")
+	refused("Invalid Terrain chunk coordinate", open, write, { { 1, "2", 3 } })
+	assert(refused("Invalid Terrain chunk clear list", open, write, table.create(65, { 0, 0, 0 })) == "", "too many at once")
+	refused("in-flight Terrain write", {}, write, {})
+	refused("in-flight Terrain write", { pendingNativeRootWrites = { {} } }, write, {})
+	local other = { instance = terrain, name = "MaterialColors" }
+	refused("in-flight Terrain write", { pendingNativeRootWrites = { other } }, other, {})
+end
+
+-- A tree kept for the next pull goes once its time is over or its service changed.
+do
+	local now, later, generation = 100, {}, { Workspace = 1, Lighting = 1 }
+	local kept = {
+		Workspace = { structureGen = 1, expiresAt = 160 }, Lighting = { structureGen = 0, expiresAt = 500 },
+		Teams = { structureGen = 3, expiresAt = 100 }, Chat = { expiresAt = 130 }, SoundService = {},
+	}
+	local prune = extract("\tlocal bulkTreePruneScheduled = false", "\tlocal function resolveBulkTreeChunk(", {
+		persistentBulkTreeCache = kept, ctx = { structureGeneration = function(service) return generation[service] end },
+		os = { clock = function() return now end }, task = { delay = function(seconds, call) table.insert(later, { seconds, call }) end },
+	}, "pruneExpiredBulkTreeCache")
+	local function left()
+		local names = {}
+		for name in kept do table.insert(names, name) end
+		table.sort(names)
+		return table.concat(names, " ")
+	end
+	prune()
+	assert(left() == "Chat SoundService Workspace" and #later == 1 and later[1][1] == 30.5, left())
+	now = 130.5
+	later[1][2]()
+	assert(left() == "SoundService Workspace" and later[2][1] == 30, `{left()}, then in {later[2][1]} s`)
+	generation.Workspace = 2
+	later[2][2]()
+	assert(left() == "SoundService" and #later == 2, "what never ends needs no look")
 end
 
 -- One fence holds many writes, and ends with those there was time for.
 fresh()
 assert(begin(1, 2, 3, 4).nativeRootWrites == 4 and operations == 1)
-assert(windows[1].Workspace and windows[1].Lighting == nil, "Meshes move their neighbours inside the fence")
 assert(not pcall(begin, 1), "Do not invoke a setter twice")
 assert(not pcall(finish, { 5 }, {}) and operations == 1, "Only writes in flight finish")
 local ended = finish({ 1, 2, 3 }, { 1, 3 })
-assert(ended.state == "open" and ended.nativeRootWrites == nil and operations == 0 and windows[2] == "end")
+assert(ended.state == "open" and ended.nativeRootWrites == nil and operations == 0)
 assert(#ended.needsMeshCook == 1 and ended.needsMeshCook[1] == 2, "Only a finished mesh id without a size is cooked")
 assert(table.concat(sampled, " ") == "Lighting.PrioritizeLightingQuality MeshPart.CollisionFidelity")
 local writes = session.nativeRootWrites
@@ -1011,3 +1066,44 @@ do
 		"A repeated completion must return its accepted result without applying the receipt again")
 end
 print("Inline native receipt: validation precedes completion; duplicate completion is idempotent")
+
+-- An import that fails on its way leaves nothing of what it made.
+do
+	local destroyed, quiet, released = {}, 0, 0
+	local function thing(name, class, children)
+		local one = { Name = name, IsA = function(_, asked) return asked == class end, GetChildren = function() return children or {} end, FindFirstChild = function(_, asked)
+			for _, child in children or {} do if child.Name == asked then return child end end
+			return nil
+		end }
+		one.Destroy = function() table.insert(destroyed, one.Name) end
+		for _, child in children or {} do child.Parent = one end
+		return one
+	end
+	local shop = thing("__ReniumImportRoot_1", "Model")
+	local first = thing("first", "Folder", { shop })
+	local second = thing("second", "Folder", {})
+	local service = { GetChildren = function() return {} end }
+	local function group(name, asked)
+		return { serviceName = name, service = service, target = service, targetPath = { name }, payloadRootName = name, rootPaths = { { pathSegments = { name, asked }, pathOrdinals = { 1, 1 } } },
+			count = 1, retainedRoots = {}, packageRoots = {} }
+	end
+	local transaction = { nativeHistorySuppress = true, assertOwnership = function() end }
+	local import = extract("\tfunction api.finishBinaryImport(", "\tfunction api.cancelBinaryImport(", {
+		api = {}, binaryImports = { fails = { transactionId = "transaction", groups = { group("first", "Shop"), group("second", "Brand") } } }, completedBinaryImports = {}, editorTransactions = { transaction = transaction },
+		pruneExpiredSessions = function() end, pruneCompletedBinaryImports = function() end, assertTransactionLease = function() end, assertRequestLeaseActive = function() end, currentRequestLeaseId = function() return "lease" end,
+		captureOperationCancellation = function() return 1 end, assertSessionOwnership = function() end, armSessionExpiry = function() end, beginSessionOperation = function() end, endSessionOperation = function() end,
+		beginTrackedOperation = function() return {} end, setTrackedOperationPhase = function() end, finishTrackedOperation = function() end, ENGINE_MANAGED_CONTAINERS = {}, Workspace = {},
+		ctx = { studioChangeGeneration = function() return 1 end }, includeManagedInstance = function() return true end, setParentForSync = function(instance, parent) instance.Parent = parent end,
+		ReferenceOverlay = { assertPackageRoots = function() end, beginNativeGuard = function() return "guard" end, assertNativeGuard = function() end, finishNativeGuard = function(guard) released += if guard == "guard" then 1 else 0 end },
+		SerializationService = { DeserializeInstancesAsync = function() return { first, second } end }, BridgeReferenceOverlay = {},
+		BridgeEditorSync = { _undoHistory = { withSuppressed = function(suppressed, call)
+			assert(suppressed)
+			quiet += 1
+			call()
+		end } },
+	}, "api.finishBinaryImport")
+	local ok, problem = pcall(import, { importId = "fails" })
+	assert(not ok and string.find(problem, "Studio cannot create second.Brand: it does not know the class", 1, true), tostring(problem))
+	table.sort(destroyed)
+	assert(table.concat(destroyed, " ") == "Shop first first second" and quiet == 1 and released == 1 and transaction.nativeGuard == nil, `{table.concat(destroyed, " ")} {quiet} {released}`)
+end

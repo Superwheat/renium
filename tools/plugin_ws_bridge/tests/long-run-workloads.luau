@@ -131,13 +131,17 @@ local HttpService = {
 local runGame = { GetService = function() return HttpService end }
 -- What the runners require: the real BridgeRun, and in place of the module that
 -- finds the names a chunk does not declare one that knows all but `missing`.
+local shop = roblox.Instance.new("ModuleScript")
+shop.Name, shop.Source = "Shop", "return price"
 local modules = {
 	BridgeValueCodec = function() return codec end,
 	BridgePlayNames = function()
 		return function(_, wanted, ...)
 			local values = table.pack(...)
 			for index, name in wanted do
-				if values[index] == nil and name ~= "missing" then values[index] = `found {name}` end
+				if name == "apart" then
+					values[index] = wanted.apart({ price = 5 }, function(source) return `{source} + 1` end)(shop)
+				elseif values[index] == nil and name ~= "missing" then values[index] = `found {name}` end
 			end
 			return { { name = "missing" } }, table.unpack(values, 1, #wanted)
 		end
@@ -244,6 +248,15 @@ local function loadModule(name, environment)
 end
 local watchdog = loadModule("BridgeWatchdog", { os = { clock = function() return now end }, task = taskFor(nil) })
 
+-- Lune gives a chunk only what its environment holds itself.
+local function flat(environment)
+	local above = getmetatable(environment)
+	local all = if above and type(above.__index) == "table" then flat(above.__index) else {}
+	for key, value in environment do
+		all[key] = value
+	end
+	return all
+end
 local function run(role, code, timeoutSeconds, names, file, later)
 	services.RunService = {
 		IsRunning = function() return role ~= "edit" end,
@@ -281,7 +294,7 @@ local function run(role, code, timeoutSeconds, names, file, later)
 		loadstring = function(source, name)
 			local chunk
 			chunk = function()
-				return luau.load(source, { environment = environments[chunk], debugName = name })()
+				return luau.load(source, { environment = flat(environments[chunk]), debugName = name })()
 			end
 			return chunk
 		end,
@@ -387,6 +400,8 @@ for role, parent in { edit = false, ["play-server"] = services.ServerScriptServi
 end
 local late = run("edit", "task.spawn(function() task.wait(1) error('late') end) task.wait(2) return 'done'", 10)
 assert(not late.ok and string.find(late.error, ":1: late", 1, true) and late.results[1] == "done", late.error)
+local apart = run("edit", "return apart", 10, { "apart" })
+assert(apart.ok and apart.results[1] == 6, `a module for a server apart has globals of its own: {apart.error}`)
 -- What goes on after the answer writes to the console; a detached run keeps it.
 for _, later in { { keepAliveSeconds = 60, lines = 1 }, { detach = "probe", lines = 0 } } do
 	table.clear(console)

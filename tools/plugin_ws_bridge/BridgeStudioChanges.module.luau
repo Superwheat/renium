@@ -4269,33 +4269,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		state.lastParentByInstance[instance] = parent
 	end
 
-	local nativeRootWindowServices: { [string]: boolean } = {}
-	local nativeRootSettleServices: { [string]: boolean } = {}
-	local nativeRootSettleUntil = 0
-	function api.beginNativeRootWindow(services: { [string]: boolean })
-		nativeRootWindowServices = services
-	end
-	function api.endNativeRootWindow()
-		-- Roblox delivers the rebuilt geometry's property signals on later frames.
-		nativeRootSettleServices = nativeRootWindowServices
-		nativeRootSettleUntil = os.clock() + 0.5
-		nativeRootWindowServices = {}
-	end
-	local function insideNativeRootWindow(serviceName: string): boolean
-		return nativeRootWindowServices[serviceName] == true
-			or nativeRootSettleServices[serviceName] == true and os.clock() < nativeRootSettleUntil
-	end
-	local NATIVE_ROOT_SIDE_EFFECTS = { cframe = true, size = true, position = true, orientation = true, rotation = true }
 	local function recordInstancePropertyChange(instance: Instance, serviceName: string, property: string, sampleOnly: boolean?)
 		property = RbxDomModule.getContentPropertyAliases(instance.ClassName)[string.lower(property)] or property
-		-- A native geometry write rebuilds a MeshPart and moves its welded
-		-- neighbours. Inside that window the transaction owns those physical
-		-- side effects; the files are reapplied and verified afterwards.
-		if NATIVE_ROOT_SIDE_EFFECTS[string.lower(property)] and insideNativeRootWindow(serviceName)
-			and instance:IsA("BasePart") then
-			shouldRecordPropertyDirty(instance, property)
-			return
-		end
 		if string.lower(property) == "enabled" and instance:IsA("BaseScript") then
 			property = "Disabled"
 		end

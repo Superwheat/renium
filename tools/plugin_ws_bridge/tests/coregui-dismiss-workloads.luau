@@ -1754,7 +1754,8 @@ do
 	reset()
 	local original, cloned
 	local oldDelay = virtualTask.delay
-	virtualTask.delay = function() end
+	local forgets = nil
+	virtualTask.delay = function(_, call) forgets = call end
 	local starter = new("StarterGui")
 	services.StarterGui = starter
 	local source = new("ScreenGui", starter, { Name = "Menu", Enabled = false })
@@ -1788,7 +1789,9 @@ do
 	assert(api.captureGui({ remove = prepared.token }).ok)
 	prepared = api.captureGui({ preview = "Menu" })
 	assert(prepared.ok and prepared.opened[1] == "Panel.Visible=true" and cloned:GetChildren()[1].Visible, "the only closed window is opened")
-	assert(prepared.assets.pending == 1 and api.captureGui({ remove = prepared.token }).ok, "its pictures were waited for")
+	assert(prepared.assets.pending == 1, "its pictures were waited for")
+	forgets()
+	assert(api.previewOf(prepared.token) == nil and cloned.Destroyed, "a preview nobody takes away goes by itself")
 	local clone = source.Clone
 	source.Clone = function()
 		new("Frame", clone(), { Name = "Help", Visible = false })

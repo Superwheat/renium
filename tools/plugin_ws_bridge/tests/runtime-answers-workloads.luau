@@ -791,3 +791,109 @@ do
 	equal(`{names("Enum.Newer")["3"]} {names("Enum.Newer")["3"]} {asked}`, "Third Third 1", "one that Studio has alone, asked for once")
 	equal(`{names("Enum.Nothing")} {names("Enum.Nothing")}`, "false false", "one that nobody knows")
 end
+
+-- What a walk and a look ask of the keyboard and say of the player, and how
+-- one is put out of a test or leaves it.
+do
+	local runtime = string.gsub(fs.readFile("tools/plugin_ws_bridge/BridgeRuntimeApi.module.luau"), "\r\n", "\n")
+	local function part(first, after)
+		local start = assert(runtime:find(first, 1, true), first)
+		return runtime:sub(start, assert(runtime:find(after, start, true), after) - 1)
+	end
+	local held, told, deaf = {}, nil, false
+	local hand = {}
+	luau.load(part("\t\tfunction hand.key(", "\t\t-- Rests the view on a target"), { environment = {
+		hand = hand, heldKeys = held, virtualInput = { SendKey = function() if deaf then error("no keyboard") end end }, news = { add = function(kind, entry) told = `{kind} {entry.message}` end },
+	} })()
+	hand.key(true, "W")
+	assert(held.W == true, "a key that is down is let go at the end of a run")
+	hand.key(false, "W")
+	equal(held.W, nil, "one that is up")
+	deaf = true
+	hand.key(true, "W")
+	equal(held.W, nil, "one that did not go down")
+	hand.tell("Ann did not stay")
+	equal(told, "player Ann did not stay", "what the next answer tells")
+
+	local said, later = {}, {}
+	local people = { { Name = "Ann", Kick = function(_, why) table.insert(said, `out: {why}`) end }, { Name = "Bo", Kick = function() error("not now", 0) end } }
+	local function test(role, own)
+		return luau.load(part("\tlocal function kickTestPlayer(", "\tfunction api.startStopPlay(") .. "return { kick = kickTestPlayer, leave = leaveTest }", { environment = {
+			runtimeContext = { bridgeRole = role }, game = { GetService = function() return { LocalPlayer = own, GetPlayers = function() return people end } end },
+			task = { defer = function(call) table.insert(later, call) end }, StudioTestService = { LeaveTest = function() table.insert(said, "left") end },
+		} })()
+	end
+	local server, client = test("play-server"), test("play-client", people[1])
+	assert(server.kick("Ann", "late").kicked and server.kick("Ann").kicked, "who is there")
+	equal(`{server.kick("Bo", "late").kickError} {server.kick("Cy").kicked} {server.kick("").ok} {client.kick("Ann").ok} {server.leave().ok}`, "not now false false false false", "who cannot be put out, and by whom")
+	equal(client.leave().player, "Ann", "who leaves")
+	equal(table.concat(said, ", "), "out: late, out: nil", "the answer goes out before the player does")
+	later[1]()
+	equal(said[3], "left", "then the player is gone")
+end
+do
+	local answers = string.gsub(fs.readFile("tools/plugin_ws_bridge/BridgeRuntimeApi.module.luau"), "\r\n", "\n")
+	local function part(first, after)
+		local start = assert(answers:find(first, 1, true), first)
+		return answers:sub(start, assert(answers:find(after, start, true), after) - 1)
+	end
+	local Material = require("@lune/roblox").Enum.Material
+	local compares = luau.load(part("\tlocal ORDER = {", "\t-- Whether `part` holds now") .. "return compares", { environment = {} })()
+	for _, case in {
+		{ 5, "<", "6", true }, { 6, "<", "6", false }, { 6, "<=", "6", true }, { 7, "<=", "6", false },
+		{ 7, ">", "6", true }, { 6, ">", "6", false }, { 6, ">=", "6", true }, { 5, ">=", "6", false },
+		{ "12", "<", "13", true }, { "many", "<", "13", false }, { 5, "<", '"6"', false }, { 5, "<", "many", false },
+		{ "Buy it", "~", "uy i", true }, { "Buy it", "~", "'.'", false },
+		{ 5, "=", "5.0", true }, { "Buy", "==", "'Buy'", true }, { "Buy", "!=", "Buy", false }, { "Buy", "!=", "Sell", true },
+		{ Material.Air, "=", "Air", true }, { Material.Air, "=", "Grass", false },
+	} do
+		equal(compares(case[1], case[2], case[3]), case[4], `{case[1]} {case[2]} {case[3]}`)
+	end
+	local api, session = {}, { launchNonce = "n1" }
+	luau.load(part("\tfunction api.launchNonce(", "\tfunction api.studioState("), { environment = { api = api, playSession = session } })()
+	equal(api.launchNonce(), "n1", "the test this window runs")
+end
+do
+	local Config = { programConnected = function(program) return program == "b1" end, afterBridgeExclusiveIdle = function(call) return call() end }
+	local given = luau.load(`return \{ {slice("\t\tprogramConnected = function", "\t\tcaptureSessionOwnership = ")} {slice("\t\tafterBridgeExclusiveIdle = function", "\t\tstudioChangeGeneration = ")} \}`, { environment = { Config = Config } })()
+	assert(given.programConnected("b1") and not given.programConnected("b2"), "a transaction knows whether its program is still there")
+	equal(given.afterBridgeExclusiveIdle(function() return "done" end), "done", "what waits for the running request")
+	local network = luau.load(slice("\tlocal networkSimulation = ", "\t-- All of one Studio process") .. "return networkSimulation", { environment = {
+		requireChildModule = function(name) return { create = function(settingsOf) return `{name} {settingsOf()}` end } end,
+		settings = function() return { GetService = function(_, name) return name end } end,
+	} })()
+	equal(network, "BridgeNetworkSimulation NetworkSettings", "where the network settings are")
+end
+
+-- A module that asks for something it is not given goes without it in silence.
+-- All that the two large ones read of their context is in it, or is set there
+-- by themselves.
+do
+	local function namesIn(text, pattern)
+		local names = {}
+		for name in string.gmatch(text, pattern) do
+			names[name] = true
+		end
+		return names
+	end
+	for _, one in {
+		{ "BridgeEditorSync", "ctx", 'editorSync = forEditing("BridgeEditorSync", {\n' },
+		{ "BridgeRuntimeApi", "runtimeContext", 'RuntimeApi = requireChildModule("BridgeRuntimeApi").create(plugin, {\n' },
+	} do
+		local module, context, start = one[1], one[2], one[3]
+		local text = string.gsub(fs.readFile(`tools/plugin_ws_bridge/{module}.module.luau`), "\r\n", "\n")
+		local given = namesIn(slice(start, "\n\t})\n"), "\n\t\t([%w_]+) = ")
+		local own = namesIn(text, `{context}%.([%w_]+) = `)
+		for left in string.gmatch(text, `\n\t+({context}%.[^\n]-) = `) do
+			for name in string.gmatch(left, `{context}%.([%w_]+)`) do
+				own[name] = true
+			end
+		end
+		local count = 0
+		for name in namesIn(text, `%f[%w_]{context}%.([%w_]+)`) do
+			assert(given[name] or own[name], `{module} reads {context}.{name}, which nothing gives it`)
+			count += 1
+		end
+		assert(count > 10, `{module}: {count} names read`)
+	end
+end

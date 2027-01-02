@@ -358,3 +358,39 @@ door.inView = false
 assert(string.find(refused("view", { { type = "click", path = "Workspace.Door" } }), "out of view: rbx l --edit", 1, true))
 
 assert(plugins.panel({ panel = "Fruit Panel", close = true }).closed and not panel.Enabled)
+
+-- A picture of a panel is taken of a copy of it over the 3D view, which is no
+-- larger than that; what cannot be copied is left out.
+do
+	local source = string.gsub(fs.readFile("tools/plugin_ws_bridge/BridgePlugins.module.luau"), "\r\n", "\n")
+	local first = assert(source:find("\tfunction plugins.copy(", 1, true))
+	local function thing(class)
+		return setmetatable({ ClassName = class, children = {} }, { __newindex = function(one, key, value)
+			if key == "Parent" then table.insert(value.children, one) else rawset(one, key, value) end
+		end })
+	end
+	local function panel(isWindow, x, y)
+		return { AbsoluteSize = Vector2.new(x, y), ZIndexBehavior = "Sibling", IsA = function(_, class) return class == "PluginGui" and isWindow end, GetChildren = function()
+			return { { Clone = function() return thing("TextLabel") end }, { Clone = function() return nil end } }
+		end }
+	end
+	local opened, panels = nil, { Wide = panel(true, 1600, 600), Small = panel(true, 200, 100), Hud = panel(false, 800, 600) }
+	local copy = luau.load("local plugins = {}\n" .. source:sub(first, assert(source:find("\n\treturn plugins\n", first, true))) .. "\nreturn plugins.copy", { environment = {
+		find = function(wanted) return panels[wanted], wanted end,
+		open = function(_, name) opened = name end,
+		Instance = { new = thing },
+		UDim2 = roblox.UDim2, Enum = { StudioStyleGuideColor = { MainBackground = "background" } },
+		settings = function() return { Studio = { Theme = { GetColor = function(_, which) return `Studio's {which}` end } } } end,
+		workspace = { CurrentCamera = { ViewportSize = Vector2.new(800, 600) } },
+	} })()
+	local function look(name)
+		local screen = copy(name)
+		assert(opened == name and screen.ClassName == "ScreenGui" and screen.IgnoreGuiInset and screen.ZIndexBehavior == "Sibling", "it is open and stands in front")
+		local frame, inside = screen.children[1], {}
+		for _, child in frame.children do table.insert(inside, if child.ClassName == "UIScale" then `{child.Scale}` else child.ClassName) end
+		return `{frame.Name} {frame.Size.X.Offset}x{frame.Size.Y.Offset} {frame.BackgroundColor3 or frame.BackgroundTransparency}: {table.concat(inside, " ")}`
+	end
+	same("a window wider than the view", look("Wide"), "Panel 1600x600 Studio's background: 0.5 TextLabel")
+	same("a small one", look("Small"), "Panel 200x100 Studio's background: 1 TextLabel")
+	same("one over the view", look("Hud"), "Panel 800x600 1: TextLabel")
+end

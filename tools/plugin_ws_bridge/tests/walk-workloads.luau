@@ -1049,3 +1049,78 @@ assert(where.places.Notes == nil and where.places.Nothing == nil and where.lacks
 where = walker.whereIs({ paths = { "Nothing" } })
 assert(where.places == nil and where.lacks.Nothing == "no Nothing", "none of them is there")
 assert(walker.whereIs({ paths = { "Twin" } }).lacks == nil, "none is missing")
+
+-- Whom a walk went through it touches again only once the two are apart.
+do
+	local later, made, ground = {}, {}, {}
+	local function body(name, x)
+		local part = { Position = Vector3.new(x, 0, 0), Size = Vector3.new(2, 2, 1), CanCollide = true, IsA = function(_, class) return class == "BasePart" end }
+		part.IsDescendantOf = function(_, above) return above == ground and not part.gone end
+		part.FindFirstAncestorWhichIsA = function() return { Name = name, FindFirstChildOfClass = function() return {} end } end
+		part.name = name
+		return part
+	end
+	local root, near, far, leaves = body("Root", 0), body("Ann", 1), body("Bo", 2), body("Cy", 3)
+	ground.QueryDescendants = function() return {} end
+	ground.DescendantAdded = { Connect = function() return { Disconnect = function() ground.joining = "over" end } end }
+	ground.GetPartBoundsInRadius = function() return { near, far, leaves } end
+	local now = 0
+	local Crowd = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeCrowd.module.luau"), { environment = {
+		game = environment.game, workspace = ground, Vector3 = Vector3, OverlapParams = { new = function() return {} end },
+		os = { clock = function() return now end },
+		task = { spawn = function(call) table.insert(later, coroutine.wrap(call)) end, wait = function(seconds) now += seconds coroutine.yield() end },
+		Instance = { new = function()
+			local pass = {}
+			pass.Destroy = function() table.remove(made, table.find(made, pass)) end
+			table.insert(made, pass)
+			return pass
+		end },
+	} })()
+	local function held()
+		local names = {}
+		for _, pass in made do
+			table.insert(names, pass.Part1.name)
+		end
+		return table.concat(names, " ")
+	end
+	local crowd = Crowd.create({ GetChildren = function() return { root } end }, root, { "characters" })
+	crowd.pass()
+	crowd.pass()
+	crowd.stop()
+	assert(held() == "Ann Bo Cy" and ground.joining == "over", `passed through {held()}`)
+	far.Position, leaves.gone = Vector3.new(20, 0, 0), true
+	later[1]()
+	assert(held() == "Ann", `still inside {held()}`)
+	now = 21
+	later[1]()
+	assert(held() == "", `{held()} after all that time`)
+	Crowd.create({ GetChildren = function() return { root } end }, root, {}).stop()
+	assert(#later == 1, "one that went through nobody has nothing to wait for")
+end
+
+-- The prompts a player sees are followed from the start on, and told with the
+-- key to press.
+do
+	local source = string.gsub(fs.readFile("tools/plugin_ws_bridge/BridgeWalk.module.luau"), "\r\n", "\n")
+	local from = assert(string.find(source, "\tlocal prompts = {}\n", 1, true))
+	local to = assert(string.find(source, "\tlocal function spotOfPrompt(", from, true))
+	local told, here = {}, {}
+	local function signal(name) return { Connect = function(_, call) told[name] = call end } end
+	local now = luau.load(string.sub(source, from, to - 1) .. "return promptsNow", { environment = {
+		Players = { LocalPlayer = {} }, workspace = here, nameOf = function(thing) return thing.path end,
+		game = { GetService = function() return { PromptShown = signal("shown"), PromptHidden = signal("hidden") } end },
+	} })()
+	assert(now() == nil, "no prompt in sight")
+	local function prompt(name, text, seconds, place)
+		return { Name = name, ActionText = text, HoldDuration = seconds, KeyboardKeyCode = { Name = "E" }, Parent = { path = "Workspace.Door" }, IsDescendantOf = function() return place ~= "gone" end }
+	end
+	local open = prompt("Prompt", "Open", 0)
+	told.shown(open)
+	told.shown(prompt("Lock", "", 1))
+	told.shown(prompt("Old", "Old", 0, "gone"))
+	local lines = now()
+	table.sort(lines)
+	assert(table.concat(lines, "; ") == "hold E 1200: Lock on Workspace.Door; key E: Open on Workspace.Door", table.concat(lines, "; "))
+	told.hidden(open)
+	assert(#now() == 1, "one that went away")
+end

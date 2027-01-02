@@ -209,25 +209,6 @@ do
 	assert(not ok and err:find("prompt, filesystem, or studio", 1, true), err)
 end
 
--- What Studio moves by itself while it gets a mesh from Renium is no edit, also
--- not in the frames right after.
-do
-	local made = studio({ "ReplicatedStorage", "Workspace" })
-	local part = put(made, "Gate", "Part", made.place.game.Workspace)
-	local CFrame = made.place.environment.CFrame
-	made.tracker.getState({ services = { "Workspace" } })
-	made.tracker.beginNativeRootWindow({ Workspace = true })
-	part.CFrame = CFrame.new(1, 0, 0)
-	made.tracker.endNativeRootWindow()
-	part.CFrame = CFrame.new(2, 0, 0)
-	equal(told(made), "", "moves of Studio's own")
-	part.Transparency = 0.5
-	equal(told(made), "Workspace.Gate Transparency", "another value in that time")
-	made.place.pass(1)
-	part.CFrame = CFrame.new(3, 0, 0)
-	equal(told(made), "Workspace.Gate CFrame, Workspace.Gate Transparency", "a move afterwards")
-end
-
 -- Of Terrain only a value in CoreGui tells, which Renium sets from outside.
 do
 	local made = studio({ "ReplicatedStorage", "Workspace" })

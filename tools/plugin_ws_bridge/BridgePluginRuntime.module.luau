@@ -569,15 +569,6 @@ function BridgePluginRuntime.start(context)
 				error("Renium session ownership was lost")
 			end
 		end,
-		expectParentChange = Config.studioChanges.expectParentChange,
-		expectPropertyEvent = Config.studioChanges.expectPropertyEvent,
-		beginNativeRootWindow = Config.studioChanges.beginNativeRootWindow,
-		endNativeRootWindow = Config.studioChanges.endNativeRootWindow,
-		expectAttributeEvent = Config.studioChanges.expectAttributeEvent,
-		expectTagChange = Config.studioChanges.expectTagChange,
-		cancelExpectedEvent = Config.studioChanges.cancelExpectedEvent,
-		studioChangeGeneration = Config.studioChanges.editGeneration,
-		describeJournalChange = Config.studioChanges.describeJournalChange,
 		valuesEqual = ValueEqualityModule.valuesEqual,
 		serializeValue = function(value)
 			return Config.serializeEditorValue(value)
@@ -1429,7 +1420,6 @@ function BridgePluginRuntime.start(context)
 		isInIncomingCharacter = Config.studioChanges.isInIncomingCharacter,
 		describeJournalChange = Config.studioChanges.describeJournalChange,
 		isStudioChangeTracking = Config.studioChanges.isTracking,
-		hasNonArchivable = Config.studioChanges.hasNonArchivable,
 		attributeObservation = Config.studioChanges.attributeObservation,
 	})
 

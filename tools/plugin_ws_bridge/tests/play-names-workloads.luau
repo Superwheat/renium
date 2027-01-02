@@ -990,6 +990,21 @@ has(string.match(log, "again and again on the way[^\n]*"), "(Workspace.Ground)",
 for _, part in { "children", "changed place" } do
 	assert(not string.find(log, part, 1, true), `a unit that comes back from a pool or falls did not jump: {log}`)
 end
+-- The places a function gives are units too.
+local shots = { Bolt = Vector3.new(0, 3, 0) }
+during(function()
+	rec("shots", function() return shots end)
+	onFrame = function()
+		for name, at in shots do
+			shots[name] = at + Vector3.new(16 * FRAME, 0, 0)
+		end
+	end
+	task.wait(1)
+	shots.Stone = Vector3.new(0, 3, 50)
+	task.wait(1)
+	onFrame = nil
+end)
+has(table.concat(rec(), "\n"), "shots: 2 units in 2 s", "the places a function gives")
 raiders = new("Folder", world.Workspace, { Name = "Shakers" })
 during(function()
 	rec(raiders)
@@ -1142,6 +1157,13 @@ notes, me, menu, till, stand, lighting = get({ "me", "MenuController", "till", "
 assert(me == nil and stand == nil and menu == "menu" and till and lighting == world.Lighting, "Edit has the names that need no Play")
 has(whyOf(notes, "me").why, "works only in Play", "a player in Edit")
 assert(whyOf(notes, "stand").lasting and #notes == 2, "which does not change")
+-- A server beside the one that runs loads the modules with a `require` of its own.
+world.script.Parent.BridgeServers = { loaded = function()
+	return function(own) return function(name) return own.module(name, own.load) end, "on" end
+end }
+local _, server, skip = get({ "server", "skip", apart = function(module) return `{module.Name} apart` end })
+equal(`{server("MenuController")} {skip}`, "MenuController apart on", "what such a server loads")
+refused(function() server("Nobody") end, "no ModuleScript is called Nobody", "a module the game does not have")
 
 -- The live saves of a player, from the Edit window.
 _, saved = get({ "saved" })

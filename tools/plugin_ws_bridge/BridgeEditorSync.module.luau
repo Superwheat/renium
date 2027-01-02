@@ -7716,21 +7716,14 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		end
 		session.nativeRootPreparation = nil
 		local pending = table.create(#indices)
-		local meshServices = {}
 		for _, index in ipairs(indices) do
 			local write = queuedNativeRootWrite(session, index)
 			if write.finished then
 				error("Native root write was already started")
 			end
 			pending[#pending + 1] = write
-			if write.instance:IsA("MeshPart") then
-				meshServices[write.change.service] = true
-			end
 		end
 		session.pendingNativeRootWrites = pending
-		if ctx.beginNativeRootWindow then
-			ctx.beginNativeRootWindow(meshServices)
-		end
 		beginSessionOperation(session)
 		local expected, expectError = pcall(function()
 			local yieldForBudget = BridgeParallel.newWorkBudget()
@@ -7745,9 +7738,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			session.scheduleExpiry(function()
 				if session.pendingNativeRootWrites ~= pending then return end
 				session.pendingNativeRootWrites = nil
-				if ctx.endNativeRootWindow then
-					ctx.endNativeRootWindow()
-				end
 				for _, write in ipairs(pending) do
 					cancelExpectedEvent(ctx, write.token)
 				end
@@ -7778,9 +7768,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			error("Native root write is no longer in flight")
 		end
 		session.pendingNativeRootWrites = nil
-		if ctx.endNativeRootWindow then
-			ctx.endNativeRootWindow()
-		end
 		local needsMeshCook = {}
 		local yieldForBudget = BridgeParallel.newWorkBudget()
 		for _, write in ipairs(pending) do

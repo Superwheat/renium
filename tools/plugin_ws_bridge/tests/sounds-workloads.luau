@@ -178,7 +178,16 @@ local function recorded(before, act, seconds: number?, fresh: boolean?): (string
 		end },
 		task = { delay = function(seconds, callback)
 			table.insert(due, { at = clock + seconds, callback = callback })
-		end, spawn = function() end },
+		end, spawn = function(callback)
+			coroutine.wrap(callback)()
+		end, wait = function(seconds)
+			local thread = coroutine.running()
+			table.insert(due, { at = clock + seconds, callback = function()
+				coroutine.resume(thread)
+			end })
+			coroutine.yield()
+			return true
+		end },
 		Enum = Enum,
 	}
 	local world = before()
@@ -385,6 +394,25 @@ do -- a whole game, asked now and then
 	end)
 	news = nil
 	same(table.concat(told, "\n"), "sound 3: cut off at volume 1 in its loop; fade it out first")
+end
+
+do -- nobody asks for half a minute: what was wrong is there all the same
+	local told = {}
+	news = { beforeAnswers = function() end, add = function(_, item)
+		table.insert(told, item.message)
+	end }
+	recorded(function()
+		return { sound("1", { Looped = true }) }
+	end, function(world)
+		play(world[1])
+		pass(1)
+		halt(world[1])
+		pass(20)
+		assert(#told == 0, "told before its time")
+		pass(12)
+	end)
+	news = nil
+	same(table.concat(told, "\n"), "1: cut off at volume 1 in its loop; fade it out first")
 end
 
 do -- somebody measures: nothing of a sound is looked at until that is over

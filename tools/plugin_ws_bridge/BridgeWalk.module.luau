@@ -780,9 +780,7 @@ function BridgeWalk.create(context)
 	local UserInputService = game:GetService("UserInputService")
 	local api = {}
 	local teleports = 0
-	local nameOf = context.pathOf or function(instance)
-		return instance:GetFullName()
-	end
+	local nameOf = context.pathOf
 
 	-- The prompts a player sees now, followed from the start on: Roblox tells
 	-- of each only when it comes and goes.
