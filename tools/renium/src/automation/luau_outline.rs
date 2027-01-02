@@ -623,7 +623,7 @@ pub(crate) fn luau_parts(source: &str) -> Result<Vec<LuauPart>, String> {
 }
 
 fn compiles(source: &str) -> Result<(), String> {
-    let compiler = mlua::Compiler::new()
+    let compiler = mlua::chunk::Compiler::new()
         .set_optimization_level(0)
         .set_debug_level(0);
     compiler.compile(source).map(drop).map_err(compiler_error)
@@ -792,6 +792,9 @@ local asserted = function()
 end :: (
 \t() -> string
 )
+const function total(list)
+end
+const pick = function(list) end
 return Shop
 ";
         assert_eq!(
@@ -805,6 +808,8 @@ return Shop
                 "15-15 Shop.handlers[\"open\"]()",
                 "16-20 wrapped(value)",
                 "21-25 asserted()",
+                "26-27 total(list)",
+                "28-28 pick(list)",
             ]
         );
     }
@@ -978,6 +983,7 @@ local text = [==[
 function never() end ]] ]==]
 type Item = typeof(Shop.type) & (...any) -> ...any
 @native function Shop:refund() end
+const limit: number = 5 const function most(): number return limit end
 export type function Kind() return types.any end
 local x: Array<number> local function sell<T>(...: T): (T?)
 \treturn (function() end :: any)
@@ -990,7 +996,7 @@ local Handlers = { sell = function() end; if x then 1 else 2, [\"buy\"] = functi
 return function(props) return Handlers.sell(props) end
 ";
         assert_same_around(source);
-        let parsed = luau_functions_around(source, &[21]).unwrap();
+        let parsed = luau_functions_around(source, &[22]).unwrap();
         assert_eq!(parsed.len(), 1);
         assert!(luau_functions_around("local f = function(", &[1]).is_err());
     }

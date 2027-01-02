@@ -424,6 +424,9 @@ pub(crate) fn opened_studio(root: &Path) -> Option<(StudioReopenTarget, u32)> {
 
 /// The Studio in which a place of the project was last open.
 pub(crate) fn last_studio(root: &Path, target: &StudioReopenTarget) -> Kind {
+    if crate::studio::headless::had_open(target) {
+        return Kind::Headless;
+    }
     opened_places(root)
         .find(|open| same_place(&open.target, target))
         .map_or(Kind::Usual, |open| open.studio)

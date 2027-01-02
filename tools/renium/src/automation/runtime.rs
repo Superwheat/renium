@@ -8233,6 +8233,31 @@ mod tests {
     }
 
     #[test]
+    fn a_place_that_ended_without_a_window_comes_back_so_for_another_project() {
+        use crate::studio::bridge::routing_tests::fixture;
+        let name = "automation::runtime::tests::a_place_that_ended_without_a_window_comes_back_so_for_another_project";
+        if !crate::tests::support::runs_for_a_new_user(name) {
+            return;
+        }
+        record_launches();
+        let root = reopen_project("asks-for-it", Some("published:10:5"));
+        let opens_in = || {
+            let state = automation::State::default();
+            ro((&state, &fixture()), &root, (None, false), None).1["studio"].clone()
+        };
+        assert_eq!(opens_in(), "usual");
+        let sessions = crate::app::update::user_data_dir()
+            .unwrap()
+            .join("headless");
+        std::fs::create_dir_all(&sessions).unwrap();
+        for (place, studio) in [(6, "usual"), (5, "headless")] {
+            let ended = json!(published(10, place)).to_string();
+            std::fs::write(sessions.join("1-1.place"), ended).unwrap();
+            assert_eq!(opens_in(), studio, "place {place} ended without a window");
+        }
+    }
+
+    #[test]
     fn a_place_leased_to_another_task_is_refused_and_its_holder_opens_it() {
         use crate::studio::bridge::routing_tests::fixture;
         use renium_plugin_sdk::lease;

@@ -67,9 +67,13 @@ void SleepSpec(double seconds) {
 }
 
 int main() {
-    const char* problem = ReniumPace("renium-pace-test-" + std::to_string(getpid()));
+    char folder[] = "/tmp/renium-pace-test-XXXXXX";
+    CHECK(mkdtemp(folder));
+    setenv("RENIUM_NATIVE_DIR", folder, 1);
+    const char* problem = ReniumPace("shared");
     if (problem) std::fprintf(stderr, "%s\n", problem);
     CHECK(!problem);
+    CHECK(!unlink((std::string(folder) + "/shared").c_str()) && !rmdir(folder));
     TestThePace({
         &Clock, &GameTime, &ServerTime, &FirstServerTime, &PacketTime, &StudioTime,
         [](std::tm& date, std::int64_t asked) { const time_t time = asked; return gmtime_r(&time, &date) != nullptr; },

@@ -199,7 +199,19 @@ def programs_open_no_window():
         assert said.stdout.split() == ["True", "False"], (said.stdout, said.stderr)
 
 
+def asked_for(only: str) -> tuple[int, str]:
+    """Lists the rows of `--only`; returns the exit code and what was printed."""
+    said = subprocess.run([sys.executable, "-I", str(HERE / "run.py"), "--list", "--only", only], capture_output=True, text=True, timeout=60)
+    return said.returncode, said.stdout + said.stderr
+
+
 def main() -> int:
+    # A row that is not there is no row that passed.
+    code, printed = asked_for("LIFE-003,LIFE-001:004,NONE-1")
+    assert code == 2 and "no such rows: LIFE-001:004, NONE-1" in printed, printed
+    code, printed = asked_for("LIFE-003")
+    assert code == 0 and printed.startswith("LIFE-003\t") and printed.count("\n") == 1, printed
+
     child_dir = WORK / "child"
     child_dir.mkdir(parents=True)
     (child_dir / "run.py").write_text(CHILD, encoding="utf-8")

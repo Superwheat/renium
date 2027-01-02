@@ -6432,9 +6432,8 @@ mod fast_path_regression_tests {
             json!("return 2"),
             json!(crate::settings::EXTERNAL_SOURCE_MARKER),
         ] {
-            let mut state = build_service_state_from_instances(
+            let state = build_service_state_from_instances(
                 "Workspace",
-                None,
                 vec![
                     snapshot_instance("ws", "Workspace", "Workspace", 0, None, Map::new()),
                     snapshot_instance(
@@ -6450,9 +6449,7 @@ mod fast_path_regression_tests {
                     ),
                 ],
                 HashMap::new(),
-                true,
             )?;
-            state.dense_index_topology = true;
             let pulled = super::super::pulled_digest_from_service_state(&state)?;
             let (alignment, _) = super::super::captured::changed_document_rows(
                 &state,

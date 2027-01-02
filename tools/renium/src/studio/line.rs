@@ -65,8 +65,7 @@ struct Copied {
     root: String,
     /// Whether a Play in the Studio of the project can try all it changed.
     tries: bool,
-    /// Whether a Studio of its own has to have a window.
-    #[serde(default)]
+    /// Whether a Studio of its own gets a window.
     window: bool,
 }
 
@@ -262,7 +261,7 @@ impl Place {
     /// The kind of Studio that it gets beside the project's.
     fn studio(&self) -> Kind {
         match &self.copy {
-            Some(copy) if !copy.window => turn_studio(),
+            Some(copy) if !copy.window => Kind::Headless,
             _ => Kind::Usual,
         }
     }
@@ -813,18 +812,6 @@ fn has_room(line: &Line, kind: Kind, grows: u64) -> std::result::Result<(), Stri
     ))
 }
 
-/// The kind of Studio that opens for a turn beside the project's.
-pub(crate) fn turn_studio() -> Kind {
-    static KIND: Mutex<Option<(Instant, Kind)>> = Mutex::new(None);
-    let mut known = KIND.lock_recover();
-    let read = known.filter(|(at, _)| at.elapsed() < RESTED);
-    let (_, kind) = *known.insert(read.unwrap_or_else(|| {
-        let asked = crate::project::config::user_turn_studio();
-        (Instant::now(), asked.unwrap_or_default())
-    }));
-    kind
-}
-
 /// Notes the Studio that a turn opened from its copy.
 pub(crate) fn opened(copy: &str, pid: u32) {
     let mut lines = LINES.lock_recover();
@@ -1256,7 +1243,7 @@ mod tests {
     /// Asks for a turn in a copy, for which the memory has `room`.
     fn copies(root: &str, name: &str, tries: bool, room: bool) -> Value {
         let _ = served(root, &json!({}));
-        let copy = json!({ "root": format!("copy-{name}"), "tries": tries });
+        let copy = json!({ "root": format!("copy-{name}"), "tries": tries, "window": true });
         let asked = json!({ "name": name, "minutes": 5, "why": "it", "copy": copy });
         let mut answer = Value::Null;
         change(root, |line| {
