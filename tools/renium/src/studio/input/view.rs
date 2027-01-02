@@ -37,6 +37,7 @@ pub struct Place {
 }
 
 /// Where the content of a window begins in it, and its size with the frame.
+#[cfg(not(target_os = "macos"))]
 pub(crate) type Frame = [(i32, i32); 2];
 
 impl Place {
