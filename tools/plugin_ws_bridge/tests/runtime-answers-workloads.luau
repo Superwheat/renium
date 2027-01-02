@@ -628,3 +628,98 @@ do
 	player = nil
 	assert(not pcall(handlers.networkSimulation, { action = "set", client = true }), "who has left")
 end
+
+-- What the modules ask each other for goes to the one that knows it, and what
+-- Renium changes for a moment in Edit is no edit: not for the files, not for
+-- the user's undo.
+do
+	local said = {}
+	local function told()
+		local text = table.concat(said, ", ")
+		table.clear(said)
+		return text
+	end
+	local function speaks(name)
+		return setmetatable({}, { __index = function(_, key)
+			return function(...)
+				local words = {}
+				for _, one in { ... } do table.insert(words, if type(one) == "table" then one.Name or "table" elseif type(one) == "function" then "function" else tostring(one)) end
+				table.insert(said, `{name}.{key}({table.concat(words, " ")})`)
+				return `{name}.{key}`
+			end
+		end })
+	end
+	local function load(edit)
+		local contexts, modules = {}, {}
+		modules.BridgeRuntimeApi = { create = function(_, context)
+			contexts.runtime = context
+			return setmetatable({ enlarge = function(undo) table.insert(undo, function() table.insert(said, "size back") end) return { shown = "device" } end }, { __index = speaks("runtime") })
+		end }
+		modules.BridgePerformance = { watchDrawing = function() return "drawn" end }
+		modules.BridgePace = { create = function() return { keepReal = "real" } end, watchRests = function() end, unixMillis = "ms" }
+		modules.BridgeRun = { withoutTrace = function(change) table.insert(said, "no trace") change() end }
+		local level = if edit then 0 else 4
+		local config = { studioChanges = speaks("changes"), plugins = speaks("plugins"), serializeEditorValue = function(value) return `value {value}` end }
+		luau.load(slice("function BridgePluginRuntime.withSuppression(", "-- Runs an edit of Renium's own")
+			.. slice("\tlocal BridgePerformance = requireChildModule(", "\tConfig.creatorApi = whenNeeded("), { environment = {
+			BridgePluginRuntime = {}, Config = config, plugin = {}, os = os, task = { defer = function(call) call() end }, editorSync = speaks("sync"), WatchdogModule = {}, ValueEqualityModule = {},
+			leases = {}, sessionLock = { capture = function() return 5 end, validate = function(generation) return generation == 5 or generation == 6 end }, activeExclusiveSessionGeneration = nil, networkSimulation = {},
+			RunService = { IsEdit = function() return edit end, IsClient = function() return not edit end },
+			requireChildModule = function(name) return modules[name] or speaks(name) end,
+			whenNeeded = function(name, context) contexts[name] = context return speaks(name) end,
+			renderQuality = { maximum = 21, whileDrawn = function(_, lent) return `lent {lent}` end, putBack = function(set) table.insert(said, `level {set.before.edit} back`) end,
+				handle = function(params)
+					if params.values then table.insert(said, `level {params.values.edit}`) end
+					return { settings = { edit = level, play = level }, before = {} }
+				end },
+		} })()
+		told()
+		return contexts, config
+	end
+	local contexts, config = load(true)
+	local runtime, view = contexts.runtime, contexts.BridgeView
+	runtime.keepFront()
+	runtime.storedInstance("Workspace", 7)
+	runtime.ownEdit("text")
+	runtime.lookAt("Shop")
+	runtime.closedIn("Shop", "Panel")
+	runtime.copyOfPanel("Tool")
+	contexts.BridgeMotion.find("Door")
+	contexts.BridgeLooks.standIn("here", "how")
+	contexts.BridgeShape.find("Box")
+	contexts.BridgeShape.things("All")
+	contexts.BridgeShape.partsOf("Car")
+	contexts.BridgeShape.box("Car", "parts")
+	view.sounds()
+	equal(told(), "BridgeScriptDocuments.keepFront(), sync.storedInstance(Workspace 7), sync.ownEdit(text), BridgeLooks.ui(Shop), BridgeLooks.closed(Shop Panel), plugins.copy(Tool), BridgeLooks.find(Door), BridgeView.standIn(here how), "
+		.. "BridgeLooks.find(Box), BridgeLooks.things(All), BridgeLooks.partsOf(Car), BridgeLooks.box(Car parts), BridgeSounds.follow(function)", "who answers")
+	equal(runtime.serializeValue(3), "value 3", "a value")
+	runtime.watchDrawing()()
+	view.keepReal()()
+	equal(`{told()} {view.level()}`, " 0", "Edit draws nothing that is counted and has no pace")
+	runtime.assertSessionOwnership()
+	runtime.assertSessionOwnership(6)
+	assert(not pcall(runtime.assertSessionOwnership, 4), "a run that lost the place ends")
+
+	local part, home = { Name = "Part" }, { Name = "Home" }
+	config.moveQuietly(part, home)
+	assert(part.Parent == home and told() == "changes.beginSuppress(), changes.expectParentChange(Part Home), no trace, changes.endSuppress()", "moved for a moment")
+	view.set(part, "Size", 9)
+	assert(part.Size == 9 and told() == "changes.beginSuppress(), changes.expectPropertyEvent(Part Size 9), no trace, changes.endSuppress()", "another value for a moment")
+	contexts.BridgeMotion.move(part, nil)
+	contexts.BridgeMotion.unseen(function() part.Size = 10 end)
+	assert(part.Parent == nil and part.Size == 10 and told():match("no trace.*no trace$"), "for a motion too")
+	local undo = {}
+	local device = view.enlarge(undo, { 1, 2 }, nil)
+	equal(`{device.quality.before.edit} {told()}`, "0 level 21", "a level that Studio chooses itself is read as such")
+	for index = #undo, 1, -1 do undo[index]() end
+	equal(told(), "level 0 back, size back, level 0 back", "before the size and after it")
+
+	contexts, config = load(false)
+	view = contexts.BridgeView
+	config.moveQuietly(part, home)
+	view.set(part, "Size", 11)
+	config.unseen(function() part.Size += 1 end)
+	assert(part.Parent == home and part.Size == 12 and told() == "", "in a test nothing is an edit")
+	equal(`{contexts.runtime.watchDrawing()} {view.keepReal} {view.level()} {view.enlarge({}, { 1, 2 }).quality}`, "drawn real 4 lent 4", "what a player sees")
+end
