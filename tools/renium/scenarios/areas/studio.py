@@ -19,11 +19,17 @@ OWN = Path.home() / ".renium-scenarios.json"
 
 
 def every_native_operation_is_found(ctx: Context):
-    """PLUG-101: in the Studio that is installed Renium finds every native operation this system has."""
+    """PLUG-101: in the Studio that is installed Renium finds every native operation this system has. Where the
+    version of one of them is new, the search still goes on for a moment after the start."""
     opened = ctx.open_studio()
-    probe = ctx.rbx("native-probe", "--pid", str(opened.get("pid")), ok=None, timeout=120)
-    found = probe.get("operations") or []
-    lacks = [f"{one.get('operation')}: {one.get('reason')}" for one in found if one.get("verdict") in ("degraded", "unprobed")]
+    deadline = time.monotonic() + 60
+    while True:
+        probe = ctx.rbx("native-probe", "--pid", str(opened.get("pid")), ok=None, timeout=120)
+        found = probe.get("operations") or []
+        lacks = [f"{one.get('operation')}: {one.get('reason')}" for one in found if one.get("verdict") in ("degraded", "unprobed")]
+        if not lacks or time.monotonic() > deadline:
+            break
+        time.sleep(2)
     ctx.expect(len(found) > 10 and probe.get("ok") is True and not lacks, f"{len(found)} operations; {lacks}; {probe.error}")
 
 

@@ -295,21 +295,23 @@ fn snapshot_probe(
 }
 
 pub(super) fn audio_probe(memory: &ProcessMemory, loaded: &[ModuleEntry]) -> Result<Value> {
-    // Wine's audio client is in the library that finds the devices.
-    let library = match host::serves() {
-        true => "mmdevapi.dll",
-        false => "audioses.dll",
-    };
+    const WINDOWS: &str = "audioses.dll";
     if memory.file.is_some() {
         return Err(Unjudged::RunningOnly("the audio client Windows gives it").into());
     }
-    let factory = library_exports(memory, loaded, library, &["DllGetClassObject"])?.ok_or(
-        Unjudged::Unsupported(
-            "Windows audio client is not initialized; the render gate will probe when a stream exists",
-        ),
-    )?;
-    Ok(json!({"module": library, "factoryRva": factory[0].1,
-        "contract": "IAudioRenderClient OS ABI; every actual vtable entry is probed before attachment"}))
+    let found = match host::serves() {
+        // Wine's audio client is in the library that finds the devices, and the
+        // file at its path may be a stand-in without any code.
+        true => find_module(loaded, "mmdevapi.dll").map(|library| json!({"module": library.name})),
+        false => library_exports(memory, loaded, WINDOWS, &["DllGetClassObject"])?
+            .map(|factory| json!({"module": WINDOWS, "factoryRva": factory[0].1})),
+    };
+    let mut report = found.ok_or(Unjudged::Unsupported(
+        "Windows audio client is not initialized; the render gate will probe when a stream exists",
+    ))?;
+    report["contract"] =
+        json!("IAudioRenderClient OS ABI; every actual vtable entry is probed before attachment");
+    Ok(report)
 }
 
 fn action_probe(
