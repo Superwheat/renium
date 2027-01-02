@@ -1117,7 +1117,7 @@ end
 #[test]
 fn a_broken_test_leaves_the_others_running_and_measured_code_is_as_in_roblox() {
     let fx = empty_folder("unit-beside");
-    let sum = "local Sum = {}\nfunction Sum.of(many)\n    local n = 0\n    for i = 1, many do\n        n = (n * 7 + i) % 1009\n    end\n    return n\nend\nreturn Sum\n";
+    let sum = "local Sum = {}\nfunction Sum.of(many)\n    local n = 0\n    for i = 1, many do\n        local a, b, c, d = i * 3, i + 5, i - 7, i * i\n        n += a + b + c + d\n    end\n    return n\nend\nreturn Sum\n";
     let hot = format!("--!native\n{sum}");
     write_files(
         &fx,
