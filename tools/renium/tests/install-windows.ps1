@@ -28,11 +28,12 @@ function Read-UserPath { [string]$environment.GetValue("Path", "", $asTyped) }
 function Assert([bool]$Holds, [string]$What) { if (-not $Holds) { throw $What } }
 
 function Invoke-Installer([string[]]$Arguments, [string]$Answer) {
-    $start = [Diagnostics.ProcessStartInfo]::new("powershell.exe")
-    $start.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$package\install.ps1`" $Arguments"
+    # From a file, as a console with UTF-8 puts a mark before what is written to the program.
+    [IO.File]::WriteAllText("$root\answer.txt", "$Answer`r`n")
+    $start = [Diagnostics.ProcessStartInfo]::new("cmd.exe")
+    $start.Arguments = "/d /s /c `"powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$package\install.ps1`" $Arguments < `"$root\answer.txt`"`""
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
-    $start.RedirectStandardInput = $true
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
     $own = @{
@@ -46,11 +47,12 @@ function Invoke-Installer([string[]]$Arguments, [string]$Answer) {
         $start.EnvironmentVariables.Remove($name)
     }
     $process = [Diagnostics.Process]::Start($start)
+    $output = $process.StandardOutput.ReadToEndAsync()
     $errors = $process.StandardError.ReadToEndAsync()
-    $process.StandardInput.WriteLine($Answer)
-    $process.StandardInput.Close()
-    $text = $process.StandardOutput.ReadToEnd() + $errors.Result
-    $process.WaitForExit()
+    $ended = $process.WaitForExit(120000)
+    if (-not $ended) { taskkill.exe /t /f /pid $process.Id | Out-Null }
+    $text = $output.Result + $errors.Result
+    Assert $ended "The installer did not end: $($text.Substring(0, [Math]::Min(2000, $text.Length)))"
     [pscustomobject]@{ Code = $process.ExitCode; Text = $text }
 }
 
@@ -109,6 +111,8 @@ try {
     New-Editor $code $takes
     $run = Invoke-Installer "-Interactive" "0"
     Assert ($run.Code -eq 3 -and $run.Text -match "Installation cancelled") "0: $($run.Code) $($run.Text)"
+    $run = Invoke-Installer "-Interactive" "nothing it offers"
+    Assert ($run.Code -eq 3 -and $run.Text -match "Enter a number from 0 to 3") "No answer: $($run.Code) $($run.Text)"
     $run = Invoke-Installer "-Interactive" "3"
     Assert-Installed $run
     Assert ($run.Text -match "3\. Nowhere: only rbx and the Studio plugin") $run.Text

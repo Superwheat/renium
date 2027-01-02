@@ -16,9 +16,9 @@ use super::reconcile::{
     AppliedEditorChanges, BaselineSide, ComparedInstead, Conflict, Coordinator, HeldBack,
     HoldsLastSync, LiveChanges, LiveRelay, PairConfiguration, PairIdentity, PairMode, PairSetup,
     StudioBeside, deferred_fields_error, edited_aside, files_beside_unreadable,
-    files_that_cannot_go, held_pull_proof, is_source_path, lost_with_a_store, make_ready_to_send,
-    more_than_texts, push_project_delta, retry_where_studio_changed, sent_again,
-    services_to_make_ready, settle_aside, studio_change_guard_from_state, unkept_note,
+    files_that_cannot_go, follow_unkept, held_pull_proof, is_source_path, lost_with_a_store,
+    make_ready_to_send, more_than_texts, push_project_delta, retry_where_studio_changed,
+    sent_again, services_to_make_ready, settle_aside, studio_change_guard_from_state, unkept_note,
 };
 use super::runtime::{
     acknowledge_pulled_changes, automation_failure_ref, automation_pull_args, automation_push_args,
@@ -4921,6 +4921,13 @@ impl LiveLoop {
         let preserved = &pulled.published.preserved;
         let preserved_any = !preserved.is_empty();
         let for_stores = preserved_any && self.left_only_for_stores(preserved);
+        let written = pulled.published.changed_roots.iter();
+        follow_unkept(
+            &self.project.root,
+            &self.pair_key,
+            written.map(PathBuf::as_path),
+        )?;
+        let note = unkept_note(&self.project.root, &self.pair_key)?;
         let mut status = self.control.status.lock_recover();
         status.left_for_stores = for_stores.then_some(pulled.seq);
         status.pulls = status.pulls.saturating_add(1);
@@ -4931,7 +4938,7 @@ impl LiveLoop {
         if !wrote.is_empty() {
             status.wrote = Some((Instant::now(), wrote));
         }
-        status.note = None;
+        status.note = note;
         status.read_only_links_restored = pulled.published.read_only_links_restored.clone();
         status.differs |= !pulled.published.unheld.is_empty();
         (status.unheld).retain(|unheld| !pulled.services.contains(&unheld.service));

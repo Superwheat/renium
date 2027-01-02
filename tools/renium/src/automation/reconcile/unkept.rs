@@ -24,6 +24,9 @@ pub(crate) struct Unkept {
     path_segments: Vec<String>,
     #[serde(default)]
     path_ordinals: Vec<usize>,
+    /// The instance's identity, by which it is found under another name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
     class_name: String,
     name: String,
     #[serde(default)]
@@ -97,6 +100,7 @@ impl Unkept {
         let mut unkept = Self {
             path_segments,
             path_ordinals,
+            id: Some(wanted.settings_id.clone()),
             class_name: wanted.class_name.clone(),
             name,
             attribute,
@@ -132,8 +136,9 @@ impl Unkept {
     }
 
     fn is_field_of(&self, other: &Self) -> bool {
-        self.path_segments == other.path_segments
-            && self.path_ordinals == other.path_ordinals
+        let stands_there =
+            self.path_segments == other.path_segments && self.path_ordinals == other.path_ordinals;
+        (stands_there || self.id.is_some() && self.id == other.id)
             && self.attribute == other.attribute
             && self.name == other.name
     }
@@ -188,8 +193,19 @@ impl Unkept {
         }
     }
 
+    /// The row of its identity in `document`.
+    fn row_by_id(&self, document: &SettingsBytecode) -> Option<usize> {
+        let id = self.id.as_ref()?;
+        (document.instances.iter())
+            .position(|row| row.settings_id == *id && row.class_name == self.class_name)
+    }
+
     /// Its row in `document`, whose root is the instance at `target`.
     fn row_in(&self, document: &SettingsBytecode, target: &[String]) -> Option<usize> {
+        (self.row_by_id(document)).or_else(|| self.row_at_path(document, target))
+    }
+
+    fn row_at_path(&self, document: &SettingsBytecode, target: &[String]) -> Option<usize> {
         let mut parent = None;
         let names = self.path_segments.iter().enumerate();
         for (depth, name) in names.skip(target.len() - 1) {
@@ -215,6 +231,17 @@ impl Unkept {
 
     fn is_stored_in(&self, target: &[String]) -> bool {
         !self.described && self.path_segments.starts_with(target)
+    }
+
+    /// The stores it is in where a folder between `target` and it has its own.
+    fn stores_below(&self, target: &[String]) -> impl Iterator<Item = PathBuf> {
+        (target.len() + 1..=self.path_segments.len()).map(|depth| {
+            let (name, above) = self.path_segments[..depth].split_last().expect("a name");
+            let folder = above
+                .iter()
+                .fold(PathBuf::from("instances"), |path, name| path.join(name));
+            folder.join(format!("{name}.renium"))
+        })
     }
 
     fn is_of(&self, services: &[String]) -> bool {
@@ -326,6 +353,61 @@ impl Known {
         Ok(())
     }
 
+    /// Has these stand where the stores at `paths` have their instances now,
+    /// and forgets those whose instance is gone from there.
+    fn follow<'a>(
+        &mut self,
+        paths: impl IntoIterator<Item = &'a PathBuf>,
+        read: impl Fn(&Path) -> Option<SnapshotEntry>,
+    ) -> Result<()> {
+        if self.rows.is_empty() {
+            return Ok(());
+        }
+        let mut stores = Vec::new();
+        for path in paths.into_iter().filter(|path| is_store_path(path)) {
+            let (Some(target), Some(store)) =
+                (crate::project::storage::store_target(path), read(path))
+            else {
+                continue;
+            };
+            stores.push((target, decoded_settings_document(Some(&store))?));
+        }
+        let mut changed = false;
+        self.rows.retain_mut(|row| {
+            let own = (stores.iter())
+                .filter(|(target, _)| !row.described && row.path_segments.starts_with(target))
+                .max_by_key(|(target, _)| target.len())
+                .filter(|(target, _)| !row.stores_below(target).any(|path| read(&path).is_some()));
+            let Some((target, store)) = own else {
+                return true;
+            };
+            let by_id = (stores.iter())
+                .find_map(|(target, store)| Some((target, store, row.row_by_id(store)?)));
+            let found = by_id.or_else(|| Some((target, store, row.row_at_path(store, target)?)));
+            let Some((target, store, place)) = found else {
+                changed = true;
+                return false;
+            };
+            let (service, above) = target.split_last().expect("a store has a target");
+            let paths = crate::editor::paths::build_editor_instance_paths_for_indices(
+                store,
+                service,
+                &[place],
+            );
+            if let Some(at) = paths.get(&place) {
+                let id = Some(store.instances[place].settings_id.clone());
+                let segments = [above, &at.path_segments].concat();
+                let ordinals = [&vec![1; above.len()][..], &at.path_ordinals].concat();
+                changed |= (&row.path_segments, &row.path_ordinals, &row.id)
+                    != (&segments, &ordinals, &id);
+                (row.path_segments, row.path_ordinals, row.id) = (segments, ordinals, id);
+            }
+            true
+        });
+        self.changed |= changed;
+        Ok(())
+    }
+
     /// What the store at `path` holds, where any of these is in it. The project
     /// file's entry of a service has that service's name and is no store.
     fn known_target(&self, path: &Path) -> Option<Vec<String>> {
@@ -430,6 +512,8 @@ impl Known {
     /// Forgets the values that the `stores` a sync left no longer have.
     pub(crate) fn forget_replaced(files: &SyncedFiles, stores: &[(PathBuf, String)]) -> Result<()> {
         let mut known = Self::read(files.unkept_path())?;
+        let paths = stores.iter().map(|(path, _)| path);
+        known.follow(paths, |path| files.kept(path).map(SnapshotEntry::file))?;
         for (path, _) in stores {
             let synced = || files.kept(path).map(SnapshotEntry::file);
             known.forget(path, synced, |_, _| false)?;
@@ -588,6 +672,71 @@ pub(super) fn leave_unsent(
         (synced.entries).extend(left.map(|bytes| (path.clone(), SnapshotEntry::file(bytes))));
     }
     Ok(())
+}
+
+/// Has what the pair knows stand where the project at `root` has it, whose
+/// stores at `paths` are as Studio is.
+pub(crate) fn follow_unkept<'a>(
+    root: &Path,
+    key: &str,
+    paths: impl Iterator<Item = &'a Path>,
+) -> Result<()> {
+    let mut known = Known::read(unkept_path(root, key))?;
+    let paths = (paths.filter(|path| is_store_path(path)))
+        .map(Path::to_path_buf)
+        .collect::<Vec<_>>();
+    if paths.iter().any(|path| known.known_target(path).is_some()) {
+        let read = |path: &Path| fs::read(root.join(path)).ok().map(SnapshotEntry::file);
+        known.follow(&paths, read)?;
+        known.save()?;
+    }
+    Ok(())
+}
+
+/// What Live Sync knows after it sent `changed`: where these stand now, and
+/// what Studio holds of `unproven`, whose values its answer did not prove.
+pub(super) fn after_live_push(
+    pair: (&BoundContext, &BridgeServer, &str),
+    sides: (&ProjectSnapshot, &ProjectSnapshot),
+    sent: (&HashSet<PathBuf>, &HashSet<PathBuf>),
+    summary: &mut Map<String, Value>,
+) {
+    if let Err(error) = read_after_live_push(pair, sides, sent, summary) {
+        log_global(
+            1,
+            format_args!("[renium] what Studio kept was not read: {error:#}"),
+        );
+    }
+}
+
+fn read_after_live_push(
+    (context, bridge, key): (&BoundContext, &BridgeServer, &str),
+    sides: (&ProjectSnapshot, &ProjectSnapshot),
+    (changed, unproven): (&HashSet<PathBuf>, &HashSet<PathBuf>),
+    summary: &mut Map<String, Value>,
+) -> Result<()> {
+    let root = Path::new(&context.root);
+    let mut known = Known::read(unkept_path(root, key))?;
+    known.follow(changed, |path| match sides.1.entries.get(path) {
+        None if !changed.contains(path) => fs::read(root.join(path)).ok().map(SnapshotEntry::file),
+        entry => entry.cloned(),
+    })?;
+    known.save()?;
+    if unproven.is_empty() {
+        return Ok(());
+    }
+    let services = services_for_snapshot_paths(context, unproven);
+    let (stage, mut captured) =
+        push_flow::capture_sent_services(context, bridge, &services, (unproven, sides.1))?;
+    let unkept = verified_push(
+        context,
+        (bridge, &stage),
+        sides,
+        &mut captured,
+        unproven,
+        &[],
+    )?;
+    settle(context, bridge, summary, unkept)
 }
 
 /// Lets the values Studio did not keep stand as the files' in what was read
