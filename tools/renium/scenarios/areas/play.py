@@ -850,6 +850,19 @@ def text_results_are_short(ctx: Context):
     ctx.expect(any(line.startswith("... (") for line in shown) and not any("hint:" in line for line in shown), f"a cut result holds no hint: {shown[-2:]}")
 
 
+def chunk_many_times_at_once(ctx: Context):
+    """PLAY-190: --times runs a chunk that often at once and counts equal answers, errors among them."""
+    _play(ctx)
+    try:
+        code = "local by = ... shared.ran = (shared.ran or 0) + 1 local own = shared.ran task.wait(0.5) if own == %s then error('the last') end return shared.ran * by"
+        ran = ctx.rbx("l", "--server", "--times", "20", "-a", "2", code % 0, timeout=60)
+        ctx.expect(ran.get("results") == [[{"answer": 40, "times": 20}]], f"--times: {ran.json}")
+        ran = ctx.rbx("l", "--server", "--times", "20", "-a", "2", code % 40, ok=False, timeout=60)
+        ctx.expect("80 19" in ran.error and '"error: the last" 1' in ran.error, f"--times with one that fails: {ran.error}")
+    finally:
+        _stop(ctx)
+
+
 def captured_output(ctx: Context):
     """PLAY-045: a runner's print and warn come back in output and stay out of the console; a flood is cut in
     its middle, with a line that says how much is missing; Play runner prints stay out of the server
@@ -2368,6 +2381,7 @@ SCENARIOS = [
     Scenario("PLAY-043", "lc argument mistakes", "small", lc_argument_mistakes),
     Scenario("PLAY-044", "value shapes", "small", value_shapes),
     Scenario("PLAY-045", "captured output", "small", captured_output),
+    Scenario("PLAY-190", "a chunk many times at once", "small", chunk_many_times_at_once),
     Scenario("PLAY-046", "Edit and Play lifetimes", "small", edit_and_play_lifetimes),
     Scenario("PLAY-047", "text results are short", "small", text_results_are_short),
     Scenario("PLAY-050", "luau from file and stdin", "small", luau_from_file_and_stdin),

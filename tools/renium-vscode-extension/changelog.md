@@ -34,6 +34,7 @@
 - **A folder with the id of another service's script**, as projects from older versions have them: `rbx ps` and Live Sync leave it a folder. After a Studio that ended by itself, they could stop with "has different classes for ReplicatedStorage/Shared".
 - **`rbx tool` in a Studio without a window:** it says that Studio's own MCP program needs a window and how to open the place in one. On a Mac it looked for ten seconds and then told the user to press a button that is not there.
 - **`rbx dev set` with a size that Studio does not show:** it says which size is shown instead. It reported success, for example for `4k` on a Mac without a window, where the screen stayed at 1920x1080.
+- **`rbx lon --stop`** no longer adds that Terrain edits will not sync live and that it tries again, when live sync was stopped while it was still reading the Terrain.
 - **3D thumbnails in `rbx oc`:** `asset thumbnail-3d`, `avatar avatar-3d` and `avatar outfit-3d` answer again; they asked an address where Roblox has none. `group status` and `matchmaking shutdown-all`, which Roblox no longer offers, are gone.
 - **`rbx rs --quality` of 6 or less on an NVIDIA card:** it makes the smallest file. The card took the number for none at all, and the film came out larger than one at 95.
 - **`jumps` of a film:** the edge of something that moves slowly is no longer named as a change all at once. At low graphics levels Studio draws it in steps of two pixels.
