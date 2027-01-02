@@ -296,9 +296,11 @@ pub(crate) struct Manager {
 
 impl Manager {
     pub(crate) fn load() -> Arc<Self> {
-        let path = update::user_data_dir()
-            .map(|root| root.join("performance-profile.json"))
-            .ok();
+        let folder = update::user_data_dir().ok();
+        Self::at(folder.map(|root| root.join("performance-profile.json")))
+    }
+
+    fn at(path: Option<PathBuf>) -> Arc<Self> {
         let (state, load_error) = match path.as_ref().filter(|path| path.exists()) {
             Some(path) => match std::fs::read(path)
                 .with_context(|| format!("Failed to read {}", path.display()))
@@ -1230,6 +1232,81 @@ mod tests {
         assert_eq!(materialize_memory_cap(&room, 11, true, Some(15)), Some(15));
         let fixed = MemoryPlan::Absolute(7);
         assert_eq!(materialize_memory_cap(&fixed, 10, true, None), Some(7));
+    }
+
+    #[test]
+    fn limits_of_ones_own_are_kept_under_their_name() {
+        let file = crate::tests::support::temp_dir("limits").join("performance-profile.json");
+        let manager = Manager::at(Some(file.clone()));
+        let advanced = |given: Value| {
+            let mut inner = manager.inner.lock_recover();
+            let told = manager.use_advanced(&mut inner.state, &given);
+            told.map_err(|error| error.to_string())
+        };
+        let show = |manager: &Manager| {
+            let told = manager.command_with_enrollments(&json!({ "action": "show" }), &[]);
+            told.map_err(|error| error.to_string())
+        };
+        for (given, why) in [
+            (json!({"cpu": "0"}), "cpu must be from 0.01 to 100"),
+            (json!({"cpu": "101"}), "cpu must be from 0.01 to 100"),
+            (json!({"cpu": "half"}), "cpu must be a number"),
+            (json!({"cores": "0"}), "cores must be from 1 to "),
+            (json!({"cores": "65536"}), "cores must be from 1 to "),
+            (json!({"cores": "1.5"}), "cores must be an integer"),
+            (
+                json!({"headroom": "1g", "mem": "4g", "risk": "crash"}),
+                "Use headroom or mem, not both",
+            ),
+            (json!({"mem": "4g"}), "add risk=crash"),
+            (
+                json!({"prio": "high"}),
+                "prio must be normal, below, or low",
+            ),
+            (
+                json!({"save": "iphone-11"}),
+                "cannot replace built-in profile",
+            ),
+        ] {
+            let told = advanced(given.clone()).unwrap_err();
+            assert!(told.contains(why), "{given}: {told}");
+        }
+        assert_eq!(show(&manager).unwrap()["selected"], Value::Null);
+
+        let given = json!({"cpu": "25", "cores": "1", "headroom": "1g", "prio": "low", "save": "Slow-Test"});
+        assert_eq!(advanced(given), Ok(()));
+        let told = show(&manager).unwrap();
+        assert_eq!(
+            [&told["selected"], &told["phase"]],
+            ["slow-test", "inactive"]
+        );
+        let off = manager.command_with_enrollments(&json!({ "action": "off" }), &[]);
+        let told = off.unwrap();
+        assert_eq!(
+            [&told["selected"], &told["phase"]],
+            [&Value::Null, &json!("off")]
+        );
+
+        // The next start of Renium still knows them.
+        let later = Manager::at(Some(file.clone()));
+        {
+            let mut inner = later.inner.lock_recover();
+            later.use_profile(&mut inner.state, "SLOW-test").unwrap();
+            let plan = later.desired_plan(&inner.state).unwrap().unwrap();
+            assert_eq!(
+                serde_json::to_value(plan).unwrap(),
+                json!({
+                    "cpuHundredths": 2500, "cores": 1, "priority": "low", "crashRiskAccepted": false,
+                    "memory": {"kind": "headroom", "bytes": GIB},
+                })
+            );
+            let told = later.use_profile(&mut inner.state, "nope").unwrap_err();
+            assert!(told.to_string().contains("run `rbx pf ls`"), "{told}");
+        }
+        assert_eq!(show(&later).unwrap()["selected"], "slow-test");
+        std::fs::write(&file, "{").unwrap();
+        let told = show(&Manager::at(Some(file))).unwrap_err();
+        assert!(told.contains("saved state is invalid"), "{told}");
     }
 
     #[test]
