@@ -2380,7 +2380,7 @@ mod tests {
         assert_eq!([&clicked[0]["x"], &clicked[0]["y"]], [200, 100]);
         for given in [
             json!({"action": "press", "text": "Leave"}),
-            json!({"action": "touch", "x": 4, "y": 5}),
+            json!({"action": "touch", "finger": 1, "x": 4, "y": 5}),
         ] {
             let told = panel(&[json!({"action": "wait", "ms": 1}), given]).unwrap_err();
             assert!(

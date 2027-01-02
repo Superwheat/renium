@@ -1304,8 +1304,9 @@ mod tests {
         let real: Option<&dyn Real> = Some(&live);
         let sorted = format!("{SORTED}/increment{TOP}7&by=2");
         body(&stores, real, "POST", &sorted, "");
-        let asked = |target: &str| json!({"key": "Top", "scope": "global", "target": target});
-        let asked = json!({"keys": ["7", "8", "9"].map(asked)}).to_string();
+        let key = |target: &str| json!({"key": "Top", "scope": "global", "target": target});
+        let keys = ["7", "8", "9"].map(key);
+        let asked = json!({"keys": keys}).to_string();
         let read = |real| {
             let told = body(
                 &stores,
