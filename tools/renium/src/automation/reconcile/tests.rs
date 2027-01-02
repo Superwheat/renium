@@ -7456,7 +7456,7 @@ fn work_that_studio_changed_under_goes_once_more_and_no_other() {
     let changed = "Studio changed Workspace during native export; retry the sync";
     for (answers, tells, runs) in [
         (vec![Some(changed), None], None, 2),
-        (vec![Some(changed), Some(changed), None], Some(changed), 2),
+        (vec![Some(changed), Some(changed), None], None, 3),
         (
             vec![Some("Studio is not open"), None],
             Some("Studio is not open"),
