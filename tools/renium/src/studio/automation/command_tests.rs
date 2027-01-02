@@ -645,3 +645,51 @@ fn a_player_the_server_keeps_is_told_with_why_it_was_not_kicked() {
         "{kept}"
     );
 }
+
+#[test]
+fn a_window_of_a_test_that_does_nothing_is_found_and_players_wait_for_their_server() {
+    let mut processes = [(); 2].map(|()| crate::tests::support::sleeper());
+    let [server, player] = [processes[0].id(), processes[1].id()];
+    let mut watch = LaunchWatch::new(&fixture(), "none");
+    watch.windows.roles = HashMap::from([
+        (server, BRIDGE_ROLE_PLAY_SERVER),
+        (player, BRIDGE_ROLE_PLAY_CLIENT),
+    ]);
+    let mut stands = |clients: &[Value]| {
+        let looks = 0..LOOKS_AT_STANDSTILL + 5;
+        looks
+            .into_iter()
+            .find_map(|_| watch.standing_still(clients))
+    };
+    let connected = |pid: u32, role: &str| json!({ "pid": pid, "role": role });
+    let serves = connected(server, BRIDGE_ROLE_PLAY_SERVER);
+    let plays = connected(player, BRIDGE_ROLE_PLAY_CLIENT);
+    assert_eq!(stands(&[]), Some((server, BRIDGE_ROLE_PLAY_SERVER)));
+    assert_eq!(
+        stands(std::slice::from_ref(&serves)),
+        Some((player, BRIDGE_ROLE_PLAY_CLIENT))
+    );
+    assert_eq!(stands(&[serves, plays]), None);
+    for process in &mut processes {
+        process.kill().unwrap();
+        process.wait().unwrap();
+    }
+}
+
+#[test]
+fn an_answer_to_a_question_of_studio_needs_no_turn_and_work_in_a_panel_does() {
+    use super::plugins::is_an_answer;
+    for answers in [json!({}), json!({ "name": "Save" }), json!({ "all": true })] {
+        assert!(is_an_answer(&answers), "{answers}");
+    }
+    for works in [
+        json!({ "name": "Shop", "look": true }),
+        json!({ "name": "Shop", "close": true }),
+        json!({ "name": "Shop", "actions": [{ "click": "Buy" }] }),
+        json!({ "name": "Open", "files": ["a.rbxm"] }),
+        json!({ "name": "Shop", "player": "Ann" }),
+        json!({ "look": "no switch" }),
+    ] {
+        assert!(!is_an_answer(&works), "{works}");
+    }
+}
