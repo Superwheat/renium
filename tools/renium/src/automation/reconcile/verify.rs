@@ -1084,7 +1084,11 @@ fn settings_delta_verification(
             crate::settings::bytecode::defer_drop_settings_document(desired);
         }
         if let Some(camera) = viewport {
-            crate::settings::equivalence::keep_reference_viewport_camera(&camera, &mut observed);
+            crate::settings::equivalence::keep_reference_viewport_camera(
+                &camera,
+                &mut observed,
+                true,
+            );
         }
         keep_reference_externally_managed_properties(&externally_managed, &mut observed);
         let previous = match entries.1 {

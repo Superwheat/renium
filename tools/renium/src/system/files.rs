@@ -67,6 +67,8 @@ fn a_file_is_known_by_its_name_on_disk_also_below_a_linked_folder() {
             .map(|name| is_spelled_otherwise(&root, &root.join(folder).join(name)));
         assert_eq!(told, [false, true, false], "{folder}");
     }
+    #[cfg(windows)]
+    assert!(entry_on_disk(&packages.join("Gate.luau")).is_err());
 }
 
 /// The end of an older update runs from a copy that is thrown away.
@@ -1848,6 +1850,19 @@ pub(crate) fn resolve_link_project_root(raw: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod reach_tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn two_files_change_places_or_both_stay() {
+        let folder = crate::tests::support::temp_dir("exchanged");
+        let [one, other] = ["one", "other"].map(|name| folder.join(name));
+        fs::write(&one, "1").unwrap();
+        assert!(exchange(&one, &other).is_err());
+        fs::write(&other, "2").unwrap();
+        exchange(&one, &other).unwrap();
+        let held = [one, other].map(|path| fs::read_to_string(path).unwrap());
+        assert_eq!(held, ["2", "1"]);
+    }
 
     #[test]
     fn only_a_module_named_as_a_file_of_another_kind_gets_a_number() {

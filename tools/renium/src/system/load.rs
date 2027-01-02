@@ -261,6 +261,8 @@ mod tests {
         assert!(!after.name.is_empty() && after.name == before.name);
         assert!((0.01..60.0).contains(&(after.seconds - before.seconds)));
         assert!(all.is_none_or(|all| busy(None).unwrap() > all));
+        assert!(!programs().contains_key(&0));
+        assert_eq!(all.is_none(), cfg!(target_os = "macos"));
         if let Some(all) = busy(None) {
             let one = busy(Some(&[0])).unwrap();
             assert!(0.0 < one && one <= all, "{one} of {all}");

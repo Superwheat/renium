@@ -53,14 +53,32 @@ pub(crate) fn holders(path: &Path) -> Vec<String> {
 mod tests {
     use super::*;
 
-    /// Only a real Windows tells it, so the test asks for no more than that
-    /// this process is left out and nothing fails.
+    /// Only a real Windows tells it, and to no more than 64 sessions at once.
     #[test]
-    fn this_process_does_not_name_itself() {
-        let path = crate::tests::support::temp_dir("holders").join("held.txt");
+    fn each_other_program_that_has_a_file_open_is_named() {
+        let folder = crate::tests::support::temp_dir("holders");
+        let path = folder.join("held.txt");
         std::fs::write(&path, "held").unwrap();
         let _held = std::fs::File::open(&path).unwrap();
-        let own = format!("(process {})", std::process::id());
-        assert!(!holders(&path).iter().any(|name| name.ends_with(&own)));
+        assert!(holders(&path).is_empty());
+        assert!(holders(&folder).is_empty());
+        if crate::tests::support::is_wine() {
+            return;
+        }
+        let mut other = crate::system::tools::hidden_command("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdin(std::fs::File::open(&path).unwrap())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let asked = std::time::Instant::now();
+        let named = Vec::from_iter((0..70).map(|_| holders(&path)));
+        println!("{:?} {:?}", asked.elapsed(), named[0]);
+        other.kill().unwrap();
+        other.wait().unwrap();
+        let end = format!(" (process {})", other.id());
+        for named in named {
+            assert!(named.len() == 1 && named[0].ends_with(&end), "{named:?}");
+        }
     }
 }

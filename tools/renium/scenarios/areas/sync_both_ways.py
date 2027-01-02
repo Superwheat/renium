@@ -26,7 +26,7 @@ local containers, services = { __CONTAINERS__ }, { __SERVICES__ }
 local reflection = game:GetService("ReflectionService")
 local unheld = { UniqueId = 1, HistoryId = 1, Parent = 1, ClassName = 1, DataCost = 1, RobloxLocked = 1, Name = 1,
 	AssemblyLinearVelocity = 1, AssemblyAngularVelocity = 1, AssemblyCenterOfMass = 1, AssemblyMass = 1, ResizeIncrement = 1,
-	TimeLength = 1, IsLoaded = 1, PlaybackLoudness = 1, TimePosition = 1, Capabilities = 1, TextBounds = 1, DistributedGameTime = 1 }
+	TimeLength = 1, IsLoaded = 1, PlaybackLoudness = 1, TimePosition = 1, Capabilities = 1, TextBounds = 1, DistributedGameTime = 1, NearPlaneZ = 1 }
 local function round(x: number): string
 	return if math.abs(x) < 1e6 then tostring(math.round(x * 1000) / 1000 + 0) else string.format("%.6g", x)
 end

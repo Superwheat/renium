@@ -32,7 +32,6 @@ struct State {
     std::mutex mutex;
     std::atomic<unsigned> mode{renium_fps::kActionDefault};
     std::atomic<std::uint64_t> deadline{0};
-    std::atomic<std::uint32_t> most{0};
     renium_fps::Pace pace;
     std::atomic<ShouldSkipRenderFn> original_should_skip{nullptr};
     std::atomic<std::uint32_t> frame_counter_offset{0};
@@ -156,9 +155,10 @@ bool __fastcall HookedShouldSkipRender(void* self, void* a2, void* a3, void* a4)
         state.mode.load(std::memory_order_acquire),
         state.deadline.load(std::memory_order_acquire),
         GetTickCount64());
-    if (const auto most = state.most.load(std::memory_order_acquire); unlocked && most > 0) {
-        const auto waits = state.pace.Waits(self, renium_fps::Pace::Clock::now(), most);
-        if (waits.count() > 0) WaitFor(waits);
+    if (!unlocked) {
+        state.pace.Hold(0, nullptr);
+    } else if (const auto waits = state.pace.Waits(self, renium_fps::Pace::Clock::now()); waits.count() > 0) {
+        WaitFor(waits);
     }
     if (self != nullptr) {
         const auto throttle_offset = state.throttle_count_offset.load(std::memory_order_acquire);
@@ -250,7 +250,8 @@ struct Parameters {
     std::uint32_t most;
     std::uint32_t hook_installed;
     std::int32_t last_throttle_count;
-    std::uint32_t reserved_focus_throttled;
+    /// Where in Studio's program its own limit of frames a second is, or 0.
+    std::uint32_t limit_rva;
     std::uint64_t render_checks;
     std::uint64_t unthrottled_frames;
     char error[256];
@@ -287,11 +288,13 @@ extern "C" __declspec(dllexport) DWORD WINAPI ReniumFpsStep(void* input) {
         if (params->action == renium_fps::kActionUnlock) {
             InstallRenderHook(state, layout);
             state.deadline.store(now + renium_fps::kLeaseMs, std::memory_order_release);
-            state.most.store(params->most, std::memory_order_release);
             state.mode.store(renium_fps::kActionUnlock, std::memory_order_release);
+            auto* const program = reinterpret_cast<char*>(GetModuleHandleW(nullptr));
+            state.pace.Hold(params->most, params->limit_rva ? reinterpret_cast<volatile std::int32_t*>(program + params->limit_rva) : nullptr);
         } else if (params->action == renium_fps::kActionDefault) {
             state.mode.store(renium_fps::kActionDefault, std::memory_order_release);
             state.deadline.store(0, std::memory_order_release);
+            state.pace.Hold(0, nullptr);
             RestoreRenderHook(state);
         }
 
@@ -300,10 +303,9 @@ extern "C" __declspec(dllexport) DWORD WINAPI ReniumFpsStep(void* input) {
             state.deadline.load(std::memory_order_acquire),
             GetTickCount64());
         params->unlocked = is_unlocked ? 1 : 0;
-        params->most = is_unlocked ? state.most.load(std::memory_order_acquire) : 0;
+        params->most = is_unlocked ? state.pace.most() : 0;
         params->hook_installed = state.hook_installed ? 1 : 0;
         params->last_throttle_count = ReadActiveThrottleCount(state);
-        params->reserved_focus_throttled = 0;
         params->render_checks = state.render_checks.load(std::memory_order_relaxed);
         params->unthrottled_frames = state.unthrottled_frames.load(std::memory_order_relaxed);
         params->status = 1;

@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <utility>
+#include "renium_limit.h"
 
 // The memory a recording shares with Studio: this header, then the pictures in
 // NV12, or with all their colors, each at a place of its own. src/studio/film.rs
@@ -63,7 +65,7 @@ public:
     // For `a_second` ticks and a film of `fps`. `limit` is where Studio keeps its
     // own, where that was found.
     FilmPace(double a_second, double fps, volatile std::int32_t* limit)
-        : second_(a_second), fps_(fps), interval_(static_cast<std::int64_t>(a_second / fps)), limit_(limit && *limit >= 0 && *limit <= 1000 ? limit : nullptr) {}
+        : second_(a_second), fps_(fps), interval_(static_cast<std::int64_t>(a_second / fps)), limit_(StudioLimit::Checked(limit)) {}
     FilmPace(const FilmPace&) = delete;
     ~FilmPace() { End(); }
 
@@ -106,8 +108,7 @@ public:
 
 private:
     void GiveBack() {
-        if (limit_ && *limit_ == set_) *limit_ = before_;
-        set_ = -1;
+        if (std::exchange(sets_, false)) StudioLimit::Want(limit_, StudioLimit::kFilm, 0);
     }
     static constexpr int kFirst = 10;
     // Reached once more than every fifth picture is off the beat for a while.
@@ -137,14 +138,14 @@ private:
         apart_ = static_cast<std::int64_t>(second_ / (fps_ * times));
         seen_ = 0;
         if (!limit_) return;
-        if (set_ < 0) before_ = *limit_;
-        *limit_ = set_ = static_cast<std::int32_t>(std::lround(fps_ * times));
+        sets_ = true;
+        StudioLimit::Want(limit_, StudioLimit::kFilm, static_cast<std::int32_t>(std::lround(fps_ * times)));
     }
 
     double second_, fps_, times_ = 0;
     std::int64_t interval_, take_ = 0;
     volatile std::int32_t* limit_;
-    std::int32_t before_ = 0, set_ = -1;
+    bool sets_ = false;
     std::array<std::int64_t, kFirst> ready_{};
     int seen_ = 0, lost_ = 0;
     std::int64_t apart_ = 0, next_ = 0;

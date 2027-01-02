@@ -392,29 +392,18 @@ fn a_daemon_that_cannot_start_says_why() {
     assert!(project.status.success(), "{project:?}");
     let home = scratch.0.join("home");
     fs::write(&home, "a file, so no folder can be made in it").unwrap();
-    let start = || {
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = free.local_addr().unwrap().port();
-        drop(free);
-        let began = std::time::Instant::now();
-        let status = scratch
-            .command(&["status"])
-            .env("HOME", &home)
-            .env("LOCALAPPDATA", &home)
-            .env("RENIUM_DAEMON_CONTROL_PORT", port.to_string())
-            .output()
-            .unwrap();
-        let took = began.elapsed().as_secs();
-        assert!(took < 10, "waited {took} s for a daemon that had ended");
-        String::from_utf8_lossy(&status.stderr).into_owned()
-    };
-    let mut error = start();
-    // Another process may have taken the port in between.
-    for _ in 0..4 {
-        if error.contains("is held by another program") {
-            error = start();
-        }
-    }
+    let began = std::time::Instant::now();
+    // One with a name takes the ports that nobody holds.
+    let status = scratch
+        .command(&["status"])
+        .env("HOME", &home)
+        .env("LOCALAPPDATA", &home)
+        .env("RENIUM_DAEMON_NAME", "no-start")
+        .output()
+        .unwrap();
+    let took = began.elapsed().as_secs();
+    assert!(took < 10, "waited {took} s for a daemon that had ended");
+    let error = String::from_utf8_lossy(&status.stderr);
     let folder = serde_json::to_string(&home).unwrap();
     let why = format!("Could not create {}", folder.trim_matches('"'));
     let said = error.split_once("The Renium daemon did not start: ");

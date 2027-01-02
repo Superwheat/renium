@@ -1,4 +1,5 @@
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod arm64_flow;
 mod drawn;
 mod functions;
@@ -301,6 +302,13 @@ pub(crate) fn target_name(pid: u32, place_name: &str) -> Result<String> {
         return Ok(place_name.to_owned());
     }
     crate::studio::input::studio_window_title(pid).or_else(|_| macos::window_title(pid))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn a_studio_is_asked_about_the_place_by_its_own_name() {
+    let asked = target_name(std::process::id(), "Shop");
+    assert_eq!(asked.unwrap(), "Shop");
 }
 
 #[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]

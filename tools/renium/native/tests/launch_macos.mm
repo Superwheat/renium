@@ -103,9 +103,14 @@ static void thePointerIsOfWhoIsInFront()
     leave();
 }
 
+// Runs all that the main queue has to do until now, however busy the Mac is.
 static void runMainQueue()
 {
-    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+    __block bool ran = false;
+    dispatch_async(dispatch_get_main_queue(), ^{ ran = true; });
+    for (int turn = 0; turn < 3 && !ran; ++turn)
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 10, true);
+    check(ran, "the main queue does nothing for 30 seconds");
 }
 
 static void aTestHasItOnlyOfSomebodyWhoClicked()
@@ -135,9 +140,12 @@ static void aTestHasItOnlyOfSomebodyWhoClicked()
     check(isFree(), "the next test has the pointer by the click into the one before");
     close(ends[0]);
     close(next[0]);
-    for (int turn = 0; turn < 100 && tests; ++turn)
+    // Other threads notice that the connections closed.
+    for (int turn = 0; turn < 2000 && !isHeld(); ++turn)
+    {
+        usleep(5000);
         runMainQueue();
-    runMainQueue();
+    }
     check(isHeld(), "a game of the user does not get the pointer after a test");
     unlock();
     leave();

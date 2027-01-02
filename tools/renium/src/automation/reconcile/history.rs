@@ -360,7 +360,7 @@ impl SyncHistory {
             self.record.committed_at.is_none(),
             "Cannot discard committed sync history"
         );
-        fs::remove_dir_all(&self.directory).with_context(|| {
+        retry_denied(|| fs::remove_dir_all(&self.directory)).with_context(|| {
             format!(
                 "Could not remove uncommitted history {}",
                 self.directory.display()
@@ -505,11 +505,9 @@ impl SyncHistory {
             ..
         } = &mut self.record;
         let mut end = (kept.values().map(|(at, len)| at + len).max()).unwrap_or(0);
-        let mut pack = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.directory.join(PIECES))?;
+        let mut opening = OpenOptions::new();
+        opening.create(true).truncate(false).write(true);
+        let mut pack = reach(self.directory.join(PIECES), |at| opening.open(at))?;
         pack.seek(SeekFrom::Start(end))?;
         let mut pack = io::BufWriter::new(pack);
         for (path, sides) in files {

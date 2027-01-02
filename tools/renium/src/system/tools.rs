@@ -469,22 +469,48 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn a_script_in_the_project_is_no_tool() {
-        let folder = crate::tests::support::temp_dir("tool-in-project");
-        fs::write(
-            folder.join("renium-no-tool.cmd"),
-            "@echo off\r\necho ran %1",
-        )
-        .unwrap();
-        let run = |tool: &str| run_external_tool_output(tool, &["a b".to_string()], &folder);
-        assert_eq!(
-            run("renium-no-tool").unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
-        let (_, output) = run(folder.join("renium-no-tool.cmd").to_str().unwrap()).unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout).trim(),
-            "ran \"a b\""
-        );
+    fn a_script_is_a_tool_where_its_folder_is_named_or_on_the_path() {
+        const FOLDER: &str = "RENIUM_TEST_TOOLS";
+        let Some(root) = std::env::var_os(FOLDER).map(PathBuf::from) else {
+            let root = crate::tests::support::temp_dir("tools");
+            for script in ["on-path/known.bat", "project/own.cmd", "project/in/its.bat"] {
+                let script = root.join(script);
+                fs::create_dir_all(script.parent().unwrap()).unwrap();
+                fs::write(script, "@echo off\r\necho ran %1").unwrap();
+            }
+            let name = "a_script_is_a_tool_where_its_folder_is_named_or_on_the_path";
+            let mut path = vec![root.join("on-path"), ".".into()];
+            path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+            let ran = hidden_command(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("system::tools::tests::{name}")])
+                .env(FOLDER, &root)
+                .env("PATH", std::env::join_paths(path).unwrap())
+                .current_dir(root.join("project"))
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&ran.stdout) + String::from_utf8_lossy(&ran.stderr);
+            assert!(said.contains(" 1 passed;"), "{said}");
+            return;
+        };
+        let run = |tool: &str, cwd: &str| {
+            let ran = run_external_tool_output(tool, &["a b".to_string()], &root.join(cwd));
+            let said = |output: Output| String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            ran.map(|(tool, output)| (tool, said(output))).ok()
+        };
+        let ran = |tool: &str| Some((tool.to_string(), "ran \"a b\"".to_string()));
+        assert_eq!(run("known", "project"), ran("known.bat"));
+        assert_eq!(run("own", "project"), None);
+        assert_eq!(run("its.bat", "project/in"), None);
+        assert_eq!(run("project/own.cmd", ""), ran("project/own.cmd"));
+        assert_eq!(run("in\\its.bat", "project"), ran("in\\its.bat"));
+        let own = root.join("project/own.cmd").display().to_string();
+        assert_eq!(run(&own, "on-path"), ran(&own));
+        assert_eq!(run("hostname", "project").unwrap().0, "hostname");
+
+        let tried = ["git", "git.exe", "git.cmd", "git.bat"];
+        assert_eq!(external_tool_candidates("git"), tried);
+        for given in ["git.exe", "in/git", "in\\git"] {
+            assert_eq!(external_tool_candidates(given), [given]);
+        }
     }
 }

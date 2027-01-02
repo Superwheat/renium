@@ -40,6 +40,8 @@ bool __fastcall FakeShouldSkipRender(void* raw_self, void*, void* a3, void* a4) 
 
 void DummyFn() {}
 
+volatile std::int32_t g_limit = 0;
+
 void* g_fake_vtable[4] = {
     nullptr,
     reinterpret_cast<void*>(&FakeShouldSkipRender),
@@ -255,10 +257,11 @@ int main() {
         using Clock = renium_fps::Pace::Clock;
         using std::chrono::milliseconds;
         renium_fps::Pace pace;
+        pace.Hold(50, nullptr);
         const Clock::time_point start{milliseconds(1000)};
         int one = 0, two = 0;
         const auto waits = [&](const int& view, int at) {
-            return std::chrono::duration_cast<milliseconds>(pace.Waits(&view, start + milliseconds(at), 50)).count();
+            return std::chrono::duration_cast<milliseconds>(pace.Waits(&view, start + milliseconds(at))).count();
         };
         CHECK(waits(one, 0) == 0);
         CHECK(waits(one, 5) == 15);
@@ -286,8 +289,23 @@ int main() {
         auto uncapped = MakeParams(renium_fps::kActionUnlock);
         CHECK(ReniumFpsStep(&uncapped) == 0 && uncapped.most == 0);
         CHECK(draws() < 100);
-        auto restore = MakeParams(renium_fps::kActionDefault);
-        CHECK(ReniumFpsStep(&restore) == 0 && restore.hook_installed == 0);
+
+        // Studio's own limit takes over and is given back with `default`, and
+        // once nobody renews the unlock.
+        for (const bool dies : {false, true}) {
+            capped.limit_rva = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(&g_limit) - reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)));
+            CHECK(ReniumFpsStep(&capped) == 0 && capped.status == 1 && capped.most == 100);
+            draws();
+            CHECK(g_limit == 100);
+            auto restore = MakeParams(renium_fps::kActionDefault);
+            if (dies) {
+                GetState().deadline.store(0, std::memory_order_release);
+                fn(&rss, nullptr, nullptr, nullptr);
+                CHECK(g_limit == 0);
+            }
+            CHECK(ReniumFpsStep(&restore) == 0 && restore.hook_installed == 0);
+            CHECK(g_limit == 0);
+        }
     }
 
     return 0;

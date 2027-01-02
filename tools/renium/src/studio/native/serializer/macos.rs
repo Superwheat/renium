@@ -1816,6 +1816,20 @@ mod patch_tests {
             let told = told.downcast_ref::<Unjudged>();
             assert!(matches!(told, Some(Unjudged::Unsupported(_))), "{told:?}");
         }
+
+        // It may write into one folder alone, so its helper listens there.
+        // The path of a socket has to be short.
+        let folder = PathBuf::from(format!("/tmp/renium-own-{pid}"));
+        fs::create_dir_all(&folder).unwrap();
+        let socket = folder.join(format!("renium-studio-{pid}.sock"));
+        let _listens = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        assert!(connect_helper(pid).is_err());
+        let session = serde_json::json!({
+            "port": 1, "token": "t", "pid": pid, "native_dir": folder
+        });
+        fs::write(sessions.join("own.json"), session.to_string()).unwrap();
+        connect_helper(pid).unwrap();
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

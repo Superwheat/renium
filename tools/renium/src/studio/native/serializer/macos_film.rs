@@ -42,7 +42,7 @@ impl FilmHook {
 }
 
 /// Where Studio keeps how many pictures it draws a second at most.
-fn tell_limit(pid: u32) -> Result<()> {
+pub(super) fn tell_limit(pid: u32) -> Result<()> {
     let build = lookup::Build::of(&process_executable_path(pid)?)?;
     let numbers = [0, build.frame_limit()? - build.image.base];
     ask_helper(pid, FILM_REQUEST, LIMIT, numbers, &build.image.uuid, &[]).map(drop)
@@ -63,10 +63,5 @@ pub(super) fn probe(pid: u32) -> Result<serde_json::Value> {
 #[cfg(test)]
 #[test]
 fn a_window_keeps_its_picture_while_others_are_drawn_and_taken() {
-    assert!(
-        crate::tests::support::native_test("renium-film-test")
-            .status()
-            .expect("run macOS picture regression")
-            .success()
-    );
+    crate::tests::support::native_test_passes("renium-film-test");
 }

@@ -2531,7 +2531,7 @@ impl Stores<'_> {
         let (mut lost, mut above) = (Vec::new(), BTreeMap::new());
         for file in files {
             let row = last.at(&file.at).filter(|row| last.is_script(*row));
-            lost.extend(row.map(|row| (row, last.id(row).to_string())));
+            lost.extend(row.map(|row| (row, last.id(row).to_string(), &file.at)));
             for end in 2..file.at.len() {
                 let place = &file.at[..end];
                 let row = last.at(place).filter(|row| {
@@ -2540,9 +2540,17 @@ impl Stores<'_> {
                 above.extend(row.map(|row| (row, (last.id(row).to_string(), place))));
             }
         }
-        let ids = lost.iter().map(|(_, id)| id.clone()).collect();
+        // The file of an instance that came to its place since is that one's.
+        self.store(service)?;
+        let held = self.read.get_mut(service).expect("the store is read above");
+        let last = &self.last[service];
+        lost.retain(|(.., place)| {
+            let there = held.at(place);
+            there.is_none_or(|row| last.rows.contains_key(held.id(row)))
+        });
+        let ids = lost.iter().map(|(_, id, _)| id.clone()).collect();
         let now = self.now_at(service, ids)?;
-        lost.retain(|(_, id)| !now.contains_key(id));
+        lost.retain(|(_, id, _)| !now.contains_key(id));
         if !above.is_empty() {
             let held = self.store(service)?;
             above.retain(|_, (_, place)| held.at(place).is_none());
@@ -2564,8 +2572,8 @@ impl Stores<'_> {
         let mut rows = (document.instances.iter().enumerate())
             .map(|(row, instance)| (instance.settings_id.clone(), row))
             .collect();
-        let rows_of_lost = lost.iter().map(|(row, _)| *row).collect::<HashSet<_>>();
-        for (row, _) in lost {
+        let rows_of_lost = lost.iter().map(|(row, ..)| *row).collect::<HashSet<_>>();
+        for (row, ..) in lost {
             super::kept_scripts::give_instance(document, &last, row, &mut rows);
         }
         for (row, (_, place)) in above {

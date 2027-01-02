@@ -518,22 +518,24 @@ mod platform {
         groups
     }
 
-    pub(super) fn groups() -> Vec<Group> {
+    /// What a function of Windows tells that writes up to a length, and without
+    /// room only how long it has to be.
+    fn told(ask: impl Fn(*mut u64, &mut u32) -> i32) -> Vec<u8> {
         let mut length = 0;
-        // SAFETY: without a buffer Windows only tells how long it has to be.
-        unsafe {
-            GetLogicalProcessorInformationEx(RelationCache, std::ptr::null_mut(), &mut length);
-        }
+        ask(std::ptr::null_mut(), &mut length);
         let mut told = vec![0u64; (length as usize).div_ceil(8)];
-        // SAFETY: the buffer has the length that Windows asked for.
-        let filled = unsafe {
-            GetLogicalProcessorInformationEx(RelationCache, told.as_mut_ptr().cast(), &mut length)
-        };
-        let bytes = told.iter().flat_map(|word| word.to_le_bytes());
-        match filled {
-            0 => Vec::new(),
-            _ => read(&Vec::from_iter(bytes.take(length as usize))),
+        if ask(told.as_mut_ptr(), &mut length) == 0 {
+            return Vec::new();
         }
+        let bytes = told.iter().flat_map(|word| word.to_le_bytes());
+        bytes.take(length as usize).collect()
+    }
+
+    pub(super) fn groups() -> Vec<Group> {
+        // SAFETY: `into` has room for `length` bytes.
+        read(&told(|into, length| unsafe {
+            GetLogicalProcessorInformationEx(RelationCache, into.cast(), length)
+        }))
     }
 
     /// The sleeping ones in what Windows tells: the length of each entry stands at
@@ -554,21 +556,15 @@ mod platform {
         processors
     }
 
+    fn processors() -> Vec<u8> {
+        // SAFETY: `into` has room for `length` bytes.
+        told(|into, length| unsafe {
+            GetSystemCpuSetInformation(into.cast(), *length, length, std::ptr::null_mut(), 0)
+        })
+    }
+
     pub(super) fn asleep() -> Vec<usize> {
-        let none = std::ptr::null_mut();
-        let mut length = 0;
-        // SAFETY: without a buffer Windows only tells how long it has to be.
-        unsafe { GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut length, none, 0) };
-        let mut told = vec![0u64; (length as usize).div_ceil(8)];
-        // SAFETY: the buffer has the length that Windows asked for.
-        let filled = unsafe {
-            GetSystemCpuSetInformation(told.as_mut_ptr().cast(), length, &mut length, none, 0)
-        };
-        let bytes = told.iter().flat_map(|word| word.to_le_bytes());
-        match filled {
-            0 => Vec::new(),
-            _ => sleeping(&Vec::from_iter(bytes.take(length as usize))),
-        }
+        sleeping(&processors())
     }
 
     fn open(pid: u32) -> Option<OwnedHandle> {
@@ -635,7 +631,16 @@ mod platform {
         };
         let [first, second] = [group(96 << 20, 0..16), group(32 << 20, 16..32)];
         assert_eq!(read(&told.concat()), [first, second]);
-        assert!(!allowed(std::process::id()).unwrap().is_empty());
+        let own = allowed(std::process::id()).unwrap();
+        let cached = groups().into_iter().flat_map(|group| group.processors);
+        let cached = Vec::from_iter(cached);
+        assert!(!own.is_empty() && own.iter().all(|one| cached.contains(one)));
+
+        let mut all = processors();
+        let length = all[0] as usize;
+        all.chunks_mut(length).for_each(|one| one[19] |= 1);
+        let asleep = sleeping(&all);
+        assert!(own.iter().all(|one| asleep.contains(one)));
     }
 
     #[test]
@@ -855,6 +860,8 @@ mod tests {
         let all = now();
         let held = hold(pid).unwrap();
         println!("{:?}", held.said());
+        #[cfg(windows)]
+        assert_eq!(before(pid).as_ref(), Some(&all));
         if let Some(on) = held.processors() {
             assert!((ENOUGH..all.len()).contains(&on.len()));
             assert_eq!(now(), on);

@@ -618,26 +618,27 @@ fn desktop() -> windows::core::Result<IDispatch> {
         VARIANT::from(0),
     ];
     let desktop = member(&windows, w!("FindWindowSW"), DISPATCH_METHOD, &mut given)?;
-    if !has_own_rights(window as isize as HWND) {
+    let mut owner = 0;
+    // SAFETY: the number is written where it points to.
+    unsafe { GetWindowThreadProcessId(window as isize as HWND, &mut owner) };
+    if !has_own_rights(owner) {
         return Err(windows::Win32::Foundation::E_ACCESSDENIED.into());
     }
     IDispatch::try_from(&desktop)
 }
 
-/// Whether the owner of `window` may do just what this process may, so that a
-/// start through it gives nobody more rights and takes none.
-fn has_own_rights(window: HWND) -> bool {
-    let mut pid = 0;
+/// Whether process `pid` may do just what this one may, so that a start
+/// through it gives nobody more rights and takes none.
+fn has_own_rights(pid: u32) -> bool {
     // SAFETY: a handle that is not null is new and belongs to the caller.
     unsafe {
-        GetWindowThreadProcessId(window, &mut pid);
         let owner = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if owner.is_null() {
             return false;
         }
         let owner = OwnedHandle::from_raw_handle(owner);
-        let own = rights(GetCurrentProcess());
-        own.is_some() && rights(owner.as_raw_handle()) == own
+        let own = rights_of(GetCurrentProcess());
+        own.is_some() && rights_of(owner.as_raw_handle()) == own
     }
 }
 
@@ -650,7 +651,7 @@ struct Rights {
 }
 
 /// `None` for a process that is shut into fewer rights than its groups have.
-fn rights(process: HANDLE) -> Option<Rights> {
+fn rights_of(process: HANDLE) -> Option<Rights> {
     // SAFETY: Windows writes no more than the size given, and each list it
     // tells is as long as it says and lies in the memory read.
     unsafe {
@@ -692,12 +693,21 @@ fn rights(process: HANDLE) -> Option<Rights> {
 #[cfg(test)]
 pub(super) mod tests {
     use std::fs;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
 
-    use windows_sys::Win32::System::Console::GetConsoleCP;
+    use windows_sys::Win32::Security::{
+        CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+        TokenElevation,
+    };
+    use windows_sys::Win32::System::Console::{GetConsoleCP, GetStdHandle};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject,
     };
-    use windows_sys::Win32::System::Threading::GetStartupInfoW;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_SUSPENDED, CreateProcessAsUserW, GetStartupInfoW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetShellWindow;
 
     use super::*;
     use crate::tests::support::{TEST_FOLDER_ENV, said_alone, tcp_pair, temp_dir};
@@ -707,6 +717,7 @@ pub(super) mod tests {
     /// What a program finds out about its own start.
     #[derive(Serialize, Deserialize)]
     struct Told {
+        pid: u32,
         arguments: Vec<OsString>,
         folder: PathBuf,
         parent: u32,
@@ -736,6 +747,7 @@ pub(super) mod tests {
             GetStartupInfoW(&mut startup);
             let desktop = PCWSTR(startup.lpDesktop);
             Told {
+                pid: std::process::id(),
                 arguments: arguments(),
                 folder: std::env::current_dir().unwrap(),
                 parent: own.unwrap().parent,
@@ -761,15 +773,16 @@ pub(super) mod tests {
     }
 
     fn told_by(started: io::Result<Started>) -> Told {
-        started.unwrap();
+        let started = started.unwrap();
         let file = place().join("told");
         let since = Instant::now();
         while !file.exists() {
             assert!(since.elapsed() < Duration::from_secs(20), "it never told");
             thread::sleep(Duration::from_millis(5));
         }
-        let told = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let told: Told = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         fs::remove_file(file).unwrap();
+        assert_eq!(told.pid, started.pid);
         told
     }
 
@@ -783,7 +796,7 @@ pub(super) mod tests {
 
     #[test]
     fn helper() {
-        super::asked();
+        assert_ne!(asked(), Asked::ToGoOn);
     }
 
     #[test]
@@ -837,8 +850,7 @@ pub(super) mod tests {
         if said_alone(&test, &temp_dir("apart"), &[]).is_some() {
             return;
         }
-        let own = std::env::current_exe().unwrap();
-        let start = teller_of(&own);
+        let [start, other] = own_and_other().map(|program| teller_of(&program));
         let this = std::process::id();
         // SAFETY: no other thread of this process reads its environment now.
         let in_chat = |is_in: bool| unsafe {
@@ -853,6 +865,7 @@ pub(super) mod tests {
         in_chat(false);
         // SAFETY: the handle always stands for this process.
         let is_held = is_in_job(unsafe { GetCurrentProcess() });
+        assert!(!is_held || !crate::tests::support::is_wine());
         if !is_held {
             assert!(!ends_with_chat());
             assert_eq!(told_by(start.run()).parent, this);
@@ -864,11 +877,13 @@ pub(super) mod tests {
         enter_job(0);
         assert!(ends_with_chat());
         assert!(told_by(start.here()).is_in_job);
-        if has_explorer() {
-            assert_ne!(told_by(start.run()).parent, this);
+        if let Some(explorer) = explorer_here() {
+            assert_eq!(told_by(start.run()).parent, explorer);
+            let by = told_by(other.run()).parent;
+            assert!(by != explorer && by != this);
             enter_job(JOB_OBJECT_LIMIT_BREAKAWAY_OK);
             assert!(!ends_with_chat());
-            assert_ne!(told_by(start.run()).parent, this);
+            assert_eq!(told_by(start.run()).parent, explorer);
         }
     }
 
@@ -908,22 +923,24 @@ pub(super) mod tests {
 
     #[test]
     fn a_start_that_takes_windows_long_is_waited_for() {
-        let (line, mut other) = tcp_pair();
+        let (line, other) = tcp_pair();
         line.set_read_timeout(Some(Duration::from_millis(1)))
             .unwrap();
         let pid = std::process::id();
-        let helper = thread::spawn(move || {
-            let mut request = String::new();
-            BufReader::new(&other).read_line(&mut request).unwrap();
-            thread::sleep(Duration::from_millis(100));
-            writeln!(other, r#"{{"Ok":[{pid},1]}}"#).unwrap();
-            request
-        });
-        let started = teller_of(Path::new("none.exe"))
-            .over(&line, "word")
-            .unwrap();
-        assert_eq!(started.pid, pid);
-        assert!(helper.join().unwrap().starts_with("word{"));
+        // Windows opens no process for the second number.
+        for (pid, runs) in [(pid, true), (0, false)] {
+            let mut other = other.try_clone().unwrap();
+            let helper = thread::spawn(move || {
+                let mut request = String::new();
+                BufReader::new(&other).read_line(&mut request).unwrap();
+                thread::sleep(Duration::from_millis(100));
+                writeln!(other, r#"{{"Ok":[{pid},1]}}"#).unwrap();
+                request
+            });
+            let started = teller_of(Path::new("none.exe")).over(&line, "word");
+            assert_eq!(started.ok().map(|new| new.pid), runs.then_some(pid));
+            assert!(helper.join().unwrap().starts_with("word{"));
+        }
     }
 
     #[test]
@@ -938,9 +955,277 @@ pub(super) mod tests {
         assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
     }
 
-    /// Whether Windows names a desktop, whose Explorer then has to start programs.
-    /// That of Wine fails when it is asked to.
+    #[test]
+    fn a_second_renium_goes_on_itself_or_starts_a_program_and_ends() {
+        let test = format!("{ALL}a_second_renium_goes_on_itself_or_starts_a_program_and_ends");
+        if said_alone(&test, &temp_dir("second-ends"), &[]).is_some() {
+            return;
+        }
+        let own = std::env::current_exe().unwrap();
+        let start = teller_of(&own);
+        let its_own = &start.command_line[start.arguments..];
+        let second = |line: &[u16]| {
+            let mut second = crate::system::tools::hidden_command(&own);
+            let second = second.raw_arg(OsString::from_wide(line));
+            second.stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+        };
+        for (arguments, goes_on) in [(its_own, true), (&[], false)] {
+            let (helper, line) = Helper::new(arguments).unwrap();
+            let mut second = second(&line).unwrap();
+            let told = told_by(helper.run(&start).unwrap());
+            assert_eq!(told.pid == second.id(), goes_on);
+            assert_eq!(told.arguments.len(), 4);
+            assert!(second.wait().unwrap().success(), "{goes_on}");
+        }
+        let (gone, line) = Helper::new(its_own).unwrap();
+        drop(gone);
+        // The teller fails where it has nothing to go on with.
+        assert!(!second(&line).unwrap().wait().unwrap().success());
+    }
+
+    #[test]
+    fn a_renium_that_goes_on_takes_the_folder_and_the_environment() {
+        if std::env::var_os(TEST_FOLDER_ENV).is_none() {
+            let test = format!("{ALL}a_renium_that_goes_on_takes_the_folder_and_the_environment");
+            let place = temp_dir("goes-on");
+            let mut alone = Command::new(std::env::current_exe().unwrap());
+            alone
+                .args(["--exact", &test])
+                .env(TEST_FOLDER_ENV, &place)
+                .creation_flags(CREATE_NO_WINDOW);
+            assert!(alone.status().unwrap().success() && place.join("done").exists());
+            return;
+        }
+        let (place, folder) = (place(), place().join("its folder"));
+        fs::create_dir(&folder).unwrap();
+        // SAFETY: the calls take nothing.
+        let has_console = || unsafe { GetConsoleCP() != 0 };
+        assert!(has_console());
+        let mut start = teller_of(Path::new("none.exe")).within(Some(&folder));
+        let given = [("=C:", "C:\\"), ("RENIUM_TEST_TAKEN", "yes")];
+        start.environment = build_unicode_environment(given, &[]);
+        start.take_on().unwrap();
+        assert!(!has_console());
+        for output in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: the call only reads.
+            assert!(unsafe { GetStdHandle(output) }.is_null());
+        }
+        assert_eq!(std::env::current_dir().unwrap(), folder);
+        assert_eq!(std::env::var("RENIUM_TEST_TAKEN").unwrap(), "yes");
+        assert!(std::env::var_os(TEST_FOLDER_ENV).is_none());
+        start.folder = Some(wide(&place.join("none")));
+        assert!(start.take_on().is_err());
+        fs::write(place.join("done"), "").unwrap();
+    }
+
+    #[test]
+    fn a_second_renium_is_asked_for_ahead_only_below_a_chat() {
+        let test = format!("{ALL}a_second_renium_is_asked_for_ahead_only_below_a_chat");
+        if said_alone(&test, &temp_dir("ahead"), &[("RENIUM_VIA_MCP", "1")]).is_some() {
+            return;
+        }
+        // SAFETY: no other thread of this process changes its environment.
+        let set = |name, value: Option<&str>| unsafe {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        };
+        let now = || match *EXPECTED.lock_recover() {
+            Expected::Nothing => "nothing",
+            Expected::Later => "later",
+            Expected::Now(_) => "now",
+        };
+        set("RENIUM_DAEMON_FILE", None);
+        for (daemon, expected) in [(None, "now"), (Some("none-of-this-name"), "later")] {
+            set("RENIUM_DAEMON_NAME", daemon);
+            let ahead = expect();
+            assert_eq!(now(), expected);
+            assert!(EXPLORER.lock_recover().take().is_some());
+            drop(ahead);
+            assert_eq!(now(), "nothing");
+        }
+        set("RENIUM_VIA_MCP", None);
+        if !ends_with_chat() {
+            let _ahead = expect();
+            assert_eq!(now(), "nothing");
+            turn_to_explorer();
+            assert!(EXPLORER.lock_recover().is_none());
+        }
+    }
+
+    #[test]
+    fn only_who_says_its_word_is_taken_for_the_second_renium() {
+        let helper = Helper::new(&[]).unwrap().0;
+        let silent = Helper::new(&[]).unwrap().0;
+        let is_known = |helper: &Helper, word: String| {
+            let (line, mut other) = tcp_pair();
+            line.set_nonblocking(true).unwrap();
+            let says = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                other.write_all(word.as_bytes()).unwrap();
+                other
+            });
+            let is_known = helper.is_known(&line);
+            drop(says.join().unwrap());
+            is_known
+        };
+        assert!(is_known(&helper, helper.its_word.clone()));
+        assert!(!is_known(&helper, helper.own_word.clone()));
+        let silent = thread::spawn(move || is_known(&silent, String::new()));
+        let door = helper.door.local_addr().unwrap();
+        let word = vec![b'x'; helper.its_word.len()];
+        let stranger = thread::spawn(move || {
+            let mut line = TcpStream::connect(door).unwrap();
+            line.write_all(&word).unwrap();
+            let mut told = Vec::new();
+            let _ = line.read_to_end(&mut told);
+            told
+        });
+        assert!(helper.run(&teller_of(Path::new("none.exe"))).is_none());
+        assert!(stranger.join().unwrap().is_empty());
+        assert!(!silent.join().unwrap());
+    }
+
+    #[test]
+    fn explorer_is_not_turned_to_where_it_would_ask_the_user() {
+        if std::env::var_os(TEST_FOLDER_ENV).is_some() {
+            assert!(Helper::below_explorer(&[]).is_none());
+            turn_to_explorer();
+            assert!(EXPLORER.lock_recover().is_none());
+            return;
+        }
+        assert!(is_run_unasked(&own_program().unwrap()));
+        assert!(!is_run_unasked(Path::new(r"\\server\share\renium.exe")));
+        // Wine keeps no such note beside a file.
+        if crate::tests::support::is_wine() {
+            return;
+        }
+        let place = temp_dir("from-the-web");
+        let program = place.join("loaded.exe");
+        fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+        let note = format!("{}:Zone.Identifier", program.display());
+        fs::write(note, "[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+        assert!(!is_run_unasked(&program));
+        let test = format!("{ALL}explorer_is_not_turned_to_where_it_would_ask_the_user");
+        let ran = crate::system::tools::hidden_command(program)
+            .args(["--exact", &test])
+            .env(TEST_FOLDER_ENV, &place)
+            .env("RENIUM_VIA_MCP", "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&ran.stdout);
+        assert!(said.contains(" 1 passed;"), "{said}");
+    }
+
+    #[test]
+    fn only_a_process_with_the_same_rights_starts_programs_for_this_one() {
+        let mut same = crate::tests::support::sleeper();
+        assert!(has_own_rights(same.id()));
+        same.kill().unwrap();
+        same.wait().unwrap();
+        assert!(!has_own_rights(0));
+        // Wine leaves every process its rights.
+        if crate::tests::support::is_wine() {
+            return;
+        }
+        // Everybody: a process shut into the rights of that group alone.
+        let mut everybody = [1u8, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        let shut = SID_AND_ATTRIBUTES {
+            Sid: everybody.as_mut_ptr().cast(),
+            Attributes: 0,
+        };
+        for (flags, shut) in [(DISABLE_MAX_PRIVILEGE, &[][..]), (0, &[shut])] {
+            let program = Path::new(&std::env::var_os("SystemRoot").unwrap())
+                .join("System32")
+                .join("ping.exe");
+            // SAFETY: every handle is new and open until the end, and every
+            // text and list outlives the calls.
+            unsafe {
+                let (none, mut token, mut less) = (
+                    std::ptr::null::<core::ffi::c_void>(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+                let rights = TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY;
+                assert_ne!(OpenProcessToken(GetCurrentProcess(), rights, &mut token), 0);
+                let (count, list) = (shut.len() as u32, shut.as_ptr());
+                let made = CreateRestrictedToken(
+                    token,
+                    flags,
+                    0,
+                    none.cast(),
+                    0,
+                    none.cast(),
+                    count,
+                    list,
+                    &mut less,
+                );
+                assert_ne!(made, 0, "{}", io::Error::last_os_error());
+                let mut startup: STARTUPINFOW = std::mem::zeroed();
+                startup.cb = size_of::<STARTUPINFOW>() as u32;
+                let mut process: PROCESS_INFORMATION = std::mem::zeroed();
+                let started = CreateProcessAsUserW(
+                    less,
+                    wide(&program).as_ptr(),
+                    std::ptr::null_mut(),
+                    none.cast(),
+                    none.cast(),
+                    0,
+                    CREATE_SUSPENDED | CREATE_NO_WINDOW,
+                    none,
+                    none.cast(),
+                    &startup,
+                    &mut process,
+                );
+                assert_ne!(started, 0, "{}", io::Error::last_os_error());
+                let has_same = has_own_rights(process.dwProcessId);
+                let is_told = rights_of(process.hProcess).is_some();
+                TerminateProcess(process.hProcess, 1);
+                for handle in [token, less, process.hThread, process.hProcess] {
+                    drop(OwnedHandle::from_raw_handle(handle));
+                }
+                assert!(!has_same);
+                assert_eq!(is_told, shut.is_empty());
+            }
+        }
+    }
+
+    /// The Explorer of this desktop, where its rights are those of this process
+    /// as far as Windows tells it in one word.
+    fn explorer_here() -> Option<u32> {
+        let is_raised = |pid| {
+            // SAFETY: each handle that is not null is new, and the answer has the
+            // size that is given.
+            unsafe {
+                let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if process.is_null() {
+                    return None;
+                }
+                let process = OwnedHandle::from_raw_handle(process);
+                let mut token = std::ptr::null_mut();
+                if OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut token) == 0 {
+                    return None;
+                }
+                let token = OwnedHandle::from_raw_handle(token);
+                let (mut raised, mut size) = (0u32, 4);
+                let into = (&raw mut raised).cast();
+                let token = token.as_raw_handle();
+                let told = GetTokenInformation(token, TokenElevation, into, size, &mut size);
+                (told != 0).then_some(raised != 0)
+            }
+        };
+        let mut pid = 0;
+        // SAFETY: the number is written where it points to.
+        unsafe { GetWindowThreadProcessId(GetShellWindow(), &mut pid) };
+        let is_like_this =
+            is_raised(pid).is_some_and(|it| Some(it) == is_raised(std::process::id()));
+        (is_like_this && !crate::tests::support::is_wine()).then_some(pid)
+    }
+
+    /// Whether Explorer has to start programs here. That of Wine fails when it
+    /// is asked to.
     pub(in super::super) fn has_explorer() -> bool {
-        !crate::tests::support::is_wine() && with_com(|| desktop().map(drop)).is_ok()
+        explorer_here().is_some()
     }
 }

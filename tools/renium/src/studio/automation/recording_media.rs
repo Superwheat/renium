@@ -429,6 +429,10 @@ impl Drop for MediaFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Media::MediaFoundation::{
+        IMFSourceReader, MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+        MF_SOURCE_READERF_ENDOFSTREAM,
+    };
 
     #[test]
     fn the_pictures_of_a_film_do_not_wait_for_its_sound() -> Result<()> {
@@ -437,9 +441,9 @@ mod tests {
         let settings = Settings {
             width: 320,
             height: 240,
-            fps: 10.0,
+            fps: 30.0,
             quality: 70.0,
-            key_frame_every: 10,
+            key_frame_every: 30,
             audio: true,
             sound_last: true,
         };
@@ -459,12 +463,33 @@ mod tests {
         };
         assert!(film.has_audio());
         let started = std::time::Instant::now();
-        let picture = vec![128; settings.width * settings.height / 2 * 3];
-        for at in 0..30 {
-            film.add(&picture, Duration::from_millis(at * 100))?;
+        let lit = settings.width * settings.height;
+        // the system holds the pictures back for the sound only after about a hundred
+        for at in 0..300 {
+            let (light, color) = shown(at);
+            let mut picture = vec![light; lit];
+            picture.extend([128, color].repeat(lit / 4));
+            film.add(&picture, Duration::from_secs(u64::from(at)) / 30)?;
         }
-        film.add_audio(&vec![0; (AUDIO_SAMPLE_RATE * AUDIO_CHANNELS * 3) as usize])?;
-        film.write(Duration::from_secs(3))?;
+        // silence, then a tone on the left and one on the right, over and over
+        let wave = |frame: u32| {
+            if (frame / 48).is_multiple_of(2) {
+                12_000
+            } else {
+                -12_000
+            }
+        };
+        let heard: Vec<i16> = (0..AUDIO_SAMPLE_RATE * 10)
+            .flat_map(|frame| match frame / AUDIO_SAMPLE_RATE % 3 {
+                0 => [0, 0],
+                1 => [wave(frame), 0],
+                _ => [0, wave(frame)],
+            })
+            .collect();
+        for part in heard.chunks(AUDIO_SAMPLE_RATE as usize) {
+            film.add_audio(part)?;
+        }
+        film.write(Duration::from_secs(10))?;
         film.end()?;
         let took = started.elapsed();
         assert!(took < Duration::from_secs(10), "{took:?}");
@@ -476,18 +501,135 @@ mod tests {
             let mut tracks = film.tracks().values();
             let track = tracks.find(|track| track.track_type().is_ok_and(|known| known == kind));
             let track = track.unwrap();
-            assert!(track.duration().abs_diff(Duration::from_secs(3)) < Duration::from_millis(150));
+            assert!(
+                track.duration().abs_diff(Duration::from_secs(10)) < Duration::from_millis(150)
+            );
             track
         };
         let pictures = track(mp4::TrackType::Video);
         assert_eq!((pictures.width(), pictures.height()), (320, 240));
-        assert_eq!(pictures.sample_count(), 30);
+        assert_eq!(pictures.sample_count(), 300);
         let sound = track(mp4::TrackType::Audio);
         assert!(
-            (139..=145).contains(&sound.sample_count()),
+            (467..=475).contains(&sound.sample_count()),
             "{}",
             sound.sample_count()
         );
+
+        let (pictures, sound) = played(&path, lit)?;
+        assert_eq!(pictures.len(), 300);
+        for (at, (time, light, color)) in (0..300).zip(pictures) {
+            let (wanted_light, wanted_color) = shown(at);
+            assert!(
+                light.abs_diff(wanted_light) < 5
+                    && color.abs_diff(wanted_color) < 9
+                    && time.abs_diff(Duration::from_secs(u64::from(at)) / 30)
+                        < Duration::from_millis(10),
+                "picture {at} at {time:?}: {light} and {color}, not {wanted_light} and {wanted_color}"
+            );
+        }
+        for second in 0..10 {
+            let loud = [second % 3 == 1, second % 3 == 2];
+            let rate = AUDIO_SAMPLE_RATE as usize;
+            let middle = (second * rate + rate / 4) * 2..(second * rate + rate * 3 / 4) * 2;
+            for (side, loud) in loud.into_iter().enumerate() {
+                let level = sound[middle.clone()]
+                    .iter()
+                    .skip(side)
+                    .step_by(2)
+                    .map(|sample| f64::from(sample.unsigned_abs()))
+                    .sum::<f64>()
+                    / (rate / 2) as f64;
+                let right = if loud { 9_000.0..15_000.0 } else { 0.0..300.0 };
+                assert!(right.contains(&level), "{second} s, side {side}: {level}");
+            }
+        }
         Ok(())
+    }
+
+    fn shown(at: u32) -> (u8, u8) {
+        let light = (40 + at % 30 * 6) as u8;
+        (light, if at % 60 < 30 { 90 } else { 170 })
+    }
+
+    /// The time, the light and the red of a picture.
+    type Picture = (Duration, u8, u8);
+
+    /// The pictures of a film and all of its sound.
+    fn played(path: &Path, lit: usize) -> Result<(Vec<Picture>, Vec<i16>)> {
+        type Open =
+            unsafe extern "system" fn(PCWSTR, *mut c_void, *mut Option<IMFSourceReader>) -> HRESULT;
+        let api = api().unwrap();
+        let open: Open = entry(
+            library("mfreadwrite.dll").unwrap(),
+            c"MFCreateSourceReaderFromURL",
+        )
+        .unwrap();
+        let (mut pictures, mut sound) = (Vec::new(), Vec::new());
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            (api.startup)(MF_VERSION, 0).ok()?;
+            let url = HSTRING::from(path.as_os_str());
+            let film = made(|value| open(PCWSTR(url.as_ptr()), std::ptr::null_mut(), value))?;
+            for (stream, major, minor) in [
+                (
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                    MFMediaType_Video,
+                    MFVideoFormat_NV12,
+                ),
+                (
+                    MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+                    MFMediaType_Audio,
+                    MFAudioFormat_PCM,
+                ),
+            ] {
+                let kind = api.new_media_type()?;
+                kind.SetGUID(&MF_MT_MAJOR_TYPE, &major)?;
+                kind.SetGUID(&MF_MT_SUBTYPE, &minor)?;
+                film.SetCurrentMediaType(stream.0 as u32, None, &kind)?;
+                loop {
+                    let (mut flags, mut time, mut sample) = (0, 0, None);
+                    film.ReadSample(
+                        stream.0 as u32,
+                        0,
+                        None,
+                        Some(&mut flags),
+                        Some(&mut time),
+                        Some(&mut sample),
+                    )?;
+                    if let Some(sample) = sample {
+                        let buffer = sample.ConvertToContiguousBuffer()?;
+                        let (mut bytes, mut length) = (std::ptr::null_mut(), 0);
+                        buffer.Lock(&mut bytes, None, Some(&mut length))?;
+                        let held = std::slice::from_raw_parts(bytes, length as usize);
+                        if major == MFMediaType_Video {
+                            let mean = |of: &mut dyn Iterator<Item = &u8>| {
+                                let (sum, count) = of.fold((0u64, 0u64), |(sum, count), byte| {
+                                    (sum + u64::from(*byte), count + 1)
+                                });
+                                (sum / count) as u8
+                            };
+                            pictures.push((
+                                Duration::from_nanos(time as u64 * 100),
+                                mean(&mut held[..lit].iter()),
+                                mean(&mut held[lit..lit / 2 * 3].iter().skip(1).step_by(2)),
+                            ));
+                        } else {
+                            sound.extend(
+                                held.chunks_exact(2)
+                                    .map(|pair| i16::from_le_bytes([pair[0], pair[1]])),
+                            );
+                        }
+                        buffer.Unlock()?;
+                    }
+                    if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                        break;
+                    }
+                }
+            }
+            drop(film);
+            let _ = (api.shutdown)();
+        }
+        Ok((pictures, sound))
     }
 }

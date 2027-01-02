@@ -88,9 +88,9 @@ use crate::studio::native::serializer::PackageAction;
 use crate::system::LockRecover;
 use crate::system::contents::read_own;
 use crate::system::files::{
-    absolutize_under, canonical_path, fnv1a_hex, is_service_settings_file_name, path_key,
-    publish_temp, sanitize_name, service_settings_path, strip_extended_prefix, temp_path_for,
-    validate_filesystem_instance_name,
+    absolutize_under, canonical_path, fnv1a_hex, is_service_settings_file_name, make_folder,
+    path_key, publish_temp, reach, sanitize_name, service_settings_path, strip_extended_prefix,
+    temp_path_for, validate_filesystem_instance_name,
 };
 use crate::system::listing::Listing;
 use crate::system::text::normalized_source_bytes;
@@ -9338,7 +9338,7 @@ impl EditorSettingsTransaction {
             for write in &writes {
                 let temporary = temp_path_for(&write.path);
                 if let Some(parent) = temporary.parent() {
-                    fs::create_dir_all(parent)?;
+                    make_folder(parent)?;
                 }
                 fs::write(&temporary, write.store_bytes()?)
                     .with_context(|| format!("Failed to write {}", temporary.display()))?;
@@ -9403,7 +9403,7 @@ impl Drop for EditorSettingsTransaction {
         for (destination, backup) in self.published.iter().rev() {
             let _ = match backup {
                 Some(backup) => publish_temp(backup, destination),
-                None => fs::remove_file(destination).map_err(Into::into),
+                None => reach(destination, |at| fs::remove_file(at)),
             };
         }
         for temporary in &self.temporary {

@@ -148,16 +148,49 @@ pub(crate) fn memory() -> Memory {
         }
         told
     };
-    let promised = told.ullAvailPageFile < told.ullAvailPhys;
-    let (free, total) = match promised {
-        true => (told.ullAvailPageFile, told.ullTotalPageFile),
-        false => (told.ullAvailPhys, told.ullTotalPhys),
-    };
+    what_ends_first(
+        [told.ullAvailPhys, told.ullTotalPhys],
+        [told.ullAvailPageFile, told.ullTotalPageFile],
+    )
+}
+
+/// Of the free and all memory, and of what Windows can promise, what has less left.
+#[cfg(windows)]
+fn what_ends_first(memory: [u64; 2], promises: [u64; 2]) -> Memory {
+    let promised = promises[0] < memory[0];
+    let [free, total] = if promised { promises } else { memory };
     Memory {
         free,
         total,
         promised,
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn what_windows_can_promise_counts_where_it_ends_first() {
+    let told = |free, total, promised| Memory {
+        free,
+        total,
+        promised,
+    };
+    assert_eq!(what_ends_first([4, 16], [9, 20]), told(4, 16, false));
+    assert_eq!(what_ends_first([4, 16], [3, 20]), told(3, 20, true));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_thread_gives_way_or_goes_first() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+    // SAFETY: the call concerns the calling thread alone.
+    let now = || unsafe { GetThreadPriority(GetCurrentThread()) };
+    let told = std::thread::spawn(move || {
+        give_way();
+        let gives_way = now();
+        go_first();
+        [gives_way, now()]
+    });
+    assert_eq!(told.join().unwrap(), [-1, 1]);
 }
 
 #[cfg(target_os = "macos")]
@@ -219,6 +252,29 @@ pub(crate) fn is_stderr_discarded() -> bool {
     let stderr = stderr.map(|fd: OwnedFd| std::fs::File::from(fd));
     let null = std::fs::metadata("/dev/null").map(|null| null.rdev());
     stderr.map_or(true, |stderr| device(stderr) == null.ok())
+}
+
+#[test]
+fn what_nobody_reads_on_the_error_stream_is_known() {
+    const MARK: &str = "RENIUM_TEST_ERROR_STREAM";
+    if let Ok(mark) = std::env::var(MARK) {
+        assert_eq!(is_stderr_discarded(), mark == "nobody");
+        return;
+    }
+    for (mark, stream) in [
+        ("somebody", std::process::Stdio::piped()),
+        ("nobody", std::process::Stdio::null()),
+    ] {
+        let test = "system::what_nobody_reads_on_the_error_stream_is_known";
+        let ran = tools::hidden_command(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env(MARK, mark)
+            .stderr(stream)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&ran.stdout);
+        assert!(said.contains(" 1 passed;"), "{mark}: {said}");
+    }
 }
 
 // A poisoned lock still guards valid data here: every holder either finished

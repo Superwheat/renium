@@ -2647,6 +2647,44 @@ mod named_daemon_port_tests {
         assert_eq!((first_ended, held, ended), (true, true, true));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_process_that_ended_runs_no_more_before_anybody_waited_for_it() {
+        let mut ended = Command::new("true").spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while is_process_alive(ended.id()) {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        ended.wait().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_the_processors_worked_for_a_process_is_told_in_seconds() {
+        let counted = || {
+            // SAFETY: the call fills the numbers it is given.
+            let used = unsafe {
+                let mut used = std::mem::zeroed::<libc::rusage>();
+                libc::getrusage(libc::RUSAGE_SELF, &raw mut used);
+                used
+            };
+            let length = |time: libc::timeval| {
+                Duration::from_secs(time.tv_sec as u64) + Duration::from_micros(time.tv_usec as u64)
+            };
+            length(used.ru_utime) + length(used.ru_stime)
+        };
+        while counted() < Duration::from_millis(200) {
+            std::hint::black_box((0..1_000_000u64).sum::<u64>());
+        }
+        let before = counted();
+        let told = worked(std::process::id()).unwrap();
+        // Linux tells it in hundredths of a second.
+        let near = Duration::from_millis(50);
+        let range = before.saturating_sub(near)..counted() + near;
+        assert!(range.contains(&told), "{told:?} of {range:?}");
+    }
+
     #[test]
     fn only_records_of_the_last_day_keep_ports() {
         let dir = std::env::temp_dir().join(format!("renium-ports-{}", std::process::id()));

@@ -244,10 +244,8 @@ void installPointerGuard()
                     usingBlock:^(NSNotification*) { applyPointerOwnership(false); }];
 }
 
-// The tests that Renium runs here, and whether somebody has clicked into the
-// game of the last one.
+// The tests that Renium runs here.
 std::atomic<int> tests{0};
-std::atomic<bool> clicked{false};
 std::atomic<bool> watchesClicks{false};
 
 // On the thread of Studio's windows.
@@ -394,11 +392,10 @@ extern "C" void ReniumReleasePanelsAfter(int connection)
 extern "C" void ReniumHoldMouse(bool starts, int connection)
 {
     ++tests;
-    if (starts) clicked = false;
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!watchClicks()) return;
-        applyPointerOwnership();
         renium_game_mouse::attempt(starts ? renium_game_mouse::onStart : renium_game_mouse::onJoin);
+        applyPointerOwnership();
     });
     whenClosed(connection, [] {
         --tests;

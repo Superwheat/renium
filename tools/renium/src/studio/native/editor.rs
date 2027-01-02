@@ -8450,6 +8450,31 @@ mod export_worker_tests {
             .expect("begin_capture_overlay_workers deadlocked on empty export or early exit");
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn what_the_plugin_adds_to_a_native_read_is_all_asked_for() {
+        for (is_native, nothing_asked, expected) in
+            [(true, false, 5), (false, false, 0), (true, true, 0)]
+        {
+            let waiting = std::sync::Mutex::new((1..6).collect());
+            let fetched = std::sync::Mutex::new(Vec::new());
+            let fetch = |group: usize| fetched.lock().unwrap().push(group);
+            std::thread::scope(|scope| {
+                super::begin_capture_overlay_workers(
+                    scope,
+                    is_native,
+                    nothing_asked,
+                    2,
+                    &waiting,
+                    &fetch,
+                );
+            });
+            let mut fetched = fetched.into_inner().unwrap();
+            fetched.sort();
+            assert_eq!(fetched, (1..=expected).collect::<Vec<_>>());
+        }
+    }
+
     #[test]
     fn a_capture_that_fails_tells_each_service_why_and_whether_the_plugin_can() {
         use super::CaptureUnavailable;

@@ -39,7 +39,8 @@ use crate::studio::bridge::{BridgeRequestLease, BridgeServer, BridgeTarget};
 use crate::system::LockRecover;
 use crate::system::contents;
 use crate::system::files::{
-    OnDrop, atomic_write_file, is_spelled_otherwise, read_file_if_present, sha256_hex, unless_gone,
+    OnDrop, atomic_write_file, is_spelled_otherwise, reach, read_file_if_present, sha256_hex,
+    unless_gone,
 };
 use crate::system::listing::{
     Kind, ListedOnce, Listing, is_apple_double, is_folder, list_again, stop_listing,
@@ -1770,13 +1771,7 @@ impl Manager {
         if enabled {
             write_enabled(&path, self.coordinator.target_key(context, bridge)?)
         } else {
-            match fs::remove_file(&path) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(error) => {
-                    Err(error).with_context(|| format!("Failed to remove {}", path.display()))
-                }
-            }
+            reach(&path, |at| unless_gone(fs::remove_file(at))).map(drop)
         }
     }
 
@@ -4546,9 +4541,15 @@ impl LiveLoop {
         }
         let root = Path::new(&self.context.root);
         let note = unkept_note(root, &self.pair_key)?;
-        let sent = (push.sent().iter())
+        let mut sent = (push.sent().iter())
             .map(|path| path.strip_prefix(root).unwrap_or(path).to_path_buf())
             .collect::<Vec<_>>();
+        // A metadata file says the rest of what the file beside it gives.
+        let beside = (self.control.status.lock_recover().unheld.iter())
+            .map(|unheld| unheld.path.clone())
+            .filter(|path| sent.contains(&path.with_extension("meta.json")))
+            .collect::<Vec<_>>();
+        sent.extend(beside);
         settle_aside(root, &self.pair_key, &sent, true)?;
         let mut status = self.control.status.lock_recover();
         (status.unheld).retain(|unheld| !sent.contains(&unheld.path));

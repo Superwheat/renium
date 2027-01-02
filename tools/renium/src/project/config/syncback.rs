@@ -38,7 +38,7 @@ use crate::snapshot::refs::{remap_record_reference_ids, store_service};
 use crate::system::contents::read_own;
 use crate::system::files::{
     atomic_write_file, discard_directory, make_folder, path_extension_is, reach,
-    read_file_if_present, service_settings_path, sha256_hex, unique_child_stem,
+    read_file_if_present, retry_denied, service_settings_path, sha256_hex, unique_child_stem,
 };
 use crate::system::listing::Listing;
 use crate::system::path_map::PathMap;
@@ -528,7 +528,7 @@ fn restore_file_snapshot(path: &Path, original: Option<&[u8]>) -> Result<()> {
     if let Some(bytes) = original {
         atomic_write_file(path, bytes)
     } else if path.is_file() {
-        fs::remove_file(path).map_err(anyhow::Error::from)
+        reach(path, |at| fs::remove_file(at))
     } else {
         Ok(())
     }
@@ -596,13 +596,18 @@ impl StagedServices {
         Ok(())
     }
 
-    /// What the service holds at `target`, with the text of its scripts.
-    pub(super) fn held(&self, target: &[String]) -> Result<ProjectedPart<'_>> {
+    /// What the service holds at `target`, which its `places` tell, with the
+    /// text of its scripts.
+    pub(super) fn held(
+        &self,
+        places: &Lookups<'_>,
+        target: &[String],
+    ) -> Result<ProjectedPart<'_>> {
         let service = &target[0];
-        let document = (self.documents.get(service))
-            .with_context(|| format!("Missing projected service {service}"))?;
-        let extracted = extract_projection_document(document, target, &[], None)?;
-        Ok((extracted, self.sources(service)?))
+        let part = (places.get(service.as_str()))
+            .and_then(|places| places.part(target))
+            .with_context(|| format!("There is no {} in what is staged", target.join(".")))?;
+        Ok((part, self.sources(service)?))
     }
 }
 
@@ -868,8 +873,8 @@ fn settle_owners(
         if held.at(&owner.target).is_some() {
             let changed = owner.ownership == MountOwnership::ReadOnly
                 && !projected_parts_alike(
-                    composed.held(&owner.target)?,
-                    studio.services.held(&owner.target)?,
+                    composed.held(places, &owner.target)?,
+                    studio.services.held(&studio.lookups, &owner.target)?,
                 );
             if changed {
                 let (target, source) = (names_of(&owner.target).join("."), named(&owner.source));
@@ -956,8 +961,9 @@ fn remove_empty_folder(folder: &Path) -> std::io::Result<()> {
     if !held.iter().all(|file| marks_empty_folder(file)) {
         return Ok(());
     }
-    held.iter().try_for_each(fs::remove_file)?;
-    match fs::remove_dir(folder) {
+    let mut files = held.iter();
+    files.try_for_each(|file| retry_denied(|| fs::remove_file(file)))?;
+    match retry_denied(|| fs::remove_dir(folder)) {
         Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(()),
         removed => removed,
     }
@@ -1385,11 +1391,11 @@ impl PutBack {
             let is_gone = |it: &Unheld| it.kind == UnheldKind::Gone && it.path == *folder;
             if unheld.iter().any(is_gone) {
                 unheld.retain(|it| !is_gone(it));
-                fs::remove_dir_all(folder)?;
+                reach(folder, |at| fs::remove_dir_all(at))?;
             }
             for script in self.scripts.iter().filter(|it| it.starts_with(folder)) {
                 if fs::read(script).is_ok_and(|text| text == NOT_IN_STUDIO.as_bytes()) {
-                    fs::remove_file(script)?;
+                    reach(script, |at| fs::remove_file(at))?;
                 }
             }
             let mut left = folder
@@ -1657,21 +1663,27 @@ struct ReversePart {
 /// something that Studio holds otherwise.
 fn tell_one_way_adapters(
     loaded: &LoadedProject,
-    made: &StagedServices,
+    (made, places): (&StagedServices, &Lookups<'_>),
     studio: &Studio<'_>,
     plan: &mut ReversePlan,
 ) -> Result<()> {
     let one_way = (loaded.project.adapters.iter()).filter(|it| !loaded.takes_back(it));
     for adapter in one_way {
         let target = adapter.target.segments();
-        let alike = match (made.held(&target), studio.services.held(&target)) {
+        let held = studio.services.held(&studio.lookups, &target);
+        let alike = match (made.held(places, &target), held) {
             (Ok(made), Ok(held)) => projected_parts_alike(made, held),
             (made, _) => made.is_err(),
         };
         if !alike {
             let source = path_slash(&adapter.source);
             plan.unheld.push(Unheld {
-                note: Some(cannot_say(&adapter.target.to_string(), &source, &source)),
+                note: Some(cannot_say(
+                    &adapter.target.to_string(),
+                    &source,
+                    "that file",
+                    &source,
+                )),
                 service: target[0].clone(),
                 path: loaded.root.join(&adapter.source),
                 kind: UnheldKind::Changed,
@@ -1899,8 +1911,8 @@ fn plan_composed_services(
     if !matches!(unkept, UnkeptValues::Replaced) {
         outside.extend(elsewhere);
     }
+    tell_one_way_adapters(loaded, (&made.services, &places), &studio, plan)?;
     drop(places);
-    tell_one_way_adapters(loaded, &made.services, &studio, plan)?;
     let found = match unkept {
         UnkeptValues::Sent { sent, found } => Some((&*sent, found)),
         _ => None,
@@ -2700,7 +2712,7 @@ fn extract_projection_document(
     Ok(extracted_settings_document(document, &selected))
 }
 
-fn extracted_settings_document(
+pub(super) fn extracted_settings_document(
     document: &SettingsBytecode,
     selected: &[usize],
 ) -> SettingsBytecode {
@@ -4118,6 +4130,21 @@ fn adapter_watch_inputs(loaded: &LoadedProject) -> Result<BTreeSet<PathBuf>> {
 
 /// A store that Git holds changes with none of the hours its project file gives,
 /// under whichever name Studio told them.
+#[cfg(windows)]
+#[cfg(test)]
+#[test]
+fn a_staged_file_is_dated_while_another_program_reads_it() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let file = crate::tests::support::temp_dir("dated").join("Door.luau");
+    fs::write(&file, "return 1").unwrap();
+    let share_for_reading = 1;
+    let mut reads = fs::OpenOptions::new();
+    let _read = reads.read(true).share_mode(share_for_reading).open(&file);
+    assert!(!is_as_dated(&file) && fs::write(&file, "").is_err());
+    date_staged(&file).unwrap();
+    assert!(is_as_dated(&file));
+}
+
 #[cfg(test)]
 #[test]
 fn a_store_keeps_its_hour_where_the_project_file_gives_it() -> Result<()> {

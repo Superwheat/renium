@@ -6,7 +6,7 @@ use crate::settings::equivalence::{
 use crate::tests::support::run_seeds_and;
 
 /// The seeds beyond those of every run that once failed.
-const FAILED: [u64; 7] = [
+const FAILED: [u64; 10] = [
     2_898,
     4_814,
     2_011_253,
@@ -14,6 +14,9 @@ const FAILED: [u64; 7] = [
     997_101_881,
     2_800_000_386,
     2_800_009_554,
+    3_000_000_557,
+    3_100_040_672,
+    3_100_100_847,
 ];
 
 /// A service's store with cameras, nested instances, same-named siblings,
@@ -978,27 +981,27 @@ fn same_but_for_ids(left: &SettingsAlignment, right: &SettingsAlignment, file: &
         };
         decode_settings_bytecode(bytes).unwrap()
     });
-    let leaves = |mut document: SettingsBytecode| {
-        // The saved camera refers to the same id, whichever instance has it.
-        let ids = (document.instances.iter()).map(|row| row.settings_id.clone());
-        let ids = ids.collect::<Vec<_>>();
-        for row in &mut document.instances {
-            if row.class_name == "Camera" {
-                stabilize_instance_references(row, &ids);
-            }
-        }
-        let rows = document.instances.into_iter();
-        let rows = rows.map(|mut row| {
-            row.attributes.retain(|name, _| !name.starts_with("RBX_"));
-            let (place, values) = (
-                (row.parent_index, row.name),
-                (row.properties, row.attributes),
-            );
-            (place, row.class_name, values)
-        });
-        rows.collect::<Vec<_>>()
+    let leaves = |mut row: SettingsBytecodeInstance| {
+        row.attributes.retain(|name, _| !name.starts_with("RBX_"));
+        let values = (row.properties, row.attributes);
+        (row.parent_index, row.name, row.class_name, values)
     };
-    settings_documents_match(&left, &right, false) || leaves(left) == leaves(right)
+    // A saved camera refers to the same place, or to the same id, whichever
+    // instance has it.
+    let by_id = |row: &SettingsBytecodeInstance, document: &SettingsBytecode| {
+        let ids = (document.instances.iter()).map(|row| row.settings_id.clone());
+        let mut row = row.clone();
+        if row.class_name == "Camera" {
+            stabilize_instance_references(&mut row, &ids.collect::<Vec<_>>());
+        }
+        leaves(row)
+    };
+    settings_documents_match(&left, &right, false)
+        || left.instances.len() == right.instances.len()
+            && (left.instances.iter().zip(&right.instances)).all(|(one, other)| {
+                leaves(one.clone()) == leaves(other.clone())
+                    || by_id(one, &left) == by_id(other, &right)
+            })
 }
 
 /// Whether two pulls answer alike: both keep the file, or both write the

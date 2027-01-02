@@ -105,7 +105,7 @@ impl Drop for FilmHook {
 }
 
 /// Where Studio keeps how many pictures it draws a second at most.
-fn limit(memory: &ProcessMemory, studio: &ModuleEntry) -> Result<usize> {
+pub(super) fn limit(memory: &ProcessMemory, studio: &ModuleEntry) -> Result<usize> {
     static LIMITS: PerBuild<(usize, [u32; 3])> = PerBuild::new();
     let (limit, stamp) = LIMITS.get(&studio.path, |image| {
         let limit = x64::flags::listed(image, crate::studio::film::FRAME_LIMIT)?;
@@ -135,10 +135,5 @@ pub(super) fn probe(
 #[cfg(test)]
 #[test]
 fn a_window_keeps_its_picture_while_others_are_drawn_and_taken() {
-    assert!(
-        crate::tests::support::native_test("renium-film-test")
-            .status()
-            .expect("run Windows picture regression")
-            .success()
-    );
+    crate::tests::support::native_test_passes("renium-film-test");
 }

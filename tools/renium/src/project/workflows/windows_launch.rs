@@ -189,7 +189,6 @@ fn launch_module_path_in_with_bytes(base: &Path, bytes: &[u8]) -> Result<PathBuf
         "launch-{}-{short_hash:016x}",
         env!("CARGO_PKG_VERSION")
     ));
-    std::fs::create_dir_all(&directory)?;
     let path = directory.join("renium-launch.dll");
     if std::fs::read(&path).ok().as_deref() != Some(bytes) {
         crate::system::files::atomic_write_file(&path, bytes)?;
@@ -266,9 +265,6 @@ fn armed_event_name(pid: u32) -> Vec<u16> {
 fn is_process_armed(pid: u32) -> bool {
     let name = armed_event_name(pid);
     let event = unsafe { OpenEventW(SYNCHRONIZE, 0, name.as_ptr()) };
-    if event.is_null() {
-        return false;
-    }
     let ready = unsafe { WaitForSingleObject(event, 0) } == WAIT_OBJECT_0;
     unsafe { CloseHandle(event) };
     ready
@@ -732,7 +728,7 @@ fn note_tools() {
 
 fn is_told(what: &str) -> bool {
     let event = unsafe { OpenEventW(SYNCHRONIZE, 0, event_name(what).as_ptr()) };
-    !event.is_null() && unsafe { CloseHandle(event) } != 0
+    unsafe { CloseHandle(event) != 0 }
 }
 
 /// Does so while a test starts, for Renium on Linux.
@@ -795,23 +791,12 @@ fn first_thread_of(pid: u32) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::{EVENT_MODIFY_STATE, SetEvent};
 
     use super::apart::Asked;
     use super::*;
-
-    fn native_test_passes(name: &str) {
-        let output = crate::tests::support::native_test(name)
-            .output()
-            .unwrap_or_else(|error| panic!("run {name}: {error}"));
-        assert!(
-            output.status.success(),
-            "{name} failed with {:?}\nstdout: {}\nstderr: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    use crate::tests::support::native_test_passes;
 
     #[test]
     fn a_detached_process_leaves_the_output_of_its_starter() {
@@ -1039,10 +1024,17 @@ mod tests {
                 String::from_utf8_lossy(forbidden)
             );
         }
-        let module = load_launch_module(&path).expect("load launch guard DLL");
-        let _free = crate::system::files::OnDrop::new(|| unsafe {
-            FreeLibrary(module);
-        });
+        let written = || std::fs::metadata(&path).unwrap().modified().unwrap();
+        let before = written();
+        let again = launch_module_path_in_with_bytes(&scratch, LAUNCH_BYTES).unwrap();
+        assert_eq!((again, written()), (path.clone(), before));
+        let loaded = || {
+            let name = Vec::from_iter(path.as_os_str().encode_wide().chain([0]));
+            // SAFETY: the name ends with a zero.
+            !unsafe { GetModuleHandleW(name.as_ptr()) }.is_null()
+        };
+        let guard = LaunchModule::at(&path).expect("load launch guard DLL");
+        let module = guard.handle();
         for symbol in [
             c"ReniumBootstrapCbtHook",
             c"ReniumBootstrapCallWndProc",
@@ -1063,6 +1055,105 @@ mod tests {
                 symbol
             );
         }
+        assert!(loaded());
+        drop(guard);
+        assert!(!loaded());
+    }
+
+    #[test]
+    fn the_windows_of_a_process_are_found_from_any_desktop() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+        };
+        use windows_sys::core::w;
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn CreateDesktopW(
+                name: *const u16,
+                device: *const u16,
+                mode: *const core::ffi::c_void,
+                flags: u32,
+                access: u32,
+                security: *const core::ffi::c_void,
+            ) -> *mut core::ffi::c_void;
+            fn SetThreadDesktop(desktop: *mut core::ffi::c_void) -> i32;
+        }
+        const NAME: &str = concat!(
+            "project::workflows::windows_launch::tests::",
+            "the_windows_of_a_process_are_found_from_any_desktop"
+        );
+        if !crate::tests::support::runs_in_its_own_process(NAME) {
+            return;
+        }
+        let (own, none) = (std::process::id(), std::ptr::null_mut());
+        let station = object_name(unsafe { GetProcessWindowStation() }).unwrap();
+        let is_seen = station.eq_ignore_ascii_case("WinSta0");
+        let desktop = visible_desktop_wide().map(|name| String::from_utf16(&name).unwrap());
+        assert_eq!(desktop.as_deref(), is_seen.then_some("WinSta0\\Default\0"));
+        assert_eq!(object_name(none), None);
+        // SAFETY: the name ends with a zero, and nothing else is told.
+        let other = unsafe {
+            let (any, every) = (std::ptr::null(), 0x1000_0000);
+            CreateDesktopW(w!("renium-test"), any, any.cast(), 0, every, any.cast())
+        };
+        assert_eq!(object_name(other).unwrap(), "renium-test");
+        assert_eq!(find_process_window(own), None);
+        // The Wine of the tests has no screen and makes no windows.
+        if crate::tests::support::is_wine() {
+            return;
+        }
+        let window = |style| {
+            let look = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+            // SAFETY: both names end with a zero, and the class is Windows' own.
+            let window = unsafe {
+                let (class, empty) = (w!("STATIC"), std::ptr::null());
+                CreateWindowExW(
+                    look,
+                    class,
+                    empty,
+                    style,
+                    0,
+                    0,
+                    1,
+                    1,
+                    none,
+                    none,
+                    none,
+                    empty.cast(),
+                )
+            };
+            assert!(!window.is_null());
+            (window, unsafe { GetCurrentThreadId() })
+        };
+        let hidden = window(WS_POPUP);
+        // Windows makes hidden ones of its own beside it.
+        assert_eq!(find_process_window(own).unwrap().1, hidden.1);
+        let visible = window(WS_POPUP | WS_VISIBLE);
+        let _later = window(WS_POPUP);
+        // Where nobody is signed in on the screen no window is visible.
+        let is_seen = unsafe { IsWindowVisible(visible.0) } != 0;
+        assert!(is_seen || visible_desktop_wide().is_none());
+        assert!(!is_seen || find_process_window(own) == Some(visible));
+        // No process has this number: Windows counts them in fours.
+        assert_eq!(find_process_window(own + 1), None);
+
+        assert_eq!(layout_window(own), None);
+        unsafe { SetPropW(hidden.0, w!("ReniumLayout"), 3 as HANDLE) };
+        assert_eq!(layout_window(own), Some((hidden.0, 3)));
+        note_settings_change(own);
+        let noted = unsafe { GetPropW(hidden.0, w!("ReniumSettingsChange")) };
+        assert!(!noted.is_null());
+
+        let [visible, hidden] = [visible, hidden].map(|(window, by)| (window as usize, by));
+        let other = other as usize;
+        let elsewhere = move || unsafe {
+            assert_ne!(SetThreadDesktop(other as *mut _), 0);
+            assert_eq!(thread_desktop_name().unwrap(), "renium-test");
+            let (found, by) = find_process_window(own).unwrap();
+            assert!(by == visible.1 && (!is_seen || found as usize == visible.0));
+            assert_eq!(layout_window(own).unwrap().0 as usize, hidden.0);
+        };
+        std::thread::spawn(elsewhere).join().unwrap();
     }
 
     #[test]
@@ -1126,23 +1217,22 @@ mod tests {
                 ("RENIUM_PLACE", "old.rbxl"),
                 ("renium_resource_lease", "lease-1"),
                 ("Path", "C:\\Windows"),
+                ("beta", "2"),
                 ("ALPHA", "1"),
             ],
             &["RENIUM_RESOURCE_LEASE", "RENIUM_PLACE"],
         );
         let decoded = String::from_utf16(&block).unwrap();
-        let entries: Vec<&str> = decoded
-            .split('\0')
-            .filter(|entry| !entry.is_empty())
-            .collect();
-        assert_eq!(entries, vec!["ALPHA=1", "Path=C:\\Windows"]);
-        assert!(block.ends_with(&[0, 0]));
+        assert_eq!(decoded, "ALPHA=1\0beta=2\0Path=C:\\Windows\0\0");
+        let empty = build_unicode_environment([("", ""); 0], &[]);
+        assert_eq!(empty, [0, 0]);
     }
 
     #[test]
     fn child_studio_watcher_finds_only_new_studio_descendants() {
         let running = [
             (100, 1, "RobloxStudioBeta.exe"),
+            (106, 105, "RobloxStudioBeta.exe"),
             (101, 100, "RobloxStudioBeta.exe"),
             (102, 100, "RobloxStudioBeta.exe"),
             (103, 102, "RobloxStudioBeta.exe"),
@@ -1157,7 +1247,10 @@ mod tests {
             name: name.to_string(),
         });
         let mut known = HashSet::from([100, 101]);
-        assert_eq!(new_child_studio_pids(&running, &mut known), [102, 103, 105]);
+        assert_eq!(
+            new_child_studio_pids(&running, &mut known),
+            [102, 103, 105, 106]
+        );
         assert!(new_child_studio_pids(&running, &mut known).is_empty());
     }
 }

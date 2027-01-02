@@ -3857,6 +3857,19 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: Hold) -> 
         || !setup.differences.is_empty()
         || !setup.unsynced_paths.is_empty();
     let anonymous = |text: &str| text.replace(&context.root, "<root>");
+    let conflicts = setup.conflicts.iter().cloned().map(|mut conflict| {
+        conflict.files_changed_at = None;
+        format!("{conflict:?}")
+    });
+    let mut conflicts = conflicts.collect::<Vec<_>>();
+    for name in &drawn.numbered_apart {
+        for conflict in &mut conflicts {
+            for number in 1..9 {
+                *conflict = conflict.replace(&format!("{name}[{number}]"), name);
+            }
+        }
+        conflicts.sort();
+    }
     let started = Started {
         outcome: outcome.map_or_else(|error| anonymous(&format!("{error:#}")), |()| "ok".into()),
         setup: format!(
@@ -3864,12 +3877,7 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: Hold) -> 
             setup.mode,
             setup.error.as_deref().map(anonymous),
             setup.resolution_required,
-            (setup.conflicts.iter().cloned())
-                .map(|mut conflict| {
-                    conflict.files_changed_at = None;
-                    conflict
-                })
-                .collect::<Vec<_>>(),
+            conflicts,
             setup.differences,
             setup.unsynced_paths
         ),
@@ -4141,6 +4149,7 @@ fn seeded_starts_over_a_held_pull_end_as_a_capture_and_merge_do() {
             997_101_354,
             998_008_940,
             2_900_000_222,
+            2_900_002_472,
         ],
         run_drawn_start_seed,
     );

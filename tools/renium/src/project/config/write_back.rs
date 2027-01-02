@@ -35,9 +35,9 @@ use super::projection::{
 };
 use super::projection_references::{complete_outward_references, id_in_file, rojo_references};
 use super::syncback::{
-    ProjectedPart, StagedServices, export_model_json, is_nested_project_path,
-    model_json_bytes_are_hierarchical, owners_in, projection_copy, reverse_model_bytes,
-    reversible_bytes, stabilize_reference_indices,
+    ProjectedPart, StagedServices, export_model_json, extracted_settings_document,
+    is_nested_project_path, model_json_bytes_are_hierarchical, owners_in, projection_copy,
+    reverse_model_bytes, reversible_bytes, stabilize_reference_indices,
 };
 use super::{
     FilterRule, LoadedProject, ProjectTarget, ProjectionFieldOwner, ProjectionStage,
@@ -295,6 +295,16 @@ impl<'a> Lookup<'a> {
         })
     }
 
+    /// What stands at `target`, alone.
+    pub(super) fn part(&self, target: &[String]) -> Option<SettingsBytecode> {
+        let (mut rows, mut below) = (Vec::new(), vec![self.at(target)?]);
+        while let Some(row) = below.pop() {
+            rows.push(row);
+            below.extend(self.children[row].iter().rev());
+        }
+        Some(extracted_settings_document(self.document, &rows))
+    }
+
     /// The instance at `target` and the others of its name there, by their
     /// numbers. With a `class` those of another one that a script file or a
     /// folder of their own can hold are left out.
@@ -400,8 +410,13 @@ pub(super) fn studio_place(
     target: &[String],
 ) -> Option<Vec<String>> {
     let id = &made.document.instances[made.at(target)?].settings_id;
-    let index = studio.by_id(id).or_else(|| studio.at(target))?;
-    Some(studio.exact_path(index))
+    let there = studio.at(target);
+    let is_it = there.is_some_and(|row| studio.document.instances[row].settings_id == *id);
+    let index = match is_it {
+        true => there,
+        false => studio.by_id(id).or(there),
+    };
+    index.map(|index| studio.exact_path(index))
 }
 
 #[derive(Clone, Copy)]
@@ -473,6 +488,11 @@ impl<'a> Studio<'a> {
         }
     }
 
+    fn has(&self, target: &[String]) -> bool {
+        let held = self.lookups.get(target[0].as_str());
+        held.is_some_and(|held| held.at(target).is_some())
+    }
+
     /// Whether Studio holds all that a file gives as `made` has it.
     fn holds(&self, given: &Given<'_>, made: &Composed, places: &Lookups<'_>) -> bool {
         let lost = |target: &[String]| {
@@ -502,8 +522,8 @@ impl<'a> Studio<'a> {
                     _ => None,
                 };
                 match (
-                    made.services.held(&transform.target).ok(),
-                    place.and_then(|place| self.services.held(&place).ok()),
+                    made.services.held(places, &transform.target).ok(),
+                    place.and_then(|place| self.services.held(&self.lookups, &place).ok()),
                 ) {
                     (Some(made), Some(studio)) => projected_parts_alike(made, studio),
                     (made, studio) => made.is_none() && studio.is_none() || lost(&transform.target),
@@ -562,11 +582,11 @@ fn values_unkept(
         }
     }
     for transform in &given.made {
-        let made = with_texts(made.services.held(&transform.target).ok()?);
+        let made = with_texts(made.services.held(places, &transform.target).ok()?);
         let service = transform.target[0].as_str();
         let (own, there) = (places.get(service)?, studio.lookups.get(service)?);
         let place = place_there(own, there, &transform.target)?;
-        let mut held = with_texts(studio.services.held(&place).ok()?);
+        let mut held = with_texts(studio.services.held(&studio.lookups, &place).ok()?);
         align_settings_ids_to_reference(&made, &mut held);
         let names = names_of(&transform.target);
         let (root, above) = names.split_last()?;
@@ -957,7 +977,7 @@ pub(super) fn described_as_held(
                 }
             }
             (Some(None), _, Some(given))
-                if !(given.made.iter()).any(|made| studio.services.held(&made.target).is_ok()) =>
+                if !(given.made.iter()).any(|made| studio.has(&made.target)) =>
             {
                 side.insert(path, None);
                 continue;
@@ -993,14 +1013,14 @@ pub(super) fn described_as_held(
     side.retain(|path, bytes| {
         current(loaded, path).map_or(true, |held| held.as_ref() != bytes.as_ref())
     });
-    if side.is_empty() {
-        drop((own, places, then));
-        return Ok((now, side, unheld.into_values().collect()));
-    }
-    let composed = with_files(loaded, &side, |loaded| {
-        Composed::of(loaded, services, (Some(&root), true))
-    });
-    let composed = composed.context("The files as Studio holds their instances do not build")?;
+    drop((own, places, then));
+    let composed = match side.is_empty() {
+        true => now,
+        false => with_files(loaded, &side, |loaded| {
+            Composed::of(loaded, services, (Some(&root), true))
+        })
+        .context("The files as Studio holds their instances do not build")?,
+    };
     let files = composed.files();
     let places = lookups(&composed.services);
     for path in written {
@@ -1017,8 +1037,9 @@ pub(super) fn described_as_held(
 
 fn not_said(loaded: &LoadedProject, path: &Path, given: &Given<'_>) -> Unheld {
     let named = |path: &Path| exact_path_key(path.strip_prefix(&loaded.root).unwrap_or(path));
+    let made = &given.made;
     let given = (given.fields.iter().map(|owner| &owner.target))
-        .chain(given.made.iter().map(|made| &made.target))
+        .chain(made.iter().map(|made| &made.target))
         .collect::<Vec<_>>();
     let mut targets = (given.iter())
         .map(|target| names_of(target).join("."))
@@ -1028,7 +1049,16 @@ fn not_said(loaded: &LoadedProject, path: &Path, given: &Given<'_>) -> Unheld {
         Some((file, service)) => (named(file), format!("-s {service} --replace-studio")),
         None => (named(path), named(path)),
     };
-    let note = cannot_say(&crate::system::text::few(&targets), &file, &push);
+    let targets = crate::system::text::few(&targets);
+    // Its own file holds the text alone.
+    let is_text = |made: &ProjectionTransform| {
+        !made.is_named && matches!(made.format, Some(AdapterFormat::Text | AdapterFormat::Csv))
+    };
+    let keep = match made.iter().any(|made| is_text(made)) {
+        true => named(&path.with_extension("meta.json")),
+        false => "that file".to_string(),
+    };
+    let note = cannot_say(&targets, &file, &keep, &push);
     Unheld {
         service: given[0][0].clone(),
         path: path.to_path_buf(),
@@ -1037,9 +1067,9 @@ fn not_said(loaded: &LoadedProject, path: &Path, given: &Given<'_>) -> Unheld {
     }
 }
 
-pub(super) fn cannot_say(targets: &str, file: &str, push: &str) -> String {
+pub(super) fn cannot_say(targets: &str, file: &str, keep: &str, push: &str) -> String {
     format!(
-        "Studio changed {targets} in a way {file} cannot say. Write it into that file to keep it; `rbx ps {push}` then makes Studio what the file says."
+        "Studio changed {targets} in a way {file} cannot say. Write it into {keep} to keep it; `rbx ps {push}` then makes Studio what the file says."
     )
 }
 
@@ -1190,8 +1220,8 @@ fn made_as_held(
         true => path.to_path_buf(),
         false => moved_file(loaded, path, target, &place)?,
     };
-    let mut made = with_texts(made.services.held(target)?);
-    let mut held = with_texts(studio.services.held(&place)?);
+    let mut made = with_texts(made.services.held(places, target)?);
+    let mut held = with_texts(studio.services.held(&studio.lookups, &place)?);
     held.instances[0].name.clone_from(&names[names.len() - 1]);
     align_settings_ids_to_reference(&made, &mut held);
     let root = std::slice::from_ref(&names[names.len() - 1]);

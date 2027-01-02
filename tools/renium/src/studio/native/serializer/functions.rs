@@ -503,16 +503,118 @@ mod tests {
         let asked = |universe, place, group, kind| {
             publish_as_input(universe, place, group, true, false, true, kind)
         };
-        let input = asked(7, 8, 9, 10).unwrap();
-        let words = [20, 32, 36, 40, 44]
-            .map(|at| u32::from_le_bytes(input.bytes[at..at + 4].try_into().unwrap()));
-        assert_eq!((input.mode, words), (11, [11, 1, 0, 1, 32]));
-        let named = [7u64, 8, 9, 10].map(u64::to_le_bytes).concat();
-        assert_eq!(input.bytes[56..], named);
+        let others = publish_as_input(7, 8, 9, false, true, false, 10);
+        for (input, may) in [(asked(7, 8, 9, 10), [1, 0, 1]), (others, [0, 1, 0])] {
+            let input = input.unwrap();
+            let [mode, publish, retry, open, kinds] = [20, 32, 36, 40, 44]
+                .map(|at| u32::from_le_bytes(input.bytes[at..at + 4].try_into().unwrap()));
+            assert_eq!((input.mode, mode, kinds), (11, 11, 32));
+            assert_eq!([publish, retry, open], may);
+            let named = [7u64, 8, 9, 10].map(u64::to_le_bytes).concat();
+            assert_eq!(input.bytes[56..], named);
+        }
         for (universe, place, group, kind) in
             [(0, 8, 9, 10), (7, 0, 9, 10), (7, 8, -1, 10), (7, 8, 9, 0)]
         {
             assert!(asked(universe, place, group, kind).is_err());
+        }
+    }
+
+    /// The helper in Studio reads the function, three numbers and how many
+    /// bytes come after them.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn what_is_played_to_a_client_goes_to_its_function_with_its_numbers() {
+        use GamepadAction::{Button, Stick, Trigger, Wait};
+        let told = |(name, input): Played| {
+            let number =
+                |at: usize| i32::from_le_bytes(input.bytes[at..at + 4].try_into().unwrap());
+            assert_eq!(number(20), input.mode as i32);
+            assert_eq!(number(44) as usize, input.bytes.len() - 56);
+            let after = input.bytes[56..].chunks(4);
+            let after = after.map(|axis| f32::from_le_bytes(axis.try_into().unwrap()));
+            (
+                name,
+                input.mode,
+                [32, 36, 40].map(number),
+                after.collect::<Vec<_>>(),
+            )
+        };
+        let (pad, name) = (VIRTUAL_DEVICE_ID, "a control");
+        let action = |action| told(gamepad_action(action).unwrap());
+        let key = |at, down| {
+            let name = "Space".to_owned();
+            told(native_input(&NativeInput { code: 32, name, at }, down))
+        };
+        for (played, function, mode, numbers, axes) in [
+            (
+                told(gamepad_connection(true)),
+                "HandleGamepadConnect",
+                6,
+                [pad, 0, 0],
+                vec![],
+            ),
+            (
+                told(gamepad_connection(false)),
+                "HandleGamepadDisconnect",
+                7,
+                [pad, 0, 0],
+                vec![],
+            ),
+            (
+                action(Button {
+                    name,
+                    key_code: 1000,
+                    pressed: true,
+                }),
+                "HandleGamepadButtonInput",
+                8,
+                [pad, 1000, 1],
+                vec![],
+            ),
+            (
+                action(Stick {
+                    name,
+                    key_code: 1016,
+                    x: 0.5,
+                    y: -1.0,
+                }),
+                "HandleGamepadAxisInput",
+                9,
+                [pad, 1016, 0],
+                vec![0.5, -1.0, 0.0],
+            ),
+            (
+                action(Trigger {
+                    name,
+                    key_code: 1007,
+                    value: 0.25,
+                }),
+                "HandleGamepadAxisInput",
+                9,
+                [pad, 1007, 0],
+                vec![0.0, 0.0, 0.25],
+            ),
+            (key(None, true), "SendKeyEvent", 12, [1, 32, 0], vec![]),
+            (key(None, false), "SendKeyEvent", 12, [0, 32, 0], vec![]),
+            (
+                key(Some((7, 9)), true),
+                "SendMouseButtonEvent",
+                13,
+                [7, 9, 65],
+                vec![],
+            ),
+        ] {
+            assert_eq!(played, (function, mode, numbers, axes));
+        }
+        assert!(gamepad_action(Wait { ms: 5 }).is_none());
+        #[cfg(target_os = "macos")]
+        for (name, mode) in [("PublishPackage", 14), ("SetPackageVersion", 15u32)] {
+            let input = package_input(name, 0x1234);
+            assert_eq!(input.mode, mode);
+            assert_eq!(input.bytes[20..24], mode.to_le_bytes());
+            assert_eq!(input.bytes[44..48], 8u32.to_le_bytes());
+            assert_eq!(input.bytes[56..], 0x1234u64.to_le_bytes());
         }
     }
 

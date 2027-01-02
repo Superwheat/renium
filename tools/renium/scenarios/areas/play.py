@@ -1050,22 +1050,26 @@ def what_waits_behind_an_edit_holder(ctx: Context):
     ctx.expect(holder.result(timeout=60).get("results") == [1], "holder result")
 
 
+def _holds(ctx: Context, *player: str):
+    """A run in the background on this client that ends only once another one there lets it go."""
+    holder = _bg(ctx, "lc", "-t", "3600", "_G.letGo = nil repeat task.wait() until _G.letGo return true", *player, timeout=120)
+    time.sleep(1)
+    return holder
+
+
 def _runs_beside(ctx: Context, holder, player: str):
-    """Another run on this client goes ahead of the end of the holder, which has run for a second. The client's own
-    clock tells: without a window a wait of 40 s passes in a few."""
+    """Another run on this client goes ahead of the end of the holder, which waits for it."""
     ctx.expect(not holder.done(), f"the holder of client {player} ended before the next run: {holder.done() and holder.result().json}")
-    beside = _clock(ctx, player)
-    held = holder.result(timeout=120).get("results")[0]
-    ctx.expect(beside < held, f"client {player} ran at {beside}, its holder until {held}")
+    ctx.rbx("lc", "_G.letGo = true return true", player, timeout=60)
+    ctx.expect(holder.result(timeout=120).get("results") == [True], f"the holder of client {player}: {holder.result().json}")
 
 
 def play_runtimes_gate_separately(ctx: Context):
-    """PLAY-056: beside a 40 s run on client 1, client 2 and Edit answer at once, and the next client 1 run
+    """PLAY-056: beside a long run on client 1, client 2 and Edit answer at once, and the next client 1 run
     goes ahead without a busy answer."""
     _play(ctx, "-p", "2")
     try:
-        holder = _bg(ctx, "lc", "task.wait(40) return os.clock()", "1", timeout=120)
-        time.sleep(1)
+        holder = _holds(ctx, "1")
         other = ctx.rbx("lc", "return 2", "2", timeout=60)
         ctx.expect(other.get("results") == [2] and other.seconds < 2, f"client 2 ({other.seconds:.1f}s): {other.json}")
         edit = ctx.rbx("l", "--edit", "return 3", timeout=60)
@@ -1092,15 +1096,13 @@ def play_gates_follow_the_requests_client(ctx: Context):
     try:
         added = ctx.rbx("play", "--add-players", "1", timeout=300)
         ctx.expect(added.get("added") == ["Player3"], f"a third client joined: {added.json}")
-        holder = _bg(ctx, "lc", "task.wait(40) return os.clock()", "3", timeout=120)
-        time.sleep(1)
+        holder = _holds(ctx, "3")
         _runs_beside(ctx, holder, "3")
     finally:
         _stop(ctx)
     _play(ctx)
     try:
-        bare = _bg(ctx, "lc", "task.wait(40) return os.clock()", timeout=120)
-        time.sleep(1)
+        bare = _holds(ctx)
         edit = ctx.rbx("l", "--edit", "return 3", timeout=60)
         ctx.expect(edit.get("results") == [3] and edit.seconds < 2, f"Edit beside a bare client holder ({edit.seconds:.1f}s): {edit.json}")
         _runs_beside(ctx, bare, "1")

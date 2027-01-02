@@ -254,7 +254,7 @@ fn align_settings_bytes_oracle(
     let keep_camera = |observed: &mut SettingsBytecode| {
         viewport_camera
             .as_ref()
-            .is_some_and(|camera| keep_reference_viewport_camera(camera, observed))
+            .is_some_and(|camera| keep_reference_viewport_camera(camera, observed, true))
     };
     let topology_matches = settings_topology_matches(&reference, &observed);
     let positionally_equivalent = topology_matches
@@ -279,7 +279,7 @@ fn align_settings_bytes_oracle(
     let keep_camera = |observed: &mut SettingsBytecode| {
         viewport_camera
             .as_ref()
-            .is_some_and(|camera| keep_reference_viewport_camera(camera, observed))
+            .is_some_and(|camera| keep_reference_viewport_camera(camera, observed, true))
     };
     // A store whose instances stand where the reference's stand, under the
     // same ids, already carries the reference's identities: nothing is left

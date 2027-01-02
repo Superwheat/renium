@@ -49,6 +49,7 @@ struct Studio {
             std::printf("nothing tested: this Wine has no Direct3D 11\n");
             std::exit(0);
         }
+        if (FAILED(made)) std::fprintf(stderr, "no graphics device (%08lX): only who is signed in on a desktop has one\n", made);
         CHECK(SUCCEEDED(made));
     }
     void Resize(unsigned width, unsigned height) {

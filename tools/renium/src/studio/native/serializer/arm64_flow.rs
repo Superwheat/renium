@@ -625,6 +625,20 @@ impl<'a> Flow<'a> {
         Some(Some(state))
     }
 
+    /// The value in a register of 64 or 32 bits.
+    fn narrow(&self, value: Value, wide: bool) -> Value {
+        if wide { value } else { self.cut(value, 32) }
+    }
+
+    /// The lowest bits of a value, which stays what it is where it is unknown
+    /// or has no others.
+    fn cut(&self, value: Value, bits: u32) -> Value {
+        let number = self.known(value).filter(|number| number >> bits != 0);
+        number.map_or(value, |number| {
+            Value::constant(number & u64::MAX >> (64 - bits))
+        })
+    }
+
     fn differs(&self, left: Value, right: Value) -> Option<bool> {
         if left == right {
             return Some(false);
@@ -655,7 +669,7 @@ impl<'a> Flow<'a> {
             return Some(true);
         }
         let holds = if kind == 0 && condition >> 1 == 0 {
-            !self.differs(left, right)?
+            !self.differs(self.narrow(left, wide), self.narrow(right, wide))?
         } else {
             let (left, right) = (self.known(left)?, self.known(right)?);
             let bits = if wide { 64 } else { 32 };
@@ -788,6 +802,7 @@ impl<'a> Flow<'a> {
                         let left = state.registers[base as usize];
                         let subtract = word & (1 << 30) != 0;
                         let result = self.sum(left, Some(right), subtract);
+                        let result = result.map(|value| self.narrow(value, wide));
                         if word & (1 << 29) != 0 {
                             if let Some((at, size)) = left.and_then(|left| self.source_of(left)) {
                                 outcome.compared.insert((at, size, right.offset as u64));
@@ -918,11 +933,10 @@ impl<'a> Flow<'a> {
             let left = state.read(base);
             let invert = word & (1 << 21) != 0;
             let kind = word >> 29 & 3;
-            if kind == 1 && !invert && base == 31 {
-                return right;
-            }
-            if kind == 1 && !invert && right == Some(Value::constant(0)) {
-                return left;
+            let zero = Some(Value::constant(0));
+            if kind == 1 && !invert && (base == 31 || right == zero) {
+                let moved = if base == 31 { right } else { left };
+                return moved.map(|value| self.narrow(value, wide));
             }
             if kind == 3 {
                 state.comparison =
@@ -980,6 +994,7 @@ impl<'a> Flow<'a> {
                 });
             }
             let result = self.sum(left, right, subtract);
+            let result = result.map(|value| self.narrow(value, wide));
             if extended && word & (1 << 29) == 0 && word & 31 == 31 {
                 state.registers[31] = result;
             }
@@ -994,8 +1009,8 @@ impl<'a> Flow<'a> {
                 self.condition(state, word >> 12 & 15)
             };
             return match taken {
-                Some(true) => left,
-                Some(false) if plain => right,
+                Some(true) => left.map(|value| self.narrow(value, wide)),
+                Some(false) if plain => right.map(|value| self.narrow(value, wide)),
                 Some(false) => {
                     let number = self.known(right?)?;
                     Some(Value::constant(
@@ -1089,6 +1104,10 @@ impl<'a> Flow<'a> {
             return;
         }
         let operation = word >> 22 & 3;
+        if !vector && word >> 30 == 3 && operation == 2 {
+            // PRFM reads ahead and changes nothing.
+            return;
+        }
         let size: u8 = if vector && operation & 2 != 0 {
             16
         } else {
@@ -1138,6 +1157,14 @@ impl<'a> Flow<'a> {
             operation != 0
         };
         self.access(dst, target, size, vector, load, state, outcome);
+        if !vector && operation & 2 != 0 {
+            let bits = u32::from(size) * 8;
+            let number = state.read(dst).and_then(|value| self.known(value));
+            if let Some(number) = number.filter(|number| number >> (bits - 1) & 1 != 0) {
+                let value = Value::constant(number | u64::MAX << (bits - 1));
+                state.set(dst, Some(self.narrow(value, operation == 2)));
+            }
+        }
         if let Some(offset) = advance {
             state.registers[base as usize] = at.map(|at| at.add(offset));
         }
@@ -1168,6 +1195,10 @@ impl<'a> Flow<'a> {
         } else {
             state.read(register)
         };
+        let value = value.map(|value| match size {
+            1 | 2 | 4 => self.cut(value, u32::from(size) * 8),
+            _ => value,
+        });
         if let Some(address) = address {
             state.store(address, size, value);
             if address.root != Root::Stack {
@@ -1254,10 +1285,16 @@ mod tests {
         fn word(&self, _address: u64, _size: usize) -> Option<u64> {
             None
         }
+        fn allocates(&self, address: u64) -> bool {
+            address == ALLOCATOR
+        }
     }
 
-    fn run(functions: &[&[u32]]) -> Outcome {
-        let code = Code(
+    const ALLOCATOR: u64 = 0x8000;
+    const UNKNOWN: u64 = 0x9000;
+
+    fn code(functions: &[&[u32]]) -> Code {
+        Code(
             (0..)
                 .step_by(0x100)
                 .zip(functions)
@@ -1268,19 +1305,319 @@ mod tests {
                     )
                 })
                 .collect(),
-        );
+        )
+    }
+
+    fn run(functions: &[&[u32]]) -> Outcome {
+        let code = code(functions);
         Flow::new(&code).run(0, &[], &mut |_, _, _| true).unwrap()
+    }
+
+    /// What x0 holds where the function returns.
+    fn returned(words: &[u32]) -> Option<Value> {
+        run(&[words]).exit.unwrap().register(0)
+    }
+
+    fn compare(left: u32, right: u32) -> u32 {
+        0xeb00_001f | right << 16 | left << 5
+    }
+    fn compare_number(left: u32, number: u32) -> u32 {
+        0xf100_001f | number << 10 | left << 5
+    }
+    /// The first where the comparison found both equal.
+    fn select(to: u32, first: u32, other: u32) -> u32 {
+        0x9a80_0000 | other << 16 | first << 5 | to
+    }
+    fn skip_equal(count: u32) -> u32 {
+        0x5400_0000 | (count + 1) << 5
+    }
+
+    /// What one of Apple's processors left in x0 of each of these.
+    #[test]
+    fn known_numbers_come_out_as_a_processor_has_them() {
+        let mut wrong = Vec::new();
+        for line in include_str!("arm64_flow_tests.txt").lines() {
+            let [text, result, words] =
+                <[&str; 3]>::try_from(line.split(" | ").collect::<Vec<_>>()).unwrap();
+            let words = words.split(' ');
+            let words = words.map(|word| u32::from_str_radix(word, 16).unwrap());
+            let value = returned(&words.collect::<Vec<_>>());
+            let result = u64::from_str_radix(result, 16).unwrap();
+            if value != Some(Value::constant(result)) {
+                wrong.push(format!("{text}: {value:x?}, not {result:x}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        let in_place = 0x1000_0080;
+        assert_eq!(
+            returned(&[mov(9, 9), in_place, RET]),
+            Some(Value::constant(20)),
+            "an address 16 bytes on"
+        );
+        let (aligned, down) = (0x927c_ed3f, add(0, SP, 0));
+        let stack = returned(&[set(9, 0x1008), aligned, down, RET]);
+        assert_eq!(stack, Some(Value::constant(0x1000)), "an aligned stack");
+    }
+
+    #[test]
+    fn a_comparison_counts_where_every_path_made_it() {
+        let paths = |number| {
+            [
+                set(9, 1),
+                skip_zero(1, 3),
+                compare_number(9, 1),
+                select(0, 3, 4),
+                RET,
+                compare_number(9, number),
+                jump(24, 12),
+            ]
+        };
+        assert_eq!(returned(&paths(1)), Some(Value::argument(3)));
+        assert_eq!(returned(&paths(2)), None);
+        let back = 0x5400_0001 | (-1i32 as u32 & 0x7ffff) << 5;
+        let rounds = [mov(9, 1), compare(1, 2), back, mov(0, 9), RET];
+        assert_eq!(returned(&rounds), Some(Value::argument(1)));
+
+        let over_a_call = [
+            set(9, 1),
+            compare_number(9, 1),
+            call(8, UNKNOWN),
+            select(0, 0, 1),
+            RET,
+        ];
+        assert_eq!(returned(&over_a_call), None);
+        let (other, plus_one) = (select(0, 2, 3), select(0, 2, 2) | 1 << 10);
+        for (choice, expected) in [
+            (select(0, 2, 2), Some(Value::argument(2))),
+            (other, None),
+            (plus_one, None),
+        ] {
+            assert_eq!(returned(&[compare(1, 2), choice, RET]), expected);
+        }
+    }
+
+    /// Objects of the function are not null, and equal is what has one name.
+    #[test]
+    fn only_paths_that_can_be_taken_are_looked_at() {
+        let calls = |words: &[u32]| run(&[words]).calls.len();
+        for (object, expected) in [(0, 0), (1, 1)] {
+            let asked = [skip_nonzero(object, 1), call(4, UNKNOWN), RET];
+            assert_eq!(calls(&asked), expected, "x{object}");
+            for comparison in [
+                compare_number(object, 0),
+                compare(object, ZERO),
+                compare(ZERO, object),
+            ] {
+                let asked = [
+                    comparison,
+                    skip_equal(1),
+                    jump(8, 16),
+                    call(12, UNKNOWN),
+                    RET,
+                ];
+                assert_eq!(calls(&asked), expected, "x{object} {comparison:x}");
+            }
+        }
+        let same = [compare(1, 1), skip_equal(1), call(8, UNKNOWN), RET];
+        assert_eq!(calls(&same), 0);
+        let made = [
+            call(0, ALLOCATOR),
+            skip_nonzero(0, 1),
+            call(8, UNKNOWN),
+            RET,
+        ];
+        assert_eq!(calls(&made), 1);
+        for stop in [0xd420_0020, 0] {
+            let stops = [mov(0, 2), skip_zero(1, 2), mov(0, 3), stop, RET];
+            assert_eq!(returned(&stops), Some(Value::argument(2)), "{stop:x}");
+        }
+        let two_ends = [mov(0, 2), skip_zero(1, 1), RET, mov(0, 3), RET];
+        assert_eq!(returned(&two_ends), None);
+    }
+
+    #[test]
+    fn what_a_branch_was_decided_by_is_told() {
+        let outcome = run(&[&[
+            load(9, 1, 8),
+            compare(2, 9),
+            skip_equal(1),
+            mov(10, 10),
+            skip_zero(3, 1),
+            mov(10, 10),
+            RET,
+        ]]);
+        let word = Value::argument(1).add(8);
+        let tested = [word, Value::argument(2), Value::argument(3)].map(|value| (value, 8));
+        assert_eq!(outcome.tested, BTreeSet::from(tested));
+    }
+
+    #[test]
+    fn calls_are_told_once_and_by_what_they_are() {
+        // The second round comes to it with another argument.
+        let rounds = run(&[&[
+            mov(20, 3),
+            mov(0, 2),
+            call(8, UNKNOWN),
+            skip_zero(20, 2),
+            mov(0, 20),
+            jump(20, 8),
+            RET,
+        ]]);
+        assert_eq!(rounds.calls.len(), 1);
+        assert_eq!(rounds.calls[0].arguments[0], None);
+
+        let itself = [skip_zero(1, 1), call(4, 0), RET];
+        let outcome = Flow::new(&code(&[&itself])).run(0, &[], &mut |_, _, _| false);
+        let targets = outcome.unwrap().calls;
+        let targets = targets.iter().map(|call| call.target).collect::<Vec<_>>();
+        assert_eq!(targets, [Some(Value::constant(0))]);
+
+        let leaves = returned(&[mov(0, 2), jump_register(3), mov(0, 4), RET]);
+        assert_eq!(leaves, Some(Value::result(4, 0)));
+        let keeps = [mov(19, 2), call(4, 0x100), mov(0, 19), RET];
+        let outcome = run(&[&keeps, &[mov(19, 1), RET]]);
+        assert_eq!(outcome.exit.unwrap().register(0), Some(Value::argument(2)));
+    }
+
+    #[test]
+    fn a_function_that_takes_too_many_steps_is_given_up() {
+        let code = code(&[&[mov(9, 1), mov(10, 1), mov(11, 1), RET]]);
+        let within = |steps| (Flow::new(&code).within(steps)).run(0, &[], &mut |_, _, _| true);
+        assert!(within(3).is_none() && within(4).is_some());
+    }
+
+    #[test]
+    fn a_word_is_the_same_until_a_call_may_have_changed_it() {
+        let stored = |words: &[u32]| {
+            let stores = run(&[words]).stores.into_iter();
+            stores
+                .map(|(_, _, value)| value.unwrap())
+                .collect::<Vec<_>>()
+        };
+        let no_call = stored(&[
+            load(9, 1, 8),
+            skip_zero(3, 1),
+            mov(11, 11),
+            load(10, 1, 8),
+            store(9, 2, 0),
+            store(10, 2, 8),
+            RET,
+        ]);
+        assert_eq!(no_call[0], no_call[1]);
+        let called_on_one_path = stored(&[
+            mov(21, 1),
+            mov(22, 2),
+            mov(23, 3),
+            call(12, UNKNOWN),
+            mov(0, ZERO),
+            mov(1, ZERO),
+            load(20, 21, 8),
+            skip_nonzero(23, 4),
+            load(9, 21, 8),
+            store(20, 22, 0),
+            store(9, 22, 8),
+            RET,
+            call(48, UNKNOWN),
+            mov(0, ZERO),
+            mov(1, ZERO),
+            jump(60, 32),
+        ]);
+        assert_ne!(called_on_one_path[0], called_on_one_path[1]);
+        // What the program file holds stays what it is.
+        let of_the_file = stored(&[
+            mov(21, 1),
+            mov(22, 2),
+            set(24, 0x4000),
+            load(25, 24, 0),
+            load(20, 21, 8),
+            call(20, UNKNOWN),
+            load(9, 24, 0),
+            load(10, 21, 8),
+            store(25, 22, 0),
+            store(9, 22, 8),
+            store(20, 22, 16),
+            store(10, 22, 24),
+            RET,
+        ]);
+        assert_eq!(of_the_file[0], of_the_file[1]);
+        assert_ne!(of_the_file[2], of_the_file[3]);
+    }
+
+    #[test]
+    fn a_slot_of_the_stack_holds_what_every_path_left_there() {
+        let second = Some(Value::argument(2));
+        for (form, one, other, expected) in [
+            ("both", store(2, SP, 8), store(2, SP, 8), second),
+            ("each another", store(2, SP, 8), store(3, SP, 8), None),
+            ("the first", store(2, SP, 8), mov(9, 9), None),
+            ("the other", mov(9, 9), store(2, SP, 8), None),
+        ] {
+            let words = [
+                sub(SP, SP, 32),
+                skip_zero(1, 3),
+                one,
+                load(0, SP, 8),
+                RET,
+                other,
+                jump(24, 12),
+            ];
+            assert_eq!(returned(&words), expected, "{form}");
+        }
+        let (at_28, at_20) = (0xf841_c3e0, 0xf841_43e0);
+        for (kept, part) in [(2, at_28), (ZERO, at_20)] {
+            let words = [sub(SP, SP, 64), store(kept, SP, 24), part, RET];
+            let outcome = run(&[&words]);
+            assert_eq!(outcome.exit.unwrap().register(0), None, "{part:x}");
+            assert_eq!(outcome.stores, [], "the stack is nobody else's");
+        }
+        for sum in [0x8b02_003f, 0x8b02_0025] {
+            let words = [sub(SP, SP, 32), store(2, SP, 8), sum, load(0, SP, 8), RET];
+            assert_eq!(returned(&words), second, "{sum:x} leaves the stack");
+        }
+        let (difference, exclusive) = (0xcb02_0120, 0xc85f_fc20);
+        assert_eq!(returned(&[set(9, 5), difference, RET]), None);
+        assert_eq!(returned(&[mov(0, 2), exclusive, RET]), None);
+    }
+
+    #[test]
+    fn a_call_may_change_what_it_gets_a_pointer_to_and_no_more() {
+        let left = |pointer| {
+            let outcome = run(&[&[
+                sub(SP, SP, 64),
+                set(9, 5),
+                store(9, SP, 8),
+                store(9, SP, 40),
+                pointer,
+                call(20, UNKNOWN),
+                load(0, SP, 8),
+                load(1, SP, 40),
+                RET,
+            ]]);
+            let exit = outcome.exit.unwrap();
+            [0, 1].map(|at| exit.register(at) == Some(Value::constant(5)))
+        };
+        assert_eq!(left(add(0, SP, 16)), [true, false]);
+        assert_eq!(left(sub(0, 1, 4095)), [true, true]);
+
+        let (no_vector, store_vector) = (0x6f00_e401, 0x3d80_0261);
+        for (meanwhile, expected) in [
+            (mov(9, 9), Some(Value::constant(0))),
+            (call(8, UNKNOWN), None),
+        ] {
+            let words = [mov(19, 1), no_vector, meanwhile, store_vector, RET];
+            let stores = run(&[&words]).stores;
+            assert_eq!(stores, [(Value::argument(1), 16, expected)]);
+        }
     }
 
     /// The third argument reaches a call as its first one and the call's
     /// result is returned, however the compiler keeps them meanwhile.
     #[test]
     fn arguments_and_results_are_followed_through_any_registers_and_frames() {
-        let unknown = 0x9000;
         for (form, functions) in [
             (
                 "moved",
-                vec![vec![mov(9, 2), mov(0, 9), call(8, unknown), RET]],
+                vec![vec![mov(9, 2), mov(0, 9), call(8, UNKNOWN), RET]],
             ),
             (
                 "saved on the stack",
@@ -1289,17 +1626,17 @@ mod tests {
                     store(2, SP, 24),
                     mov(2, ZERO),
                     load(0, SP, 24),
-                    call(16, unknown),
+                    call(16, UNKNOWN),
                     add(SP, SP, 32),
                     RET,
                 ]],
             ),
-            ("tail call", vec![vec![mov(0, 2), jump(4, unknown)]]),
+            ("tail call", vec![vec![mov(0, 2), jump(4, UNKNOWN)]]),
             (
                 "through another function",
                 vec![
                     vec![mov(1, 2), call(4, 0x100), RET],
-                    vec![mov(0, 1), jump(0x104, unknown)],
+                    vec![mov(0, 1), jump(0x104, UNKNOWN)],
                 ],
             ),
             (
@@ -1309,7 +1646,7 @@ mod tests {
                     mov(0, 2),
                     jump(8, 16),
                     mov(0, 2),
-                    call(16, unknown),
+                    call(16, UNKNOWN),
                     RET,
                 ]],
             ),
@@ -1317,7 +1654,7 @@ mod tests {
             let functions = functions.iter().map(Vec::as_slice).collect::<Vec<_>>();
             let outcome = run(&functions);
             let call = outcome.calls.last().unwrap();
-            assert_eq!(call.target, Some(Value::constant(unknown)), "{form}");
+            assert_eq!(call.target, Some(Value::constant(UNKNOWN)), "{form}");
             assert_eq!(call.arguments[0], Some(Value::argument(2)), "{form}");
             assert_eq!(
                 outcome.exit.unwrap().register(0),
@@ -1332,7 +1669,7 @@ mod tests {
                     mov(0, 2),
                     skip_zero(1, 1),
                     mov(0, 1),
-                    call(12, unknown),
+                    call(12, UNKNOWN),
                     RET,
                 ],
             ),
@@ -1340,9 +1677,9 @@ mod tests {
                 "lost over a call",
                 vec![
                     mov(9, 2),
-                    call(4, unknown),
+                    call(4, UNKNOWN),
                     mov(0, 9),
-                    call(12, unknown),
+                    call(12, UNKNOWN),
                     RET,
                 ],
             ),
@@ -1353,7 +1690,7 @@ mod tests {
                     store(2, SP, 24),
                     store_byte(ZERO, SP, 25),
                     load(0, SP, 24),
-                    call(16, unknown),
+                    call(16, UNKNOWN),
                     RET,
                 ],
             ),

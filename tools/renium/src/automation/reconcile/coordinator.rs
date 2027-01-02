@@ -2914,6 +2914,20 @@ impl Coordinator {
                     .baseline
                     .as_mut()
                     .context("Reconciliation baseline is missing")?;
+                // Files that go back to it after a push are edits.
+                let root = Path::new(&context.root);
+                let since = last_sync
+                    .brought_since(root, &setup.key, |path| !super::derived_project_path(path))?;
+                if let Some(path) = since.first() {
+                    log_global(
+                        5,
+                        format_args!(
+                            "[renium] baseline: live start merges: {} was synced since",
+                            path.display()
+                        ),
+                    );
+                    return Ok(Some((studio_guard, studio_state, start)));
+                }
                 let pulled = pull_what_studio_moved(context, bridge, last_sync);
                 drop(StudioTrackingGuardRelease::new(
                     bridge,

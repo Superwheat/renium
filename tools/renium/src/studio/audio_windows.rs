@@ -637,6 +637,40 @@ mod tests {
     }
 
     #[test]
+    fn audio_real_auto_keeps_a_studio_silent_that_is_not_in_front() -> Result<()> {
+        if !runs_as_studio("audio_real_auto_keeps_a_studio_silent_that_is_not_in_front") {
+            return Ok(());
+        }
+        let dir = temp_dir("audio-auto");
+        let id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let (mut child, _) = AudioProcess::start(id, true)?;
+        let mut backend = Backend::new(child.child.id(), &dir)?;
+        backend.step(Action::Auto)?;
+        assert_eq!(child.tick("tick")?, (false, 0.23));
+        let before = backend.step(Action::Auto)?;
+        assert_eq!(child.tick("tick")?, (false, 0.23));
+        let silent = backend.step(Action::Auto)?;
+        assert!(silent.output_buffers > before.output_buffers);
+        assert!(silent.suppressed_buffers > before.suppressed_buffers);
+        assert!(!silent.focused && silent.muted_sessions == silent.sessions);
+        // a mute that somebody set in Windows stays until the Studio is in front
+        assert_eq!(child.tick("legacy-mute")?, (true, 0.23));
+        backend.step(Action::Auto)?;
+        assert_eq!(child.tick("tick")?, (true, 0.23));
+        backend.step_with_focus(Action::Mute, true)?;
+        assert_eq!(child.tick("tick")?, (true, 0.23));
+        assert_eq!(backend.step(Action::Off)?.muted_sessions, 1);
+        assert_eq!(backend.step(Action::Unmute)?.muted_sessions, 0);
+        assert_eq!(child.tick("tick")?, (false, 0.23));
+        backend.step(Action::Off)?;
+        drop(backend);
+        child.finish()?;
+        Ok(())
+    }
+
+    #[test]
     fn audio_real_sessions_restore_after_worker_restart() -> Result<()> {
         if !runs_as_studio("audio_real_sessions_restore_after_worker_restart") {
             return Ok(());
@@ -669,12 +703,15 @@ mod tests {
             backend.sessions.clear();
             drop(backend);
             restarted.step(Action::Off)?;
+            let owned = RestoreJournal::open(&dir)?.owned;
+            drop(restarted);
             let still_muted = volume.GetMute()?.as_bool();
             volume.SetMute(false, &CONTEXT)?;
             assert!(
                 !still_muted,
                 "Renium lost mute ownership after its worker restarted"
             );
+            assert!(owned.is_empty(), "{owned:?}");
             assert!(manual_volume.GetMute()?.as_bool());
             assert!((volume.GetMasterVolume()? - 0.23).abs() < 0.0001);
             client.Stop()?;
@@ -699,6 +736,7 @@ mod tests {
             for _ in 0..4 {
                 let status = backend.step_with_focus(Action::Auto, false)?;
                 assert!(status.error.is_none(), "{:?}", status.error);
+                assert!(status.sessions >= 2, "{}", status.sessions);
                 assert!(!first_volume.GetMute()?.as_bool());
                 backend.step_with_focus(Action::Auto, true)?;
                 assert!(!first_volume.GetMute()?.as_bool());

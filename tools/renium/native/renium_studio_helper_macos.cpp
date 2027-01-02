@@ -2287,7 +2287,9 @@ static bool ResolveImageText(
 using LeavesOut = bool (*)(void*, void*, void*, void*, void*, void*, void*, void*);
 static std::atomic<std::uint64_t> drawAllUntil{0}, drawnAnyway{0};
 static std::atomic<std::int32_t> holds{0};
-static std::atomic<std::uint32_t> mostFrames{0};
+static auto& framePace = *new renium_fps::Pace;
+// Where Studio keeps its own limit of pictures a second.
+static std::atomic<volatile std::int32_t*> studioLimit{nullptr};
 static std::atomic<LeavesOut> leavesOut{nullptr};
 static std::array<std::int32_t, 3> frameFields{};
 static std::atomic<LeavesOut>* leavesOutSlot = nullptr;
@@ -2299,11 +2301,10 @@ static bool DrawAll(void* self, void* a, void* b, void* c, void* d, void* e, voi
     const auto held = *field(count);
     holds.store(held, std::memory_order_relaxed);
     const bool all = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < drawAllUntil.load(std::memory_order_relaxed);
-    if (const auto most = mostFrames.load(std::memory_order_relaxed); all && most > 0)
-    {
-        static auto& pace = *new renium_fps::Pace;
-        std::this_thread::sleep_for(pace.Waits(self, renium_fps::Pace::Clock::now(), most));
-    }
+    if (all)
+        std::this_thread::sleep_for(framePace.Waits(self, renium_fps::Pace::Clock::now()));
+    else
+        framePace.Hold(0, nullptr);
     const bool lifted = held > 0 && all;
     if (lifted)
         *field(counter) = last;
@@ -2353,12 +2354,13 @@ static void DrawFrames(const Request& request, const std::string& fields)
             Replace(found, leavesOut, DrawAll);
             leavesOutSlot = found;
         }
-        mostFrames = most;
         drawAllUntil = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 5'000'000'000;
+        framePace.Hold(most, studioLimit);
     }
     else if (request.reserved == 1)
     {
         drawAllUntil = 0;
+        framePace.Hold(0, nullptr);
         if (leavesOutSlot)
             Replace(std::exchange(leavesOutSlot, nullptr), DrawAll, leavesOut);
     }
@@ -2511,10 +2513,9 @@ static bool HandleClient(int client)
     if (request.command == 8)
     {
         const auto fps = std::bit_cast<double>(request.factoryRva);
-        static std::atomic<volatile std::int32_t*> limit{nullptr};
         try
         {
-            // 3 tells where Studio keeps its own limit of pictures a second.
+            // 3 tells where `studioLimit` is.
             if (request.reserved == 3)
             {
                 std::intptr_t slide = 0;
@@ -2523,7 +2524,7 @@ static bool HandleClient(int client)
                 std::uintptr_t address = 0;
                 if (!header || !ResolveImageData(header, slide, request, request.executeRva, address, error))
                     throw std::runtime_error(error);
-                limit = reinterpret_cast<volatile std::int32_t*>(address);
+                studioLimit = reinterpret_cast<volatile std::int32_t*>(address);
                 response.status = 0;
                 WriteExact(client, &response, sizeof(response));
                 return false;
@@ -2533,7 +2534,7 @@ static bool HandleClient(int client)
                 (request.reserved != 1 && (path.empty() || (fps != 0 && !(fps >= 1 && fps <= 60)))))
                 throw std::runtime_error("invalid recording request");
             if (request.reserved != 1)
-                ReniumFilm(path, fps, static_cast<int>(request.executeRva), request.reserved / 2, limit);
+                ReniumFilm(path, fps, static_cast<int>(request.executeRva), request.reserved / 2, studioLimit);
             response.status = 0;
         }
         catch (const std::exception& error) { SetError(response, error.what()); }
@@ -2548,7 +2549,7 @@ static bool HandleClient(int client)
                 throw std::runtime_error("invalid frame request");
             DrawFrames(request, path);
             const bool lifted = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < drawAllUntil;
-            response.outputSize = (lifted ? 1 : 0) | (leavesOutSlot ? 2 : 0) | (ReniumStudioIsActive() ? 4 : 0)
+            response.outputSize = (lifted ? 1 : 0) | (leavesOutSlot ? 2 : 0) | (ReniumStudioIsActive() ? 4 : 0) | (lifted && framePace.most() ? 8 : 0)
                 | std::uint64_t{static_cast<std::uint32_t>(holds.load())} << 32;
             response.elapsedMicros = drawnAnyway;
             response.status = 0;

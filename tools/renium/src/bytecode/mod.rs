@@ -6253,8 +6253,7 @@ fn write_file_mutations(
         let files = paths.len() + case_moves.len() + links.len();
         notes = begin_writes(&history, files, &missing)?;
         for folder in missing {
-            fs::create_dir_all(&folder)
-                .with_context(|| format!("Failed to create {}", folder.display()))?;
+            make_folder(&folder)?;
             created_directories.push(folder);
         }
         let mut prepared = Vec::new();
@@ -6283,7 +6282,7 @@ fn write_file_mutations(
             }
             if path.is_file() {
                 set_path_readonly(path, false)?;
-                fs::remove_file(path)
+                retry_denied(|| fs::remove_file(path))
                     .with_context(|| format!("Failed to remove {}", path.display()))?;
             }
         }
@@ -6298,7 +6297,7 @@ fn write_file_mutations(
         }
         for link in &links {
             // It takes the link alone, also one that Windows holds as a folder.
-            fs::remove_dir_all(link)
+            retry_denied(|| fs::remove_dir_all(link))
                 .with_context(|| format!("Failed to remove {}", link.display()))?;
         }
         Ok(())
@@ -6320,7 +6319,7 @@ fn write_file_mutations(
     for (path, original) in paths.iter().zip(originals).rev() {
         let restore = if let Some(original) = original {
             if let Some(parent) = path.parent()
-                && let Err(create_error) = fs::create_dir_all(parent)
+                && let Err(create_error) = retry_denied(|| fs::create_dir_all(parent))
             {
                 rollback_errors.push(format!("{}: {create_error}", parent.display()));
                 continue;
@@ -6354,7 +6353,7 @@ fn write_file_mutations(
     created_directories.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
     created_directories.dedup_by(|left, right| exact_path_key(left) == exact_path_key(right));
     for directory in created_directories {
-        match fs::remove_dir(&directory) {
+        match retry_denied(|| fs::remove_dir(&directory)) {
             Ok(()) => {}
             Err(remove_error)
                 if matches!(

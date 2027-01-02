@@ -5890,6 +5890,21 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_launch_waits_until_closed_test_windows_are_gone() {
+        let studio = crate::tests::support::NamedProgram::start("RobloxStudio");
+        let pid = studio.id();
+        let (waited, gone) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            wait_for_studio_processes_to_exit(&[pid]);
+            waited.send(())
+        });
+        assert!(gone.recv_timeout(Duration::from_millis(500)).is_err());
+        drop(studio);
+        gone.recv_timeout(Duration::from_secs(8)).unwrap();
+    }
+
     #[test]
     fn a_lock_file_decides_which_package_manager_installs() {
         let root = crate::tests::support::temp_dir("package-manager");

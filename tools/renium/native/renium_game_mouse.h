@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <utility>
 
 // A game that turns its view with the mouse takes that of whoever is at the
@@ -36,7 +37,8 @@ static bool enters = false;
 static bool waits = false;
 static void* view = nullptr;
 // Tests were started here, and somebody clicked into the game of the last one.
-static bool knows = false, clicked = false;
+static bool knows = false;
+static std::atomic<bool> clicked{false};
 
 static void onFocus(void* before, void* now)
 {

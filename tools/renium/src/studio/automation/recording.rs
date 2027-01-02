@@ -1375,6 +1375,8 @@ fn drive_recording(
         }
         let step = (at.as_secs_f64() * options.fps).round() as u64;
         if step < last_step {
+            // The film is ahead after a pause: it takes none until then.
+            next_frame = started + shown(last_step);
             continue;
         }
         let step = step.max(last_step + 1);
@@ -2876,6 +2878,99 @@ mod tests {
         Ok(())
     }
 
+    /// A coder, and who waits until it has given everything back.
+    struct Watched(Box<dyn Coder>, #[allow(dead_code)] mpsc::Sender<()>);
+
+    impl Coder for Watched {
+        fn name(&self) -> &'static str {
+            self.0.name()
+        }
+
+        fn ahead(&self) -> usize {
+            self.0.ahead()
+        }
+
+        fn code(&mut self, planes: &[u8]) -> Result<Option<Coded>> {
+            self.0.code(planes)
+        }
+
+        fn rest(&mut self) -> Result<Option<Coded>> {
+            self.0.rest()
+        }
+    }
+
+    /// The media engine of a Mac, a graphics card, Windows or the processor.
+    #[test]
+    fn the_encoder_of_this_computer_films_what_it_was_given() -> Result<()> {
+        use super::super::recording_review::tests::shown;
+
+        let path = std::env::temp_dir().join(automation_token("recording-encoder"));
+        // No multiple of what a graphics card or a Mac lays its rows out in.
+        let (width, height) = (400, 176);
+        let light = |picture: usize| 40 + (picture * 37 % 160) as u8;
+        let film = |quality: f32, noise: bool| -> Result<u64> {
+            let options = RecordingOptions {
+                system_encoder: true,
+                quality,
+                ..options(&path)
+            };
+            let size = (width, height);
+            let (held, gone) = mpsc::channel();
+            let mut video: Box<dyn Video> = match fast_coder(size, &options) {
+                Ok(coder) => Box::new(Written::new(
+                    Box::new(Watched(coder, held)),
+                    size,
+                    &path,
+                    false,
+                )?),
+                Err(error) if cfg!(target_os = "macos") => return Err(error),
+                Err(_) => {
+                    drop(held);
+                    open_video(size, &options, &path, false)?.0
+                }
+            };
+            let mut random = 1u32;
+            for picture in 0..150 {
+                let mut planes = vec![light(picture); width * height];
+                for row in planes.chunks_exact_mut(width) {
+                    row[width / 2..].fill(90);
+                }
+                if noise {
+                    planes.iter_mut().for_each(|light| {
+                        random = random.wrapping_mul(0x915f_77f5).wrapping_add(1);
+                        *light = 60 + (random >> 26) as u8;
+                    });
+                }
+                planes.extend([100, 160].repeat(width * height / 4));
+                video.add(&planes, Duration::from_secs_f64(picture as f64 / 60.0))?;
+            }
+            video.last(Duration::from_secs_f64(2.5))?;
+            video.end()?;
+            // The library of a graphics card hangs in a program that ends
+            // while it still closes.
+            let _ = gone.recv();
+            Ok(fs::metadata(&path)?.len())
+        };
+        film(80.0, false)?;
+        let (pictures, keys) = shown(&path)?;
+        assert_eq!(pictures.len(), 150);
+        for (picture, (at, points)) in pictures.into_iter().enumerate() {
+            assert_eq!(at, (picture as u64 * 100 + 3) / 6, "{picture}");
+            for (shown, given) in points.into_iter().zip([light(picture), 90, 100, 160]) {
+                assert!(shown.abs_diff(given) < 6, "{picture}: {shown}, not {given}");
+            }
+        }
+        // Who looks at a place of the film waits for two seconds of it at most.
+        assert!(keys.len() > 1 && keys[1] <= 121, "{keys:?}");
+        let (coarse, fine) = (film(20.0, true)?, film(95.0, true)?);
+        assert!(
+            fine > coarse / 2 * 3,
+            "{fine} bytes, {coarse} at less quality"
+        );
+        fs::remove_file(&path)?;
+        Ok(())
+    }
+
     #[test]
     fn a_filmed_recording_shows_each_picture_when_it_was_drawn() -> Result<()> {
         let output = std::env::temp_dir().join(automation_token("recording-filmed"));
@@ -2949,12 +3044,7 @@ mod tests {
     #[test]
     fn the_game_draws_in_step_with_a_film() {
         #[cfg(any(windows, target_os = "macos"))]
-        assert!(
-            crate::tests::support::native_test("renium-film-pace-test")
-                .status()
-                .unwrap()
-                .success()
-        );
+        crate::tests::support::native_test_passes("renium-film-pace-test");
     }
 
     #[test]
@@ -3225,6 +3315,39 @@ mod tests {
             (None, None, None),
             |take| {
                 asked += u32::from(take == Take::Next);
+                Ok((take == Take::Next).then(|| (frame(asked), Instant::now())))
+            },
+            (frame(0), Instant::now()),
+            &options,
+            (&Stop::new(), ready, &temp),
+        )?;
+        assert!(asked <= 11, "{asked} for {} pictures", film.frames);
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_window_is_asked_for_no_more_pictures_after_one_that_came_late() -> Result<()> {
+        let root = std::env::temp_dir().join(automation_token("recording-late"));
+        fs::create_dir_all(&root)?;
+        let output = root.join("asks.mp4");
+        let temp = temp_path_for(&output);
+        let options = RecordingOptions {
+            fps: 20.0,
+            max_seconds: 0.5,
+            ..options(&output)
+        };
+        let frame = |k: u32| picture(64, 32, |x, _| [(k * 8) as u8, x as u8, 120, 255]);
+        let (ready, _ready) = mpsc::sync_channel(1);
+        let mut asked = 0;
+        let film = drive_recording(
+            written(&options, &temp, false).map(Box::new)?,
+            (None, None, None),
+            |take| {
+                asked += u32::from(take == Take::Next);
+                if asked == 3 {
+                    thread::sleep(Duration::from_millis(200));
+                }
                 Ok((take == Take::Next).then(|| (frame(asked), Instant::now())))
             },
             (frame(0), Instant::now()),

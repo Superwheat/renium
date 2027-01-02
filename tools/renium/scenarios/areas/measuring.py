@@ -234,7 +234,7 @@ def level_of_a_player_with_its_own_process(ctx: Context):
 
 def no_more_frames_than_asked(ctx: Context):
     """MEAS-109: rbx fps 30 -p 1 draws 30 frames a second for that player alone, the server keeps its rate, and it
-    ends with the test."""
+    ends with the test or with default. A number above its own rate does not make it faster."""
     _played(ctx, "-p", "1", "--mode", "play")
     beats = "local n, began = 0, os.clock() local c = game:GetService('RunService').Heartbeat:Connect(function() n += 1 end) task.wait(3) c:Disconnect() return n / (os.clock() - began)"
     try:
@@ -249,6 +249,12 @@ def no_more_frames_than_asked(ctx: Context):
         _played(ctx)
         ctx.rbx("fps", "30", "-p", "1", timeout=60)
         ctx.expect(28 < _client(ctx, beats) < 31, f"in an ordinary Play: {_client(ctx, beats)}")
+        ctx.rbx("fps", "default", "-p", "1", timeout=60)
+        own = _client(ctx, beats)
+        ctx.rbx("fps", "500", "-p", "1", timeout=60)
+        above = _client(ctx, beats)
+        ctx.expect(own > 45 and abs(above - own) < 0.1 * own, f"let go, then held above that: {own}, {above}")
+        ctx.rbx("fps", "30", "-p", "1", timeout=60)
         _stop(ctx)
         time.sleep(3)
         ctx.expect(ctx.rbx("fps", timeout=60).get("mode") != "cap", "after the test")

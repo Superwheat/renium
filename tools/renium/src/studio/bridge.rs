@@ -5659,7 +5659,21 @@ pub(crate) fn overload() -> Option<String> {
         let (idle, total) = times()?;
         thread::sleep(Duration::from_millis(200));
         let (idle_after, total_after) = times()?;
-        ((idle_after - idle) * 20.0 < total_after - total)
+        hardly_rested(idle_after - idle, total_after - total)
             .then(|| "This computer is overloaded: every processor is busy".to_string())
+    }
+}
+
+/// Whether the processors rested for less than a twentieth of the time.
+#[cfg(any(windows, test))]
+fn hardly_rested(idle: f64, total: f64) -> bool {
+    idle * 20.0 < total
+}
+
+#[cfg(test)]
+#[test]
+fn a_computer_whose_processors_rest_now_and_then_is_not_overloaded() {
+    for (idle, overloaded) in [(0.0, true), (0.04, true), (0.06, false), (1.0, false)] {
+        assert_eq!(hardly_rested(idle, 1.0), overloaded, "{idle}");
     }
 }

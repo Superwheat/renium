@@ -1107,4 +1107,4 @@ pub(crate) fn command(args: RecordReviewArgs) -> Result<()> {
 
 #[cfg(test)]
 #[path = "recording_review_tests.rs"]
-mod tests;
+pub(super) mod tests;

@@ -359,9 +359,12 @@ def windows_of_studio(ctx: Context):
     window = _size(picture)
     ctx.rbx("sc", "-o", str(picture), timeout=120)
     ctx.expect(window == _size(picture), "of Studio itself only the 3D view")
-    ctx.luau("Instance.new('Script', workspace).Name = 'Twice' return true")
-    ctx.rbx("sp", "Explorer", "click", "TextBox", "text", "Twice", "wait-for", "Twice", "5s", "click", "Twice", "click", "Twice", timeout=120)
-    ctx.expect(ctx.luau("return game:GetService('ScriptEditorService'):FindScriptDocument(workspace.Twice) ~= nil") is True, "a double click opens the script")
+    for name in ("Twice", "Again", "Thrice"):
+        ctx.luau(f"Instance.new('Script', workspace).Name = '{name}' return true")
+        ctx.rbx("sp", "Explorer", "wait-for", name, "5s", timeout=120)
+        ctx.rbx("sp", "Explorer", "click", "TextBox", "text", name, "click", name, "click", name, timeout=120)
+        ctx.expect(ctx.luau(f"return game:GetService('ScriptEditorService'):FindScriptDocument(workspace.{name}) ~= nil") is True, "a double click right after the search opens the script")
+        ctx.rbx("sp", "Explorer", "click", "TextBox", "text", "", timeout=120)
     for arrow, item in (("GUI", "ScreenGui"), ("Part", "Block"), ("Geometric", "Collisions")):
         ctx.expect_in(f"{item} [button]", shows(f"{arrow}.ArrowButton"), "the menu of a button")
     ctx.expect(ctx.rbx("sp", "Cancel", timeout=120).get("closed") is True, "the last menu closed")

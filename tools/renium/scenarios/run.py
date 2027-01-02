@@ -890,6 +890,15 @@ SERVICE_COUNTS = (
 )
 
 
+def daemon_lines(last: int = 120) -> list[str]:
+    """What the background process logged last, which ends with the folder of the run. Rows beside this one log there too."""
+    try:
+        text = (LOCAL / "logs" / "daemon.log").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return ["# " + line for line in text.splitlines()[-last:]]
+
+
 class Session:
     """One Studio for many rows, the way a user works: the place is copied
     once, Studio opens once, and between rows the project files are restored
@@ -1121,7 +1130,7 @@ def run_session(scenarios: list[Scenario], size: str, label: str, keep: bool, or
             session.studio_open = ctx.studio_open
             outcome["seconds"] = round(time.monotonic() - started, 1)
             outcome["launchWaitSeconds"] = round(ctx.launch_wait, 1)
-            outcome["log"] = ctx.log
+            outcome["log"] = ctx.log if outcome["status"] == "pass" else [*ctx.log, *daemon_lines()]
             outcomes.append(outcome)
             failed_any |= outcome["status"] != "pass"
             status = outcome["status"].upper()
@@ -1315,7 +1324,7 @@ def run_scenario_locked(scenario: Scenario, keep: bool) -> dict:
     finally:
         kill_scratch_studios(ctx)
         outcome["seconds"] = round(time.monotonic() - started, 1)
-        outcome["log"] = ctx.log
+        outcome["log"] = ctx.log if outcome["status"] == "pass" else [*ctx.log, *daemon_lines()]
         if outcome.get("status") == "pass" and not keep:
             shutil.rmtree(root, ignore_errors=True)
     return outcome

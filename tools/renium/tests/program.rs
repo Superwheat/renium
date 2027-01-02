@@ -1537,7 +1537,6 @@ fn the_editor_opens_searches_and_follows_the_tree() {
     assert!(left.program.wait().unwrap().success());
 }
 
-/// The Explorer of the editor follows the pointer with it during a drag.
 #[cfg(target_os = "macos")]
 #[test]
 fn the_program_exports_nothing_that_macos_looks_up_at_each_start() {
@@ -1556,6 +1555,7 @@ fn the_program_exports_nothing_that_macos_looks_up_at_each_start() {
     assert!(exports.is_some_and(|size| size < 1024), "{exports:?}");
 }
 
+/// The Explorer of the editor follows the pointer with it during a drag.
 #[cfg(windows)]
 #[test]
 fn the_pointer_is_told_over_and_over() {

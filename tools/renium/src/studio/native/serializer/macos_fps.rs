@@ -7,12 +7,17 @@ const FPS_REQUEST: u32 = 9;
 
 pub(crate) struct FpsControl {
     pid: u32,
+    limit_told: bool,
     found: Option<([u64; 2], [u8; 16], Vec<u8>)>,
 }
 
 impl FpsControl {
     pub(crate) fn open(pid: u32) -> Result<Self> {
-        Ok(Self { pid, found: None })
+        Ok(Self {
+            pid,
+            limit_told: false,
+            found: None,
+        })
     }
 
     /// An unlock lasts for some seconds, so that of a process that died ends.
@@ -26,10 +31,14 @@ impl FpsControl {
             let fields = fields.map(|field| (field as i32).to_le_bytes());
             self.found = Some((numbers, image.uuid, fields.concat()));
         }
+        if action.most() > 0 && !self.limit_told {
+            // Without it the frames wait in the helper.
+            let _ = film::tell_limit(self.pid);
+            self.limit_told = true;
+        }
         let (numbers, uuid, fields) = match (&self.found, action) {
             (Some((numbers, uuid, fields)), action) if action.holds() => {
                 let mut fields = fields.clone();
-                // A Studio from before an update knows no cap.
                 if action.most() > 0 {
                     fields.extend(action.most().to_le_bytes());
                 }
@@ -45,6 +54,10 @@ impl FpsControl {
             &uuid,
             &fields,
         )?;
+        anyhow::ensure!(
+            action.most() == 0 || state & 8 != 0,
+            "This Studio was open before Renium was updated: restart it to hold it at a number"
+        );
         Ok(Status {
             unlocked: state & 1 != 0,
             hook_installed: state & 2 != 0,

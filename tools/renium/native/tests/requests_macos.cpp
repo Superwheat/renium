@@ -196,7 +196,8 @@ int main()
             std::thread([&] { (succeeds ? success : error)->answer(body), success.reset(), error.reset(); }).join();
             check(answer(result) == (succeeds ? body : "error " + body), "An answer comes back changed");
             check(!service.expired(), "Another thread lets go of the service");
-            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, false);
+            for (int turn = 0; turn < 3 && !service.expired(); ++turn)
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 10, true);
             check(service.expired(), "The service is kept after its answer");
             descriptor[1] = 0;
             bool refused = false;

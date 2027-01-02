@@ -1446,12 +1446,35 @@ pub(crate) fn keep_project_sourcemap(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::editor::paths::project_script_path;
+    use crate::editor::paths::named_script_path;
     use crate::settings::bytecode::SETTINGS_BINARY_VERSION;
     use crate::system::files::{OnDrop, unique_child_stem};
     use crate::tests::support::{SimRng, run_seeds, temp_dir};
     use serde_json::json;
     use std::io::Write;
+
+    fn project_script_path(
+        parent_dir: &Path,
+        fs_stem: &str,
+        has_children: bool,
+        class_name: &str,
+        properties: &serde_json::Map<String, serde_json::Value>,
+        is_file: &dyn Fn(&Path) -> bool,
+    ) -> Option<PathBuf> {
+        if !crate::editor::sync::is_lua_source_class(class_name) {
+            return None;
+        }
+        named_script_path(
+            &crate::project::config::cached_script_naming(parent_dir),
+            parent_dir,
+            fs_stem,
+            has_children,
+            class_name,
+            properties,
+            is_file,
+            false,
+        )
+    }
 
     /// The sourcemap of a service as every instance gives it: a file name and
     /// a file lookup for each, whether or not a script stands at or below it.

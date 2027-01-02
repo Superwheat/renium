@@ -753,6 +753,26 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_program_that_started_this_one_has_a_name() {
+        let name = caller_name().unwrap();
+        assert!(!name.trim().is_empty() && !name.contains('\0'), "{name:?}");
+    }
+
+    #[test]
+    fn a_program_knows_which_one_started_it() {
+        let test = "cli::rojo::tests::a_program_knows_which_one_started_it";
+        if crate::tests::support::runs_in_its_own_process(test) {
+            let own = std::env::current_exe().unwrap();
+            let own = own.file_name().unwrap().to_string_lossy();
+            // Linux keeps the first 15 letters of a name.
+            let caller = caller_name().unwrap();
+            let caller = caller.trim();
+            assert!(caller.len() > 5 && own.starts_with(caller), "{caller}");
+        }
+    }
+
     #[test]
     fn a_fault_of_the_files_is_no_wait_for_studio() {
         for (code, of_the_project) in [("internal", true), ("no_studio", false), ("busy", false)] {

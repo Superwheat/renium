@@ -1,5 +1,6 @@
 // A game with a limit of its own, as Studio has one, filmed.
 #include "../renium_film.h"
+#include "../renium_fps_policy.h"
 #include <algorithm>
 #include <cstdio>
 #include <vector>
@@ -44,8 +45,83 @@ struct Game {
 
 static std::int64_t quick(int n) { return 1'000 + n * 7919 % 1'000; }
 
+// A game that `rbx fps` holds, and its frames a second in the last second.
+struct Held {
+    int own = 60;
+    bool keeps = true;
+    std::int32_t limit = 0;
+    renium_fps::Pace pace{};
+    std::chrono::steady_clock::time_point now{std::chrono::hours(1)};
+    std::int64_t waited = 0;
+
+    double goes(double seconds)
+    {
+        const std::chrono::duration<double> one{1};
+        const auto end = now + std::chrono::round<std::chrono::nanoseconds>(seconds * one);
+        int frames = 0;
+        for (waited = 0; now < end; ++frames) {
+            const auto waits = pace.Waits(this, now);
+            waited += waits.count();
+            now += waits + std::chrono::round<std::chrono::nanoseconds>(one / (keeps && limit ? limit : own));
+        }
+        return frames / seconds;
+    }
+};
+
+static void held()
+{
+    for (const int most : {5, 30, 60, 144, 500}) {
+        Held game{1'000};
+        game.pace.Hold(most, &game.limit);
+        game.goes(1);
+        check(std::abs(game.goes(10) - most) <= 0.02 * most + 1 && game.limit == most && game.waited == 0, "a held game waits for more than Studio's limit");
+        game.pace.Hold(most, &game.limit);
+        check(game.goes(1) <= most + 1, "asking again lets the game go");
+        game.pace.Hold(0, nullptr);
+        check(game.limit == 0 && game.goes(1) > 999, "the limit stays after the hold");
+    }
+    Held slow{60};
+    slow.pace.Hold(240, &slow.limit);
+    check(slow.goes(5) < 61 && slow.limit == 0, "a hold above its frame rate makes a game faster");
+    for (const bool known : {true, false}) {
+        Held deaf{240, false};
+        deaf.pace.Hold(30, known ? &deaf.limit : nullptr);
+        deaf.goes(3);
+        check(std::abs(deaf.goes(10) - 30) < 1 && deaf.limit == 0, "a game that does not keep to Studio's limit is not held");
+    }
+    Held game;
+    game.pace.Hold(30, &game.limit);
+    game.goes(1);
+    game.pace.Hold(20, &game.limit);
+    check(game.goes(5) < 21 && game.limit == 20, "another number does not hold");
+    for (const bool film_first : {true, false}) {
+        Held both;
+        Game filmed;
+        const auto hold = [&] { both.pace.Hold(20, &both.limit), both.goes(1); };
+        if (!film_first) hold();
+        FilmPace pace(1e6, 60, &both.limit);
+        filmed.play(pace, 30, quick);
+        if (film_first) {
+            check(both.limit == 60, "a film does not set the limit");
+            hold();
+        }
+        check(both.limit == 20, "a film makes a held game faster");
+        if (film_first) {
+            pace.End();
+            check(both.limit == 20, "the end of a film lets a held game go");
+            both.pace.Hold(0, nullptr);
+        } else {
+            both.pace.Hold(0, nullptr);
+            check(both.limit == 60, "the end of a hold takes the film its pace");
+            pace.End();
+        }
+        check(both.limit == 0, "a film and a hold together leave their limit behind");
+    }
+}
+
 int main()
 {
+    held();
     struct { int own; double fps; int rate; } const rates[]{
         {60, 60, 60}, {60, 30, 60}, {60, 24, 72}, {60, 7, 63}, {240, 60, 240}, {240, 24, 240}, {100, 60, 120}, {1000, 60, 240}, {30, 30, 60}};
     for (const auto& [own, fps, rate] : rates) {

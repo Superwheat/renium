@@ -3,6 +3,7 @@
 
 use super::*;
 use notify::Watcher;
+use std::os::windows::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -16,6 +17,7 @@ pub(super) struct Scan {
 impl Scan {
     fn of(root: &Path) -> Result<Self> {
         const HELD_FOR: Duration = Duration::from_millis(15);
+        const SHARE_READ: u32 = 1;
         let turn = Arc::new((Mutex::new(()), AtomicBool::new(true)));
         let (sender, written) = std::sync::mpsc::channel::<PathBuf>();
         let on = turn.clone();
@@ -28,6 +30,9 @@ impl Scan {
                 }
             })?;
         watcher.watch(root, notify::RecursiveMode::Recursive)?;
+        // Nobody else writes, moves or deletes what it has open.
+        let mut look = fs::OpenOptions::new();
+        look.read(true).share_mode(SHARE_READ);
         let scans = turn.clone();
         std::thread::spawn(move || {
             while let Ok(first) = written.recv() {
@@ -36,7 +41,7 @@ impl Scan {
                     continue;
                 }
                 let paths = std::iter::once(first).chain(written.try_iter());
-                let held = paths.filter_map(|path| fs::File::open(path).ok());
+                let held = paths.filter_map(|path| look.open(path).ok());
                 let held = held.collect::<Vec<_>>();
                 std::thread::sleep(HELD_FOR);
                 drop(held);

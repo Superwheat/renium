@@ -119,7 +119,10 @@ impl Unfinished {
                 .open(&path);
             match new {
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => number += 1,
-                file => break (path, file?),
+                file => {
+                    let named = || format!("Could not write {}", path.display());
+                    break (path.clone(), file.with_context(named)?);
+                }
             }
         };
         let written = file.lock().and_then(|()| file.write_all(&bytes));
@@ -158,8 +161,12 @@ impl Unfinished {
         None
     }
 
+    /// A note that somebody holds is emptied, which has it say nothing: left
+    /// as it was, the next command would take the finished edit back.
     pub(crate) fn done(self) {
-        let _ = fs::remove_file(&self.path);
+        if retry_denied(|| fs::remove_file(&self.path)).is_err() {
+            let _ = self.file.set_len(0);
+        }
     }
 }
 
@@ -568,6 +575,33 @@ mod tests {
             assert_eq!(fs::read_dir(root.join(UNFINISHED))?.count(), 0);
             assert_eq!(committed_entries(&root)?.len(), usize::from(written == 3));
         }
+        Ok(())
+    }
+
+    /// A virus scan of the note may keep Windows from removing it.
+    #[cfg(windows)]
+    #[test]
+    fn a_finished_edit_whose_note_is_held_is_not_taken_back() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARE_READ_AND_WRITE: u32 = 3;
+        let (root, _cleanup) = project("unfinished-held")?;
+        let notes = begun(&root, FILES.len())?;
+        let mut look = File::options();
+        look.read(true).share_mode(SHARE_READ_AND_WRITE);
+        let held = (notes.iter().map(|note| look.open(&note.path))).collect::<io::Result<Vec<_>>>();
+        let held = held?;
+        assert!(!held.is_empty());
+        end_writes(notes);
+        // As the user has it from here on.
+        let (path, before, _) = FILES[2];
+        put(&root.join(path), before)?;
+        assert!(take_back_unfinished(&root)?.is_empty());
+        for (path, _, after) in &FILES[..2] {
+            assert_eq!(fs::read_to_string(root.join(path)).ok().as_deref(), *after);
+        }
+        drop(held);
+        assert!(take_back_unfinished(&root)?.is_empty());
+        assert_eq!(fs::read_dir(root.join(UNFINISHED))?.count(), 0);
         Ok(())
     }
 

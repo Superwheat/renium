@@ -54,6 +54,20 @@ pub(crate) fn native_test(name: &str) -> std::process::Command {
     crate::system::tools::hidden_command(built(&program))
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn native_test_passes(name: &str) {
+    let output = native_test(name)
+        .output()
+        .unwrap_or_else(|error| panic!("run {name}: {error}"));
+    assert!(
+        output.status.success(),
+        "{name} failed with {:?}\nstdout: {}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 fn named_by(variable: &str, compiled_in: &str) -> PathBuf {
     std::env::var_os(variable).map_or_else(|| compiled_in.into(), PathBuf::from)
 }
@@ -710,6 +724,49 @@ pub(crate) fn runs_alone_with(test: &str, environment: &[(&str, &str)]) -> bool 
     let said = String::from_utf8_lossy(&ran.stdout) + String::from_utf8_lossy(&ran.stderr);
     assert!(said.contains(" 1 passed;"), "{test} by itself: {said}");
     false
+}
+
+/// A program by the name of Studio or of its engine that only waits.
+#[cfg(target_os = "macos")]
+pub(crate) struct NamedProgram(std::process::Child, PathBuf);
+
+#[cfg(target_os = "macos")]
+impl NamedProgram {
+    const WAITS: &str = "RENIUM_TEST_WAITS";
+
+    pub(crate) fn start(name: &str) -> Self {
+        let folder = program_dir("named");
+        let program = folder.join(name);
+        fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+        let child = std::process::Command::new(&program)
+            .args(["--exact", "tests::support::a_named_program_waits"])
+            .env(Self::WAITS, "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn();
+        Self(child.unwrap(), folder)
+    }
+
+    pub(crate) fn id(&self) -> u32 {
+        self.0.id()
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for NamedProgram {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+        let _ = fs::remove_dir_all(&self.1);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_named_program_waits() {
+    if std::env::var_os(NamedProgram::WAITS).is_some() {
+        let _ = std::io::stdin().read_to_end(&mut Vec::new());
+    }
 }
 
 /// A session of the project at `root` with a place.

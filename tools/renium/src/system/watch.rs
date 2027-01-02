@@ -529,6 +529,9 @@ mod tests {
     #[test]
     fn a_folder_that_goes_meanwhile_ends_no_watch() {
         let folder = crate::tests::support::temp_dir("watch-going");
+        // A Mac goes through each change for every watch, for minutes after
+        // thousands of both, and keeps all news of files late meanwhile.
+        let rounds = if cfg!(target_os = "macos") { 20 } else { 2000 };
         let done = AtomicBool::new(false);
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -539,7 +542,7 @@ mod tests {
             });
             let mut watcher = FileWatcher::new(64).unwrap();
             let root = BTreeSet::from([folder.clone()]);
-            let outcomes = (0..2000)
+            let outcomes = (0..rounds)
                 .map(|_| {
                     watcher.set_inputs(&BTreeSet::new(), &BTreeSet::new())?;
                     watcher.set_inputs(&BTreeSet::new(), &root)

@@ -1756,6 +1756,8 @@ mod startup_policy_tests {
         ] {
             let command = Cli::try_parse_from(line.split(' ')).unwrap().command;
             assert_eq!(checks_agent_update(&command), looks, "{line}");
+            #[cfg(windows)]
+            assert_eq!(super::checks_studio_patches(&command), looks, "{line}");
         }
     }
 

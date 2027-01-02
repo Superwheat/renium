@@ -409,3 +409,43 @@ impl Drop for Apple {
         unsafe { VTCompressionSessionInvalidate(self.session.0) };
     }
 }
+
+#[test]
+fn recordings_on_a_mac_leave_no_memory_behind() {
+    use crate::daemon::memory;
+
+    fn record() -> Result<()> {
+        let size = (1920, 1080);
+        let planes = vec![128; size.0 * size.1 / 2 * 3];
+        let mut coder = Apple::start(size, 60.0, 0.6, 120)?;
+        let mut coded = 0;
+        for _ in 0..AT_ONCE + 5 {
+            coded += usize::from(coder.code(&planes)?.is_some());
+        }
+        while coder.rest()?.is_some() {
+            coded += 1;
+        }
+        ensure!(coded == AT_ONCE + 5, "{coded} pictures came back");
+        Ok(())
+    }
+
+    let test = concat!(
+        "studio::automation::recording_apple::",
+        "recordings_on_a_mac_leave_no_memory_behind"
+    );
+    if !crate::tests::support::runs_in_its_own_process(test) {
+        return;
+    }
+    // Each on a thread of its own, as they come.
+    let recordings = |count| {
+        for _ in 0..count {
+            std::thread::spawn(record).join().unwrap().unwrap();
+        }
+    };
+    recordings(3);
+    let before = memory::held();
+    recordings(12);
+    let kept = memory::held().saturating_sub(before) >> 20;
+    // One set of its pictures is 37 MB.
+    assert!(kept < 40, "12 recordings left {kept} MB");
+}

@@ -340,7 +340,13 @@ pub(crate) fn put_back_in(runtime: &str) {
 }
 
 fn lifted(dir: &Path) -> Result<bool> {
-    Ok(open_lock(&dir.join(LIFT_LOCK))?.try_lock().is_err())
+    let lock = open_lock(&dir.join(LIFT_LOCK))?;
+    if lock.try_lock().is_err() {
+        return Ok(true);
+    }
+    // A process that starts just now would keep it beyond the end of this file.
+    lock.unlock()?;
+    Ok(false)
 }
 
 pub(crate) fn command(pid: u32, action: Action) -> Result<Value> {

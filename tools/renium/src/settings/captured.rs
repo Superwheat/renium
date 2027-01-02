@@ -380,7 +380,7 @@ fn told_alone_with_reference(
     if settings_topology_matches(reference, &observed)
         && let Some(camera) = reference_viewport_camera(reference)
     {
-        keep_reference_viewport_camera(&camera, &mut observed);
+        keep_reference_viewport_camera(&camera, &mut observed, false);
     }
     let (ids, in_store) = settings_ids_told_alone(reference, &observed)?;
     let mut in_state = vec![None; reference.instances.len()];

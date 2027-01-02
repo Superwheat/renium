@@ -66,6 +66,7 @@ def levels_side_by_side(ctx: Context):
     sheet = ctx.root / "levels.png"
     shown = ctx.rbx("sc", "--look-at", "Workspace.Shown", "--levels", "1,21", "-o", str(sheet), timeout=240)
     ctx.expect(shown.get("levels") == [1, 21] and sheet.stat().st_size > 5_000, f"--levels: {shown.json}")
+    ctx.expect(shown.get("width") is None and shown.get("clickAs") is None, f"the size of one picture is not told as that of both: {shown.json}")
     ctx.expect(ctx.luau(level) == before, f"the level before {before}, after {ctx.luau(level)}")
     ctx.expect(ctx.rbx("sc", "--level", "22", ok=False, timeout=60).code != 0, "--level 22")
 

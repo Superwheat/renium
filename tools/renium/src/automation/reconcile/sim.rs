@@ -59,15 +59,60 @@ pub(super) struct Tree {
     pub(super) nodes: BTreeMap<String, Node>,
     /// What the ids of this Studio session end with.
     pub(super) session: String,
+    came: Came,
+}
+
+/// When each got the parent it has, which two trees of the same work can tell
+/// otherwise.
+#[derive(Clone, Debug, Default, Eq)]
+struct Came(HashMap<String, usize>);
+
+impl PartialEq for Came {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 impl Tree {
+    /// Studio has one that got its parent later behind the others.
     pub(super) fn children(&self, id: &str) -> Vec<String> {
-        self.nodes
-            .iter()
+        let mut children = (self.nodes.iter())
             .filter(|(_, node)| node.parent.as_deref() == Some(id))
             .map(|(id, _)| id.clone())
-            .collect()
+            .collect::<Vec<_>>();
+        children.sort_by_key(|id| self.came.0.get(id));
+        children
+    }
+
+    /// Keeps its place among its siblings.
+    pub(super) fn go_by(&mut self, held: &str, id: &str) {
+        if let Some(node) = self.nodes.remove(held) {
+            self.nodes.insert(id.to_string(), node);
+        }
+        if let Some(came) = self.came.0.remove(held) {
+            self.came.0.insert(id.to_string(), came);
+        }
+    }
+
+    /// Notes those that `before` has elsewhere or not at all: first the ones
+    /// that moved, as `order` names them, then the new ones.
+    pub(super) fn note_came<'a>(
+        &mut self,
+        before: &Self,
+        order: impl Iterator<Item = &'a String> + Clone,
+    ) {
+        for moved in [true, false] {
+            for id in order.clone() {
+                let was = before.nodes.get(id);
+                let Some(node) = self.nodes.get(id) else {
+                    continue;
+                };
+                if was.is_some() == moved && was.is_none_or(|was| was.parent != node.parent) {
+                    let last = self.came.0.values().max().map_or(1, |last| last + 1);
+                    self.came.0.insert(id.clone(), last);
+                }
+            }
+        }
     }
 
     pub(super) fn subtree(&self, id: &str) -> Vec<String> {
@@ -4513,6 +4558,9 @@ pub(super) struct DrawnStart {
     /// Whether the files hold an instance the pull did not write where one of
     /// its name and class that it wrote is gone.
     pub(super) replaced_alike: bool,
+    /// The names of siblings that the pull wrote and the files added to: what
+    /// number each has goes by the order of the files or by Studio's.
+    pub(super) numbered_apart: BTreeSet<String>,
 }
 
 /// Draws a start in two services, with twins and a PackageLink now and then:
@@ -4587,8 +4635,17 @@ pub(super) fn drawn_start(rng: &mut Rng, files_move: bool, log: &mut Vec<String>
             (pulled.nodes.iter())
                 .any(|(id, gone)| !files.nodes.contains_key(id) && place(gone) == place(node))
         });
+    let added = (files.nodes.iter()).filter(|(id, _)| !pulled.nodes.contains_key(*id));
+    let numbered_apart = added.filter(|(_, added)| {
+        files.nodes.iter().any(|(id, node)| {
+            pulled.nodes.contains_key(id)
+                && (&node.parent, &node.name) == (&added.parent, &added.name)
+        })
+    });
+    let numbered_apart = numbered_apart.map(|(_, node)| node.name.clone()).collect();
     DrawnStart {
         replaced_alike,
+        numbered_apart,
         older: older.snapshot(None),
         pulled: pulled.snapshot(None),
         files: files.snapshot(None),

@@ -131,7 +131,7 @@ pub(crate) fn default_script_extension(policy: config::ScriptExtensionPolicy) ->
 /// The file of a script: `stem/init` with children and a leaf file without, or
 /// `stem/init` without too where the script `keeps` the folder it has.
 #[allow(clippy::too_many_arguments)]
-fn named_script_path(
+pub(crate) fn named_script_path(
     naming: &config::ProjectScriptNaming,
     parent_dir: &Path,
     fs_stem: &str,
@@ -311,29 +311,6 @@ pub(crate) fn script_of_folder(folder: &Path) -> Option<PathBuf> {
     })
 }
 
-pub(crate) fn project_script_path(
-    parent_dir: &Path,
-    fs_stem: &str,
-    has_children: bool,
-    class_name: &str,
-    properties: &Map<String, Value>,
-    is_file: &dyn Fn(&Path) -> bool,
-) -> Option<PathBuf> {
-    if !is_lua_source_class(class_name) {
-        return None;
-    }
-    named_script_path(
-        &config::cached_script_naming(parent_dir),
-        parent_dir,
-        fs_stem,
-        has_children,
-        class_name,
-        properties,
-        is_file,
-        false,
-    )
-}
-
 /// The files of a service who asks after a few: those of the listing this thread holds of its
 /// folder, else those of the folders asked about, each listed once a second
 /// file of it is: Windows takes as long to list a folder as to say whether one
@@ -416,22 +393,31 @@ fn build_editor_source_path_map(
     service_dir: &Path,
     listed: &ListedFiles,
 ) -> HashMap<String, EditorSourceTarget> {
-    let children_by_parent = settings_children_by_parent(document);
-    let Some(root_index) = editor_service_root_index(document, service) else {
-        return HashMap::new();
-    };
+    let paths = StorePaths::default();
+    let children = paths.children(document);
     let mut map = HashMap::new();
-    let mut walk = EditorSourceMapWalk {
+    let mut walk = EditorSourcePathWalk {
         document,
         all_children: Children::default(),
+        naming: config::script_naming_throughout(service_dir),
+        children: &|index| &children[index],
+        contains_source: &rows_with_sources(document, 0..document.instances.len()),
         is_file: &|path| listed.has(path),
-        children_by_parent: &children_by_parent,
-        service,
-        map: &mut map,
-        path_segments: vec![document.instances[root_index].name.clone()],
-        path_ordinals: vec![1],
+        keeps: false,
+        out: &mut |index, path| {
+            let instance = &document.instances[index];
+            let place = paths.of(document, index);
+            let target = EditorSourceTarget {
+                service: service.to_string(),
+                settings_id: Some(instance.settings_id.clone()),
+                path_segments: place.path_segments,
+                path_ordinals: place.path_ordinals,
+                class_name: instance.class_name.clone(),
+            };
+            map.insert(path_key(&path), target);
+        },
     };
-    walk.append_children(&children_by_parent[root_index], service_dir);
+    walk.append_service(service, service_dir);
     map
 }
 
@@ -1276,80 +1262,6 @@ impl EditorSourcePathWalk<'_> {
     }
 }
 
-struct EditorSourceMapWalk<'a> {
-    document: &'a SettingsBytecode,
-    all_children: Children,
-    is_file: &'a dyn Fn(&Path) -> bool,
-    children_by_parent: &'a [Vec<usize>],
-    service: &'a str,
-    map: &'a mut HashMap<String, EditorSourceTarget>,
-    path_segments: Vec<String>,
-    path_ordinals: Vec<usize>,
-}
-
-impl EditorSourceMapWalk<'_> {
-    fn append_children(&mut self, child_indices: &[usize], parent_dir: &Path) {
-        let naming = config::cached_script_naming(parent_dir);
-        let files = child_files(
-            self.document,
-            child_indices,
-            &naming,
-            parent_dir,
-            &self.all_children,
-            self.is_file,
-        );
-        for (child_index, child_stem, child_ordinal, file) in files {
-            let file = file.map(|file| parent_dir.join(file));
-            self.append_node(child_index, parent_dir, &child_stem, (child_ordinal, file));
-        }
-    }
-
-    fn append_node(
-        &mut self,
-        index: usize,
-        parent_dir: &Path,
-        fs_stem: &str,
-        (child_ordinal, file): (usize, Option<PathBuf>),
-    ) {
-        let instance = &self.document.instances[index];
-        self.path_segments.push(instance.name.clone());
-        self.path_ordinals.push(child_ordinal);
-        let child_indices = self
-            .children_by_parent
-            .get(index)
-            .map_or(&[][..], Vec::as_slice);
-        let has_children = !child_indices.is_empty();
-        let source_path = file.or_else(|| {
-            project_script_path(
-                parent_dir,
-                fs_stem,
-                has_children,
-                &instance.class_name,
-                &instance.properties,
-                self.is_file,
-            )
-        });
-        let is_source = source_path.is_some();
-        if let Some(source_path) = source_path {
-            self.map.insert(
-                path_key(&source_path),
-                EditorSourceTarget {
-                    service: self.service.to_string(),
-                    settings_id: Some(instance.settings_id.clone()),
-                    path_segments: self.path_segments.clone(),
-                    path_ordinals: self.path_ordinals.clone(),
-                    class_name: instance.class_name.clone(),
-                },
-            );
-        }
-        if !is_source || has_children {
-            self.append_children(child_indices, &parent_dir.join(fs_stem));
-        }
-        self.path_segments.pop();
-        self.path_ordinals.pop();
-    }
-}
-
 pub(crate) type EditorPathSegments = Vec<Option<Vec<String>>>;
 pub(crate) type EditorPathOrdinals = Vec<Option<Vec<usize>>>;
 
@@ -1906,4 +1818,36 @@ pub(crate) fn service_from_changed_path(src_root: &Path, changed_path: &Path) ->
         .next()
         .filter(|value| !value.is_empty())
         .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::support::{settings_document, settings_instance, temp_dir};
+
+    #[test]
+    fn instances_without_scripts_cost_no_look_at_how_scripts_are_named() {
+        let service_dir = temp_dir("script-map").join("Workspace");
+        std::fs::create_dir_all(service_dir.join("Kit")).unwrap();
+        std::fs::write(service_dir.join("Kit/Main.luau"), "return 1").unwrap();
+        let asked = |parts: usize| {
+            let mut rows = vec![
+                settings_instance("ws", "Workspace", "Workspace", None),
+                settings_instance("kit", "Kit", "Folder", Some(0)),
+                settings_instance("main", "Main", "ModuleScript", Some(1)),
+                settings_instance("map", "Map", "Model", Some(0)),
+            ];
+            rows.extend((0..parts).map(|part| {
+                settings_instance(format!("p{part}"), format!("Part{part}"), "Part", Some(3))
+            }));
+            let mut document = settings_document(rows);
+            config::NAMINGS_ASKED.set(0);
+            let files =
+                merge_editor_source_files_into_document(&mut document, "Workspace", &service_dir);
+            let main = service_dir.join("Kit/Main.luau");
+            assert_eq!(files.unwrap(), HashMap::from([("main".to_string(), main)]));
+            config::NAMINGS_ASKED.get()
+        };
+        assert_eq!(asked(300), asked(0));
+    }
 }

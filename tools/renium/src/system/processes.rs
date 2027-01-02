@@ -216,16 +216,24 @@ fn forget_ended_parents<'a>(
 
 #[test]
 fn a_process_with_the_number_of_an_ended_parent_is_no_parent() {
-    // Started in this order, 700 by a process whose number 1976 now has.
-    let started = [(4, 0), (700, 1976), (860, 700), (1500, 9), (1976, 1500)];
-    let mut running = started.map(|(pid, parent)| Process {
-        pid,
-        parent,
-        name: String::new(),
-    });
-    let starts = started.map(|(pid, _)| pid).into_iter().zip(1..).collect();
-    forget_ended_parents(running.iter_mut(), &starts);
-    assert_eq!(running.map(|process| process.parent), [0, 0, 700, 9, 1500]);
+    let own = u64::from(std::process::id());
+    let parents = |started: &[(u64, u64)]| {
+        let entry = |(at, (pid, parent)): (usize, &(u64, u64))| {
+            let next = if at + 1 < started.len() { 48 } else { 0 };
+            [next, *pid, *parent, at as u64, 0, 0]
+        };
+        let told = Vec::from_iter(started.iter().enumerate().flat_map(entry));
+        let running = BRIEF.entries(&told)?.into_iter();
+        Some(Vec::from_iter(
+            running.map(|(process, _)| u64::from(process.parent)),
+        ))
+    };
+    // Started in this order, 701 by a process whose number 1977 now has. Windows
+    // gives no such numbers.
+    let started = [(5, 0), (701, 1977), (861, 701), (own, 9), (1977, own)];
+    assert_eq!(parents(&started).unwrap(), [0, 0, 701, 9, own]);
+    // A list without this program was read wrong.
+    assert_eq!(parents(&started[..3]), None);
 }
 
 #[test]

@@ -28,6 +28,11 @@ const STAYS: Duration = Duration::from_millis(1500);
 const MENU_RESTS: Duration = Duration::from_millis(1200);
 /// When a menu closed in each Studio, until its main window is pressed.
 static MENU_CLOSED: Mutex<BTreeMap<u32, Instant>> = Mutex::new(BTreeMap::new());
+/// How long a list may still show the rows from before after the letters for
+/// its search came: three times what the Explorer takes for 100,000 instances.
+const SEARCHES: Duration = Duration::from_millis(300);
+/// What was typed last in each Studio, and when.
+static TYPED: Mutex<BTreeMap<u32, (String, Instant)>> = Mutex::new(BTreeMap::new());
 const MOST_LINES: usize = 200;
 const MOST_NAMED: usize = 15;
 const TEXT_CHARS: usize = 300;
@@ -1333,8 +1338,22 @@ impl<'a> Hand<'a> {
         Ok((shows, at))
     }
 
+    /// What was typed may search the list `wanted` is in, which moves it.
+    fn let_it_search(&mut self, wanted: &str) {
+        let typed = TYPED.lock().unwrap().get(&self.studio.pid).cloned();
+        if let Some((text, at)) = typed
+            && let rests = SEARCHES.saturating_sub(at.elapsed())
+            && !rests.is_zero()
+            && wanted.to_lowercase().contains(&text)
+        {
+            thread::sleep(rests);
+            self.shows = None;
+        }
+    }
+
     fn point(&mut self, command: &Value, [path, x, y]: [&str; 3]) -> Result<bool> {
         if let Some(wanted) = command[path].as_str() {
+            self.let_it_search(wanted);
             let (shows, at) = self.bring(wanted)?;
             let thing = &shows.things[at];
             ensure!(!thing.disabled, "\"{wanted}\" is disabled right now");
@@ -1483,6 +1502,8 @@ impl<'a> Hand<'a> {
                     events.extend([6, 7].map(|event| typed(event, (key, None), 0, &said)));
                 }
                 self.send(&events)?;
+                let typed = (text.trim().to_lowercase(), Instant::now());
+                TYPED.lock().unwrap().insert(self.studio.pid, typed);
                 thread::sleep(FRAME);
             }
             _ => bail!("Studio's own windows take mouse and keyboard, not `{kind}`"),
@@ -1799,6 +1820,61 @@ mod tests {
         assert!(waits(Kind::Main) >= MENU_RESTS);
         // A busy computer can take as long by itself, but not each time.
         assert!((0..20).any(|_| waits(Kind::Panel) < MENU_RESTS));
+    }
+
+    /// A search shows the rows from before for a moment, and the one it is for
+    /// is often among them already.
+    #[test]
+    fn a_click_after_a_search_lands_where_the_row_goes() {
+        let studio = Studio { pid: 4_200_000_002 };
+        let typed = Arc::new(Mutex::new(None::<Instant>));
+        let pressed = Arc::new(Mutex::new(Vec::new()));
+        let (since, presses) = (Arc::clone(&typed), Arc::clone(&pressed));
+        serializer::stand_in::put(studio.pid, move |request| {
+            let mut typed = since.lock().unwrap();
+            if request.contains("\nkey ") {
+                *typed = Some(Instant::now());
+            }
+            if request.contains(" 1 2 1 ") {
+                presses.lock().unwrap().push(request.to_owned());
+            }
+            let found = typed.is_some_and(|typed| typed.elapsed() >= SEARCHES * 4 / 5);
+            let top = if found { 40 } else { 140 };
+            let items = json!([
+                { "up": 0, "role": 10, "at": [0, 0, 200, 300] },
+                { "up": 1, "role": 42, "at": [0, 0, 200, 20], "name": "Search" },
+                { "up": 1, "role": 43, "at": [0, top, 200, 20], "text": "Shop" },
+            ]);
+            Ok(json!({ "items": items, "cut": false }).to_string())
+        });
+        let window = Window {
+            id: "7".to_owned(),
+            kind: Kind::Panel,
+            shown: true,
+            title: String::new(),
+            name: String::new(),
+            at: [0.0, 0.0, 200.0, 300.0],
+        };
+        let act = |actions: Value| {
+            let shows = studio.read(&window).unwrap();
+            let begun = Instant::now();
+            studio
+                .act(&window, shows, actions.as_array().unwrap())
+                .unwrap();
+            begun.elapsed()
+        };
+        let text = json!({ "action": "text", "text": "sho" });
+        let click = json!({ "action": "click", "path": "Shop" });
+        let aimed = || pressed.lock().unwrap().pop().unwrap();
+        act(json!([text, click]));
+        assert!(aimed().contains("mouse 100 50 "));
+        // The next command does not know better.
+        act(json!([text]));
+        act(json!([click]));
+        assert!(aimed().contains("mouse 100 50 "));
+        // Nothing else waits for it.
+        let beside = json!([text, { "action": "click", "path": "Search" }]);
+        assert!((0..20).any(|_| act(beside.clone()) < SEARCHES));
     }
 
     #[test]

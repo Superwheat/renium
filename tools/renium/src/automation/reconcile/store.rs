@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use super::{ProjectSnapshot, ScopeSet, SnapshotEntry};
 use crate::system::contents::FileBytes;
-use crate::system::files::{atomic_write_parts, hex, reach, sha256_hex};
+use crate::system::files::{atomic_write_parts, hex, reach, sha256_hex, unless_gone};
 use crate::system::path_map::PathMap;
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,11 +253,10 @@ impl StoredSnapshot {
         Ok(())
     }
 
-    /// Takes what a command brought to both sides `within` the project since
-    /// Live Sync did: where the last sync has a record of its own, that is the
-    /// newer one. Gives those files.
-    pub(super) fn catch_up(
-        &mut self,
+    /// The files `within` the project that a command brought to both sides since
+    /// Live Sync did.
+    pub(super) fn brought_since(
+        &self,
         root: &Path,
         key: &str,
         within: impl Fn(&Path) -> bool,
@@ -267,9 +266,20 @@ impl StoredSnapshot {
         };
         let since = (self.entries.beside_of(&synced.hashes))
             .filter(|(path, _, _)| within(path))
-            .filter(|(_, held, synced)| held.and_then(StoredEntry::digest).as_ref() != *synced)
-            .map(|(path, _, _)| path.clone())
-            .collect::<Vec<_>>();
+            .filter(|(_, held, synced)| held.and_then(StoredEntry::digest).as_ref() != *synced);
+        Ok(since.map(|(path, _, _)| path.clone()).collect())
+    }
+
+    /// Takes what a command brought to both sides `within` the project since
+    /// Live Sync did: where the last sync has a record of its own, that is the
+    /// newer one. Gives those files.
+    pub(super) fn catch_up(
+        &mut self,
+        root: &Path,
+        key: &str,
+        within: impl Fn(&Path) -> bool,
+    ) -> Result<Vec<PathBuf>> {
+        let since = self.brought_since(root, key, within)?;
         if since.is_empty() {
             return Ok(since);
         }
@@ -383,13 +393,8 @@ impl StoredSnapshot {
             .parent()
             .context("Reconciliation pack directory has no parent")?
             .to_path_buf();
-        match fs::remove_dir_all(&directory) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => {
-                Err(error).with_context(|| format!("Failed to remove {}", directory.display()))
-            }
-        }
+        reach(&directory, |at| unless_gone(fs::remove_dir_all(at)))?;
+        Ok(())
     }
 
     fn load_selected(

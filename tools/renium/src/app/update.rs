@@ -537,6 +537,19 @@ fn normalized_start_identity(text: &str) -> Option<String> {
     (!value.is_empty()).then_some(value)
 }
 
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn a_process_is_known_by_the_start_that_the_installer_reads() {
+    let pid = std::process::id();
+    let told = Command::new("/bin/ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .output();
+    let told = String::from_utf8(told.unwrap().stdout).unwrap();
+    let told = normalized_start_identity(&told);
+    assert!(told.is_some());
+    assert_eq!(process_start_identity(pid), told);
+}
+
 pub(crate) const INSTALL_RUNS: &str = "Another Renium install, update, or uninstall is running";
 /// An install holds its lock for seconds, on a slow computer for longer.
 const INSTALL_ENDS_WITHIN: Duration = Duration::from_secs(120);
@@ -3061,6 +3074,7 @@ mod result_tests {
                 thread::sleep(Duration::from_millis(5));
             }
         }
+        thread::sleep(Duration::from_millis(200));
         for (_, other) in &mut others {
             assert!(other.try_wait().unwrap().is_none());
             other.kill().unwrap();

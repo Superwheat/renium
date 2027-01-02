@@ -4549,7 +4549,14 @@ pub fn project_script_naming(project: &ReniumProject) -> ProjectScriptNaming {
     ProjectScriptNaming::from_export(project.script_extension, project.export_naming.clone())
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static NAMINGS_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn cached_script_naming(root: &Path) -> Arc<ProjectScriptNaming> {
+    #[cfg(test)]
+    NAMINGS_ASKED.with(|asked| asked.set(asked.get() + 1));
     let root = naming_key(&absolute_path(root));
     let cache = SCRIPT_NAMING_CACHE.lock_recover();
     let mut folders = Path::new(&root).ancestors();

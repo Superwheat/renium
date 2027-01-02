@@ -621,6 +621,7 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
         "native/renium_audio_policy.h".to_string(),
         film_source.display().to_string(),
         "native/renium_film.h".to_string(),
+        "native/renium_limit.h".to_string(),
         "native/renium_film_shader.h".to_string(),
         fps_source.display().to_string(),
         fps_test.display().to_string(),
@@ -1144,6 +1145,7 @@ fn main() {
     println!("cargo:rerun-if-changed=native/renium_task_context_macos.h");
     println!("cargo:rerun-if-changed=native/renium_code_patch_macos.h");
     println!("cargo:rerun-if-changed=native/renium_fps_policy.h");
+    println!("cargo:rerun-if-changed=native/renium_limit.h");
     println!("cargo:rerun-if-changed=native/renium_tagged_callback.h");
     println!("cargo:rerun-if-changed=native/renium_property_many.h");
     println!("cargo:rerun-if-changed=native/renium_property_task.h");
@@ -1162,6 +1164,10 @@ fn main() {
     generate_operations(&out_dir);
     generate_config_settings(&out_dir);
     let native_digest = native_tree_digest(&[]);
+    if target_os == "macos" {
+        // macOS looks every C++ symbol a program exports up at each start.
+        println!("cargo:rustc-link-arg-bins=-Wl,-exported_symbol,_main");
+    }
     if target_os == "macos"
         && let Some(parts) = env::var_os("RENIUM_MACOS_PARTS")
     {
@@ -1244,10 +1250,6 @@ fn main() {
                 });
             }
         });
-    }
-    if target_os == "macos" {
-        // macOS looks every C++ symbol a program exports up at each start.
-        println!("cargo:rustc-link-arg-bins=-Wl,-exported_symbol,_main");
     }
     match target_os.as_str() {
         "windows" => {

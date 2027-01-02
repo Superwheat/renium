@@ -2716,7 +2716,7 @@ impl ExportProjectStage {
         let Some(backup) = &swap.backup else {
             return Ok(());
         };
-        match crate::system::files::move_no_replace(backup, destination) {
+        match retry_denied(|| crate::system::files::move_no_replace(backup, destination)) {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 if reach(backup, |at| fs::symlink_metadata(at))?.is_dir()
                     && reach(destination, |at| fs::symlink_metadata(at))?.is_dir()
@@ -5200,7 +5200,8 @@ fn place_staged(staged: &Path, destination: &Path, movable: bool) -> Result<bool
     use crate::system::files::{move_no_replace, temp_path_for};
     use std::io::ErrorKind::{AlreadyExists, CrossesDevices, Unsupported};
     let copied = |copy: &Path| -> Result<std::io::Result<()>> {
-        let moved = copy_isolated_path(staged, copy).map(|()| move_no_replace(copy, destination));
+        let placed = || move_no_replace(copy, destination);
+        let moved = copy_isolated_path(staged, copy).map(|()| retry_denied(placed));
         let done = matches!(moved, Ok(Ok(())));
         let _ = remove_path(if done { staged } else { copy });
         moved
@@ -5241,7 +5242,8 @@ fn put_back_missing(backup: &Path, target: &Path) -> std::io::Result<()> {
     for entry in fs::read_dir(backup)? {
         let entry = entry?;
         let path = target.join(entry.file_name());
-        match crate::system::files::move_no_replace(&entry.path(), &path) {
+        let back = || crate::system::files::move_no_replace(&entry.path(), &path);
+        match retry_denied(back) {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 if entry.file_type()?.is_dir() && fs::symlink_metadata(&path)?.is_dir() {
                     put_back_missing(&entry.path(), &path)?;
@@ -9883,6 +9885,22 @@ mod publication_tests {
                 ],
                 Some(
                     "Studio changed ServerScriptService.Kit.Data in a way src/kit/Data.json cannot say. Write it into that file to keep it; `rbx ps src/kit/Data.json` then makes Studio what the file says.",
+                ),
+            ),
+            (
+                "an attribute of a text",
+                |studio, _| {
+                    let mut instances = studio.instances.iter_mut();
+                    let note = instances.find(|it| it.name == "Note").unwrap();
+                    note.attributes.insert("Own".into(), json!(3.0));
+                },
+                &[],
+                &[
+                    ("src/kit/Note.txt", Some("old")),
+                    ("src/kit/Note.meta.json", None),
+                ],
+                Some(
+                    "Studio changed ServerScriptService.Kit.Note in a way src/kit/Note.txt cannot say. Write it into src/kit/Note.meta.json to keep it; `rbx ps src/kit/Note.txt` then makes Studio what the file says.",
                 ),
             ),
             (

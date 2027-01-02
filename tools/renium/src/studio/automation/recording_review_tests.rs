@@ -51,6 +51,31 @@ fn a_film_goes_where_the_end_of_its_recording_says() {
     }
 }
 
+/// When a film shows each picture, with its light on the left and on the right
+/// and its two colors, and the pictures in the file that need no other.
+pub(in super::super) type Shown = (Vec<(u64, [u8; 4])>, Vec<u32>);
+
+pub(in super::super) fn shown(film: &Path) -> Result<Shown> {
+    let mut video = Video::open(film)?;
+    let all = (1..=video.times.len() as u32).collect::<Vec<_>>();
+    let needed = video.needed(1, &all)?;
+    let mut shown = video
+        .times
+        .iter()
+        .map(|at| (*at, [0; 4]))
+        .collect::<Vec<_>>();
+    video.decode(&needed, |number, picture| {
+        let (width, height) = picture.size;
+        let light = |x| picture.planes[0][height / 2 * picture.strides[0] + x];
+        let color =
+            |plane: usize| picture.planes[plane][height / 4 * picture.strides[1] + width / 4];
+        let points = [light(width / 4), light(width / 4 * 3), color(1), color(2)];
+        shown[number as usize - 1].1 = points;
+        Ok(())
+    })?;
+    Ok((shown, video.keys))
+}
+
 struct Fixture(PathBuf);
 
 impl Fixture {

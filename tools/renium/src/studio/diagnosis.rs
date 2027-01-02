@@ -576,10 +576,8 @@ struct PermissionPrompts {
 /// that needs the answer opens no place until someone gives it.
 #[cfg(target_os = "macos")]
 fn studio_permission_prompts() -> PermissionPrompts {
-    let mut prompts = sort_system_prompts(crate::studio::input::system_prompts());
-    prompts.accessibility_off =
-        prompts.unread > 0 && !crate::studio::input::accessibility_granted();
-    prompts
+    use crate::studio::input;
+    sort_system_prompts(input::system_prompts(), input::accessibility_granted)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -588,7 +586,10 @@ fn studio_permission_prompts() -> PermissionPrompts {
 }
 
 #[cfg(target_os = "macos")]
-fn sort_system_prompts(prompts: Vec<Option<String>>) -> PermissionPrompts {
+fn sort_system_prompts(
+    prompts: Vec<Option<String>>,
+    accessibility_granted: impl FnOnce() -> bool,
+) -> PermissionPrompts {
     let mut sorted = PermissionPrompts::default();
     for prompt in prompts {
         let Some(text) = prompt else {
@@ -609,6 +610,7 @@ fn sort_system_prompts(prompts: Vec<Option<String>>) -> PermissionPrompts {
             }
         }
     }
+    sorted.accessibility_off = sorted.unread > 0 && !accessibility_granted();
     sorted
 }
 
@@ -2189,12 +2191,46 @@ mod tests {
     #[test]
     fn a_crash_notice_does_not_hide_the_documents_prompt() {
         let question = "“RobloxStudio” would like to access files in your Documents folder.";
-        let prompts = super::sort_system_prompts(vec![
+        let shown = vec![
             Some("RobloxStudio quit unexpectedly.".into()),
             Some(question.into()),
-        ]);
+        ];
+        let prompts = super::sort_system_prompts(shown, || false);
         assert!(prompts.launch_block.unwrap().contains(question));
         assert_eq!(prompts.named, [question]);
+        assert!(!prompts.accessibility_off);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_prompt_nobody_can_read_says_where_accessibility_is_off() {
+        for granted in [false, true] {
+            let prompts = super::sort_system_prompts(vec![None], || granted);
+            let told = (prompts.unread, prompts.accessibility_off);
+            assert_eq!(told, (1, !granted));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_program_is_a_studio_by_its_name_but_no_engine_of_somebody_else() {
+        use crate::tests::support::NamedProgram;
+        let [studio, engine] = ["RobloxStudio", "ReniumEngine"].map(NamedProgram::start);
+        let pids = [studio.id(), engine.id(), std::process::id()];
+        let running = super::running_processes();
+        let is_studio = pids.map(|pid| {
+            let found = running.iter().find(|(running, _)| *running == pid);
+            found.map(|(_, studio)| *studio)
+        });
+        assert_eq!(is_studio, [Some(true), Some(false), Some(false)]);
+        assert!(running.windows(2).all(|two| two[0].0 < two[1].0));
+        let mut listed = super::process_list(false);
+        listed.retain(|process| pids.contains(&process.pid));
+        let [listed] = &listed[..] else {
+            panic!("{} Studios are told", listed.len())
+        };
+        assert_eq!(listed.pid, studio.id());
+        assert!(listed.started_unix.is_some());
     }
 
     #[test]

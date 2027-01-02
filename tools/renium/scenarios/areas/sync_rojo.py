@@ -184,7 +184,7 @@ def file_edits_reach_studio(ctx: Context, project: Project):
 
 
 def studio_edits_reach_the_files(ctx: Context, project: Project):
-    """SYNC-502: under Live Sync what changes in Studio goes into the file that says it, also into metadata, model and project files."""
+    """SYNC-502: under Live Sync what changes in Studio goes into the file that says it, also into metadata, model and project files, and `rbx lst` names the file to write where none can."""
     project.write("src/kit/Tool.meta.json", '{"attributes": {"Level": 3}}\n')
     project.rbx("lon", "--wait", "60", timeout=200)
     project.in_studio("the first sync", f"{SERVER}.Main.Source", "print('main 1')\n")
@@ -207,12 +207,20 @@ def studio_edits_reach_the_files(ctx: Context, project: Project):
     project.in_files("a value of a model file", lambda: "8" in project.read("src/kit/Lamp.model.json"))
     change(f"{KIT}.Note.Value = 'from Studio'")
     project.in_files("a text", lambda: project.read("src/kit/Note.txt").strip() == "from Studio")
+    note = lambda: str(project.rbx("lst", ok=None, timeout=60).pointer("/daemon/note"))
+    change(f"{KIT}.Note:SetAttribute('Own', 1)")
+    project.in_files("an attribute of a text is told", lambda: "src/kit/Note.txt cannot say. Write it into src/kit/Note.meta.json" in note())
+    project.write("src/kit/Note.meta.json", '{"attributes": {"Own": 1}}\n')
+    project.in_files("an attribute of a text is kept", lambda: "Note" not in note())
+    project.write("src/kit/Note.txt", "note 3\n")
+    project.in_studio("a text with an attribute", f"{KIT}.Note.Value .. {KIT}.Note:GetAttribute('Own')", "note 3\n1")
     change(f"{PAD}.Size = Vector3.new(4, 1, 9)")
     size = lambda: json.loads(project.read("default.project.json"))["tree"]["Workspace"]["RojoPad"]["$properties"]["Size"]
     project.in_files("a value of the project file", lambda: size() == [4, 1, 9])
     project.settled()
-    ctx.expect(not (project.root / "instances/ReplicatedStorage.renium").exists() or "Level" not in str(project.texts().get("instances/ReplicatedStorage.renium")), "the attribute stands in the metadata file alone")
     project.alike("after Studio's edits")
+    (project.root / "src/kit/Tool.meta.json").unlink()
+    project.in_studio("the attribute stood in the metadata file alone", f"{KIT}.Tool:GetAttribute('Level') == nil", True)
 
 
 def edits_while_live_sync_is_off(ctx: Context, project: Project):

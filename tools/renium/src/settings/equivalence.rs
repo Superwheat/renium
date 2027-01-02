@@ -1812,7 +1812,7 @@ fn compact_reference_viewport_camera(compact: &CompactDocument) -> Option<Refere
         root_names_camera: root.properties.contains_key("CurrentCamera"),
         current: workspace_current_camera_index(&compact.document)
             .map(|index| compact.document.instances[index].settings_id.clone()),
-        cameras: compact.cameras.iter().map(|(_, cam)| cam.clone()).collect(),
+        cameras: compact.cameras.clone(),
     })
 }
 
@@ -1836,13 +1836,7 @@ fn compact_kept_camera<'a>(
     let reference = viewport_camera?;
     let index = workspace_current_camera_index(obs_doc)?;
     let id = obs_camera_id.unwrap_or(obs_doc.instances[index].settings_id.as_str());
-    if reference.root_names_camera && reference.current.as_deref() != Some(id) {
-        return None;
-    }
-    let saved = reference
-        .cameras
-        .iter()
-        .find(|camera| camera.settings_id == id)?;
+    let saved = reference.saved(id, obs_camera_id.is_none().then_some(index))?;
     let obs_cam = obs_cameras
         .iter()
         .find(|(cam_idx, _)| *cam_idx == index)
@@ -2305,6 +2299,8 @@ pub(crate) fn plan_captured_store_streaming(
             false,
             Some(kept_cam),
         )?;
+        // It keeps its UniqueId with its values, for the matching as well.
+        (observed.unique_ids[kept_cam.0]).clone_from(&reference.unique_ids[kept_cam.0]);
     }
     phases.end("comparison by position");
 
@@ -2383,11 +2379,14 @@ pub(crate) fn plan_captured_store_streaming(
         (false, false)
     };
     // As `align_settings_ids_by_matching` begins.
-    let cameras =
-        [&reference, &observed].map(|side| workspace_current_camera_index(&side.document));
+    let views = paired_views(
+        &reference.document,
+        &observed.document,
+        Some((&reference.unique_ids, &observed.unique_ids)),
+    );
     let by_place = topology_matches
         && !already_aligned
-        && !matches!(cameras, [Some(one), Some(other)] if one != other)
+        && views.is_none_or(|(held, seen)| held == seen)
         && compact_positional_identity_preserved(&reference, &observed, hydrate_ref, hydrate_obs)?;
     already_aligned |= by_place && ids_match;
     phases.end("identity check");
@@ -2669,8 +2668,11 @@ pub(crate) fn a_pull_changes(service: &str, files: &[u8], studio: &[u8]) -> Resu
             (ids, rows_unlike((&files.store, &studio.store), &places)?)
         }
     };
-    let camera = workspace_current_camera_index(&files.document)
-        .zip(workspace_current_camera_index(&studio.document));
+    let camera = paired_views(
+        &files.document,
+        &studio.document,
+        Some((&files.unique_ids, &studio.unique_ids)),
+    );
     let unlike = (unlike.iter())
         .filter(|(rows, _)| Some(**rows) != camera)
         .collect::<Vec<_>>();
@@ -3314,16 +3316,15 @@ fn align_settings_documents(
     let viewport_camera = keep_viewport_camera
         .then(|| reference_viewport_camera(&reference))
         .flatten();
-    let keep_camera = |observed: &mut SettingsBytecode| {
-        viewport_camera
-            .as_ref()
-            .is_some_and(|camera| keep_reference_viewport_camera(camera, observed))
+    let keep_camera = |observed: &mut SettingsBytecode, is_aligned| {
+        (viewport_camera.as_ref())
+            .is_some_and(|camera| keep_reference_viewport_camera(camera, observed, is_aligned))
     };
     let topology_matches = settings_topology_matches(&reference, &observed);
     let mut positionally_equivalent = topology_matches
         && positional_values_equivalent(&reference, &observed, None, false, Placed::default());
     let camera_kept_early =
-        topology_matches && !positionally_equivalent && keep_camera(&mut observed);
+        topology_matches && !positionally_equivalent && keep_camera(&mut observed, false);
     if camera_kept_early {
         positionally_equivalent =
             positional_values_equivalent(&reference, &observed, None, false, Placed::default());
@@ -3334,7 +3335,7 @@ fn align_settings_documents(
             if !align_settings_ids_to_reference(&reference, &mut observed) {
                 bail!("duplicate instance identity is ambiguous after comparing references");
             }
-            keep_camera(&mut observed);
+            keep_camera(&mut observed, true);
             let upgraded = encode_settings_bytecode_over(&observed, false, previous)?;
             drop_settings_documents(reference, observed);
             return Ok(SettingsAlignment::Changed(upgraded));
@@ -3352,7 +3353,7 @@ fn align_settings_documents(
     let keep_camera = |observed: &mut SettingsBytecode| {
         viewport_camera
             .as_ref()
-            .is_some_and(|camera| keep_reference_viewport_camera(camera, observed))
+            .is_some_and(|camera| keep_reference_viewport_camera(camera, observed, true))
     };
     let already_aligned =
         topology_matches && identities_already_aligned(&reference, &observed, Placed::default());
@@ -3683,13 +3684,8 @@ pub(crate) fn instance_places(
         }
     }
     let origin = |place: usize| Some(origins[place]);
-    let cameras = match (
-        workspace_current_camera_index(reference),
-        workspace_current_camera_index(observed),
-    ) {
-        (Some(reference), Some(observed)) => places[reference] == observed,
-        _ => true,
-    };
+    let cameras =
+        paired_views(reference, observed, None).is_none_or(|(held, seen)| places[held] == seen);
     (cameras
         && persistent_identities_follow_mapping(reference, observed, origin)
         && store_identities_follow_mapping(reference, observed, origin))
@@ -6718,13 +6714,8 @@ fn align_settings_ids_placed(
     if identities_already_aligned(reference, observed, placed) {
         return true;
     }
-    let camera_positions_match = match (
-        workspace_current_camera_index(reference),
-        workspace_current_camera_index(observed),
-    ) {
-        (Some(reference), Some(observed)) => reference == placed.at(observed),
-        _ => true,
-    };
+    let camera_positions_match =
+        paired_views(reference, observed, None).is_none_or(|(held, seen)| held == placed.at(seen));
     if camera_positions_match && positional_identity_preserved(reference, observed, placed) {
         remap_positional_ids(reference, observed, placed);
         return true;
@@ -6823,14 +6814,8 @@ fn aligned_beside_run(
     };
     if run.end > longer.instances.len()
         || shorter.instances.len() + run.len() != longer.instances.len()
-        || matches!(
-            (
-                workspace_current_camera_index(reference),
-                workspace_current_camera_index(observed),
-            ),
-            (Some(reference), Some(observed))
-                if placed.counterpart(observed, observed_holds_run) != Some(reference)
-        )
+        || paired_views(reference, observed, None)
+            .is_some_and(|(held, seen)| placed.counterpart(seen, observed_holds_run) != Some(held))
         || ids_paired_elsewhere(reference, observed, placed, observed_holds_run)
         || twins_paired_otherwise(reference, observed, placed, observed_holds_run)
     {
@@ -7069,8 +7054,7 @@ impl<'a> Twins<'a> {
             observed,
             placed,
             observed_holds_run,
-            cameras: workspace_current_camera_index(reference)
-                .zip(workspace_current_camera_index(observed)),
+            cameras: paired_views(reference, observed, None),
             run_holders,
             weighed: std::cell::Cell::new(0),
             unique_ids: std::cell::OnceCell::new(),
@@ -7485,14 +7469,8 @@ fn align_settings_ids_by_matching(
     reference: &SettingsBytecode,
     observed: &mut SettingsBytecode,
 ) -> bool {
-    let cameras = (
-        workspace_current_camera_index(reference),
-        workspace_current_camera_index(observed),
-    );
-    let camera_positions_match = match cameras {
-        (Some(reference), Some(observed)) => reference == observed,
-        _ => true,
-    };
+    let camera_positions_match =
+        paired_views(reference, observed, None).is_none_or(|(held, seen)| held == seen);
     let positional_topology_matches =
         camera_positions_match && settings_topology_matches(reference, observed);
     if positional_topology_matches
@@ -7647,13 +7625,9 @@ fn match_settings_ids_inner(
     told_alone: bool,
     in_order: bool,
     compact: Option<&CompactMatching<'_>>,
-    unique_ids_override: Option<(&[Option<Box<str>>], &[Option<Box<str>>])>,
+    unique_ids_override: Option<(UniqueIds<'_>, UniqueIds<'_>)>,
 ) -> Result<Option<(Vec<String>, Vec<Option<usize>>, Vec<(usize, ByOrder)>)>> {
     let preparation_started = Instant::now();
-    let cameras = (
-        workspace_current_camera_index(reference),
-        workspace_current_camera_index(observed),
-    );
     let obs_has_non_debug_id = observed
         .instances
         .iter()
@@ -7750,12 +7724,11 @@ fn match_settings_ids_inner(
     };
     let mut state = IdentityAssignment::new(reference, observed);
     state.by_order = in_order.then(Vec::new);
-    let initial_camera_ref = if let (Some(reference_index), Some(observed_index)) = cameras {
-        state.assign(observed_index, reference_index);
-        Some(reference_index)
-    } else {
-        None
-    };
+    let initial_camera_ref = paired_views(reference, observed, ref_uids_slice.zip(obs_uids_slice))
+        .map(|(held, seen)| {
+            state.assign(seen, held);
+            held
+        });
     state.run_exact(&lookup, initial_camera_ref, obs_uids_slice);
     drop(lookup);
     state.run_unique(&reference_groups);
@@ -8254,10 +8227,8 @@ fn align_settings_ids_for_contiguous_structural_change(
         changed_len,
         added_to_observed,
     };
-    if let (Some(reference_camera), Some(observed_camera)) = (
-        workspace_current_camera_index(reference),
-        workspace_current_camera_index(observed),
-    ) && index_map.observed_to_reference(observed_camera) != Some(reference_camera)
+    if paired_views(reference, observed, None)
+        .is_some_and(|(held, seen)| index_map.observed_to_reference(seen) != Some(held))
     {
         return ContiguousStructuralAlignment::NotApplicable;
     }
@@ -9004,6 +8975,47 @@ pub(crate) fn workspace_current_camera_index(document: &SettingsBytecode) -> Opt
         })
 }
 
+/// The UniqueId of each instance of a store read without them.
+type UniqueIds<'a> = &'a [Option<Box<str>>];
+
+/// The viewport cameras of two copies, where they can be one camera: not
+/// where somebody looks through another one than before, as the UniqueIds tell
+/// or, without them, the names.
+fn paired_views(
+    reference: &SettingsBytecode,
+    observed: &SettingsBytecode,
+    unique_ids: Option<(UniqueIds<'_>, UniqueIds<'_>)>,
+) -> Option<(usize, usize)> {
+    let held = workspace_current_camera_index(reference)?;
+    let seen = workspace_current_camera_index(observed)?;
+    let (held_ids, seen_ids) = unique_ids.unzip();
+    let sides = [(reference, held, held_ids), (observed, seen, seen_ids)];
+    let [held_id, seen_id] = sides.map(|(side, at, ids)| match ids {
+        Some(ids) => ids[at].as_deref(),
+        None => persistent_identity(&side.instances[at]),
+    });
+    let [held_name, seen_name] = sides.map(|(side, at, _)| side.instances[at].name.as_str());
+    let cameras = |side: usize| {
+        let (side, _, ids) = sides[side];
+        let rows = side.instances.iter().enumerate();
+        rows.filter(|(_, row)| row.class_name == "Camera")
+            .map(move |(at, row)| {
+                let id = ids.map_or_else(|| persistent_identity(row), |ids| ids[at].as_deref());
+                (row.name.as_str(), id)
+            })
+    };
+    let told = |side: usize, id: Option<&str>| {
+        id.is_some() && cameras(side).filter(|(_, other)| *other == id).count() == 1
+    };
+    let named = |side: usize, name: &str| cameras(side).any(|(other, _)| other == name);
+    let differ = held_id.is_none() || held_id != seen_id;
+    let is_other = differ
+        && (told(1, held_id)
+            || told(0, seen_id)
+            || held_name != seen_name && named(1, held_name) && named(0, seen_name));
+    (!is_other).then_some((held, seen))
+}
+
 pub(crate) fn align_reconciliation_protected_workspace_cameras(
     reference: &SettingsBytecode,
     observed: &mut SettingsBytecode,
@@ -9031,10 +9043,22 @@ pub(crate) fn align_reconciliation_protected_workspace_cameras(
 pub(crate) struct ReferenceViewportCamera {
     root_names_camera: bool,
     current: Option<String>,
-    cameras: Vec<SettingsBytecodeInstance>,
+    /// Each with its place in the store.
+    cameras: Vec<(usize, SettingsBytecodeInstance)>,
 }
 
 impl ReferenceViewportCamera {
+    /// The camera with this id, where it can be the viewport camera. Ids that
+    /// were not aligned yet can be of two sessions of Studio, which give one id
+    /// to two cameras: then it is that one only `at` the same place.
+    fn saved(&self, id: &str, at: Option<usize>) -> Option<&SettingsBytecodeInstance> {
+        if self.root_names_camera && self.current.as_deref() != Some(id) {
+            return None;
+        }
+        let (place, saved) = (self.cameras.iter()).find(|(_, camera)| camera.settings_id == id)?;
+        at.is_none_or(|at| at == *place).then_some(saved)
+    }
+
     /// Names what the cameras of `reference` refer to by its id, which it
     /// keeps where the alignment gives it another place.
     pub(crate) fn naming_by_ids(mut self, reference: &SettingsBytecode) -> Self {
@@ -9042,7 +9066,7 @@ impl ReferenceViewportCamera {
             let ids = (reference.instances.iter())
                 .map(|instance| instance.settings_id.clone())
                 .collect::<Vec<_>>();
-            for camera in &mut self.cameras {
+            for (_, camera) in &mut self.cameras {
                 stabilize_record_references(&mut camera.properties, &ids);
                 stabilize_record_references(&mut camera.attributes, &ids);
             }
@@ -9051,7 +9075,7 @@ impl ReferenceViewportCamera {
     }
 
     fn has_references(&self) -> bool {
-        self.cameras.iter().any(refers_to_instances)
+        (self.cameras.iter()).any(|(_, camera)| refers_to_instances(camera))
     }
 }
 
@@ -9074,8 +9098,9 @@ pub(crate) fn reference_viewport_camera(
         cameras: reference
             .instances
             .iter()
-            .filter(|instance| instance.class_name == "Camera")
-            .cloned()
+            .enumerate()
+            .filter(|(_, instance)| instance.class_name == "Camera")
+            .map(|(place, instance)| (place, instance.clone()))
             .collect(),
     })
 }
@@ -9083,23 +9108,18 @@ pub(crate) fn reference_viewport_camera(
 /// Gives the observed viewport camera the values the reference holds for the
 /// same identity; says whether that changed it. A reference that names no
 /// current camera takes the observed one for it when it holds a camera of
-/// that identity (see `inherit_workspace_viewport_reference`).
+/// that identity (see `inherit_workspace_viewport_reference`). `is_aligned`:
+/// whether the observed ids are those of the reference.
 pub(crate) fn keep_reference_viewport_camera(
     reference: &ReferenceViewportCamera,
     observed: &mut SettingsBytecode,
+    is_aligned: bool,
 ) -> bool {
     let Some(index) = workspace_current_camera_index(observed) else {
         return false;
     };
     let observed = &mut observed.instances[index];
-    if reference.root_names_camera && reference.current.as_ref() != Some(&observed.settings_id) {
-        return false;
-    }
-    let Some(saved) = reference
-        .cameras
-        .iter()
-        .find(|camera| camera.settings_id == observed.settings_id)
-    else {
+    let Some(saved) = reference.saved(&observed.settings_id, (!is_aligned).then_some(index)) else {
         return false;
     };
     if observed.properties == saved.properties && observed.attributes == saved.attributes {
@@ -13287,6 +13307,60 @@ mod viewport_camera_tests {
     use super::*;
     use crate::tests::support::{settings_document, settings_instance};
     use serde_json::json;
+
+    #[test]
+    fn each_of_several_cameras_keeps_its_own_values_whichever_is_the_viewports() {
+        let store = |names: [&str; 2], ids: [&str; 2], current: Option<usize>, views: [f64; 2]| {
+            let mut root = settings_instance("ws", "Workspace", "Workspace", None);
+            if let Some(at) = current {
+                let camera = json!({"_type": "Ref", "settingsId": ids[at]});
+                root.properties.insert("CurrentCamera".into(), camera);
+            }
+            let mut rows = vec![root];
+            for (at, name) in names.into_iter().enumerate() {
+                let mut camera = settings_instance(ids[at], name, "Camera", Some(0));
+                camera.properties = Map::from_iter([("FieldOfView".into(), json!(views[at]))]);
+                if names[0] == names[1] {
+                    let id = json!({"_type": "UniqueId", "value": format!("{:032x}", at + 1)});
+                    camera.properties.insert("UniqueId".into(), id);
+                }
+                rows.push(camera);
+            }
+            encode_settings_bytecode(&settings_document(rows)).unwrap()
+        };
+        let files = ["debug:0_101", "debug:0_104"];
+        // One session, and two others that give one of the ids to another camera.
+        let sessions = [
+            files,
+            ["debug:0_104", "debug:0_107"],
+            ["debug:0_98", "debug:0_101"],
+        ];
+        for (names, studio) in [["Camera", "Scene"], ["Camera", "Camera"]]
+            .into_iter()
+            .flat_map(|names| sessions.map(|studio| (names, studio)))
+        {
+            for (before, view) in [None, Some(0), Some(1)]
+                .into_iter()
+                .flat_map(|before| [(before, 0), (before, 1)])
+            {
+                let stored = store(names, files, before, [50.0, 30.0]);
+                let pulled = store(names, studio, Some(view), [51.0, 35.0]);
+                let aligned = align_pulled_settings_bytes_to_reference(&stored, &pulled).unwrap();
+                let SettingsAlignment::Changed(bytes) = aligned else {
+                    panic!("{names:?} {studio:?} {before:?} {view}: nothing changed");
+                };
+                let rows = decode_settings_bytecode(&bytes).unwrap().instances;
+                let views = [1, 2].map(|at: usize| rows[at].properties["FieldOfView"].as_f64());
+                let mut right = [51.0, 35.0].map(Some);
+                if before.is_none_or(|before| before == view) {
+                    right[view] = Some([50.0, 30.0][view]);
+                }
+                assert_eq!(views, right, "{names:?} {studio:?} {before:?} {view}");
+                let ids = [1, 2].map(|at: usize| rows[at].settings_id.as_str());
+                assert_eq!(ids, files, "{names:?} {studio:?} {before:?} {view}");
+            }
+        }
+    }
 
     #[test]
     fn a_pull_that_changed_only_the_viewport_camera_changes_nothing() {

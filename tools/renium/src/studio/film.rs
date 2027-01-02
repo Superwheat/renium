@@ -646,6 +646,17 @@ mod memory {
             }
         }
     }
+
+    #[test]
+    fn the_memory_of_a_film_goes_with_it() {
+        let pid = std::process::id();
+        let memory = Memory::new(pid, 4096).unwrap();
+        let name = memory.name.clone();
+        assert!(make(pid, &name).is_err(), "it is there");
+        drop(memory);
+        assert!(make(pid, &name).is_ok(), "it went");
+        remove(pid, &name);
+    }
 }
 
 #[test]

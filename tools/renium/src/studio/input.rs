@@ -2771,7 +2771,7 @@ mod platform {
     use std::os::unix::ffi::OsStringExt;
     use std::path::PathBuf;
 
-    const PLUGIN_ASSET_DETAILS_ERROR: &str = "HttpRequest \"BulkPluginAssetDetailsFetcher::sendRequest()\": got network error status: 500";
+    pub(super) const PLUGIN_ASSET_DETAILS_ERROR: &str = "HttpRequest \"BulkPluginAssetDetailsFetcher::sendRequest()\": got network error status: 500";
 
     type CFTypeRef = *const c_void;
     type CFArrayRef = *const c_void;
@@ -3055,6 +3055,42 @@ mod platform {
         let to = [x + 20.0, y + 30.0];
         set_ax_pair(window, "AXPosition", K_AX_VALUE_CG_POINT_TYPE, to)?;
         Ok((found.0, found.1, [[x, y], place()?]))
+    }
+
+    /// The title of each window of `pid`, its position and its size.
+    #[cfg(test)]
+    pub(super) fn windows_of(pid: i32) -> Result<Vec<(String, [[f64; 2]; 2])>> {
+        let windows = ax_attribute(ax_application(pid)?, "AXWindows");
+        let windows = windows.context("it tells no windows")?;
+        // SAFETY: the array and what it holds are kept until the test ends.
+        let count = unsafe { CFArrayGetCount(windows) };
+        let read = |index| {
+            let window = unsafe { CFArrayGetValueAtIndex(windows, index) };
+            let title = ax_string_attribute(window, "AXTitle").unwrap_or_default();
+            let place = ax_pair(window, "AXPosition", K_AX_VALUE_CG_POINT_TYPE)?;
+            let size = ax_pair(window, "AXSize", K_AX_VALUE_CG_SIZE_TYPE)?;
+            Ok((title, [place, size]))
+        };
+        (0..count).map(read).collect()
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_text_goes_to_macos_and_comes_back() {
+        for text in ["", "Ä place – 1", &"x".repeat(300)] {
+            let made = cf_string(text);
+            assert_eq!(cf_string_value(made).as_deref(), Some(text));
+            // SAFETY: cf_string returned an owned Core Foundation object.
+            unsafe { CFRelease(made) };
+        }
+        let point = [1.0, 2.0];
+        // SAFETY: a CGPoint holds two f64, and the made object is released here.
+        unsafe {
+            let made = AXValueCreate(K_AX_VALUE_CG_POINT_TYPE, (&raw const point).cast());
+            assert_eq!(cf_string_value(made), None);
+            CFRelease(made);
+        }
+        assert_eq!(cf_string_value(std::ptr::null()), None);
     }
 
     fn find_ax_element(
@@ -3416,20 +3452,22 @@ mod platform {
             let document = ax_string_attribute(window, "AXTitle")
                 .is_some_and(|title| title.ends_with(" - Roblox Studio"));
             if document {
-                if let Some(sheets) = ax_attribute(window, "AXSheets") {
-                    let sheets = sheets as CFArrayRef;
-                    // SAFETY: AXSheets is an owned CFArray whose entries remain valid while it is retained.
-                    let sheet_count = unsafe { CFArrayGetCount(sheets) };
-                    for sheet_index in 0..sheet_count {
-                        // SAFETY: sheet_index is within the CFArray count read above.
-                        let sheet = unsafe { CFArrayGetValueAtIndex(sheets, sheet_index) };
-                        message = find_ax_text(sheet, PACKAGE_CHANGES_MESSAGE, 6);
+                if let Some(children) = ax_attribute(window, "AXChildren") {
+                    let children = children as CFArrayRef;
+                    // SAFETY: AXChildren is an owned CFArray whose entries remain valid while it is retained.
+                    let child_count = unsafe { CFArrayGetCount(children) };
+                    for child_index in 0..child_count {
+                        // SAFETY: child_index is within the CFArray count read above.
+                        let child = unsafe { CFArrayGetValueAtIndex(children, child_index) };
+                        if ax_string_attribute(child, "AXRole").as_deref() == Some("AXSheet") {
+                            message = find_ax_text(child, PACKAGE_CHANGES_MESSAGE, 6);
+                        }
                         if message.is_some() {
                             break;
                         }
                     }
                     // SAFETY: AXUIElementCopyAttributeValue returned an owned CFArray.
-                    unsafe { CFRelease(sheets) };
+                    unsafe { CFRelease(children) };
                 }
             } else {
                 message = find_ax_text(window, PACKAGE_CHANGES_MESSAGE, 8);
@@ -3658,11 +3696,11 @@ mod platform {
         }
     }
 
-    fn is_studio_owner(owner: &str) -> bool {
+    pub(super) fn is_studio_owner(owner: &str) -> bool {
         owner.contains("RobloxStudio") || owner.contains("Roblox Studio")
     }
 
-    fn studio_window_records(on_screen_only: bool) -> Result<Vec<WindowRecord>> {
+    fn window_records(on_screen_only: bool) -> Result<Vec<WindowRecord>> {
         unsafe {
             let options = K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS
                 | if on_screen_only {
@@ -3738,6 +3776,11 @@ mod platform {
     }
 
     fn read_system_prompts() -> Vec<Option<String>> {
+        prompts_of("UserNotificationCenter")
+    }
+
+    /// What the windows on screen ask that programs of this name show.
+    pub(super) fn prompts_of(program: &str) -> Vec<Option<String>> {
         let mut owners: Vec<(i32, usize)> = Vec::new();
         // SAFETY: the window list and both keys are owned here and released
         // below; the dictionaries stay valid while the list is retained.
@@ -3752,7 +3795,7 @@ mod platform {
                 let dict = CFArrayGetValueAtIndex(list, index);
                 if dict.is_null()
                     || cf_string_value(CFDictionaryGetValue(dict, owner_name_key)).as_deref()
-                        != Some("UserNotificationCenter")
+                        != Some(program)
                 {
                     continue;
                 }
@@ -3897,20 +3940,23 @@ mod platform {
     }
 
     pub fn frontmost_studio_pid() -> Option<u32> {
-        studio_window_records(true)
-            .ok()?
-            .into_iter()
-            .find_map(|record| {
-                if record.pid > 0
-                    && record.rect.size.width >= 160.0
-                    && record.rect.size.height >= 120.0
-                    && is_studio_owner(&record.owner)
-                {
-                    u32::try_from(record.pid).ok()
-                } else {
-                    None
-                }
-            })
+        frontmost_pid(is_studio_owner)
+    }
+
+    /// Whose large window is in front of those of the programs that `is_meant`
+    /// takes by their names.
+    pub(super) fn frontmost_pid(is_meant: impl Fn(&str) -> bool) -> Option<u32> {
+        window_records(true).ok()?.into_iter().find_map(|record| {
+            if record.pid > 0
+                && record.rect.size.width >= 160.0
+                && record.rect.size.height >= 120.0
+                && is_meant(&record.owner)
+            {
+                u32::try_from(record.pid).ok()
+            } else {
+                None
+            }
+        })
     }
 
     fn handle(pid: u32, view: i64) -> WindowHandle {

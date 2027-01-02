@@ -4,7 +4,8 @@
 //! Zero addresses, offsets, vtable indices, or executable hashes are hardcoded:
 //! every field, function, and vtable slot comes from what the render scheduler
 //! does in the Studio PE image and is verified against live memory before any
-//! change is made. Studio's own frame rate cap is left untouched.
+//! change is made. Studio's own frame rate cap changes only while Renium holds it at
+//! a number.
 use super::*;
 use crate::studio::fps::Action;
 use frames::RenderThrottleLayout;
@@ -31,6 +32,8 @@ pub(crate) struct FpsController {
     pending_thread: Option<(HANDLE, usize)>,
     studio_base: usize,
     layout: RenderThrottleLayout,
+    /// Where Studio's program has its own limit of frames a second, 0 for nowhere.
+    limit: Option<u32>,
 }
 
 pub(crate) fn helper_loaded(pid: u32) -> Result<bool> {
@@ -177,6 +180,7 @@ impl FpsController {
             pending_thread: None,
             studio_base: studio.base,
             layout,
+            limit: None,
         };
         if allow_load_new && !controller.active_is_current {
             controller.upgrade_active_helper()?;
@@ -222,6 +226,17 @@ impl FpsController {
         Ok(())
     }
 
+    fn limit(&mut self) -> u32 {
+        *self.limit.get_or_insert_with(|| {
+            let found = modules(self.pid).and_then(|loaded| {
+                let studio = studio_module(&loaded)?;
+                Ok(film::limit(&self.process, studio)? - studio.base)
+            });
+            // Without it the frames wait in the helper.
+            found.map_or(0, |at| at as u32)
+        })
+    }
+
     fn run_step_on(&mut self, entry: usize, action: Action) -> Result<FpsState> {
         self.reap_pending_thread()?;
         let mut bytes = [0u8; PARAM_SIZE];
@@ -242,6 +257,9 @@ impl FpsController {
             self.studio_base + self.layout.should_skip_rva,
         );
         put_u32(&mut bytes, 48, action.most());
+        if action.most() > 0 {
+            put_u32(&mut bytes, 60, self.limit());
+        }
 
         let mut remote = self.process.allocate(PARAM_SIZE)?;
         self.process.write(remote.address, &bytes)?;
@@ -407,6 +425,7 @@ mod tests {
                 reset_counter_value: 3,
                 image_stamp: [0; 3],
             },
+            limit: None,
         };
         assert!(controller.run_step_on(entry, Action::Unlock)?.unlocked);
         assert_eq!(owner()?.as_deref(), Some("renium-fps-0000000000000003.dll"));
@@ -425,12 +444,7 @@ mod tests {
 
     #[test]
     fn native_fps_helper_regression_passes() {
-        assert!(
-            crate::tests::support::native_test("renium-fps-test")
-                .status()
-                .expect("run Windows FPS helper regression")
-                .success()
-        );
+        crate::tests::support::native_test_passes("renium-fps-test");
     }
 
     #[test]

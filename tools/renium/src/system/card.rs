@@ -98,6 +98,29 @@ impl Counter {
     }
 }
 
+#[test]
+fn the_graphics_card_is_asked_and_let_go_of() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+    let test = "system::card::the_graphics_card_is_asked_and_let_go_of";
+    if crate::tests::support::is_wine() || !crate::tests::support::runs_in_its_own_process(test) {
+        return;
+    }
+    let handles = || {
+        let mut count = 0;
+        // SAFETY: the count is written where it points to.
+        unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) };
+        count
+    };
+    let open = || Counter::open().unwrap();
+    println!("{:?}", open().read().map(|told| told.len()));
+    let before = handles();
+    for _ in 0..20 {
+        open();
+    }
+    println!("{before} {}", handles());
+    assert!(handles() < before + 20);
+}
+
 impl Drop for Counter {
     fn drop(&mut self) {
         // SAFETY: the query was opened and is not used after this.

@@ -97,15 +97,26 @@ fn a_program_holds_what_it_has_written_to() {
     let kinds = [false, true].map(|promised| {
         let before = own(promised).unwrap();
         assert!(!before.name.is_empty() && !before.name.ends_with(".exe"));
+        assert!(!before.name.contains('\0'), "{:?}", before.name);
         (promised, before.bytes)
     });
-    let taken = std::hint::black_box(vec![1u8; 256 << 20]);
-    for (promised, before) in kinds {
-        let grown = own(promised).unwrap().bytes.saturating_sub(before) >> 20;
-        assert!(
-            (200..400).contains(&grown),
-            "{promised}: {grown} MB of 256 were seen"
-        );
+    let mut taken = std::hint::black_box(Vec::with_capacity(256 << 20));
+    for written in [false, true] {
+        if written {
+            taken.resize(256 << 20, 1u8);
+        }
+        for (promised, before) in kinds {
+            let counts = written || promised && cfg!(windows);
+            let expected = if counts { 200..400 } else { 0..50 };
+            let grown = own(promised).unwrap().bytes.saturating_sub(before) >> 20;
+            assert!(
+                expected.contains(&grown),
+                "{promised}, {written}: {grown} MB of 256 were seen"
+            );
+        }
     }
-    drop(taken);
+    drop(std::hint::black_box(taken));
+    assert!(holders(false).iter().all(|holder| holder.pid != 0));
+    #[cfg(target_os = "macos")]
+    assert_eq!(footprint(i32::MAX as u32), None);
 }

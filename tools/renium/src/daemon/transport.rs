@@ -178,20 +178,19 @@ fn windows_local_tcp_connections() -> Result<Vec<(u16, u16, u32)>> {
         let table = &*table.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
         std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize)
     };
-    // A program can use one port for a connection inside this computer and
-    // for another to the internet, and only the first can be the bridge's.
+    Ok(rows.iter().filter_map(local_connection).collect())
+}
+
+/// A program can use one port for a connection inside this computer and for
+/// another to the internet, and only the first can be the bridge's.
+#[cfg(windows)]
+fn local_connection(
+    row: &windows_sys::Win32::NetworkManagement::IpHelper::MIB_TCPROW_OWNER_PID,
+) -> Option<(u16, u16, u32)> {
     let port = |number: u32| u16::from_be((number & 0xFFFF) as u16);
-    Ok(rows
-        .iter()
-        .filter(|row| row.dwLocalAddr.to_le_bytes()[0] == 127 && row.dwOwningPid != 0)
-        .map(|row| {
-            (
-                port(row.dwLocalPort),
-                port(row.dwRemotePort),
-                row.dwOwningPid,
-            )
-        })
-        .collect())
+    let (from, to) = (port(row.dwLocalPort), port(row.dwRemotePort));
+    let is_local = row.dwLocalAddr.to_le_bytes()[0] == 127;
+    (is_local && row.dwOwningPid != 0).then_some((from, to, row.dwOwningPid))
 }
 
 #[cfg(windows)]
@@ -456,14 +455,18 @@ mod tests {
 
     #[test]
     fn a_port_nobody_holds_refuses_at_once() {
-        for host in ["127.0.0.1:0", "[::1]:0"] {
+        let refuses = |host: &str| {
             let listener = TcpListener::bind(host).unwrap();
             let address = listener.local_addr().unwrap();
             assert!(connect_here(&address, Duration::from_secs(5)).is_ok());
             drop(listener);
             let asked = Instant::now();
-            assert!(connect_here(&address, Duration::from_secs(5)).is_err());
-            assert!(asked.elapsed() < Duration::from_secs(1));
+            let refused = connect_here(&address, Duration::from_secs(5)).is_err();
+            refused && asked.elapsed() < Duration::from_secs(1)
+        };
+        for host in ["127.0.0.1:0", "[::1]:0"] {
+            // Another program can get the port right after it was let go of.
+            assert!((0..5).any(|_| refuses(host)), "{host}");
         }
     }
 
@@ -508,7 +511,30 @@ mod tests {
             assert!(pid_for_tcp_connection(port, to ^ 1).is_err());
             assert!(ports_connected_from(std::process::id()).contains(&to));
         }
+        #[cfg(windows)]
+        for (address, listens) in [(listener.local_addr(), true), (socket.local_addr(), false)] {
+            assert_eq!(super::windows_listens(&address.unwrap()).unwrap(), listens);
+        }
         assert!(ports_connected_from(u32::MAX).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_connection_to_elsewhere_or_of_an_ended_program_is_not_told() {
+        use windows_sys::Win32::NetworkManagement::IpHelper::MIB_TCPROW_OWNER_PID;
+        let told = |address: [u8; 4], pid| {
+            super::local_connection(&MIB_TCPROW_OWNER_PID {
+                dwState: 5,
+                dwLocalAddr: u32::from_le_bytes(address),
+                dwLocalPort: 50_000u16.to_be().into(),
+                dwRemoteAddr: 0,
+                dwRemotePort: 34_872u16.to_be().into(),
+                dwOwningPid: pid,
+            })
+        };
+        assert_eq!(told([127, 0, 0, 1], 8), Some((50_000, 34_872, 8)));
+        assert_eq!(told([192, 168, 0, 127], 8), None);
+        assert_eq!(told([127, 0, 0, 1], 0), None);
     }
 }
 
@@ -579,8 +605,8 @@ mod linux_tests {
 
 #[cfg(all(test, target_os = "macos"))]
 mod macos_tests {
-    use super::{files_held_by, local_tcp_ports_owned_by_pid, sockets_of};
-    use std::net::{TcpListener, TcpStream};
+    use super::{files_held_by, local_tcp_ports_owned_by_pid, ports_connected_from, sockets_of};
+    use std::net::{TcpListener, TcpStream, UdpSocket};
 
     #[test]
     fn a_process_shows_its_sockets_and_where_they_lead() {
@@ -596,8 +622,15 @@ mod macos_tests {
             assert!(held.contains(&(to, 0, false)));
             let ports = local_tcp_ports_owned_by_pid(own);
             assert!(ports.contains(&port) && ports.contains(&to) && !ports.contains(&0));
+            let leads = ports_connected_from(own);
+            assert!(leads.contains(&to) && leads.contains(&port) && !leads.contains(&0));
             drop((socket, accepted));
         }
+        let [one, other] = [(); 2].map(|()| UdpSocket::bind("127.0.0.1:0").unwrap());
+        one.connect(other.local_addr().unwrap()).unwrap();
+        let [one, other] = [&one, &other].map(|socket| socket.local_addr().unwrap().port());
+        let held = sockets_of(own);
+        assert!(held.iter().all(|(own, to, _)| (*own, *to) != (one, other)));
         assert!(sockets_of(u32::MAX).is_empty());
     }
 
