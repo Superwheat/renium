@@ -60,6 +60,12 @@ fn a_rojo_project_is_written_under_the_name_that_is_given() {
             .unwrap()
             .contains("ReplicatedStorage")
     );
+    // The paths in it start at the folder of the Rojo project.
+    fs::create_dir(fx.path("below")).unwrap();
+    let below = fx.path("below/other.project.jsonc");
+    let refused = elsewhere(&fx, &["ir", &fx.path(""), "-o", &below]).err();
+    assert!(refused.contains("write the conversion there"), "{refused}");
+    assert!(!Path::new(&below).exists());
 }
 
 #[test]

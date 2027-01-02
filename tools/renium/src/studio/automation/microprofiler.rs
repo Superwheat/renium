@@ -709,7 +709,8 @@ mod tests {
         let folder = crate::tests::support::temp_dir("compared");
         let page = folder.join("phone.html");
         fs::write(&page, include_bytes!("fixtures/microprofiler.x.html")).unwrap();
-        let told = compare_variants(&page, &["a", "b", "c"], 16.7).unwrap_err();
+        let told =
+            compare_variants(std::slice::from_ref(&page), &["a", "b", "c"], 16.7).unwrap_err();
         assert!(
             (told.to_string()).ends_with("of the two rounds of 3 variants that a comparison needs: give more --seconds, or fewer variants at once"),
             "{told}"

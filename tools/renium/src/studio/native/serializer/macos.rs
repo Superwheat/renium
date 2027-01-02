@@ -1743,6 +1743,31 @@ mod patch_tests {
     }
 
     #[test]
+    fn what_is_about_a_window_says_so_of_a_studio_without_one() {
+        if !crate::tests::support::runs_for_a_new_user(
+            "studio::native::serializer::macos::patch_tests::what_is_about_a_window_says_so_of_a_studio_without_one",
+        ) {
+            return;
+        }
+        let pid = std::process::id();
+        let sessions = crate::app::update::user_data_dir()
+            .unwrap()
+            .join("headless");
+        fs::create_dir_all(&sessions).unwrap();
+        let session = serde_json::json!({ "port": 1, "token": "t", "pid": pid });
+        fs::write(sessions.join("own.json"), session.to_string()).unwrap();
+        for operation in [
+            NativeOperation::ViewportCapture,
+            NativeOperation::StudioActions,
+            NativeOperation::TestPanels,
+        ] {
+            let told = probe_operation(pid, "", operation).unwrap_err();
+            let told = told.downcast_ref::<Unjudged>();
+            assert!(matches!(told, Some(Unjudged::Unsupported(_))), "{told:?}");
+        }
+    }
+
+    #[test]
     fn a_studio_macos_keeps_from_being_changed_names_the_permission() {
         let told = |code: i32| {
             let refused = std::io::Error::from_raw_os_error(code);
