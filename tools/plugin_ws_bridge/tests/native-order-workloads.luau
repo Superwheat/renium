@@ -167,7 +167,6 @@ local exporterFirst = assert(source:find("local function compactPropertyMask(", 
 local exporterLast = assert(source:find("\tfunction Config.acquireDemandSerializerSlot(", exporterFirst, true))
 local export = luau.load(source:sub(exporterFirst, exporterLast - 1) .. "\nreturn Config.buildCompactV5Exporter", { environment = {
 	Config = {},
-	EXPORT_ALL_PROPERTIES = true,
 	typeof = function() return "Instance" end,
 } })()("ObjectValue", {
 	count = 1, names = { "Value" }, typeIds = {}, defaults = {}, encodeFns = { function(value) return value end },

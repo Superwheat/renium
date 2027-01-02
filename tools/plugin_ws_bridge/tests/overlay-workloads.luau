@@ -33,7 +33,7 @@ local function load(name, environment)
 end
 
 -- A Studio with one class of each property, whose new instances `fresh` gives.
-local function studio(schemas, fresh, exportAll)
+local function studio(schemas, fresh)
 	local made = { overlays = 0, pauses = 0, version = 0, ids = {}, settings = {}, unreadable = {} }
 	local game = {}
 	local encoding = {
@@ -70,7 +70,7 @@ local function studio(schemas, fresh, exportAll)
 		Config = config, game = game, typeof = kindOf, EncodingService = encoding,
 		Enum = setmetatable({ HashAlgorithm = {}, CompressionAlgorithm = {} }, { __index = function(_, name) return roblox.Enum[name] end }),
 		tostring = function(value) return if typeof(value) == "Enum" then string.gsub(tostring(value), "^Enum%.", "") else tostring(value) end,
-		CODEC_VERSION = "codec", EXPORT_ALL_PROPERTIES = exportAll == true,
+		CODEC_VERSION = "codec",
 		ALLOWED_SERVICES = {}, NO_DEFAULTS = {}, NO_PROPERTIES = {},
 		CLASS_PROPERTY_SCHEMA_CACHE = {}, DEFAULT_TRANSPORT_PROPERTY_CACHE = {}, PROPERTY_SCHEMAS_BY_CLASS = schemas,
 		demandSerializerGate = { Fire = function() end },
@@ -252,12 +252,7 @@ for name, case in types do
 	for index, other in case[3] do
 		equal(found[index + 2], { Tried = textsOf(other[2], payload.strings) }, `{name} {index}`)
 	end
-	-- Once all properties are to be exported, those of a new one are too.
-	local all = studio(schema, fresh, true)
-	all.state({ instance("Workspace"), fresh() })
-	local every = all.overlay({ Sample = { "Tried" } })
-	assert(every[2].Tried ~= nil, `{name}: exporting all properties leaves out a default`)
-	-- A preflight wants them as well, and a value it gets none of fails it.
+	-- A preflight wants those of a new one as well, and a value it gets none of fails it.
 	there.state({ instance("Workspace"), fresh() })
 	assert(there.overlay({ Sample = { "Tried" } }, "package-preflight-defaults")[2].Tried ~= nil, `{name}: a preflight leaves out a default`)
 	there.state({ instance("Workspace"), instance("Sample", { Tried = instance("Folder") }) })

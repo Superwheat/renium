@@ -791,8 +791,6 @@ function BridgePluginRuntime.start(context)
 	local DEFAULT_TRANSPORT_PROPERTY_CACHE: { [string]: any } = {}
 	local ENUM_VALUE_NAMES_BY_TYPE_CACHE: { [string]: any } = {}
 	local CLASS_PROPERTY_SCHEMA_CACHE: { [string]: any } = {}
-	local configuredExportAllProperties = plugin:GetSetting(SETTINGS_PREFIX .. "exportAllProperties")
-	local EXPORT_ALL_PROPERTIES = configuredExportAllProperties == true
 	local PROPERTY_SCHEMAS_BY_CLASS: { [string]: { { any } } } =
 		PropertySchemaModule.buildSchemasFromRbxDom(RbxDomDatabase, COMPACT_TYPE_IDS, StudioApiSchemaModule)
 	local PROPERTY_CANDIDATES_BY_CLASS: { [string]: { string } } =
@@ -1811,32 +1809,6 @@ function BridgePluginRuntime.start(context)
 		return defaults
 	end
 
-	local function configureExportOptions(payload: any): { [string]: any }
-		if type(payload) ~= "table" then
-			error("setExportOptions expects an object")
-		end
-		for key, value in pairs(payload) do
-			if key ~= "__reniumProfileStarted" then
-				if key ~= "exportAllProperties" then
-					error("Unknown export option " .. tostring(key))
-				end
-				if type(value) ~= "boolean" then
-					error(key .. " must be a boolean")
-				end
-			end
-		end
-		if payload.exportAllProperties ~= nil and payload.exportAllProperties ~= EXPORT_ALL_PROPERTIES then
-			EXPORT_ALL_PROPERTIES = payload.exportAllProperties
-			table.clear(CLASS_PROPERTY_SCHEMA_CACHE)
-			for _, serviceState in pairs(stateByService) do
-				serviceState.hotPropertySchemaByClass = nil
-			end
-			plugin:SetSetting(SETTINGS_PREFIX .. "exportAllProperties", EXPORT_ALL_PROPERTIES)
-		end
-		Config.updateStatusText()
-		return { exportAllProperties = EXPORT_ALL_PROPERTIES }
-	end
-
 	getClassPropertySchema = function(className: string): { { any } }?
 		local cached = CLASS_PROPERTY_SCHEMA_CACHE[className]
 		if cached == nil then
@@ -2303,7 +2275,7 @@ function BridgePluginRuntime.start(context)
 		local encodeFns = hotSchema.encodeFns
 		local nativeRefs = hotSchema.nativeRefs
 		local nativeRefReadIndices = hotSchema.nativeRefReadIndices
-		local comparesDefaults = not EXPORT_ALL_PROPERTIES and not includeDefaults
+		local comparesDefaults = not includeDefaults
 
 		return function(
 			state: ServiceState,
@@ -2603,7 +2575,6 @@ function BridgePluginRuntime.start(context)
 			protocolVersion = BRIDGE_PROTOCOL_VERSION,
 			codecVersion = CODEC_VERSION,
 			bridgeRole = Config.bridgeRole,
-			exportAllProperties = EXPORT_ALL_PROPERTIES,
 			bulkPropertyPatch = true,
 			manyAtOnce = true,
 			countsCreated = true,
@@ -2990,7 +2961,6 @@ function BridgePluginRuntime.start(context)
 	end
 
 
-	Config.bridgeMethodHandlers.setExportOptions = configureExportOptions
 
 	Config.bridgeMethodHandlers.beginEditorPushReview = function(p)
 		pruneEditorReviewUploads()
@@ -3779,7 +3749,6 @@ function BridgePluginRuntime.start(context)
 	end
 
 	Config.bridgeExclusiveMethods = {
-		setExportOptions = true,
 		applyEditorChanges = true,
 		beginEditorTransaction = true,
 		beginEditorTransactionUpload = true,
@@ -3824,7 +3793,6 @@ function BridgePluginRuntime.start(context)
 		getEditorBinaryOverlayChunk = true,
 	}
 	Config.bridgeReplayProtectedMethods = {
-		setExportOptions = true,
 		applyEditorChanges = true,
 		beginEditorTransaction = true,
 		beginEditorTransactionUpload = true,

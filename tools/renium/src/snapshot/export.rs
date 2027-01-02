@@ -5306,7 +5306,6 @@ pub(crate) fn pull_from_studio(mut args: PullArgs) -> Result<()> {
         "services": args.services,
         "bridgeWaitSeconds": args.bridge.wait_seconds,
         "bridgePorts": args.bridge.ports,
-        "exportAllProperties": args.export_all_properties,
         "replaceLocal": args.replace_local,
         OPENS_STUDIO: true,
     });
@@ -5424,7 +5423,6 @@ pub(crate) fn capture_exported_services<T: Send>(
 ) -> Result<Vec<T>> {
     let prelude = export_snapshots_prelude(args)?;
     validate_bridge_info(bridge_info)?;
-    prepare_export_bridge(args, bridge, bridge_info, prelude.total_started)?;
     let outputs = Mutex::new(Vec::with_capacity(prelude.services.len()));
     // Consume each exported service immediately. Waiting for the last export
     // before projecting the first would serialize two otherwise parallel stages.
@@ -5471,44 +5469,6 @@ fn log_export_bridge_connection(
         bridge_info.codec_version
     );
     cli_to_listen_ms
-}
-
-struct ExportBridgeSetup {
-    property_schema_ready_ms: f64,
-    bridge_info_to_property_schema_ready_ms: f64,
-}
-
-fn prepare_export_bridge(
-    args: &PullArgs,
-    bridge: &BridgeServer,
-    bridge_info: &BridgeInfoPayload,
-    total_started: Instant,
-) -> Result<ExportBridgeSetup> {
-    let export_all_properties = args.export_all_properties;
-    if export_all_properties {
-        println!("[renium] full property export requested; default-value elision disabled");
-    }
-    if bridge_info.export_all_properties != export_all_properties {
-        bridge
-            .call(
-                "setExportOptions",
-                json!({ "exportAllProperties": export_all_properties }),
-            )
-            .context("Failed to apply plugin export options")?;
-        bridge.cache_export_options_for_target(BridgeTarget::Edit, export_all_properties);
-    }
-    let bridge_info_done_ms = elapsed_ms(total_started);
-    let property_schema_ready_ms = elapsed_ms(total_started);
-    let bridge_info_to_property_schema_ready_ms =
-        (property_schema_ready_ms - bridge_info_done_ms).max(0.0);
-    log_timing_ms(
-        "bridge info to property schema ready",
-        bridge_info_to_property_schema_ready_ms,
-    );
-    Ok(ExportBridgeSetup {
-        property_schema_ready_ms,
-        bridge_info_to_property_schema_ready_ms,
-    })
 }
 
 struct ServiceExportRun<'a> {
@@ -5758,10 +5718,7 @@ fn export_snapshots_core(
         all_channels_connected_to_bridge_info_ms,
         bridge_info,
     );
-    let ExportBridgeSetup {
-        property_schema_ready_ms,
-        bridge_info_to_property_schema_ready_ms,
-    } = prepare_export_bridge(args, bridge, bridge_info, total_started)?;
+    let bridge_info_ms = elapsed_ms(total_started);
     let ExportExecutionSetup {
         mut project_stage,
         sourcemap_writer,
@@ -5799,17 +5756,17 @@ fn export_snapshots_core(
     )?;
     let first_service_export_ms = service_export_spans
         .first()
-        .map_or(property_schema_ready_ms, |span| span.export_start_ms);
+        .map_or(bridge_info_ms, |span| span.export_start_ms);
     let last_service_export_ms = service_export_spans
         .last()
-        .map_or(property_schema_ready_ms, |span| span.export_end_ms);
-    let property_schema_ready_to_first_service_export_ms =
-        (first_service_export_ms - property_schema_ready_ms).max(0.0);
+        .map_or(bridge_info_ms, |span| span.export_end_ms);
+    let bridge_info_to_first_service_export_ms =
+        (first_service_export_ms - bridge_info_ms).max(0.0);
     let first_service_export_to_last_service_export_ms =
         (last_service_export_ms - first_service_export_ms).max(0.0);
     log_timing_ms(
-        "property schema ready to first service export",
-        property_schema_ready_to_first_service_export_ms,
+        "bridge info to first service export",
+        bridge_info_to_first_service_export_ms,
     );
     log_timing_ms(
         "first service export to last service export",
@@ -5860,7 +5817,7 @@ fn export_snapshots_core(
 
     let total_run_ms = elapsed_ms(total_started);
     let handshake_ms = all_channels_connected_to_bridge_info_ms;
-    let core_export_ms = property_schema_ready_to_first_service_export_ms
+    let core_export_ms = bridge_info_to_first_service_export_ms
         + first_service_export_to_last_service_export_ms;
     let import_critical_tail_ms = last_service_export_to_dispatcher_drain_start_ms
         + dispatcher_drain_ms
@@ -5869,7 +5826,6 @@ fn export_snapshots_core(
     let unmeasured_or_scheduler_gap_ms = (total_run_ms
         - cli_start_to_bridge_listen_ms
         - handshake_ms
-        - bridge_info_to_property_schema_ready_ms
         - core_export_ms
         - import_critical_tail_ms)
         .max(0.0);
@@ -5885,7 +5841,7 @@ fn export_snapshots_core(
         }
     }
     println!(
-        "[renium] run timing spans: cli_start_to_bridge_listen_ms={cli_start_to_bridge_listen_ms:.1}, all_channels_connected_to_bridge_info_ms={all_channels_connected_to_bridge_info_ms:.1}, bridge_info_to_property_schema_ready_ms={bridge_info_to_property_schema_ready_ms:.1}, property_schema_ready_to_first_service_export_ms={property_schema_ready_to_first_service_export_ms:.1}, first_service_export_to_last_service_export_ms={first_service_export_to_last_service_export_ms:.1}, cumulative_service_latency_ms={cumulative_service_latency_ms:.1}, last_service_export_to_dispatcher_drain_start_ms={last_service_export_to_dispatcher_drain_start_ms:.1}, dispatcher_drain_ms={dispatcher_drain_ms:.1}, sourcemap_finalize_ms={sourcemap_finalize_ms:.1}, publish_ms={publish_ms:.1}, total_run_ms={total_run_ms:.1}"
+        "[renium] run timing spans: cli_start_to_bridge_listen_ms={cli_start_to_bridge_listen_ms:.1}, all_channels_connected_to_bridge_info_ms={all_channels_connected_to_bridge_info_ms:.1}, bridge_info_to_first_service_export_ms={bridge_info_to_first_service_export_ms:.1}, first_service_export_to_last_service_export_ms={first_service_export_to_last_service_export_ms:.1}, cumulative_service_latency_ms={cumulative_service_latency_ms:.1}, last_service_export_to_dispatcher_drain_start_ms={last_service_export_to_dispatcher_drain_start_ms:.1}, dispatcher_drain_ms={dispatcher_drain_ms:.1}, sourcemap_finalize_ms={sourcemap_finalize_ms:.1}, publish_ms={publish_ms:.1}, total_run_ms={total_run_ms:.1}"
     );
     println!(
         "[renium] run timing summary: total_ms={total_run_ms:.1}, core_export_ms={core_export_ms:.1}, bridge_startup_ms={cli_start_to_bridge_listen_ms:.1}, handshake_ms={handshake_ms:.1}, cumulative_service_latency_ms={cumulative_service_latency_ms:.1}, import_critical_tail_ms={import_critical_tail_ms:.1}, unmeasured_or_scheduler_gap_ms={unmeasured_or_scheduler_gap_ms:.1}"

@@ -288,7 +288,6 @@ pub(super) fn automation_pull_args(
             .map_or_else(|| bound_context::source_dir(context), Ok)?,
         services: automation_strings(object, "services"),
         bridge: automation_bridge(object, 2.0)?,
-        export_all_properties: automation_bool(object, "exportAllProperties", false)?,
         quiet_timings: std::env::var_os("RENIUM_PROFILE_PULL").is_none(),
         replace_local: automation_bool(object, "replaceLocal", false)?,
         guard: None,

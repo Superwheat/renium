@@ -208,7 +208,6 @@ pub(crate) fn is_editor_method(method: &str) -> bool {
             "getStudioChangeState"
                 | "verifyPushProof"
                 | "requestProtectedWriteReview"
-                | "setExportOptions"
                 | "recordSyncCompletion"
         )
 }
@@ -612,7 +611,6 @@ pub(crate) struct BridgeInfoPayload {
     pub(crate) place_facts: String,
     pub(crate) protocol_version: String,
     pub(crate) codec_version: String,
-    pub(crate) export_all_properties: bool,
     pub(crate) registration_ack: bool,
     /// Compact columnar bulk plain-property writes inside an active transaction.
     pub(crate) bulk_property_patch: bool,
@@ -3889,27 +3887,6 @@ impl BridgeServer {
             "No cached {} plugin bridge info is available for the selected runtime",
             Self::target_label(target)
         );
-    }
-
-    pub(crate) fn cache_export_options_for_target(
-        &self,
-        target: BridgeTarget,
-        export_all_properties: bool,
-    ) {
-        let Ok(runtime_pin) = self.runtime_pin_for_selector(target, None) else {
-            return;
-        };
-        for channel in &self.channels {
-            let mut guard = channel.sockets.lock_recover();
-            for (role_key, socket) in guard.iter_mut() {
-                if self.socket_matches_selector(role_key, socket, target)
-                    && Self::socket_matches_runtime_pin(socket, &runtime_pin)
-                {
-                    let info = Arc::make_mut(&mut socket.bridge_info);
-                    info.export_all_properties = export_all_properties;
-                }
-            }
-        }
     }
 
     pub(crate) fn expected_channel_count(&self) -> usize {
