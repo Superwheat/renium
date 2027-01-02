@@ -4,7 +4,6 @@ sounds in them (matrix/files.md, FILM rows)."""
 from __future__ import annotations
 
 import ctypes
-import os
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -397,9 +396,7 @@ def moves_as_in_the_game(ctx: Context):
 
 
 def _window(pid: int) -> tuple[bool, tuple]:
-    """Whether a process has the focus, and where the largest of its windows stands."""
-    if os.name != "nt":
-        return False, ()
+    """Whether a process has the focus on Windows, and where the largest of its windows stands."""
     user, number, places = ctypes.WinDLL("user32"), ctypes.c_ulong(), []
     user.GetForegroundWindow.restype = ctypes.c_void_p
 
@@ -506,5 +503,5 @@ SCENARIOS = [
     Scenario("FILM-110", "film put where re says", "small", film_put_where_re_says),
     Scenario("FILM-111", "a film moves as the game does", "small", moves_as_in_the_game),
     Scenario("FILM-112", "motion that jerks", "small", motion_that_jerks),
-    Scenario("PLAY-107", "film in the background", "small", film_in_the_background, exclusive=True),
+    Scenario("PLAY-107", "film in the background", "small", film_in_the_background, platforms=("nt",), exclusive=True),
 ]
