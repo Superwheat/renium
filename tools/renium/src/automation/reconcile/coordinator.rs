@@ -5140,6 +5140,33 @@ mod decision_tests {
     use super::*;
 
     #[test]
+    fn a_clean_first_comparison_has_the_session_write_from_then_on() {
+        let (mut setup, mut record) = (setup(&[], None), record(Vec::new(), None));
+        setup.mode = PairMode::Verify;
+        record.mode = PairMode::Verify;
+        setup.error = Some("differs".into());
+        continue_clean_verify(&mut setup, &mut record);
+        assert!(setup.mode == PairMode::Reconcile && record.mode == PairMode::Reconcile);
+        assert_eq!(setup.error, None);
+    }
+
+    #[test]
+    fn what_a_first_comparison_finds_is_listed_in_order() {
+        let set = |names: &[&str]| names.iter().map(PathBuf::from).collect::<HashSet<_>>();
+        let names = (0..70).map(|at| format!("{at:02}")).collect::<Vec<_>>();
+        let many = names.iter().map(String::as_str).collect::<Vec<_>>();
+        let lines = verify_difference_lines(&set(&many), &set(&["b", "a"]));
+        let mut expected = vec![
+            VERIFY_DIFFERENCE_HEADING.to_string(),
+            "pull: a".into(),
+            "pull: b".into(),
+        ];
+        expected.extend(names[..58].iter().map(|name| format!("push: {name}")));
+        expected.push("12 more paths".into());
+        assert_eq!(lines, expected);
+    }
+
+    #[test]
     fn a_refused_decision_says_what_became_of_its_conflict() {
         let conflict = |id: &str, field: &str, detail: &str| -> Conflict {
             let conflict = json!({

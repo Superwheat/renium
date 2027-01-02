@@ -3386,6 +3386,27 @@ mod tests {
                 "{lines:?}"
             );
         }
+        let pets = worst("pets").unwrap();
+        assert_eq!(
+            [&pets["msInAFrame"]["p50"], &pets["msInAFrame"]["max"]],
+            [&json!(1.1), &json!(7.0)],
+            "{pets}"
+        );
+        // What took longer than in the other frames, then all that it did.
+        let first = lines("pets");
+        let first = first.iter().take_while(|line| !line.starts_with("frame 6"));
+        assert_eq!(
+            Vec::from_iter(first),
+            [
+                "frame 5 at 0.08 s: 7 ms pets, 20 ms in all (waiting 13, scripts 7)",
+                "  +3.98 main > Pets > 'walk' (usually 2.02)",
+                "  +1.42 waiting for the display, the GPU or other programs on this computer",
+                "  7 main > Pets",
+                "  its scripts",
+                "    7 Pets x2",
+                "      6 'walk'",
+            ]
+        );
         assert!(lines("studio")[0].starts_with("frame 3 at 0.04 s: 15 ms studio"));
         assert!(lines("renium")[0].starts_with("frame 4 at 0.06 s: 12 ms renium"));
         assert!(worst("doors").unwrap_err().to_string().contains("doors"));

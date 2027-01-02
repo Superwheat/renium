@@ -536,41 +536,6 @@ impl MergeOutcome<'_> {
         Ok(())
     }
 
-    /// Gives restored scripts their source files back: the merge dropped
-    /// each with its instance, and the side that brought it back still has
-    /// it.
-    fn restore_script_sources(
-        &mut self,
-        store: &Path,
-        restored: &HashSet<String>,
-        preferred: &ProjectSnapshot,
-    ) -> Result<()> {
-        let merged_paths = script_paths_by_settings_id(self.merged, store)?;
-        let preferred_paths = script_paths_by_settings_id(&preferred.entries, store)?;
-        for settings_id in restored {
-            let (Some(path), Some(source)) = (
-                merged_paths.get(settings_id),
-                preferred_paths
-                    .get(settings_id)
-                    .and_then(|path| preferred.entries.get(path)),
-            ) else {
-                continue;
-            };
-            self.merged.insert(path.clone(), source.clone());
-            for (side, changed) in [
-                (self.sides.editor, &mut self.changes.editor),
-                (self.sides.studio, &mut self.changes.studio),
-            ] {
-                if entries_equivalent(path, side.entries.get(path), Some(source)) {
-                    changed.remove(path);
-                } else {
-                    changed.insert(path.clone());
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Has the given references of one merged store name what each `leads_to`,
     /// or nothing.
     fn refer_anew<'m>(
@@ -619,7 +584,6 @@ impl MergeOutcome<'_> {
         store: &Path,
         settings_ids: &HashSet<String>,
         baseline: &ProjectSnapshot,
-        preferred: &ProjectSnapshot,
     ) -> Result<HashSet<String>> {
         let before = settings_document(self.merged.get(store))?;
         let mut source = settings_document(baseline.entries.get(store))?;
@@ -637,7 +601,6 @@ impl MergeOutcome<'_> {
             .map(|instance| instance.settings_id.clone())
             .collect::<HashSet<_>>();
         self.rewrite_store(store, before, &restored)?;
-        self.restore_script_sources(store, &restored_ids, preferred)?;
         Ok(restored_ids)
     }
 }
@@ -999,11 +962,7 @@ pub(super) fn settle_references_between_stores(
         let mut gained = false;
         for ((service, side), settings_ids) in settlement.restores {
             let store = &lost[&service].store;
-            let preferred = match side {
-                ConflictSide::Editor => sides.editor,
-                ConflictSide::Studio => sides.studio,
-            };
-            let added = outcome.restore_targets(store, &settings_ids, baseline, preferred)?;
+            let added = outcome.restore_targets(store, &settings_ids, baseline)?;
             gained |= !added.is_empty();
             restored
                 .entry(store.clone())

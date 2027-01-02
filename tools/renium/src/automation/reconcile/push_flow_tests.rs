@@ -287,6 +287,8 @@ struct Tracker {
     fail_requests: Option<&'static str>,
     /// When Studio changed last since it opened its place, 0 for never.
     changed_at: Option<u64>,
+    /// Whether somebody edited the place since Studio opened it.
+    edited: Option<bool>,
     /// Whether the panel's "Syncback properties" is off and "Only code mode"
     /// is on.
     switches: [bool; 2],
@@ -328,6 +330,7 @@ impl Default for Tracker {
             answer: None,
             fail_requests: None,
             changed_at: None,
+            edited: None,
             switches: [false; 2],
             proves: false,
             retired: 0,
@@ -482,6 +485,7 @@ fn tracker_reply(tracker: &Tracker, params: &Value, runtime: &str) -> Value {
             false => unmoved(),
         },
         "changedAt": tracker.changed_at,
+        "edited": tracker.edited,
         "syncbackProperties": !tracker.switches[0],
         "onlyCodeMode": tracker.switches[1],
     });
@@ -532,6 +536,7 @@ fn fixture_runtime(
             let request: Value = serde_json::from_str(&text).unwrap();
             let method = request["method"].as_str().unwrap();
             let answered = [
+                "cancelRequestLease",
                 "getStudioChangeState",
                 "getStudioState",
                 "recordSyncCompletion",
@@ -1447,6 +1452,95 @@ fn the_hour_of_a_place_that_rojo_built_is_no_change_of_studio() -> Result<()> {
         });
         assert_eq!(sent, expected, "replace {replace}, {text} in Studio");
     }
+    Ok(())
+}
+
+/// The files removed the last attribute of an instance, which Studio still has.
+#[test]
+fn a_whole_instance_without_a_value_is_sent_where_it_loses_attributes() -> Result<()> {
+    use crate::editor::types::{EditorChangeSet, EditorPropertyChange, FoundValues};
+    use crate::tests::support::{settings_document, settings_instance};
+    let fixture = Fixture::new()?;
+    let synced = synced_files(&fixture.context, fixture.bridge.as_ref().unwrap())?;
+    let store = PathBuf::from("instances/ReplicatedStorage.renium");
+    let service = settings_instance("root", "ReplicatedStorage", "ReplicatedStorage", None);
+    let mut block = settings_instance("Block", "Block", "Part", Some(0));
+    let owner = Map::from_iter([("Owner".to_string(), json!("Ann"))]);
+    block.attributes = owner.clone();
+    let held = encode_settings_bytecode(&settings_document(vec![service, block]))?;
+    let settled = PathMap::from([(store.clone(), Some(synced.keep(&store, &held)?))]);
+    let synced = synced.advance(&[], &[], std::iter::empty(), settled)?;
+    for (is_told, attributes, sent) in [
+        (false, Map::new(), true),
+        (true, Map::new(), true),
+        (true, owner, false),
+    ] {
+        let case = format!("{is_told} {attributes:?}");
+        let mut found = FoundValues {
+            own_places: is_told.then(HashSet::new),
+            ..FoundValues::default()
+        };
+        let mut changes = EditorChangeSet::default();
+        changes.property_changes.push(EditorPropertyChange {
+            service: "ReplicatedStorage".into(),
+            settings_id: Some("Block".into()),
+            path_segments: vec!["ReplicatedStorage".into(), "Block".into()],
+            path_ordinals: vec![1, 1],
+            class_name: "Part".into(),
+            attributes,
+            attributes_complete: true,
+            ..Default::default()
+        });
+        common_state::leave_held_values(&mut changes, &synced.path, &mut found, false)?;
+        assert_eq!(changes.property_changes.len(), usize::from(sent), "{case}");
+    }
+    Ok(())
+}
+
+/// Studio changes some values itself as it opens a place that Renium made.
+#[test]
+fn a_push_says_whether_studio_itself_changed_what_it_left_alone() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    (fixture.context.game_id, fixture.context.place_id) = (None, None);
+    let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+    let root = Path::new(&context.root);
+    let place = root.join("Place.rbxl");
+    fs::write(&place, "made")?;
+    let identity = PairIdentity {
+        local_file: Some(canonical_string(&place)?),
+        ..PairIdentity::from_context(context, bridge)?
+    };
+    write_record(
+        context,
+        &identity.pair_key(),
+        &day_sim::no_record(&identity),
+    )?;
+    let scopes: [PathBuf; 2] = ["src".into(), "instances".into()];
+    super::open_place::remember_place(root, &place, &scopes, &PathMap::new())?;
+    let store = "instances/ReplicatedStorage.renium";
+    let script = "src/ReplicatedStorage/Mine.luau";
+    let says = |paths: &[&str], edited| -> Result<String> {
+        fixture.tracker.lock().unwrap().edited = edited;
+        let mut left = LeftAlone::default();
+        let told = paths.iter().map(|path| (path.into(), "changed".into()));
+        left.told = told.collect();
+        let services = std::slice::from_ref(&fixture.service);
+        let answer = own_changes::unchanged_answer(context, bridge, services, &left)?;
+        let note = answer["note"].as_str().unwrap();
+        for path in paths {
+            assert!(note.contains(path), "{note}");
+        }
+        Ok(note.split(',').next().unwrap().to_string())
+    };
+    let itself = "Studio itself changed values when it opened the place";
+    let own = "Studio has changes of its own";
+    assert_eq!(says(&[store], Some(false))?, itself);
+    assert_eq!(says(&[script], Some(false))?, own);
+    assert_eq!(says(&[script, store], Some(false))?, own);
+    assert_eq!(says(&[store], Some(true))?, own);
+    assert_eq!(says(&[store], None)?, own, "an older plugin");
+    fs::write(&place, "saved by somebody")?;
+    assert_eq!(says(&[store], Some(false))?, own);
     Ok(())
 }
 
@@ -2473,28 +2567,53 @@ fn a_held_push_goes_where_a_value_studio_did_not_take_is_in_no_store() -> Result
         "pathSegments": ["ReplicatedStorage", "Kit", "Lamp"], "className": "Sound",
         "name": "Volume", "value": 50, "holds": 10, "differs": true,
     });
-    for (rows, stays) in [(json!([stored]), true), (json!([stored, described]), false)] {
+    let transparency = |project: &ProjectSnapshot| -> Result<Value> {
+        let document = settings_document(project.entries.get(&store))?;
+        Ok(document.instances.last().unwrap().properties["Transparency"].clone())
+    };
+    // The files of the last push may still follow what Studio took.
+    for (rows, stays, follows) in [
+        (json!([stored]), true, true),
+        (json!([stored]), true, false),
+        (json!([stored, described]), false, false),
+    ] {
         atomic_write_file(&unkept_path(root, &key), &serde_json::to_vec(&rows)?)?;
-        bridge.verified_full_pushes.lock_recover().insert(
-            "push-fixture".into(),
-            VerifiedFullPush {
-                connections: bridge.runtime_connection_signature("push-fixture"),
-                input: json!({"root": context.root}),
-                project: project.clone(),
-                paths: Vec::new(),
-                proof: json!({"id": 1}),
-                expires: Instant::now() + Duration::from_secs(60),
-                sourcemap: None,
-                pulled: None,
-                left: LeftAlone::default(),
-                held_back: None,
-                relay: None,
-            },
-        );
+        let known = |project| VerifiedFullPush {
+            connections: bridge.runtime_connection_signature("push-fixture"),
+            input: json!({"root": context.root}),
+            project,
+            paths: Vec::new(),
+            proof: json!({"id": 1}),
+            expires: Instant::now() + Duration::from_secs(60),
+            sourcemap: None,
+            pulled: None,
+            left: LeftAlone::default(),
+            held_back: None,
+            relay: None,
+        };
+        let whole = known(project.clone());
+        if follows {
+            let held = known(ProjectSnapshot::default());
+            let files = Some(std::thread::spawn(|| Some(whole)));
+            FollowedBaseline { held, files }.keep(bridge, "push-fixture", "test");
+        } else {
+            (bridge.verified_full_pushes.lock_recover()).insert("push-fixture".into(), whole);
+        }
+        let captured = super::unkept::as_captured(context, bridge, &project)?;
+        let captured = ProjectSnapshot {
+            entries: (captured.into_iter())
+                .filter_map(|(path, entry)| Some((path, entry?)))
+                .collect(),
+        };
+        assert_eq!(transparency(&captured)?, json!(0.0), "{rows}");
         let services = std::slice::from_ref(&fixture.service);
         super::unkept::before_push(context, bridge, (&key, services))?;
         let held = bridge.verified_full_pushes.lock_recover();
         assert_eq!(held.contains_key("push-fixture"), stays, "{rows}");
+        // The push compares with what Studio has.
+        if let Some(held) = held.get("push-fixture") {
+            assert_eq!(transparency(&held.project)?, json!(0.0), "{rows}");
+        }
     }
     // A sync that leaves a store without the value forgets it, unless another
     // file gives it.
@@ -5775,6 +5894,23 @@ fn live_sync_sends_a_script_whose_file_changed_its_form_with_a_lost_store() -> R
     Ok(())
 }
 
+/// A start compares both sides whole only where something calls for it.
+#[test]
+fn a_repeated_start_goes_on_from_the_last_sync() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+    let coordinator = Coordinator::default();
+    let first = coordinator.prepare(context, bridge, writing_pair())?;
+    assert!(first.requires_reconcile);
+    let mut record = load_record(context, &first.key)?.unwrap();
+    let root = Path::new(&context.root);
+    record.baseline = Some(StoredSnapshot::write(root, &first.key, &fixture.desired)?);
+    write_record(context, &first.key, &record)?;
+    let again = coordinator.prepare(context, bridge, writing_pair())?;
+    assert!(!again.requires_reconcile);
+    Ok(())
+}
+
 /// The store of a mapped folder has a row for an empty folder in it, which
 /// goes with the folder unless it holds more than the files can.
 #[test]
@@ -6518,6 +6654,43 @@ fn a_push_sends_an_empty_folder_that_came_or_went() -> Result<()> {
         assert_eq!(sent, ["upsertInstances New"], "{shape:?} {answer:?}");
         let (sent, answer) = pair.push([&with("Studios"); 2], true)?;
         assert_eq!(sent, [""; 0], "{shape:?} {answer:?}");
+    }
+    Ok(())
+}
+
+/// No file and no store tells Live Sync of such a folder in a Rojo project.
+#[test]
+fn live_sync_sends_an_empty_folder_of_a_rojo_project() -> Result<()> {
+    for shape in RojoPair::SHAPES {
+        let pair = RojoPair::new(shape)?;
+        let (context, bridge) = (&pair.fixture.context, pair.fixture.bridge.as_ref().unwrap());
+        let root = Path::new(&context.root);
+        fs::write(pair.file("A.luau"), "return 1")?;
+        let scopes = ["src".into(), "instances".into()];
+        let synced = capture_snapshot(root, &scopes)?;
+        remember_pushed(context, bridge, &scopes, &synced)?;
+        let coordinator = Coordinator::default();
+        let setup = coordinator.prepare(context, bridge, writing_pair())?;
+        let mut record = load_record(context, &setup.key)?.unwrap();
+        record.baseline = Some(StoredSnapshot::write(root, &setup.key, &synced)?);
+        write_record(context, &setup.key, &record)?;
+        fs::create_dir(pair.file("New"))?;
+        let new = Path::new(shape.0).join("New");
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&sent);
+        MUTATION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |_, input| {
+                (seen.lock().unwrap()).extend(input.plan.changed_paths.iter().cloned());
+                Ok(StagedPushResult {
+                    read: HashSet::new(),
+                    generated: ProjectSnapshot::default(),
+                    summary: summary(false),
+                })
+            }));
+        });
+        let changed = std::slice::from_ref(&new);
+        coordinator.push_editor_changes(context, &setup.key, bridge, changed, (None, None))?;
+        assert_eq!(*sent.lock().unwrap(), [new], "{shape:?}");
     }
     Ok(())
 }
@@ -8374,7 +8547,7 @@ fn a_push_by_id_takes_what_moved_to_another_service_from_its_old_one() -> Result
         (args.yes, args.replace_studio) = (true, false);
         args.target_settings_ids = vec![now[0].into()];
         args.changed_paths = [&stores[1], &scripts[1]].map(|path| root.join(path)).into();
-        let edited = |id: &str| -> Result<Option<NamesakesNotPlaced>> {
+        let edited = |id: &str, goes_out: bool| -> Result<Option<NamesakesNotPlaced>> {
             let was = fs::read(root.join(&stores[1]))?;
             let before = capture_snapshot(root, &scopes)?;
             let paths = [stores[1].clone()].into();
@@ -8383,6 +8556,9 @@ fn a_push_by_id_takes_what_moved_to_another_service_from_its_old_one() -> Result
             let mut rows = store.instances.iter_mut();
             let row = rows.find(|row| row.settings_id == id).context("no row")?;
             row.attributes.insert("Edited".into(), json!(true));
+            if goes_out {
+                row.parent_index = Some(0);
+            }
             write(&stores[1], &encode_settings_bytecode(&store)?)?;
             let after = capture_snapshot(root, &scopes)?;
             let entry = entry.commit(&after, &ProjectSnapshot::default())?;
@@ -8392,8 +8568,10 @@ fn a_push_by_id_takes_what_moved_to_another_service_from_its_old_one() -> Result
             write(&stores[1], &was)?;
             moved
         };
-        assert!(edited(there[0])?.is_none());
-        let sent = edited("main")?.context("the edit goes alone")?;
+        assert!(edited(there[0], false)?.is_none());
+        let out = edited("main", true)?.context("the edit goes alone")?;
+        let sent = edited("main", false)?.context("the edit goes alone")?;
+        assert_eq!(out.ids, sent.ids, "its old place goes along as before");
         let mut ids = sent.ids;
         ids.sort_unstable();
         let there_now = [now[0], "main"].map(|id| format!("ServerStorage/{id}"));

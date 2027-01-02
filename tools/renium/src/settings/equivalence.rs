@@ -11181,6 +11181,49 @@ mod tests {
     use super::*;
     use crate::settings::bytecode::SETTINGS_BINARY_VERSION;
 
+    #[test]
+    fn what_makes_two_values_alike_goes_by_their_property() {
+        let single = f64::from(0.1_f32);
+        let asset = ["rbxassetid://1", "http://www.roblox.com/asset/?id=1"].map(Value::from);
+        let solid = [0, 2].map(|value| json!({"_type": "EnumItem", "value": value}));
+        let cases = [
+            (["Part", "Transparency"], [json!(0.1), json!(single)], true),
+            (["NumberValue", "Value"], [json!(0.1), json!(single)], false),
+            (["Decal", "Texture"], asset.clone(), true),
+            (["StringValue", "Value"], asset, false),
+            (["UnionOperation", "CollisionFidelity"], solid.clone(), true),
+            (["UnionOperation", "RenderFidelity"], solid, false),
+        ];
+        for ([class, name], values, alike) in cases {
+            let [one, other] = values.map(|value| Map::from_iter([(name.to_string(), value)]));
+            let equal = reconciliation_store_maps_equal(None, class, &one, &other);
+            assert_eq!(equal, alike, "{class}.{name}");
+        }
+        let is_state =
+            |class| reconciliation_property_is_always_engine_state(None, class, "InsertPoint");
+        assert_eq!([is_state("Workspace"), is_state("Part")], [true, false]);
+    }
+
+    #[test]
+    fn only_a_pull_compares_the_unique_ids() {
+        let store = |id: &str| {
+            let mut root = SettingsBytecodeInstance::new(
+                "ws".into(),
+                "Workspace".into(),
+                "Workspace".into(),
+                None,
+            );
+            root.properties.insert("UniqueId".into(), id.into());
+            SettingsBytecode {
+                version: SETTINGS_BINARY_VERSION,
+                instances: vec![root],
+            }
+        };
+        let [one, other] = ["a", "b"].map(store);
+        assert!(settings_documents_match(&one, &other, true));
+        assert!(!settings_documents_match(&one, &other, false));
+    }
+
     /// Stores written from old exports hold values the way the bridge wraps
     /// them.
     #[test]

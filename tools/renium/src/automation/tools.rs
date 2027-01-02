@@ -3719,6 +3719,19 @@ mod tests {
     }
 
     #[test]
+    fn a_path_names_a_function_only_where_nothing_else_does() {
+        let root = crate::tests::support::temp_dir("function-in-path");
+        let source = root.join("src");
+        std::fs::create_dir(&source).unwrap();
+        let text = "local function buy() end\nlocal function shared() end";
+        std::fs::write(source.join("Shop.luau"), text).unwrap();
+        let read = |asked: Value| read_at(&root, &source, &asked).map_err(|e| e.0.m);
+        let once = read(json!({ "path": "Shop.buy" })).unwrap();
+        assert_eq!(once["path"], "src/Shop.luau");
+        assert!(read(json!({ "path": "Shop.buy", "fn": ["shared"] })).is_err());
+    }
+
+    #[test]
     fn only_a_read_can_select_a_duplicate_by_function() {
         let root = crate::tests::support::temp_dir("duplicate-script");
         let _cleanup = crate::system::files::OnDrop::new(|| {
@@ -3812,8 +3825,9 @@ mod tests {
         )
         .unwrap();
         assert!(read("shared").unwrap_err().contains("rbx sr A/Shop.luau"));
-        for dir in ["A", "B"] {
-            std::fs::write(source.join(dir).join("Main.server.luau"), "print(1)").unwrap();
+        // The name can also be read as a function of a script.
+        for (dir, text) in [("A", "local function server() end"), ("B", "print(1)")] {
+            std::fs::write(source.join(dir).join("Main.server.luau"), text).unwrap();
         }
         let main = read_at(&root, &source, &json!({ "path": "Main.server" }));
         let main = main.map_err(|e| e.0.m).unwrap_err();

@@ -1788,7 +1788,9 @@ mod tests {
             }
             .into(),
         );
-        assert!(!rejected.to_string().contains("Version History"));
+        let said = rejected.to_string();
+        assert!(said.contains("This Studio place is unpublished"), "{said}");
+        assert!(!said.contains("Version History"));
         let old = studio_failure(
             BridgeApplicationError {
                 method: "publishPlace".into(),
@@ -2131,6 +2133,11 @@ mod tests {
         assert!(note("Shop.rbxl").unwrap().starts_with("From now on"));
         assert_eq!(note("Shop.rbxl"), None);
         assert_eq!(published_files(&root)["Shop.rbxl"], (10, 21));
+        let ignored = fs::read_to_string(root.join(".renium/.gitignore")).unwrap();
+        assert!(
+            !ignored.is_empty(),
+            "Git would take what this computer notes"
+        );
         assert!(bridge.published_at("edit").is_none());
     }
 
@@ -2303,6 +2310,8 @@ mod tests {
             (&json!(false), &json!(7))
         );
         assert_eq!(web.lines(), [format!("{UPLOAD}Saved")]);
+        assert_eq!(saved["versionType"], "Saved");
+        assert!(saved["live"].is_null(), "no player gets a save: {saved}");
     }
 
     /// Studio gives no snapshot of its own here: the answer of the background
@@ -2393,6 +2402,22 @@ mod tests {
             [&Value::Null; 2]
         );
         assert_eq!(uploads(), [fs::read(&kept).unwrap()]);
+
+        crate::daemon::TEST_DAEMON.set(Some(|operation, _| {
+            panic!("asked Studio for {operation} without a key")
+        }));
+        let refused = |key: &[&str]| {
+            let typed = ["rbx", "publish", "--open-cloud", "--as", "20"];
+            let typed = [&typed[..], &["--universe", "10"], key].concat();
+            let told = publish_as_open_cloud(&args(&typed), None, 20).unwrap_err();
+            format!("{told:#}")
+        };
+        let unset = refused(&["--key-env", "NOBODY_SET_THIS"]);
+        assert!(unset.contains("NOBODY_SET_THIS is not set"), "{unset}");
+        let env = crate::tests::support::KEY_ENV;
+        let unknown = refused(&["--key-env", env, "--key", "nobodys"]);
+        assert!(unknown.contains("No stored key named nobodys"), "{unknown}");
+        assert!(uploads().is_empty());
     }
 
     #[test]
@@ -2476,6 +2501,9 @@ mod tests {
         let result = open_cloud(&options, Some(&project)).unwrap();
         assert_eq!(result["published"], false);
         assert_eq!(result["placeId"], 456);
+        assert_eq!(result["versionType"], "Published");
+        let ignored = fs::read_to_string(root.join(".renium/.gitignore")).unwrap();
+        assert!(!ignored.trim().is_empty());
         let file = root.join("place.rbxl");
         write_place(&file, &["Part"]);
         options.file = Some(file.clone());

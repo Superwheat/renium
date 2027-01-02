@@ -103,7 +103,13 @@ mod tests {
         let theirs = merge(&ours, &other, Some(false)).unwrap();
         assert_eq!(theirs["links"][0], link("a", "3"));
         assert_eq!(theirs["links"][2], link("c", "1"));
+        let same = json!({"links": [link("a", "4"), link("b", "1")], "broken": []});
+        assert_eq!(merge(&same, &same, None).unwrap(), same);
         let paths = [json!({"path": ["A", "B"]}), json!({"path": ["A", "C"]})];
         assert!(merged(None, Some(&paths[0]), Some(&paths[1]), None).is_err());
+        let none = json!({"path": []});
+        let emptied = merged(Some(&paths[0]), Some(&paths[1]), Some(&none), None);
+        let error = emptied.unwrap_err().to_string();
+        assert_eq!(error, "both sides changed path");
     }
 }

@@ -1263,6 +1263,98 @@ end
     }
 }
 
+/// What the scripts of a test get from Renium's own side, as Studio has it.
+#[test]
+fn a_test_without_studio_meets_joints_groups_and_encodings_as_in_roblox() {
+    let fx = empty_folder("unit-engine-side");
+    let part = |name: &str, x: f64| {
+        format!(
+            r#"<Item class="Part" referent="{name}"><Properties><string name="Name">{name}</string><Vector3 name="size"><X>2</X><Y>2</Y><Z>2</Z></Vector3><CoordinateFrame name="CFrame"><X>{x}</X><Y>0</Y><Z>0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame></Properties></Item>"#
+        )
+    };
+    let model = format!(
+        r#"<roblox version="4"><Item class="Model" referent="Pair"><Properties><string name="Name">Pair</string></Properties>{}{}<Item class="Weld" referent="W"><Properties><string name="Name">W</string><Ref name="Part0">One</Ref><Ref name="Part1">Two</Ref></Properties></Item></Item></roblox>"#,
+        part("One", 0.0),
+        part("Two", 10.0)
+    );
+    let spec = r#"return function()
+    it("names what it makes", function()
+        expect(Instance.new("BoolValue").Name).to.equal("Value")
+        expect(Instance.new("Folder").Name).to.equal("Folder")
+    end)
+    it("knows the joints of the place", function()
+        local pair = model("Pair.rbxmx")
+        pair.Parent = workspace
+        expect(pair.One.AssemblyMass).to.equal(pair.One.Mass * 2)
+        pair.One.CFrame = CFrame.new(0, 5, 0)
+        expect(pair.Two.Position).to.equal(Vector3.new(10, 5, 0))
+    end)
+    it("casts past what does not collide and what is elsewhere", function()
+        local PhysicsService = game:GetService("PhysicsService")
+        PhysicsService:RegisterCollisionGroup("Ghost")
+        PhysicsService:CollisionGroupSetCollidable("Default", "Ghost", false)
+        local function wall(parent, group)
+            local part = Instance.new("Part")
+            part.Size = Vector3.new(4, 4, 1)
+            part.CFrame = CFrame.new(0, 50, if group then -5 else -3)
+            part.CollisionGroup = group or "Default"
+            part.Anchored = true
+            part.Parent = parent
+            return part
+        end
+        local function hit(world)
+            local found = world:Raycast(Vector3.new(0, 50, 0), Vector3.new(0, 0, -20))
+            return found and found.Instance
+        end
+        wall(workspace, "Ghost")
+        expect(hit(workspace)).to.equal(nil)
+        local apart = Instance.new("WorldModel")
+        apart.Parent = workspace
+        local inside = wall(apart)
+        expect(hit(workspace)).to.equal(nil)
+        expect(hit(apart)).to.equal(inside)
+        local own = wall(workspace)
+        expect(hit(workspace)).to.equal(own)
+    end)
+    it("turns bytes into text and back", function()
+        local Encoding = game:GetService("EncodingService")
+        local function decoded(text)
+            return buffer.tostring(Encoding:Base64Decode(buffer.fromstring(text)))
+        end
+        local text = Encoding:Base64Encode(buffer.fromstring("Renium"))
+        expect(buffer.tostring(text)).to.equal("UmVuaXVt")
+        expect(decoded("UmVuaXVt")).to.equal("Renium")
+        expect(decoded("QR==")).to.equal("A")
+        expect(pcall(decoded, "?")).to.equal(false)
+        local long = string.rep("a", 5000)
+        local small = Encoding:CompressBuffer(buffer.fromstring(long), Enum.CompressionAlgorithm.Zstd, 1)
+        expect(buffer.len(small) < 100).to.equal(true)
+        expect(buffer.tostring(Encoding:DecompressBuffer(small))).to.equal(long)
+    end)
+end
+"#;
+    write_files(
+        &fx,
+        &[
+            ("renium.project.jsonc", r#"{"schemaVersion": 1}"#),
+            ("src/ReplicatedStorage/Shop.luau", "return {}\n"),
+            ("Pair.rbxmx", &model),
+            ("checks/Engine.luau", spec),
+        ],
+    );
+    let project = fx.path("renium.project.jsonc");
+    let words = [
+        "test",
+        "--offline",
+        "checks/Engine.luau",
+        "--project",
+        &project,
+    ];
+    // It notes the shapes it does not know, and these are none of them.
+    let all = json!({ "files": 1, "ok": true, "passed": 4 });
+    assert_eq!(fx.text(&words).value, all);
+}
+
 #[test]
 fn a_build_tells_what_the_typescript_compiler_printed() {
     // The compiler is a program of this folder.
@@ -1803,6 +1895,43 @@ fn an_init_that_is_refused_leaves_the_folder_as_it_was() {
         wanted.sort_unstable();
         assert_eq!(left, wanted, "{refused}");
     }
+}
+
+#[test]
+fn a_new_baseplate_tells_of_the_folder_with_its_stores() {
+    let fx = empty_folder("init-baseplate");
+    let told = fx.json(&["init", &fx.path(""), "--with", "baseplate"]).ok();
+    let created = told["create"].as_array().unwrap();
+    assert!(created.contains(&json!("instances/")), "{told}");
+    assert!(fx.root.join("instances/Workspace.renium").is_file());
+}
+
+#[test]
+fn a_second_init_tells_what_it_renewed() {
+    let fx = empty_folder("init-again");
+    let path = fx.path("");
+    let init = || {
+        let told = fx.json(&["init", &path, "--guides", "always"]).ok();
+        ["create", "update", "keep"].map(|key| told[key].to_string())
+    };
+    let [created, updated, _] = init();
+    assert!(created.contains("RENIUM.md"), "{created}");
+    assert_eq!(updated, "[]");
+    let [created, updated, kept] = init();
+    assert!(!created.contains("RENIUM.md"), "{created}");
+    assert_eq!(updated, "[]", "nothing changed");
+    assert!(kept.contains("RENIUM.md"), "{kept}");
+    fs::write(fx.path("RENIUM.md"), "old").unwrap();
+    let [_, updated, _] = init();
+    assert_eq!(updated, r#"["RENIUM.md"]"#);
+    assert_ne!(fs::read_to_string(fx.path("RENIUM.md")).unwrap(), "old");
+
+    // One that fails later puts the file of before back.
+    fs::write(fx.path("RENIUM.md"), "old").unwrap();
+    fs::write(fx.path(".git"), "mine").unwrap();
+    let refused = fx.json(&["init", &path, "--guides", "always", "--with", "git"]);
+    refused.err();
+    assert_eq!(fs::read_to_string(fx.path("RENIUM.md")).unwrap(), "old");
 }
 
 #[test]
@@ -3619,6 +3748,16 @@ fn a_model_file_the_tree_names_goes_both_ways() {
     fx.json(&["bep", "-r", &root, "-o", &place]).ok();
     let again = fs::read_to_string(&place).unwrap();
     assert_eq!(again.matches("<Ref name=\"Value\">").count(), 10, "{again}");
+
+    let (before, package) = again.split_at(again.find(">Three<").unwrap());
+    let changed = package.replacen(">Twin<", ">Changed<", 1);
+    fs::write(&place, [before, &changed].concat()).unwrap();
+    pull();
+    let three = read("npm/vendor/lib.rbxmx");
+    assert!(
+        three.contains(">Changed<") && three.contains(">Inside<") && !three.contains(">Three<"),
+        "{three}"
+    );
 }
 
 #[test]
@@ -4919,6 +5058,13 @@ fn a_metadata_file_goes_along_with_what_it_describes() {
         "Box/Lib/Deep",
         "Into/init",
         "Conf/init",
+        "Nest/Mid/Keep/init",
+        "Nest/Mid/Keep/Low",
+        "Nest/Mid/Lost",
+        "Old/init",
+        "Old/Stay",
+        "Old/Sub/init",
+        "Old/Sub/Gone",
     ] {
         let text = match name {
             "Into/Other" => r#"{"id":"own","attributes":{"M":"Into/Other"}}"#.to_string(),
@@ -4963,6 +5109,13 @@ fn a_metadata_file_goes_along_with_what_it_describes() {
         {"op":"rename","path":"ReplicatedStorage.Lib2.Deep","name":"Low"}
     ]}"#;
     run(&["ba", "--batch", ops]).ok();
+    let ops = r#"{"ops":[
+        {"op":"move","path":"ReplicatedStorage.Nest.Mid.Keep","parent":"ReplicatedStorage"},
+        {"op":"remove","path":"ReplicatedStorage.Nest"},
+        {"op":"remove","path":"ReplicatedStorage.Old.Sub"},
+        {"op":"rename","path":"ReplicatedStorage.Old","name":"New"}
+    ]}"#;
+    run(&["ba", "--batch", ops]).ok();
     run(&["rn", "ReplicatedStorage.Into", "Out"]).ok();
     run(&["cp", "ReplicatedStorage.Out", "-n", "Too"]).ok();
     run(&["mv", "ReplicatedStorage.Out", "ServerStorage"]).ok();
@@ -4980,12 +5133,18 @@ fn a_metadata_file_goes_along_with_what_it_describes() {
         "ReplicatedStorage/E: {attributes:{M:E}}",
         "ReplicatedStorage/E2.luau",
         "ReplicatedStorage/E2: {attributes:{M:E}}",
+        "ReplicatedStorage/Keep/Low.luau",
+        "ReplicatedStorage/Keep/Low: {attributes:{M:Nest/Mid/Keep/Low}}",
+        "ReplicatedStorage/Keep/init: {attributes:{M:Nest/Mid/Keep/init}}",
         "ReplicatedStorage/Lib/Deep.luau",
         "ReplicatedStorage/Lib/Deep: {attributes:{M:Box/Lib/Deep}}",
         "ReplicatedStorage/Lib/init: {attributes:{M:Box/Lib/init}}",
         "ReplicatedStorage/Lib2/Low.luau",
         "ReplicatedStorage/Lib2/Low: {attributes:{M:Box/Lib/Deep}}",
         "ReplicatedStorage/Lib2/init: {attributes:{M:Box/Lib/init}}",
+        "ReplicatedStorage/New/Stay.luau",
+        "ReplicatedStorage/New/Stay: {attributes:{M:Old/Stay}}",
+        "ReplicatedStorage/New/init: {attributes:{M:Old/init}}",
         "ReplicatedStorage/Too/B.luau",
         "ReplicatedStorage/Too/B: {attributes:{M:B}}",
         "ReplicatedStorage/Too/Other.luau",

@@ -543,6 +543,25 @@ fn save_luau_overflow(text: &str) -> Option<String> {
     save_long_text(&luau_cache()?, text)
 }
 
+#[test]
+fn only_the_newest_long_answers_are_kept() {
+    let cache = crate::tests::support::temp_dir("long-answers");
+    fs::create_dir_all(&cache).unwrap();
+    for old in 0..LUAU_OVERFLOW_FILES + 3 {
+        fs::write(cache.join(format!("luau-output-{old:03}-1.txt")), "old").unwrap();
+    }
+    fs::write(cache.join("other.txt"), "mine").unwrap();
+    assert!(save_long_text(&cache, "new").is_some());
+    let names = fs::read_dir(&cache).unwrap();
+    let names = names.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+    let (kept, others) = names.partition::<Vec<_>, _>(|name| name.starts_with("luau-output-"));
+    assert_eq!(others, ["other.txt"]);
+    assert_eq!(kept.len(), LUAU_OVERFLOW_FILES);
+    let newest = |name: &String| fs::read_to_string(cache.join(name)).unwrap() == "new\n";
+    assert!(kept.iter().any(newest), "{kept:?}");
+    assert!(!kept.iter().any(|name| name.contains("-000-")), "{kept:?}");
+}
+
 pub(crate) fn save_long_text(cache: &Path, text: &str) -> Option<String> {
     let current = std::env::current_dir().ok()?;
     fs::create_dir_all(cache).ok()?;
@@ -9899,6 +9918,34 @@ mod play_state_tests {
     use std::sync::{Arc, Mutex};
 
     #[test]
+    fn a_list_of_studios_names_the_plugins_build_in_json_alone() {
+        use crate::app::output::{CaptureMode, capture_output};
+        let client = |runtime: &str, pid: u32| {
+            json!({
+                "runtimeId": runtime, "role": "edit", "pid": pid, "placeId": 0, "gameId": 7,
+                "bridgeVersion": "1.2.3", "bridgeBuildUnix": 9, "ports": [1], "channels": 2,
+            })
+        };
+        let listed = json!({ "clients": [client("one", 1), client("two", 2)] });
+        let of = |mode| {
+            let mut output = Value::Null;
+            let (result, ..) = capture_output(mode, || {
+                output = connected_clients_output(&listed);
+                Ok(())
+            });
+            result.unwrap();
+            output["clients"][0].clone()
+        };
+        let text = json!({ "runtimeId": "one", "role": "edit", "pid": 1, "gameId": 7 });
+        assert_eq!(of(CaptureMode::Text), text);
+        let mut whole = text;
+        whole["placeId"] = json!(0);
+        whole["bridgeVersion"] = json!("1.2.3");
+        whole["bridgeBuildUnix"] = json!(9);
+        assert_eq!(of(CaptureMode::Json), whole);
+    }
+
+    #[test]
     fn a_start_on_a_busy_computer_waits_as_long_as_its_server_needed() {
         let start = Instant::now();
         let load = Duration::from_secs(30);
@@ -10287,6 +10334,8 @@ mod play_state_tests {
             (&["play", "-r", "-p", "1", "--join"], true),
             (&["play", "-s", "-p", "2", "--join"], false),
             (&["play", "--join"], false),
+            (&["play", "--leave", "-p", "1"], true),
+            (&["play", "--leave"], false),
         ] {
             let checked = validate_play_args(&play(words).unwrap());
             assert_eq!(checked.is_ok(), starts, "{words:?}");
@@ -11277,6 +11326,10 @@ mod play_state_tests {
         assert!(!looks(1, 1, 0), "it goes on");
         assert!(!looks(LOOKS_AT_STANDSTILL - 1, 0, 20));
         assert!(looks(1, 0, 20));
+        let mut began_before = Idle::default();
+        let stands =
+            (0..=LOOKS_AT_STANDSTILL).any(|_| began_before.look(5, Duration::from_secs(3)));
+        assert!(stands, "it did nothing since the first look");
         let own = std::process::id();
         let before = crate::daemon::worked(own).unwrap();
         let began = Instant::now();
@@ -11414,6 +11467,50 @@ mod compact_result_tests {
             json!({ "ok": true, "unchanged": true }),
         ] {
             assert_eq!(play_push_refusal(&push), None);
+        }
+    }
+
+    #[test]
+    fn a_restart_names_the_players_like_the_start_did() {
+        use crate::app::output::{CaptureMode, capture_output};
+        use clap::Parser as _;
+        let clients = |words: &[&str], mode: &str| {
+            let args = crate::cli::TestPlayArgs::try_parse_from(words).unwrap();
+            let args = args.into_play_args();
+            let result = json!({
+                "ok": true, "action": "start", "mode": mode,
+                "clients": [
+                    {"role": "play-server"},
+                    {"role": "play-client", "playerName": "Player1"},
+                    {"role": "play-client", "playerName": "Player2"},
+                ],
+            });
+            let (done, told, _) =
+                capture_output(CaptureMode::Text, || print_play_result(result, &args, None));
+            done.unwrap();
+            told.unwrap()["clients"].clone()
+        };
+        let named = json!(["Player1", "Player2"]);
+        assert_eq!(clients(&["test", "-p", "2"], "multi"), named);
+        assert_eq!(clients(&["test", "-r"], "multi"), named);
+        assert_eq!(clients(&["test"], "multi"), json!(2));
+        assert_eq!(clients(&["test", "-r"], "play"), json!(2));
+    }
+
+    #[test]
+    fn an_expression_is_returned_and_a_mistake_stays_as_it_is_written() {
+        use clap::Parser as _;
+        for (written, runs) in [
+            ("1 + 1", "return 1 + 1"),
+            ("game.Name", "return game.Name"),
+            ("return 1", "return 1"),
+            ("local x = 1", "local x = 1"),
+            ("local x =", "local x ="),
+            ("1 +", "1 +"),
+        ] {
+            let mut args = ExecuteLuauArgs::try_parse_from(["l", written]).unwrap();
+            take_inline_luau(&mut args).unwrap();
+            assert_eq!(args.code.as_deref(), Some(runs));
         }
     }
 
@@ -12684,6 +12781,37 @@ mod wait_condition_tests {
     }
 
     #[test]
+    fn the_list_of_studios_waits_for_the_first_one() {
+        use crate::app::output::{CaptureMode, capture_output};
+        use clap::Parser;
+        thread_local!(static ASKED: Cell<usize> = const { Cell::new(0) });
+        crate::daemon::TEST_DAEMON.set(Some(|_, _| {
+            let connected = ASKED.replace(ASKED.get() + 1) > 0;
+            let studio = json!([{ "role": "edit", "pid": 7 }]);
+            json!({ "clients": if connected { studio } else { json!([]) } })
+        }));
+        #[derive(Parser)]
+        struct List {
+            #[command(flatten)]
+            args: ListClientsArgs,
+        }
+        let list = |line: &[&str]| {
+            ASKED.set(0);
+            let args = List::try_parse_from(line).unwrap().args;
+            let (outcome, listed, _) =
+                capture_output(CaptureMode::Structured, || list_clients_command(args));
+            outcome.unwrap();
+            (
+                listed.unwrap()["clients"].as_array().unwrap().len(),
+                ASKED.get(),
+            )
+        };
+        assert_eq!(list(&["cs"]), (0, 1));
+        assert_eq!(list(&["cs", "--wait", "5"]), (1, 2));
+        crate::daemon::TEST_DAEMON.set(None);
+    }
+
+    #[test]
     fn a_failed_start_ends_the_recording_of_its_join() {
         use crate::app::output::{CaptureMode, capture_output};
         use clap::Parser;
@@ -12718,9 +12846,15 @@ mod wait_condition_tests {
         use clap::Parser;
         thread_local! {
             static ASKED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+            static SYNCS: Cell<bool> = const { Cell::new(false) };
         }
         crate::daemon::TEST_DAEMON.set(Some(|operation, params| {
             let asked = match operation {
+                op::LIVE_STATUS if SYNCS.get() => {
+                    return json!({
+                        "pendingChanges": 3, "daemon": { "running": true, "settled": false },
+                    });
+                }
                 op::WAIT => format!("wait {}", params["condition"].as_str().unwrap()),
                 op::LUAU if params["code"].as_str().unwrap().contains("stand, me") => "at".into(),
                 op::LUAU => params["code"].as_str().unwrap().to_string(),
@@ -12793,6 +12927,12 @@ mod wait_condition_tests {
                 .unwrap()
                 .contains("--until workspace.Go")
         );
+        assert!(output["appliedPending"].is_null(), "Live Sync is off");
+        SYNCS.set(true);
+        let (_, output, _) = run(&["play", "-r"]);
+        SYNCS.set(false);
+        let pending = json!({ "pendingChanges": 3, "settled": false });
+        assert_eq!(output["appliedPending"], pending);
         let (_, output, asked) = run(&["play", "-r", "--plain"]);
         assert_eq!(asked, ["stop", r#"start null "real" null"#]);
         assert!(output["repeated"].is_null());
@@ -12948,6 +13088,13 @@ mod virtual_input_tests {
         );
         assert_eq!(result["actionUnixMs"], 123);
         assert_eq!(result["hits"], json!([{"path":"Shop"},{"path":"Buy"}]));
+        for (last, told) in [(Value::Null, "menu"), (json!("chat"), "chat")] {
+            let merged = merge_virtual_input_results(
+                json!({ "coreGui": "menu" }),
+                json!({ "coreGui": last }),
+            );
+            assert_eq!(merged["coreGui"], told);
+        }
         assert!(batches[1..].iter().all(|batch| batch[0]["type"] == "click"));
 
         for mut hold in [

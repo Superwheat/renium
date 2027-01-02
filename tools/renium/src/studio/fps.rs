@@ -629,6 +629,30 @@ mod tests {
     }
 
     #[test]
+    fn a_status_leaves_out_what_is_zero() {
+        let none =
+            json!({ "mode": "", "unlocked": false, "focused": false, "hookInstalled": false });
+        assert_eq!(json!(Status::default()), none);
+        let status = Status {
+            cap: 60,
+            throttle_count: -1,
+            render_checks: 2,
+            unthrottled_frames: 3,
+            ..Status::default()
+        };
+        let mut all = none;
+        for (name, value) in [
+            ("cap", 60),
+            ("throttleCount", -1),
+            ("renderChecks", 2),
+            ("unthrottledFrames", 3),
+        ] {
+            all[name] = json!(value);
+        }
+        assert_eq!(json!(status), all);
+    }
+
+    #[test]
     fn a_number_is_a_cap() {
         assert_eq!(parse_action("unlock"), Ok(Action::Unlock));
         assert_eq!(parse_action("144"), Ok(Action::Cap(144)));

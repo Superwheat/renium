@@ -6837,6 +6837,52 @@ mod tests {
     }
 
     #[test]
+    fn every_part_of_a_value_counts_against_the_budget() {
+        const SLOT: usize = VALUE_SLOT_BYTES;
+        let strings = ["key".to_string(), "a longer text".to_string()];
+        let decode = |name, kind, body: &[u8], budget| {
+            let budget = DecodeBudget::new(budget);
+            let scope = ValueScope::from_owned(&strings, 4, &budget);
+            decode_property_group_body(body, name, kind, 1, scope).map(drop)
+        };
+        let vector = [&[0][..], &[0; 12]].concat();
+        let vectors = [&[0, 1, 12][..], &[0; 12]].concat();
+        // Each begins with the row of its value.
+        let cases = [
+            ("Value", 12, vector, MAP_BYTES + 4 * SLOT),
+            ("Value", 7, vectors, MAP_BYTES + 6 * SLOT),
+            ("Value", 6, vec![0, 1], "a longer text".len()),
+            ("Value", 8, vec![0, 1, 0, 0], MAP_BYTES + SLOT + "key".len()),
+            (
+                "Attributes",
+                8,
+                vec![0, 1, 0, 0],
+                MAP_BYTES + SLOT + "key".len(),
+            ),
+            // A reference by its path, `key` in `a longer text`, and the
+            // place of each among those of its name.
+            (
+                "Value",
+                10,
+                vec![0, 4 | 32, 2, 1, 0, 2, 5, 6],
+                MAP_BYTES + 12 * SLOT + "a longer text".len() + "key".len(),
+            ),
+        ];
+        for (name, kind, body, cost) in cases {
+            let cost = cost + SLOT + name.len();
+            decode(name, kind, &body, cost).unwrap();
+            let error = decode(name, kind, &body, cost - 1).unwrap_err().to_string();
+            assert!(error.contains("more memory than this"), "{kind}: {error}");
+        }
+    }
+
+    #[test]
+    fn only_of_a_script_the_source_is_no_property() {
+        assert!(is_record_property("ModuleScript", "Source"));
+        assert!(!is_record_property("Folder", "Source"));
+    }
+
+    #[test]
     fn a_store_cannot_carry_an_instances_name_class_or_parent_as_properties() {
         let mut root = SettingsBytecodeInstance::new(
             "editor:0".to_string(),

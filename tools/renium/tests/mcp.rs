@@ -814,17 +814,54 @@ fn setup_reaches_the_agents_before_studio_has_run() {
     assert_eq!(before["installed"], false, "{before}");
     assert_eq!(told(&before, "agentHints"), [false, false], "{before}");
     assert_eq!(told(&before, "mcp"), [false, false], "{before}");
+    let lines = || {
+        let text = home.command(&["setup", "--status"]).output().unwrap();
+        let text = String::from_utf8_lossy(&text.stdout).into_owned();
+        let lines = text
+            .lines()
+            .filter(|line| line.contains("rbx setup` adds it") || line.contains(" in "));
+        let lines = lines.map(|line| {
+            (
+                line.split(" /").next().unwrap().to_owned(),
+                line.matches(", /").count() + 1,
+            )
+        });
+        lines.collect::<Vec<_>>()
+    };
+    let line = |said: &str, files: usize| (said.to_owned(), files);
+    assert_eq!(
+        lines(),
+        [
+            line("Renium note missing from", 2),
+            line("MCP server missing from", 2)
+        ]
+    );
 
     let done = setup(&[]);
     assert_eq!(done["ok"], true, "{done}");
     assert_eq!(done["installedTo"], Value::Null, "{done}");
     let notes = home.0.join(".claude/CLAUDE.md");
     assert_eq!(done["agentHintsWritten"], json!([notes]), "{done}");
+    assert_eq!(told(&done, "agentHints"), [true, false], "{done}");
+    let servers = [".claude.json", ".codex/config.toml"].map(|file| home.0.join(file));
+    assert_eq!(done["mcpRegistered"], json!(servers), "{done}");
+    assert_eq!(done["mcpFailed"], Value::Null, "{done}");
     let notes = fs::read_to_string(notes).unwrap();
     assert!(notes.contains(&format!("Renium {VERSION} is installed")));
     let after = setup(&["--status"]);
     assert_eq!(told(&after, "agentHints"), [true, false], "{after}");
     assert_eq!(told(&after, "mcp"), [true, true], "{after}");
+    assert_eq!(
+        lines(),
+        [
+            line("Renium note in", 1),
+            line("Renium note missing from", 1),
+            line("MCP server in", 2)
+        ]
+    );
+    let again = home.command(&["setup"]).output().unwrap();
+    let again = String::from_utf8_lossy(&again.stdout).into_owned();
+    assert!(again.contains("; an agent got no Renium note: "), "{again}");
 
     let text = home.command(&["setup", "--status"]).output().unwrap();
     let text = String::from_utf8_lossy(&text.stdout).into_owned();

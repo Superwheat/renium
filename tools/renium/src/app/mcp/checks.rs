@@ -1223,6 +1223,20 @@ mod tests {
     }
 
     #[test]
+    fn an_error_has_the_lines_of_its_stack_and_no_others() {
+        let answer = "  \"Coins\": 40\n[error] Main:5: no Price\n  Script 'Main', Line 5\n[error] Shop:2: no Shop\ndone\n  \"Left\": 3";
+        assert_eq!(
+            errors(answer),
+            [
+                "[error] Main:5: no Price\n  Script 'Main', Line 5",
+                "[error] Shop:2: no Shop"
+            ]
+        );
+        let (_, rest) = split_errors(answer);
+        assert_eq!(rest, ["  \"Coins\": 40", "done", "  \"Left\": 3"]);
+    }
+
+    #[test]
     fn a_check_reads_back_as_it_was_written() {
         let line = |args: &[&str], stdin: Option<&str>, answer: Option<&str>| Line {
             args: args.iter().map(|arg| (*arg).to_owned()).collect(),

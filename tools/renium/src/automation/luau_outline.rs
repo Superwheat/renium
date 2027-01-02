@@ -765,6 +765,22 @@ mod tests {
     }
 
     #[test]
+    fn a_script_that_does_not_compile_has_no_functions_around_a_line() {
+        let source = "local function buy() end
+local function sell() continue end
+";
+        assert!(luau_functions(source).is_err());
+        assert!(luau_functions_around(source, &[2]).is_err());
+        let one = luau_functions_around(
+            "local function buy() end
+",
+            &[1],
+        )
+        .unwrap();
+        assert_eq!(one[0].name, "buy");
+    }
+
+    #[test]
     fn every_way_to_name_a_function_is_listed_with_its_lines() {
         let source = "\
 local Shop = {}

@@ -290,8 +290,8 @@ pub(super) fn pair_moved(before: &SettingsBytecode, after: &mut SettingsBytecode
 mod tests {
     use super::*;
 
-    /// A store of rows, each with its id, name, class and parent, and a value
-    /// of its own where it has one.
+    /// A store of rows, each with its id, name, class and parent, and the
+    /// values it has.
     type Rows<'a> = [(&'a str, &'a str, &'a str, usize, &'a str)];
 
     fn store(rows: &Rows) -> SettingsBytecode {
@@ -304,8 +304,8 @@ mod tests {
                     (*class).into(),
                     parent,
                 );
-                if !value.is_empty() {
-                    row.attributes.insert("Kind".into(), json!(value));
+                for (at, value) in value.split_whitespace().enumerate() {
+                    row.attributes.insert(format!("Kind{at}"), json!(value));
                 }
                 row
             };
@@ -420,5 +420,135 @@ mod tests {
         assert_eq!(paired(&before, &after)[1], "Old");
         after[2].2 = "Model";
         assert_eq!(paired(&before, &after)[1], "new");
+    }
+
+    #[test]
+    fn what_was_renamed_in_a_renamed_folder_is_known_once_the_folder_is() {
+        let before = [
+            ROOT,
+            ("folder", "Old", "Folder", 0, ""),
+            ("seat", "Seat", "Part", 1, ""),
+            ("door", "Door", "Part", 1, ""),
+            ("lamp", "Lamp", "Part", 1, "a b c d"),
+        ];
+        let mut after = [
+            ROOT,
+            ("1", "New", "Folder", 0, ""),
+            ("2", "Seat", "Part", 1, ""),
+            ("3", "Door", "Part", 1, ""),
+            ("4", "Light", "Part", 1, "a b c x"),
+        ];
+        let wanted = ["root", "folder", "seat", "door", "lamp"];
+        assert_eq!(paired(&before, &after), wanted);
+        // With half of its values it is rather another one.
+        after[4].4 = "a b x y";
+        assert_eq!(paired(&before, &after)[4], "4");
+    }
+
+    #[test]
+    fn what_has_another_name_place_or_inside_is_new() {
+        // Another name and another parent.
+        let before = [
+            ROOT,
+            ("box", "Box", "Folder", 0, ""),
+            ("old", "Old", "Part", 0, "a"),
+        ];
+        let after = [
+            ROOT,
+            ("box", "Box", "Folder", 0, ""),
+            ("1", "New", "Part", 1, "a"),
+        ];
+        assert_eq!(paired(&before, &after)[2], "1");
+
+        // Folders with nothing alike in them.
+        let before = [
+            ROOT,
+            ("folder", "Old", "Folder", 0, ""),
+            ("seat", "Seat", "Part", 1, ""),
+            ("door", "Door", "Part", 1, ""),
+        ];
+        let after = [
+            ROOT,
+            ("1", "New", "Folder", 0, ""),
+            ("2", "Tree", "Model", 1, ""),
+            ("3", "Bush", "Model", 1, ""),
+        ];
+        assert_eq!(paired(&before, &after), ["root", "1", "2", "3"]);
+
+        // What lies in two different things is not looked at by itself.
+        let before = [
+            ROOT,
+            ("folder", "Old", "Folder", 0, ""),
+            ("seat", "Seat", "Part", 1, "a b c d"),
+        ];
+        let after = [
+            ROOT,
+            ("1", "New", "Model", 0, ""),
+            ("2", "Seat", "Part", 1, "a b c x"),
+        ];
+        assert_eq!(paired(&before, &after), ["root", "1", "2"]);
+    }
+
+    #[test]
+    fn no_instance_is_two_others() {
+        // The seat moved out of its folder, which got another one.
+        let before = [
+            ROOT,
+            ("folder", "Old", "Folder", 0, ""),
+            ("seat", "Seat", "Part", 1, "red"),
+            ("door", "Door", "Part", 1, ""),
+            ("lamp", "Lamp", "Part", 1, ""),
+        ];
+        let after = [
+            ROOT,
+            ("1", "New", "Folder", 0, ""),
+            ("2", "Seat", "Part", 1, "blue"),
+            ("3", "Door", "Part", 1, ""),
+            ("4", "Lamp", "Part", 1, ""),
+            ("5", "Seat", "Part", 0, "red"),
+        ];
+        let wanted = ["root", "folder", "2", "door", "lamp", "seat"];
+        assert_eq!(paired(&before, &after), wanted);
+
+        // Of two that are like the new one it is the one more like it.
+        let before = [
+            ROOT,
+            ("far", "Far", "Part", 0, "a b c d x x x x"),
+            ("near", "Near", "Part", 0, "a b c d e f g x"),
+            ("other", "Other", "Part", 0, "a b c d e f x x"),
+        ];
+        let after = [ROOT, ("1", "New", "Part", 0, "a b c d e f g h")];
+        assert_eq!(paired(&before, &after), ["root", "near"]);
+    }
+
+    #[test]
+    fn a_script_that_something_moved_out_of_is_still_that_script() {
+        let before = [
+            ROOT,
+            ("script", "Old", "ModuleScript", 0, "a"),
+            ("seat", "Seat", "Part", 1, ""),
+        ];
+        let after = [
+            ROOT,
+            ("1", "New", "ModuleScript", 0, "a"),
+            ("seat", "Seat", "Part", 0, ""),
+        ];
+        assert_eq!(paired(&before, &after), ["root", "script", "seat"]);
+    }
+
+    #[test]
+    fn too_many_changed_instances_are_not_weighed() {
+        let ids = (0..=50).map(|at| format!("{at}")).collect::<Vec<_>>();
+        let rows = |name, value| {
+            let mut rows = vec![ROOT];
+            rows.extend(ids.iter().map(|id| (id.as_str(), name, "Part", 0, value)));
+            rows
+        };
+        let before = rows("Old", "a b c d");
+        let mut after = rows("New", "a b c x");
+        let new = ids.iter().map(|id| format!("new {id}")).collect::<Vec<_>>();
+        (after.iter_mut().skip(1).zip(&new)).for_each(|(row, id)| row.0 = id);
+        assert_eq!(paired(&before, &after)[1..], new);
+        assert_ne!(paired(&before[..40], &after[..40])[1..], new[..39]);
     }
 }

@@ -1556,6 +1556,31 @@ mod tests {
     }
 
     #[test]
+    fn a_name_of_several_is_the_plugins_and_that_of_what_can_be_pressed() {
+        let shown = json!({
+            "buttons": [
+                { "id": "fileSaveAction", "text": "Save" },
+                { "id": "user_Fruit.lua_Tools_s", "text": "Save" },
+                { "id": "user_Fruit.lua_Tools_a", "text": "Cut && pack", "enabled": false },
+                { "id": "user_Fruit.lua_Tools_b", "text": "Cut && pack", "enabled": true },
+            ],
+            "menu": [
+                { "id": "menu:0", "text": "&Sort", "items": [{ "id": "menu:0:1", "text": "By &name" }] },
+            ],
+        });
+        let shown = serde_json::from_value::<Shown>(shown).unwrap();
+        let shown = shown.made_plain(false);
+        for (name, id) in [
+            ("Save", "user_Fruit.lua_Tools_s"),
+            ("Cut & pack", "user_Fruit.lua_Tools_b"),
+            ("by name", "menu:0:1"),
+        ] {
+            let found = find(&shown, name).unwrap().map(|item| item.id.as_str());
+            assert_eq!(found, Some(id), "{name}");
+        }
+    }
+
+    #[test]
     fn a_name_is_what_a_person_sees_of_it_first() {
         let shown = json!({
             "buttons": [

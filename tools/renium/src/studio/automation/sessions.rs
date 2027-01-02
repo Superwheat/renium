@@ -87,6 +87,17 @@ struct Session {
 
 static SESSIONS: LazyLock<Mutex<HashMap<String, Session>>> = LazyLock::new(Default::default);
 
+/// An ordinary Play of a window, as a test needs one.
+#[cfg(test)]
+pub(crate) fn plain_play_began(window: &str) {
+    let saves = Saves {
+        mode: SavesMode::Real,
+        block_http: false,
+    };
+    let plan = PlayLaunchPlan::Play;
+    began(Instant::now(), 7, window, plan, saves, Every::default());
+}
+
 /// Notes a session that was asked for at `at`; it may have ended before it was
 /// seen to run.
 pub(super) fn began(
@@ -582,20 +593,7 @@ mod tests {
     #[test]
     fn an_agent_is_told_once_what_happened_to_the_session_it_works_in() {
         let window = "news-window";
-        let begin = || {
-            let saves = Saves {
-                mode: SavesMode::Real,
-                block_http: false,
-            };
-            began(
-                Instant::now(),
-                7,
-                window,
-                PlayLaunchPlan::Play,
-                saves,
-                Every::default(),
-            );
-        };
+        let begin = || plain_play_began(window);
         let hears = |agent: &str, process: u32| {
             let news = by(agent, process, "l", || news(window, false));
             news.iter().map(|news| at_once(news)).collect::<Vec<_>>()

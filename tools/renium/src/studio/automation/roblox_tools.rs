@@ -129,12 +129,15 @@ impl Server {
             *server.used.lock_recover() = Instant::now();
             return Ok(Arc::clone(server));
         }
-        let server = Self::start(command(pid)?).context("Studio's MCP program did not start")?;
+        let server = Self::start(command(pid)?, IDLE);
+        let server = server.context("Studio's MCP program did not start")?;
         servers.insert(pid, Arc::clone(&server));
         Ok(server)
     }
 
-    fn start(mut command: Command) -> Result<Arc<Self>> {
+    /// Starts the program, which ends once it is asked nothing for as long as
+    /// `rest`.
+    fn start(mut command: Command, rest: Duration) -> Result<Arc<Self>> {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -162,8 +165,8 @@ impl Server {
         let rests = Arc::clone(&server);
         thread::spawn(move || {
             while rests.input.lock_recover().is_some() {
-                thread::sleep(IDLE);
-                let idle = rests.used.lock_recover().elapsed() >= IDLE;
+                thread::sleep(rest);
+                let idle = rests.used.lock_recover().elapsed() >= rest;
                 if idle && rests.waiting.lock_recover().is_empty() {
                     rests.end();
                 }
@@ -756,19 +759,23 @@ pub(crate) mod tests {
         }
     }
 
+    fn stand_in() -> Command {
+        let mut program = Command::new(std::env::current_exe().unwrap());
+        let test = "studio::automation::roblox_tools::tests::stands_in_for_the_program_of_studio";
+        program.args(["--exact", test, "--nocapture"]);
+        program.env(STANDS_IN, "1");
+        program
+    }
+
+    /// What the plugins of these Studios were asked, by the process of each.
+    static ASKED: Mutex<Vec<(u32, Value)>> = Mutex::new(Vec::new());
+
     /// A bridge with the Studio `one`, whose MCP program a test stands in for.
     /// Its plugin says what it was asked to place, and whether several people
     /// edit its place.
     pub(crate) fn studio_with_tools(pid: u32, team_create: bool) -> Arc<BridgeServer> {
         use tungstenite::{Message, WebSocket, protocol::Role};
-        TEST_PROGRAMS.lock_recover().insert(pid, || {
-            let mut program = Command::new(std::env::current_exe().unwrap());
-            let test =
-                "studio::automation::roblox_tools::tests::stands_in_for_the_program_of_studio";
-            program.args(["--exact", test, "--nocapture"]);
-            program.env(STANDS_IN, "1");
-            program
-        });
+        TEST_PROGRAMS.lock_recover().insert(pid, stand_in);
         let bridge = Arc::new(crate::studio::bridge::routing_tests::fixture());
         let info = crate::studio::bridge::routing_tests::edit_info("one", 5);
         let peer = crate::studio::bridge::routing_tests::connect_from(pid, &bridge, 0, info);
@@ -776,6 +783,7 @@ pub(crate) mod tests {
         thread::spawn(move || {
             while let Ok(Message::Text(text)) = peer.read() {
                 let asked = serde_json::from_str::<Value>(&text).unwrap();
+                ASKED.lock_recover().push((pid, asked.clone()));
                 let result =
                     json!({ "ok": true, "placed": asked["params"], "teamCreate": team_create });
                 let answer = json!({ "id": asked["id"], "ok": true, "result": result });
@@ -830,6 +838,73 @@ pub(crate) mod tests {
         let answer = |id: u64| heard.iter().find(|answer| answer["id"] == id).unwrap();
         assert!(answer(900)["error"].is_object() && answer(900)["result"].is_null());
         assert!(answer(901)["result"].is_object());
+    }
+
+    #[test]
+    fn the_program_of_studio_runs_while_it_is_used_and_looks_for_its_studio_once() {
+        let pid = 4_000_000_003;
+        let bridge = studio_with_tools(pid, false);
+        let works = || {
+            let heard = request(&json!({ "tool": "heard", "waitSeconds": 60 }), &bridge);
+            assert!(heard.unwrap()["result"]["heard"].is_array());
+        };
+        works();
+        works();
+        let asked = ASKED.lock_recover().clone();
+        let marks = (asked.iter())
+            .filter(|(of, asked)| *of == pid && asked["method"] == "executeLuau")
+            .map(|(_, asked)| {
+                (
+                    asked["params"]["code"].as_str().unwrap(),
+                    &asked["params"]["ownRead"],
+                )
+            });
+        let code = |value: &str| {
+            format!("game:GetService('CoreGui'):SetAttribute('ReniumStudio', {value})")
+        };
+        let own = json!(true);
+        assert_eq!(
+            marks.collect::<Vec<_>>(),
+            [(&*code("\"one\""), &own), (&*code("nil"), &own)]
+        );
+
+        let server = Server::of(pid).unwrap();
+        let known = || server.tools.lock_recover().len();
+        assert_eq!(known(), 5);
+        server.hear(r#"{"method":"notifications/message"}"#);
+        assert_eq!(known(), 5);
+        server.hear(r#"{"method":"notifications/tools/list_changed"}"#);
+        assert_eq!(known(), 0);
+        let used = *server.used.lock_recover();
+        thread::sleep(Duration::from_millis(20));
+        assert!(Arc::ptr_eq(&server, &Server::of(pid).unwrap()));
+        assert!(*server.used.lock_recover() > used, "it is about to be used");
+        server.end();
+        works();
+
+        let server = Server::start(stand_in(), Duration::from_secs(1)).unwrap();
+        let began = Instant::now();
+        while server.input.lock_recover().is_some() {
+            assert!(began.elapsed() < ASK_LIMIT, "nobody asked it anything");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let ended = server.tools().unwrap_err().to_string();
+        assert_eq!(ended, "Studio's MCP program has ended");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_file_that_is_there_gets_the_path_that_wine_has_for_it() {
+        let file = crate::tests::support::temp_dir("tool-path").join("a.png");
+        fs::write(&file, "").unwrap();
+        let mut values = json!({ "file": [file], "asset": "/game/Workspace", "text": "12" });
+        as_studio_reads(&mut values);
+        let told = values["file"][0].as_str().unwrap();
+        assert!(!told.starts_with('/') && told.ends_with("a.png"), "{told}");
+        assert_eq!(
+            [&values["asset"], &values["text"]],
+            ["/game/Workspace", "12"]
+        );
     }
 
     #[test]

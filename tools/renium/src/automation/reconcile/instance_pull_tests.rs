@@ -1327,6 +1327,116 @@ fn what_came_or_moved_disturbs_no_other_row() {
     assert_eq!((captured.rows.len(), captured.outside), (1, vec![7]));
 }
 
+/// A pull reads of the scripts beside a new one only the run context, by which
+/// the sourcemap names their files. What an instance read by itself refers to
+/// stays that as the rows before it go.
+#[test]
+fn what_stands_beside_keeps_its_file_and_what_it_refers_to() {
+    use crate::automation::reconcile::structure_pull::{CapturedRows, StructurePull};
+    let instance = |number: usize, name: &str, class: &str, parent, mut values: Value| {
+        values["UniqueId"] = unique_id(&format!("u{number}"));
+        row(&number.to_string(), name, class, parent, values)
+    };
+    let client = json!({"_type": "EnumItem", "enumType": "Enum.RunContext", "name": "Client"});
+    let last = 6 + TAKEN_WITH;
+    let wheel = json!({"_type": "Ref", "instanceIndex": last});
+    let mut rows = vec![
+        instance(1, "Workspace", "Workspace", None, json!({})),
+        instance(2, "Old", "Part", Some(0), json!({})),
+        instance(3, "A", "Folder", Some(0), json!({})),
+        instance(4, "Run", "Script", Some(2), json!({"RunContext": client})),
+        instance(5, "Car", "Model", Some(0), json!({"PrimaryPart": wheel})),
+    ];
+    rows.extend((6..=last).map(|at| instance(at, "Wheel", "Part", Some(4), json!({}))));
+    let bytes = encoded(&settings_document(rows));
+    let known = |numbers: &[u64]| numbers.iter().map(|n| Some(format!("u{n}"))).collect();
+    let told = |kind: &str, number: u64| TouchedInstance {
+        kind: kind.into(),
+        fields: None,
+        debug_ids: vec![format!("0_{number}")],
+        ..touched("", &["Workspace"], &[])
+    };
+    let target = ["Workspace".to_string()];
+
+    let store = Path::new("src/Workspace").join("__roblox_sync_settings.renium");
+    let held = ProjectSnapshot {
+        entries: PathMap::from([
+            (store.clone(), SnapshotEntry::file(bytes.clone())),
+            ("src/Workspace/A".into(), SnapshotEntry::Directory),
+            (
+                "src/Workspace/A/Run.run-client.luau".into(),
+                SnapshotEntry::file("return 1\n"),
+            ),
+        ]),
+    };
+    let stands = TouchedInstance {
+        kind: "subtree".into(),
+        fields: None,
+        place: Some(TouchedPlace {
+            debug_id: "0_90".into(),
+            parent_debug_id: "0_3".into(),
+            arrived: Some(2),
+        }),
+        ..touched("", &["Workspace", "A", "Run"], &[])
+    };
+    let entries = [told("came", 90), stands];
+    let mut plan = StructurePull::plan(&target, &bytes, &entries, &known).unwrap();
+    let references = plan.references().unwrap();
+    let captured = CapturedRows {
+        rows: vec![(90, None, instance(90, "Run", "Script", None, json!({})))],
+        outside: Vec::new(),
+        texts: vec![(0, "return 2\n".to_string())],
+        alone: Vec::new(),
+    };
+    let as_pulled = (&*references, None, true);
+    let told_of = &mut BTreeSet::new();
+    let files = plan.files((&held, &store), captured, &known, as_pulled, None, told_of);
+    let (files, _) = files.unwrap();
+    let paths = files.iter().map(|file| &*file.path).collect::<Vec<_>>();
+    assert_eq!(
+        paths,
+        [&*store, Path::new("src/Workspace/A/Run_2.server.luau")]
+    );
+    let now = files[0].restructured.as_ref().unwrap();
+    let paths = crate::editor::paths::named_source_paths_by_index(now, "Workspace", Path::new(""));
+    let held = now.instances.iter().position(|row| row.settings_id == "4");
+    assert_eq!(
+        paths[held.unwrap()].as_deref(),
+        Some(Path::new("A/Run.run-client.luau"))
+    );
+
+    let mut car = touched("0_5", &["Workspace", "Car"], &[]);
+    car.fields.as_mut().unwrap().attributes = true;
+    let entries = [told("gone", 2), car];
+    let mut plan = StructurePull::plan(&target, &bytes, &entries, &known).unwrap();
+    let references = plan.references().unwrap();
+    let price = Map::from_iter([("Price".to_string(), json!(5))]);
+    let captured = CapturedRows {
+        rows: Vec::new(),
+        outside: Vec::new(),
+        texts: Vec::new(),
+        alone: vec![CapturedInstance {
+            name: "Car".into(),
+            class_name: "Model".into(),
+            parent: None,
+            values: CapturedValues {
+                properties: Map::from_iter([("UniqueId".to_string(), unique_id("u5"))]),
+                attributes: price.clone(),
+                overlaid: Arc::default(),
+            },
+        }],
+    };
+    let taken = plan.apply(captured, &known, (&references, None, true), None);
+    let (now, _) = taken.unwrap().store.unwrap();
+    let now = decode_settings_bytecode(&now).unwrap().instances;
+    let car = now.iter().find(|row| row.settings_id == "5").unwrap();
+    assert_eq!(car.attributes, price);
+    let at = car.properties["PrimaryPart"]["instanceIndex"].as_u64();
+    let at = at.unwrap() as usize;
+    assert_ne!(at, last, "no row went before it");
+    assert_eq!(now[at - 1].settings_id, last.to_string());
+}
+
 /// Studio has the last of many children take the place of one that leaves: the
 /// store takes the order it tells of those that share their names, wherever
 /// its rows stand, and says that their numbers changed.
@@ -1921,7 +2031,10 @@ fn a_service_the_tree_fills_is_pulled_by_what_its_stores_tell() {
         };
         let moved = moved.mapped_whole(&root).unwrap();
         assert!(moved.touched["Workspace"].is_some());
-        moved.touched[SERVICE].is_some()
+        // What goes from the stores is looked up in these.
+        let is_told = moved.touched[SERVICE].is_some();
+        assert!(!is_told || moved.told.contains_key(SERVICE));
+        is_told
     };
     let folder = json!({"Shared": {"$path": "code/shared"}});
     let script = ["code/shared/Main.luau"];
@@ -2257,6 +2370,37 @@ fn files_of_a_service_are_written_beside_one_the_project_maps() -> Result<()> {
             project.as_bytes()
         );
     }
+    Ok(())
+}
+
+/// Studio names what a push wrote by its place, which says nothing of one that
+/// shares it.
+#[test]
+fn a_push_is_known_by_the_values_it_sent_where_one_instance_has_the_place() -> Result<()> {
+    let twin = |place: &mut SettingsBytecode| {
+        (place.instances).push(row("twin", "P1", "Part", Some(2), json!({})));
+    };
+    let store = PathBuf::from("instances/Workspace.renium");
+    let of_push = |with_twin: bool, entry: TouchedInstance| {
+        let side = |shown: f64| {
+            let mut place = edited(|place| set(place, "p1", "Transparency", json!(shown)));
+            if with_twin {
+                twin(&mut place);
+            }
+            SnapshotEntry::file(encoded(&place))
+        };
+        let scope = ProofScope::Services {
+            services: ["Workspace".to_string()].into(),
+            touched: BTreeMap::from([("Workspace".to_string(), Some(vec![entry]))]),
+            values_only: BTreeSet::new(),
+        };
+        is_of_push(&scope, &[(store.clone(), [side(0.25), side(0.5)])])
+    };
+    let sent = || touched("p1", &P1, &["Transparency"]);
+    assert!(of_push(false, sent())?);
+    assert!(!of_push(true, sent())?);
+    assert!(!of_push(false, touched("p1", &P1, &["Reflectance"]))?);
+    assert!(!of_push(false, touched("p2", &P2, &["Transparency"]))?);
     Ok(())
 }
 

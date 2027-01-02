@@ -70,6 +70,9 @@ fn studio_that_sends(operation: u16, parameters: &Value) -> Value {
             ],
         } } }),
         (_, Some("/cloud/v2/universes/10")) => said("200 OK\n\n{\"displayName\":\"Obby\"}"),
+        (_, Some("/cloud/v2/universes/10/places/9")) => {
+            json!({ "daemonRefuses": "GET https://apis.roblox.com -> 404 Not Found\n\n{}" })
+        }
         (_, Some(path)) if path.ends_with(":restartServers") => {
             json!({ "daemonRefuses": "universe:write has not been granted for this game" })
         }
@@ -119,10 +122,24 @@ fn without_a_key_the_open_studio_sends_what_its_user_allows() {
             &["request", "head", "/cloud/v2/universes/10"],
             "Studio takes no HEAD request",
         ),
+        (
+            &["request", "get", "/cloud/v2/universes/10/places/9"],
+            "Roblox returned HTTP 404",
+        ),
     ] {
         let error = refused(without(words));
         assert!(error.contains(told), "{words:?}: {error}");
     }
+    ASKED.take();
+    let words = [
+        "request",
+        "patch",
+        "/cloud/v2/universes/10",
+        "--field",
+        "displayName=Tycoon",
+    ];
+    without(&words).unwrap();
+    assert_eq!(ASKED.take()[0]["body"], r#"{"displayName":"Tycoon"}"#);
     crate::daemon::TEST_DAEMON.set(Some(|_, _| json!({ "daemonRefuses": "No Studio is open" })));
     let error = refused(without(&["universe", "get"]));
     assert!(
@@ -226,6 +243,49 @@ fn what_is_public_is_read_without_a_key() {
     assert_eq!(read(&unset), places);
     let badges = read(&["badge", "list", "--universe", "10"]);
     assert!(badges[0].contains("/v1/universes/10/badges"), "{badges:?}");
+
+    let batch = |paths: &[&str]| {
+        let requests = paths.iter();
+        let requests = requests.map(|path| json!({ "method": "GET", "path": path }));
+        let batch = json!({ "requests": requests.collect::<Vec<_>>() });
+        written("public.json", batch.to_string().as_bytes())
+    };
+    let unset = ["--key-env", "NOBODY_SET_THIS"];
+    let public = batch(&[games, games]);
+    let public = [&["batch", "--json", &public], &unset[..]].concat();
+    assert_eq!(read(&public).len(), 2);
+    let mixed = batch(&[games, "/cloud/v2/universes/10"]);
+    let told = refused(keyless(
+        &[&["batch", "--json", &mixed], &unset[..]].concat(),
+    ));
+    assert!(told.contains("NOBODY_SET_THIS is not set"), "{told}");
+    assert!(web.asked().is_empty(), "asked before it had a key");
+}
+
+#[test]
+fn a_request_ends_after_the_seconds_it_was_given() {
+    if !alone("a_request_ends_after_the_seconds_it_was_given") {
+        return;
+    }
+    let _slow = Web::saying(|_| {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        Some(json!({}).into())
+    });
+    let batch = json!({ "requests": [{
+        "method": "POST", "path": "/cloud/v2/universes/10:restartServers", "body": {},
+        "timeoutSeconds": 1,
+    }] });
+    let file = written("slow.json", batch.to_string().as_bytes());
+    let began = std::time::Instant::now();
+    let told = refused(oc(&["batch", "--json", &file]));
+    // Windows says it in a sentence of its own.
+    let says = if cfg!(windows) {
+        "os error 10060"
+    } else {
+        "timed out"
+    };
+    assert!(told.contains(says), "{told}");
+    assert!(began.elapsed().as_secs_f64() < 2.5, "{:?}", began.elapsed());
 }
 
 #[test]
@@ -284,7 +344,9 @@ fn studio_of_ann(asked: &Asked) -> Option<Answer> {
         "develop.roblox.com/v1/universes/multiget" => json!({ "data": [
             { "id": 11, "name": "Key Game", "rootPlaceId": 110, "creatorName": "Ann" },
         ] }),
-        "games.roblox.com/v2/users/7/games" => json!({ "data": [] }),
+        "games.roblox.com/v2/users/7/games" => json!({ "data": [
+            { "id": 14, "name": "Own Game", "rootPlace": { "id": 140 } },
+        ] }),
         "games.roblox.com/v2/groups/5/gamesV2" if query.contains("cursor=next") => {
             json!({ "data": [
                 { "id": 13, "name": "Sky Race 2", "rootPlace": { "id": 130 } },
@@ -338,11 +400,17 @@ fn games_finds_what_the_key_reaches_by_a_name_as_people_type_it() {
     let found = oc(&["games", "skyrace"]).unwrap();
     assert_eq!(ids(&found["matches"]), [13, 12], "{found}");
     let all = oc(&["games"]).unwrap();
-    assert_eq!(ids(&all["experiences"]), [11, 13, 12], "{all}");
-    assert_eq!(all["count"], 3);
+    assert_eq!(ids(&all["experiences"]), [11, 14, 13, 12], "{all}");
+    assert_eq!(all["count"], 4);
+    assert_eq!(all["experiences"][0]["creator"], "Ann", "{all}");
     // Group 8 is one the user only plays in.
     let asked = web.lines();
-    assert!(asked.iter().any(|line| line.contains("/groups/6/gamesV2")));
+    let pages = |of: &str| asked.iter().filter(|line| line.contains(of)).count();
+    // For two lists, one page of the one group and two of the other.
+    assert_eq!(
+        [pages("/groups/6/gamesV2"), pages("/groups/5/gamesV2")],
+        [2, 4]
+    );
     assert!(!asked.iter().any(|line| line.contains("/groups/8/")));
     oc(&["games"]).unwrap();
     let again = web.lines();
@@ -812,6 +880,30 @@ fn files_of_a_manifest_go_up_once_and_are_compared_with_what_roblox_has() {
     let expected = [(json!(true), json!(true)), (json!(false), json!(false))];
     assert_eq!(compared, expected);
     assert!(web.asked().iter().all(|asked| asked.method == "GET"));
+}
+
+#[test]
+fn only_a_published_version_is_looked_for_in_what_players_get() {
+    if !alone("only_a_published_version_is_looked_for_in_what_players_get") {
+        return;
+    }
+    let file = temp_dir("sent-version").join("place.rbxlx");
+    std::fs::write(&file, r#"<roblox version="4"></roblox>"#).unwrap();
+    let file = file.to_str().unwrap();
+    let web = Web::saying(|asked| {
+        let sends = asked.method == "POST";
+        Some(match sends {
+            true => json!({ "versionNumber": 5 }).into(),
+            false => (403, json!({})).into(),
+        })
+    });
+    let saved = oc(&["place", "publish", file, "-q", "versionType=Saved"]).unwrap();
+    assert_eq!(saved, json!({ "versionNumber": 5 }));
+    assert_eq!(web.asked().len(), 1);
+    let published = oc(&["place", "publish", file]).unwrap();
+    assert!(published.get("live").is_some(), "{published}");
+    let asked = web.asked();
+    assert!(asked.len() > 1 && asked[1].method == "GET", "{published}");
 }
 
 #[test]

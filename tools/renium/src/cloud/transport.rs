@@ -1438,6 +1438,12 @@ fn bad_request(message: String) -> Failure {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_batch_that_names_no_key_is_sent_with_the_usual_one() {
+        let batch = serde_json::from_value::<CloudBatch>(json!({ "requests": [] })).unwrap();
+        assert_eq!(batch.key_env, DEFAULT_KEY_ENV);
+    }
+
+    #[test]
     fn a_named_key_variable_never_falls_back_to_the_stored_default() {
         let failure = super::api_key("RENIUM_TEST_UNSET_SANDBOX_KEY", "cloud").unwrap_err();
         assert!(

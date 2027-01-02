@@ -398,6 +398,9 @@ fn a_picture_is_the_same_where_nothing_but_what_moves_by_itself_changed() {
             })
             .unwrap();
         assert_eq!(told["same"], expected.is_empty(), "row {row}: {told}");
+        let moves = [3, 4].contains(&row);
+        let note = "0.3% of the picture moves by itself and was left out";
+        assert_eq!(told["note"], json!(moves.then_some(note)), "row {row}");
         assert_eq!(both.is_none(), expected.is_empty(), "row {row}");
         if !expected.is_empty() {
             assert_eq!(told["differs"], json!(expected), "row {row}");

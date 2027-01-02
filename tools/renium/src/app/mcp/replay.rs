@@ -1742,6 +1742,8 @@ mod tests {
         broken: bool,
         separate: bool,
         raises: bool,
+        /// It raises from the second session of a run on.
+        raises_later: bool,
         /// What the next answer of the game ends with, once.
         once: &'static str,
         /// How many changes in Edit Studio can undo.
@@ -1753,6 +1755,7 @@ mod tests {
         fn run(&mut self, args: &[String]) -> Step {
             let command = args.join(" ");
             self.clock += 1;
+            let raises = self.raises || self.raises_later && self.starts() > 1;
             let text = match args[0].as_str() {
                 "play" if command == "play --probe" => format!(
                     r#"{{"running":{},"launchNonce":{},"outdated":{},"saves":{{"separate":{}}}}}"#,
@@ -1765,7 +1768,7 @@ mod tests {
                     self.running = false;
                     let stopped = r#"{"ok":true,"stopped":true}"#;
                     let error = "[error] Main:5: no Price (x2)\n  Script 'Main', Line 5";
-                    match self.raises {
+                    match raises {
                         true => format!("{stopped}\nserver console:\n{error}"),
                         false => stopped.into(),
                     }
@@ -1782,7 +1785,7 @@ mod tests {
                 "inp" => {
                     self.coins -= self.price;
                     let error = "{}\n[error] server: Main:5: no Price\n  -> Main.luau:5 | x";
-                    if self.raises { error } else { "{}" }.into()
+                    if raises { error } else { "{}" }.into()
                 }
                 "sc" => r#"{"path":"a.png"}"#.into(),
                 "l" if command.contains("SetAttribute") => {
@@ -1866,6 +1869,13 @@ mod tests {
             told(),
             "\nChanged since it last passed 0 min ago: src/ServerScriptService/Main.server.luau"
         );
+        for count in 1..=8 {
+            let name = format!("Npc{count}.luau");
+            write(&name, SystemTime::now() + Duration::from_secs(30));
+        }
+        let named = told();
+        assert_eq!(named.matches(".luau").count(), 6, "{named}");
+        assert!(named.ends_with(" and 3 more"), "{named}");
     }
 
     #[test]
@@ -1933,6 +1943,11 @@ mod tests {
         let raised = game.settled(&changed.seen, false).unwrap();
         assert!(raised.differences.is_empty(), "{:?}", raised.differences);
         assert_eq!(raised.errors.len(), 1, "{:?}", raised.errors);
+
+        (game.price, game.raises, game.raises_later) = (60, false, true);
+        let later = game.settled(&changed.seen, false).unwrap();
+        assert_eq!(game.starts(), 2);
+        assert_eq!(later.errors.len(), 1, "{:?}", later.errors);
     }
 
     #[test]

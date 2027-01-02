@@ -6750,6 +6750,18 @@ mod case_move_tests {
         }
     }
 
+    /// A command lists a folder once, and again after it put a file there.
+    #[test]
+    fn a_written_file_is_listed_from_then_on() {
+        let root = crate::tests::support::temp_dir("listed-again");
+        let _listed = ListedOnce::begin();
+        let file = root.join("a.luau");
+        assert!(!Listing::of(&root).has(&file));
+        let writes = BTreeMap::from([(file.clone(), b"return 1".to_vec())]);
+        write_file_mutations(&writes, &[], &BTreeMap::new()).unwrap();
+        assert!(Listing::of(&root).has(&file));
+    }
+
     /// An edit that could not be written leaves no entry in the undo history,
     /// and one that follows another of its command leaves that one's.
     #[test]

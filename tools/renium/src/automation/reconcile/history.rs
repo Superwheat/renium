@@ -2560,6 +2560,27 @@ mod tests {
         Ok(())
     }
 
+    /// An edit of a linked file changes what is behind the link.
+    #[cfg(unix)]
+    #[test]
+    fn an_undo_gives_a_linked_file_its_text_back() -> Result<()> {
+        let root = crate::tests::support::project_dir("undo-through-a-link");
+        let (real, link) = (root.join("real.luau"), root.join("src/Workspace/A.luau"));
+        fs::create_dir_all(link.parent().unwrap())?;
+        fs::write(&real, "before")?;
+        std::os::unix::fs::symlink(&real, &link)?;
+        let sides = [Some(&b"before"[..]), Some(&b"after"[..])];
+        {
+            let _running = context::run_as("se");
+            keep_files([(link.as_path(), sides)])?;
+        }
+        fs::write(&link, "after")?;
+        revert_sync(&root, Path::new("src"), "latest")?;
+        assert!(link.is_symlink());
+        assert_eq!(fs::read_to_string(&real)?, "before");
+        Ok(())
+    }
+
     /// A push of a renamed instance leaves out the stores that refer to it: to
     /// Studio their references are the same.
     #[test]

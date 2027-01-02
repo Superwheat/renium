@@ -847,6 +847,32 @@ pub(super) mod tests {
         assert_eq!(told(&["set", "x"], &failed), wanted);
     }
 
+    /// A Studio that has just opened the place gets the one of before back a
+    /// moment later.
+    #[test]
+    fn a_chosen_device_is_not_replaced_by_the_one_of_before() {
+        let set = || device_request("set", Some("iPhone 16 Pro"), None, None);
+        let stop = || device_request("stop", None, None, None);
+        for (request, chooses) in [
+            (set(), true),
+            (stop(), true),
+            (json!({ "action": "status" }), false),
+            (json!({ "action": "list" }), false),
+        ] {
+            let (bridge, _calls) = studio(
+                |_, params| json!({ "ok": true, "action": params["action"], "alreadyStopped": true }),
+                &[],
+            );
+            run(&bridge, "edit", None, request.clone()).unwrap();
+            assert_eq!(bridge.is_device_settled("edit"), chooses, "{request}");
+        }
+        for own_processes in [false, true] {
+            let (bridge, _calls) = studio(switched, &[]);
+            prepare(&bridge, "edit", Some(&set()), own_processes).unwrap();
+            assert_eq!(bridge.is_device_settled("edit"), !own_processes);
+        }
+    }
+
     #[test]
     fn a_device_takes_a_density_above_zero_and_a_size_with_two_sides() {
         let (bridge, calls) = studio(switched, &[]);

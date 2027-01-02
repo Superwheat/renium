@@ -1196,6 +1196,16 @@ fn retention_checks_distinguish_editor_state_and_authored_attributes() {
             changed_map_mismatch(&values(1), &Map::new(), &values(0), false, &instance).is_some()
         );
     }
+    // No capture has a property that Renium does not know yet.
+    let sound = SettingsBytecodeInstance::new("id".into(), "Sound".into(), "Sound".into(), None);
+    let differs = |value: Value, properties| {
+        let wanted = Map::from_iter([("NotKnownYet".to_string(), value)]);
+        let none = Map::new();
+        changed_map_mismatch(&none, &wanted, &none, properties, &sound).is_some()
+    };
+    assert!(!differs(json!(false), true));
+    assert!(differs(json!(true), true));
+    assert!(differs(json!(false), false));
     let part = SettingsBytecodeInstance::new("id".into(), "Part".into(), "Part".into(), Some(0));
     let reflectance = Map::from_iter([("Reflectance".into(), json!(0))]);
     assert!(changed_map_mismatch(&reflectance, &Map::new(), &reflectance, false, &part).is_some());
@@ -3512,6 +3522,60 @@ fn a_store_means_its_own_instance_by_an_id_that_is_made_anew_in_another() {
 }
 
 #[test]
+fn what_refers_into_a_service_that_is_replaced_is_sent_again() -> Result<()> {
+    let row = reference_merge_instance;
+    let [replaced, other] = ["ReplicatedStorage", "ServerStorage"];
+    let path = |service: &str| PathBuf::from(format!("instances/{service}.renium"));
+    let target = json!({"_type": "Ref", "settingsId": "target",
+        "pathSegments": [replaced, "Target"], "pathOrdinals": [1, 1]});
+    let made = vec![
+        row("root", replaced, replaced, None, None),
+        row("target", "Target", "Folder", Some(0), None),
+    ];
+    let refers = vec![
+        row("root", other, other, None, None),
+        row("holder", "Holder", "ObjectValue", Some(0), Some(&target)),
+        row("beside", "Beside", "ObjectValue", Some(0), None),
+    ];
+    let files = ProjectSnapshot {
+        entries: PathMap::from([
+            (path(replaced), reference_merge_store(made.clone())),
+            (path(other), reference_merge_store(refers)),
+        ]),
+    };
+    let change = PreparedEditorSettingsChange {
+        previous: SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: made[..1].to_vec(),
+        },
+        current: SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: made,
+        },
+    };
+    let mut prepared = HashMap::from([(path(replaced), change)]);
+    for (promoted, sent) in [
+        (HashSet::new(), vec![]),
+        (
+            HashSet::from([replaced.to_string()]),
+            vec!["ServerStorage/holder"],
+        ),
+    ] {
+        let mut plan = ReconcilePushPlan::default();
+        let sides = (&files, &files);
+        replacement::extend_replaced_service_references(
+            sides,
+            &mut prepared,
+            &promoted,
+            &mut plan,
+        )?;
+        assert_eq!(plan.target_settings_ids, sent);
+        assert_eq!(plan.replaced_services, promoted);
+    }
+    Ok(())
+}
+
+#[test]
 fn incremental_cross_service_recreation_reapplies_target_service_referrers() {
     let root = |service: &str| SettingsBytecodeInstance {
         settings_id: format!("{service}-root"),
@@ -3720,9 +3784,15 @@ fn targeted_deletes(store: &str, place: &[&str]) {
 
 mod twins_repro;
 
+mod twins_picked;
+
 mod twins_review;
 
 mod twins_subsets;
+
+mod settled_references;
+
+mod held_baseline;
 
 mod merge_rules;
 

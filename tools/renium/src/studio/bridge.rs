@@ -2867,6 +2867,14 @@ impl BridgeServer {
         }
     }
 
+    /// Whether the Studio of `edit` has its device, or a command chose one.
+    #[cfg(test)]
+    pub(crate) fn is_device_settled(&self, edit: &str) -> bool {
+        self.device_reconciled_runtimes
+            .lock_recover()
+            .contains(edit)
+    }
+
     /// The device kept for the place of a new Edit connection, once for each
     /// runtime, unless the Studio that has it is still open.
     fn take_over_device(

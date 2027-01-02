@@ -435,6 +435,70 @@ mod tests {
     }
 
     #[test]
+    fn a_window_is_unlocked_again_once_nothing_holds_it_so() {
+        let root = crate::tests::support::temp_dir("fps-global-again");
+        let [unlock, default] = [Action::Unlock, Action::Default].map(|mode| Setting {
+            revision: serde_json::to_string(&mode).unwrap(),
+            mode,
+        });
+        let (mut processes, mut attempted) = (BTreeMap::new(), HashMap::new());
+        let began = Instant::now();
+        // The windows that were asked at a second, each of which refuses it or not.
+        let mut step = |setting: &Setting, live: &[(u32, &str)], second, refuses: bool| {
+            let asked = std::sync::Mutex::new(Vec::new());
+            let live = live.iter().map(|(pid, name)| (*pid, name.to_string()));
+            step_global_tick(
+                setting,
+                &live.collect(),
+                &mut processes,
+                &mut attempted,
+                began + Duration::from_secs(second),
+                |process| refresh_in(&root, process),
+                |pid, mode| {
+                    asked.lock().unwrap().push(pid);
+                    anyhow::ensure!(!refuses, "Access is denied");
+                    Ok(Status {
+                        mode: if mode == Action::Unlock {
+                            "unlock"
+                        } else {
+                            "default"
+                        }
+                        .into(),
+                        unlocked: mode == Action::Unlock,
+                        ..Status::default()
+                    })
+                },
+            );
+            asked.into_inner().unwrap()
+        };
+        let one = [(7, "one")];
+        assert_eq!(step(&unlock, &one, 0, false), [7]);
+        let helper = super::super::state_dir_in(&root, 7, "one");
+        fs::create_dir_all(&helper).unwrap();
+        assert_eq!(step(&unlock, &one, 1, false), [7], "its helper has ended");
+        let helper = open_lock(&helper.join("worker.lock")).unwrap();
+        helper.lock().unwrap();
+        assert!(step(&unlock, &one, 2, false).is_empty());
+
+        // The next Studio can have the number of one that closed.
+        assert_eq!(step(&unlock, &[(7, "two")], 3, true), [7]);
+        let three = [(7, "three")];
+        assert_eq!(step(&unlock, &three, 4, false), [7], "another one refused");
+        assert_eq!(step(&unlock, &three, 5, true), [7]);
+        assert!(step(&unlock, &three, 7, false).is_empty(), "too soon");
+        assert_eq!(step(&unlock, &three, 8, false), [7]);
+        assert_eq!(step(&unlock, &three, 9, true), [7]);
+        assert_eq!(
+            step(&unlock, &three, 12, false),
+            [7],
+            "the first refusal since"
+        );
+
+        let more = [(7, "three"), (8, "new")];
+        assert_eq!(step(&default, &more, 13, false), [7], "Studio's own rate");
+    }
+
+    #[test]
     fn global_fps_modes_adopt_new_processes_and_respect_local_overrides_via_refresh() {
         let root = crate::tests::support::temp_dir("fps-global-refresh");
         let unlock = Setting {

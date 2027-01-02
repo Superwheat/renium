@@ -441,6 +441,32 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_request_gives_its_command_the_texts_numbers_and_lists() {
+        let typed = type_text(&json!({ "text": "hello", "enter": true })).unwrap();
+        assert_eq!((&*typed.text, typed.enter), ("hello", true));
+        let told = type_text(&json!({})).err().unwrap();
+        assert_eq!(told.to_string(), "p.text is required");
+
+        let asked = json!({
+            "services": ["Workspace", "Lighting"], "ackActions": "a,b",
+            "ackSeq": 7, "settleWaitSeconds": "1.5",
+        });
+        let started = live(op::LIVE_START, &asked).unwrap();
+        assert_eq!(started.services, ["Workspace", "Lighting"]);
+        assert_eq!(started.ack_actions, ["a", "b"]);
+        assert_eq!(started.ack_seq, Some(7));
+        assert_eq!(started.start.settle_wait_seconds, Some(1.5));
+        for (wrong, told) in [
+            (json!({ "services": 5 }), "must be a string or string array"),
+            (json!({ "services": [5] }), "must contain strings"),
+            (json!({ "ackSeq": "x" }), "has an invalid numeric value"),
+        ] {
+            let error = live(op::LIVE_START, &wrong).err().unwrap().to_string();
+            assert!(error.contains(told), "{error}");
+        }
+    }
+
+    #[test]
     fn an_unnamed_shot_is_not_given_a_file_in_the_project() {
         let output = |output: Value| {
             shot(Path::new("project"), &json!({"output":output}))

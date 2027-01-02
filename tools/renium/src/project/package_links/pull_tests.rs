@@ -207,6 +207,35 @@ fn what_changes_while_links_are_restored_aborts_the_pull() {
 }
 
 #[test]
+fn a_pull_has_the_lock_of_the_links_beside_its_copy() {
+    let root = local_package_fixture("pull-staged-lock");
+    let stage = prepare_pull(&root, &[SERVICE]);
+    let locks = [&root, &stage.project_root].map(|root| fs::read(link_lock_path(root)).unwrap());
+    assert_eq!(locks[0], locks[1]);
+    drop(stage);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_folder_made_for_a_restored_file_is_named_with_it() {
+    use super::super::pull::{capture_restore_baseline, changed_restore_baseline};
+
+    let root = temp_dir("restore-baseline");
+    let file = root.join("src/Kit/New.luau");
+    let writes = BTreeMap::from([(file.clone(), b"return 1".to_vec())]);
+    let before = capture_restore_baseline(&root, &writes, &[]).unwrap();
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "return 1").unwrap();
+    let changed = changed_restore_baseline(&root, before).unwrap();
+    let changed = changed
+        .iter()
+        .map(|(path, entry)| (path.as_path(), entry.is_some()));
+    let expected = ["src", "src/Kit", "src/Kit/New.luau"].map(|path| (Path::new(path), false));
+    assert_eq!(changed.collect::<BTreeMap<_, _>>(), expected.into());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn pull_cannot_remove_an_identity_referenced_by_an_unpulled_service() {
     let root = local_package_fixture("pull-unpulled-reference");
     let store = service_settings_path(&root.join("src/ReplicatedStorage"));

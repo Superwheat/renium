@@ -6242,6 +6242,96 @@ mod tests {
         assert!(live.control(7).is_none());
     }
 
+    /// The loop of a session of the project at `root` with its files as they are.
+    fn live_loop(root: &Path) -> Result<LiveLoop> {
+        fs::write(
+            root.join("renium.project.jsonc"),
+            r#"{"schemaVersion":1,"sourceRoot":"src"}"#,
+        )?;
+        let context = crate::tests::support::bound_to(root);
+        let project = WatchedProject::open(&context)?;
+        let files = scan(&project)?;
+        let control = Control::new(root.into(), true, false, PairMode::Reconcile, false);
+        LiveLoop::new(Worker {
+            context,
+            bridge: Arc::new(crate::studio::bridge::routing_tests::fixture()),
+            project,
+            baseline: files.clone(),
+            current: files,
+            control: Arc::new(control),
+            coordinator: Arc::default(),
+            pair_key: "pair".into(),
+        })
+    }
+
+    /// The files of a pull are known as written and are no edits to push, but
+    /// for the one it kept, which goes once Studio was looked at again.
+    #[test]
+    fn what_a_pull_wrote_is_told_and_what_it_kept_is_looked_at_again() -> Result<()> {
+        let root = crate::tests::support::temp_dir("live-pulled");
+        let service = root.join("src/ReplicatedStorage");
+        fs::create_dir_all(&service)?;
+        let files = ["Kept.luau", "Taken.luau"].map(|name| service.join(name));
+        for file in &files {
+            fs::write(file, "1")?;
+        }
+        let mut live = live_loop(&root)?;
+        let relative = |path: &Path| path.strip_prefix(&root).unwrap().to_path_buf();
+        let [kept, taken] = files.each_ref().map(|file| relative(file));
+        let mut published = PublishedProjectChanges {
+            preserved: vec![kept],
+            changed_roots: vec![taken.clone()],
+            ..Default::default()
+        };
+        for file in &files {
+            fs::write(file, "2")?;
+            let state = crate::snapshot::export::file_publish_state(b"2");
+            published.expected.insert(relative(file), Some(state));
+        }
+        live.record_pull(PulledStudioChanges {
+            published,
+            services: vec!["ReplicatedStorage".into()],
+            seq: 3,
+            runtime_id: "runtime".into(),
+        })?;
+        assert_eq!(live.pending, BTreeSet::from([files[0].clone()]));
+        assert_eq!(live.studio_conflicts, live.pending);
+        let status = live.control.snapshot();
+        assert_eq!(status["pulls"], 1);
+        let wrote = live.control.status.lock_recover().wrote.take();
+        assert_eq!(wrote.map(|(_, files)| files), Some(vec![taken]));
+        assert_eq!(live.studio.pulled_seq, Some(3));
+        assert_eq!(live.studio.retry_delay, PRESERVED_PULL_RETRY_DELAY);
+        assert!(live.studio.pull_ready);
+        live.control.request_stop();
+        Ok(())
+    }
+
+    #[test]
+    fn a_pull_that_fails_is_told_and_goes_again_once_studio_has_something_new() -> Result<()> {
+        let root = crate::tests::support::temp_dir("live-failed-pulls");
+        fs::create_dir_all(root.join("src"))?;
+        let mut live = live_loop(&root)?;
+        for delay in [250, 500, 1000] {
+            (live.studio.pull_ready, live.studio.wait_paused) = (true, true);
+            live.record_pull_failure(anyhow::anyhow!("The store cannot be read"))?;
+            assert_eq!(live.studio.retry_delay, Duration::from_millis(delay));
+            assert!(!live.studio.pull_ready && !live.studio.wait_paused);
+        }
+        let status = live.control.snapshot();
+        let told = format!("{PULL_FAILED}The store cannot be read");
+        assert_eq!(status["error"], *told);
+        live.control.retry();
+        let status = live.control.snapshot();
+        assert_eq!(status["lastError"], *told);
+        assert!(
+            status["lastErrorAt"].as_u64() > Some(1_700_000_000),
+            "{status}"
+        );
+        live.control.request_stop();
+        Ok(())
+    }
+
     /// The copies of a large service take a while, and only a push that sends
     /// some of it waits for them.
     #[test]
@@ -6253,37 +6343,7 @@ mod tests {
             fs::write(&file, "return 1").unwrap();
             file
         });
-        let project = root.join("renium.project.jsonc");
-        fs::write(&project, r#"{"schemaVersion":1,"sourceRoot":"src"}"#)?;
-        let context = BoundContext {
-            id: 1,
-            initialized: true,
-            project: project.to_string_lossy().into_owned(),
-            root: root.to_string_lossy().into_owned(),
-            experience: root.to_string_lossy().into_owned(),
-            source: root.join("src").to_string_lossy().into_owned(),
-            resource_lease: None,
-            place_id: None,
-            game_id: None,
-            selector: String::new(),
-            runtime_id: None,
-            plugin_build: None,
-            fingerprint: String::new(),
-        };
-        let project = WatchedProject::open(&context)?;
-        let files = scan(&project)?;
-        let control = Control::new(root, true, false, PairMode::Reconcile, false);
-        let control = Arc::new(control);
-        let mut live = LiveLoop::new(Worker {
-            context,
-            bridge: Arc::new(crate::studio::bridge::routing_tests::fixture()),
-            project,
-            baseline: files.clone(),
-            current: files,
-            control: Arc::clone(&control),
-            coordinator: Arc::default(),
-            pair_key: "pair".into(),
-        })?;
+        let mut live = live_loop(&root)?;
         let (ended, copies) = mpsc::channel::<()>();
         live.readying = Some(Readying {
             service: Some("ServerStorage".into()),
@@ -6307,7 +6367,7 @@ mod tests {
         live.make_ready();
         let begun = live.readying.take().and_then(|begun| begun.service);
         assert_eq!(begun.as_deref(), Some("ReplicatedStorage"));
-        control.request_stop();
+        live.control.request_stop();
         Ok(())
     }
 
@@ -6338,6 +6398,11 @@ mod tests {
         live.sessions.lock_recover().insert("place".into(), session);
         live.aliases.lock_recover().insert(7, alias);
         let control = live.control(7).unwrap();
+        assert!(control.delivers_file_edits());
+        live.pause(7);
+        assert!(!control.delivers_file_edits());
+        live.resume(7, []);
+        assert!(control.delivers_file_edits());
         let wrote = |ago: u64| {
             let at = Instant::now().checked_sub(Duration::from_secs(ago));
             let files = vec![PathBuf::from("src/Workspace/Door.server.luau")];

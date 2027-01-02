@@ -911,6 +911,48 @@ mod tests {
         assert_eq!(asked, asked_again, "it was loaded more than once");
     }
 
+    #[test]
+    fn a_guest_of_an_empty_room_is_told_so_and_ends_it_for_nobody() {
+        use tungstenite::Message as WsMessage;
+        use yrs::sync::{Message, SyncMessage};
+        use yrs::{ReadTxn, Transact};
+
+        let test = "collab::tests::a_guest_of_an_empty_room_is_told_so_and_ends_it_for_nobody";
+        if !crate::tests::support::runs_in_its_own_process(test) {
+            return;
+        }
+        let home = crate::tests::support::temp_dir("collab-empty");
+        for name in ["HOME", "LOCALAPPDATA", "XDG_DATA_HOME", "XDG_STATE_HOME"] {
+            // SAFETY: this test is alone in its process.
+            unsafe { std::env::set_var(name, home.join("user")) };
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let invite = format!("ws://{}/?token=t", listener.local_addr().unwrap());
+        let room = thread::spawn(move || {
+            let mut guest = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+            let nothing = document::new_doc();
+            let nothing = (nothing.transact()).encode_state_as_update_v1(&Default::default());
+            let message = Message::Sync(SyncMessage::SyncStep2(nothing));
+            let message = WsMessage::Binary(room::encode(&message).into());
+            guest.send(message).unwrap();
+            let end = room::encode(&Message::Auth(Some(String::new())))[0];
+            let mut is_ended = false;
+            while let Ok(message) = guest.read() {
+                is_ended |= matches!(message, WsMessage::Binary(it) if it.first() == Some(&end));
+            }
+            is_ended
+        });
+        let (manager, guest) = (Manager::default(), home.join("guest"));
+        manager.join(&guest, &invite, None).unwrap();
+        soon("the guest is told that nothing is there", || {
+            let status = manager.status(&guest).unwrap();
+            let error = status["error"].as_str().unwrap_or_default();
+            error.contains("The room is empty")
+        });
+        manager.stop(&guest).unwrap();
+        assert!(!room.join().unwrap(), "only a host ends the room");
+    }
+
     /// Two people share a project, both their programs start again, and the
     /// host ends it.
     #[test]

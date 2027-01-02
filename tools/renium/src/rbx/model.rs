@@ -4429,6 +4429,8 @@ fn only_what_stays_of_a_base_refers_into_the_build() {
         base.insert(parent, pointer)
     };
     let (_replaced, stays) = (pointer(workspace), pointer(lighting));
+    let beside = InstanceBuilder::new("ObjectValue").with_property("Value", lighting);
+    base.insert(lighting, beside);
     let mut dom = RbxWeakDom::new(InstanceBuilder::new("DataModel"));
     let root = dom.root_ref();
     let roots = ["Workspace", "ReplicatedStorage"]

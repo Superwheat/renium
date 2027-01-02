@@ -426,6 +426,19 @@ mod tests {
             .retain(|(pid, _)| *pid != own);
     }
 
+    /// A look asks the system for its processes and their connections.
+    #[test]
+    fn a_stand_in_looks_for_its_studio_twice_a_second() {
+        use std::sync::atomic::AtomicU32;
+        let looks = AtomicU32::new(0);
+        let began = Instant::now();
+        stand_in(&[], &[1, 2], || {
+            let is_last = looks.fetch_add(1, Ordering::Relaxed) == 2;
+            vec![u32::MAX; usize::from(!is_last)]
+        });
+        assert!(began.elapsed() >= LOOK_INTERVAL * 2);
+    }
+
     #[test]
     fn a_stand_in_gives_its_port_to_a_starting_daemon() {
         let stand_in = StandIn::start();

@@ -467,6 +467,12 @@ fn automatic_updates_are_switched_off_and_on() {
     assert_eq!(auto(&["on"]), true);
 }
 
+/// As little as a plugin of Renium 0.1.0 is known by.
+const PLUGIN: &str = "<roblox version=\"4\"><Item class=\"ModuleScript\"><Properties>\
+    <string name=\"Name\">BridgePluginRuntime</string>\
+    <ProtectedString name=\"Source\">local BRIDGE_VERSION = \"0.1.0\"</ProtectedString>\
+    </Properties></Item></roblox>";
+
 #[test]
 fn the_plugin_of_a_folder_is_taken_out_alone() {
     let scratch = Scratch::new("plugin-out");
@@ -474,12 +480,8 @@ fn the_plugin_of_a_folder_is_taken_out_alone() {
     let home = scratch.0.clone();
     let plugins = home.join("Plugins");
     fs::create_dir(&plugins).unwrap();
-    let plugin = "<roblox version=\"4\"><Item class=\"ModuleScript\"><Properties>\
-        <string name=\"Name\">BridgePluginRuntime</string>\
-        <ProtectedString name=\"Source\">local BRIDGE_VERSION = \"0.1.0\"</ProtectedString>\
-        </Properties></Item></roblox>";
     fs::write(plugins.join("Renium.rbxm"), "x").unwrap();
-    fs::write(plugins.join("Other.rbxm"), plugin).unwrap();
+    fs::write(plugins.join("Other.rbxm"), PLUGIN).unwrap();
     let told = run(&scratch, &home, &["plugin", "uninstall"]);
     assert!(
         told.ok || told.err.contains("Studio"),
@@ -499,7 +501,7 @@ fn the_plugin_of_a_folder_is_taken_out_alone() {
         "one that is not Renium's stays: {}",
         told.out
     );
-    fs::write(plugins.join("Renium.rbxm"), plugin).unwrap();
+    fs::write(plugins.join("Renium.rbxm"), PLUGIN).unwrap();
     let note = home.join(".claude/CLAUDE.md");
     fs::create_dir_all(note.parent().unwrap()).unwrap();
     fs::write(&note, "<!-- renium:start -->\nnote\n<!-- renium:end -->\n").unwrap();
@@ -862,6 +864,7 @@ fn an_update_replaces_the_installed_renium_or_leaves_it_as_it_was() {
             format!(r#"{{"{platform}":{{"cli":{core},"plugin":null,"extension":{extension}}}}}"#);
         fs::write(game.join(name), signed_release(&key, "99.0.0", &components)).unwrap();
     };
+    let daemon = std::cell::RefCell::new(String::new());
     let update_of = |program: &Path, manifest: &str, more: &[&str]| {
         let args = ["upd", "apply", "--component", "cli", "--manifest", manifest];
         let path = std::env::var("PATH").unwrap();
@@ -878,7 +881,8 @@ fn an_update_replaces_the_installed_renium_or_leaves_it_as_it_was() {
         command
             .env("PATH", format!("{}:{path}", programs.display()))
             .env("RENIUM_UPDATE_PUBLIC_KEY", &public)
-            .env("RENIUM_DAEMON_NAME", "program-test");
+            .env("RENIUM_DAEMON_NAME", "program-test")
+            .env("RENIUM_DAEMON", &*daemon.borrow());
         let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
             let done = command.output().unwrap();
@@ -960,6 +964,69 @@ fn an_update_replaces_the_installed_renium_or_leaves_it_as_it_was() {
         0,
         "the download stays"
     );
+
+    // A Studio that is closed for the new plugin opens again.
+    fs::copy(scratch::renium(), root.join("renium")).unwrap();
+    let user = std::process::Command::new("id")
+        .arg("-un")
+        .output()
+        .unwrap();
+    let plugins = home
+        .join(".local/share/renium-studio/prefix/drive_c/users")
+        .join(String::from_utf8(user.stdout).unwrap().trim())
+        .join("AppData/Local/Roblox/Plugins");
+    fs::create_dir_all(&plugins).unwrap();
+    fs::write(plugins.join("Renium.rbxm"), "before").unwrap();
+    let plugin = PLUGIN.replace("0.1.0", "99.0.0");
+    let plugin_of = artifact("Renium.rbxm", plugin.as_bytes());
+    let components =
+        format!(r#"{{"{platform}":{{"cli":{good},"plugin":{plugin_of},"extension":null}}}}"#);
+    let signed = signed_release(&key, "99.0.0", &components);
+    fs::write(game.join("plugin.json"), signed).unwrap();
+    let serves = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = serves.local_addr().unwrap();
+    let private = root.join("private");
+    fs::create_dir_all(&private).unwrap();
+    fs::write(
+        private.join(format!("control-{}.key", address.port())),
+        [7; 32],
+    )
+    .unwrap();
+    daemon.replace(address.to_string());
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for stream in serves.incoming() {
+            let mut stream = stream.unwrap();
+            let mut line = String::new();
+            let mut reads = std::io::BufReader::new(stream.try_clone().unwrap());
+            reads.read_line(&mut line).unwrap();
+            let Ok(asked) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let closed = asked["p"]["localAction"] == "leaveOpen";
+            let targets = if closed {
+                serde_json::json!([{ "gameId": 10, "placeId": 20 }])
+            } else {
+                serde_json::json!([])
+            };
+            let answer = serde_json::json!({
+                "v": 1, "id": asked["id"], "ok": 1, "ms": 0.0,
+                "r": { "reopenTargets": targets, "localPlaces": 0, "leftOpen": 0 },
+            });
+            let _ = writeln!(stream, "{answer}");
+        }
+    });
+    let with_plugin = ["--component", "plugin", "--local-places", "leave-open"];
+    let (ok, said) = update("plugin.json", &with_plugin);
+    assert!(
+        ok && said.contains("could not reopen Studio after update"),
+        "{said}"
+    );
+    assert_eq!(
+        fs::read_to_string(plugins.join("Renium.rbxm")).unwrap(),
+        plugin
+    );
+    daemon.take();
 
     // A copy that somebody put into a folder of their own.
     let own = home.join("tools");
@@ -1058,14 +1125,28 @@ fn a_report_holds_what_its_reader_left_in_it_and_no_key() {
         "-o",
         "kept",
     ];
-    let written = run(&scratch, &game, &args).json();
+    let written = || {
+        let written = run(&scratch, &game, &args).json();
+        let folder = game.join("kept").join(written["id"].as_str().unwrap());
+        let files = fs::read_dir(&folder).unwrap();
+        let all = files.filter_map(|file| fs::read_to_string(file.unwrap().path()).ok());
+        (written, folder, all.collect::<String>())
+    };
+    let (.., all) = written();
+    assert!(all.contains("(none in the window)"), "{all}");
+    let crashes = game.join(".renium/diagnostics/crashes");
+    fs::create_dir_all(&crashes).unwrap();
+    fs::write(crashes.join("own.json"), "{}").unwrap();
+    let (written, folder, all) = written();
     let id = written["id"].as_str().unwrap();
-    let folder = game.join("kept").join(id);
-    let all = fs::read_dir(&folder)
-        .unwrap()
-        .filter_map(|file| fs::read_to_string(file.unwrap().path()).ok())
-        .collect::<String>();
-    for wanted in ["the door is stuck", "rbx status", "No Studio"] {
+    let versioned = format!("by Renium {}", env!("CARGO_PKG_VERSION"));
+    for wanted in [
+        "the door is stuck",
+        "rbx status",
+        "No Studio",
+        &versioned,
+        "- `crashes/own.json`",
+    ] {
         assert!(all.contains(wanted), "{wanted}: {all}");
     }
     assert!(!all.contains(secret), "{all}");
@@ -1533,10 +1614,117 @@ fn a_rehearsed_script_changes_nothing_and_names_what_is_wrong() {
         assert!(told.contains(why), "{told}");
     }
     assert_eq!(run(&scratch, &game, &["tr", "Workspace"]).out, before.out);
+
+    // What the script itself ends with counts beside its commands.
+    let again = "rbx l \"return 1\"\n".repeat(3);
+    let without_end = match cfg!(windows) {
+        true => ":again\nrbx l \"return 1\"\ngoto again",
+        false => "while :; do rbx l \"return 1\"; done",
+    };
+    for (script, ok, tells) in [
+        (
+            "rbx l \"return (\"\nexit 0",
+            false,
+            [("wrong", "syntax error"), ("note", "")],
+        ),
+        ("exit 3", false, [("ended", "3"), ("note", "")]),
+        (
+            "echo hello",
+            true,
+            [("note", "it ran no rbx command"), ("wrong", "")],
+        ),
+        (
+            &*format!("{again}exit 3"),
+            false,
+            [("note", "every rbx command is right"), ("ended", "3")],
+        ),
+        (
+            without_end,
+            false,
+            [("wrong", "asked 100 times"), ("note", "")],
+        ),
+    ] {
+        fs::write(game.join("end.bat"), script).unwrap();
+        let told = rehearse("end.bat");
+        let answer = last(&told);
+        assert_eq!(
+            (told.ok, &answer["ok"]),
+            (ok, &ok.into()),
+            "{script}: {answer}"
+        );
+        for (key, says) in tells {
+            let said = answer.get(key).map(Value::to_string).unwrap_or_default();
+            let fits = if says.is_empty() {
+                said.is_empty()
+            } else {
+                said.contains(says)
+            };
+            assert!(fits, "{script}: {answer}");
+        }
+    }
 }
 
-/// A daemon at rest that holds more than it may starts another one, which
-/// takes over its ports, and ends.
+/// A Studio at the window for signing in never connects: only its process can
+/// be ended, and nothing else may take it for one to end.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_forced_close_ends_a_studio_that_waits_for_a_sign_in() {
+    use std::os::unix::process::CommandExt as _;
+    let (scratch, game) = project("sign-in");
+    let place = game.join("Game.rbxl");
+    let built = run(&scratch, &game, &["bep", "-o", "Game.rbxl"]);
+    assert!(built.ok, "{}{}", built.out, built.err);
+    // It ends with its input, so also when the test fails.
+    let stands_in = scratch.0.join("studio.py");
+    let script = "import sys, threading
+log = open(sys.argv[2], 'w')
+print('t,4 [FLog::StudioKeyEvents] show login dialog', file=log, flush=True)
+threading.Thread(target=sys.stdin.read).start()
+print('asks', flush=True)
+";
+    fs::write(&stands_in, script).unwrap();
+    let mut studio = std::process::Command::new("python3")
+        .arg0("RobloxStudioBeta.exe")
+        .args([&stands_in, &place])
+        .arg(scratch.0.join("0.1_20261224T000100Z_Studio_1_last.log"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = String::new();
+    let mut told = std::io::BufReader::new(studio.stdout.as_mut().unwrap());
+    told.read_line(&mut said).unwrap();
+    assert_eq!(said, "asks\n");
+    let record = scratch.0.join("daemon.json");
+    let asked = |words: &[&str]| {
+        let done = scratch
+            .command(words)
+            .current_dir(&game)
+            .env("RENIUM_DAEMON_NAME", "sign-in")
+            .env("RENIUM_DAEMON_FILE", &record)
+            .env("RENIUM_PLACE", &place)
+            .output()
+            .unwrap();
+        let said = [done.stdout, done.stderr].concat();
+        (
+            done.status.success(),
+            String::from_utf8_lossy(&said).into_owned(),
+        )
+    };
+    let (ok, said) = asked(&["l", "return 1"]);
+    assert!(!ok && said.contains("signed out"), "{said}");
+    assert!(!record.exists(), "a daemon was started to wait for it");
+    assert!(studio.try_wait().unwrap().is_none(), "{said}");
+    let (ok, said) = asked(&["sx", "--terminate"]);
+    assert!(ok, "{said}");
+    let asked_at = std::time::Instant::now();
+    while studio.try_wait().unwrap().is_none() {
+        assert!(asked_at.elapsed().as_secs() < 10, "{said}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    asked(&["dm", "stop", "sign-in", "--force"]);
+}
+
 #[test]
 fn a_daemon_that_holds_too_much_is_followed_by_another() {
     let (scratch, game) = project("program-renewal");

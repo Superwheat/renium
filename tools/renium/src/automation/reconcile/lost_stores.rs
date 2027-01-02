@@ -587,3 +587,16 @@ pub(super) fn gone_with_stores<'a>(
         .filter(move |path| folders.contains(path))
         .filter(gone)
 }
+
+#[test]
+fn only_a_folder_stands_for_a_script_whose_file_is_gone() {
+    let [folder, script, part] = ["Folder", "ModuleScript", "Part"].map(|class| {
+        SettingsBytecodeInstance::new("id".into(), "Box".into(), class.into(), Some(0))
+    });
+    assert!(stands_for_script(&folder, &script));
+    for (now, was) in [(&part, &script), (&folder, &part), (&script, &folder)] {
+        assert!(!stands_for_script(now, was), "{}", now.class_name);
+    }
+    assert!(are_script_and_folder(&script, &folder));
+    assert!(!are_script_and_folder(&script, &part));
+}

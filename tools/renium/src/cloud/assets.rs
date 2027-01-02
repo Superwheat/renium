@@ -707,6 +707,24 @@ where
     .detail(json!({ "images": results })))
 }
 
+#[test]
+fn each_image_of_several_says_whether_it_went_up() {
+    let send = |index: usize, _: &str| match index {
+        1 => Err(failure("cloud_http", "moderated", false, "image-upload")),
+        _ => Ok(json!({ "assetId": "7" })),
+    };
+    let images = ["a.png", "b.png"].map(String::from);
+    let refused = upload_images_with(&images, send).unwrap_err().0;
+    let told = refused.d.unwrap();
+    assert_eq!(told["images"][0]["ok"], true, "{told}");
+    assert_eq!(
+        told["images"][1],
+        json!({ "source": "b.png", "ok": false, "code": "cloud_http", "error": "moderated" })
+    );
+    let one = upload_images_with(&images[..1], send).ok().unwrap();
+    assert!(one["images"][0].get("ok").is_none(), "{one}");
+}
+
 fn is_web(source: &str) -> bool {
     source.starts_with("https://") || source.starts_with("http://")
 }

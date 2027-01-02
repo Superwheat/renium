@@ -6369,7 +6369,7 @@ pub(crate) fn bridge_text_payload_known(slot: &str) -> Option<(String, Arc<str>)
     })
 }
 
-fn bridge_text_payload_insert(slot: &str, hash: String, text: &str) {
+pub(crate) fn bridge_text_payload_insert(slot: &str, hash: String, text: &str) {
     if text.len() > BRIDGE_TEXT_CACHE_MAX_BYTES {
         return;
     }
@@ -10508,5 +10508,31 @@ fn a_capture_that_read_everything_asks_for_no_last_sync() -> Result<()> {
     let last_sync = || bail!("The last sync is read for nothing");
     let held = parts.unread_from("Workspace", last_sync, Path::new("no.renium"))?;
     assert!(held.is_none());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn a_service_gets_the_marks_of_roblox_only_where_the_capture_lacks_them() -> Result<()> {
+    for (open, marks) in [(vec!["Tags"], 1), (vec![], 0)] {
+        let parts = ExportedSnapshotParts {
+            class_defaults: serde_json::json!({}),
+            unread_root_fields: Vec::new(),
+            open_root_fields: open,
+            instances: vec![crate::snapshot::types::SnapshotInstance {
+                class_name: "Workspace".into(),
+                name: "Workspace".into(),
+                instance_index: Some(1),
+                ..Default::default()
+            }],
+            native_properties_by_instance: None,
+        };
+        let held = HeldService {
+            attributes: Map::from_iter([("RBXMark".into(), true.into()), ("Own".into(), 1.into())]),
+            ..Default::default()
+        };
+        let state = exported_parts_to_service_state("Workspace", parts, Some(held))?;
+        assert_eq!(state.instances[0].attributes.len(), marks);
+    }
     Ok(())
 }

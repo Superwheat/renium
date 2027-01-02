@@ -2541,6 +2541,40 @@ mod review_threshold_tests {
         Ok(())
     }
 
+    /// The plugin cannot write the geometry of a union, and a push can only
+    /// import one anew that stands below another instance of its service.
+    #[test]
+    fn a_union_of_another_shape_is_made_anew_where_it_can_be() -> Result<()> {
+        use crate::tests::support::{settings_document, settings_instance};
+        let text = |value: &str| json!({"_type": "BinaryString", "base64": value});
+        for (class, geometry, parent, is_new) in [
+            ("UnionOperation", "MeshData2", 1, true),
+            ("NegateOperation", "ChildData2", 1, true),
+            ("UnionOperation", "MeshData2", 0, false),
+            ("MeshPart", "AeroMeshData", 1, false),
+        ] {
+            let side = |shape: &str, shown: f64| {
+                let mut row = settings_instance("solid", "Solid", class, Some(parent));
+                row.properties.insert(geometry.into(), text(shape));
+                row.properties.insert("Transparency".into(), json!(shown));
+                settings_document(vec![
+                    settings_instance("root", "Workspace", "Workspace", None),
+                    settings_instance("kit", "Kit", "Folder", Some(0)),
+                    row,
+                ])
+            };
+            let mut plan = ReconcilePushPlan::default();
+            let path = Path::new("instances/Workspace.renium");
+            let sides = [side("AAAA", 0.5), side("BBBB", 0.25)];
+            append_settings_push_plan(path, &sides[0], &sides[1], &mut plan)?;
+            let what = format!("{class} below {parent}");
+            assert_eq!(plan.target_settings_ids, ["Workspace/solid"], "{what}");
+            let recreated = plan.recreated_settings_ids.contains("solid");
+            assert_eq!(recreated, is_new, "{what}");
+        }
+        Ok(())
+    }
+
     /// A folder without files is an instance where the project maps it alone.
     #[test]
     fn an_empty_folder_that_is_mapped_is_sent() -> Result<()> {

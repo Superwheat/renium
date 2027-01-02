@@ -2255,6 +2255,49 @@ mod tests {
         assert_eq!(super::place_open_pending_in_log(&log), None);
     }
 
+    /// Renium Studio takes a new plugin into a window that is open, Roblox's
+    /// only as it opens a place.
+    #[test]
+    fn a_new_plugin_is_not_waited_for_where_the_window_cannot_load_it() {
+        use crate::project::workflows::TEST_STUDIO_WINDOWS;
+        const NAME: &str = "studio::diagnosis::tests::a_new_plugin_is_not_waited_for_where_the_window_cannot_load_it";
+        if !crate::tests::support::runs_for_a_new_user(NAME) {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let data = crate::studio::renium::data().unwrap();
+            let user = data.join("prefix/drive_c/users/user/AppData/Local/Roblox");
+            std::fs::create_dir_all(user).unwrap();
+        }
+        let plugins = crate::app::setup::roblox_plugins_dir().unwrap();
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::write(plugins.join(super::PLUGIN_ASSET_NAME), "new").unwrap();
+        let folder = match super::studio_log_directory() {
+            Some(folder) if !cfg!(target_os = "linux") => folder,
+            _ => crate::tests::support::temp_dir("no-plugin-log"),
+        };
+        std::fs::create_dir_all(&folder).unwrap();
+        let pid = std::process::id();
+        let log = folder.join("0.1_20261224T000100Z_Studio_1_last.log");
+        let text = format!(
+            "t,0.1 Constructing UIThreadNotifier for process '{pid}'\n\
+             t,2.1 [telemetryLog] State: OpenPlaceLoadDataModel\n\
+             t,3.1 [FLog::Output] hello\n\
+             t,3.2 [telemetryLog] State: OpenPlaceSuccess\n"
+        );
+        std::fs::write(&log, text).unwrap();
+        let _held_open = std::fs::File::open(&log).unwrap();
+        TEST_STUDIO_WINDOWS.set(Some(|| {
+            let now = super::UNIX_EPOCH.elapsed().unwrap().as_secs();
+            vec![(std::process::id(), String::new(), Some(now - 60))]
+        }));
+        let found = super::diagnose_pid(&[], pid);
+        TEST_STUDIO_WINDOWS.set(None);
+        assert_eq!(found["withoutPlugin"][0]["pid"], pid, "{found}");
+        assert!(!super::may_still_connect(&found, &[]), "{found}");
+    }
+
     #[test]
     fn a_studio_is_known_by_what_its_own_log_says() {
         use std::io::Write as _;
@@ -2509,6 +2552,25 @@ Existing data has not been overwritten. New data is temporarily saved in 'C:/A.r
         assert!(!ended(&stop(28), before));
     }
 
+    /// In Wine the log of a Studio is the one that its process holds open.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_log_of_a_running_studio_tells_why_its_save_failed() {
+        let log = crate::tests::support::temp_dir("open-log").join("0.1_Studio_A1_last.log");
+        let lines = "2027-01-02T08:00:00.000Z,1.0,a,6,Error Error saving file 'C:\\a.rbxl' - Access is denied\n\
+            2027-01-02T08:00:00.001Z,1.1,a,6,Info displayLocalSaveResult - local save failure\n";
+        std::fs::write(&log, lines).unwrap();
+        let mut studio = std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(std::fs::File::open(&log).unwrap())
+            .spawn()
+            .unwrap();
+        let told = super::failed_save(studio.id(), std::time::UNIX_EPOCH);
+        studio.kill().unwrap();
+        studio.wait().unwrap();
+        assert_eq!(told.as_deref(), Some("Access is denied"));
+    }
+
     #[test]
     fn the_latest_open_attempt_decides_the_failure() {
         let failed = "a,b,c,6 [telemetryLog] State: OpenPlaceLoadDataModel\r\n\
@@ -2518,6 +2580,18 @@ Existing data has not been overwritten. New data is temporarily saved in 'C:/A.r
         assert_eq!(
             open_failure_in_log(failed).as_deref(),
             Some("User is not authorized to access Asset.")
+        );
+        let of_another = format!("{failed}a,b,c,6 [telemetryLog] ErrorMessage: No sound.\n");
+        assert_eq!(
+            open_failure_in_log(&of_another).as_deref(),
+            Some("User is not authorized to access Asset.")
+        );
+        let (untold, _) = failed
+            .split_once("a,b,c,6 [telemetryLog] ErrorType")
+            .unwrap();
+        assert_eq!(
+            open_failure_in_log(untold).as_deref(),
+            Some("Studio could not open the place")
         );
         let recovered = format!("{failed}a,b,c,6 [telemetryLog] State: OpenPlaceSuccess\n");
         assert_eq!(open_failure_in_log(&recovered), None);

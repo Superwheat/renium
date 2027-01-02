@@ -1682,7 +1682,10 @@ mod tests {
         let left = prefix.join(format!("{PROGRAM}.part"));
         fs::copy(packaged("0.8.1"), &left).unwrap();
 
-        place(&packaged("0.8.2"), &prefix).unwrap();
+        let own = packaged("0.8.2");
+        // A copy made at once could have the same date by itself.
+        thread::sleep(Duration::from_millis(20));
+        place(&own, &prefix).unwrap();
         assert_eq!(fs::read(&placed).unwrap(), b"0.8.2");
         assert!(!left.exists());
         let first = fs::metadata(&placed).unwrap();

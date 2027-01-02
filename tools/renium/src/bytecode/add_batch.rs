@@ -4033,6 +4033,65 @@ Line 5: a line starts with the name of an instance"
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// A store may hold the text of a script that has no file.
+    #[test]
+    fn a_script_gets_its_text_into_a_file_and_out_of_its_store() {
+        for files in [
+            ScriptFiles::TakenIn,
+            ScriptFiles::Moved(&[], &HashMap::new()),
+        ] {
+            let root = scratch("renium-ba-own-text-");
+            let add = r#"[{"parent":"ServerStorage","name":"B","class":"ModuleScript"}]"#;
+            let made = run(&root, add).unwrap();
+            let beside = PathBuf::from(made["ops"][0]["sourcePath"].as_str().unwrap());
+            let store = root.join("instances/ServerStorage.renium");
+            let instance = crate::tests::support::settings_instance;
+            let mut script = instance("a", "A", "ModuleScript", Some(0));
+            (script.properties).insert("Source".into(), json!("return 1"));
+            let service = instance("root", "ServerStorage", "ServerStorage", None);
+            crate::tests::support::settings_document(vec![service, script])
+                .write_file(&store)
+                .unwrap();
+            let set = r#"[{"op":"set","path":"ServerStorage.A","source":"return 2"}]"#;
+            let ops = parse_batch_ops(set).unwrap();
+            let stores = MappedStores::default();
+            apply_store_batch(ops, &resolver(&root), files, &stores, false, false)
+                .map(|_| ())
+                .unwrap();
+            let file = beside.with_file_name("A.luau");
+            assert_eq!(fs::read_to_string(&file).unwrap(), "return 2");
+            let held = SettingsBytecode::read_file(&store).unwrap();
+            let source = &held.instances[1].properties["Source"];
+            assert_eq!(source, EXTERNAL_SOURCE_MARKER);
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn a_script_that_is_renamed_and_back_keeps_its_file() {
+        let root = scratch("renium-ba-and-back-");
+        let add =
+            r#"[{"parent":"ServerStorage","name":"A","class":"ModuleScript","source":"return 1"}]"#;
+        let made = run(&root, add).unwrap();
+        let file = PathBuf::from(made["ops"][0]["sourcePath"].as_str().unwrap());
+        let ops = r#"[
+            {"op":"rename","path":"ServerStorage.A","name":"B"},
+            {"op":"rename","path":"ServerStorage.B","name":"A"}
+        ]"#;
+        apply_store_batch(
+            parse_batch_ops(ops).unwrap(),
+            &resolver(&root),
+            ScriptFiles::Moved(&[], &HashMap::new()),
+            &MappedStores::default(),
+            false,
+            false,
+        )
+        .map(|_| ())
+        .unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "return 1");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn failing_op_leaves_the_store_untouched() {
         let root = scratch("renium-ba-batch-fail-");

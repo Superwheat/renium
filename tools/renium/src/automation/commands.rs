@@ -482,21 +482,26 @@ pub(crate) fn studio_status(args: StudioStatusArgs, project: Option<&Path>) -> R
         Err(RecvTimeoutError::Timeout) => Err(client::daemon_busy_error(deadline, "studio-status")),
         Err(RecvTimeoutError::Disconnected) => Err(anyhow!("rbx status stopped without a result")),
     }?;
-    if app::output::compact_text_output() {
-        // Only the listing of every Studio still carries `studios`.
-        if result.get("studios").is_some() {
-            result = crate::studio::automation::connected_clients_output(&result);
-        } else {
-            trim_status_text(&mut result);
-        }
-        summarize_native_operations(&mut result);
-    }
+    shorten_status(&mut result);
     if let Some(map) = result.as_object_mut()
         && let Some(version) = app::update::cached_available_update()
     {
         map.insert("updateAvailable".to_string(), json!(version));
     }
     app::output::print_json_output(&result, false)
+}
+
+fn shorten_status(result: &mut Value) {
+    if !app::output::compact_text_output() {
+        return;
+    }
+    // Only the listing of every Studio still carries `studios`.
+    if result.get("studios").is_some() {
+        *result = crate::studio::automation::connected_clients_output(result);
+    } else {
+        trim_status_text(result);
+    }
+    summarize_native_operations(result);
 }
 
 /// Text mode drops what a status repeats or leaves at zero: the top-level
@@ -1985,6 +1990,23 @@ mod open_check_tests {
     use super::*;
 
     #[test]
+    fn a_place_that_nobody_waits_for_is_only_opened() {
+        crate::daemon::TEST_DAEMON.set(Some(|operation, _| {
+            assert_eq!(operation, op::STUDIO_OPEN, "asked more than to open it");
+            json!({ "ok": true, "pid": std::process::id(), "gameId": 10, "placeId": 20 })
+        }));
+        let args = StudioReopenArgs {
+            file: Some("10:20".into()),
+            check: false,
+            no_wait: true,
+            bridge: BridgeConnectionArgs::local(0.1),
+        };
+        let told = app::output::capture_json_output(|| studio_reopen(args, None));
+        crate::daemon::TEST_DAEMON.set(None);
+        assert_eq!(told.unwrap()["placeId"], 20);
+    }
+
+    #[test]
     fn a_shot_after_the_input_gives_the_size_a_click_takes() {
         use clap::FromArgMatches;
         let answer = |line: &str| {
@@ -2425,6 +2447,125 @@ mod open_check_tests {
                 .to_string();
             assert!(refusal.contains(option) && refusal.contains("nothing was sent"));
         }
+    }
+
+    #[test]
+    fn a_status_in_text_leaves_out_what_nobody_acts_on() {
+        use app::output::CaptureMode::{Json, Text};
+        fn edit() -> Value {
+            json!({
+                "role": "edit", "pid": 7, "placeName": "Shop.rbxl", "gameId": 0, "placeId": 0,
+                "localFile": "/games/Shop.rbxl", "runtimeId": "e", "launchNonce": "n",
+                "channels": 2, "ports": [1], "bridgeVersion": "1", "bridgeBuildUnix": 1,
+            })
+        }
+        fn server() -> Value {
+            json!({
+                "role": "play-server", "pid": 7, "placeName": "Shop.rbxl", "placeId": 5,
+                "runtimeId": "s", "channels": 1,
+            })
+        }
+        let answer = |mode, daemon| {
+            crate::daemon::TEST_DAEMON.set(Some(daemon));
+            let args = StudioStatusArgs {
+                all: false,
+                bridge: BridgeConnectionArgs::default_connection(),
+            };
+            let (outcome, printed, _) = app::output::capture_output(mode, || {
+                let mut result = studio_status_result(&args, None)?;
+                shorten_status(&mut result);
+                app::output::print_json_output(&result, false)
+            });
+            crate::daemon::TEST_DAEMON.set(None);
+            outcome.unwrap();
+            printed.unwrap()
+        };
+
+        let playing: crate::daemon::TestAnswer = |operation, _| {
+            assert_eq!(operation, op::STUDIO_STATUS);
+            json!({
+                "ok": true, "clients": [edit(), server()], "selected": "e", "studios": [1],
+                "studioState": {}, "availableDataModels": ["Edit"], "placeVersion": 0,
+                "teamCreate": false, "persistence": "unsaved", "error": null, "notes": [],
+                "liveSync": { "running": true, "pending": 0 },
+                "diagnosis": { "verdict": "connected", "processes": [7] },
+                "nativeOperations": { "operations": [
+                    { "operation": "save", "verdict": "native" },
+                    { "operation": "open", "verdict": "native" },
+                    { "operation": "close", "verdict": "degraded" },
+                    { "operation": "look" },
+                ] },
+            })
+        };
+        assert_eq!(
+            answer(Text, playing),
+            json!({
+                "ok": true, "persistence": "unsaved", "liveSync": { "running": true },
+                "clients": [
+                    { "role": "edit", "pid": 7, "placeName": "Shop.rbxl" },
+                    { "role": "play-server", "placeId": 5 },
+                ],
+                "diagnosis": { "verdict": "connected" },
+                "native": { "native": 2, "degraded": 1, "unknown": 1 },
+            })
+        );
+        let whole = answer(Json, playing);
+        assert_eq!(whole["clients"][0]["runtimeId"], "e");
+        assert_eq!(whole["clients"][0]["gameId"], 0);
+        for gone in ["channels", "ports", "bridgeVersion", "bridgeBuildUnix"] {
+            assert!(whole["clients"][0][gone].is_null(), "{gone}");
+        }
+        for kept in [
+            "selected",
+            "placeVersion",
+            "teamCreate",
+            "availableDataModels",
+        ] {
+            assert!(!whole[kept].is_null(), "{kept}");
+        }
+        assert_eq!(whole["diagnosis"]["processes"], json!([7]));
+        assert_eq!(whole["liveSync"]["pending"], 0);
+        assert!(whole["nativeOperations"]["operations"].is_array());
+        assert!(whole["studios"].is_null() && whole["native"].is_null());
+
+        // What tells two Studios apart stays, and so does what is pending.
+        let of_two: crate::daemon::TestAnswer = |_, _| {
+            let mut other = edit();
+            other["pid"] = json!(8);
+            json!({
+                "ok": true, "clients": [edit(), other], "selected": "e", "placeVersion": 3,
+                "liveSync": { "running": true, "pending": 2 }, "teamCreate": true,
+            })
+        };
+        let two = answer(Text, of_two);
+        assert_eq!(
+            (&two["selected"], &two["clients"][1]["runtimeId"]),
+            (&json!("e"), &json!("e"))
+        );
+        assert_eq!(
+            (&two["placeVersion"], &two["teamCreate"]),
+            (&json!(3), &json!(true))
+        );
+        assert_eq!(two["liveSync"]["pending"], 2);
+
+        // Where the daemon cannot tell which one is meant, all are listed.
+        let unsure: crate::daemon::TestAnswer = |operation, _| {
+            if operation == op::STUDIO_STATUS {
+                return json!({ "daemonRefuses": "More than one Studio runtime matches this project" });
+            }
+            assert_eq!(operation, op::STUDIOS);
+            json!({ "ok": true, "studios": [1], "clients": [edit(), server()], "orphans": [9] })
+        };
+        assert_eq!(
+            answer(Text, unsure),
+            json!({
+                "clients": [
+                    { "role": "edit", "pid": 7, "placeName": "Shop.rbxl" },
+                    { "role": "play-server", "placeId": 5 },
+                ],
+                "orphans": [9],
+            })
+        );
     }
 
     #[test]

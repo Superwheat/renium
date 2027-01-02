@@ -85,6 +85,22 @@ fn a_daemon_ends_after_its_work_and_begins_none() {
     assert!(stop_serving(Duration::ZERO, works) && ends());
 }
 
+#[test]
+fn what_makes_the_next_sync_fast_goes_after_five_minutes_without_one() {
+    let test = "daemon::memory::what_makes_the_next_sync_fast_goes_after_five_minutes_without_one";
+    if !crate::tests::support::runs_in_its_own_process(test) {
+        return;
+    }
+    use crate::snapshot::export::{bridge_text_payload_insert, bridge_text_payload_known};
+    let held = || bridge_text_payload_known("slot").is_some();
+    bridge_text_payload_insert("slot", "hash".into(), "what Studio sent last");
+    note_work_finished();
+    release_after(Duration::from_secs(5 * 60 - 1));
+    assert!(held());
+    release_after(Duration::from_secs(5 * 60));
+    assert!(!held());
+}
+
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(0);
 static RELEASE_PENDING: AtomicBool = AtomicBool::new(false);
 static PAYLOAD_CACHES_HELD: AtomicBool = AtomicBool::new(false);
@@ -215,6 +231,10 @@ pub(crate) fn release_when_idle() {
     else {
         return;
     };
+    release_after(idle_for);
+}
+
+fn release_after(idle_for: Duration) {
     let idle_before_release = std::env::var("RENIUM_IDLE_RELEASE_MS")
         .ok()
         .and_then(|value| value.parse().ok())

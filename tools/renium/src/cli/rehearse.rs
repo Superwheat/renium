@@ -589,8 +589,16 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
             !runs()
         });
-        discard_directory(&folder);
         assert!(ended, "{below}");
+
+        // One that goes on by itself ends too.
+        let endless = format!(
+            "echo l > {}/{ENDLESS}; while :; do sleep 0.01; done",
+            folder.display()
+        );
+        let words = ["bash", "-c", &endless].map(OsString::from);
+        assert!(program_in(&folder, &words, &Manner::default()).is_err());
+        discard_directory(&folder);
     }
 
     #[test]
@@ -630,6 +638,25 @@ mod tests {
                     "Round.close()",
                 ],
                 "setup Server return (Round.open()\n)|teardown Server return (Round.close()\n)",
+            ),
+            (
+                vec!["wait", "Round.isOn()"],
+                "line Open return (Round.isOn()\n)",
+            ),
+            (
+                vec![
+                    "play",
+                    "-s",
+                    "--client-until",
+                    "Shop.isOpen()",
+                    "--result",
+                    "Round.score()",
+                ],
+                "--client-until Client return (Shop.isOpen()\n)|--result Server return (Round.score()\n)",
+            ),
+            (
+                vec!["test", "--rejoin", "Round.left()"],
+                "--rejoin Server return (Round.left()\n)",
             ),
             (vec!["sc", "a.png"], ""),
         ] {

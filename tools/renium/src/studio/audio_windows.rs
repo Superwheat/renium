@@ -369,6 +369,46 @@ mod tests {
         IAudioClient, IAudioRenderClient, eConsole,
     };
 
+    /// Whether this process runs only `test` and has the name of Studio's
+    /// program, for the output of no other is muted. If not, starts one, and
+    /// the test passed there; without a sound output there is nothing to test.
+    fn runs_as_studio(test: &str) -> bool {
+        const STUDIO: &str = "RobloxStudio.exe";
+        let program = std::env::current_exe().unwrap();
+        if program.ends_with(STUDIO) {
+            return true;
+        }
+        // SAFETY: what COM gives is released before it is closed again.
+        let has_output = unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+            let devices = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL);
+            let has_output = devices.is_ok_and(|devices: IMMDeviceEnumerator| {
+                devices.GetDefaultAudioEndpoint(eRender, eConsole).is_ok()
+            });
+            CoUninitialize();
+            has_output
+        };
+        if !has_output {
+            return false;
+        }
+        let studio = temp_dir("audio-studio").join(STUDIO);
+        if fs::hard_link(&program, &studio).is_err() {
+            fs::copy(&program, &studio).unwrap();
+        }
+        let test = format!("studio::audio::platform::tests::{test}");
+        let ran = crate::system::tools::hidden_command(studio)
+            .args(["--exact", &test, "--nocapture"])
+            .output()
+            .unwrap();
+        let said = [ran.stdout, ran.stderr].concat();
+        let said = String::from_utf8_lossy(&said);
+        assert!(
+            ran.status.success() && said.contains("1 passed"),
+            "{test} under the name of Studio: {said}"
+        );
+        false
+    }
+
     unsafe fn silent_session(id: u128) -> Result<(IAudioClient, ISimpleAudioVolume)> {
         unsafe { silent_session_with_flags(id, AUDCLNT_STREAMFLAGS_NOPERSIST) }
     }
@@ -449,17 +489,6 @@ mod tests {
         Ok(())
     }
 
-    /// One of these tests in a program of its own with Studio's name: only such a
-    /// one is muted.
-    fn as_studio(test: &str) -> Result<std::process::Command> {
-        let studio = temp_dir("audio").join("RobloxStudioBeta.exe");
-        fs::copy(std::env::current_exe()?, &studio)?;
-        let test = format!("studio::audio::platform::tests::{test}");
-        let mut command = crate::system::tools::hidden_command(studio);
-        command.args(["--exact", &test, "--ignored", "--nocapture"]);
-        Ok(command)
-    }
-
     struct AudioProcess {
         child: std::process::Child,
         output: std::io::BufReader<std::process::ChildStdout>,
@@ -469,8 +498,14 @@ mod tests {
         fn start(session: u128, reset: bool) -> Result<(Self, bool)> {
             use std::io::BufRead;
             use std::process::Stdio;
-            let mut command = as_studio("audio_persistent_session_child")?;
+            let mut command = crate::system::tools::hidden_command(std::env::current_exe()?);
             command
+                .args([
+                    "--exact",
+                    "studio::audio::platform::tests::audio_persistent_session_child",
+                    "--ignored",
+                    "--nocapture",
+                ])
                 .env("RENIUM_AUDIO_TEST_SESSION", session.to_string())
                 .env_remove("RENIUM_AUDIO_TEST_RESET")
                 .stdin(Stdio::piped())
@@ -521,8 +556,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a real Windows audio output; creates silent sessions in isolated test processes"]
     fn audio_real_sessions_do_not_inherit_background_mute_after_reopen() -> Result<()> {
+        if !runs_as_studio("audio_real_sessions_do_not_inherit_background_mute_after_reopen") {
+            return Ok(());
+        }
         let dir = temp_dir("audio-process-reopen");
         let session = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -553,8 +590,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a real Windows output; uses isolated silent processes without moving focus"]
     fn audio_real_output_gate_preserves_mixer_and_holds_without_renewal() -> Result<()> {
+        if !runs_as_studio("audio_real_output_gate_preserves_mixer_and_holds_without_renewal") {
+            return Ok(());
+        }
         let dir = temp_dir("audio-output-gate");
         let id = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -598,8 +637,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a real Windows audio output; creates only silent sessions in the test process"]
     fn audio_real_sessions_restore_after_worker_restart() -> Result<()> {
+        if !runs_as_studio("audio_real_sessions_restore_after_worker_restart") {
+            return Ok(());
+        }
         let dir = temp_dir("audio-worker-restart");
         let mut backend = Backend::new(std::process::id(), &dir)?;
         unsafe {
@@ -643,11 +684,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a real Windows audio output; creates only silent sessions in the test process"]
     fn audio_real_sessions_restore_focus_and_late_sessions() -> Result<()> {
-        if !std::env::current_exe()?.ends_with("RobloxStudioBeta.exe") {
-            let mut own = as_studio("audio_real_sessions_restore_focus_and_late_sessions")?;
-            anyhow::ensure!(own.status()?.success(), "it failed there");
+        if !runs_as_studio("audio_real_sessions_restore_focus_and_late_sessions") {
             return Ok(());
         }
         let dir = temp_dir("audio-sessions");

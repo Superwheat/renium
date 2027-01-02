@@ -730,7 +730,7 @@ mod tests {
             };
             versions.begin(shared).unwrap();
             for turn in 0..20 {
-                line.go_on(hash_of(Some(&text(turn))), true);
+                line.go_on(hash_of(Some(&text(turn))), turn != 10);
                 versions
                     .note("a.luau", line.clone(), Some(&text(turn)))
                     .unwrap();
@@ -740,8 +740,11 @@ mod tests {
             assert_eq!(versions.line("a.luau"), Some(&line));
             let tip = line.tip().unwrap();
             assert_eq!(versions.content("a.luau", tip), Some(Some(text(19))));
-            let older = line.steps[17].id;
-            assert_eq!(versions.content("a.luau", older), Some(Some(text(17))));
+            // The older the fewer, and the last that somebody else made.
+            for (turn, stays) in [(17, true), (14, false), (10, true), (9, false)] {
+                let older = versions.content("a.luau", line.steps[turn].id);
+                assert_eq!(older, stays.then(|| Some(text(turn))), "{turn}");
+            }
             line.go_on(GONE, true);
             versions.note("a.luau", line.clone(), None).unwrap();
         }
@@ -758,6 +761,64 @@ mod tests {
         assert_eq!(versions.line("a.luau").map(Lineage::len), Some(20));
         drop(versions);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_log_has_each_content_once() {
+        let root = crate::tests::support::temp_dir("versions-once");
+        let mut versions = Versions::open(&root).unwrap();
+        let ignored = std::fs::read_to_string(root.join(".renium/.gitignore")).unwrap();
+        assert!(!ignored.is_empty(), "Git leaves the log alone");
+        let [one, two] = ["a", "b"].map(|letter| Content::Text(letter.repeat(1_000)));
+        let mut line = Lineage::default();
+        let mut sizes = Vec::new();
+        for content in [&one, &two, &one] {
+            line.go_on(hash_of(Some(content)), true);
+            (versions.note("a.luau", line.clone(), Some(content))).unwrap();
+            sizes.push(versions.end);
+        }
+        assert!(sizes[1] - sizes[0] > 1_000);
+        assert!(sizes[2] - sizes[1] < 500, "{sizes:?}");
+        let theirs = Content::Text("c".repeat(1_000));
+        let id = VersionId::first(hash_of(Some(&theirs)));
+        versions.keep_other("a.luau", id, &theirs).unwrap();
+        let end = versions.end;
+        versions.keep_other("a.luau", id, &theirs).unwrap();
+        assert_eq!(versions.end, end);
+        assert_eq!(versions.content("a.luau", id), Some(Some(theirs)));
+    }
+
+    #[test]
+    fn a_merge_starts_from_an_older_version_where_the_last_common_one_is_lost() {
+        let root = crate::tests::support::temp_dir("versions-older");
+        let mut versions = Versions::open(&root).unwrap();
+        let first = Content::Text("first\n".into());
+        let mut line = Lineage::default();
+        line.go_on(hash_of(Some(&first)), true);
+        (versions.note("a.luau", line.clone(), Some(&first))).unwrap();
+        line.go_on(7, true);
+        let (mut ours, mut theirs) = (line.clone(), line);
+        ours.go_on(8, true);
+        theirs.go_on(9, true);
+        let merge = |_: Option<&Option<Content>>, ours: Option<&Content>, _: Option<&Content>| {
+            ours.cloned()
+        };
+        let (origin, base) = versions.origin("a.luau", [&ours, &theirs], &merge);
+        assert_eq!(origin, Some(Some(first)));
+        assert!(matches!(base, Base::Older));
+    }
+
+    #[test]
+    fn what_goes_to_others_does_not_say_what_was_made_here_and_has_an_end() {
+        let (mut mine, mut theirs) = (Lineage::default(), Lineage::default());
+        for hash in 1..=MOST_STEPS as u64 {
+            mine.go_on(hash, true);
+            theirs.go_on(hash + 10_000, false);
+        }
+        assert!(!mine.text().contains('!'));
+        let joined = mine.joined(&theirs);
+        assert_eq!(joined.len(), MOST_STEPS);
+        assert_eq!(joined.tip(), theirs.tip());
     }
 
     #[test]

@@ -1580,6 +1580,66 @@ mod native_property_tests {
     /// The keys of a curve, the emotes of a description and the values of a
     /// style rule go to an instance that Studio has already.
     #[test]
+    fn a_script_whose_text_is_in_the_store_is_sent_with_it() {
+        let instance = |name: &str, class: &str, parent| {
+            SettingsBytecodeInstance::new(name.into(), name.into(), class.into(), parent)
+        };
+        let script = |name: &str, source: &str| {
+            let mut script = instance(name, "ModuleScript", Some(0));
+            script.properties.insert("Source".into(), json!(source));
+            script
+        };
+        let document = SettingsBytecode {
+            version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
+            instances: vec![
+                instance("ServerStorage", "ServerStorage", None),
+                script("Kit", "return 1"),
+                script("InAFile", EXTERNAL_SOURCE_MARKER),
+                script("Sent", "return 2"),
+            ],
+        };
+        let all = EditorPropertyFilter::default();
+        let named = EditorPropertyFilter {
+            settings_ids: HashSet::from(["Kit", "InAFile", "Sent"].map(String::from)),
+            ..Default::default()
+        };
+        for filter in [all, named] {
+            let mut changes = EditorChangeSet::default();
+            changes.source_changes.push(EditorSourceChange {
+                service: "ServerStorage".into(),
+                settings_id: Some("Sent".into()),
+                path_segments: vec!["ServerStorage".into(), "Sent".into()],
+                path_ordinals: vec![1, 1],
+                class_name: "ModuleScript".into(),
+                source: Some("return 3".into()),
+                deleted: false,
+            });
+            append_editor_target_changes(
+                &mut changes,
+                &document,
+                "ServerStorage",
+                &filter,
+                EditorTargetChangeOptions {
+                    upsert_instances: true,
+                    properties: true,
+                    property_scope: EditorPropertyScope::All,
+                    database: rbx_reflection_database::get().unwrap(),
+                    outside_references: None,
+                    created: None,
+                    untold: &[],
+                },
+            );
+            let sent = (changes.source_changes.iter())
+                .map(|sent| (sent.path_segments[1].as_str(), sent.source.as_deref()))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                sent,
+                [("Sent", Some("return 3")), ("Kit", Some("return 1"))]
+            );
+        }
+    }
+
+    #[test]
     fn a_row_has_the_values_that_only_functions_set() {
         let held = [
             (

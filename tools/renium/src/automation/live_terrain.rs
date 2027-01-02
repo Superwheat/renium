@@ -204,4 +204,60 @@ mod tests {
         restarted.update(Ok(replaced), now, |_| Ok(()));
         assert!(restarted.attached);
     }
+
+    #[test]
+    fn an_attachment_waits_longer_after_each_failure_and_not_for_a_new_relay() {
+        let start = Instant::now();
+        let after = |millis| start + Duration::from_millis(millis);
+        let [edit, other] = ["edit", "other"].map(|id| vec![format!("ReniumTerrainChanges_{id}")]);
+        let fails = |observer: &mut Observer, relay: &[String], at| {
+            let mut tried = false;
+            observer.update(Ok(relay.to_vec()), at, |_| {
+                tried = true;
+                anyhow::bail!("model transitioning")
+            });
+            tried
+        };
+        let mut observer = Observer::default();
+        assert!(fails(&mut observer, &edit, start));
+        assert!(!fails(&mut observer, &edit, after(249)));
+        assert!(fails(&mut observer, &edit, after(250)));
+        assert_eq!(observer.retry_at, Some(after(750)));
+
+        // Another relay is tried at once, and its failures count anew.
+        assert!(fails(&mut observer, &other, after(300)));
+        assert_eq!(observer.retry_at, Some(after(550)));
+        let lost = || Err(anyhow::anyhow!("tracking stopped"));
+        observer.update(lost(), after(400), |_| unreachable!());
+        assert_eq!(observer.retry_at, Some(after(550)));
+        observer.update(lost(), after(550), |_| unreachable!());
+        assert_eq!(observer.retry_at, Some(after(1050)));
+        assert!(
+            fails(&mut observer, &other, after(600)),
+            "the same one is back"
+        );
+
+        // One that is attached leaves nothing of the failures before.
+        observer.update(Ok(edit.clone()), after(700), |_| Ok(()));
+        assert!(observer.attached && observer.error.is_none());
+        assert_eq!(observer.wait_seconds(), 25.0);
+        assert!(
+            fails(&mut observer, &other, after(800)),
+            "another took over"
+        );
+        observer.update(Ok(other.clone()), after(1050), |_| Ok(()));
+        observer.update(lost(), after(1100), |_| unreachable!());
+        assert!(!observer.attached);
+        assert_eq!(observer.retry_at, Some(after(1350)));
+
+        // Play pauses it. Edit mode gets it back at once, with what it missed.
+        assert!(fails(&mut observer, &other, after(1101)));
+        observer.pause();
+        assert!(observer.catch_up && observer.retry_at.is_none());
+        assert_eq!(observer.error.as_deref(), Some("waiting for Edit mode"));
+        assert!(fails(&mut observer, &other, after(1102)));
+        assert_eq!(observer.retry_at, Some(after(1352)));
+        observer.update(Ok(other), after(1352), |_| Ok(()));
+        assert_eq!(observer.wait_seconds(), 25.0);
+    }
 }

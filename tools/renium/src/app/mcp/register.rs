@@ -473,6 +473,16 @@ mod tests {
             Some(4500)
         );
         assert!(toml_add(&added, COMMAND).unwrap().is_none());
+        // The last line of a file may have no end, and its lines those of Windows.
+        for (before, end) in [("a = 1", "\n"), ("a = 1\r\nb = 2", "\r\n")] {
+            let added = toml_add(before, COMMAND).unwrap().unwrap();
+            let begins = format!("{before}{end}{end}[mcp_servers.{NAME}]{end}");
+            let ends = format!("tool_timeout_sec = 4500{end}");
+            assert!(
+                added.starts_with(&begins) && added.ends_with(&ends),
+                "{added:?}"
+            );
+        }
         let shorter = added.replace("4500", "900");
         assert_eq!(toml_add(&shorter, COMMAND).unwrap().unwrap(), added);
         assert_eq!(toml_remove(&added).unwrap().unwrap(), original);

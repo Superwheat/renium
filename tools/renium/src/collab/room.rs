@@ -680,6 +680,76 @@ pub(crate) fn document_is_empty(awareness: &Arc<Mutex<Awareness>>) -> bool {
 mod tests {
     use super::*;
 
+    fn empty_room() -> Arc<Room> {
+        let awareness = Awareness::new(document::new_doc());
+        Room::new(Arc::new(Mutex::new(awareness))).unwrap()
+    }
+
+    #[test]
+    fn a_relay_from_before_0_8_0_is_known_and_gets_a_goodbye() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (room, status) = (empty_room(), Arc::new(UpstreamStatus::default()));
+        let url = format!("ws://{address}/rooms/a?token=b");
+        connect_upstream(Arc::clone(&room), url, Arc::clone(&status)).unwrap();
+        let mut relay = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+        assert!(matches!(relay.read(), Ok(WsMessage::Binary(_))));
+        assert!(status.old_relay.load(Ordering::Acquire));
+        let stopping = thread::spawn(move || room.stop());
+        let is_told = loop {
+            match relay.read() {
+                Ok(WsMessage::Close(_)) => break true,
+                Ok(_) => {}
+                Err(_) => break false,
+            }
+        };
+        let _ = relay.read();
+        stopping.join().unwrap();
+        assert!(is_told);
+    }
+
+    /// Takes all that is sent, brings nothing and breaks at the third look.
+    struct Slow(usize);
+
+    impl Read for Slow {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            self.0 += 1;
+            Err(match self.0 {
+                ..3 => ErrorKind::WouldBlock.into(),
+                _ => ErrorKind::ConnectionReset.into(),
+            })
+        }
+    }
+
+    impl Write for Slow {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn what_was_sent_gets_time_to_go_out_before_a_connection_is_silent() {
+        let role = tungstenite::protocol::Role::Client;
+        for (sent, is_silent) in [(10, true), (1 << 20, false)] {
+            let room = empty_room();
+            (room.awareness.lock_recover())
+                .set_local_state("a".repeat(sent))
+                .unwrap();
+            let mut socket = WebSocket::from_raw_socket(Slow(0), role, Some(socket_config()));
+            let mut silence = Silence::new(Arc::default());
+            silence.since -= SILENCE_LIMIT + Duration::from_secs(1);
+            let (_sender, outgoing) = mpsc::channel();
+            let origin = Origin::from("peer");
+            let ended = room.pump(&mut socket, &origin, &outgoing, silence, Link::Local);
+            let error = ended.unwrap_err().to_string();
+            assert_eq!(error.contains("went silent"), is_silent, "{error}");
+        }
+    }
+
     #[test]
     fn what_a_connection_brings_ends_its_silence() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

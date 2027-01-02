@@ -730,6 +730,22 @@ mod tests {
     }
 
     #[test]
+    fn what_the_project_lost_or_cannot_share_stays_so() {
+        let project = Project::new("lost");
+        project.save("docs/log.txt", "short\n");
+        project.save("docs/old.txt", "old\n");
+        let copy = project.copy("lamps");
+        fs::remove_file(project.0.join("docs/old.txt")).unwrap();
+        let long = "long\n".repeat(1 << 18);
+        project.save("docs/log.txt", &long);
+        assert_eq!(copy.update().unwrap().0.taken, ["docs/old.txt"]);
+        assert!(text(&copy, "docs/old.txt").is_none());
+        assert_eq!(text(&copy, "docs/log.txt").unwrap(), "short\n");
+        assert!(copy.keep().unwrap().1.is_empty());
+        assert_eq!(project.text("docs/log.txt").unwrap(), long);
+    }
+
+    #[test]
     fn what_both_changed_waits_for_a_choice() {
         let project = Project::new("conflict");
         let copy = project.copy("lamps");

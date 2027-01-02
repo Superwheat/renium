@@ -796,6 +796,26 @@ mod tests {
         assert_eq!(ranges(&[0, 1, 2, 16, 18, 19]), "0-2,16,18-19");
     }
 
+    #[test]
+    fn numbers_from_held_processors_say_which_they_were() {
+        if !crate::tests::support::runs_in_its_own_process(
+            "system::cores::tests::numbers_from_held_processors_say_which_they_were",
+        ) {
+            return;
+        }
+        let held = |processors: &[usize]| Held {
+            pid: 0,
+            processors: processors.to_vec(),
+        };
+        let on = Vec::from_iter(0..8);
+        assert_eq!(held(&on).processors(), Some(on.clone()));
+        assert_eq!(held(&[]).processors(), None);
+        assert!(GROUPS.set(vec![group(96, 0, 8), group(32, 8, 8)]).is_ok());
+        let said = held(&on).said().unwrap();
+        assert!(said.starts_with("Studio was held on 0-7 of 16 "), "{said}");
+        assert_eq!(held(&[]).said(), None, "nothing was held");
+    }
+
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn work_keeps_off_the_processors_that_are_measured_on() {

@@ -431,10 +431,17 @@ mod reservation_tests {
         assert_eq!(told(), (None, None), "nobody is told of what they have");
         assert_eq!(latest_version().unwrap(), running);
         assert_eq!(web.lines().len(), 1, "one look for five minutes");
+        let looks = lifecycle_state_dir()
+            .unwrap()
+            .join("update-refresh.pending");
+        crate::app::update::check_agent_update();
+        assert!(!looks.exists(), "what is known is not looked up again");
 
         *github.lock().unwrap() = ("99.0.0", manifest("99.0.0"));
         age();
         assert_eq!(cached_latest_version(), (Some(running.into()), false));
+        crate::app::update::check_agent_update();
+        assert!(looks.exists(), "an old answer is looked up again");
         assert_eq!(latest_version().unwrap(), "99.0.0");
         assert_eq!(web.asked().len(), 2, "a newer one comes with its manifest");
         let (newer, notice) = told();
@@ -456,6 +463,14 @@ mod reservation_tests {
         // Neither another release's manifest nor one that somebody changed.
         let mut changed = manifest("99.0.1");
         changed["payload"]["version"] = json!("99.0.2");
+        // That holds for one in a file as well.
+        let file = crate::tests::support::temp_dir("manifest").join("update.json");
+        let named = file.display().to_string();
+        std::fs::write(&file, manifest("99.0.1").to_string()).unwrap();
+        assert!(super::manifest(&named).is_ok());
+        std::fs::write(&file, changed.to_string()).unwrap();
+        let refused = super::manifest(&named).err().unwrap().to_string();
+        assert!(refused.contains("signature"), "{refused}");
         for (wrong, said) in [
             (manifest("99.0.0"), "names version 99.0.0"),
             (changed, "signature verification failed"),

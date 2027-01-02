@@ -859,6 +859,21 @@ fn convert_service(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_time_of_day_of_a_file_gives_the_clock_only_where_it_has_none() {
+        let read = |mut properties: serde_json::Map<String, serde_json::Value>| {
+            super::normalize_lighting_clock(&mut [], &mut properties);
+            properties
+        };
+        let properties = |value: serde_json::Value| value.as_object().unwrap().clone();
+        let added = read(properties(serde_json::json!({ "TimeOfDay": "6:30:00" })));
+        assert_eq!(added["ClockTime"], 6.5);
+        assert_eq!(added["TimeOfDay"], "06:30:00");
+        let both = serde_json::json!({ "TimeOfDay": "06:30:00", "ClockTime": 14.25 });
+        assert_eq!(read(properties(both))["ClockTime"], 14.25);
+        assert!(read(properties(serde_json::json!({}))).is_empty());
+    }
+
     use std::fs::File;
     use std::path::PathBuf;
 
@@ -1238,6 +1253,11 @@ mod tests {
             first["leftOut"],
             json!({ "Chat": "1 inside, 1 of them scripts" })
         );
+        let others = std::fs::read(root.join(crate::rbx::model::OTHER_SERVICES_FILE)).unwrap();
+        let others = rbx_binary::from_reader(others.as_slice()).unwrap();
+        let roots = others.root().children().iter();
+        let roots = roots.map(|root| others.get_by_ref(*root).unwrap().class.as_str());
+        assert_eq!(roots.collect::<Vec<_>>(), ["Chat"]);
         let storage_store =
             SettingsBytecode::read_file(&root.join("instances").join("ReplicatedStorage.renium"))
                 .expect("storage store");

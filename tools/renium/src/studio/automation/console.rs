@@ -1058,6 +1058,33 @@ mod tests {
     }
 
     #[test]
+    fn the_console_of_a_start_counts_what_repeats_and_numbers_nothing() {
+        let entry = |message: &str, seq: u64| {
+            json!({
+                "type": "MessageError", "message": message, "where": "Main:3", "seq": seq,
+                "unix": 7, "time": seq,
+            })
+        };
+        let mut elsewhere = entry("no", 4);
+        elsewhere["where"] = json!("Main:9");
+        let mut entries = vec![entry("no", 1), entry("no", 2), entry("no", 3), elsewhere];
+        entries.extend([entry("yes", 5), entry("no", 6)]);
+        fold_play_console(&mut entries);
+        let told = |message: &str, line: &str, time: u64| json!({ "type": "MessageError", "message": message, "where": line, "time": time });
+        let mut thrice = told("no", "Main:3", 1);
+        thrice["repeat"] = json!(3);
+        assert_eq!(
+            entries,
+            [
+                thrice,
+                told("no", "Main:9", 4),
+                told("yes", "Main:3", 5),
+                told("no", "Main:3", 6),
+            ]
+        );
+    }
+
+    #[test]
     fn a_limit_keeps_the_errors_of_scripts_before_others() {
         let entry = |kind: &str, message: &str| json!({ "type": kind, "message": message });
         let mut own = entry("MessageError", "attempt to index nil");
@@ -1091,6 +1118,7 @@ mod tests {
         assert_eq!(read(&["--level", "error"], Some(STALLS)).0.len(), 4);
         let (shown, told) = read(&["--level", "output", "-F", "--grep", "A.B"], None);
         assert_eq!((shown, &told["folded"]), (vec!["a.b".into()], &json!(1)));
+        assert_eq!(told["count"], 1);
         assert_eq!(read(&["--grep", "^a.b$"], None).0, ["a.b", "aXb"]);
         let (shown, told) = read(&["-n", "1"], None);
         assert_eq!(shown, ["aXb"]);
@@ -1215,6 +1243,14 @@ mod tests {
         assert_eq!(
             play_console_lines(&moved, 3).text,
             ["[error] Failed to fetch Workspace.A.Mesh. (0) (+1 similar: Workspace.B.Mesh)"]
+        );
+        assert_eq!(digit_pattern("Asset 1234567 of 12"), "Asset 0 of 12");
+        assert_eq!(digit_pattern("Asset 1234567"), "Asset 0");
+        let waves = [12, 13]
+            .map(|wave| json!({ "type": "MessageOutput", "message": format!("Wave {wave}") }));
+        assert_eq!(
+            play_console_lines(&waves, 3).text,
+            ["[print] Wave 12", "[print] Wave 13"]
         );
         let unpublished = [json!({ "type": "MessageError", "message": NO_STORES })];
         let line = play_console_lines(&unpublished, 3).text.concat();

@@ -744,6 +744,21 @@ mod tests {
     }
 
     #[test]
+    fn a_look_at_another_window_forgets_nothing_of_a_play() {
+        let _turn = TURN.lock_recover();
+        let (first, second) = ("news-first", "news-second");
+        let broken = || json!([error(1, "Main:3: broken", 1)]);
+        server(first, broken());
+        assert_eq!(hears(first, "a").len(), 1);
+        server(second, json!([error(1, "Shop:8: broken", 1)]));
+        let own = |id: &str| id.starts_with(second);
+        let told = untold(second, true, None, &Ok(Value::Null), "a", own);
+        assert_eq!(told.len(), 1, "{told:?}");
+        server(first, broken());
+        assert!(hears(first, "a").is_empty(), "It was told before");
+    }
+
+    #[test]
     fn what_comes_every_frame_is_told_again_at_ten_times() {
         let _turn = TURN.lock_recover();
         let window = "news-often";

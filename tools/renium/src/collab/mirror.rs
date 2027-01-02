@@ -1659,6 +1659,8 @@ mod tests {
         ] {
             assert_eq!(path_for(root, key), None, "{key}");
         }
+        // Only Windows has no such names.
+        assert_eq!(path_for(root, "src/What?.luau").is_none(), cfg!(windows));
     }
 
     use yrs::updates::decoder::Decode;
@@ -2046,6 +2048,12 @@ mod tests {
 
     #[test]
     fn a_folder_that_comes_to_a_room_does_not_wait_for_the_disk_file_by_file() {
+        use crate::system::files::{FORCED, FORCED_BY_ALL};
+
+        let name = "collab::mirror::tests::a_folder_that_comes_to_a_room_does_not_wait_for_the_disk_file_by_file";
+        if !crate::tests::support::runs_in_its_own_process(name) {
+            return;
+        }
         let forced = |text: &str| {
             let mut host = Side::new("collab-wait-host", 1);
             let mut guest = Side::new("collab-wait-guest", 2);
@@ -2054,12 +2062,183 @@ mod tests {
             host.open("host").seed_from_disk("").unwrap();
             send(&host, &guest);
             guest.open("guest");
-            let before = crate::system::files::FORCED.get();
+            let forced = || (FORCED.get(), FORCED_BY_ALL.load(Ordering::Acquire));
+            let before = forced();
             guest.take_room(false);
             assert_eq!(guest.read(), FIVE);
-            crate::system::files::FORCED.get() - before
+            let after = forced();
+            (after.0 - before.0, after.1 - before.1)
         };
-        assert_eq!(forced("mine\n"), forced(FIVE));
+        // Other threads do it once the files are there.
+        assert_eq!([forced("mine\n"), forced(FIVE)], [(0, 2); 2]);
+    }
+
+    #[test]
+    fn what_changed_while_nothing_ran_is_given_to_the_disk_at_once() {
+        let (mut host, mut guest) = joined_pair_with_two_files();
+        save_both(&host, "new\n");
+        host.mirror().rescan().unwrap();
+        let before = crate::system::files::FORCED.get();
+        guest.restart(3, &host, "guest");
+        assert_eq!(guest.read(), "new\n");
+        assert_eq!(crate::system::files::FORCED.get(), before);
+    }
+
+    #[test]
+    fn an_edit_that_comes_to_a_folder_of_the_room_is_held_by_the_disk() {
+        let (mut host, mut guest) = joined_pair();
+        host.save("new\n");
+        host.flush_save();
+        send(&host, &guest);
+        let before = crate::system::files::FORCED.get();
+        guest.mirror().flush_remote().unwrap();
+        assert_eq!(guest.read(), "new\n");
+        assert_eq!(crate::system::files::FORCED.get(), before + 1);
+    }
+
+    #[test]
+    fn a_file_that_is_as_in_the_room_is_not_written_again() {
+        let mut host = Side::new("collab-same-host", 1);
+        let mut guest = Side::new("collab-same-guest", 2);
+        let earlier = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let path = guest.root.join(FILE);
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(earlier).unwrap();
+        drop(file);
+        host.open("host").seed_from_disk("").unwrap();
+        send(&host, &guest);
+        guest.open("guest");
+        guest.take_room(false);
+        let saved = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(saved, earlier);
+    }
+
+    /// Somebody with a project of `count` scripts, and where these lie.
+    fn with_scripts(tag: &str, count: usize) -> (Side, Vec<PathBuf>) {
+        let mut side = Side::new(tag, 1);
+        std::fs::write(side.root.join("renium.project.jsonc"), PROJECT).unwrap();
+        let folder = side.root.join("src/ServerScriptService");
+        std::fs::create_dir_all(&folder).unwrap();
+        let scripts = (0..count).map(|at| folder.join(format!("S{at}.server.luau")));
+        let scripts = scripts.collect::<Vec<_>>();
+        for script in &scripts {
+            std::fs::write(script, "return 1\n").unwrap();
+        }
+        side.open("host").seed_from_disk("").unwrap();
+        assert!(side.mirror().ledger.len() > count);
+        (side, scripts)
+    }
+
+    #[test]
+    fn most_of_a_project_goes_only_when_it_stays_gone() {
+        let (mut side, scripts) = with_scripts("collab-loss", 25);
+        for script in &scripts {
+            std::fs::remove_file(script).unwrap();
+        }
+        let gone = scripts.iter().cloned().collect();
+        assert!(!side.mirror().flush_local(gone).unwrap());
+        assert!(side.mirror().ledger.len() > 25);
+
+        // Nobody says anything about them after that.
+        let (mut side, scripts) = with_scripts("collab-loss-live", 25);
+        let mut mirror = side.mirror.take().unwrap();
+        let stats = Arc::clone(&mirror.stats);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let task = std::thread::spawn(move || {
+            mirror.run(&stopped).unwrap();
+            mirror
+        });
+        for script in &scripts {
+            std::fs::remove_file(script).unwrap();
+        }
+        let started = Instant::now();
+        while stats.local_changes.load(Ordering::Acquire) < 25
+            && started.elapsed() < Duration::from_secs(30)
+        {
+            std::thread::sleep(POLL);
+        }
+        let deleted = stats.local_changes.load(Ordering::Acquire);
+        stop.store(true, Ordering::Release);
+        side.mirror = Some(task.join().unwrap());
+        assert_eq!(deleted, 25);
+    }
+
+    #[test]
+    fn a_folder_gone_when_the_session_ends_deletes_nothing() {
+        let (mut side, _) = with_scripts("collab-gone", 2);
+        let before = side.mirror().ledger.len();
+        std::fs::remove_file(side.root.join("renium.project.jsonc")).unwrap();
+        std::fs::remove_dir_all(side.root.join("src")).unwrap();
+        side.mirror().run(&AtomicBool::new(true)).unwrap();
+        assert_eq!(side.mirror().ledger.len(), before);
+    }
+
+    #[test]
+    fn a_new_folder_and_a_new_link_bring_their_files() {
+        let (mut side, _) = with_scripts("collab-new", 1);
+        let folder = side.root.join("src/ServerScriptService/Kit");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("New.luau"), "return 1\n").unwrap();
+        let has = |side: &mut Side, key: &str| side.mirror().ledger.contains_key(key);
+        side.mirror().flush_local(BTreeSet::from([folder])).unwrap();
+        assert!(has(&mut side, "src/ServerScriptService/Kit/New.luau"));
+
+        std::fs::create_dir(side.root.join("links")).unwrap();
+        std::fs::write(side.root.join("links/Logger.luau"), "return 1\n").unwrap();
+        let manifest = serde_json::json!({"version": 1, "broken": [], "links": [{
+            "id": "logger", "readOnly": true,
+            "source": {"type": "local", "path": "links/Logger.luau"},
+            "targets": [{"service": "ReplicatedStorage", "path": ["ReplicatedStorage", "Logger"]}]
+        }]});
+        let path = side.root.join("renium-link.json");
+        std::fs::write(&path, manifest.to_string()).unwrap();
+        side.mirror().flush_local(BTreeSet::from([path])).unwrap();
+        assert!(has(&mut side, "links/Logger.luau"));
+    }
+
+    #[test]
+    fn a_file_nobody_saved_is_not_read_and_one_that_failed_not_at_once() {
+        let (mut host, _guest) = joined_pair_with_two_files();
+        save_both(&host, "new\n");
+        host.flush_save();
+        let agreed = [FILE, OTHER].map(|file| host.mirror().agreed(file));
+        let hashes = ["new\n", FIVE].map(|text| fnv1a(text.as_bytes()));
+        assert_eq!(agreed, hashes);
+        let mirror = host.mirror();
+        mirror.failed.insert(OTHER.into(), BTreeSet::new());
+        mirror.try_again = Instant::now() + Duration::from_secs(3600);
+        mirror.flush_remote().unwrap();
+        assert!(mirror.failed.contains_key(OTHER));
+        mirror.try_again = Instant::now();
+        mirror.flush_remote().unwrap();
+        assert!(mirror.failed.is_empty());
+    }
+
+    #[test]
+    fn a_save_that_met_another_version_keeps_what_gave_way() {
+        let (mut host, mut guest) = joined_pair();
+        host.save("line 1 host\nline 2\nline 3\nline 4\nline 5\n");
+        host.flush_save();
+        let theirs = Content::Text(host.read());
+        guest.save("line 1\nline 2\nline 3\nline 4\nline 5 guest\n");
+        send(&host, &guest);
+        guest.flush_save();
+        assert!(guest.read().contains("host") && guest.read().contains("guest"));
+        let id = VersionId::first(hash_of(Some(&theirs)));
+        let kept = guest.mirror().versions.content(FILE, id);
+        assert_eq!(kept, Some(Some(theirs)), "others may go on from it");
+
+        meet(&mut host, &mut guest);
+        for (side, bytes) in [(&mut host, [0xff, 1]), (&mut guest, [0xff, 2])] {
+            side.has_read();
+            std::fs::write(side.root.join(FILE), bytes).unwrap();
+        }
+        host.flush_save();
+        send(&host, &guest);
+        guest.flush_save();
+        let told = guest.mirror().stats.overruled.lock_recover().len();
+        assert_eq!(told, 1);
     }
 
     #[test]
@@ -2152,6 +2331,26 @@ mod tests {
     }
 
     #[test]
+    fn a_new_file_of_the_project_travels_and_what_lies_beside_it_stays() {
+        let host = Side::new("collab-beside-host", 1);
+        std::fs::write(host.root.join("renium.project.jsonc"), PROJECT).unwrap();
+        std::fs::create_dir_all(host.root.join("src/Workspace")).unwrap();
+        let (mut host, mut guest) = join(host, Side::new("collab-beside-guest", 2));
+        let script = "src/Workspace/Door.server.luau";
+        for (file, travels) in [(script, true), (".env", false), ("own/notes.txt", false)] {
+            let path = host.root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "print(1)\n").unwrap();
+            host.mirror().flush_local(BTreeSet::from([path])).unwrap();
+            assert_eq!(host.mirror().ledger.contains_key(file), travels, "{file}");
+        }
+        meet(&mut host, &mut guest);
+        let there = std::fs::read_to_string(guest.root.join(script)).unwrap();
+        assert_eq!(there, "print(1)\n");
+        assert!(!guest.root.join(".env").exists() && !guest.root.join("own").exists());
+    }
+
+    #[test]
     fn of_two_values_for_one_property_the_room_has_one_and_says_so() {
         use crate::settings::bytecode::SettingsBytecode;
         use crate::tests::support::{settings_document, settings_instance};
@@ -2229,6 +2428,62 @@ mod tests {
         assert!(!merged.is_empty());
         assert_eq!(host.read(), guest.read());
         assert!(host.read().contains("line 2 guest\n") && host.read().contains("line 5 host\n"));
+    }
+
+    /// Somebody's change can arrive between looking at a file and merging it.
+    #[test]
+    fn a_save_that_meets_a_change_at_that_moment_is_looked_at_again() {
+        let (mut host, mut guest) = joined_pair();
+        host.save("line 1 host\nline 2\nline 3\nline 4\nline 5\n");
+        host.flush_save();
+        guest.save("line 1\nline 2\nline 3\nline 4\nline 5 guest\n");
+        send(&host, &guest);
+        let saved = Some(Content::Text(guest.read()));
+        let nobody = BTreeSet::new();
+        let mirror = guest.mirror();
+        let meets = |result: Result<bool>| result.is_err_and(|error| error.is::<SavedMeanwhile>());
+        assert!(meets(mirror.take_local(
+            FILE,
+            saved,
+            &Writers::Known(&nobody)
+        )));
+        assert!(meets(mirror.take_remote(FILE, &Writers::Known(&nobody))));
+        guest.flush_save();
+        let merged = "line 1 host\nline 2\nline 3\nline 4\nline 5 guest\n";
+        assert_eq!(guest.read(), merged);
+        let kept = |text: &str| {
+            let guard = guest.awareness.lock_recover();
+            let contents = document::contents_map(guard.doc());
+            let txn = guard.doc().transact();
+            let content = Content::Text(text.into());
+            document::kept_content(&txn, &contents, FILE, hash_of(Some(&content))).is_some()
+        };
+        assert!(kept(FIVE), "the first change replaced it");
+        {
+            // What this one replaced stays known to those who never saw it.
+            let guard = guest.awareness.lock_recover();
+            let contents = document::contents_map(guard.doc());
+            let txn = guard.doc().transact();
+            let theirs = Content::Text(host.read());
+            let hash = hash_of(Some(&theirs));
+            assert_eq!(
+                document::kept_content(&txn, &contents, FILE, hash),
+                Some(theirs)
+            );
+        }
+        meet(&mut host, &mut guest);
+        assert_eq!([host.read(), guest.read()], [merged; 2]);
+
+        // A file nobody edits here is not written over before that either.
+        host.save("later\n");
+        host.flush_save();
+        send(&host, &guest);
+        assert!(meets(
+            guest.mirror().take_remote(FILE, &Writers::Known(&nobody))
+        ));
+        assert_eq!(guest.read(), merged);
+        meet(&mut host, &mut guest);
+        assert_eq!(guest.read(), "later\n");
     }
 
     #[test]

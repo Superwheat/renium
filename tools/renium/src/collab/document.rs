@@ -747,6 +747,31 @@ mod tests {
     }
 
     #[test]
+    fn two_merges_of_the_same_new_lines_are_alike() {
+        let labels = MergeLabels {
+            local: "host",
+            remote: "room",
+            base: Base::Common,
+        };
+        let merge = |one, other| merge_lines("a\nb\n", one, other, &labels);
+        let [one, other] = ["a\nx\nb\n", "a\ny\nb\n"];
+        assert_eq!(merge(one, other), "a\nx\ny\nb\n");
+        assert_eq!(merge(other, one), merge(one, other));
+    }
+
+    #[test]
+    fn only_both_marks_of_this_merge_are_a_conflict() {
+        let text = |marks: [&str; 2]| format!("{}a\n=======\nb\n{}", marks[0], marks[1]);
+        for (marks, is_conflict) in [
+            (["<<<<<<< host\n", ">>>>>>> room\n"], true),
+            (["", ">>>>>>> room\n"], false),
+            (["<<<<<<< host\n", ">>>>>>> branch\n"], false),
+        ] {
+            assert_eq!(has_conflict_marks(&text(marks), "room"), is_conflict);
+        }
+    }
+
+    #[test]
     fn a_conflict_that_still_stands_is_not_put_into_another_one() {
         let labels = MergeLabels {
             local: "host",

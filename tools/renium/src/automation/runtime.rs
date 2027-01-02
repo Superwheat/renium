@@ -4007,20 +4007,31 @@ fn automation_dispatch_managed(
         context.runtime_id.as_deref(),
         parameters,
     );
-    if operation == op::PULL
-        && ["changedPaths", "removedPaths", "keptFiles", "error"]
-            .iter()
-            .all(|key| result[*key].is_null())
-        && let Some(told) = state.live_sync().wrote_lately(context.id)
-        && let Some(result) = result.as_object_mut()
-    {
-        crate::automation::reconcile::add_note(result, told);
-    }
+    note_what_live_sync_wrote(operation, &mut result, || {
+        state.live_sync().wrote_lately(context.id)
+    });
     if operation == op::PLAY_START && result["outdated"] == false {
         let sync = live_sync_summary(&state.live_sync().status(context.id));
         result["outdated"] = json!(sync.is_some_and(|sync| sync["pending"] != 0));
     }
     Ok(result)
+}
+
+/// A pull that brought nothing names the files Live Sync wrote before it.
+fn note_what_live_sync_wrote(
+    operation: u16,
+    result: &mut Value,
+    wrote: impl FnOnce() -> Option<String>,
+) {
+    if operation == op::PULL
+        && ["changedPaths", "removedPaths", "keptFiles", "error"]
+            .iter()
+            .all(|key| result[*key].is_null())
+        && let Some(told) = wrote()
+        && let Some(result) = result.as_object_mut()
+    {
+        crate::automation::reconcile::add_note(result, told);
+    }
 }
 
 /// Puts the staged files of the project where the Studio of `context` looks
@@ -7359,6 +7370,46 @@ mod tests {
     }
 
     #[test]
+    fn a_play_is_old_by_the_scripts_that_studio_has_taken() {
+        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
+        let bridge = fixture();
+        let _edit = connect(&bridge, 0, edit_info("old-play", 20));
+        bridge.remember_team_create("old-play", true);
+        sessions::plain_play_began("old-play");
+        let files = json!({ "changedPaths": ["src/Shop.luau", "src/Gone.luau", "src/Map.renium"] });
+        let mut result = json!({ "ok": true, "notFound": ["Gone.luau"] });
+        report_persistence(&mut result, &bridge, Some("old-play"), &files);
+        let told = sessions::news("old-play", true);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(
+            told[0].contains(" from before Shop.luau changed;"),
+            "{told:?}"
+        );
+    }
+
+    #[test]
+    fn a_request_goes_to_the_side_of_the_play_it_names() {
+        use BridgeTarget::{Client, Main, Server};
+        let side = |parameters: Value| play_target_selector(op::LUAU, &parameters);
+        for (parameters, goes) in [
+            (json!({}), Some((Main, None))),
+            (json!({ "server": true }), Some((Server, None))),
+            (json!({ "all": true, "player": "1" }), Some((Server, None))),
+            (json!({ "client": true }), Some((Client, None))),
+            (json!({ "player": 2 }), Some((Client, Some("2".into())))),
+            (
+                json!({ "player": "Ann" }),
+                Some((Client, Some("Ann".into()))),
+            ),
+            (json!({ "edit": true, "server": true }), None),
+            (json!({ "studio": true, "player": 1 }), None),
+        ] {
+            assert_eq!(side(parameters.clone()), goes, "{parameters}");
+        }
+        assert_eq!(play_target_selector(op::PUSH, &json!({})), None);
+    }
+
+    #[test]
     fn a_settings_id_leads_to_the_path_of_its_instance() {
         let path = |instance: Value| resolved_instance_path(&instance).ok();
         let segments = |names: &[&str]| names.iter().map(|name| (*name).to_string()).collect();
@@ -7589,6 +7640,13 @@ mod tests {
         let said = vec!["place not saved".to_string()];
         let nothing = Vec::<String>::new();
         assert_eq!(reported("local"), json!("unsaved"));
+        let listed = studio_clients(&bridge);
+        let pids = listed.iter().map(|client| client["pid"].as_u64());
+        assert_eq!(
+            Vec::from_iter(pids),
+            [Some(u64::from(std::process::id())); 2],
+            "{listed:?}"
+        );
         assert_eq!(told("local"), (json!("unsaved"), said));
         assert_eq!(told("local"), (json!("unsaved"), nothing.clone()));
         assert_eq!(told("shared"), (json!("teamCreate"), nothing));
@@ -7778,6 +7836,44 @@ mod tests {
         let told = save(&local, std::process::id(), Some("New shop"));
         let told = told.unwrap_err().to_string();
         assert!(told.contains("This place is a file"), "{told}");
+    }
+
+    #[test]
+    fn a_status_tells_of_live_sync_what_a_reader_acts_on() {
+        assert_eq!(live_sync_summary(&json!({ "running": false })), None);
+        assert_eq!(live_sync_summary(&Value::Null), None);
+        let told = |mut status: Value| {
+            status["running"] = json!(true);
+            live_sync_summary(&status).unwrap()
+        };
+        let quiet =
+            json!({ "pendingPaths": [], "syncing": false, "mode": "two-way", "error": null });
+        assert_eq!(told(quiet), json!({ "running": true, "pending": 0 }));
+        let busy = json!({ "pendingPaths": ["a", "b"], "syncing": true, "paused": true });
+        let busy_told = json!({
+            "running": true, "pending": 2, "syncing": true, "paused": true,
+            "see": "rbx lst --details",
+        });
+        assert_eq!(told(busy), busy_told);
+
+        let files = json!(["1", "2", "3", "4", "5", "6"]);
+        let stopped = json!({
+            "pendingPaths": files, "error": "Studio is gone", "lastError": "no answer",
+            "lastErrorAt": 7,
+        });
+        let stopped_told = json!({
+            "running": true, "pending": 6, "error": "Studio is gone", "lastError": "no answer",
+            "lastErrorAt": 7, "notInStudio": ["1", "2", "3", "4", "5"],
+            "see": "rbx lst --details",
+        });
+        assert_eq!(told(stopped), stopped_told);
+        let asks = told(json!({ "pendingPaths": ["a"], "resolutionRequired": true }));
+        assert_eq!(asks["see"], "rbx lst");
+        assert_eq!(asks["notInStudio"], json!(["a"]));
+        let verify = told(json!({ "pendingPaths": ["a"], "mode": "verify" }));
+        assert_eq!(verify["pushesPaused"], true);
+        assert_eq!(verify["mode"], "verify");
+        assert_eq!(verify["notInStudio"], json!(["a"]));
     }
 
     #[test]
@@ -8138,6 +8234,27 @@ mod tests {
     }
 
     #[test]
+    fn roblox_is_asked_once_for_the_experience_of_a_place() {
+        let root = reopen_project("asked-once", None);
+        let state = automation::State::default();
+        let bridge = crate::studio::bridge::routing_tests::fixture();
+        let wanted = Some(Path::new("5"));
+        let request = automation::commands::reopen_parameters(wanted, Some(&root), false).unwrap();
+        let context = bind_as_command(&state, &bridge, &root, op::STUDIO_OPEN, &request);
+        let mut asked = Vec::new();
+        for first in [true, false] {
+            let mut lookup = |place| {
+                asked.push(place);
+                Ok(10)
+            };
+            let opens = reopen_target_with(&context, &request, &state, &[], &mut lookup);
+            let (target, _, from_lookup) = opens.unwrap().unwrap();
+            assert_eq!((target, from_lookup), (published(10, 5), first));
+        }
+        assert_eq!(asked, [5]);
+    }
+
+    #[test]
     fn a_place_that_two_commands_ask_for_together_opens_once() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static LAUNCHES: AtomicUsize = AtomicUsize::new(0);
@@ -8246,7 +8363,7 @@ mod tests {
         let (bridge, state) = (Arc::new(fixture()), automation::State::default());
         let mut info = edit_info("old", 5);
         info.bridge_version = "0.6.4".into();
-        let _old = connect(&bridge, 0, info);
+        let old = connect(&bridge, 0, info);
         let context = bind_as_command(&state, &bridge, &root, op::INPUT, &json!({}));
         assert_eq!(context.runtime_id.as_deref(), Some("old"));
         let request = json!({ "v": 1, "id": 1, "op": op::INPUT, "cx": context.id, "p": {} });
@@ -8264,6 +8381,33 @@ mod tests {
         assert_eq!(told(), [""; 0]);
         let status = studio_status_result(&context, &json!({}), None, &bridge, 0.1);
         assert_eq!(status["clients"][0]["outdated"], first[0]);
+
+        // What ends or opens a Studio goes on without one.
+        drop(old);
+        let refused_with = |operation: u16, asked: Value| {
+            let request = json!({ "v": 1, "id": 1, "op": operation, "cx": context.id, "p": asked });
+            let request = serde_json::from_value(request).unwrap();
+            let restored = restore_studio_for_request(&request, &state, &bridge, 0.1);
+            restored.err().map(|failure| failure.0.c)
+        };
+        let refused = |operation: u16| refused_with(operation, json!({}));
+        let closed = Instant::now();
+        while refused(op::INPUT).is_none() {
+            assert!(closed.elapsed() < Duration::from_secs(10), "it stays open");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(refused(op::INPUT).as_deref(), Some("no_studio"));
+        for goes_on in [
+            op::STUDIO_OPEN,
+            op::STUDIO_CLOSE,
+            op::LIVE_STOP,
+            op::DISCARD_PENDING,
+        ] {
+            assert_eq!(refused(goes_on), None, "{goes_on}");
+        }
+        // So does a push that only compares.
+        assert_eq!(refused(op::PUSH).as_deref(), Some("no_studio"));
+        assert_eq!(refused_with(op::PUSH, json!({ "verify": true })), None);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -8822,7 +8966,9 @@ mod tests {
                 None,
             );
             if response.ok == 1 {
-                Ok(response.r.unwrap_or_default())
+                let answer = response.r.unwrap_or_default();
+                assert_eq!(answer.get("syncReview"), None, "nothing is to review");
+                Ok(answer)
             } else {
                 Err(serde_json::to_string(&response).unwrap())
             }
@@ -9690,6 +9836,115 @@ mod tests {
     }
 
     #[test]
+    fn only_a_pull_that_brought_nothing_names_what_live_sync_wrote() {
+        let noted = |operation, mut result: Value, wrote: Option<&str>| {
+            note_what_live_sync_wrote(operation, &mut result, || wrote.map(str::to_string));
+            result["note"].as_str().map(str::to_string)
+        };
+        let wrote = Some("Live Sync wrote Door.luau");
+        assert_eq!(noted(op::PULL, json!({}), wrote).as_deref(), wrote);
+        assert_eq!(noted(op::PULL, json!({}), None), None);
+        assert_eq!(noted(op::PUSH, json!({}), wrote), None);
+        for brought in ["changedPaths", "removedPaths", "keptFiles", "error"] {
+            let result = json!({ brought: ["src/Workspace/Door.luau"] });
+            assert_eq!(noted(op::PULL, result, wrote), None, "{brought}");
+        }
+    }
+
+    fn bound_to(runtime_id: &str) -> automation::BoundContext {
+        automation::BoundContext {
+            id: 1,
+            initialized: true,
+            project: "test".into(),
+            root: String::new(),
+            source: "src".into(),
+            experience: String::new(),
+            resource_lease: None,
+            place_id: Some(20),
+            game_id: Some(10),
+            selector: String::new(),
+            runtime_id: Some(runtime_id.into()),
+            plugin_build: None,
+            fingerprint: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_status_has_what_studio_tells_of_the_place_it_has_open() {
+        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture, respond};
+        use tungstenite::{WebSocket, protocol::Role};
+        let bridge = fixture();
+        let peer = connect(&bridge, 0, edit_info("edit", 20));
+        respond(
+            WebSocket::from_raw_socket(peer, Role::Client, None),
+            json!({ "ok": true, "teamCreate": true, "placeVersion": 12, "graphics": null }),
+        );
+        let status = studio_status_result(&bound_to("edit"), &json!({}), None, &bridge, 0.1);
+        assert_eq!(
+            [&status["teamCreate"], &status["placeVersion"]],
+            [&json!(true), &json!(12)]
+        );
+        assert!(status.get("graphics").is_none(), "{status}");
+    }
+
+    #[test]
+    fn a_status_names_the_sides_that_take_code() {
+        use crate::studio::bridge::routing_tests::{
+            connect, edit_info, fixture, play_info, respond,
+        };
+        use tungstenite::{WebSocket, protocol::Role};
+        let sides = |roles: &[&str]| {
+            let bridge = fixture();
+            let peer = connect(&bridge, 0, edit_info("edit", 20));
+            respond(
+                WebSocket::from_raw_socket(peer, Role::Client, None),
+                json!({ "ok": true, "playRunning": !roles.is_empty(), "playStarting": false }),
+            );
+            let playing = roles
+                .iter()
+                .map(|role| connect(&bridge, 0, play_info(role, "edit", role, "", 20)));
+            let _playing = playing.collect::<Vec<_>>();
+            let status = studio_status_result(&bound_to("edit"), &json!({}), None, &bridge, 0.1);
+            (
+                status["availableDataModels"].clone(),
+                status["playState"].clone(),
+            )
+        };
+        assert_eq!(sides(&[]), (json!(["Edit"]), json!("stopped")));
+        assert_eq!(
+            sides(&["play-server"]),
+            (json!(["Edit", "Server"]), json!("running"))
+        );
+        assert_eq!(
+            sides(&["play-server", "play-client"]),
+            (json!(["Edit", "Server", "Client"]), json!("running"))
+        );
+    }
+
+    #[test]
+    fn a_request_beside_others_leaves_where_their_calls_go() {
+        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
+        let bridge = fixture();
+        let _edit = connect(&bridge, 0, edit_info("edit", 20));
+        let context = bound_to("edit");
+        let pins = || {
+            let pins = bridge.runtime_pins.lock_recover();
+            let mut pins = (pins.values())
+                .map(|pin| pin.runtime_id.clone())
+                .collect::<Vec<_>>();
+            pins.sort();
+            pins
+        };
+        let selected = select_bridge_context_for_request(&context, &bridge, false);
+        bridge.pin_runtime(BridgeTarget::Server, "server");
+        drop(selected);
+        drop(select_bridge_context_for_request(&context, &bridge, true));
+        assert_eq!(pins(), ["edit", "server"]);
+        drop(select_bridge_context_for_request(&context, &bridge, false));
+        assert_eq!(pins(), ["edit"]);
+    }
+
+    #[test]
     fn a_status_waits_as_long_as_it_asks_for() {
         use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
         use tungstenite::{Message, WebSocket};
@@ -9728,9 +9983,53 @@ mod tests {
             plugin_build: None,
             fingerprint: String::new(),
         };
+        let _other = connect(&bridge, 0, edit_info("other", 52));
+        let listed = |asked: Value| {
+            let status = studio_status_result(&context, &asked, None, &bridge, 0.1);
+            assert_eq!(status["stateError"], Value::Null, "{status}");
+            let clients = status["clients"].as_array().unwrap().iter();
+            let mut ids = clients
+                .map(|client| client["runtimeId"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>();
+            ids.sort();
+            ids
+        };
         let asked = json!({ "bridgeWaitSeconds": 60.0 });
-        let status = studio_status_result(&context, &asked, None, &bridge, 0.1);
-        assert_eq!(status["stateError"], Value::Null, "{status}");
+        assert_eq!(listed(asked), ["hangs"]);
+        let of_all = json!({ "bridgeWaitSeconds": 60.0, "all": true });
+        assert_eq!(listed(of_all), ["hangs", "other"]);
+    }
+
+    #[test]
+    fn a_review_is_told_with_what_succeeds_and_does_not_tell_of_it() {
+        let open = json!({ "resolutionRequired": true });
+        let done = json!({ "ok": true });
+        for (operation, live, result, told) in [
+            (op::MULTI_EDIT, &open, done.clone(), true),
+            (op::MULTI_EDIT, &open, json!({}), true),
+            (
+                op::MULTI_EDIT,
+                &json!({ "resolutionRequired": false }),
+                done.clone(),
+                false,
+            ),
+            (op::MULTI_EDIT, &json!({}), done.clone(), false),
+            (op::MULTI_EDIT, &open, json!({ "ok": false }), false),
+            (
+                op::MULTI_EDIT,
+                &open,
+                json!({ "syncReview": "told" }),
+                false,
+            ),
+            (op::MULTI_EDIT, &open, json!([1]), false),
+            (op::LIVE_STATUS, &open, done.clone(), false),
+            (op::LIVE_START, &open, done.clone(), false),
+            (op::STUDIO_STATUS, &open, done.clone(), false),
+            (op::BIND, &open, done.clone(), false),
+        ] {
+            let is_told = sync_review_pending(operation, live, &result);
+            assert_eq!(is_told, told, "{operation} {live} {result}");
+        }
     }
 
     /// A slow request on one Studio does not hold requests on another Studio

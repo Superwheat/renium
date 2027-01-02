@@ -3569,6 +3569,39 @@ mod tests {
         Ok(())
     }
 
+    /// Where the disk finds a file by another spelling of its name, one that
+    /// was renamed in upper and lower case alone is sent by its new name only.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_file_renamed_in_case_alone_is_sent_once() -> Result<()> {
+        let root = project_dir("sent-once");
+        let file = root.join("src/ReplicatedStorage/shop.luau");
+        crate::system::files::atomic_write_file(&file, b"return 1")?;
+        let old = PathBuf::from("src/ReplicatedStorage/Shop.luau");
+        let synced = SyncedFiles {
+            hashes: Arc::new(PathMap::from([(old, sha256_hex(b"return 1"))])),
+            ..Default::default()
+        };
+        let store = service_settings_path(&root.join("src/ReplicatedStorage"));
+        let to = script_place(&root, &file).context("no script has the file")?;
+        let mut from = to.clone();
+        *from.last_mut().unwrap() = "Shop".into();
+        let moved = Followed {
+            from,
+            to,
+            stores: [store.clone(), store.clone()],
+            file: file.clone(),
+        };
+        let context = crate::tests::support::bound_to(&root);
+        let chosen = Chosen::new(&root, std::slice::from_ref(&file));
+        let sent = with_moved(&context, &synced, vec![moved], &chosen)?;
+        assert_eq!(
+            sent.into_iter().collect::<BTreeSet<_>>(),
+            [store, file].into()
+        );
+        Ok(())
+    }
+
     /// `cp -r` brings back what `rm -r` took a moment before.
     #[test]
     fn a_script_file_that_is_back_keeps_its_instance() -> Result<()> {
@@ -3827,14 +3860,14 @@ mod tests {
     #[test]
     fn a_folder_that_went_with_its_scripts_goes_unless_it_holds_more() -> Result<()> {
         let left = [
-            "Holder", "Value", "D", "Tagged", "C", "Open", "E", "Emptied",
+            "Holder", "Value", "D", "Tagged", "C", "Open", "E", "Emptied", "G",
         ];
         let all = Chosen::new(Path::new(""), &["src/ReplicatedStorage".into()]);
         for (reach, left) in [
             (Reach::Some(&all), &left[..]),
             (
                 Reach::Whole,
-                &["Holder", "Value", "Tagged", "Open", "Emptied"],
+                &["Holder", "Value", "Tagged", "Open", "Emptied", "G"],
             ),
         ] {
             let root = project_dir("folders-that-went");
@@ -3859,6 +3892,10 @@ mod tests {
                 ("Middle", "ModuleScript", 13),
                 ("Inner", "Folder", 14),
                 ("Low", "ModuleScript", 15),
+                ("Nested", "Folder", 8),
+                ("F", "ModuleScript", 17),
+                ("Apart", "Folder", 0),
+                ("G", "ModuleScript", 19),
             ] {
                 (document.instances).push(settings_instance(name, name, class, Some(parent)));
             }
@@ -3876,14 +3913,20 @@ mod tests {
                 "Bare/B",
                 "Holder/D",
                 "Tagged/C",
+                "Tagged/Nested/F",
                 "Open/E",
                 "Emptied/F",
                 "Outer/Middle/init",
                 "Outer/Middle/Inner/Low",
             ];
             let gone = gone.map(|script| format!("src/ReplicatedStorage/{script}.luau").into());
+            let mut hashes = Vec::from(gone.map(|path| (path, sha256_hex(b"return 1"))));
+            // Another script moved somewhere else at the same time.
+            fs::write(source.join("ReplicatedStorage/G.luau"), "return 2")?;
+            let from = "src/ReplicatedStorage/Apart/G.luau".into();
+            hashes.push((from, sha256_hex(b"return 2")));
             let synced = SyncedFiles {
-                hashes: Arc::new(gone.map(|path| (path, sha256_hex(b"return 1"))).into()),
+                hashes: Arc::new(hashes.into_iter().collect()),
                 ..Default::default()
             };
             follow_moves((&root, &source), &synced, None, reach)?;

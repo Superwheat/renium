@@ -1238,20 +1238,25 @@ pub fn run_docs(args: DocsArgs) -> Result<()> {
         html.len(),
         html
     );
-    // The server outlives its visitors: one that resets its connection, sends
-    // nothing or stops reading costs only its own answer.
+    serve_page(&listener, response.as_bytes(), Duration::from_secs(2));
+    Ok(())
+}
+
+/// Answers each visitor with `response` and outlives them: one that resets its
+/// connection, sends nothing for `patience` or stops reading costs only its
+/// own answer.
+fn serve_page(listener: &TcpListener, response: &[u8], patience: Duration) {
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else {
             thread::sleep(Duration::from_millis(50));
             continue;
         };
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_read_timeout(Some(patience));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
         let mut request = [0u8; 4096];
         let _ = stream.read(&mut request);
-        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.write_all(response);
     }
-    Ok(())
 }
 
 pub fn run_daemon(args: DaemonArgs) -> Result<()> {
@@ -4414,6 +4419,7 @@ fn stop_recorded_daemon(
 #[cfg(test)]
 mod daemon_record_tests {
     use std::cell::Cell;
+    use std::net::TcpStream;
 
     use super::*;
 
@@ -4583,6 +4589,30 @@ mod daemon_record_tests {
         assert!(!reused.is_running());
         assert!(!record(None).is_running());
         assert!(own);
+    }
+
+    #[test]
+    fn a_visitor_who_leaves_or_says_nothing_costs_the_docs_server_only_its_answer() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        // More than a connection holds, so that one who left is noticed.
+        let guide = "guide ".repeat(4 << 20);
+        let page = guide.clone();
+        let serves = thread::spawn(move || {
+            serve_page(&listener, page.as_bytes(), Duration::from_millis(300));
+        });
+        drop(TcpStream::connect(address).unwrap());
+        for asks in ["", "GET / HTTP/1.1\r\n\r\n"] {
+            let mut visitor = TcpStream::connect(address).unwrap();
+            visitor
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            visitor.write_all(asks.as_bytes()).unwrap();
+            let mut told = String::new();
+            visitor.read_to_string(&mut told).unwrap();
+            assert!(told == guide, "{asks:?}: {} bytes", told.len());
+        }
+        assert!(!serves.is_finished());
     }
 
     #[test]
@@ -5561,6 +5591,16 @@ mod tests {
         }
         assert!(init().unwrap_err().to_string().contains("already"));
         crate::daemon::TEST_DAEMON.set(None);
+    }
+
+    #[test]
+    fn the_guide_of_a_project_ends_with_the_revision_it_is_of() {
+        let marked = format!(
+            "{}\n<!-- renium-instructions: {} -->\n",
+            EMBEDDED_AGENT_INSTRUCTIONS.trim_end_matches('\n'),
+            env!("RENIUM_INSTRUCTIONS_REVISION")
+        );
+        assert_eq!(agent_instructions().unwrap(), marked.as_bytes());
     }
 
     #[test]

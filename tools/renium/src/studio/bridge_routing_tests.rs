@@ -1551,6 +1551,37 @@ fn client_info(runtime: &str, launch: &str) -> BridgeInfoPayload {
     }
 }
 
+/// The server of a local test calls its place Place1, whatever its file is called.
+#[test]
+fn a_test_with_another_name_than_its_edit_window_is_no_second_place() {
+    let bridge = fixture();
+    let mut server = play_info("server", "one", BRIDGE_ROLE_PLAY_SERVER, "", 20);
+    server.place_name = "Place1".into();
+    let _peers = [edit_info("one", 20), server].map(|info| connect(&bridge, 0, info));
+    let works_in = || bridge.choose_runtime_pin(BridgeTarget::Main);
+    let unclear = works_in().err().unwrap().to_string();
+    assert!(unclear.contains("'Place1' (placeId 20)"), "{unclear}");
+    let _selection =
+        crate::app::context::select_automation_for_thread(Some("one".into()), ".".into(), None);
+    assert_eq!(works_in().unwrap().runtime_id, "server");
+}
+
+#[test]
+fn a_play_is_known_by_its_own_launch_beside_another() {
+    let bridge = fixture();
+    let peers = ["one", "other"].map(|owner| {
+        let client = format!("client-{owner}");
+        let info = play_info(&client, owner, BRIDGE_ROLE_PLAY_CLIENT, "Ann", 20);
+        connect(&bridge, 0, info)
+    });
+    for owner in ["one", "other"] {
+        let launch = bridge.launch_of(&format!("client-{owner}"));
+        assert_eq!(launch, Some(format!("launch-{owner}")));
+    }
+    assert_eq!(bridge.launch_of("nobody"), None);
+    drop(peers);
+}
+
 /// Once in a session, and again in the next one when nothing came of it.
 #[test]
 fn a_studio_that_connects_is_told_of_the_newest_release() {
@@ -1600,4 +1631,38 @@ fn a_studio_that_connects_is_told_of_the_newest_release() {
     studio.get_ref().set_nonblocking(true).unwrap();
     let silent = studio.get_ref().peek(&mut [0; 1]).unwrap_err();
     assert_eq!(silent.kind(), io::ErrorKind::WouldBlock);
+}
+
+#[test]
+fn a_wait_for_a_studio_ends_well_only_once_one_is_connected() {
+    let bridge = fixture();
+    let error = bridge.wait_for_target(0.0, BridgeTarget::Edit).unwrap_err();
+    assert!(error.to_string().contains("0/1"), "{error}");
+    let _studio = connect(&bridge, 0, edit_info("one", 1));
+    bridge.wait_for_target(0.0, BridgeTarget::Edit).unwrap();
+    bridge
+        .wait_for_target(0.0, BridgeTarget::Server)
+        .unwrap_err();
+}
+
+/// One connection of a Studio can have been told before the place was known.
+#[test]
+fn a_shared_session_is_told_of_the_studio_and_not_of_its_players() {
+    let bridge = fixture();
+    let mut edit = edit_info("edit", 20);
+    let _first = connect(&bridge, 0, edit.clone());
+    edit.team_create = Some(true);
+    let _second = connect(&bridge, 1, edit);
+    let mut player = play_info("player", "edit", BRIDGE_ROLE_PLAY_CLIENT, "Player1", 20);
+    player.team_create = Some(true);
+    let _player = connect(&bridge, 0, player);
+    let mut told = (bridge.list_bridge_clients().into_iter())
+        .map(|client| (client["role"].clone(), client.get("teamCreate").cloned()))
+        .collect::<Vec<_>>();
+    told.sort_by_key(|(role, _)| role.to_string());
+    let wanted = [
+        (json!(BRIDGE_ROLE_EDIT), Some(json!(true))),
+        (json!(BRIDGE_ROLE_PLAY_CLIENT), None),
+    ];
+    assert_eq!(told, wanted);
 }

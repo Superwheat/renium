@@ -1270,6 +1270,25 @@ mod tests {
             "{}",
             all.check()
         );
+        assert!(!all.nothing.is_empty(), "its own noise is measured too");
+    }
+
+    #[test]
+    fn the_scripts_of_a_game_are_told_by_what_they_take_of_a_frame() {
+        let took = [("Pets", 400.0), ("server: Shop", 900.0), ("Quiet", 0.5)];
+        let scripts = Scripts {
+            frames: 100.0,
+            took: took.map(|(name, took)| (name.to_owned(), took)).into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            scripts.lines(),
+            [
+                "server: Shop: CPU 9 \u{b1}0.77 ms",
+                "Pets: CPU 4 \u{b1}0.52 ms",
+                "Quiet: CPU under 0.02 ms",
+            ]
+        );
     }
 
     #[test]

@@ -2332,6 +2332,7 @@ mod review_threshold_tests {
         let direct = crate::editor::sync::direct_editor_summary(&held);
         for summary in [held, direct] {
             assert_eq!(summary["ok"], false);
+            assert_eq!(summary["heldForReview"], true);
             assert_eq!(summary["review"], json!(["+ Workspace.Car Model"]));
             assert_eq!(summary["effectiveChanges"], 6);
             let next = summary["next"].as_str().unwrap();

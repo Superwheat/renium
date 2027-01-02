@@ -4786,6 +4786,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_whole_number_of_a_game_stays_the_number_its_scripts_know() {
+        let given = json!({ "Price": 5, "RBX_Mark": 5 });
+        let database = rbx_reflection_database::get().unwrap();
+        let refs = BytecodeModelExportRefs::default();
+        let made = json_attributes_to_rbx(given.as_object().unwrap(), database, &refs).unwrap();
+        assert_eq!(made.get("Price"), Some(&RbxVariant::Float64(5.0)));
+        assert_eq!(made.get("RBX_Mark"), Some(&RbxVariant::Int32(5)));
+    }
+
+    #[test]
     fn export_fills_undefaulted_members_from_the_stores() {
         let database = rbx_reflection_database::get().unwrap();
         let mut dom = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));

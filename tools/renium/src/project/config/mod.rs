@@ -4655,7 +4655,11 @@ fn try_resolve_project_path_for_place(
 pub(crate) fn project_or_current_folder(project: Option<&Path>) -> Result<PathBuf> {
     match no_place_chosen(try_load_project(project, None))? {
         Some(loaded) => Ok(loaded.root),
-        None => env::current_dir().context("Failed to read the current directory"),
+        // The folder of several places, of which the command chose none.
+        None => match project {
+            Some(named) => Ok(absolute_path(named)),
+            None => env::current_dir().context("Failed to read the current directory"),
+        },
     }
 }
 

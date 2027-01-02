@@ -1298,7 +1298,12 @@ fn a_copy_that_stands_elsewhere_is_the_package_and_a_difference_is_named() {
                     .attributes
                     .insert("Side".into(), json!("left"));
             },
-            &["Seat", "attribute Side: target \"left\" vs package absent"],
+            // The Body of the copy lies within what counts as the same place.
+            &[
+                "1 of 5 instances differ",
+                "Seat",
+                "attribute Side: target \"left\" vs package absent",
+            ],
         ),
         (
             "Driver",
@@ -1330,6 +1335,15 @@ fn a_copy_that_stands_elsewhere_is_the_package_and_a_difference_is_named() {
             assert!(difference.contains(word), "{name}: {difference}");
         }
     }
+
+    let line = |name: &str| format!("0/{name};properties={{}};attributes={{}}");
+    let [door, lamp] = ["Door", "Lamp"].map(line);
+    let same = |one: [&String; 2], other: [&String; 2]| {
+        let [one, other] = [one, other].map(|lines| lines.map(String::as_str).join("\n"));
+        fingerprint_texts_match(Some(&one), &other)
+    };
+    assert!(same([&door, &lamp], [&lamp, &door]));
+    assert!(!same([&door, &door], [&door, &lamp]));
 }
 
 /// A place whose store holds one id twice takes the link all the same: the

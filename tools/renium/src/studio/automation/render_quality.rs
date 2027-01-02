@@ -364,6 +364,16 @@ mod tests {
     }
 
     #[test]
+    fn a_graphics_level_is_one_to_twenty_one_or_automatic() {
+        let read = |text: &str| parse_level(text).ok();
+        assert_eq!(
+            ["auto", " Automatic ", "1", "21"].map(read),
+            [0, 0, 1, 21].map(Some)
+        );
+        assert_eq!(["0", "22", "-1", "high", ""].map(read), [None; 5]);
+    }
+
+    #[test]
     fn automatic_graphics_are_set_again_where_studio_goes_back() {
         for (returns, ended, play) in [(0, 1, 0), (1, 2, 0), (9, 3, 21)] {
             let (mut ends, mut asked) = (0, 0);

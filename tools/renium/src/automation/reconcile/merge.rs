@@ -1486,7 +1486,6 @@ pub(crate) fn settle_script_paths(
                 .flatten()
                 .cloned(),
             );
-            touched.insert(desired.clone());
             match source {
                 Some(source) => {
                     merged.insert(desired.clone(), source);
@@ -1511,7 +1510,6 @@ pub(crate) fn settle_script_paths(
                 continue;
             }
             merged.insert(desired.clone(), source.clone());
-            touched.insert(desired.clone());
             placed.push(desired.clone());
         }
         leave_out_scripts(merged, &settings_path, &without_text, &mut touched)?;
@@ -1526,7 +1524,6 @@ pub(crate) fn settle_script_paths(
             .collect::<BTreeSet<_>>();
         for path in stale {
             merged.remove(&path);
-            touched.insert(path.clone());
             vacated.push(path);
         }
         (read.into_iter().flatten()).for_each(drop_settings_document);

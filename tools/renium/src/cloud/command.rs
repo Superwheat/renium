@@ -1007,4 +1007,24 @@ mod tests {
         assert_eq!(open_universe(Some(&project)), Some(77));
         crate::daemon::TEST_DAEMON.set(None);
     }
+
+    #[test]
+    fn an_experience_names_its_universe_before_a_place_is_chosen() {
+        let root = crate::tests::support::temp_dir("identity-experience");
+        let places = ["hub", "arena"].map(|alias| {
+            fs::create_dir_all(root.join("places").join(alias)).unwrap();
+            let id = alias.len();
+            (
+                alias.to_string(),
+                json!({ "root": format!("places/{alias}"), "placeId": id }),
+            )
+        });
+        let places = Value::Object(places.into_iter().collect());
+        let manifest = json!({ "gameId": 10, "places": places }).to_string();
+        fs::write(root.join("renium.experience.json"), manifest).unwrap();
+        let found = discover_identity(Some(&root), None, None).unwrap();
+        assert_eq!((found.game_id, found.place_id), (Some(10), None));
+        let named = discover_identity(Some(&root), Some(30), None).unwrap();
+        assert_eq!(named.game_id, Some(30));
+    }
 }

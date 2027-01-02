@@ -1736,3 +1736,53 @@ pub(crate) struct EditorRevertManifest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) source_backup: Option<String>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rows by the instance each is for, as `change` leaves them.
+    fn left_by(change: impl FnOnce(&mut EditorChangeSet)) -> Vec<String> {
+        let row = |id: &str, of: &dyn Fn(&mut EditorPropertyChange)| {
+            let mut row = EditorPropertyChange {
+                settings_id: Some(id.into()),
+                class_name: "Part".into(),
+                ..Default::default()
+            };
+            of(&mut row);
+            row
+        };
+        let mut changes = EditorChangeSet {
+            property_changes: vec![
+                row("nothing", &|_| {}),
+                row("value", &|row| {
+                    row.properties.insert("Transparency".into(), 1.into());
+                }),
+                row("default", &|row| {
+                    row.reset_properties.push("Transparency".into());
+                }),
+                row("attribute", &|row| {
+                    row.attributes.insert("Owner".into(), "Ann".into());
+                }),
+                row("gone", &|row| row.deleted_attributes.push("Owner".into())),
+                row("whole", &|row| row.attributes_complete = true),
+            ],
+            ..Default::default()
+        };
+        change(&mut changes);
+        let left = changes.property_changes.into_iter();
+        left.filter_map(|row| row.settings_id).collect()
+    }
+
+    #[test]
+    fn a_row_that_only_takes_attributes_away_is_sent() {
+        let left = left_by(EditorChangeSet::drop_empty_rows);
+        assert_eq!(left, ["value", "default", "attribute", "gone"]);
+        let edited = EditedValues {
+            names: ["Transparency".to_string()].into(),
+            ids: vec!["somebody".into()],
+        };
+        let left = left_by(|changes| changes.keep_edited(&[edited]));
+        assert_eq!(left, ["value", "default", "attribute", "gone", "whole"]);
+    }
+}

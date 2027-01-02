@@ -66,6 +66,20 @@ pub(crate) fn meant(args: Vec<String>) -> Vec<String> {
 }
 
 #[test]
+fn only_a_look_at_the_turns_is_a_read() {
+    for (typed, kind) in [
+        ("turn", StepKind::Read),
+        ("turn Ann", StepKind::Session),
+        ("turn --end", StepKind::Session),
+        ("do", StepKind::Read),
+        ("so -c", StepKind::Session),
+    ] {
+        let args = typed.split(' ').map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(step_kind(&args), kind, "{typed}");
+    }
+}
+
+#[test]
 fn a_question_to_the_guides_may_name_an_option() {
     for (typed, read) in [
         ("docs --saves copy fails", "docs -- --saves copy fails"),

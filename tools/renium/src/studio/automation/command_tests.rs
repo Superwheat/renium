@@ -421,6 +421,46 @@ fn a_runner_is_collected_where_it_runs() {
 }
 
 #[test]
+fn code_for_a_player_waits_until_they_have_joined() {
+    let bridge = fixture();
+    let own = std::process::id();
+    let window = |runtime: &'static str, role: &str, player: &str| {
+        let info = play_info(runtime, "edit", role, player, 20);
+        answering(
+            own,
+            &bridge,
+            info,
+            move |_, _| json!({ "ok": true, "context": runtime, "results": [runtime] }),
+        )
+    };
+    let _server = window("server", BRIDGE_ROLE_PLAY_SERVER, "");
+    thread::scope(|scope| {
+        let asks = scope.spawn(|| run_luau(&bridge, &["-p", "Ann", "return 1"]));
+        thread::sleep(Duration::from_millis(200));
+        let _ann = window("client", BRIDGE_ROLE_PLAY_CLIENT, "Ann");
+        let done = asks.join().unwrap().unwrap();
+        assert_eq!(done["results"], json!(["client"]));
+    });
+}
+
+#[test]
+fn code_runs_on_the_side_of_a_running_play_it_names() {
+    let (bridge, _windows) = running_test(
+        |runtime, _, _| json!({ "ok": true, "context": runtime, "results": [runtime] }),
+    );
+    for (side, runs_in) in [
+        (None, "server"),
+        (Some("--server"), "server"),
+        (Some("--client"), "client"),
+        (Some("--edit"), "edit"),
+    ] {
+        let words = side.into_iter().chain(["return 1"]).collect::<Vec<_>>();
+        let done = run_luau(&bridge, &words).unwrap();
+        assert_eq!(done["results"], json!([runs_in]), "{side:?}");
+    }
+}
+
+#[test]
 fn a_file_with_a_byte_order_mark_runs_as_it_is_written() {
     let asked = Asked::default();
     let seen = Arc::clone(&asked);

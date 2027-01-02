@@ -1094,6 +1094,10 @@ mod tests {
         );
         let shown = served(root, &json!({ "action": "show" })).unwrap();
         assert_eq!(shown["next"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            shown["now"],
+            "`lamps` has Studio for another 10 min: work of lamps"
+        );
         let status = in_studio(root, None, None, told).unwrap();
         assert!(status.ends_with("2 in line, `rbx turn` lists them"));
         assert!(has("lamps", None), "its own turn goes on");
@@ -1168,6 +1172,24 @@ mod tests {
             line.turn.as_mut().unwrap().of.process = Some(0)
         });
         assert!(yours("world"));
+
+        // One that gave its turn back to wait again hears of its place in line,
+        // and not of the turn that it missed before.
+        let waits = json!({ "action": "end", "name": "world", "waits": true });
+        served(root, &waits).unwrap();
+        let waits = failure(enters(root, "world", Starts::Nothing, false).1);
+        assert!(waits.contains("not the turn of `world` yet"), "{waits}");
+
+        // How a turn ended is told for an hour.
+        let before = Instant::now().checked_sub(REMEMBERED);
+        change(root, |line| {
+            line.remember("doors".to_string(), "it did".to_string());
+            if let Some(before) = before {
+                line.ended.get_mut("doors").unwrap().0 = before;
+            }
+            line.remember("trees".to_string(), "it did".to_string());
+            assert_eq!(line.ended.contains_key("doors"), before.is_none());
+        });
     }
 
     #[test]
@@ -1192,13 +1214,23 @@ mod tests {
         assert_eq!(own.0.len(), 1);
         assert!(own.0[0].starts_with("1 waits for Studio, which is yours for another 10 min"));
         assert!(enters(root, "lamps", Starts::Play, false).0.is_empty());
+        change(root, |line| {
+            line.turn.as_mut().unwrap().of.time = Duration::ZERO
+        });
+        let over = enters(root, "lamps", Starts::Play, false).0.concat();
+        assert!(over.contains("are over and 1 waits"), "{over}");
 
         // A command that asked for its turn by -w keeps out other Plays only.
         ends(root, "lamps").unwrap();
         ends(root, "world").unwrap();
         asks(root, "#7", Some(1)).unwrap();
         assert!(other(Starts::Nothing, false).is_ok());
-        assert!(failure(other(Starts::Play, false)).contains("has Studio until it ends"));
+        let refused = failure(other(Starts::Play, false));
+        assert!(
+            refused.contains("has Studio until it ends")
+                && refused.ends_with("waits for this one command"),
+            "{refused}"
+        );
         ends(root, "#7").unwrap();
         assert!(other(Starts::Play, false).is_ok());
     }
@@ -1214,7 +1246,12 @@ mod tests {
             .unwrap()
         };
         let running = passes(root, Starts::Nothing, false).unwrap();
-        assert_eq!(ask(None)["for"], "command");
+        let waits = ask(None);
+        assert_eq!(waits["for"], "command");
+        assert_eq!(
+            waits["told"],
+            "Number 1 in line for Studio. A command that works in Studio has to end first"
+        );
         drop(running);
         for turn in ["", "#7"] {
             assert_eq!(ask(Some(turn))["for"], "play");

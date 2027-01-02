@@ -961,12 +961,19 @@ fn copy_flushed(from: &Path, to: &Path) -> io::Result<()> {
 /// only wear the disk.
 pub(crate) fn force_to_disk(file: &File) -> io::Result<()> {
     #[cfg(test)]
-    FORCED.set(FORCED.get() + 1);
+    {
+        FORCED.set(FORCED.get() + 1);
+        FORCED_BY_ALL.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
     if cfg!(test) {
         return Ok(());
     }
     file.sync_all()
 }
+
+#[cfg(test)]
+pub(crate) static FORCED_BY_ALL: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
 thread_local! {

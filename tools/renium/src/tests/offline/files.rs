@@ -331,6 +331,28 @@ fn import_model_adds_the_tree_with_unique_names_sources_and_references() {
     assert!(!fx.read_store("Workspace").instances.iter().any(is_link));
 }
 
+#[test]
+fn a_child_that_only_the_project_has_is_told_after_a_luau_error() {
+    let fx = Fixture::new("missing-child");
+    let _project = crate::app::context::select_automation_for_thread(None, fx.root.clone(), None);
+    let told = |missing: &str, path: &str| {
+        crate::bytecode::saved_children_line(&format!(
+            "Main:3: {missing} is not a valid member of Folder \"{path}\""
+        ))
+    };
+    let line = told("Door", "Workspace.Lobby").unwrap();
+    assert!(
+        line.starts_with("the project has Door in Workspace.Lobby; "),
+        "{line}"
+    );
+    assert_eq!(told("Window", "Workspace.Lobby"), None);
+    assert_eq!(told("Door", "Workspace.Nowhere"), None);
+    assert_eq!(told("Door", "StarterGui.Lobby"), None, "it has no store");
+    assert_eq!(told("Door", "Players.Ann"), None);
+    let other = crate::bytecode::saved_children_line("Main:3: attempt to index nil with 'Door'");
+    assert_eq!(other, None);
+}
+
 fn built(format: &str, output: &str) -> Value {
     json!({
         "base": null,
@@ -988,16 +1010,16 @@ fn builds_of_a_partly_imported_place_take_the_rest_from_it_every_time() {
         let storage = dom.root().children()[1];
         let workspace = dom.get_by_ref_mut(workspace).unwrap();
         (workspace.properties).insert("Gravity".into(), gravity.into());
-        dom.insert(
-            root,
-            InstanceBuilder::new("HttpService").with_property("HttpEnabled", true),
-        );
-        dom.insert(
-            storage,
+        let http = InstanceBuilder::new("HttpService").with_property("HttpEnabled", true);
+        let http = dom.insert(root, http);
+        let above = dom.insert(http, InstanceBuilder::new("Folder").with_name("Above"));
+        let refers = |name: &str, to| {
             InstanceBuilder::new("ObjectValue")
-                .with_name("Far")
-                .with_property("Value", rbx_dom_weak::types::Variant::Ref(lobby)),
-        );
+                .with_name(name)
+                .with_property("Value", rbx_dom_weak::types::Variant::Ref(to))
+        };
+        let far = dom.insert(storage, refers("Far", lobby));
+        dom.insert(above, refers("Below", far));
         write_place_file(Path::new(&place), &dom);
     };
     let held = |file: &str| {
@@ -1009,10 +1031,16 @@ fn builds_of_a_partly_imported_place_take_the_rest_from_it_every_time() {
         (
             of("HttpService", "HttpEnabled") == Some(true.into()),
             of("Workspace", "Gravity") == Some(90.0f32.into()),
-            place_reference_target(Path::new(file), "ReplicatedStorage.Far", "Value"),
+            [
+                ("ReplicatedStorage.Far", "Workspace.Lobby"),
+                ("HttpService.Above.Below", "ReplicatedStorage.Far"),
+            ]
+            .map(|(from, to)| {
+                place_reference_target(Path::new(file), from, "Value").as_deref() == Some(to)
+            }),
         )
     };
-    let whole = |changed| (true, changed, Some("Workspace.Lobby".to_string()));
+    let whole = |changed| (true, changed, [true; 2]);
     write_place(150.0);
     fx.text(&["pi", &place, "-r", &part, "-s", "ReplicatedStorage"])
         .ok();
@@ -1072,6 +1100,9 @@ fn builds_of_a_partly_imported_place_take_the_rest_from_it_every_time() {
         )
     );
     assert_eq!(held(&other), whole(true));
+    for name in ["Above", "Below"] {
+        assert!(names(&other).iter().any(|held| held == name), "{name}");
+    }
     fs::remove_file(fx.root.join(others)).unwrap();
     assert_eq!(
         export(&[&other])["warning"],

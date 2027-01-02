@@ -520,6 +520,20 @@ fn links_two_branches_added_merge_in_the_clone() {
 }
 
 #[test]
+fn a_clone_merges_links_as_its_user_set_it_up() {
+    let (root, git) = repository_at("git-filter-links-own");
+    fs::write(root.join(".gitattributes"), ATTRIBUTES.join("\n")).unwrap();
+    merge_links_in_clone("git", &root).unwrap();
+    let held = git(&["config", "--local", "--list"]);
+    assert!(held.contains("merge.renium-links.driver="), "{held}");
+    assert!(!held.contains("filter.renium."), "{held}");
+    git(&["config", "merge.renium-links.driver", "mine"]);
+    merge_links_in_clone("git", &root).unwrap();
+    let driver = git(&["config", "merge.renium-links.driver"]);
+    assert_eq!(driver.trim(), "mine");
+}
+
+#[test]
 fn a_merge_of_texts_gives_text_and_one_of_files_a_file() {
     let root = temp_dir("git-filter-merge");
     let with = |name: &str, property: &str| {

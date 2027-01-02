@@ -1805,6 +1805,80 @@ mod tests {
     }
 
     #[test]
+    fn a_line_tells_what_state_a_thing_is_in() {
+        let items = json!([
+            { "up": 0, "role": 10, "at": [0, 0, 400, 300], "name": "dialog" },
+            { "up": 1, "role": 43, "at": [0, 0, 80, 20], "text": "OK", "state": DISABLED },
+            { "up": 1, "role": 43, "at": [100, 0, 80, 20], "text": "OK" },
+            { "up": 1, "role": 42, "at": [0, 40, 200, 20], "name": "Filter", "value": "Wall", "hint": "Search" },
+            { "up": 1, "role": 42, "at": [0, 80, 200, 20], "name": "Tag", "hint": "Search" },
+        ]);
+        let wanted = [
+            "OK[1] [button, disabled]",
+            "OK[2] [button]",
+            "Filter [box] \"Wall\"",
+            "Tag [box] \"\" placeholder \"Search\"",
+        ];
+        assert_eq!(Shows::of(told(items), &[], false).lines(false).0, wanted);
+    }
+
+    #[test]
+    fn a_button_has_the_picture_that_stands_in_it() {
+        let objects = [
+            (0, "Frame", "Bar", [0.0, 0.0, 400.0, 100.0], ""),
+            (1, "ImageButton", "Set", [0.0, 0.0, 100.0, 40.0], ""),
+            (
+                2,
+                "ImageLabel",
+                "Icon",
+                [0.0, 0.0, 20.0, 20.0],
+                "a/gear.png",
+            ),
+            (1, "ImageButton", "Around", [110.0, 0.0, 40.0, 40.0], ""),
+            (
+                4,
+                "ImageButton",
+                "In",
+                [110.0, 0.0, 40.0, 40.0],
+                "a/close.png",
+            ),
+            (
+                1,
+                "ImageButton",
+                "Tile",
+                [160.0, 0.0, 100.0, 40.0],
+                "a/sun.png",
+            ),
+            (6, "TextButton", "Over", [160.0, 0.0, 100.0, 40.0], "Light"),
+            (1, "TextButton", "Flat", [270.0, 0.0, 100.0, 0.0], ""),
+            (1, "TextLabel", "Word", [0.0, 60.0, 38.0, 14.0], "apply"),
+            (0, "ScrollingFrame", "List", [0.0, 100.0, 400.0, 50.0], ""),
+            (10, "TextButton", "Go", [0.0, 100.0, 100.0, 20.0], "One"),
+            (10, "TextButton", "Go", [0.0, 180.0, 100.0, 20.0], "Two"),
+        ];
+        let shows = engine(
+            &drawn("a_Tools", [400.0, 200.0], &objects),
+            [0.0, 0.0, 400.0, 200.0],
+        );
+        let wanted = [
+            "Set [button] icon \"gear\"",
+            "Around [button] icon \"close\"",
+            "Light [button]",
+            "apply",
+            "One [button]",
+        ];
+        assert_eq!(
+            shows.lines(false),
+            (wanted.map(str::to_owned).to_vec(), 1),
+            "what has no height is not there, and Two is out of view"
+        );
+        let found = |name: &str| shows.find(name).unwrap();
+        assert_eq!(found("sun"), found("Light"));
+        assert_eq!(found("Bar.Word"), found("apply"));
+        assert_eq!(found("Go"), found("One"), "the one in view");
+    }
+
+    #[test]
     fn a_menu_item_is_called_without_its_keys() {
         let menu = drawn(
             "a_Popovers",
