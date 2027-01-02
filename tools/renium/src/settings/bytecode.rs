@@ -2589,7 +2589,11 @@ const LARGE_STORE_PAYLOAD_BYTES: usize = 1 << 20;
 const STORE_JOB_BYTES: u32 = 1 << 20;
 
 fn compression_workers() -> u32 {
-    thread::available_parallelism().map_or(1, |cores| cores.get().min(8) as u32)
+    /// Linux reads three files for it, and every store that is written asks.
+    static WORKERS: OnceLock<u32> = OnceLock::new();
+    *WORKERS.get_or_init(|| {
+        thread::available_parallelism().map_or(1, |cores| cores.get().min(8) as u32)
+    })
 }
 
 #[cfg(test)]
