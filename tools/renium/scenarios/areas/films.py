@@ -428,22 +428,22 @@ def film_in_the_background(ctx: Context):
     pid = ctx.open_studio().get("pid")
     motion = (
         "local c, p = workspace.CurrentCamera, Instance.new('Part') p.Anchored, p.Size, p.Parent = true, Vector3.new(8, 8, 2), workspace c.CameraType = Enum.CameraType.Scriptable "
-        "c.CFrame = CFrame.lookAt(Vector3.new(0, 908, 25), Vector3.new(0, 904, 0)) local began = os.clock() while os.clock() - began < 6 do local t = os.clock() - began "
+        "c.CFrame = CFrame.lookAt(Vector3.new(0, 908, 25), Vector3.new(0, 904, 0)) local began = os.clock() while os.clock() - began < 4 do local t = os.clock() - began "
         "p.CFrame = CFrame.new(math.sin(t * 3) * 6, 904, 0) * CFrame.Angles(t, t * 2, 0) p.Color = Color3.fromHSV(t * 0.17 % 1, 1, 1) task.wait() end p:Destroy() c.CameraType = Enum.CameraType.Custom return true"
     )
 
     def filmed(name: str, *of: str):
         film, before = ctx.root / f"{name}.mp4", _window(pid)
         ctx.expect(not before[0], "Studio is in the background")
+        ctx.rbx("rs", *of, "--fps", "30", "--max-seconds", "4", "-o", str(film), timeout=120)
         with ThreadPoolExecutor(1) as pool:
             moving = pool.submit(ctx.rbx, *(["lc", motion, "1"] if name == "test" else ["l", "--edit", motion]), timeout=60)
-            ctx.rbx("rs", *of, "--fps", "30", "--max-seconds", "4", "-o", str(film), timeout=120)
             while not moving.done():
                 ctx.expect(_window(pid) == before, f"{name}: the window was {before} and is {_window(pid)}")
                 time.sleep(0.05)
             moving.result()
         ended = _ended(ctx, "--no-review")
-        ctx.expect(ended.get("achievedFps") > 27 and not any(ended.get(key) for key in ("throttled", "captureFallback", "resizedFrames")), f"{name}: {ended.json}")
+        ctx.expect(ended.get("achievedFps") > 27 and ended.get("durationMs") > 3500 and not any(ended.get(key) for key in ("throttled", "captureFallback", "resizedFrames")), f"{name}: {ended.json}")
 
         def picture(frame: int) -> bytes:
             shown = ctx.root / f"{name}{frame}.png"
