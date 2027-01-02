@@ -235,8 +235,7 @@ pub(super) fn joins(edit: u32, players: u32, every: network::Every) -> Joins {
                         old.push(pid);
                     }
                 } else if let Some(times) = every.slower
-                    && weaken(pid, Weaken::OwnPort).is_ok_and(|[port, _]| port != 0)
-                    && weaken(pid, Weaken::Slower { times }).is_ok()
+                    && weaken(pid, Weaken::JoinsSlower { times }).is_ok()
                 {
                     old.push(pid);
                     left = left.saturating_sub(1);

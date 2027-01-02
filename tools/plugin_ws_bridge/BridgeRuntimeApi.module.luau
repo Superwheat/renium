@@ -6479,6 +6479,12 @@ updateMouse()
 			or (editModeOk and editModeActive == false)
 	end
 
+	-- Edit of a Studio without a window does not notice a test with processes of
+	-- its own.
+	function api.isInTest()
+		return playSession.active or api.isPlayModeRunning()
+	end
+
 	local function releasePlayOwnership()
 		if playSession.launchNonce ~= nil and game:GetAttribute("__ReniumLaunchNonce") == playSession.launchNonce then
 			game:SetAttribute("__ReniumLaunchNonce", nil)

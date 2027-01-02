@@ -16,7 +16,7 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 	-- The levels from before those that Edit was given while a test ran.
 	local beforeTest = {}
 	local lent = nil
-	local coming = nil
+	local coming, unsaved = nil, nil
 	local api = {}
 	local levelsByValue = {}
 	local maximum = 0
@@ -109,18 +109,26 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 	-- Studio saves the level as one of ten steps, mostly twice a second. Where a
 	-- new one is on the step it saved last, it mostly puts the level before back,
 	-- so another step comes first. Edit does not draw at this level. The client of
-	-- a test that has just ended can still write over it.
+	-- a test that has just ended can still write over it, and one that starts takes
+	-- what Studio saved, so it has come only once that is saved too.
 	local function comeBy(service, level)
 		local other = if level > 10 then 5 else 15
 		coming = level
 		task.spawn(function()
-			while coming == level and not isSaved(other) do
+			while coming == level and isSaved(level) do
 				service.QualityLevel = levelsByValue[other]
 				task.wait()
 			end
-			if coming == level then
-				service.QualityLevel = levelsByValue[level]
-				coming = nil
+			if coming ~= level then
+				return
+			end
+			service.QualityLevel = levelsByValue[level]
+			coming, unsaved = nil, level
+			while unsaved == level and service.QualityLevel.Value == level and not isSaved(level) do
+				task.wait()
+			end
+			if unsaved == level then
+				unsaved = nil
 			end
 		end)
 	end
@@ -135,12 +143,13 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 			coming = nil
 			if mark.read() and mark.inTest() then
 				markOwn(value)
-			elseif not leaving and value ~= 0 and value ~= service.QualityLevel.Value and isSaved(value) then
-				comeBy(service, value)
-				return
-			elseif value == 0 and (read(service).game or 0) ~= 0 then
-				-- Studio goes back to the one it saved.
-				mark.write(true)
+			else
+				-- From automatic Studio goes back to the one it saved.
+				mark.write(if value == 0 and (read(service).game or 0) ~= 0 then true else nil)
+				if not leaving and value ~= 0 and value ~= service.QualityLevel.Value then
+					comeBy(service, value)
+					return
+				end
 			end
 		end
 		service[name] = levelsByValue[value]
@@ -155,7 +164,9 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 		for _, property in properties do
 			local key, name = property[1], property[2]
 			if baseline[key] ~= nil then
-				if read(service)[key] == written[key] then
+				-- From automatic Studio may have gone back by itself.
+				local own = key == "play" and written[key] == 0 and api.isLeft()
+				if own or read(service)[key] == written[key] then
 					write(service, name, if lent and key == "play" then lent.own.Value else baseline[key], leaving)
 				end
 				baseline[key], written[key] = nil, nil
@@ -250,7 +261,7 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 			end
 			changedNames[#changedNames + 1] = key
 		end
-		return { ok = true, settings = current, before = before, changed = changedNames, maximum = maximum, left = isToEnd() }
+		return { ok = true, settings = current, before = before, changed = changedNames, maximum = maximum, left = action == "set" and isToEnd() or nil }
 	end
 
 	-- Studio can bring back a level of its own as it opens its bar of devices,
@@ -386,7 +397,7 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 	function api.arrive()
 		api.comeBack()
 		local giveUpAt = os.clock() + 3
-		while coming and os.clock() < giveUpAt do
+		while (coming or unsaved) and os.clock() < giveUpAt do
 			task.wait()
 		end
 	end

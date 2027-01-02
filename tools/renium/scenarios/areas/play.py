@@ -1868,9 +1868,11 @@ def graphics_quality_show_set_restore(ctx: Context):
         ctx.expect((maxed.pointer("/settings/edit"), maxed.pointer("/settings/play")) == (21, 21), f"gfx max: {maxed.json}")
         auto = ctx.rbx("gfx", "auto", timeout=60)
         ctx.expect((auto.pointer("/settings/edit"), auto.pointer("/settings/play")) == (0, 0), f"gfx auto: {auto.json}")
+        # Without a window Studio has no bar of devices, whose end makes the level automatic for good.
+        kept = HEADLESS and "without a window" in str(auto.get("note"))
         time.sleep(3)
         later = ctx.rbx("gfx", timeout=60)
-        ctx.expect((later.pointer("/settings/edit"), later.pointer("/settings/play")) == (0, 0), f"automatic also some time after gfx auto: {later.json}")
+        ctx.expect(later.pointer("/settings/edit") == 0 and (kept or later.pointer("/settings/play") == 0), f"automatic also some time after gfx auto: {later.json}, which said {auto.json}")
         ctx.expect_in("needs at least one", ctx.rbx("gfx", "set", ok=False, timeout=60).error, "gfx set alone")
         high = ctx.rbx("gfx", "set", "--edit", "22", ok=False, timeout=60)
         ctx.expect(high.code == 1 and "1 to 21" in high.error, f"gfx set --edit 22: {high.code} {high.error[:300]}")

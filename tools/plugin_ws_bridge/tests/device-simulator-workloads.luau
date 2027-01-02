@@ -659,6 +659,9 @@ do
 	same(renderSettings.QualityLevel.Value, 5, "that level after Studio's look")
 	pause = 0.5
 	advance(6)
+	graphics.handle({ action = "set", values = { play = 12 } })
+	graphics.arrive()
+	same(savedLevel, 6, "what a test that starts right after `rbx gfx` takes over")
 	graphics.handle({ action = "set", values = { play = 4 } })
 	graphics.arrive()
 	same(renderSettings.QualityLevel.Value, 4, "the level of a test that starts right after `rbx gfx`")
@@ -877,6 +880,16 @@ do
 	same(`{now.settings.play} {now.settings.game}`, "0 0", "the level some time after `rbx gfx auto`")
 	assert(not automatic.handle({ action = "set", values = { edit = 3 } }).left, "nothing is left to end")
 	automatic.handle({ action = "restore" })
+	savedLevel, renderSettings.QualityLevel = 10, levels[21]
+	automatic = quality()
+	assert(automatic.handle({ action = "set", values = { play = 0 } }).left)
+	renderSettings.QualityLevel = levels[14]
+	assert(not automatic.handle({ action = "restore" }).left, "a level that is wanted again is none to end")
+	advance(0.4)
+	savedLevel = 2
+	advance(0.4)
+	same(automatic.handle({}).settings.play, 21, "the level from before `rbx gfx auto`")
+	savedLevel, renderSettings.QualityLevel = 0, levels[0]
 	own({ device = "iPhone 7", pixelDensity = 326 })
 end
 
@@ -893,6 +906,10 @@ do
 	assert(started.ok, started.error)
 	advance(0.2)
 	same(edit.api.startStopPlay({}).mode, "multi", "a test with its own client processes")
+	local noticed = playRunning
+	playRunning = false
+	assert(edit.api.isInTest() and not edit.api.isPlayModeRunning(), "a test that Edit itself does not notice")
+	playRunning = noticed
 	simulator, joined = newSimulator(), false
 	local shown = switch("iPhone 16 Pro", "portrait")
 	same(screen(shown), "381x751 Portrait", "a client whose player has not joined yet")

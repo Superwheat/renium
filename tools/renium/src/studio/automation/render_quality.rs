@@ -227,7 +227,32 @@ pub(super) fn chunk_note(bridge: &BridgeServer, written: &str) -> Option<String>
     apart(&clients(bridge).ok()?, &edit.runtime_id, pid)
 }
 
-const STILL_SAVED: &str = "Studio still has the level it saved and goes back to it: end a simulated network and device first (`rbx net reset`, `rbx dev off`), then `rbx gfx auto` again";
+fn take_left(result: &mut Value) -> bool {
+    let fields = result.as_object_mut();
+    fields.is_some_and(|fields| fields.remove("left").is_some())
+}
+
+/// Ends the level that Studio saved and gives the levels there are then. Studio
+/// looks at its level twice a second, and its next look can bring one back.
+fn end_left(
+    end: &mut dyn FnMut() -> Result<()>,
+    ask: &mut dyn FnMut() -> Result<Value>,
+    wait: &dyn Fn(Duration),
+) -> Result<Value> {
+    for _ in 0..3 {
+        end()?;
+        wait(STUDIO_LOOKS);
+        let mut now = ask()?;
+        if !take_left(&mut now) {
+            return Ok(now["settings"].take());
+        }
+    }
+    let mut now = ask()?;
+    Ok(now["before"].take())
+}
+
+const STUDIO_LOOKS: Duration = Duration::from_millis(700);
+const STILL_SAVED: &str = "Studio goes back to the level it saved, as only the end of its bar of devices makes that automatic: end a simulated network and device first (`rbx net reset`, `rbx dev off`), then `rbx gfx auto` again. A Studio without a window has no such bar";
 
 pub(crate) fn result(
     parameters: &Value,
@@ -274,21 +299,25 @@ pub(crate) fn result(
         )
         .context("Render quality failed")?;
     ensure_plugin_api_ok(&result)?;
-    let fields = result.as_object_mut();
-    if fields.and_then(|fields| fields.remove("left")).is_some() {
-        device::restore(bridge, &pin.runtime_id)?;
-        let show = json!({ "action": "show", "client": false });
-        let now = bridge.call_for_selector_runtime_with_timeout(
-            "renderQuality",
-            show,
-            target,
-            None,
-            Some(&pin.runtime_id),
-            Some(Duration::from_secs(3)),
-        )?;
-        ensure_plugin_api_ok(&now)?;
-        result["settings"] = now["settings"].clone();
-        if now["settings"]["play"] != 0 || now["settings"]["game"] != 0 {
+    if take_left(&mut result) {
+        let automatic = json!({ "action": "set", "values": { "play": 0 }, "client": false });
+        let mut ask = || {
+            let answer = bridge.call_for_selector_runtime_with_timeout(
+                "renderQuality",
+                automatic.clone(),
+                target,
+                None,
+                Some(&pin.runtime_id),
+                Some(Duration::from_secs(3)),
+            )?;
+            ensure_plugin_api_ok(&answer)?;
+            Ok(answer)
+        };
+        if crate::studio::headless::of(pid).is_none() {
+            let mut end = || device::restore(bridge, &pin.runtime_id);
+            result["settings"] = end_left(&mut end, &mut ask, &thread::sleep)?;
+        }
+        if result["settings"]["game"] != 0 {
             result["note"] = json!(STILL_SAVED);
         }
     }
@@ -307,6 +336,27 @@ pub(crate) fn result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_graphics_are_set_again_where_studio_goes_back() {
+        for (returns, ended, play) in [(0, 1, 0), (1, 2, 0), (9, 3, 21)] {
+            let (mut ends, mut asked) = (0, 0);
+            let mut end = || {
+                ends += 1;
+                Ok(())
+            };
+            let mut ask = || {
+                asked += 1;
+                let settings = json!({ "play": 0 });
+                Ok(match asked <= returns {
+                    true => json!({ "settings": settings, "before": { "play": 21 }, "left": true }),
+                    false => json!({ "settings": settings, "before": settings }),
+                })
+            };
+            let now = end_left(&mut end, &mut ask, &|_| ()).unwrap();
+            assert_eq!((now["play"].as_i64(), ends), (Some(play), ended));
+        }
+    }
 
     #[test]
     fn a_process_hosting_several_clients_cannot_take_a_per_client_value() {

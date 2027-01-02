@@ -154,6 +154,17 @@ double Works() {
     return Seconds(Clock::now() - begun).count();
 }
 
+void WorksSlowerFromItsFirstPacket() {
+    const End server, player;
+    Asks(Ask::Slow, 1, 4);
+    CHECK(processor.Times() == 1);
+    player.send(server, 1);
+    CHECK(processor.Times() == 4);
+    Asks(Ask::Slow, 0, 1);
+    player.send(server, 1);
+    CHECK(processor.Times() == 1);
+}
+
 bool WorksSoMuchSlower() {
     const double alone = std::min(Works(), Works());
     Asks(Ask::Slow, 0, 4);
@@ -177,5 +188,6 @@ int main() {
 #endif
     Try(CarriesOnlySoMuch);
     KnowsItsOwnPort();
+    WorksSlowerFromItsFirstPacket();
     Try(WorksSoMuchSlower);
 }

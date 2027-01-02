@@ -535,7 +535,7 @@ function BridgePluginRuntime.start(context)
 			renderSettings:SetAttribute("ReniumLentLevel", value)
 		end,
 		inTest = function()
-			return RuntimeApi.isPlayModeRunning()
+			return RuntimeApi.isInTest()
 		end,
 	})
 	local BridgePerformance = requireChildModule("BridgePerformance")
