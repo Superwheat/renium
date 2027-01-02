@@ -4605,10 +4605,13 @@ fn a_reference_stays_where_its_target_has_another_name_in_a_service_that_is_not_
 {
     let named = "ps instances/ServerStorage.renium src/ServerStorage";
     let mut checks = Cases::default();
-    for (command, by_id, swapped) in ["ps -s ServerStorage", named]
+    for (command, by_id, swapped, is_new) in ["ps -s ServerStorage", named]
         .into_iter()
         .flat_map(|command| [false, true].map(|by_id| (command, by_id)))
         .flat_map(|(command, by_id)| [false, true].map(|swapped| (command, by_id, swapped)))
+        .flat_map(|(command, by_id, swapped)| {
+            [false, true].map(|is_new| (command, by_id, swapped, is_new))
+        })
     {
         checks.add(move |_| {
             let fixture = day_fixture()?;
@@ -4622,7 +4625,8 @@ fn a_reference_stays_where_its_target_has_another_name_in_a_service_that_is_not_
                     ("early", "Early", "ObjectValue", "root2"),
                 ],
             )?;
-            (day.studio.borrow_mut().nodes.get_mut("early").unwrap()).value = Some("kit".into());
+            (day.studio.borrow_mut().nodes.get_mut("early").unwrap()).value =
+                (!is_new).then(|| "kit".into());
             day.run("pl")?;
             let rename = |path: &str, name: &str| {
                 day.edit_row(json!({
@@ -4637,7 +4641,12 @@ fn a_reference_stays_where_its_target_has_another_name_in_a_service_that_is_not_
             let file = day.root.join(&day.scopes["ServerStorage"][0]);
             let mut store = SettingsBytecode::read_file(&file)?;
             let early = store.instances.iter_mut().find(|row| row.name == "Early");
-            let value = early.unwrap().properties.get_mut("Value").unwrap();
+            let path = json!({
+                "_type": "Ref", "pathSegments": ["ReplicatedStorage", "Tool", "Kit"],
+                "pathOrdinals": [1, 1, 1],
+            });
+            let value = &mut early.unwrap().properties;
+            let value = value.entry("Value").or_insert(path);
             value["pathSegments"][1] = json!(name);
             value.as_object_mut().unwrap().remove("debugId");
             if by_id {
@@ -4647,7 +4656,7 @@ fn a_reference_stays_where_its_target_has_another_name_in_a_service_that_is_not_
             for command in [command, "ps"] {
                 let answer = day.run(command)?;
                 let value = day.studio.borrow().nodes["early"].value.clone();
-                let what = format!("{command}, {by_id}, {swapped}: {answer}");
+                let what = format!("{command}, {by_id}, {swapped}, {is_new}: {answer}");
                 assert_eq!(value.as_deref(), Some("kit"), "{what}");
             }
             assert_eq!(day.studio.borrow().nodes["tool"].name, name);

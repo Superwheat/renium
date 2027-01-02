@@ -339,6 +339,21 @@ mod tests {
     }
 
     #[test]
+    fn an_update_clears_nothing_that_a_folder_of_renium_links_to() {
+        let root = folder("swap-linked");
+        let own = root.join("own");
+        fs::create_dir(&own).unwrap();
+        fs::write(own.join("notes.md"), "mine").unwrap();
+        let link = root.join("bin/guides/linked");
+        crate::automation::reconcile::create_symlink(&own, &link, true).unwrap();
+        let mut swap = swap(&root);
+        swap.put().unwrap();
+        drop(swap);
+        assert_eq!(fs::read_to_string(own.join("notes.md")).unwrap(), "mine");
+        assert!(link.exists());
+    }
+
+    #[test]
     fn an_update_that_fails_puts_everything_back() {
         let root = folder("swap-back");
         let mut swap = swap(&root);

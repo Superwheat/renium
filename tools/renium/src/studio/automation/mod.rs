@@ -10387,6 +10387,61 @@ mod play_state_tests {
     }
 
     #[test]
+    fn the_windows_of_a_test_that_was_stopped_are_closed_by_renium() {
+        if !crate::tests::support::runs_in_its_own_process(
+            "studio::automation::play_state_tests::the_windows_of_a_test_that_was_stopped_are_closed_by_renium",
+        ) {
+            return;
+        }
+        let mut windows = [(); 2].map(|()| crate::tests::support::sleeper());
+        let [server, other] = [0, 1].map(|at: usize| windows[at].id());
+        let bridge = Arc::new(solo_session(false).0);
+        runs_in(&bridge, 0, "edit", std::process::id());
+        runs_in(&bridge, 0, "server", server);
+        shortage::watch(Arc::clone(&bridge));
+        [server, other].into_iter().for_each(shortage::connects);
+        stop_play_session(&bridge, "edit", None, &thread::sleep).unwrap();
+        for window in &mut windows {
+            window.kill().unwrap();
+            window.wait().unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while shortage::before_end(other).is_none() {
+            assert!(Instant::now() < deadline, "one that nobody stopped");
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(shortage::before_end(server), None);
+    }
+
+    /// Only a player whose line was made slow needs the server for that.
+    #[test]
+    fn a_delay_for_a_player_at_full_speed_does_not_ask_for_its_server() {
+        // The values of Studio's own settings are held meanwhile.
+        if !crate::tests::support::runs_for_a_new_user(
+            "studio::automation::play_state_tests::a_delay_for_a_player_at_full_speed_does_not_ask_for_its_server",
+        ) {
+            return;
+        }
+        let bridge = fixture();
+        let info = play_info("player", "edit", BRIDGE_ROLE_PLAY_CLIENT, "Player1", 20);
+        data_model(
+            &bridge,
+            info,
+            |asked| json!({ "ok": true, "settings": asked["values"] }),
+        );
+        // An earlier Renium may have changed this one, as it is no newer.
+        runs_in(&bridge, 0, "player", std::process::id());
+        let set = |values: Value| {
+            let asked = json!({ "action": "set", "player": "Player1", "values": values });
+            network::result(&asked, &bridge, 1.0)
+        };
+        let told = set(json!({ "inDelay": 50.0, "slower": 1.0 })).unwrap();
+        assert_eq!(told["settings"]["inDelay"], 50.0);
+        let limited = set(json!({ "inRate": 64.0 })).unwrap_err().to_string();
+        assert!(limited.contains("server of this player"), "{limited}");
+    }
+
+    #[test]
     fn a_stop_ends_when_studio_crashes() {
         let mut studio = crate::tests::support::sleeper();
         let bridge = fixture();
