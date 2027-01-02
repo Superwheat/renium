@@ -317,6 +317,67 @@ do
 	assert(budgetChecks >= count * 4, "Large imports must yield through the shared work budget at item boundaries")
 	root:Destroy()
 end
+-- A root that Studio did not create is named, with the reason where it has one.
+for _, case in {
+	{ "TreeRoot", 'Studio did not create "TreeRoot" under ReplicatedStorage; a class Studio reserves' },
+	{ string.rep("n", 101), "Instance name has 101 bytes and Studio keeps 100: " .. string.rep("n", 40) .. "..." },
+} do
+	local prepared = group()
+	prepared.rootPaths = { { pathSegments = { "ReplicatedStorage", case[1] }, pathOrdinals = { 1, 1 } } }
+	prepared.target = { GetChildren = function() return {} end, GetFullName = function() return "ReplicatedStorage" end }
+	prepared.ctx = { finishNativeImportObservations = function() return { ReplicatedStorage = {} } end }
+	local completed, refusal = pcall(completeNative, prepared, 4)
+	assert(not completed and string.find(tostring(refusal), case[2], 1, true), tostring(refusal))
+end
+
+-- Who owns a package is asked once for each asset, and the groups of the
+-- account once in all: a question for each package trips Roblox's limit.
+do
+	local asked = { products = 0, groups = 0 }
+	local groupsAnswer = function() return { { Id = 7 }, { Id = 9 }, { Id = "x" }, "none" } end
+	local products = {
+		[11] = { Name = "Own", Creator = { CreatorType = "User", CreatorTargetId = 5, Name = "Me" } },
+		[12] = { Name = "Theirs", Creator = { CreatorType = "User", CreatorTargetId = 6, Name = "Other" } },
+		[13] = { Name = "Ours", Creator = { CreatorType = "Group", CreatorTargetId = 7, Name = "Group" } },
+		[14] = { Name = "Foreign", Creator = { CreatorType = "Group", CreatorTargetId = 8, Name = "Strangers" } },
+	}
+	local services = {
+		GroupService = { GetGroupsAsync = function(_, userId)
+			assert(userId == 5)
+			asked.groups += 1
+			return groupsAnswer()
+		end },
+		MarketplaceService = { GetProductInfo = function(_, assetId)
+			asked.products += 1
+			return assert(products[assetId], "no such asset")
+		end },
+		StudioService = { GetUserId = function() return 5 end },
+	}
+	local owner = luau.load(slice("\tlocal packageOwnershipCache:", "\t-- 0 for a link that names no package")
+		.. "\nreturn packageOwnership", { environment = {
+			game = { GetService = function(_, name) return services[name] end },
+			readProperty = function(link, name) return link[name] ~= nil, link[name] end,
+		} })()
+	local function link(assetId) return { PackageId = `rbxassetid://{assetId}` } end
+	groupsAnswer = function() error("busy") end
+	assert(select(2, owner(link(14))) == nil, "Without an answer nobody knows whose it is")
+	groupsAnswer = function() return { { Id = 7 }, { Id = 9 }, { Id = "x" }, "none" } end
+	asked.products, asked.groups = 0, 0
+	for _ = 1, 3 do
+		for assetId, owned in { [11] = true, [12] = false, [13] = true } do
+			local creator, own = owner(link(assetId))
+			assert(own == owned and creator.asset == products[assetId].Name and creator.id == products[assetId].Creator.CreatorTargetId,
+				`{assetId}: {own}`)
+		end
+	end
+	for assetId = 20, 60 do
+		products[assetId] = { Name = "More", Creator = { CreatorType = "Group", CreatorTargetId = assetId % 2 + 8, Name = "G" } }
+		assert(select(2, owner(link(assetId))) == (assetId % 2 == 1))
+	end
+	assert(asked.products == 44 and asked.groups == 1, `{asked.products} products, {asked.groups} group lists`)
+	assert(owner(link(99)) == nil and owner({}) == nil and owner({ PackageId = "" }) == nil)
+end
+
 place:Destroy()
 
 -- Rows bound to the receipted additions by parent and name. Studio hands out one

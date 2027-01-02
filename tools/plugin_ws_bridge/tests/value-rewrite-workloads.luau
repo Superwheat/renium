@@ -87,6 +87,48 @@ for _, row in { { { SourceType = kinds.None }, "", 0 }, { content(canonical), ""
 	} })()(instance("Model"), "ExplorerIconContent", row[2], nil, stats)
 	assert(writes == row[3] and stats.propertyUpdated == writes, "only content that differs is written")
 end
+-- What only functions read and write is known by the name it is saved under, and
+-- each value of a StyleRule is brought as one of its own.
+do
+	local parts: any = { Error = { Kind = {}, new = function(kind) return kind end } }
+	local environment = {
+		script = { Parent = parts, database = { Value = fs.readFile("tools/vendor/rbx-dom/rbx_dom_lua/src/database.json") } },
+		game = { GetService = function() return { JSONDecode = function(_, text) return serde.decode("json", text) end } end },
+		Enum = { Material = setmetatable({}, { __index = function() return {} end }) },
+		require = function(value) return value end,
+	}
+	for _, name in { "customProperties", "PropertyDescriptor" } do
+		parts[name] = luau.load(fs.readFile(`tools/plugin_ws_bridge/rbx_dom_lua/{name}.module.luau`), { environment = environment })()
+		environment.script[name] = parts[name]
+	end
+	environment.script.Error = parts.Error
+	local dom = luau.load(fs.readFile("tools/plugin_ws_bridge/rbx_dom_lua/init.module.luau"), { environment = environment })()
+	for className, values in parts.customProperties do
+		for name in values do
+			local found = dom.findCanonicalPropertyDescriptor(className, name)
+			assert(found ~= nil and found.name == name, `{className}.{name} is saved under another name`)
+		end
+	end
+	local decode = function(raw)
+		if type(raw) ~= "table" then return true, raw end
+		if raw._type ~= "Color3" then return false, "unknown" end
+		return true, `color {raw.r}`
+	end
+	first = assert(source:find("local function decodePropertyValue(", 1, true))
+	last = assert(source:find("local valuesEqual = BridgeValueEquality", first, true))
+	local decodeProperty = luau.load(source:sub(first, last - 1) .. "\nreturn decodePropertyValue", { environment = {
+		RbxDomModule = dom, decodeValue = decode, enumHintForProperty = function() return nil end,
+		BridgeEditorSync = { _quietValues = { isPacked = function() return false end } },
+	} })()
+	local rule = { ClassName = "StyleRule", props = { Gone = 1, Kept = 2 } }
+	function rule:GetProperties() return table.clone(self.props) end
+	function rule:SetProperty(name, value) self.props[name] = value end
+	local ok, value = decodeProperty(rule, "Properties", { Kept = 3, BackgroundColor3 = { _type = "Color3", r = 1 } }, {}, "ReplicatedStorage")
+	assert(ok and dom.writeProperty(rule, "Properties", value))
+	local _, held = dom.readProperty(rule, "Properties")
+	assert(equality.valuesEqual(held, { Kept = 3, BackgroundColor3 = "color 1" }) and equality.valuesEqual(rule.props, held), "the values of a rule")
+	assert(not decodeProperty(rule, "Properties", { Kept = { _type = "Other" } }, {}, "ReplicatedStorage"), "a value nobody knows")
+end
 -- A whole push asks what an instance holds that a new one does not.
 first = assert(source:find("TransactionState.defaultsByClass = {}", 1, true))
 last = assert(source:find("-- The instance each change names", first, true))

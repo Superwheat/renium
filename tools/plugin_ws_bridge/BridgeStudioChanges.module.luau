@@ -813,6 +813,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		-- serialized, so everything else is read after that.
 		local terrainRequired = relay.services.Workspace == true
 		local terrainPending = deferTerrainProof == true and terrainRequired
+		api.quiet.look()
 		local terrain = if terrainPending then nil else proofTerrain(terrainRequired)
 		if terrain == nil and not terrainPending then return nil, "Terrain proof unavailable" end
 		local attributes = if localObservation == nil then api.nativeAttributeProof() else {}
@@ -922,6 +923,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		if proof == nil or proof.id ~= id then
 			return false, if proofById(id) ~= nil then "a later proof followed it" else "proof retired"
 		end
+		api.quiet.look()
 		local matches, reason = matchesPushState(proof)
 		if not matches then return false, reason end
 		if deferTerrainProof == true and proof.terrainPending == true then
@@ -1802,6 +1804,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				names[beside] = true
 			end
 			state.written[instance] = names
+			api.quiet.wrote(instance)
 			writings += 1
 			if writings == 1 then
 				forgetWritten(0) -- the setter is yet to run, and its signals come after the first look
@@ -2151,6 +2154,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			while not done and os.clock() < deadline do
 				task.wait(math.min(1, deadline - os.clock()))
 				api.noteCollisionGroups()
+				api.quiet.glance()
 			end
 			if not done then
 				timedOut = true
@@ -4817,6 +4821,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	local function connectDescendantAdded(service: Instance, serviceName: string, signals: any): RBXScriptConnection
 		return service.DescendantAdded:Connect(function(instance)
 			state.arrived, state.arrivedTags = instance, CollectionService:GetTags(instance)
+			api.quiet.came(instance)
 			local journal = state.changeJournal
 			local nativeAdditions = if journal then journal.nativeAdditions else nil
 			-- The end of an import tells a proof of the whole service at once.
@@ -5050,6 +5055,28 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			observePropertyChange(Workspace, "Workspace", "CollisionGroupData")
 		end
 	end
+
+	api.quiet = config.quietValues.create(function(): { Instance }
+		local services = {}
+		for serviceName in allowedServices do
+			table.insert(services, game:FindService(serviceName))
+		end
+		return services
+	end, function(instance: Instance): boolean
+		return proofServiceOf(instance) ~= nil
+	end, function(instance: Instance, propertyName: string)
+		if changedAt then
+			noteChange()
+		end
+		if exportPropertyObserver then
+			exportPropertyObserver(instance, propertyName)
+		end
+		local serviceName = proofServiceOf(instance)
+		if serviceName ~= nil and state.watchedServices[serviceName] and state.syncbackProperties
+			and not state.onlyCodeMode and not shouldIgnoreInstance(instance, serviceName) then
+			recordInstancePropertyChange(instance, serviceName, propertyName)
+		end
+	end)
 
 	function api.watchChanges()
 		api.noteCollisionGroups()

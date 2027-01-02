@@ -405,7 +405,7 @@ fn process_report(args: &crate::cli::NativeProbeArgs) -> Result<Value> {
             "Scratch place does not exist: {}",
             file.display()
         );
-        crate::project::workflows::spawn_studio(executable, &[file.as_os_str()], None)?
+        crate::project::workflows::spawn_studio(executable, &[file.as_os_str()])?
     } else {
         args.pid.expect("clap requires --pid or --launch")
     };

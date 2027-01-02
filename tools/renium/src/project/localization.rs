@@ -35,6 +35,21 @@ pub(crate) fn entries(contents: &Value) -> Option<Vec<Entry>> {
     Some(entries)
 }
 
+/// `contents` with each example as `example`, where one has it as `examples`:
+/// Studio saves it so, and loses it when it loads that.
+pub(crate) fn with_examples_to_read(contents: &str) -> Option<String> {
+    if !contents.contains("\"examples\"") {
+        return None;
+    }
+    let mut entries = serde_json::from_str::<Vec<Entry>>(contents).ok()?;
+    for entry in &mut entries {
+        if let Some(example) = entry.remove("examples") {
+            entry.entry("example").or_insert(example);
+        }
+    }
+    serde_json::to_string(&entries).ok()
+}
+
 /// Whether two tables translate alike: Studio writes the entries in an order
 /// of its own.
 pub(crate) fn same_entries(left: &Value, right: &Value) -> bool {

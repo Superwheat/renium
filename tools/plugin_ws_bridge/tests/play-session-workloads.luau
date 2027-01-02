@@ -12,7 +12,7 @@ local function studio(role)
 		network[`{direction}NetworkMinDelayMs`], network[`{direction}NetworkJitterMs`] = 0, 0
 		network[`{direction}NetworkLossPercent`] = 0
 	end
-	local self = { network = network, later = {}, calls = {}, executions = 0, running = role ~= "edit", endTestWorks = true, refusals = 0 }
+	local self = { network = network, later = {}, calls = {}, front = {}, executions = 0, running = role ~= "edit", endTestWorks = true, refusals = 0 }
 	local now, waiting = 0, {}
 	local executor
 	local function resume(thread, ...)
@@ -124,6 +124,10 @@ local function studio(role)
 		bridgeRole = role,
 		networkSimulation = NetworkSimulation.create(function() return network end),
 		renderQuality = { isLeft = function() return false end, arrive = function() end, comeBack = function() end },
+		keepFront = function()
+			table.insert(self.front, "kept")
+			return function() table.insert(self.front, "back") end
+		end,
 		changedAt = function() end,
 		ownEdit = function() end,
 		assertRequestLeaseActive = function() end,
@@ -196,7 +200,9 @@ do
 	local closing = edit.play({})
 	assert(not closing.running and closing.executing, "a test whose close callbacks still run has not ended")
 	assert(closing.launchNonce == nil and closing.endedLaunchNonce == "first")
+	assert(table.concat(edit.front, " ") == "kept")
 	edit.finishTest(true)
+	assert(table.concat(edit.front, " ") == "kept back", "what stood in front comes back once the test has ended")
 	local ended = edit.play({})
 	assert(not ended.running and not ended.executing and ended.lastResult == true)
 	local second = edit.play({ start = true, launchNonce = "second" })
@@ -242,6 +248,7 @@ do
 	edit.play({ start = true, players = 2, launchNonce = "windows" })
 	edit.frame()
 	edit.finishTest()
+	assert(#edit.front == 0, "a test in windows of its own moves nothing in Studio")
 	local over = edit.play({})
 	assert(not over.running and not over.starting, "a multiplayer test that ends by itself leaves nothing running")
 	assert(over.endedLaunchNonce == "windows", "its closing windows are told apart from a running test")

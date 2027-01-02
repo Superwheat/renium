@@ -214,6 +214,7 @@ pub(super) fn play(operation: u16, parameters: &Value) -> Result<StartStopPlayAr
     let probe = boolean(object, "probe")?;
     Ok(StartStopPlayArgs {
         owned_launch: string(object, "ownedLaunch"),
+        users_play: boolean(object, "usersPlay")?,
         fixture: Default::default(),
         bridge: bridge(object)?,
         start: operation == op::PLAY_START && add_players.is_none() && !leave && !probe,
@@ -247,6 +248,7 @@ pub(super) fn play(operation: u16, parameters: &Value) -> Result<StartStopPlayAr
             .map(Option::<Preset>::deserialize)
             .transpose()?
             .flatten(),
+        pf: optional_number(object, "pf")?,
         until: None,
         client_until: None,
         until_console: None,

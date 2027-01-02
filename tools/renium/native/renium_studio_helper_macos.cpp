@@ -45,6 +45,7 @@
 #include <utility>
 #include <vector>
 #include "renium_code_patch_macos.h"
+#include "renium_fps_policy.h"
 #include "renium_studio_history.h"
 #include "renium_studio_terrain.h"
 #include "renium_task_context_macos.h"
@@ -57,7 +58,7 @@ extern "C" bool ReniumKeepPlayerInput();
 extern "C" void ReniumHoldPanels();
 extern "C" void ReniumReleasePanelsAfter(int connection);
 extern "C" void ReniumHoldMouse(bool starts, int connection);
-void ReniumFilm(const std::string& name, double fps, int host, bool whole);
+void ReniumFilm(const std::string& name, double fps, int host, std::uint32_t kind);
 extern "C" bool ReniumStudioIsActive();
 void ReniumStudioWindow(const std::string&, std::vector<unsigned char>&);
 void ReniumStudioView(const std::string&, std::vector<unsigned char>&);
@@ -2284,6 +2285,7 @@ static bool ResolveImageText(
 using LeavesOut = bool (*)(void*, void*, void*, void*, void*, void*, void*, void*);
 static std::atomic<std::uint64_t> drawAllUntil{0}, drawnAnyway{0};
 static std::atomic<std::int32_t> holds{0};
+static std::atomic<std::uint32_t> mostFrames{0};
 static std::atomic<LeavesOut> leavesOut{nullptr};
 static std::array<std::int32_t, 3> frameFields{};
 static std::atomic<LeavesOut>* leavesOutSlot = nullptr;
@@ -2294,7 +2296,13 @@ static bool DrawAll(void* self, void* a, void* b, void* c, void* d, void* e, voi
     const auto field = [&](std::int32_t at) { return reinterpret_cast<std::int32_t*>(static_cast<char*>(self) + at); };
     const auto held = *field(count);
     holds.store(held, std::memory_order_relaxed);
-    const bool lifted = held > 0 && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < drawAllUntil.load(std::memory_order_relaxed);
+    const bool all = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < drawAllUntil.load(std::memory_order_relaxed);
+    if (const auto most = mostFrames.load(std::memory_order_relaxed); all && most > 0)
+    {
+        static auto& pace = *new renium_fps::Pace;
+        std::this_thread::sleep_for(pace.Waits(self, renium_fps::Pace::Clock::now(), most));
+    }
+    const bool lifted = held > 0 && all;
     if (lifted)
         *field(counter) = last;
     const bool left = leavesOut.load(std::memory_order_acquire)(self, a, b, c, d, e, f, g);
@@ -2315,20 +2323,25 @@ static void Replace(std::atomic<LeavesOut>* slot, LeavesOut from, LeavesOut to)
 }
 
 // 0 asks, 1 lets Studio leave out frames again, 2 has it draw all of them for
-// the next five seconds.
+// the next five seconds, or no more a second than the last of the fields says.
 static void DrawFrames(const Request& request, const std::string& fields)
 {
     static std::mutex mutex;
     std::lock_guard<std::mutex> lock(mutex);
     if (request.reserved == 2)
     {
+        std::uint32_t most = 0;
+        if (fields.size() == sizeof(frameFields) + sizeof(most))
+            std::memcpy(&most, fields.data() + sizeof(frameFields), sizeof(most));
+        else if (fields.size() != sizeof(frameFields))
+            throw std::runtime_error("invalid frame request");
         if (!leavesOutSlot)
         {
             std::intptr_t slide = 0;
             const auto header = MainStudioImage(slide);
             std::string error;
             std::uintptr_t slot = 0, method = 0;
-            if (fields.size() != sizeof(frameFields) || !header ||
+            if (!header ||
                 !ResolveImageText(header, slide, request, request.executeRva, method, error))
                 throw std::runtime_error(error.empty() ? "invalid frame request" : error);
             slot = method - request.executeRva + request.factoryRva;
@@ -2338,6 +2351,7 @@ static void DrawFrames(const Request& request, const std::string& fields)
             Replace(found, leavesOut, DrawAll);
             leavesOutSlot = found;
         }
+        mostFrames = most;
         drawAllUntil = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 5'000'000'000;
     }
     else if (request.reserved == 1)
@@ -2497,12 +2511,12 @@ static bool HandleClient(int client)
         const auto fps = std::bit_cast<double>(request.factoryRva);
         try
         {
-            // Kind 1 only asks whether this helper records, and 2 takes whole pictures.
-            if (request.titleLength != 0 || request.executeRva > INT32_MAX || request.reserved > 2 ||
+            // 1 only asks whether this helper records, and a kind comes twice as large.
+            if (request.titleLength != 0 || request.executeRva > INT32_MAX || request.reserved > 4 ||
                 (request.reserved != 1 && (path.empty() || (fps != 0 && !(fps >= 1 && fps <= 60)))))
                 throw std::runtime_error("invalid recording request");
             if (request.reserved != 1)
-                ReniumFilm(path, fps, static_cast<int>(request.executeRva), request.reserved == 2);
+                ReniumFilm(path, fps, static_cast<int>(request.executeRva), request.reserved / 2);
             response.status = 0;
         }
         catch (const std::exception& error) { SetError(response, error.what()); }

@@ -6488,6 +6488,12 @@ updateMouse()
 			or (editModeOk and editModeActive == false)
 	end
 
+	-- Edit of a Studio without a window does not notice a test with processes of
+	-- its own.
+	function api.isInTest()
+		return playSession.active or api.isPlayModeRunning()
+	end
+
 	local function releasePlayOwnership()
 		playSession.mode = nil
 		playSession.players = nil
@@ -6584,6 +6590,8 @@ updateMouse()
 	end
 
 	local function executeStudioTest(token, mode, testArgs, firstPlayers)
+		-- Two players and more have windows of their own.
+		local isOver = if mode == "multi" then nil else runtimeContext.keepFront()
 		local function execute()
 			if mode == "run" then
 				return StudioTestService:ExecuteRunModeAsync(testArgs)
@@ -6604,6 +6612,9 @@ updateMouse()
 				break
 			end
 			ok, result = pcall(execute)
+		end
+		if isOver then
+			isOver()
 		end
 		playSession.executionPending = false
 		if playSession.token ~= token then
@@ -6900,6 +6911,7 @@ updateMouse()
 			launchNonce = status.launchNonce,
 			teamCreate = RunService:IsEdit() and #game:GetService("Players"):GetChildren() > 0,
 			placeVersion = game.PlaceVersion,
+			graphics = if RunService:IsEdit() then runtimeContext.renderQuality.told() else nil,
 			changedAt = runtimeContext.changedAt(),
 		}
 	end

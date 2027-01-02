@@ -485,6 +485,7 @@ function BridgePluginRuntime.start(context)
 		return epoch
 	end
 	Config.collisionGroups = CollisionGroupsModule
+	Config.quietValues = requireChildModule("BridgeQuietValues")
 	Config.terrainProof = requireChildModule("BridgeTerrainProof").create(ConnectionModule.profileStep)
 	Config.studioChanges = forEditing("BridgeStudioChanges", Config, ALLOWED_SERVICES)
 	pause()
@@ -503,26 +504,28 @@ function BridgePluginRuntime.start(context)
 	local networkSimulation = requireChildModule("BridgeNetworkSimulation").create(function()
 		return settings():GetService("NetworkSettings")
 	end)
-	local lentLevel = SETTINGS_PREFIX .. "lentLevel"
-	if RunService:IsEdit() and plugin:GetSetting(lentLevel) == true then
-		plugin:SetSetting(lentLevel, nil)
+	-- All of one Studio process has these settings in common and no other has: a
+	-- test with processes of its own, and another Studio, each have their own mark.
+	local renderSettings = settings():GetService("RenderSettings")
+	if RunService:IsEdit() and renderSettings:GetAttribute("ReniumLentLevel") == true then
+		renderSettings:SetAttribute("ReniumLentLevel", nil)
 	end
 	local RuntimeApi
 	local renderQuality = requireChildModule("BridgeRenderQuality").create(function()
-		return settings():GetService("RenderSettings")
+		return renderSettings
 	end, function()
 		return UserSettings():GetService("UserGameSettings")
 	end, Enum.QualityLevel:GetEnumItems(), if RunService:IsClient() and not RunService:IsEdit()
 		then { before = RunService.RenderStepped, after = RunService.PreAnimation }
 		else nil, {
 		read = function()
-			return plugin:GetSetting(lentLevel)
+			return renderSettings:GetAttribute("ReniumLentLevel")
 		end,
 		write = function(value)
-			plugin:SetSetting(lentLevel, value)
+			renderSettings:SetAttribute("ReniumLentLevel", value)
 		end,
 		inTest = function()
-			return RuntimeApi.isPlayModeRunning()
+			return RuntimeApi.isInTest()
 		end,
 	})
 	local BridgePerformance = requireChildModule("BridgePerformance")
@@ -541,6 +544,9 @@ function BridgePluginRuntime.start(context)
 		isSavedChange = Config.studioChanges.isSavedChange,
 		networkSimulation = networkSimulation,
 		renderQuality = renderQuality,
+		keepFront = function()
+			return requireChildModule("BridgeScriptDocuments").keepFront()
+		end,
 		watchDrawing = watchDrawing,
 		runtimeId = Config.bridgeRuntimeId,
 		bridgeRole = Config.bridgeRole,
@@ -602,6 +608,9 @@ function BridgePluginRuntime.start(context)
 		move = function(instance, parent)
 			Config.moveQuietly(instance, parent)
 		end,
+		unseen = function(change)
+			Config.unseen(change)
+		end,
 	})
 	local effects = whenNeeded("BridgeEffects")
 	Config.looks = whenNeeded("BridgeLooks", {
@@ -637,15 +646,30 @@ function BridgePluginRuntime.start(context)
 	if RunService:IsEdit() then
 		Config.looks.watch()
 	end
-	function Config.moveQuietly(instance, parent)
+	-- What Renium changes for a moment is no edit, neither for the files nor for
+	-- the user's undo or for Studio, which would ask to save it.
+	function Config.unseen(change)
 		if not RunService:IsEdit() then
-			instance.Parent = parent
-			return
+			return change()
 		end
+		requireChildModule("BridgeRun").withoutTrace(change)
+	end
+	local function quietly(expect, change)
 		BridgePluginRuntime.withSuppression(Config.studioChanges, function()
-			Config.studioChanges.expectParentChange(instance, parent)
-			instance.Parent = parent
+			expect()
+			Config.unseen(change)
 		end)
+	end
+	function Config.moveQuietly(instance, parent)
+		local function move()
+			instance.Parent = parent
+		end
+		if not RunService:IsEdit() then
+			return move()
+		end
+		quietly(function()
+			Config.studioChanges.expectParentChange(instance, parent)
+		end, move)
 	end
 	function Config.followSounds()
 		return requireChildModule("BridgeSounds").follow(RuntimeApi.pathOf)
@@ -707,14 +731,15 @@ function BridgePluginRuntime.start(context)
 			return device
 		end,
 		set = function(instance, property, value)
-			if not RunService:IsEdit() then
+			local function set()
 				instance[property] = value
-				return
 			end
-			BridgePluginRuntime.withSuppression(Config.studioChanges, function()
+			if not RunService:IsEdit() then
+				return set()
+			end
+			quietly(function()
 				Config.studioChanges.expectPropertyEvent(instance, property, value)
-				instance[property] = value
-			end)
+			end, set)
 		end,
 	})
 	Config.creatorApi = whenNeeded("BridgeCreatorApi", {
@@ -3091,6 +3116,7 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.setEditorPushReviewDecision = ui.setEditorPushReviewDecision
 
 	Config.bridgeMethodHandlers.beginEditorBinaryExport = function(p)
+		Config.studioChanges.quiet.look()
 		return editorSync.beginBinaryExport(p)
 	end
 	Config.bridgeMethodHandlers.awaitEditorBinaryExport = editorSync.awaitBinaryExport
@@ -3532,7 +3558,7 @@ function BridgePluginRuntime.start(context)
 		local ownPlayer = requireChildModule("BridgePlayer").create(RuntimeApi.coveredBy, BridgePace.unixMillis)
 		ownPlayer.tellTo(RuntimeApi.news)
 		Config.looks.watchLight()
-		task.spawn(requireChildModule("BridgeSounds").watch, RuntimeApi.pathOf, RuntimeApi.news)
+		task.spawn(requireChildModule("BridgeSounds").watch, RuntimeApi.pathOf, RuntimeApi.news, pace.onReal)
 		local readScreen, followScreen = requireChildModule("BridgeScreen").create(RuntimeApi.gui, Config.followSounds, Config.units.followed)
 		Config.bridgeMethodHandlers.playerState = ownPlayer.playerState
 		Config.bridgeMethodHandlers.readScreen = readScreen
@@ -3708,6 +3734,9 @@ function BridgePluginRuntime.start(context)
 			or method == "cancelEditorReconcile"
 			or method == "cancelEditorPushReview"
 			or method == "finishEditorBinaryExport"
+		if Config.bridgeRole == "edit" and Config.methodsAfterDrag[method] and params.ownRead ~= true then
+			requireChildModule("BridgeRun").awaitDrag()
+		end
 		Config.studioChanges.noteCollisionGroups()
 		if params.serverChunks and Config.bridgeRole == "play-client" then
 			RuntimeApi.awaitServer(params.serverChunks)
@@ -3748,6 +3777,19 @@ function BridgePluginRuntime.start(context)
 		return answer
 	end
 
+	-- What changes the place, its history or what Studio shows.
+	Config.methodsAfterDrag = {
+		applyEditorChanges = true,
+		beginEditorTransaction = true,
+		commitEditorTransaction = true,
+		finishEditorBinaryImport = true,
+		executeLuau = true,
+		startStopPlay = true,
+		insertAsset = true,
+		generateModel = true,
+		placeMade = true,
+		multiEdit = true,
+	}
 	Config.bridgeExclusiveMethods = {
 		applyEditorChanges = true,
 		beginEditorTransaction = true,

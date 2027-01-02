@@ -4,7 +4,10 @@ local fs = require("@lune/fs")
 local luau = require("@lune/luau")
 
 local function load(name)
-	return luau.load(fs.readFile(`tools/plugin_ws_bridge/{name}.module.luau`))()
+	-- What a module starts goes on until it waits.
+	local task = { spawn = function(act) coroutine.wrap(act)() end, wait = coroutine.yield }
+	local source = fs.readFile(`tools/plugin_ws_bridge/{name}.module.luau`)
+	return luau.load(source, { environment = { task = task } })()
 end
 
 -- Settings that take what `takes` makes of a value.
@@ -43,7 +46,7 @@ do
 	local quality = { EditQualityLevel = levels[1], QualityLevel = levels[2] }
 	local stuck = false
 	local service = settingsOf(quality, function(name, value)
-		if name == "QualityLevel" and value.Value == 2 or stuck and value.Value == 0 then
+		if value.Value == 0 and (name == "QualityLevel" or stuck) then
 			error(`{name} is locked`, 0)
 		end
 		return value
@@ -54,8 +57,10 @@ do
 		return { SavedQualityLevel = levels[1] }
 	end, levels, nil, { read = function()
 		return nil
+	end, write = function() end, inTest = function()
+		return false
 	end })
-	local change = { action = "set", values = { edit = 2, play = 2 } }
+	local change = { action = "set", values = { edit = 2, play = 0 } }
 	local ok, problem = pcall(api.handle, change)
 	assert(not ok and problem == "QualityLevel is locked", problem)
 	assert(quality.EditQualityLevel.Value == 0 and quality.QualityLevel.Value == 1, "both are as they were")

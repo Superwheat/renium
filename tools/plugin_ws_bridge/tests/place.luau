@@ -325,7 +325,7 @@ function module.new(services: { string }, given: { [string]: any }?)
 		RunService = { Heartbeat = setmetatable({ Wait = function() place.frames += 1 end }, { __index = signal() }) },
 		Selection = { Get = function() return selection end, Set = function(_, chosen) selection = chosen end },
 		SerializationService = {},
-		ScriptContext = { SetTimeout = function() end }, ContentProvider = {}, Players = {},
+		ScriptContext = { SetTimeout = function() end }, ContentProvider = {}, Players = {}, StudioService = {},
 		MaterialService = {}, PhysicsService = {}, HttpService = { GenerateGUID = function()
 			place.count += 1
 			return `guid-{place.count}`
