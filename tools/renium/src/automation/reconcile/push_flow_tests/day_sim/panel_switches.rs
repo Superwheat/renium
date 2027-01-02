@@ -113,10 +113,10 @@ impl<'a> Work<'a> {
 
     fn rows(&self) -> Result<Vec<FileRow>> {
         let mut rows = Vec::new();
+        let there = self.day.stores()?;
         for (service, [store, _]) in self.day.scopes.iter() {
-            let store = self.day.root.join(store);
-            if store.is_file() {
-                let store = SettingsBytecode::read_file(&store)?;
+            if there.contains(store) {
+                let store = SettingsBytecode::read_file(&self.day.root.join(store))?;
                 rows.extend((store.instances.iter()).map(|row| (service.clone(), row.clone())));
             }
         }
@@ -138,9 +138,10 @@ impl<'a> Work<'a> {
         let mut found = BTreeSet::new();
         let state = pair_state(self.day.context, self.day.bridge)?.state;
         let last = super::super::super::types::last_synced_files(&state);
+        let there = self.day.stores()?;
         for [store, _] in self.day.scopes.values() {
-            let at = self.day.root.join(store);
-            let files = at.is_file().then(|| SettingsBytecode::read_file(&at));
+            let files = there.contains(store);
+            let files = files.then(|| SettingsBytecode::read_file(&self.day.root.join(store)));
             let synced = last.as_ref().and_then(|last| last.kept(store));
             let synced = synced.map(|bytes| decode_settings_bytecode(&bytes));
             for rows in files.into_iter().chain(synced) {

@@ -1604,13 +1604,32 @@ impl<'a> Day<'a> {
             .collect())
     }
 
+    /// Which of the stores of its services are there.
+    fn stores(&self) -> Result<BTreeSet<PathBuf>> {
+        let mut found = BTreeSet::new();
+        for folder in (self.scopes.values()).filter_map(|[store, _]| store.parent()) {
+            if found.contains(folder) {
+                continue;
+            }
+            found.insert(folder.to_path_buf());
+            let Ok(entries) = fs::read_dir(self.root.join(folder)) else {
+                continue;
+            };
+            for entry in entries {
+                found.insert(folder.join(entry?.file_name()));
+            }
+        }
+        Ok(found)
+    }
+
     fn file_marks(&self, one: Option<&str>) -> Result<Marks> {
+        let there = self.stores()?;
         let mut marks = Marks::new();
         let mut names = BTreeSet::new();
         let scopes = self.scopes.iter();
         let scopes = scopes.filter(|(service, _)| one.is_none_or(|one| one == *service));
         for [store, folder] in scopes.map(|(_, scope)| scope) {
-            if self.root.join(store).is_file() {
+            if there.contains(store) {
                 let document = SettingsBytecode::read_file(&self.root.join(store))?;
                 for instance in document
                     .instances
