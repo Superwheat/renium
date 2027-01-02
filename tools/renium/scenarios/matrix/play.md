@@ -103,7 +103,7 @@ Platform: any. Console lines must come from the game, not a runner (PLAY-045): u
 
 ## H. Input: `ui`, `pr`, `ty`, `go`, `inp`
 
-Platform: virtual input on Windows and macOS, no focus or visible window; macOS runs its input-shield helper on every call (mod.rs:2256), so Mac rows need the GUI session; the Windows shield runs only on the RENIUM_INPUT_OS path (PLAY-095).
+Platform: virtual input on Windows and macOS, no focus or visible window; the Windows shield runs only on the RENIUM_INPUT_OS path (PLAY-095).
 
 | id | feature | precondition | action | must-hold | how proven | covered by | size |
 |---|---|---|---|---|---|---|---|

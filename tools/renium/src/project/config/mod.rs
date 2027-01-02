@@ -86,8 +86,8 @@ use projection::{
 pub use projection::{
     compiled_files_to_studio_filters, compiled_files_to_studio_ignore_unknown_targets, map_sources,
     nothing_to_build, project_requires_temporary_stage, project_structural_store,
-    project_structural_store_path, stage_one_service, stage_project, stage_project_cached,
-    staged_target_is_declarative, unbuilt_sources_note,
+    project_structural_store_path, stage_captured, stage_one_service, stage_project,
+    stage_project_cached, staged_target_is_declarative, unbuilt_sources_note,
 };
 #[cfg(test)]
 pub(crate) use syncback::parts_of_mapped;
@@ -1384,8 +1384,11 @@ struct StageRecord {
     /// Whether its scripts are left at their sources (`lent`).
     #[serde(skip)]
     lends: bool,
+    /// Whether a folder that a file makes a script is one at once.
+    #[serde(skip)]
+    sends: bool,
     /// Whether it has folders that a file makes scripts, which a copy that
-    /// `lends` has as those.
+    /// `sends` has as those.
     #[serde(default)]
     leaves_folders: bool,
     /// Whether files of one name are an instance each (`rows_of_folder`).
@@ -2154,7 +2157,17 @@ pub(crate) fn sources_elsewhere(loaded: &LoadedProject) -> Result<Vec<PathBuf>> 
 /// These sources, each with the project file that names it.
 type TakenElsewhere = Arc<[(PathBuf, PathBuf)]>;
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread worked out the places of a project, and what
+    /// projects in its folders take in from elsewhere. Both take longer the more
+    /// it maps.
+    pub(crate) static LOOKED_UP: [std::cell::Cell<usize>; 2] = const { [const { std::cell::Cell::new(0) }; 2] };
+}
+
 fn taken_elsewhere(loaded: &LoadedProject) -> Result<TakenElsewhere> {
+    #[cfg(test)]
+    LOOKED_UP.with(|[_, elsewhere]| elsewhere.update(|count| count + 1));
     if !maps_folder_projects(loaded)? {
         return Ok(Arc::default());
     }
@@ -2692,6 +2705,8 @@ impl<'a> StagedPlaces<'a> {
     }
 
     fn mounted(loaded: Cow<'a, LoadedProject>, mounted: bool) -> Result<Self> {
+        #[cfg(test)]
+        LOOKED_UP.with(|[places, _]| places.update(|count| count + 1));
         let mappings = project_target_source_mappings(&loaded, mounted)?.into_iter();
         let owners = mappings.map(|mapping| {
             let target = mapping.target.iter().collect();
@@ -6424,6 +6439,32 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn nothing_is_looked_up_elsewhere_for_a_folder_of_the_project() -> Result<()> {
+        let root = crate::tests::support::temp_dir("looked-up");
+        let shared = root.join("shared");
+        fs::create_dir(&shared)?;
+        let script = shared.join("A.luau");
+        fs::write(&script, "return 1")?;
+        let tree = r#"{"name":"x","tree":{"$className":"DataModel","ReplicatedStorage":{"Shared":{"$path":"shared"}}}}"#;
+        fs::write(root.join("default.project.json"), tree)?;
+        let loaded = load_project(None, Some(&root))?;
+        let looked_up = || LOOKED_UP.with(|counts| counts.each_ref().map(|count| count.take()));
+        looked_up();
+        scripts_of_folder::<()>(&loaded, &shared, Vec::new())?;
+        assert_eq!(looked_up(), [0, 0], "a folder without scripts");
+        let scripts = scripts_of_folder(&loaded, &shared, vec![(script.clone(), ())])?;
+        assert_eq!((scripts.len(), looked_up()), (1, [1, 0]), "a folder");
+        drop(stage_project_cached(&loaded, &[])?);
+        fs::write(&script, "return 2, 3")?;
+        looked_up();
+        let stage = stage_project_cached(&loaded, std::slice::from_ref(&script))?;
+        assert_eq!(looked_up()[1], 0, "a changed script");
+        let staged = stage.root().join("ReplicatedStorage/Shared/A.luau");
+        assert_eq!(fs::read_to_string(staged)?, "return 2, 3");
+        Ok(())
+    }
+
     /// With what it names in another service, which its files name by path.
     #[test]
     fn a_service_composed_alone_is_as_in_the_whole_project() -> Result<()> {
@@ -7372,6 +7413,65 @@ mod tests {
         Ok(())
     }
 
+    /// Studio edited one of two alike scripts and renamed the other, so neither the
+    /// last sync nor the text tells which is left.
+    #[test]
+    fn an_edit_beside_a_renamed_script_alike_reaches_its_own_file() -> Result<()> {
+        use crate::settings::bytecode::SettingsBytecode;
+        use crate::snapshot::export::SyncedFiles;
+        use crate::system::{files::sha256_hex, path_map::PathMap};
+        let shared = Path::new("src/shared");
+        let project = r#"{ "name": "T", "tree": { "$path": "main.luau" } }"#;
+        let files = [
+            ("T.luau", "return 'script'"),
+            ("T/main.luau", "return 'project'"),
+            ("T/default.project.json", project),
+        ];
+        // The row that Studio renamed, its staged file and that of the other.
+        for (row, renamed, left, edited) in [
+            (1, "T/init.luau", "T.luau", "T.luau"),
+            (2, "T.luau", "T/init.luau", "T/main.luau"),
+        ] {
+            let root = crate::tests::support::temp_dir("alike-renamed");
+            fs::create_dir_all(root.join(shared).join("T"))?;
+            let mut hashes = PathMap::new();
+            for (file, text) in files {
+                fs::write(root.join(shared).join(file), text)?;
+                hashes.insert(shared.join(file), sha256_hex(text.as_bytes()));
+            }
+            fs::write(
+                root.join("default.project.json"),
+                r#"{ "name": "x", "tree": { "$className": "DataModel", "ReplicatedStorage": { "$path": "src/shared" } } }"#,
+            )?;
+            let last = SyncedFiles {
+                path: root.join(".renium/last"),
+                hashes: Arc::new(hashes),
+                ..Default::default()
+            };
+            for (file, text) in files {
+                last.keep(&shared.join(file), text)?;
+            }
+            let loaded = load_project(None, Some(&root))?;
+            let stage = stage_project(&loaded)?.dated();
+            let service = stage.root().join("ReplicatedStorage");
+            let store = crate::system::files::service_settings_path(&service);
+            let mut document = SettingsBytecode::read_file(&store)?;
+            document.instances[row].name = "Moved".into();
+            document.write_file(&store)?;
+            fs::rename(service.join(renamed), service.join("Moved.luau"))?;
+            fs::write(service.join(left), "return 'edited'")?;
+            syncback_project_projection(&loaded, &stage, Some(&last), &mut Default::default())?;
+            let now = |file| fs::read_to_string(root.join(shared).join(file));
+            assert_eq!(now(edited)?, "return 'edited'");
+            if edited == "T.luau" {
+                assert_eq!(now("T/main.luau")?, "return 'project'");
+            } else {
+                assert_eq!(now("Moved.luau")?, "return 'script'");
+            }
+        }
+        Ok(())
+    }
+
     /// A script beside a project of its name whose file went since is still there in
     /// Studio as that file, and no copy of the project.
     #[test]
@@ -7874,6 +7974,68 @@ mod tests {
         .unwrap();
         assert_eq!(value["url"], "https://example.com//x");
         assert_eq!(value["items"], json!([1, 2]));
+    }
+
+    /// What one instance changed in Studio goes into the store beside what
+    /// stands there only where no filter may keep some of it from the files.
+    #[test]
+    fn a_pull_of_one_instance_asks_the_filters_first() {
+        let root = crate::tests::support::temp_dir("filters-of-one");
+        let path = root.join("renium.project.jsonc");
+        for (filters, taken) in [
+            ("[]", true),
+            (
+                r#"[{"class": "Part", "direction": "files-to-studio"}]"#,
+                true,
+            ),
+            (r#"[{"class": "Part", "action": "include"}]"#, true),
+            (r#"[{"class": "Part"}]"#, false),
+            (
+                r#"[{"class": "Part", "direction": "studio-to-files"}]"#,
+                false,
+            ),
+        ] {
+            let project = format!(r#"{{"schemaVersion": 1, "filters": {filters}}}"#);
+            fs::write(&path, project).unwrap();
+            let own = OwnFiles::of(&load_project(None, Some(&root)).unwrap()).unwrap();
+            assert!(own.hold("Workspace"), "{filters}");
+            assert_eq!(own.take("Workspace"), taken, "{filters}");
+        }
+    }
+
+    /// A filter may have one condition alone, whichever it is, and none
+    /// without any.
+    #[test]
+    fn each_condition_of_a_filter_holds_alone() {
+        let of = |name: &str| BTreeSet::from([name.to_string()]);
+        let (tags, attributes, properties) = (of("Door"), of("Price"), of("Color"));
+        let candidate = FilterCandidate {
+            id: "editor:1",
+            path: "Workspace/Hall/Gate",
+            name: "Gate",
+            class: "Part",
+            tags: &tags,
+            attributes: &attributes,
+            properties: &properties,
+        };
+        let held = |rule: Value| {
+            let rule = serde_json::from_value::<FilterRule>(rule).unwrap();
+            filter_matches(&rule, &candidate, FilterScope::Any).unwrap()
+        };
+        for (condition, its, other) in [
+            ("glob", "Workspace/Hall/**", "Workspace/Yard/**"),
+            ("name", "Gate", "Hall"),
+            ("class", "Part", "BasePart"),
+            ("isA", "BasePart", "Model"),
+            ("tag", "Door", "Wall"),
+            ("attribute", "Price", "Cost"),
+            ("property", "Color", "Size"),
+            ("id", "editor:1", "editor:2"),
+        ] {
+            assert!(held(json!({condition: its})), "{condition}");
+            assert!(!held(json!({condition: other})), "{condition}");
+        }
+        assert!(!held(json!({})));
     }
 
     #[test]

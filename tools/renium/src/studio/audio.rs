@@ -448,3 +448,20 @@ fn identity(pid: u32) -> Option<String> {
         crate::studio::performance::audio_process_identity(pid)
     }
 }
+
+#[test]
+fn the_history_of_the_sound_of_a_studio_stays_short() {
+    let dir = crate::tests::support::temp_dir("audio-history");
+    fs::create_dir_all(&dir).unwrap();
+    let read = |name: &str| fs::read_to_string(dir.join(name)).unwrap_or_default();
+    record(&dir, "mute focused=false");
+    record(&dir, "off focused=true");
+    let lines = read("history.log");
+    let lines = lines.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].starts_with("20") && lines[0].ends_with(" mute focused=false"));
+    fs::write(dir.join("history.log"), "x".repeat(256 * 1024 + 1)).unwrap();
+    record(&dir, "auto");
+    assert_eq!(read("history.log").lines().count(), 1);
+    assert!(read("history.1.log").starts_with("xx"));
+}

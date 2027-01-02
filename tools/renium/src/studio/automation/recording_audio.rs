@@ -162,7 +162,12 @@ impl AudioMixer {
                 && nominal_pos >= emitted_frames as f64);
         if must_resync {
             stream.sustained_lag = 0;
-            let place_at = nominal_pos.max(emitted_frames as f64);
+            // What was played before the recording stays before it.
+            let place_at = if nominal_pos < 0.0 {
+                nominal_pos
+            } else {
+                nominal_pos.max(emitted_frames as f64)
+            };
             ear.broke_off(stream.cursor_frames, place_at);
             place_at
         } else {
@@ -567,6 +572,76 @@ impl AudioRecorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Hands over what it is given, all at once.
+    struct Given {
+        packets: Vec<AudioPacket>,
+        at_the_end: bool,
+        stopped: bool,
+    }
+
+    impl AudioSource for Given {
+        fn state(&self) -> TapState {
+            TapState {
+                active: true,
+                ..TapState::default()
+            }
+        }
+        fn drain(&mut self, out: &mut Vec<AudioPacket>) {
+            assert!(self.stopped || !self.at_the_end, "it has nothing yet");
+            out.append(&mut self.packets);
+        }
+        fn deactivate(&self) {}
+        fn stop(&mut self) -> Result<()> {
+            self.stopped = true;
+            Ok(())
+        }
+        fn comes_at_the_end(&self) -> bool {
+            self.at_the_end
+        }
+    }
+
+    #[test]
+    fn a_film_has_the_sound_from_its_first_picture_on() {
+        let second = qpc_frequency() as i64;
+        for at_the_end in [false, true] {
+            let now = qpc_now();
+            let sound = |ago: i64| {
+                let fmt = AudioSampleFormat::F32;
+                sine_packet(now - ago * second / 10, 48_000, 2, 4800, 0, fmt)
+            };
+            let (ready, source) = mpsc::sync_channel(1);
+            let given = Given {
+                packets: vec![sound(50), sound(9), sound(5), sound(4), sound(3)],
+                at_the_end,
+                stopped: false,
+            };
+            ready
+                .send(Ok(Box::new(given) as Box<dyn AudioSource>))
+                .unwrap();
+            let mut recorder = AudioRecorder::new(source, Instant::now());
+            recorder.idle();
+            let kept = if at_the_end { 0 } else { 4 };
+            assert_eq!(recorder.packets.len(), kept, "only the last second");
+            // It begins with the second of the last three.
+            let began = Instant::now() - std::time::Duration::from_millis(400);
+            recorder.begin(began);
+            let mut pcm = Vec::new();
+            let mut write = |chunk: &[i16]| {
+                pcm.extend_from_slice(chunk);
+                Ok(())
+            };
+            recorder.poll(0, &mut write).unwrap();
+            let report = recorder.finish(400, &mut write).unwrap();
+            assert!(report.got_audio && report.had_tap && report.tap_error.is_none());
+            assert_eq!(pcm.len(), 400 * 48 * 2);
+            let loud = |from: usize, to: usize| {
+                let part = &pcm[from * 96..to * 96];
+                part.iter().filter(|value| value.abs() > 3000).count() * 4 > part.len()
+            };
+            assert!(loud(10, 190) && !loud(215, 400), "{at_the_end}");
+        }
+    }
 
     fn sine_packet(
         qpc: i64,

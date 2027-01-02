@@ -132,6 +132,42 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_about_a_moved_character_names_the_scripts_that_move_one() {
+        let root = crate::tests::support::temp_dir("placers");
+        let write = |file: &str, text: &str| fs::write(root.join(file), text).unwrap();
+        let project = r#"{"schemaVersion":1,"sourceRoot":"src","tree":{}}"#;
+        write("renium.project.jsonc", project);
+        fs::create_dir_all(root.join("src")).unwrap();
+        let said = |words: &str| {
+            let mut result = json!({ "results": [words] });
+            attach_script_notes(&mut result, &root);
+            let named = result["placesCharacters"].as_array().cloned();
+            named.map(|lines| {
+                lines
+                    .iter()
+                    .map(|line| line.as_str().unwrap().replace('\\', "/"))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let moved = "0.4 s Ann 12 studs by the game after 0.2 s";
+        assert_eq!(said(moved), None, "No script places one");
+        write(
+            "src/Spawn.server.luau",
+            "local a = 1\n  character:PivotTo(spawn)",
+        );
+        let line = "src/Spawn.server.luau:2 character:PivotTo(spawn)";
+        assert_eq!(said(moved), Some(vec![line.to_owned()]));
+        assert_eq!(said("the game removed this character"), said(moved));
+        assert_eq!(said("0.4 s Ann 12 studs"), None);
+        write(
+            "src/Spawn.server.luau",
+            &"player:LoadCharacter()\n".repeat(7),
+        );
+        let told = said(moved).unwrap();
+        assert_eq!((told.len(), told[5].as_str()), (6, "+2 more"));
+    }
+
+    #[test]
     fn a_marker_that_no_script_listens_to_is_named() {
         let result = json!({
             "results": [["0.3 s Ann Slash marker \"Hit\" 0.15 s after it began"]],

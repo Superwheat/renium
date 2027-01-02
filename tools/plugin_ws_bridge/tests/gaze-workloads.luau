@@ -128,4 +128,40 @@ for name, case in {
 	end
 	assert(sees(there) and there.rests(), `{name} still looks there afterwards`)
 end
+
+-- A game that turns its camera by the mouse, some frames late and as much as it
+-- likes: the hand finds out how much, and gives up on one that heeds nothing.
+for name, case in { ["a quick camera"] = { 0.012, 2 }, ["a slow one"] = { 0.0015, 3 }, ["a camera of its own"] = { 0, 1 } } do
+	local heeds, late = table.unpack(case)
+	local there = player(false, Computer.UserChoice, Enum.ComputerCameraMovementMode.Default)
+	local camera, ways, frames, given = there.camera, {}, 0, 0
+	camera.CameraType = Enum.CameraType.Scriptable
+	local yaw, pitch = 0, 0
+	local hand = {
+		take = function() return true end,
+		letGo = function() given += 1 end,
+		turnBy = function(way) ways[frames + late] = (ways[frames + late] or roblox.Vector2.zero) + way return true end,
+	}
+	local function frame()
+		frames += 1
+		there.frame()
+		local way = ways[frames]
+		if way then
+			yaw -= way.X * heeds
+			pitch -= way.Y * heeds
+			camera.CFrame = CFrame.lookAlong(camera.CFrame.Position, Vector3.new(-math.sin(yaw) * math.cos(pitch), math.sin(pitch), -math.cos(yaw) * math.cos(pitch)))
+		end
+	end
+	local toward = Vector3.new(6, 2, 3)
+	local gaze = there.gaze.create(hand)
+	gaze.follow(function() return toward end, 0.16)
+	local rests = gaze.settle(4, frame)
+	if heeds > 0 then
+		assert(rests and toward.Unit:Dot(camera.CFrame.LookVector) > 0.999, `{name} comes to rest on it`)
+	else
+		assert(not rests and gaze.isHeld() and frames < 60, `{name} is given up on, after {frames} frames`)
+	end
+	gaze.stop()
+	assert(given == 1, `{name}: the mouse is given back`)
+end
 print("The view turns and stays with each of Roblox's cameras")

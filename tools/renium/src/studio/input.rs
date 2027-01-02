@@ -1,3 +1,4 @@
+use crate::system::LockRecover;
 use anyhow::{Context, Result, bail};
 #[cfg(any(windows, target_os = "macos"))]
 use std::sync::{
@@ -157,10 +158,6 @@ mod recording_capture;
 #[path = "input/background_dialog.rs"]
 mod background_dialog;
 
-#[cfg(target_os = "macos")]
-#[path = "input/macos_shield.rs"]
-mod macos_shield;
-
 #[cfg(target_os = "linux")]
 #[path = "input/linux.rs"]
 mod platform;
@@ -196,6 +193,7 @@ impl Drop for ThreadDpiAwareness {
 pub struct StudioWindow {
     pub label: String,
     shown: Shown,
+    still: Option<super::film::Still>,
 }
 
 /// Where Studio shows its 3D view.
@@ -237,6 +235,23 @@ impl StudioWindow {
         Ok((side(width), side(height)))
     }
 
+    /// Has the window go on showing what it shows, so that who works there does
+    /// not see the other views that pictures are taken of until `let_go`.
+    pub(crate) fn keep_still(&mut self) -> Result<()> {
+        if matches!(self.shown, Shown::Window(_))
+            && let Some(place) = self.place()?
+        {
+            self.still = super::film::Still::start(self.pid()?, &place)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn let_go(&mut self) {
+        if let Some(still) = self.still.take() {
+            still.end_soon();
+        }
+    }
+
     /// Pictures of this size, where the engine draws them for no window.
     pub(crate) fn drawn_in(mut self, (width, height): (u32, u32)) -> Self {
         if let Shown::Engine(view) = &mut self.shown {
@@ -264,6 +279,7 @@ impl From<(String, platform::WindowHandle)> for StudioWindow {
         Self {
             label,
             shown: Shown::Window(handle),
+            still: None,
         }
     }
 }
@@ -275,15 +291,16 @@ pub(crate) fn windowless(pid: u32, client: bool) -> Option<Result<StudioWindow>>
     Some(session.view(pid, client).map(|view| StudioWindow {
         label: format!("3D view of Studio PID {pid}, which has no window"),
         shown: Shown::Engine(view),
+        still: None,
     }))
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 pub struct InputShield {
     _guard: platform::InputShield,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 pub fn input_shield(window: &StudioWindow) -> Result<InputShield> {
     platform::input_shield(window.handle()?).map(|guard| InputShield { _guard: guard })
 }
@@ -404,6 +421,26 @@ fn a_small_test_window_grows_to_a_desktop_view_on_its_monitor() {
             None
         );
     }
+}
+
+#[test]
+fn a_key_has_its_code_and_its_name_in_studio() {
+    for (given, code, mac, name, extended) in [
+        ("5", 0x35, 23, "Five", false),
+        ("0", 0x30, 29, "Zero", false),
+        (" e ", 0x45, 14, "E", false),
+        ("Delete", 0x2E, 117, "Delete", true),
+        ("return", 0x0D, 36, "Return", false),
+    ] {
+        let key = resolve_key(given).unwrap();
+        let on_mac = cfg!(target_os = "macos");
+        let wanted = if on_mac { mac } else { code };
+        assert_eq!((key.platform_code, key.name), (wanted, name));
+        assert_eq!(key.is_extended(), extended && !on_mac, "{given}");
+    }
+    let mut pixels = [1, 2, 3, 0, 4, 5, 6, 7];
+    swap_red_and_blue(&mut pixels);
+    assert_eq!(pixels, [3, 2, 1, 255, 6, 5, 4, 255]);
 }
 
 /// Whether Studio's own window shows the place. An engine of Renium Studio has
@@ -535,8 +572,27 @@ pub fn watch_studio_windows() {
     platform::watch_studio_windows();
 }
 
-pub fn watch_auto_recovery_dialog_for_pid(pid: u32) {
+/// The Studios that Renium started, each held so that no other program gets its
+/// number. What another Studio asks, as whether to recover a place, its user
+/// answers.
+static STARTED: std::sync::Mutex<Vec<(u32, super::ending::Process)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Answers what this Studio, which Renium started, asks before it opens.
+pub(crate) fn answer_start_of(pid: u32) {
+    {
+        let mut started = STARTED.lock_recover();
+        started.retain(|(other, process)| *other != pid && process.why().is_none());
+        started.push((pid, super::ending::Process::of(pid)));
+    }
     platform::watch_auto_recovery_dialog_for_pid(pid);
+}
+
+pub(crate) fn is_started_here(pid: u32) -> bool {
+    STARTED
+        .lock_recover()
+        .iter()
+        .any(|(other, _)| *other == pid)
 }
 
 #[cfg(windows)]
@@ -629,13 +685,20 @@ pub fn post_text(window: &StudioWindow, text: &str) -> Result<()> {
 /// all had, or None while the size changes.
 pub type DrawnSize<'a> = &'a dyn Fn() -> Option<(i32, i32)>;
 
-pub fn capture_window_rgba(window: &StudioWindow, drawn_size: DrawnSize<'_>) -> Result<Pixels> {
+/// The view of the window, or the one drawn instead of it, and whether an
+/// interface was `opened` in that since it was first drawn.
+pub fn capture_window_rgba(
+    window: &StudioWindow,
+    drawn_size: DrawnSize<'_>,
+    opened: bool,
+) -> Result<Pixels> {
     match &window.shown {
         Shown::Engine(view) => view.picture(view.size.or_else(drawn_size)),
         Shown::Window(handle) => {
             #[cfg(windows)]
             platform::ensure_drawn_desktop()?;
-            let mut taken = view::picture(&handle.view, drawn_size)?;
+            let mut taken =
+                view::picture(&handle.view, drawn_size, (window.still.as_ref(), opened))?;
             swap_red_and_blue(&mut taken.2);
             Ok(taken)
         }
@@ -1132,7 +1195,7 @@ mod platform {
     fn startup_notice_candidate(hwnd: HWND) -> bool {
         startup_notice_window(hwnd).is_some_and(|(title, owned)| {
             startup_dialog_button(&title).is_some() || owned && title == "Roblox Studio"
-        }) && studio_window_pid(hwnd).is_some()
+        }) && studio_window_pid(hwnd).is_some_and(super::is_started_here)
     }
 
     fn startup_notice(hwnd: HWND) -> Option<(u32, &'static str)> {
@@ -1413,7 +1476,7 @@ mod platform {
         let dialogs = modal_dialogs(top as isize);
         if let Some((dialog, _)) = dialogs
             .iter()
-            .find(|(_, title)| startup_dialog_button(title).is_some())
+            .find(|(dialog, _)| startup_notice_candidate(*dialog as HWND))
         {
             dismiss_auto_recovery_until_closed(*dialog as HWND);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
@@ -2782,15 +2845,7 @@ mod platform {
     }
 
     pub struct WindowHandle {
-        pid: i32,
-        window_number: u32,
         pub(super) view: std::sync::Mutex<View>,
-    }
-
-    pub type InputShield = super::macos_shield::InputShield;
-
-    pub fn input_shield(handle: &WindowHandle) -> Result<InputShield> {
-        super::macos_shield::input_shield(handle.pid, handle.window_number)
     }
 
     fn cf_string(text: &str) -> CFStringRef {
@@ -2804,7 +2859,6 @@ mod platform {
     struct WindowRecord {
         owner: String,
         pid: i32,
-        window_number: u32,
         rect: CGRect,
     }
 
@@ -3574,7 +3628,6 @@ mod platform {
             let owner_pid_key = cf_string("kCGWindowOwnerPID");
             let bounds_key = cf_string("kCGWindowBounds");
             let layer_key = cf_string("kCGWindowLayer");
-            let number_key = cf_string("kCGWindowNumber");
             let mut records = Vec::new();
             for index in 0..CFArrayGetCount(list) {
                 let dict = CFArrayGetValueAtIndex(list, index) as CFDictionaryRef;
@@ -3592,22 +3645,13 @@ mod platform {
                 let Some(rect) = cf_rect(CFDictionaryGetValue(dict, bounds_key)) else {
                     continue;
                 };
-                let window_number = cf_number_i32(CFDictionaryGetValue(dict, number_key))
-                    .and_then(|number| u32::try_from(number).ok())
-                    .unwrap_or(0);
-                records.push(WindowRecord {
-                    owner,
-                    pid,
-                    window_number,
-                    rect,
-                });
+                records.push(WindowRecord { owner, pid, rect });
             }
             CFRelease(list);
             CFRelease(owner_name_key);
             CFRelease(owner_pid_key);
             CFRelease(bounds_key);
             CFRelease(layer_key);
-            CFRelease(number_key);
             Ok(records)
         }
     }
@@ -3841,23 +3885,18 @@ mod platform {
         });
         let record = records.remove(0);
         let label = format!("pid {}: {}", record.pid, record.owner);
-        Ok((label, handle(record.pid, record.window_number, 0)).into())
+        Ok((label, handle(record.pid as u32, 0)).into())
     }
 
-    fn handle(pid: i32, window_number: u32, view: i64) -> WindowHandle {
-        let view = std::sync::Mutex::new(View::new(pid as u32, view));
-        WindowHandle {
-            pid,
-            window_number,
-            view,
-        }
+    fn handle(pid: u32, view: i64) -> WindowHandle {
+        let view = std::sync::Mutex::new(View::new(pid, view));
+        WindowHandle { view }
     }
 
     /// The 3D view in the window of a Studio.
     pub fn studio_window(pid: u32) -> Result<StudioWindow> {
         let place = studio_view(pid, true)?.context(COVERED)?;
-        let handle = handle(i32::try_from(pid)?, place.window as u32, place.view);
-        Ok((format!("Studio PID {pid}"), handle).into())
+        Ok((format!("Studio PID {pid}"), handle(pid, place.view)).into())
     }
 
     pub(super) fn find(pid: u32, _: std::time::Duration) -> Result<Option<i64>> {
@@ -3883,6 +3922,17 @@ mod platform {
     pub(super) fn rendered(pid: u32, place: &Place) -> Result<Pixels> {
         crate::studio::film::whole(pid, place)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn what_a_studio_of_somebody_else_asks_is_left_to_its_user() {
+    let pid = std::process::id();
+    assert!(!is_started_here(pid));
+    answer_start_of(pid);
+    assert!(is_started_here(pid));
+    STARTED.lock_recover().retain(|(other, _)| *other != pid);
+    assert!(!is_started_here(pid));
 }
 
 #[cfg(test)]

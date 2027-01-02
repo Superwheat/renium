@@ -22,6 +22,7 @@ local entries = {
 	{ Source = "Shop", Values = { de = "Laden", ["pt-br"] = "Loja" } },
 	{ Source = "Screen", Values = { de = "Bildschirm" } },
 	{ Source = "Screen", Context = "Main.Window.Screen", Values = { de = "Fliegengitter" } },
+	{ Source = "{Player} bought {item}", Values = { de = "{Player} hat {item}" } },
 	{ Source = "{Player} bought {item:translate} for {price}", Values = { de = "{Player} kaufte {item:translate} ({price})" } },
 	{ Source = "Sword", Values = { de = "Schwert" } },
 }

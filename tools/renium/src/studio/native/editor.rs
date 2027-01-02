@@ -48,9 +48,6 @@ use crate::roblox::schema::{
 };
 use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
 use crate::snapshot::export::{log_chunk_fetch_metrics, merge_chunk_fetch_metrics};
-use crate::snapshot::import::{
-    fetch_script_sources, merge_script_sources, resolve_source_worker_count,
-};
 use crate::snapshot::types::{
     ExportedSnapshotParts, NativeConditionalOverlayFetch, NativeConditionalOverlayRequest,
     NativeOverlayFetch, NativeOverlayItem, NativeServiceFetch, NativeServiceFinishDependencies,
@@ -58,8 +55,7 @@ use crate::snapshot::types::{
     ServiceExportOutput, SnapshotInstance,
 };
 use crate::studio::bridge::{
-    BridgeChunk, BridgeServer, ChunkFetchMetrics, DEFAULT_EXPORT_CHUNK_SIZE,
-    MAX_BRIDGE_CHUNK_BYTES, SourcesByIndex, for_request, while_asking,
+    BridgeChunk, BridgeServer, ChunkFetchMetrics, MAX_BRIDGE_CHUNK_BYTES, for_request, while_asking,
 };
 use crate::system::files::sanitize_name;
 use crate::system::files::{OnDrop, fnv1a_hex};
@@ -206,7 +202,6 @@ pub(crate) fn begin_editor_binary_export(
         false,
         None,
         service_filter,
-        false,
         None,
         BinaryExportMode::Snapshot,
     )
@@ -217,15 +212,12 @@ fn begin_editor_binary_export_for_runtime(
     partitioned: bool,
     service_order: Option<&[String]>,
     service_filter: Option<&[String]>,
-    metadata_only: bool,
     runtime_id: Option<&str>,
     mode: BinaryExportMode<'_>,
 ) -> Result<EditorBinaryExport> {
     let export_id = format!("{}-{}", current_millis(), std::process::id());
-    let request_native_capture = cfg!(not(target_os = "macos"))
-        && partitioned
-        && !metadata_only
-        && mode == BinaryExportMode::NativeCapture;
+    let request_native_capture =
+        cfg!(not(target_os = "macos")) && partitioned && mode == BinaryExportMode::NativeCapture;
     #[cfg(not(target_os = "macos"))]
     let request_native_capture = request_native_capture
         && studio_pid_for_bridge(bridge).is_ok_and(serializer::native_capture_verified);
@@ -263,7 +255,6 @@ fn begin_editor_binary_export_for_runtime(
         "serviceOrder": service_order,
         "serviceFilter": service_filter,
         "serializationWorkers": partitioned.then_some(4),
-        "metadataOnly": metadata_only,
         "nativeCapture": request_native_capture,
         "nativeAttributeGuard": native_attribute_guard,
         "chosen": match mode {
@@ -315,7 +306,7 @@ fn begin_editor_binary_export_for_runtime(
             !native_capture || request_native_capture,
             "Studio returned an unrequested native capture"
         );
-        if !metadata_only && !native_capture {
+        if !native_capture {
             for piece in groups.iter().flat_map(native_export_pieces) {
                 native_identity_carrier_count(&piece)?;
             }
@@ -1015,7 +1006,6 @@ fn receive_editor_binary_export_for_runtime(
         false,
         None,
         None,
-        false,
         Some(runtime_id),
         BinaryExportMode::Snapshot,
     )?;
@@ -2218,7 +2208,6 @@ mod native_identity_tests {
             identity_carrier_prefix: "__ReniumNativeIdentity:Workspace:".to_string(),
             identity_carrier_slots: (1..=22).map(|index| format!("Slot{index}")).collect(),
             identity_carrier_count: carrier_count,
-            script_count: 0,
             class_names: vec!["Folder".to_string(), "Part".to_string()],
             non_archivable_indices: Vec::new(),
             root_properties: Map::new(),
@@ -2303,18 +2292,6 @@ mod native_identity_tests {
     }
 
     #[test]
-    fn script_sources_follow_identity_remapping() {
-        let mut sources = SourcesByIndex::default();
-        sources.insert(2, "first".to_string());
-        sources.insert(3, "second".to_string());
-
-        remap_script_source_indices(&mut sources, &[0, 2, 1]).unwrap();
-
-        assert_eq!(sources.get(&2).map(String::as_str), Some("second"));
-        assert_eq!(sources.get(&3).map(String::as_str), Some("first"));
-    }
-
-    #[test]
     fn identity_carriers_map_overlay_rows_to_native_order() {
         let group = EditorBinaryExportGroup {
             service: "Workspace".to_string(),
@@ -2325,7 +2302,6 @@ mod native_identity_tests {
             identity_carrier_prefix: "__ReniumNativeIdentity:test:Workspace:".to_string(),
             identity_carrier_slots: vec!["Chest".to_string(), "HeadBase".to_string()],
             identity_carrier_count: 1,
-            script_count: 0,
             class_names: vec!["Folder".to_string()],
             non_archivable_indices: Vec::new(),
             root_properties: Map::new(),
@@ -2450,6 +2426,113 @@ mod native_identity_tests {
     }
 
     #[test]
+    fn a_reference_that_studio_s_file_leaves_out_is_asked_for_and_reaches_its_instance() {
+        use crate::roblox::schema::{PropertySchemaEntry, PropertySchemaMap, TYPE_ID_REF};
+        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
+        use tungstenite::{Message, WebSocket, protocol::Role};
+
+        let value = |target| vec![("Value".into(), RbxVariant::Ref(target))];
+        let native = || NativeServiceDom {
+            instances: vec![
+                flat_instance(1, None, "Workspace", "Folder", Vec::new()),
+                flat_instance(2, Some(0), "Second", "ObjectValue", value(RbxRef::none())),
+                flat_instance(3, Some(0), "First", "ObjectValue", value(RbxRef::some(2))),
+            ],
+            new_index_by_dense_ref: Some(vec![0, 1, 2]),
+            native_index_by_overlay_index: vec![0, 2, 1],
+            captured_debug_ids: None,
+            captured_root_properties: Map::new(),
+            path_segments_by_ref: Arc::new(HashMap::new()),
+            path_ordinals_by_ref: Arc::new(HashMap::new()),
+        };
+        let schema = PropertySchemaMap::from([(
+            "ObjectValue".to_string(),
+            vec![PropertySchemaEntry {
+                name: "Value".into(),
+                type_id: TYPE_ID_REF,
+                enum_type: None,
+            }],
+        )]);
+        let mut group = plugin_place_group(2, 3, 0);
+        group.class_names = vec!["Folder".into(), "ObjectValue".into()];
+        let bridge = fixture();
+        let stream = connect(&bridge, 0, edit_info("references", 21));
+        let studio = thread::spawn(move || {
+            let mut socket = WebSocket::from_raw_socket(stream, Role::Client, None);
+            let mut asked = Vec::new();
+            while let Ok(Message::Text(text)) = socket.read() {
+                let request: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(request["method"], "getEditorBinaryOverlayChunk");
+                asked.push(request["params"].clone());
+                // The third that the plugin counts refers to its second.
+                let reference = json!([0, "first", "Workspace", "First"]);
+                let text = json!({
+                    "format": crate::rbx::decode::NATIVE_OVERLAY_PROTOCOL_VERSION,
+                    "codecVersion": "compact-v5-schema-9", "total": 3, "strings": [],
+                    "items": [[1, [[3, false, 1, [reference]]]]],
+                })
+                .to_string();
+                let result = json!({
+                    "start": 1, "nextStart": text.len() + 1, "total": text.len(), "chunk": text,
+                });
+                let answer = json!({ "id": request["id"], "ok": true, "result": result });
+                let answer = Message::Text(answer.to_string().into());
+                socket.send(answer).unwrap();
+            }
+            asked
+        });
+        let database = rbx_reflection_database::get().unwrap();
+        let filters = ["Folder", "ObjectValue"]
+            .map(|class| (class.to_string(), native_property_filter(database, class)));
+        let (enums, filters) = (EnumValueNameMap::new(), HashMap::from(filters));
+        let dependencies = NativeServiceFinishDependencies {
+            bridge: &bridge,
+            export_id: "export",
+            enum_value_names_by_type: &enums,
+            database,
+            native_filters: &filters,
+            run_started: Instant::now(),
+            whole: false,
+        };
+        let given = native();
+        let order = &given.native_index_by_overlay_index;
+        let request = conditional_ref_overlay_request(&given.instances, &schema, order);
+        let input = NativeServiceFinishInput {
+            native: given,
+            debug_ids: ["root", "first", "second"]
+                .map(|id| Some(id.into()))
+                .to_vec(),
+            settings_ids: Vec::new(),
+            overlay: NativeOverlayFetch {
+                metrics: ChunkFetchMetrics::default(),
+                compact_expand_ms: 0.0,
+                request_ms: 0.0,
+                debug_ids: Vec::new(),
+                settings_ids: Vec::new(),
+                items: Vec::new(),
+            },
+            reference_prefetch: None,
+            reference_request: Some(request),
+            export_started_ms: 0.0,
+        };
+        let exported = finish_native_service_export(&dependencies, &group, input).unwrap();
+        let held = exported.output.parts.instances.iter();
+        let held = held.map(|one| (one.name.as_str(), one.properties.get("Value").cloned()));
+        let first = json!({ "_type": "Ref", "instanceIndex": 3 });
+        assert!(held.collect::<Vec<_>>().contains(&("Second", Some(first))));
+        drop(bridge);
+        let [asked] = &studio.join().unwrap()[..] else {
+            panic!("one question for one service")
+        };
+        assert_eq!(asked["service"], "Workspace");
+        let packed = base64::encode([3, 0, 0]);
+        assert_eq!(
+            asked["overlayPropertiesByClass"],
+            json!({ "ObjectValue": [["Value", { "packed": packed, "count": 1 }]] })
+        );
+    }
+
+    #[test]
     fn root_camera_reference_uses_native_order_like_other_overlay_references() {
         let mut root = Map::from_iter([
             (
@@ -2477,7 +2560,6 @@ mod native_identity_tests {
 
 struct NativeServiceExportResult {
     output: ServiceExportOutput,
-    native_index_by_overlay_index: Vec<usize>,
     metrics: ChunkFetchMetrics,
     compact_expand_ms: f64,
 }
@@ -3163,26 +3245,6 @@ fn remap_native_overlay_items(
     Ok(())
 }
 
-fn remap_script_source_indices(
-    source_map: &mut SourcesByIndex,
-    native_index_by_overlay_index: &[usize],
-) -> Result<()> {
-    let by_overlay_index = std::mem::take(source_map);
-    source_map.reserve(by_overlay_index.len());
-    for (overlay_index, source) in by_overlay_index {
-        let native_index = overlay_index
-            .checked_sub(1)
-            .and_then(|index| native_index_by_overlay_index.get(index))
-            .copied()
-            .context("Script source instance index is out of range")?
-            + 1;
-        if source_map.insert(native_index, source).is_some() {
-            bail!("Script source identity map contains a duplicate index");
-        }
-    }
-    Ok(())
-}
-
 fn convert_native_service_output(
     dependencies: &NativeServiceFinishDependencies<'_, '_>,
     group: &EditorBinaryExportGroup,
@@ -3551,7 +3613,6 @@ fn editor_binary_export_parts_once<'a>(
         true,
         Some(requested_services),
         Some(requested_services),
-        false,
         None,
         mode,
     )?;
@@ -4103,7 +4164,7 @@ fn editor_binary_export_parts_once<'a>(
                                 })
                                 .transpose()?;
                             let group = captured_group.unwrap_or(group);
-                            let mut result = finish_native_service_export(
+                            finish_native_service_export(
                                 finish_dependencies,
                                 group,
                                 NativeServiceFinishInput {
@@ -4116,28 +4177,7 @@ fn editor_binary_export_parts_once<'a>(
                                     reference_request,
                                     export_started_ms,
                                 },
-                            )?;
-                            if group.script_count > 0 {
-                                let worker_count = resolve_source_worker_count(
-                                    bridge.channel_count(),
-                                    group.script_count,
-                                    group.instance_count,
-                                );
-                                let mut sources = fetch_script_sources(
-                                    bridge,
-                                    &group.service,
-                                    DEFAULT_EXPORT_CHUNK_SIZE,
-                                    group.script_count,
-                                    worker_count,
-                                    Some(export_id),
-                                )?;
-                                remap_script_source_indices(
-                                    &mut sources,
-                                    &result.native_index_by_overlay_index,
-                                )?;
-                                merge_script_sources(&mut result.output.parts.instances, &sources);
-                            }
-                            Ok(result)
+                            )
                         },
                     );
                     priority_release.run();
@@ -4615,7 +4655,7 @@ fn finish_native_service_export(
             export_started_ms,
         )
     };
-    let (output, native_index_by_overlay_index) = if has_reference_work {
+    let output = if has_reference_work {
         let fetch = || {
             if let Some(receiver) = reference_prefetch {
                 return receiver
@@ -4659,13 +4699,12 @@ fn finish_native_service_export(
             merge_chunk_fetch_metrics(&mut service_metrics, reference_overlay.metrics);
             service_compact_expand_ms += reference_overlay.compact_expand_ms;
         }
-        (output, native_index_by_overlay_index)
+        output
     } else {
-        convert()?
+        convert()?.0
     };
     Ok(NativeServiceExportResult {
         output,
-        native_index_by_overlay_index,
         metrics: service_metrics,
         compact_expand_ms: service_compact_expand_ms,
     })
@@ -6288,7 +6327,7 @@ pub(crate) fn send_editor_change_batches_with_options(
     let import = binary_import.as_deref();
     let instance_changes = instances_beside(changes, import);
     let source_changes = sources_beside(changes, import);
-    let property_changes = collect_post_import_property_changes(changes, import, native_import);
+    let mut property_changes = collect_post_import_property_changes(changes, import, native_import);
     let is_import_alone =
         instance_changes.is_empty() && source_changes.is_empty() && property_changes.is_empty();
     // Where the rest of the push is one request, the commit can go with it.
@@ -6353,6 +6392,17 @@ pub(crate) fn send_editor_change_batches_with_options(
         }
     }
 
+    // A joint holds its parts from its row on: the patch that places these goes
+    // ahead of that.
+    let after_patch = |row: &EditorPropertyChange| {
+        let mut patches = after_delta_patches.iter();
+        patches.any(|patch| patch.service == row.service && patch.places_instances())
+            && row.fits_joint()
+    };
+    property_changes.sort_by_key(&after_patch);
+    let (rows, joint_rows) =
+        property_changes.split_at(property_changes.partition_point(|row| !after_patch(row)));
+
     let mut committed;
     let mut read_back = None;
     if sends_all {
@@ -6383,7 +6433,7 @@ pub(crate) fn send_editor_change_batches_with_options(
             (transaction_id, ending),
             &mut summary,
         )?;
-        send_property_batches(send, &property_changes, transaction_id, &mut summary)?;
+        send_property_batches(send, rows, transaction_id, &mut summary)?;
         log_timing("native editor change batches in turn", started);
     }
     summary.insert("sourceSent".to_string(), json!(source_changes.len() as u64));
@@ -6428,11 +6478,11 @@ pub(crate) fn send_editor_change_batches_with_options(
         &format!("native editor geometry apply ({geometry_writes} writes)"),
         started,
     );
-    if mesh_writes && !property_changes.is_empty() {
+    if mesh_writes && !rows.is_empty() {
         let started = Instant::now();
         // The root writes above are already finished; a second pass must not
         // register new ones, so only the ordinary setters are applied again.
-        let ordinary_rows = property_changes
+        let ordinary_rows = rows
             .iter()
             .filter_map(|row| {
                 let mut row = row.clone();
@@ -6526,6 +6576,7 @@ pub(crate) fn send_editor_change_batches_with_options(
             ending,
             &mut summary,
         )?;
+        send_property_batches(send, joint_rows, transaction_id, &mut summary)?;
         log_timing("native editor bulk property patches", started);
         bulk_verified_services.extend(verified);
         committed = ended;
@@ -7561,6 +7612,18 @@ fn merge_editor_summary(summary: &mut Map<String, Value>, result: &Value) {
 /// that path: class, ordinals, previous path and the match values the plugin
 /// compared, so a refused twin push can be read without the plugin's state.
 fn log_rejected_entries<T: serde::Serialize>(error: &anyhow::Error, entries: &[T]) {
+    for (level, line) in rejected_entries(error, entries) {
+        crate::app::output::log_global(level, format_args!("{line}"));
+    }
+}
+
+/// What the log says of them, each with its level: most of a long list only
+/// where everything is logged.
+fn rejected_entries<T: serde::Serialize>(
+    error: &anyhow::Error,
+    entries: &[T],
+) -> Vec<(u8, String)> {
+    let mut lines = Vec::new();
     let text = format!("{error:#}");
     let Some(path) = text
         .split_once("Could not uniquely identify ")
@@ -7583,7 +7646,7 @@ fn log_rejected_entries<T: serde::Serialize>(error: &anyhow::Error, entries: &[T
                 })
         })
     else {
-        return;
+        return lines;
     };
     let mut shown = 0;
     for entry in entries {
@@ -7619,9 +7682,9 @@ fn log_rejected_entries<T: serde::Serialize>(error: &anyhow::Error, entries: &[T
                 .map(|map| map.keys().cloned().collect::<Vec<_>>())
                 .unwrap_or_default()
         };
-        crate::app::output::log_global(
+        lines.push((
             level,
-            format_args!(
+            format!(
                 "[renium] rejected push entry {segments} class={} ordinals={} previous={}/{} identity={} id={} anchor={} recreate={} match={:?} properties={:?} attributes={:?}",
                 entry
                     .get("className")
@@ -7662,7 +7725,7 @@ fn log_rejected_entries<T: serde::Serialize>(error: &anyhow::Error, entries: &[T
                 keys("properties"),
                 keys("attributes"),
             ),
-        );
+        ));
     }
     if shown == 0 {
         let sample = entries
@@ -7676,14 +7739,15 @@ fn log_rejected_entries<T: serde::Serialize>(error: &anyhow::Error, entries: &[T
                     .unwrap_or_default()
             })
             .collect::<Vec<_>>();
-        crate::app::output::log_global(
+        lines.push((
             3,
-            format_args!(
+            format!(
                 "[renium] rejected push batch of {} entries had none at {path}; first paths {sample:?}",
                 entries.len()
             ),
-        );
+        ));
     }
+    lines
 }
 
 fn merge_editor_summary_checked(summary: &mut Map<String, Value>, result: &Value) -> Result<()> {
@@ -8190,6 +8254,35 @@ mod source_change_tests {
         }
     }
 
+    /// A refused push names the entries Studio could not tell apart: three
+    /// of them always, the others where everything is logged.
+    #[test]
+    fn a_refused_push_logs_three_entries_and_the_rest_on_request() {
+        let entry = |ordinal: usize| {
+            json!({
+                "pathSegments": ["Workspace", "Twin"], "pathOrdinals": [1, ordinal],
+                "className": "Part", "settingsId": format!("twin{ordinal}"),
+            })
+        };
+        let twins = (1..=5).map(entry).collect::<Vec<_>>();
+        let refused = |text: &str| rejected_entries(&anyhow::anyhow!("{text}"), &twins);
+        let lines = refused("Could not uniquely identify Workspace.Twin (5 candidates)");
+        let levels = lines.iter().map(|(level, _)| *level);
+        assert_eq!(levels.collect::<Vec<_>>(), [3, 3, 3, 5, 5]);
+        assert!(lines[4].1.contains("id=twin5"), "{}", lines[4].1);
+        let keyed =
+            refused("Ambiguous class replacement at Workspace\0Twin\0ord\x001\x002; pull first");
+        assert_eq!(keyed, lines);
+        let elsewhere = refused("Could not uniquely identify Workspace.Other (2 candidates)");
+        assert_eq!(elsewhere.len(), 1);
+        assert!(
+            elsewhere[0]
+                .1
+                .contains("of 5 entries had none at Workspace.Other")
+        );
+        assert!(refused("Studio closed").is_empty());
+    }
+
     #[test]
     fn native_payload_cache_hit_survives_in_flight_eviction() {
         let slot = "native-in-flight-cache-test";
@@ -8351,6 +8444,42 @@ mod export_worker_tests {
         done_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("begin_capture_overlay_workers deadlocked on empty export or early exit");
+    }
+
+    #[test]
+    fn a_capture_that_fails_tells_each_service_why_and_whether_the_plugin_can() {
+        use super::CaptureUnavailable;
+        let refused = CaptureUnavailable {
+            attempts: 2,
+            reason: "busy".into(),
+        };
+        let shared = super::shared_capture_error(&refused.into());
+        let refused = shared.downcast_ref::<CaptureUnavailable>().unwrap();
+        assert_eq!((refused.attempts, refused.reason.as_str()), (2, "busy"));
+        let broken = anyhow::anyhow!("bad bytes").context("Workspace");
+        let shared = super::shared_capture_error(&broken);
+        assert!(!shared.is::<CaptureUnavailable>());
+        assert_eq!(shared.to_string(), "Workspace: bad bytes");
+    }
+
+    #[test]
+    fn the_other_services_are_read_once_the_largest_one_is() {
+        let gate = std::sync::Arc::new(super::NativePriorityWorkerGate::new(false));
+        let (through, passed) = mpsc::channel();
+        for worker in 0..2 {
+            let (gate, through) = (gate.clone(), through.clone());
+            std::thread::spawn(move || {
+                gate.wait();
+                through.send(worker)
+            });
+        }
+        assert!(passed.recv_timeout(Duration::from_millis(100)).is_err());
+        gate.release();
+        for _ in 0..2 {
+            passed.recv_timeout(Duration::from_secs(20)).unwrap();
+        }
+        // Where every worker has a large service, none waits.
+        super::NativePriorityWorkerGate::new(true).wait();
     }
 
     #[test]

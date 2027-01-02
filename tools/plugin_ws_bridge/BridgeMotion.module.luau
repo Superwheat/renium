@@ -739,7 +739,6 @@ function BridgeMotion.create(context)
 		local figures, moving, began = if live then 1 else FIGURES, nil, os.clock()
 		local copy = copyOf(model)
 		copy.Name = FIGURE_NAME
-		context.move(copy, holder)
 		local ok, problem = pcall(function()
 			local controller = copy:FindFirstChildOfClass("Humanoid") or copy:FindFirstChildOfClass("AnimationController")
 			if controller == nil then
@@ -751,6 +750,7 @@ function BridgeMotion.create(context)
 			end
 			local animator = controller:FindFirstChildOfClass("Animator") or Instance.new("Animator")
 			animator.Parent = controller
+			context.move(copy, holder)
 			for _, source in sources do
 				local content, clip = contentOf(source)
 				local animation = Instance.new("Animation")
@@ -848,6 +848,7 @@ function BridgeMotion.create(context)
 					best, columns = fits, across
 				end
 			end
+			context.move(copy, nil)
 			for _, object in copy:GetDescendants() do
 				if object:IsA("JointInstance") or object:IsA("Constraint") or object:IsA("WeldConstraint") or object:IsA("Animator") then
 					object:Destroy()
@@ -891,7 +892,9 @@ function BridgeMotion.create(context)
 				if live then
 					local whole = seconds + if rig.loops then 0 else 0.5
 					moving = RunService.Heartbeat:Connect(function()
-						pose(frames[math.min(1 + (os.clock() - began) % whole // step, #frames)])
+						context.unseen(function()
+							pose(frames[math.min(1 + (os.clock() - began) % whole // step, #frames)])
+						end)
 					end)
 				end
 				figure.Parent = shown
@@ -901,7 +904,6 @@ function BridgeMotion.create(context)
 			local rows = figures // columns
 			facts.box = place * CFrame.new(0, -rows * cell.Y / 2, 0)
 			facts.size = Vector3.new(columns * cell.X, rows * cell.Y, wide)
-			context.move(copy, nil)
 			context.move(shown, holder)
 			copy = shown
 		end)

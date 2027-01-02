@@ -304,10 +304,10 @@ local function frame()
 		job()
 	end
 	table.clear(deferred)
-	local drawn = Workspace.CurrentCamera and Workspace.CurrentCamera.CFrame
+	local drawn = Workspace.CurrentCamera and table.clone(Workspace.CurrentCamera) or {}
 	Run.PreAnimation.fire()
 	Run.Heartbeat.fire()
-	return drawn
+	return drawn.CFrame, drawn.FieldOfView
 end
 local beats, beatsPerFrame = 0, 1
 function Run.Heartbeat.Wait()
@@ -571,6 +571,12 @@ view = View.create({
 	effects = Effects,
 	move = function(instance, parent)
 		instance.Parent = parent
+	end,
+	unseen = function(change)
+		local camera = Workspace.CurrentCamera
+		local was = camera.FieldOfView
+		change()
+		camera.lenses = (camera.lenses or 0) + if camera.FieldOfView == was then 0 else 1
 	end,
 	pathOf = pathOf,
 	ground = function(x, z)
@@ -906,6 +912,7 @@ part(yard, "Load", Vector3.new(0, 11, 1200), BLOCK)
 part(yard, "Cup", Vector3.new(0, 13.5, 1200), Vector3.one)
 part(yard, "Sunk", Vector3.new(30, 0.5, 1200), Vector3.new(4, 8, 4))
 part(yard, "Falling", Vector3.new(60, 7, 1200), BLOCK, { Anchored = false })
+part(yard, "Tumbling", Vector3.new(80, 10, 1200), BLOCK, { Anchored = false })
 local house = folder("House")
 part(house, "Wall", Vector3.new(100, 10, 1200), Vector3.new(1, 20, 20))
 part(house, "Ceiling", Vector3.new(110, 20.5, 1200), Vector3.new(21, 1, 20))
@@ -944,7 +951,7 @@ expect(
 	town,
 	"Workspace.Town.Woods.Pine5: floats 3.0 studs above Workspace.Field, while most of the 8 of its kind stand; 1 more: Yard.Box 5.0\n"
 		.. "Workspace.Town.Hill.Hut: rests on Workspace.Town.Hill.Wedge on one side and hangs 4.0 studs above the ground on the other\n"
-		.. "18 of 22 things stand on or in what is below them; air below, but touching something: 1 (House.Lamp 17.0); air below, but not anchored: 1 (Yard.Falling 5.0); wide floors and loose wedges taken for the ground: 1"
+		.. "18 of 23 things stand on or in what is below them; air below, but touching something: 1 (House.Lamp 17.0); air below, but not anchored: 2 (Yard.Tumbling 8.0, Yard.Falling 5.0); wide floors and loose wedges taken for the ground: 1"
 )
 tick = 0.3
 expect(
@@ -1057,7 +1064,10 @@ local eye = camera()
 eye.Parent, Workspace.CurrentCamera = Workspace, eye
 local shot = view.cameraCapture({ action = "prepare", path = "Good", hideUi = true }, nil, "lease")
 assert(shot.ok and shot.held and shot.lookAt == "Workspace.Good" and shot.note == nil, shot.error or "The camera holds in Edit")
-assert(eye.CameraType == Enum.CameraType.Scriptable and not StarterGui.ShowDevelopmentGui)
+assert(not StarterGui.ShowDevelopmentGui)
+assert(eye.CFrame == CFrame.new(1, 2, 3) and eye.FieldOfView == 70 and eye.CameraType == Enum.CameraType.Custom, "Who works in Edit keeps their view")
+assert((frame().Position - Vector3.new(shot.from[1], shot.from[2], shot.from[3])).Magnitude < 0.01, "The frame shows what was asked for")
+assert(eye.CFrame == CFrame.new(1, 2, 3))
 local shown = view.cameraCapture({ action = "name", token = shot.token, points = { { 0.5, 0.5 }, { 0.5, 0.01 }, { 0.95, 0.5 } } })
 assert(table.concat(shown.names, " ") == "Workspace.Good.Torso the sky DataModel.StarterGui", table.concat(shown.names, " "))
 assert(view.cameraCapture({ action = "restore", token = shot.token }, nil, "other").ok == false)
@@ -1133,7 +1143,8 @@ for _, case in {
 	for _, from in { false, { -200, 5, -30 } } do
 		local asked = { action = "prepare", path = "Workspace.Pin", position = from or nil, fov = params.fov or 40, aspect = params.aspect, whole = params.whole }
 		local seen = view.cameraCapture(asked, nil, "lease")
-		assert(seen.ok and math.abs(seen.fov - degrees) < 0.05 and math.abs(eye.FieldOfView - lens) < 0.05, seen.error or `{seen.fov} degrees with a lens of {eye.FieldOfView}`)
+		local _, drawn = frame()
+		assert(seen.ok and math.abs(seen.fov - degrees) < 0.05 and math.abs(drawn - lens) < 0.05, seen.error or `{seen.fov} degrees with a lens of {drawn}`)
 		view.release()
 	end
 end
@@ -1151,11 +1162,13 @@ local map = new("Folder", Workspace, { Name = "Map" })
 local crate = part(map, "Crate", Vector3.new(0, 2, -40), Vector3.new(4, 4, 4))
 part(crate, "Crate", Vector3.new(0, 2, -40), Vector3.new(4, 4, 4))
 local nested = view.cameraCapture({ action = "prepare", path = "Workspace.Crate", position = { 0, 10, -60 }, fov = 30 }, nil, nil)
+eye.lenses = 0
+assert(frame() and eye.lenses == 2, "Another lens for a frame is no edit of the place")
 assert(nested.ok and nested.lookAt == "Workspace.Map.Crate" and nested.at[3] == -40 and nested.fov == 30 and math.abs(nested.from[3] + 60) < 1e-3, "The only Crate in the place, from the given point")
 assert(view.release() == 1 and eye.FieldOfView == 70)
 for path, meant in { [false] = "0 6 60 to 0 6 40", ["Workspace.Map.Crate"] = "0 6 60 to 0 2 -40" } do
 	shot = view.cameraCapture({ action = "prepare", path = path or nil, stand = "spawn" }, nil, nil)
-	local at, look = shot.from, eye.CFrame.LookVector
+	local at, look = shot.from, frame().LookVector
 	local to = if path then Vector3.new(0, 2, -40) else Vector3.new(0, 6, 40)
 	assert(shot.ok and `{at[1]} {at[2]} {at[3]} to {to.X} {to.Y} {to.Z}` == meant, shot.error or `{at[1]} {at[2]} {at[3]}`)
 	assert(look:Dot((to - Vector3.new(0, 6, 60)).Unit) > 0.999, "The eyes of a player at the spawn")
@@ -1194,12 +1207,13 @@ view.release()
 local function sidesShown(first)
 	shot = view.cameraCapture({ action = "prepare", path = "ReplicatedStorage.Models", around = first }, nil, "lease")
 	assert(shot.ok, shot.error)
-	local from, copies = eye.CFrame, eye.children[1].children
+	local from, lens = frame()
+	local copies = eye.children[1].children
 	local columns, lines, sides = 4, #copies / 4, {}
 	for index, slot in copies do
 		local shown = slot:QueryDescendants("BasePart")[1]
 		local at = from:PointToObjectSpace(shown.Position)
-		local tall = -at.Z * math.tan(math.rad(eye.FieldOfView) / 2)
+		local tall = -at.Z * math.tan(math.rad(lens) / 2)
 		local wide = tall * eye.ViewportSize.X / eye.ViewportSize.Y
 		local column, line = (at.X / wide + 1) / 2 * columns, (1 - at.Y / tall) / 2 * lines
 		assert(math.abs(column - (index - 1) % columns - 0.5) < 0.01 and math.abs(line - (index - 1) // columns - 0.5) < 0.01, `Copy {index} is at {column}, {line}`)

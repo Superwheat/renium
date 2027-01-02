@@ -431,6 +431,14 @@ fn full_diff_skips_engine_managed_values_and_migration_markers() {
         result["engineManagedProperties"]["RBX_OriginalTechnologyOnFileLoad"],
         1
     );
+    let off = compare(
+        lighting_fixture(1, 4, true, Some(4)),
+        lighting_fixture(0, 5, true, None),
+        &services,
+        &args(&[]),
+    )
+    .unwrap();
+    assert_eq!(off["changed"], 1, "a weld that is off: {off}");
     let legacy = compare(
         lighting_fixture(1, 4, false, None),
         lighting_fixture(1, 5, false, None),

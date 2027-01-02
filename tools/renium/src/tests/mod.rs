@@ -2069,7 +2069,6 @@ fn git_gets_the_settings_of_a_project_and_nothing_of_one_machines_sync() -> anyh
             ".renium/uploads.json"
         ]
     );
-    fs::remove_dir_all(&root)?;
     Ok(())
 }
 

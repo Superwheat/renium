@@ -673,7 +673,7 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
     }
 }
 
-// The helper, launcher and shield are embedded in the CLI and must match its
+// The helper and launcher are embedded in the CLI and must match its
 // architecture, which differs from the host's when cross-compiling.
 fn macos_arch_flags() -> [String; 2] {
     let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
@@ -696,10 +696,8 @@ fn build_macos(out_dir: &Path, native_digest: &str) {
     let helper_source = PathBuf::from("native").join("renium_studio_helper_macos.cpp");
     let launch_guard_source = PathBuf::from("native").join("renium_launch_macos.mm");
     let launcher_source = PathBuf::from("native").join("renium_studio_launcher_macos.c");
-    let shield_source = PathBuf::from("native").join("renium_input_shield_macos.m");
     let helper = out_dir.join("renium-studio-helper.dylib");
     let launcher = out_dir.join("renium-studio-launcher");
-    let shield = out_dir.join("renium-input-shield");
     std::thread::scope(|scope| {
         scope.spawn(|| {
             cached_native_step(out_dir, "macos-helper", native_digest, &[&helper], || {
@@ -765,26 +763,6 @@ fn build_macos(out_dir: &Path, native_digest: &str) {
                 },
             );
         });
-        scope.spawn(|| {
-            cached_native_step(out_dir, "macos-shield", native_digest, &[&shield], || {
-                let mut shield_command = Command::new("clang");
-                shield_command.args(&arch);
-                shield_command.args([
-                    "-O2",
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
-                    "-fobjc-arc",
-                    "-framework",
-                    "AppKit",
-                    "-framework",
-                    "ApplicationServices",
-                    "-o",
-                ]);
-                shield_command.arg(&shield).arg(&shield_source);
-                run(&mut shield_command, "macOS input shield build");
-            });
-        });
     });
     println!("cargo:rerun-if-changed={}", helper_source.display());
     println!("cargo:rerun-if-changed=native/renium_audio_macos.mm");
@@ -809,7 +787,6 @@ fn build_macos(out_dir: &Path, native_digest: &str) {
     println!("cargo:rerun-if-changed=native/renium_studio_windows.h");
     println!("cargo:rerun-if-changed={}", launch_guard_source.display());
     println!("cargo:rerun-if-changed={}", launcher_source.display());
-    println!("cargo:rerun-if-changed={}", shield_source.display());
     println!("cargo:rerun-if-changed=native/renium_studio_history.h");
     println!("cargo:rerun-if-changed=native/renium_studio_terrain.h");
     println!("cargo:rerun-if-changed=native/renium_terrain_observation.h");
@@ -1132,7 +1109,8 @@ fn build_native_test(out_dir: &Path, name: &str, source: &Path, native_digest: &
                 if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
                     command.args(macos_arch_flags());
                     command.args(["-ObjC++", "-framework", "AppKit"]);
-                    command.args(["-framework", "QuartzCore", "-Wl,-headerpad,0x200"]);
+                    command.args(["-framework", "QuartzCore", "-framework", "Metal"]);
+                    command.arg("-Wl,-headerpad,0x200");
                     command.args(STUDIO_CALLS);
                 }
                 command.arg(source).arg("-o").arg(&output);
@@ -1221,6 +1199,7 @@ fn main() {
                     Path::new("native/tests/property_exception_windows.cpp"),
                 ),
                 ("layout", Path::new("native/tests/layout_windows.cpp")),
+                ("film", Path::new("native/tests/film_windows.cpp")),
                 ("panels", Path::new("native/tests/panels.cpp")),
             ]);
         }
@@ -1229,6 +1208,7 @@ fn main() {
             tests.push(("sign-in", Path::new("native/tests/sign_in_macos.mm")));
             tests.push(("players", Path::new("native/tests/players.cpp")));
             tests.push(("pace", Path::new("native/tests/pace_macos.mm")));
+            tests.push(("film", Path::new("native/tests/film_macos.mm")));
             tests.push(("code-patch", Path::new("native/tests/code_patch_macos.cpp")));
             tests.push(("panels", Path::new("native/tests/panels.cpp")));
             tests.push(("panels-studio", Path::new("native/tests/panels_macos.mm")));
@@ -1279,8 +1259,6 @@ fn main() {
                 .expect("failed to create macOS helper placeholder");
             std::fs::write(out_dir.join("renium-studio-launcher"), [])
                 .expect("failed to create macOS launcher placeholder");
-            std::fs::write(out_dir.join("renium-input-shield"), [])
-                .expect("failed to create macOS input shield placeholder");
         }
         "macos" => panic!(
             "macOS helper artifacts must be built on macOS; set RENIUM_SKIP_MAC_HELPER_BUILD=1 only for cross-target checking"

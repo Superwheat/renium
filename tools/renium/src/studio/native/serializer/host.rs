@@ -179,14 +179,14 @@ fn end_with(pid: u32) -> Result<()> {
         if let Some(code) = process.code() {
             eprintln!("{}{code}", wire::ENDED);
         }
-        hang_box::close_left();
+        hang_box::close_left(pid);
         std::process::exit(0);
     });
     Ok(())
 }
 
 fn watch_auto_recovery_dialog(pid: u32) -> Result<()> {
-    crate::studio::input::watch_auto_recovery_dialog_for_pid(pid);
+    crate::studio::input::answer_start_of(pid);
     Ok(())
 }
 
@@ -600,14 +600,14 @@ impl Desk {
     }
 
     fn answer_film(&mut self, arguments: &[u8]) -> Answer {
-        let (id, (name, fps)) = wire::decode::<(u32, (String, Option<f64>))>(arguments)?;
+        let (id, (name, kind, fps)) = wire::decode::<(u32, (String, film::Kind, f64))>(arguments)?;
         let memory = film::Opened::new(&name)?;
-        let (hook, answer) = match fps {
-            Some(fps) => {
+        let (hook, answer) = match kind {
+            film::Kind::Film => {
                 let (hook, clock) = FilmHook::start(self.pid, &memory.name, fps)?;
                 (hook, said(&(clock.ticks, clock.a_second)))
             }
-            None => (FilmHook::whole(self.pid, &memory.name)?, said(&())),
+            _ => (FilmHook::single(self.pid, &memory.name, kind)?, said(&())),
         };
         self.kept.insert(id, Kept::Film(Box::new((hook, memory))));
         answer
@@ -745,6 +745,32 @@ mod tests {
     use super::*;
     use crate::tests::support::{is_wine, runs_in_its_own_process};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+
+    /// The Studio has ended, so each call fails once what came with it is read.
+    #[test]
+    fn what_renium_on_linux_asks_is_read() {
+        if !runs_in_its_own_process(
+            "studio::native::serializer::host::tests::what_renium_on_linux_asks_is_read",
+        ) {
+            return;
+        }
+        let mut desk = Desk::new(4_000_000_012);
+        for (name, arguments, bytes) in wire::ASKED {
+            // The first is for a whole line, the second makes a folder of the user's.
+            if ["drop", "audio"].contains(name) {
+                continue;
+            }
+            let arguments = serde_json::from_str::<Value>(arguments).unwrap();
+            let arguments = wire::encode(&arguments).unwrap();
+            let Err(error) = desk.answer(name, &arguments, vec![Vec::new(); *bytes]) else {
+                continue;
+            };
+            let error = format!("{error:#}");
+            for unread in ["Could not read a native request", "does not know"] {
+                assert!(!error.contains(unread), "{name}: {error}");
+            }
+        }
+    }
 
     /// Without `set_up_window_classes` many of these starts stand still.
     #[test]

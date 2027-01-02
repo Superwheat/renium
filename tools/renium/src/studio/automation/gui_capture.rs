@@ -1,4 +1,5 @@
 use super::*;
+use crate::editor::sync::keeps_out_of_undo;
 use crate::snapshot::export::fetch_text_chunks;
 use crate::system::picture;
 
@@ -28,6 +29,24 @@ impl Source {
         }
     }
 
+    /// Hides the views that are taken from who works in Studio, if it can.
+    pub(super) fn keep_still(&mut self) {
+        if let Self::Window(window) = self
+            && let Err(error) = window.keep_still()
+        {
+            log_global(
+                5,
+                format_args!("[renium] The view was not kept still: {error:#}"),
+            );
+        }
+    }
+
+    pub(super) fn let_go(&mut self) {
+        if let Self::Window(window) = self {
+            window.let_go();
+        }
+    }
+
     pub(super) fn pixels(
         &self,
         bridge: &BridgeServer,
@@ -36,9 +55,10 @@ impl Source {
         preview: &Value,
     ) -> Result<(u32, u32, Vec<u8>)> {
         match self {
-            Self::Window(window) => input_inject::capture_window_rgba(window, &|| {
-                drawn_viewport_size(bridge, target, player)
-            }),
+            Self::Window(window) => {
+                let drawn_size = || drawn_viewport_size(bridge, target, player);
+                input_inject::capture_window_rgba(window, &drawn_size, !preview.is_null())
+            }
             Self::View => drawn_view(bridge, target, player, preview),
         }
     }
@@ -50,6 +70,9 @@ fn drawn_view(
     player: Option<&str>,
     preview: &Value,
 ) -> Result<(u32, u32, Vec<u8>)> {
+    if target == BridgeTarget::Edit && !preview.is_null() {
+        keeps_out_of_undo(bridge);
+    }
     let taken =
         bridge.call_for_selector("takePicture", json!({"preview":preview}), target, player)?;
     ensure_plugin_api_ok(&taken)?;
@@ -390,4 +413,37 @@ fn scaled_clipped_gui_crop() {
     assert_eq!(crop(&info, 8, 8, &mut pixels).unwrap(), (4, 4));
     assert_eq!(pixels.len(), 64);
     assert_eq!(pixels[0], 128);
+}
+
+#[test]
+fn a_crop_names_a_part_of_the_picture_or_an_element() {
+    use clap::Parser;
+    let kind = |crop: &[&str]| {
+        let args = ShotArgs::parse_from(["sc"].iter().chain(crop));
+        let (part, element) = args.crop_kind();
+        (part.map(str::to_string), element.map(str::to_string))
+    };
+    let named = |name: &str| Some(name.to_string());
+    assert_eq!(kind(&[]), (None, None));
+    assert_eq!(kind(&["--crop", "Shop.Buy"]), (None, named("Shop.Buy")));
+    let part = "0.25,0,0.5,1";
+    assert_eq!(kind(&["--crop", part]), (named(part), None));
+}
+
+#[test]
+fn a_view_that_no_process_may_copy_is_read_through_the_plugin() {
+    use crate::studio::bridge::routing_tests::{edit_info, fixture};
+    let packed = base64::encode(zstd::bulk::compress(&[9; 8], 1).unwrap());
+    let text = format!("2 1\n{packed}");
+    let bridge = fixture();
+    play_state_tests::data_model(&bridge, edit_info("edit", 20), move |asked| {
+        if asked["preview"] == "shop" {
+            return json!({ "ok": true, "content": "picture-1" });
+        }
+        assert_eq!(asked["content"], "picture-1");
+        json!({ "ok": true, "chunk": text, "start": 1, "nextStart": text.len() + 1, "total": text.len() })
+    });
+    assert_eq!(Source::View.label(), "3D view");
+    let taken = Source::View.pixels(&bridge, BridgeTarget::Edit, None, &json!("shop"));
+    assert_eq!(taken.unwrap(), (2, 1, vec![9; 8]));
 }

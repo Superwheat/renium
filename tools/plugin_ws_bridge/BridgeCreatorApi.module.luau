@@ -179,18 +179,6 @@ function BridgeCreatorApi.create(runtimeContext)
 		return id
 	end
 
-	function api.studioState()
-		local RunService = game:GetService("RunService")
-		return {
-			ok = true,
-			running = RunService:IsRunning(),
-			isEdit = RunService:IsEdit(),
-			isClient = RunService:IsClient(),
-			isServer = RunService:IsServer(),
-			runState = tostring(RunService.RunState),
-		}
-	end
-
 	function api.creatorContext()
 		return {
 			ok = true,

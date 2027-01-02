@@ -6,7 +6,7 @@ local ROOT = "tools/plugin_ws_bridge/"
 local ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 local WS = { "Workspace" }
 local LAZY_RELAY = { "nativeAttributeRelay", "deferNativeTracking", "lazyTracking", "syncbackProperties" }
-local SUPER = { Part = { "BasePart" }, UnionOperation = { "PartOperation", "TriangleMeshPart", "BasePart" }, Accessory = { "Accoutrement" }, Weld = { "JointInstance" } }
+local SUPER = { Part = { "BasePart" }, UnionOperation = { "PartOperation", "TriangleMeshPart", "BasePart" }, Accessory = { "Accoutrement" }, Weld = { "JointInstance" }, Motor6D = { "JointInstance" } }
 
 local function noop() end
 
@@ -461,6 +461,9 @@ local function track(w: any, services: { [string]: boolean }, ...: { [string]: a
 		loadPendingStudioChanges = noop,
 		savePendingStudioChanges = noop,
 		terrainProof = { colors = function() return "" end },
+		quietValues = { create = function()
+			return { came = noop, wrote = noop, look = noop, glance = noop }
+		end },
 	}
 	for _, extra in { ... } do
 		for key, value in extra do
@@ -529,7 +532,10 @@ local function editorSync(w: any, overrides: { [string]: any }): any
 end
 
 local function sync(review: { [string]: any }?): any
-	local w = world({ roots = { Workspace = review and review.workspace }, recording = true })
+	local w = world({
+		roots = { Workspace = review and review.workspace }, recording = true,
+		isInstance = review and review.isInstance,
+	})
 	local self: any = { world = w, notices = {}, writings = 0, generation = { Workspace = 0, ServerStorage = 0 } }
 	local extra: { [string]: any } = {
 		setBulkExpectedProperties = function(expected)
@@ -886,6 +892,7 @@ do
 	})
 	assert(result.ok == true and result.verified == 5 and result.propertyUpdated == 5, "all 5 edits (half turn, byte color, sub-1e-4 float color, sub-1e-4 size, sub-1e-4 rotation) must be written & verified")
 	assert(result.exactRetained == false, "byte-truncated BasePart.Color=0.5 must mark exactRetained=false")
+	assert(math.round(ws.children[1].Color.R * 255) == 128, "Studio would cut 0.5 down to 127; the files and a saved place mean 128")
 	call("commitTransaction")
 end
 
@@ -1343,6 +1350,23 @@ do
 	assert(tracker.serviceGeneration("Workspace") > generation, "a proof from before the switch still holds")
 	w.relayChanged.fire(scored)
 	assert(dirtyServices() == 1)
+
+	-- A tag is an edit too on what lazy tracking has not connected yet.
+	w, tracker = harness()
+	local lava = part("Lava", w.roots.Workspace, "dbg-tag", {})
+	w.roots.Workspace.children[1] = lava
+	local collection, tags, tagAdded = w.game:GetService("CollectionService"), {}, nil
+	collection.TagAdded = { Connect = function(_, call)
+		tagAdded = call
+		return { Disconnect = function() end }
+	end }
+	collection.GetTags = function(_, instance) return if instance == lava then table.clone(tags) else {} end
+	collection.GetTagged = function(_, tag) return if table.find(tags, tag) then { lava } else {} end
+	relayed(w, tracker, "tag-guard", WS, LAZY_RELAY, { "lazyTracking" })
+	assert(dirtyServices() == 0)
+	table.insert(tags, "Burns")
+	tagAdded("Burns")
+	assert(dirtyServices() == 1, "a tag on it is an edit")
 	tracker.stop()
 
 	w, tracker = harness()
@@ -1776,6 +1800,305 @@ for _, route in { "rows", "columns" } do
 			local off = parts[name].CFrame.Position - start(name).Position
 			assert(off.Magnitude < 1e-4, `{route}: {name} stays {off} off after the rollback`)
 		end
+	end
+end
+
+-- Studio moves all that a joint holds when one of its parts is placed, and when
+-- the joint gets a new offset, be the root anchored or not, and fits the joints
+-- of one placed by its Position. Which side of a joint comes over as it gets its
+-- part again is up to their masses. What a joint let go of is a rounding off.
+-- Whatever a push changes of a rig, its parts and joints end as the push gives
+-- them and the others stay; a rollback puts all of them back.
+do
+	local place = roblox.CFrame.new
+	local turned = roblox.CFrame.Angles(0, 1, 0)
+	local STARTS = { Root = place(0, 9, 0), Torso = place(0, 9, 5), Arm = place(0, 9, 8), Free = place(7, 9, 0), Hand = place(1, 9, 9) }
+	local NAMES = { "Root", "Torso", "Arm", "Free", "Waist", "Shoulder", "Hand", "Grip" }
+	local HOLDS = { Waist = { "Root", "Torso" }, Shoulder = { "Torso", "Arm" }, Grip = { "Arm", "Hand" } }
+	local TREE = { "Root", "Part", "Torso", "Arm", "Free", "Waist", "Motor6D", "Shoulder", "Hand", "Weld", "Grip" }
+	local NODES = {
+		{ 0, 1, 0, 1 }, { 0, 1, 2, 1 }, { 0, 1, 3, 1 }, { 0, 1, 4, 1 }, { 0, 1, 5, 6 }, { 0, 1, 7, 6 }, { 0, 1, 8, 1 }, { 0, 1, 10, 9 },
+	}
+	local function between(one: any, other: any)
+		return one:Inverse() * other
+	end
+	local function rig(route: string, id: string, begins: { any }?, hasRows: boolean)
+		local parts, joints, fastened = {}, {}, 0
+		local function joined(from: any, without: any): { any }
+			local found, at = { from }, 1
+			while found[at] do
+				for _, joint in joints do
+					local one, other = joint.Part0, joint.Part1
+					if joint ~= without and joint.Enabled and one and other and (one == found[at] or other == found[at]) then
+						local next = if one == found[at] then other else one
+						if not table.find(found, next) then
+							table.insert(found, next)
+						end
+					end
+				end
+				at += 1
+			end
+			return found
+		end
+		local ws = root({})
+		ws.IsDescendantOf = always
+		local methods = { IsDescendantOf = always, GetAttributes = empty, GetTags = empty }
+		for name, start in STARTS do
+			local own = table.clone(methods)
+			own.GetConnectedParts = function(part) return joined(part) end
+			own.GetJoints = function(part)
+				local held = {}
+				for _, joint in joints do
+					if joint.Part0 == part or joint.Part1 == part then table.insert(held, joint) end
+				end
+				return held
+			end
+			parts[name] = fake({ Name = name, ClassName = "Part", Parent = ws, Anchored = name == "Root", CFrame = start }, own, function(props, key, value)
+				if key == "CFrame" then
+					local shift = value * props.CFrame:Inverse()
+					for _, part in joined(parts[name]) do part.moved = shift * part.CFrame end
+				elseif key == "moved" then
+					props.CFrame = value
+				elseif key == "Position" then
+					props.CFrame = props.CFrame.Rotation + value
+					for _, joint in parts[name]:GetJoints() do
+						local one, other = joint.Part0, joint.Part1
+						if one == parts[name] and other then
+							joint.fitted = { "C0", between(props.CFrame, other.CFrame * joint.C1) }
+						elseif one and other then
+							joint.fitted = { "C1", between(props.CFrame, one.CFrame * joint.C0) }
+						end
+					end
+				else
+					error(`{key} of a part is written`)
+				end
+			end)
+		end
+		for name, held in HOLDS do
+			joints[name] = fake({
+				Name = name, ClassName = if name == "Grip" then "Weld" else "Motor6D", Parent = ws, Enabled = true, C0 = between(STARTS[held[1]], STARTS[held[2]]),
+				C1 = place(), Part0 = parts[held[1]], Part1 = parts[held[2]],
+			}, methods, function(props, key, value)
+				if key == "fitted" then
+					props[value[1]] = value[2]
+					return
+				end
+				local one, other = props.Part0, props.Part1
+				props[key] = value
+				if key == "Part1" and value == nil and other ~= nil then
+					for _, part in joined(other) do part.moved = part.CFrame + roblox.Vector3.new(0, 4e-6, 0) end
+				end
+				one, other = props.Part0, props.Part1
+				if not props.Enabled or one == nil or other == nil then return end
+				local from, to = other, one.CFrame * props.C0 * props.C1:Inverse()
+				local loose = joined(other, joints[name])
+				fastened += if key == "Part1" then 1 else 0
+				if table.find(loose, parts.Root) or key == "Part1" and fastened % 2 == 1 then
+					from, to = one, other.CFrame * props.C1 * props.C0:Inverse()
+					loose = joined(one, joints[name])
+				end
+				local shift = to * from.CFrame:Inverse()
+				for _, part in loose do part.moved = shift * part.CFrame end
+				if key == "C0" then
+					for _, part in joined(one) do part.moved = part.CFrame + roblox.Vector3.new(1, 0, 0) end
+				end
+			end)
+		end
+		for i, name in NAMES do ws.children[i] = parts[name] or joints[name] end
+		local api = sync({ workspace = ws, isInstance = function(value)
+			return type(value) == "table" and value.ClassName ~= nil
+		end }).api
+		local call = transaction(api, `tx-rig-{route}-{id}`, nil, not hasRows or route == "rows", begins)
+		return parts, joints, call
+	end
+	local function holds(part: string)
+		return { _type = "Ref", pathSegments = { "Workspace", part }, pathOrdinals = { 1, 1 } }
+	end
+	local away, back = place(3, 2, 9), place(-4, 9, 1) * turned
+	local folded = STARTS.Root * turned * place(0, 0, 5)
+	local cases = {
+		{ name = "two turned motors", ends = { Torso = folded, Arm = folded * turned * place(0, 0, 3) },
+			joints = { Waist = { C0 = turned * place(0, 0, 5) }, Shoulder = { C0 = turned * place(0, 0, 3) } } },
+		{ name = "a turned motor", ends = { Torso = STARTS.Root * turned * place(0, 0, 5), Arm = STARTS.Root * turned * place(0, 0, 8) },
+			joints = { Waist = { C0 = turned * place(0, 0, 5) } } },
+		{ name = "a moved root and a turned motor", ends = { Root = away, Torso = STARTS.Torso }, leaves = { "Torso" },
+			joints = { Waist = { C0 = between(away, STARTS.Torso) } } },
+		{ name = "a motor that holds another part", ends = { Arm = back },
+			joints = { Shoulder = { Part1 = "Free", C0 = between(STARTS.Torso, STARTS.Free) } } },
+		{ name = "a motor turned off", ends = { Torso = back, Arm = back * place(0, 0, 3) }, joints = { Waist = { Enabled = false } } },
+	}
+	for _, route in { "rows", "columns", "columns, then rows", "rows, then columns", "columns in two requests" } do
+		for index = 1, 2 * #cases do
+			local case, isCommitted = cases[math.ceil(index / 2)], index % 2 == 0
+			local where = `{route}, {case.name}`
+			local placed, jointRows, columns, told = {}, {}, {}, {}
+			local byColumns = route == "columns" or route == "columns in two requests"
+			case.ends.Hand = if case.ends.Arm then case.ends.Arm * between(STARTS.Arm, STARTS.Hand) else nil
+			for i, name in NAMES do
+				if case.ends[name] and not table.find(case.leaves or {}, name) then
+					table.insert(placed, { i, name })
+				end
+			end
+			local rows, values = {}, {}
+			for _, one in placed do
+				table.insert(rows, one[1])
+				table.insert(values, { case.ends[one[2]]:GetComponents() })
+			end
+			if byColumns then
+				table.insert(columns, column("CFrame", "cframe", rows, values))
+			end
+			for name, held in case.joints do
+				local properties = {}
+				for property, value in held do properties[property] = if property == "Part1" then holds(value) else value end
+				if route == "rows" or held.Part1 then
+					table.insert(jointRows, change(name, "Motor6D", properties))
+				else
+					if held.C0 then
+						table.insert(columns, column("C0", "cframe", { table.find(NAMES, name) :: number }, { { held.C0:GetComponents() } }))
+					else
+						table.insert(columns, column("Enabled", "bool", { table.find(NAMES, name) :: number }, { held.Enabled }))
+					end
+					-- The push tells of these where something else places the parts.
+					if route ~= "columns" then
+						local joint: any = change(name, "Motor6D", {})
+						joint.resetProperties = { "Part1" }
+						table.insert(told, joint)
+					end
+				end
+			end
+			local changes = {}
+			if not byColumns then
+				for _, one in placed do table.insert(changes, change(one[2], "Part", { CFrame = case.ends[one[2]] })) end
+			end
+			table.move(jointRows, 1, #jointRows, #changes + 1, changes)
+			table.move(changes, 1, #changes, #told + 1, told)
+			local parts, joints, call = rig(route, `{case.name}-{index}`, told, true)
+			local function off(): string
+				for name, start in STARTS do
+					local wanted = case.ends[name] or start
+					if (parts[name].CFrame.Position - wanted.Position).Magnitude > 1e-4
+						or (parts[name].CFrame.LookVector - wanted.LookVector).Magnitude > 1e-4 then
+						return `{name} stands at {parts[name].CFrame}, not {wanted}`
+					end
+				end
+				for name, held in HOLDS do
+					local given = if case.joints[name] then case.joints[name].C0 else between(STARTS[held[1]], STARTS[held[2]])
+					local joint = joints[name]
+					if given and (joint.C0.Position - given.Position).Magnitude + (joint.C0.LookVector - given.LookVector).Magnitude > 1e-4
+						or joint.C1.Position.Magnitude + (joint.C1.LookVector - place().LookVector).Magnitude > 1e-4 then
+						return `{name} has the offsets {joint.C0} and {joint.C1}`
+					end
+				end
+				return ""
+			end
+			local function send(isRows: boolean)
+				if isRows and #changes > 0 then
+					local result = call("applyChanges", { services = WS, propertyChanges = changes })
+					assert(result.ok, `{where}: {result.error}`)
+				end
+				local requests = if isRows or #columns == 0 then {} else { columns }
+				if route == "columns in two requests" and #requests > 0 then
+					requests = { { table.remove(columns, 1) }, columns }
+				end
+				for _, request in requests do
+					local result = if #request > 0 then bulk(call, tree(TREE, NODES), request) else { ok = true }
+					assert(result.ok, `{where}: {result.error}`)
+				end
+			end
+			send(route == "rows, then columns")
+			send(route ~= "rows, then columns")
+			assert(off() == "", `{where}: {off()}`)
+			if isCommitted then
+				assert(call("commitTransaction").ok, where)
+				assert(off() == "", `{where}, committed: {off()}`)
+				for name, held in case.joints do
+					assert(joints[name].Part1 == parts[held.Part1 or if name == "Waist" then "Torso" else "Arm"], `{where}: {name} holds {joints[name].Part1}`)
+				end
+				continue
+			end
+			assert(call("rollbackTransaction").state == "rolledBack")
+			case = { ends = {}, joints = {} }
+			assert(off() == "", `{where}, rolled back: {off()}`)
+			assert(joints.Waist.Part1 == parts.Torso and joints.Shoulder.Part1 == parts.Arm and joints.Waist.Enabled, where)
+		end
+	end
+	-- One that the push takes out after the columns holds nothing while they
+	-- place its parts, and one whose row never came is fastened at the commit.
+	local gone = change("Waist", "Motor6D", {})
+	gone.resetProperties = { "Part1" }
+	local parts, joints, call = rig("columns", "gone", { gone }, true)
+	assert(bulk(call, tree(TREE, NODES), { column("CFrame", "cframe", { 2 }, { { back:GetComponents() } }) }).ok)
+	assert(parts.Root.CFrame == STARTS.Root and joints.Waist.Part1 == nil and joints.Shoulder.Part1 == parts.Arm)
+	assert((parts.Arm.CFrame.Position - (back * place(0, 0, 3)).Position).Magnitude < 1e-4, "what the part itself holds goes along")
+	assert(call("commitTransaction").ok)
+	assert(joints.Waist.Part1 == parts.Torso)
+end
+
+-- A part joined to others is turned and then moved, and Studio tells of it after
+-- each, as it does of the Seat, the root of the two, when the Back takes it
+-- along. None is an edit of somebody else: the push goes through, and
+-- its rollback leaves the parts where they were.
+for _, case in {
+	{ ending = "commitTransaction", push = { "Seat", "Back" } }, { ending = "rollbackTransaction", push = { "Seat" } },
+	{ ending = "commitTransaction", push = { "Back", "Seat" } }, { ending = "rollbackTransaction", push = { "Back" }, staysJoined = true },
+} do
+	local w = world({ fakes = WS, names = { "CFrame" }, dataType = "CFrame" })
+	local ws = w.roots.Workspace
+	local starts, ends, parts, isPushed = {}, {}, {}, true
+	for i, name in { "Seat", "Back" } do
+		starts[name] = roblox.CFrame.new(0, 0, i)
+		ends[name] = roblox.CFrame.new(3, 0, i) * roblox.CFrame.Angles(0, 1, 0)
+		local methods: any = tracked(`dbg-{name}`)
+		methods.Changed = nil
+		methods.GetConnectedParts = function() return { parts.Seat, parts.Back } end
+		parts[name] = fake({ Name = name, ClassName = "Part", Parent = ws, Archivable = true, CFrame = starts[name], AssemblyRootPart = parts.Seat }, methods, function(props, key, value)
+			if key == "moved" then
+				props.CFrame = value
+				if name == "Seat" then
+					w.itemChanged.fire(parts.Seat, "CFrame")
+				end
+				return
+			elseif key == "Position" then
+				value = props.CFrame.Rotation + value
+			elseif key == "Orientation" then
+				value = roblox.CFrame.Angles(0, math.rad(value.Y), 0) + props.CFrame.Position
+			elseif isPushed then
+				local other = parts[if name == "Seat" then "Back" else "Seat"]
+				other.moved = value * props.CFrame:Inverse() * other.CFrame
+			end
+			props.CFrame = value
+			w.itemChanged.fire(parts[name], "CFrame")
+		end)
+		ws.children[i] = parts[name]
+	end
+	local tracker = track(w, { Workspace = true }, EDITING)
+	relayed(w, tracker, "placed-guard", WS, LAZY_RELAY, { "lazyTracking" })
+	local overrides: { [string]: any } = { studioChangeGeneration = tracker.editGeneration }
+	for name, of in {
+		beginStudioChangeJournal = "beginChangeJournal", drainStudioChangeJournal = "drainChangeJournal", finishStudioChangeJournal = "finishChangeJournal",
+		expectPropertyEvent = "expectPropertyEvent", cancelExpectedEvent = "cancelExpectedEvent", noteWriting = "noteWriting",
+		beginStudioChangeSuppression = "beginSuppress", endStudioChangeSuppression = "endSuppress",
+	} do
+		overrides[name] = tracker[of]
+	end
+	local later = {}
+	w.env.task.defer = function(fn) table.insert(later, fn) end
+	local changes = {}
+	for _, name in case.push do table.insert(changes, change(name, "Part", { CFrame = ends[name] })) end
+	local call = transaction(editorSync(w, overrides), `tx-placed-{case.ending}`, nil, true, changes)
+	local function send(method: string, payload: any?)
+		tracker.beginSuppress()
+		local result = call(method, payload)
+		tracker.endSuppress()
+		assert(result.ok or result.state == "rolledBack", result.error)
+	end
+	send("applyChanges", { services = WS, propertyChanges = changes })
+	isPushed = case.staysJoined
+	send(case.ending)
+	for name, part in parts do
+		local wanted = if case.ending == "commitTransaction" then ends[name] else starts[name]
+		assert((part.CFrame.Position - wanted.Position).Magnitude < 1e-4 and (part.CFrame.LookVector - wanted.LookVector).Magnitude < 1e-4,
+			`{case.ending} of {table.concat(case.push, " ")}: {name} stands at {part.CFrame}, not {wanted}`)
 	end
 end
 

@@ -1550,6 +1550,54 @@ mod native_property_tests {
         }
     }
 
+    /// The keys of a curve, the emotes of a description and the values of a
+    /// style rule go to an instance that Studio has already.
+    #[test]
+    fn a_row_has_the_values_that_only_functions_set() {
+        let held = [
+            (
+                "FloatCurve",
+                "ValuesAndTimes",
+                json!({"_type": "BinaryString", "base64": "AgAA"}),
+            ),
+            ("HumanoidDescription", "EmotesDataInternal", json!("Wave")),
+            ("StyleRule", "Properties", json!({"Rotation": 1.0})),
+        ];
+        let instance = |class: &str, parent| {
+            SettingsBytecodeInstance::new(class.into(), class.into(), class.into(), parent)
+        };
+        let mut document = SettingsBytecode {
+            version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
+            instances: vec![instance("ReplicatedStorage", None)],
+        };
+        for (class, name, value) in &held {
+            let mut one = instance(class, Some(0));
+            one.properties.insert((*name).into(), value.clone());
+            document.instances.push(one);
+        }
+        let mut changes = EditorChangeSet::default();
+        append_editor_target_changes(
+            &mut changes,
+            &document,
+            "ReplicatedStorage",
+            &EditorPropertyFilter::default(),
+            EditorTargetChangeOptions {
+                upsert_instances: false,
+                properties: true,
+                property_scope: EditorPropertyScope::All,
+                database: rbx_reflection_database::get().unwrap(),
+                outside_references: None,
+                created: None,
+                untold: &[],
+            },
+        );
+        for (class, name, value) in &held {
+            let mut rows = changes.property_changes.iter();
+            let row = rows.find(|row| row.class_name == *class);
+            assert_eq!(row.and_then(|row| row.properties.get(*name)), Some(value));
+        }
+    }
+
     #[test]
     fn native_plan_materializes_only_exceptions_and_retained_containers() {
         let mut document = SettingsBytecode {

@@ -1307,6 +1307,64 @@ mod tests {
     }
 
     #[test]
+    fn a_studio_beside_the_others_needs_what_the_open_ones_leave() {
+        let mut line = Line::default();
+        line.grew(None, 5);
+        line.grew(None, 3);
+        assert_eq!((line.most, line.studio_holds(Kind::Usual)), (5, 5));
+        line.most = 1 << 50;
+        let short = |grows| has_room(&line, Kind::Usual, grows).unwrap_err();
+        let told = short(0);
+        let needs = "A Studio of its own beside the others needs 1048";
+        assert!(
+            told.starts_with(needs) && told.ends_with(" GB are free"),
+            "{told}"
+        );
+        let told = short(3 << 30);
+        assert!(told.ends_with(" GB are free, of which the others will still take 3.0 GB"));
+        line.most = 1;
+        let all_is_taken = has_room(&line, Kind::Usual, u64::MAX);
+        assert!(all_is_taken.is_err(), "whatever is free now");
+
+        let root = "line-opened";
+        copies(root, "opened-lamps", true, true);
+        copies(root, "opened-doors", true, true);
+        let pid = |line: &mut Line| line.beside[0].beside.unwrap().pid;
+        opened("copy-nobody", 7);
+        change(root, |line| assert_eq!(pid(line), None));
+        opened("copy-opened-doors", 7);
+        change(root, |line| {
+            assert_eq!(pid(line), Some(7));
+            // There is nothing to close at its end.
+            line.beside[0].beside = Some(Beside::default());
+            (line.turn, line.waiting) = (None, Vec::new());
+            assert!(line.is_used(), "a Studio is open beside the first");
+        });
+    }
+
+    #[test]
+    fn a_line_is_used_while_somebody_has_a_turn_or_a_place() {
+        let root = "line-used";
+        asks(root, "lamps", Some(5)).unwrap();
+        asks(root, "world", Some(5)).unwrap();
+        let used = || {
+            let mut used = false;
+            change(root, |line| used = line.is_used());
+            used
+        };
+        assert!(used() && is_used());
+        change(root, |line| line.turn = None);
+        assert!(used(), "one waits");
+        // Where the system started later than that, the place goes instead.
+        let before = Instant::now().checked_sub(KEPT);
+        change(root, |line| match before {
+            Some(before) => line.place("world").unwrap().seen = before,
+            None => line.waiting.clear(),
+        });
+        assert!(!used());
+    }
+
+    #[test]
     fn a_command_of_a_turn_runs_where_the_turn_works() {
         let root = "line-copy";
         copies(root, "lamps", true, true);

@@ -362,7 +362,32 @@ pub(crate) fn trigger_studio_action(
 /// Lists or uses the buttons, menus and questions of the plugins in the Studio
 /// window titled `studio_title`, as `renium_studio_plugins.h` takes it.
 pub(crate) fn studio_plugins(pid: u32, request: &str) -> Result<String> {
+    #[cfg(test)]
+    if let Some(window) = stand_in::of(pid) {
+        return window(request);
+    }
     platform_studio_plugins(pid, request)
+}
+
+/// What answers `studio_plugins` in tests for a Studio that is not there.
+#[cfg(test)]
+pub(crate) mod stand_in {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    type Window = dyn Fn(&str) -> anyhow::Result<String> + Send + Sync;
+    static WINDOWS: Mutex<BTreeMap<u32, Arc<Window>>> = Mutex::new(BTreeMap::new());
+
+    pub(crate) fn put(
+        pid: u32,
+        window: impl Fn(&str) -> anyhow::Result<String> + Send + Sync + 'static,
+    ) {
+        WINDOWS.lock().unwrap().insert(pid, Arc::new(window));
+    }
+
+    pub(super) fn of(pid: u32) -> Option<Arc<Window>> {
+        WINDOWS.lock().unwrap().get(&pid).cloned()
+    }
 }
 
 /// What the engines draw in these widgets of the Studio window titled
@@ -372,64 +397,6 @@ pub(crate) fn studio_drawn(pid: u32, widgets: &[String]) -> Result<Vec<DrawnPane
         return Ok(Vec::new());
     }
     platform_studio_drawn(pid, widgets)
-}
-
-/// Hidden diagnostic: runs one package action against a Studio process from
-/// this CLI process, without the daemon, naming the step that failed.
-pub(crate) fn native_package_command(args: crate::cli::NativePackageArgs) -> anyhow::Result<()> {
-    if args.action == "history-register" {
-        let title = target_name(args.pid, "")?;
-        let result = register_history_if_available(args.pid, &title, "renium-diagnostic", false);
-        println!(
-            "{}",
-            match result {
-                Ok(hooked) => serde_json::json!({ "ok": true, "hooked": hooked }),
-                Err(error) => serde_json::json!({ "ok": false, "error": format!("{error:#}") }),
-            }
-        );
-        return Ok(());
-    }
-    if args.action == "history" {
-        let title = target_name(args.pid, "")?;
-        match history_diagnostic(args.pid, &title) {
-            Ok(result) => println!("{result}"),
-            Err(error) => println!(
-                "{}",
-                serde_json::json!({ "ok": false, "error": format!("{error:#}") })
-            ),
-        }
-        return Ok(());
-    }
-    let action = match args.action.as_str() {
-        "status" | "desync" => PackageAction::Desync,
-        "restore" => PackageAction::Restore,
-        other => anyhow::bail!("unknown package action {other}"),
-    };
-    let title = target_name(args.pid, "")?;
-    let target = PackageTarget {
-        path_segments: args.path.split('.').map(str::to_owned).collect(),
-        path_ordinals: Vec::new(),
-        expected_version: args.version,
-    };
-    let result = if args.action == "status" {
-        platform_package_status(args.pid, &title, &target)
-    } else {
-        run_package_action(
-            args.pid,
-            &title,
-            &target,
-            action,
-            Duration::from_secs_f64(args.timeout_seconds),
-        )
-    };
-    match result {
-        Ok(result) => println!("{}", serde_json::to_string(&result)?),
-        Err(error) => println!(
-            "{}",
-            serde_json::json!({ "ok": false, "error": format!("{error:#}") })
-        ),
-    }
-    Ok(())
 }
 
 pub(crate) fn run_package_action(

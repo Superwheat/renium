@@ -10,7 +10,9 @@ use super::instance_pull::{
 };
 use super::*;
 use crate::settings::bytecode::blocks::{UnlikeValues, decode_rows_with_structure};
-use crate::settings::bytecode::property_edit::{RetainedPropertyColumns, decode_for_property_edit};
+use crate::settings::bytecode::property_edit::{
+    RetainedPropertyColumns, decode_for_property_edit, decode_for_structural_edit,
+};
 use crate::settings::equivalence::{
     pulled_instance_values_unchanged, reconciliation_value_contains_reference,
 };
@@ -231,7 +233,7 @@ impl<'t> StructurePull<'t> {
             return Err("MaterialService keeps a stored value no capture holds".into());
         }
         let (mut document, retained) =
-            decode_for_property_edit(bytes).map_err(|_| "the store does not decode")?;
+            decode_for_structural_edit(bytes).map_err(|_| "the store does not decode")?;
         let ids = unique_ids(bytes, &mut document)?;
         let mut rows = AHashMap::with_capacity(ids.len());
         for (row, id) in ids.into_iter().enumerate() {

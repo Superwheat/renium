@@ -367,6 +367,11 @@ fn refuse<'a>(
     }
 }
 
+/// How long a saved field may hold something else after its setter. Meshes, which
+/// settle for longer, are set in a recording, and what Studio refuses would hold
+/// up each push.
+const SAVED_FIELD_SETTLES: Duration = Duration::from_secs(1);
+
 /// Sets as many of the first `fields` as the first half of the fence has time
 /// for, and reads back until each holds its text. Gives how many these are,
 /// and the places of those that held something else; `failed` is given that of
@@ -393,15 +398,15 @@ fn set_fields(
         remaining() >= Duration::from_millis(500),
         "Studio was too busy to start the native writes inside their fence"
     );
-    let (mut done, mut open, mut changed) = (0, Vec::new(), Vec::new());
+    let (mut done, mut open, mut changed) = (0, Vec::<(usize, String)>::new(), Vec::new());
     while done < fields.len() && (done == 0 || remaining() > NATIVE_WRITE_FENCE / 2) {
         for value in batch.run(&fields[done..], recording, remaining())? {
             match value {
                 Ok(value) if value.set => {
-                    open.push(done);
                     if !holds(done, &value) {
                         changed.push(done);
                     }
+                    open.push((done, value.text));
                 }
                 Ok(_) => {}
                 Err(error) => failed(done, error)?,
@@ -409,33 +414,32 @@ fn set_fields(
             done += 1;
         }
     }
+    let (set, mut unread) = (Instant::now(), open.len());
     let mut pause = Duration::ZERO;
     while !open.is_empty() {
         // Some engine setters (mesh collision cooking, for example) finish on
         // another task. Never repeat the mutation or block Studio's queue while
         // waiting for it. A setter acknowledgement alone is not success.
-        if remaining() <= pause {
-            for at in open {
-                failed(
-                    at,
-                    anyhow::anyhow!(
-                        "Studio accepted the write but did not show its value before the deadline; it may still finish. Read the property before retrying"
-                    ),
-                )?;
+        let refused = recording.is_none() && unread == 0 && set.elapsed() > SAVED_FIELD_SETTLES;
+        if refused || remaining() <= pause {
+            for (at, held) in open {
+                let held = anyhow::anyhow!("Studio took the write but holds {held:.80}");
+                failed(at, held)?;
             }
             break;
         }
         std::thread::sleep(pause);
-        let reads = open.iter().map(|at| NativeField {
+        let reads = open.iter().map(|(at, _)| NativeField {
             text: None,
             ..fields[*at]
         });
         let values = batch.run(&reads.collect::<Vec<_>>(), None, remaining())?;
         let read = values.len();
+        unread = unread.saturating_sub(read);
         let mut left = Vec::new();
-        for (at, value) in open.iter().zip(values) {
+        for ((at, _), value) in open.iter().zip(values) {
             match value {
-                Ok(value) if !holds(*at, &value) => left.push(*at),
+                Ok(value) if !holds(*at, &value) => left.push((*at, value.text)),
                 Ok(_) => {}
                 Err(error) => failed(*at, error)?,
             }
