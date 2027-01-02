@@ -26,11 +26,12 @@ use crate::project::experience::{
 };
 use crate::rbx::encode::stored_property_values;
 use crate::rbx::model::ServiceFolders;
+use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 use crate::settings::bytecode::SettingsBytecode;
 use crate::settings::instance::PropertyScope;
 use crate::system::files::{
-    absolutize_for_daemon as absolute_path, atomic_write_file, canonical_path, discard_directory,
-    ends_with_ignore_ascii_case, exact_path_key as path_slash, home_directory,
+    OnDrop, absolutize_for_daemon as absolute_path, atomic_write_file, canonical_path,
+    discard_directory, ends_with_ignore_ascii_case, exact_path_key as path_slash, home_directory,
     is_windows_reserved_name, note_reach, path_extension_is, path_word, resolve_by_name,
     service_settings_path, write_utf8_file,
 };
@@ -832,8 +833,9 @@ pub struct ProjectScriptNaming {
     pub plugin_suffix: String,
     pub client_run_context_suffix: String,
     pub server_run_context: ServerRunContext,
-    /// A script in a folder of its own stays there without children too: the
-    /// project maps these files, and a library in them may map that folder.
+    /// A script in a folder of its own stays there when it loses its children
+    /// too: the project maps these files, and a library in them may map that
+    /// folder.
     #[serde(default)]
     pub keeps_folders: bool,
     /// Each file of one name is an instance, as Rojo has it.
@@ -1881,6 +1883,7 @@ struct ProjectionFieldOwner {
     tags: bool,
 }
 
+#[derive(Clone)]
 struct ReverseSource {
     text: String,
     extension: String,
@@ -3381,6 +3384,7 @@ fn explain_filter_candidate(
             ("glob", rule.glob.as_ref()),
             ("name", rule.name.as_ref()),
             ("class", rule.class.as_ref()),
+            ("isA", rule.is_a.as_ref()),
             ("tag", rule.tag.as_ref()),
             ("attribute", rule.attribute.as_ref()),
             ("property", rule.property.as_ref()),
@@ -4144,6 +4148,40 @@ pub fn load_project(explicit: Option<&Path>, start: Option<&Path>) -> Result<Loa
     try_load_project(explicit, start)?.ok_or_else(|| no_project(start))
 }
 
+/// The file that a folder of a project's files would have, while a command
+/// takes the folder for a project without one.
+static TAKEN: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+fn is_taken(project_file: &Path) -> bool {
+    (TAKEN.lock_recover().as_ref()).is_some_and(|taken| {
+        let folder = project_file.parent().and_then(|it| canonical_path(it).ok());
+        taken.parent() == folder.as_deref() && taken.file_name() == project_file.file_name()
+    })
+}
+
+/// The project, or what would be one if a folder of its files, such as a copy
+/// of them, had a project file. It is one until the guard drops.
+pub(crate) fn load_project_or_files(
+    project: Option<&Path>,
+) -> Result<(LoadedProject, Option<OnDrop<impl FnOnce() + use<>>>)> {
+    if let Some(loaded) = try_load_project(project, None)? {
+        return Ok((loaded, None));
+    }
+    let named = crate::app::context::named_root();
+    let start = canonical_path(&resolution_start(named.as_deref())?)?;
+    let mut folders = start
+        .ancestors()
+        .take(if named.is_some() { 1 } else { usize::MAX });
+    let folder = folders.find(|folder| {
+        let mut services = DEFAULT_SYNC_SERVICES.iter();
+        services.any(|service| folder.join("src").join(service).is_dir())
+    });
+    let folder = folder.ok_or_else(|| no_project(None))?;
+    *TAKEN.lock_recover() = Some(folder.join(PROJECT_FILE_NAME));
+    let guard = OnDrop::new(|| *TAKEN.lock_recover() = None);
+    Ok((load_project(Some(folder), None)?, Some(guard)))
+}
+
 /// What decides which project a load gives, while its files stay as they are.
 #[derive(PartialEq)]
 struct AskedProject {
@@ -4369,7 +4407,11 @@ fn load_project_schema(
     path: &Path,
     convert_rojo: fn(&Path, Value) -> Result<ReniumProject>,
 ) -> Result<ReniumProject> {
-    schema_of(path, read_jsonc(path)?, convert_rojo)
+    let value = match is_taken(path) {
+        true => json!({ "schemaVersion": 1 }),
+        false => read_jsonc(path)?,
+    };
+    schema_of(path, value, convert_rojo)
 }
 
 /// The project that the file at `path` says with `value`.
@@ -4682,7 +4724,7 @@ pub(crate) fn renium_project_file(directory: &Path) -> Result<Option<PathBuf>> {
             PROJECT_FILE_NAME,
             PROJECT_JSON_FILE_NAME
         ),
-        (false, false) => Ok(None),
+        (false, false) => Ok(Some(jsonc).filter(|file| is_taken(file))),
     }
 }
 
@@ -4877,7 +4919,10 @@ pub(crate) fn user_headless_program() -> Result<Option<PathBuf>> {
 /// The kind of Studio that a turn opens for itself, where the user chose one.
 pub(crate) fn user_turn_studio() -> Option<crate::studio::renium::Kind> {
     let config = read_json_object_or_empty(&user_config_path().ok()?).ok()?;
-    (config["studioHeadlessTurns"] == true).then_some(crate::studio::renium::Kind::Headless)
+    Some(match config["studioHeadlessTurns"].as_bool()? {
+        true => crate::studio::renium::Kind::Headless,
+        false => crate::studio::renium::Kind::Usual,
+    })
 }
 
 fn user_program(key: &str) -> Result<Option<String>> {
@@ -5125,6 +5170,7 @@ fn filter_matches(
     Ok(rule.glob.is_some()
         || rule.name.is_some()
         || rule.class.is_some()
+        || rule.is_a.is_some()
         || rule.tag.is_some()
         || rule.attribute.is_some()
         || rule.property.is_some()
@@ -5788,7 +5834,7 @@ fn writable_user_config_path() -> Result<PathBuf> {
     Ok(path)
 }
 
-fn user_config_path() -> Result<PathBuf> {
+pub(crate) fn user_config_path() -> Result<PathBuf> {
     if cfg!(windows) {
         return Ok(current_user_config(
             windows_user_config_path()?,
@@ -7879,6 +7925,438 @@ mod tests {
         let missing =
             (USER_SETTINGS.iter()).filter(|key| !of_user.unwrap().contains(&format!("\"{key}\"")));
         assert_eq!(missing.collect::<Vec<_>>(), Vec::<&&str>::new());
+    }
+
+    #[test]
+    fn a_filter_can_name_a_class_with_all_that_inherit_from_it() {
+        let (tags, names) = (BTreeSet::new(), BTreeSet::new());
+        let rule: FilterRule =
+            serde_json::from_value(json!({"action": "ignore", "isA": "BasePart"})).unwrap();
+        for (class, left_out) in [("Part", true), ("MeshPart", true), ("Model", false)] {
+            let candidate = FilterCandidate {
+                id: "editor:1",
+                path: "Workspace/It",
+                name: "It",
+                class,
+                tags: &tags,
+                attributes: &names,
+                properties: &names,
+            };
+            let rules = std::slice::from_ref(&rule);
+            for direction in [
+                FilterDirection::FilesToStudio,
+                FilterDirection::StudioToFiles,
+            ] {
+                let goes = filter_allows_scope(rules, direction, &candidate, FilterScope::Any);
+                assert_eq!(goes.unwrap(), !left_out, "{class}");
+            }
+        }
+        let root = crate::tests::support::temp_dir("filter-is-a");
+        fs::write(
+            root.join("renium.project.jsonc"),
+            r#"{"schemaVersion": 1, "filters": [{"action": "ignore", "isA": "BasePart"}]}"#,
+        )
+        .unwrap();
+        let loaded = load_project(Some(&root), None).unwrap();
+        validation::validate_project(&loaded).unwrap();
+    }
+
+    /// What `syncbackRules` name stays out of a pull, and goes to Studio.
+    #[test]
+    fn a_rojo_project_says_what_a_pull_leaves_alone() -> Result<()> {
+        let root = crate::tests::support::temp_dir("syncback-rules");
+        let project = json!({
+            "name": "a",
+            "tree": {"$className": "DataModel"},
+            "syncbackRules": {
+                "ignoreTrees": ["Workspace/Made [1]"],
+                "ignoreProperties": {"BasePart": ["Color"]},
+            },
+        });
+        fs::write(root.join("default.project.json"), project.to_string())?;
+        let rules = load_project(Some(&root), None)?.project.filters;
+        let (tags, names) = (BTreeSet::new(), BTreeSet::new());
+        let goes = |path: &str, class: &str, property: Option<&str>, direction| {
+            let candidate = FilterCandidate {
+                id: "editor:1",
+                path,
+                name: path.rsplit('/').next().unwrap(),
+                class,
+                tags: &tags,
+                attributes: &names,
+                properties: &names,
+            };
+            let scope = property.map_or(FilterScope::Instance, FilterScope::Property);
+            filter_allows_scope(&rules, direction, &candidate, scope)
+        };
+        for (path, class, property, pulled) in [
+            ("Workspace/Made [1]", "Folder", None, false),
+            ("Workspace/Made [1]/In/Deep", "Part", None, false),
+            ("Workspace/Made 1", "Folder", None, true),
+            ("Workspace/Wall", "MeshPart", Some("Color"), false),
+            ("Workspace/Wall", "MeshPart", Some("Size"), true),
+            ("Workspace/Wall", "MeshPart", None, true),
+            ("Workspace/Lamp", "PointLight", Some("Color"), true),
+        ] {
+            let to_files = goes(path, class, property, FilterDirection::StudioToFiles)?;
+            assert_eq!(to_files, pulled, "{path} {class} {property:?}");
+            assert!(goes(path, class, property, FilterDirection::FilesToStudio)?);
+        }
+        Ok(())
+    }
+
+    /// What a filter keeps in Studio stays out of every file that says values:
+    /// model, metadata and project files, and the stores.
+    #[test]
+    fn a_pull_filter_holds_for_files_beside_the_stores() -> Result<()> {
+        use crate::tests::support::temp_dir;
+        let root = temp_dir("filters-beside-stores");
+        fs::create_dir_all(root.join("kit"))?;
+        let project = json!({
+            "name": "a",
+            "tree": {
+                "$className": "DataModel",
+                "ReplicatedStorage": {"Kit": {"$path": "kit"}},
+                "Workspace": {"Pad": {
+                    "$className": "Part",
+                    "$properties": {"Transparency": 0.5, "Reflectance": 0.25},
+                }},
+            },
+            "syncbackRules": {
+                "ignoreTrees": [
+                    "ReplicatedStorage/Kit/Lamp/Scratch",
+                    "ReplicatedStorage/Kit/Kept",
+                    "ReplicatedStorage/Kit/Own",
+                ],
+                "ignoreProperties": {
+                    "Light": ["Color", "Range"],
+                    "BasePart": ["Transparency"],
+                    "ModuleScript": ["Tags"],
+                },
+            },
+        });
+        for (file, text) in [
+            ("default.project.json", project.to_string()),
+            (
+                "kit/Lamp.model.json",
+                r#"{"ClassName":"PointLight","Properties":{"Brightness":3,"Range":5}}"#.into(),
+            ),
+            ("kit/Tool.luau", "return 1".into()),
+            ("kit/Kept.luau", "return 2".into()),
+            ("kit/Own.luau", "return 3".into()),
+            (
+                "kit/Tool.meta.json",
+                r#"{"properties":{"Tags":["Sharp"]},"attributes":{"Level":1}}"#.into(),
+            ),
+        ] {
+            fs::write(root.join(file), text)?;
+        }
+        let loaded = load_project(None, Some(&root))?;
+        let stage = stage_project(&loaded)?.dated();
+        let change = |service: &str, change: &dyn Fn(&mut SettingsBytecode)| -> Result<()> {
+            let staged = service_settings_path(&stage.root().join(service));
+            let mut document = SettingsBytecode::read_file(&staged)?;
+            change(&mut document);
+            document.write_file(&staged)
+        };
+        change("ReplicatedStorage", &|document| {
+            let lamp = (document.instances.iter()).position(|row| row.name == "Lamp");
+            let scratch =
+                crate::tests::support::settings_instance("new", "Scratch", "Folder", lamp);
+            for row in &mut document.instances {
+                let (values, attributes) = match row.name.as_str() {
+                    "Lamp" => (
+                        json!({"Brightness": 7, "Range": 9, "Color": [1, 0, 0]}),
+                        json!({}),
+                    ),
+                    "Tool" => (json!({"Tags": ["Blunt"]}), json!({"Level": 2})),
+                    _ => continue,
+                };
+                (row.properties).extend(values.as_object().unwrap().clone());
+                (row.attributes).extend(attributes.as_object().unwrap().clone());
+            }
+            document.instances.push(scratch);
+            let kept = (document.instances.iter()).position(|row| row.name == "Kept");
+            assert_eq!(kept.unwrap(), 2);
+            document.instances.remove(2);
+            for row in &mut document.instances {
+                row.parent_index = row
+                    .parent_index
+                    .map(|parent| parent - usize::from(parent > 2));
+            }
+        })?;
+        let staged = stage.root().join("ReplicatedStorage/Kit");
+        // A new instance refers to one that stays in Studio.
+        change("ReplicatedStorage", &|document| {
+            let at = |name| (document.instances.iter()).position(|row| row.name == name);
+            let (kit, scratch) = (at("Kit"), at("Scratch").unwrap());
+            let mut points =
+                crate::tests::support::settings_instance("new:2", "Points", "ObjectValue", kit);
+            let scratch = json!({"_type": "Ref", "instanceIndex": scratch + 1});
+            points.properties.insert("Value".into(), scratch);
+            document.instances.push(points);
+        })?;
+        fs::remove_file(staged.join("Kept.luau"))?;
+        for script in ["Own", "Tool"] {
+            fs::write(
+                staged.join(script).with_extension("luau"),
+                "return 'of Studio'",
+            )?;
+        }
+        change("Workspace", &|document| {
+            let pad = document.instances.iter_mut().find(|row| row.name == "Pad");
+            let values = json!({"Transparency": 0.75, "Reflectance": 0.75});
+            (pad.unwrap().properties).extend(values.as_object().unwrap().clone());
+        })?;
+        syncback_project_projection(&loaded, &stage, None, &mut Default::default())?;
+
+        let read = |file: &str| read_jsonc(&root.join(file));
+        let lamp = json!({"ClassName": "PointLight", "Properties": {"Brightness": 7, "Range": 5}});
+        assert_eq!(read("kit/Lamp.model.json")?, lamp);
+        let tool = json!({"properties": {"Tags": ["Sharp"]}, "attributes": {"Level": 2}});
+        assert_eq!(read("kit/Tool.meta.json")?, tool);
+        for (script, text) in [
+            ("Kept", "return 2"),
+            ("Own", "return 3"),
+            ("Tool", "return 'of Studio'"),
+        ] {
+            let file = root.join("kit").join(script).with_extension("luau");
+            assert_eq!(
+                fs::read_to_string(file).ok().as_deref(),
+                Some(text),
+                "{script}"
+            );
+        }
+        let pad = &read("default.project.json")?["tree"]["Workspace"]["Pad"]["$properties"];
+        assert_eq!(*pad, json!({"Transparency": 0.5, "Reflectance": 0.75}));
+        for store in crate::project::storage::store_files(&root)? {
+            for row in SettingsBytecode::read_file(&store)?.instances {
+                assert_ne!(row.name, "Scratch");
+                assert!(!row.properties.contains_key("Color"), "{}", store.display());
+            }
+        }
+        let again = stage_project(&load_project(None, Some(&root))?)?;
+        let again = service_settings_path(&again.root().join("ReplicatedStorage"));
+        let again = SettingsBytecode::read_file(&again)?.instances;
+        let points = again.iter().find(|row| row.name == "Points").unwrap();
+        let way = json!(["ReplicatedStorage", "Kit", "Lamp", "Scratch"]);
+        assert_eq!(points.properties["Value"]["pathSegments"], way);
+        Ok(())
+    }
+
+    /// A build of adapters that fails leaves every file as it was, and one
+    /// that is gone takes its module along unless somebody wrote in it.
+    #[test]
+    fn a_failed_adapter_build_changes_nothing_and_a_removed_one_goes() -> Result<()> {
+        let root = crate::tests::support::temp_dir("adapter-rollback");
+        fs::create_dir_all(root.join("src/ReplicatedStorage"))?;
+        let build = |names: &[&str], check: bool| {
+            let adapters = (names.iter())
+                .map(|name| {
+                    json!({
+                        "source": format!("{name}.json"),
+                        "target": format!("ReplicatedStorage.{name}"),
+                        "format": "json", "generated": true,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let project = json!({"schemaVersion": 1, "adapters": adapters});
+            fs::write(root.join("renium.project.jsonc"), project.to_string())?;
+            build_adapters(&load_project(None, Some(&root))?, check)
+        };
+        let files = || {
+            ["A", "B", "C"].map(|name| {
+                let module = format!("src/ReplicatedStorage/{name}.luau");
+                fs::read_to_string(root.join(module)).ok()
+            })
+        };
+        let baseline = || fs::read(root.join(".renium/adapter-baseline.json")).ok();
+        for name in ["A", "B", "C"] {
+            fs::write(root.join(name).with_extension("json"), r#"{"k": 1}"#)?;
+        }
+        build(&["A", "B", "C"], false)?;
+        let (built, known) = (files(), baseline());
+        assert!(built.iter().flatten().count() == 3 && known.is_some());
+
+        fs::write(root.join("A.json"), r#"{"k": 2}"#)?;
+        fs::write(root.join("B.json"), "{")?;
+        let failed = format!("{:#}", build(&["A", "B"], false).unwrap_err());
+        assert!(failed.contains("B.json"), "{failed}");
+        assert_eq!((files(), baseline()), (built, known));
+
+        fs::write(root.join("src/ReplicatedStorage/B.luau"), "return 'mine'")?;
+        let stale = format!("{:#}", build(&["A"], true).unwrap_err());
+        assert!(
+            stale.contains("C.luau") && !stale.contains("B.luau"),
+            "{stale}"
+        );
+        build(&["A"], false)?;
+        let [a, b, c] = files();
+        assert!(a.is_some_and(|text| text.contains('2')));
+        assert_eq!((b.as_deref(), c), (Some("return 'mine'"), None));
+        Ok(())
+    }
+
+    /// What Studio changed goes back into the file of a two-way adapter in the
+    /// form the file has, a lost file comes back, and a change on both sides
+    /// stops with the file as it is.
+    #[test]
+    fn a_two_way_adapter_writes_studio_edits_into_its_file() -> Result<()> {
+        let lamps = r#"{"schemaVersion": 1, "instances": [
+            {"id": "m:1", "name": "Row", "className": "Folder"},
+            {"id": "m:2", "name": "Lamp", "className": "PointLight", "parentId": "m:1",
+             "properties": {"Range": 5}, "tags": ["Lit"]}]}"#;
+        let tree = r#"{"className": "Folder", "children": [
+            {"name": "Lamp", "className": "PointLight", "properties": {"Range": 5}}]}"#;
+        for (format, file, text, holds) in [
+            (
+                "csv",
+                "words.csv",
+                "Key,Source,es\nhi,Hello,Hola\n",
+                "Buenas",
+            ),
+            ("model-json", "flat.model.json", lamps, "\"parentId\": "),
+            ("model-json", "tree.model.json", tree, "\"children\": "),
+        ] {
+            let root = crate::tests::support::temp_dir("adapter-two-way");
+            fs::create_dir_all(root.join("src/ReplicatedStorage"))?;
+            let source = root.join(file);
+            fs::write(&source, text)?;
+            let project = json!({"schemaVersion": 1, "adapters": [{
+                "source": file, "target": "ReplicatedStorage.Made",
+                "format": format, "direction": "two-way",
+            }]});
+            fs::write(root.join("renium.project.jsonc"), project.to_string())?;
+            let loaded = load_project(None, Some(&root))?;
+            build_adapters(&loaded, false)?;
+            let stage = stage_project(&loaded)?;
+            let store = service_settings_path(&stage.root().join("ReplicatedStorage"));
+            let edit = |range: f64, word: &str| -> Result<()> {
+                let mut document = SettingsBytecode::read_file(&store)?;
+                for instance in &mut document.instances {
+                    if let Some(held) = instance.properties.get_mut("Range") {
+                        *held = json!(range);
+                    }
+                    if let Some(Value::String(held)) = instance.properties.get_mut("Contents") {
+                        *held = held.replace("Hola", word).replace("Buenas", word);
+                    }
+                }
+                document.write_file(&store)
+            };
+            let take = || syncback_project_adapters_from_root(&loaded, stage.root(), false);
+            let held = || fs::read_to_string(&source).unwrap_or_default();
+
+            edit(7.5, "Buenas")?;
+            take().with_context(|| file.to_string())?;
+            let taken = held();
+            assert!(taken.contains(holds), "{file}: {taken}");
+            assert!(format == "csv" || taken.contains("7.5"), "{file}: {taken}");
+            assert_eq!(take()?, 0, "{file}");
+            let again = stage_project(&loaded)?;
+            let again = service_settings_path(&again.root().join("ReplicatedStorage"));
+            let values = |store: &Path| -> Result<Vec<_>> {
+                let document = SettingsBytecode::read_file(store)?;
+                let rows = document.instances.into_iter();
+                Ok(rows
+                    .map(|row| (row.name, row.class_name, row.properties))
+                    .collect())
+            };
+            assert_eq!(values(&again)?, values(&store)?, "{file}");
+
+            fs::remove_file(&source)?;
+            take()?;
+            assert_eq!(held(), taken, "{file}");
+            let mine = taken.replace("7.5", "8.5").replace("Buenas", "Saludos");
+            fs::write(&source, &mine)?;
+            edit(9.0, "Hey")?;
+            let both = format!("{:#}", take().unwrap_err());
+            assert!(both.contains("both") && both.contains(file), "{both}");
+            assert_eq!(held(), mine);
+        }
+        Ok(())
+    }
+
+    /// An edit in Studio goes into the mapped file its script came from. What
+    /// is new there comes in none below an overlay, and in none where the
+    /// project ignores what it does not know.
+    #[test]
+    fn overlays_and_unknown_instances_keep_to_their_files() -> Result<()> {
+        use crate::tests::support::{settings_instance, temp_dir};
+        let mount = |ownership: &str| {
+            json!({"schemaVersion": 1, "mounts": [
+                {"source": "kit", "target": "ReplicatedStorage.Kit", "ownership": ownership},
+            ]})
+        };
+        let ignores = json!({"name": "a", "tree": {
+            "$className": "DataModel",
+            "ReplicatedStorage": {"Kit": {"$path": "kit", "$ignoreUnknownInstances": true}},
+        }});
+        for (name, file, project, new) in [
+            (
+                "exclusive",
+                "renium.project.jsonc",
+                mount("exclusive"),
+                Some("new"),
+            ),
+            ("overlay", "renium.project.jsonc", mount("overlay"), None),
+            ("unknown", "default.project.json", ignores, None),
+        ] {
+            let root = temp_dir(name);
+            fs::create_dir_all(root.join("kit"))?;
+            fs::write(root.join(file), project.to_string())?;
+            fs::write(root.join("kit/A.luau"), "a")?;
+            fs::write(root.join("kit/Same.luau"), "same")?;
+            let loaded = load_project(None, Some(&root))?;
+            let stage = stage_project(&loaded)?.dated();
+            let staged = stage.root().join("ReplicatedStorage");
+            let store = service_settings_path(&staged);
+            let mut document = SettingsBytecode::read_file(&store)?;
+            let kit = (document.instances.iter()).position(|row| row.name == "Kit");
+            let added = settings_instance("new", "New", "ModuleScript", kit);
+            document.instances.push(added);
+            document.write_file(&store)?;
+            fs::write(staged.join("Kit/A.luau"), "a of Studio")?;
+            fs::write(staged.join("Kit/New.luau"), "new")?;
+            syncback_project_projection(&loaded, &stage, None, &mut Default::default())?;
+            for (file, text) in [
+                ("kit/A.luau", Some("a of Studio")),
+                ("kit/Same.luau", Some("same")),
+                ("kit/New.luau", new),
+            ] {
+                let read = fs::read_to_string(root.join(file)).ok();
+                assert_eq!(read.as_deref(), text, "{name}: {file}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Each kind of project file can say which published places it is for, and
+    /// what the one of Renium says goes before the Rojo project it goes by.
+    #[test]
+    fn a_project_goes_only_into_the_places_it_names() -> Result<()> {
+        let root = crate::tests::support::temp_dir("places-named");
+        let tree = json!({"$className": "DataModel"});
+        let rojo =
+            json!({"name": "a", "tree": tree, "servePlaceIds": [1, 2], "blockedPlaceIds": [2]});
+        fs::write(root.join("default.project.json"), rojo.to_string())?;
+        let refused = |own: Value| {
+            fs::write(root.join("renium.project.jsonc"), own.to_string())?;
+            let project = load_project(Some(&root), None)?.project;
+            Ok::<_, anyhow::Error>([0, 1, 2, 3].map(|id| project.refuses_place(id).is_some()))
+        };
+        let goes_by = |more: Value| {
+            let mut own = json!({"schemaVersion": 1, "rojoProject": "default.project.json"});
+            own.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            own
+        };
+        assert_eq!(refused(goes_by(json!({})))?, [false, false, true, true]);
+        let own = json!({"servePlaceIds": [3], "blockedPlaceIds": [1]});
+        assert_eq!(refused(goes_by(own))?, [false, true, true, false]);
+        let alone = json!({"schemaVersion": 1, "blockedPlaceIds": [3]});
+        assert_eq!(refused(alone)?, [false, false, false, true]);
+        Ok(())
     }
 
     #[test]

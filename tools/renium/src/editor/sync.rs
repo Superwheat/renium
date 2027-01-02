@@ -66,7 +66,6 @@ use crate::project::package_links::{
 };
 use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::rbx::encode::rbx_model_property_descriptor;
-use crate::roblox::schema::{PropertySchemaMap, load_rbx_dom_property_schema};
 use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 use crate::settings::bytecode::property_edit::decode_for_property_edit;
 use crate::settings::bytecode::{SettingsBytecode, is_reference_object, settings_reference_index};
@@ -596,7 +595,7 @@ pub(super) mod transaction_recovery_tests {
                 reset_properties: Vec::new(),
                 attributes: Map::new(),
                 deleted_attributes: Vec::new(),
-                attributes_complete: false,
+                ..Default::default()
             }],
             ..Default::default()
         }
@@ -1603,6 +1602,56 @@ pub(super) mod transaction_recovery_tests {
     }
 
     #[test]
+    fn every_script_of_a_push_is_read_back_however_many_there_are() {
+        use crate::tests::support::{settings_document, settings_instance};
+        const SCRIPTS: usize = 40;
+        let root = crate::tests::support::temp_dir("many-scripts-read-back");
+        fs::create_dir_all(root.join("src/ReplicatedStorage")).unwrap();
+        fs::write(root.join("renium.project.jsonc"), r#"{"schemaVersion":1}"#).unwrap();
+        let service = "ReplicatedStorage";
+        let mut instances = vec![settings_instance("root", service, service, None)];
+        let mut scripts = Vec::new();
+        for at in 0..SCRIPTS {
+            let name = format!("Script{at}");
+            let file = root.join(format!("src/ReplicatedStorage/{name}.luau"));
+            fs::write(&file, "return 2\n").unwrap();
+            instances.push(settings_instance(&name, &name, "ModuleScript", Some(0)));
+            scripts.push(file);
+        }
+        settings_document(instances)
+            .write_file(&root.join("instances/ReplicatedStorage.renium"))
+            .unwrap();
+        let answer = |result: Value| json!({"ok": true, "result": result});
+        let holds = |source: &str| {
+            let row = |at| json!({"index": at, "source": source, "className": "ModuleScript"});
+            answer(json!({"rows": (0..SCRIPTS).map(row).collect::<Vec<_>>()}))
+        };
+        let mut began = state_response("open");
+        began["result"]["first"] = json!({"answer": {"ok": true, "sourceUpdated": SCRIPTS}});
+        let committed = json!({"ok": true, "state": "committed", "verifiedPushProof": 7});
+        let (bridge, peer) = scripted_bridge(vec![
+            ("getLiveSourceBatch", holds("return 1\n")),
+            ("beginEditorTransaction", began),
+            ("getLiveSourceBatch", holds("return 2\n")),
+            ("commitEditorTransaction", answer(committed)),
+        ]);
+        let project = crate::cli::ProjectSourceArgs {
+            project_root: root.clone(),
+            src_root: "src".into(),
+        };
+        let mut args =
+            PushEditorChangesArgs::new(project, crate::cli::BridgeConnectionArgs::local(0.1));
+        args.changed_paths = scripts;
+        args.yes = true;
+        args.inline_release_tracking = Some(json!({"releaseTrackingGuardId": "push"}));
+        crate::editor::native_roots::RECORDED_WRITES.set(Some(Vec::new()));
+        let summary = push_editor_changes_with_warm_bridge(args, &bridge);
+        crate::editor::native_roots::RECORDED_WRITES.set(None);
+        let (summary, _) = (summary.unwrap(), peer.join().unwrap());
+        assert_eq!(summary["sourceVerified"], json!(SCRIPTS));
+    }
+
+    #[test]
     fn what_a_new_model_holds_is_looked_up_only_where_studio_has_the_model() {
         use crate::tests::support::{settings_document, settings_instance};
         let root = crate::tests::support::temp_dir("new-model-looked-up");
@@ -1681,6 +1730,41 @@ pub(super) mod transaction_recovery_tests {
         let mut tx = transaction(&bridge);
         assert!(tx.rollback_response(json!({"ok":true}), None).is_err());
         assert!(!tx.active && tx.auto_desynced_package_targets.len() == 1);
+    }
+
+    #[test]
+    fn a_push_says_what_studio_did_not_take_back() {
+        let recovery = json!({
+            "unreplayedEdits": 2, "unresolvedNativeRoots": 1, "detachedRoots": 3,
+            "pendingCleanup": 0, "state": "waiting", "retirementReason": "the plugin reloads",
+        });
+        for (state, said) in [
+            (
+                json!({ "state": "abandoned", "recovery": recovery }),
+                "unresolved edits: 2, native roots: 1, detached roots: 3, pending cleanup: 0; recovery: \"waiting\"; the plugin reloads",
+            ),
+            (
+                json!({ "state": "abandoned" }),
+                "unresolved counts unavailable",
+            ),
+            (
+                json!({ "state": "nativeOutcomeUnknown", "nativeOperation": { "importId": "i7" } }),
+                "Restart Studio to clear this operation",
+            ),
+        ] {
+            type Ends = fn(&mut EditorTransaction<'_>, Value) -> Option<anyhow::Error>;
+            let ends: [Ends; 2] = [
+                |tx, state| tx.commit_response(state).err(),
+                |tx, state| tx.rollback_response(state, None).err(),
+            ];
+            for ended in ends {
+                let bridge = fixture();
+                let mut tx = transaction(&bridge);
+                let error = ended(&mut tx, state.clone()).unwrap();
+                assert!(format!("{error:#}").contains(said), "{error:#}");
+                assert!(!tx.active && tx.auto_desynced_package_targets.len() == 1);
+            }
+        }
     }
 }
 
@@ -7045,12 +7129,7 @@ fn push_with_reader_platform(
     } else {
         build_native_import(&args, &changes, bridge, selection)?
     };
-    keep_beside_import(
-        &mut changes,
-        binary_import.as_mut(),
-        (&args.project.project_root, &stores_root),
-        &missing,
-    )?;
+    keep_beside_import(&mut changes, binary_import.as_mut(), &stores_root, &missing)?;
     defer_imported_native_root_rows(&mut changes, binary_import.as_ref());
     dependent_rows_last(&mut changes.property_changes);
     if global_log_enabled(5) {
@@ -8281,7 +8360,7 @@ fn collect_direct_editor_property_change(
         reset_properties: Vec::new(),
         attributes,
         deleted_attributes,
-        attributes_complete: false,
+        ..Default::default()
     });
     Ok(changes)
 }
@@ -9692,7 +9771,7 @@ fn append_editor_reference_repairs_from(
             if let Some(value) = after_instance.properties.get(name) {
                 properties.insert(
                     name.clone(),
-                    normalize_editor_bridge_value(value, None, after_paths, &after_settings_ids),
+                    normalize_editor_bridge_value(value, after_paths, &after_settings_ids),
                 );
             } else {
                 reset_properties.push(name.clone());
@@ -9705,7 +9784,7 @@ fn append_editor_reference_repairs_from(
             if let Some(value) = after_instance.attributes.get(name) {
                 attributes.insert(
                     name.clone(),
-                    normalize_editor_bridge_value(value, None, after_paths, &after_settings_ids),
+                    normalize_editor_bridge_value(value, after_paths, &after_settings_ids),
                 );
             } else {
                 deleted_attributes.push(name.clone());
@@ -9735,7 +9814,7 @@ fn append_editor_reference_repairs_from(
             reset_properties,
             attributes,
             deleted_attributes,
-            attributes_complete: false,
+            ..Default::default()
         });
     }
 }
@@ -9835,7 +9914,7 @@ fn finish_editor_change_collection(
     documents: &HashMap<String, Option<Arc<SettingsBytecode>>>,
     services: EditorChangedServices,
     property_filter: &EditorPropertyFilter,
-    (project_root, src_root): (&Path, &Path),
+    src_root: &Path,
     (link_enforcement, args): (&LinkEnforcement, &PushEditorChangesArgs),
 ) -> Result<EditorChangeSet> {
     let phase_started = Instant::now();
@@ -9896,11 +9975,6 @@ fn finish_editor_change_collection(
     let target_services = services.target_upsert;
     let settings_services = sorted_services(services.settings);
     let phase_started = Instant::now();
-    let property_schema_by_class = if settings_services.is_empty() {
-        PropertySchemaMap::new()
-    } else {
-        load_rbx_dom_property_schema(project_root)?.unwrap_or_default()
-    };
     let mut changed_services = target_services.iter().cloned().collect::<BTreeSet<_>>();
     changed_services.extend(settings_services.iter().cloned());
     if changed_services.is_empty() {
@@ -9937,7 +10011,6 @@ fn finish_editor_change_collection(
                     } else {
                         EditorPropertyScope::All
                     },
-                    property_schema_by_class: &property_schema_by_class,
                     database,
                     outside_references: Some(&outside_references),
                     created: created.map(|ids| CreatedRows { ids, alone: false }),
@@ -10135,13 +10208,13 @@ fn supplemental_documents(
 pub(crate) fn keep_beside_import(
     changes: &mut EditorChangeSet,
     mut import: Option<&mut EditorBinaryImport>,
-    (project_root, stores_root): (&Path, &Path),
+    stores_root: &Path,
     missing: &HashSet<(Vec<String>, Vec<usize>)>,
 ) -> Result<()> {
     read_created(changes, import.as_deref_mut(), stores_root)?;
     let supplemental = supplemental_documents(changes, import.as_deref_mut(), stores_root)?;
     changes.native_property_documents.extend(supplemental);
-    materialize_native_property_changes(changes, import.as_deref(), project_root, stores_root)?;
+    materialize_native_property_changes(changes, import.as_deref(), stores_root)?;
     if let Some(import) = import.as_deref_mut() {
         changes.places.name_import(import);
     }
@@ -10264,7 +10337,6 @@ pub(crate) fn tell_of_created(
                 upsert_instances: true,
                 properties: false,
                 property_scope: EditorPropertyScope::All,
-                property_schema_by_class: &PropertySchemaMap::new(),
                 database,
                 outside_references: None,
                 created: None,
@@ -10301,7 +10373,6 @@ pub(crate) fn tell_of_created(
 fn materialize_native_property_changes(
     changes: &mut EditorChangeSet,
     import: Option<&EditorBinaryImport>,
-    project_root: &Path,
     src_root: &Path,
 ) -> Result<()> {
     let filter = std::mem::take(&mut changes.created.filter);
@@ -10309,7 +10380,6 @@ fn materialize_native_property_changes(
         return Ok(());
     }
     let started = Instant::now();
-    let schema = load_rbx_dom_property_schema(project_root)?.unwrap_or_default();
     let database = rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
     let whole = EditorPropertyFilter::default();
     let outside_references = outside_reference_paths(src_root, None);
@@ -10332,7 +10402,6 @@ fn materialize_native_property_changes(
                 upsert_instances: false,
                 properties: true,
                 property_scope: EditorPropertyScope::Imported(import),
-                property_schema_by_class: &schema,
                 database,
                 outside_references: Some(&outside_references),
                 created,
@@ -10799,7 +10868,7 @@ fn record_ensured_source_changes(
             reset_properties: Vec::new(),
             attributes: Map::new(),
             deleted_attributes: Vec::new(),
-            attributes_complete: false,
+            ..Default::default()
         });
     }
     changed_services.dirty.insert(service.to_string());
@@ -11614,7 +11683,7 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
         &documents,
         changed_services,
         &property_filter,
-        (project_root, src_root),
+        src_root,
         (link_enforcement, args),
     )?;
     if !args.previous_class_names.is_empty() {
@@ -11975,6 +12044,7 @@ pub(crate) mod sync_tests {
             post_apply_properties_by_path: HashMap::new(),
             external_references_post_applied: false,
             viewport_references_post_applied: false,
+            extremes: Vec::new(),
             imported: std::sync::OnceLock::new(),
         }
     }
@@ -12036,7 +12106,7 @@ pub(crate) mod sync_tests {
             reset_properties: Vec::new(),
             attributes: Map::new(),
             deleted_attributes: Vec::new(),
-            attributes_complete: false,
+            ..Default::default()
         }
     }
 
@@ -12321,7 +12391,7 @@ pub(crate) mod sync_tests {
                     .push(format!("id{}", 1 + rng.below(count - 1)));
             }
             args.exact_target_ids = rng.below(2) == 0;
-            let files = crate::editor::paths::build_editor_source_paths_by_index(
+            let files = crate::editor::paths::named_source_paths_by_index(
                 &document,
                 service,
                 &root.join("src").join(service),
@@ -13439,7 +13509,7 @@ pub(crate) mod sync_tests {
                 reset_properties: Vec::new(),
                 attributes: Map::new(),
                 deleted_attributes: Vec::new(),
-                attributes_complete: false,
+                ..Default::default()
             }
         };
         let mut changes = EditorChangeSet {
@@ -13671,6 +13741,82 @@ pub(crate) mod sync_tests {
                 "{file:?} {studio:?}"
             );
         }
+    }
+
+    /// Studio ends all lines in one way, so a script whose file mixes two is
+    /// known by the copy of the last sync, not by the digest of what it holds.
+    #[test]
+    fn a_script_of_mixed_line_ends_is_as_the_last_sync_left_it() -> anyhow::Result<()> {
+        use super::{EditorChangeSet, LiveSource, StudioChangedScripts, held_by_studio};
+        use crate::automation::reconcile::LastSync;
+        use crate::editor::types::{EditorHistoryEntry, EditorSourceChange};
+        use crate::snapshot::export::{SyncedFiles, collect_publish_hashes};
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        let root = crate::tests::support::temp_dir("mixed-line-ends");
+        let file = PathBuf::from("src/ServerStorage/Code.luau");
+        std::fs::create_dir_all(root.join("src/ServerStorage"))?;
+        std::fs::write(root.join(&file), "one\r\ntwo\nthree\n")?;
+        let paths = [file.clone()];
+        let state = root.join(".renium/reconcile/pair.pull.rmp");
+        std::fs::create_dir_all(state.parent().unwrap())?;
+        let synced = SyncedFiles {
+            path: state.clone(),
+            ..Default::default()
+        };
+        let hashes = collect_publish_hashes(&root, &paths)?;
+        let synced = synced.remember(&paths, &[], &hashes, Default::default())?;
+        let mut args = crate::cli::PushEditorChangesArgs::new(
+            crate::cli::ProjectSourceArgs {
+                project_root: root.clone(),
+                src_root: "src".into(),
+            },
+            crate::cli::BridgeConnectionArgs::local(0.1),
+        );
+        args.last_sync = Some(Arc::clone(&synced.hashes));
+        args.pair_state = Some(LastSync {
+            state,
+            place: Arc::new(|| None),
+            files: Arc::new(Some(synced).into()),
+            sent: false,
+        });
+        let (service, id) = ("ServerStorage".to_string(), Some("code".to_string()));
+        let segments = vec![service.clone(), "Code".to_string()];
+        let changes = EditorChangeSet {
+            source_changes: vec![EditorSourceChange {
+                service: service.clone(),
+                settings_id: id.clone(),
+                path_segments: segments.clone(),
+                path_ordinals: vec![1, 1],
+                class_name: "ModuleScript".into(),
+                source: Some("one\r\ntwo\nedited\n".into()),
+                deleted: false,
+            }],
+            history_entries: vec![EditorHistoryEntry {
+                service,
+                source_path: Some(root.join(&file)),
+                settings_id: id,
+                path_segments: segments,
+                path_ordinals: vec![1, 1],
+                class_name: "ModuleScript".into(),
+                source_key: None,
+                settings_before: None,
+            }],
+            ..EditorChangeSet::default()
+        };
+        let held = |studio: &str| {
+            let live = LiveSource {
+                source: studio.into(),
+                class_name: Some("ModuleScript".into()),
+            };
+            held_by_studio(&changes, [0].iter(), &HashMap::from([(0, Ok(live))]), &args)
+        };
+        let text = held("one\ntwo\nthree")?.remove(&root.join(&file));
+        assert_eq!(text, Some(Some(b"one\ntwo\nthree\n".to_vec())));
+        let changed = held("one\ntwo\nfour").unwrap_err();
+        assert!(changed.is::<StudioChangedScripts>(), "{changed:#}");
+        Ok(())
     }
 
     /// A push counts the scripts Studio holds without the file's final line

@@ -263,6 +263,24 @@ fn recording_review_reads_a_stream_whose_pictures_arrive_one_sample_late() {
     assert_eq!(review(&video, None, None, None).unwrap()["totalFrames"], 12);
 }
 
+/// The encoder of a Mac stores the pictures 1 2 3 4 5 as 1 5 3 2 4.
+#[test]
+fn a_film_of_a_mac_gives_the_picture_that_was_asked_for() {
+    let fixture = Fixture::new();
+    let video = fixture.0.join("layered.mp4");
+    fs::write(&video, include_bytes!("fixtures/layered-pictures.mp4")).unwrap();
+    // A white bar goes to the right, about 43 pixels with each picture.
+    let bar = [414, 455, 498, 541, 583, 624, 667, 710, 754, 794, 837];
+    for (frame, at) in (1..).zip(bar) {
+        let result = review(&video, None, Some(frame), None).unwrap();
+        let (info, pixels) = png_pixels(Path::new(result["path"].as_str().unwrap()));
+        let row = &pixels[info.height as usize / 2 * info.width as usize * 3..];
+        let lit = (0..info.width as usize).find(|x| row[x * 3] > 126).unwrap();
+        let lit = lit * 1280 / info.width as usize;
+        assert!(lit.abs_diff(at) < 8, "frame {frame}: {lit}, not {at}");
+    }
+}
+
 #[test]
 fn recording_review_seeks_only_to_keyframes_that_restart_the_stream() {
     let fixture = Fixture::new();
@@ -388,7 +406,7 @@ fn where_a_film_stands_still_is_told() {
 
 #[test]
 fn what_a_film_knows_is_told_and_shown_with_it() {
-    use crate::studio::automation::recording_jumps::Jumps;
+    use crate::studio::automation::recording_jumps::{Jump, Jumps, Kind};
     let fixture = Fixture::new();
     let video = fixture.video(29);
     let plain = fs::read(&video).unwrap();
@@ -405,12 +423,14 @@ fn what_a_film_knows_is_told_and_shown_with_it() {
         }
         jumps.see(&luma, (640, 360), step);
     }
+    let mut jumps = jumps.end();
+    assert_eq!(jumps.len(), 1);
+    jumps.push(Jump::new(31, Kind::Back(34), [0.5, 0.25, 0.1, 0.2], 300.0));
     let notes = Notes {
         server_time: 1000.5,
         level: Some(8),
-        jumps: jumps.end(),
+        jumps,
     };
-    assert_eq!(notes.jumps.len(), 1);
     notes.add_to(&video).unwrap();
     assert_eq!(json!(Notes::of(&video)), json!(notes));
     assert!(fs::read(&video).unwrap().starts_with(&plain));
@@ -419,6 +439,11 @@ fn what_a_film_knows_is_told_and_shown_with_it() {
     let line = lines[0].as_str().unwrap();
     assert!(
         line.starts_with("#21 ") && line.contains("for one frame"),
+        "{line}"
+    );
+    let line = lines[1].as_str().unwrap();
+    assert!(
+        line.starts_with("#31 ") && line.contains("32,12,6,10: what moves jerks back and goes on"),
         "{line}"
     );
     assert!(Path::new(told["jumpsPicture"].as_str().unwrap()).exists());

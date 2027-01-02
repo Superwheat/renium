@@ -184,6 +184,11 @@ impl<'a> ReferenceIndex<'a> {
         if reference.contains_key("path") {
             bail!("Reference path is unsupported; use pathSegments and pathOrdinals");
         }
+        // One with id and ordinals was written by a pull. Its target may be
+        // one the files leave to Studio, where it is found again.
+        if reference.contains_key("pathOrdinals") && named.iter().all(Vec::is_empty) {
+            return Ok(None);
+        }
         let mut named = named.into_iter();
         let Some(mut found) = named.next() else {
             return Ok(None);

@@ -337,3 +337,30 @@ fn a_studio_gets_the_staged_files_it_lacks_and_old_ones_are_named_once() {
     assert!(told[0].starts_with("bell: changed since"), "{told:?}");
     assert!(played("new").is_empty());
 }
+
+#[cfg(test)]
+#[test]
+fn a_sound_is_as_loud_as_what_its_file_staged_last() {
+    let root = crate::tests::support::temp_dir("staged-loudness");
+    let now = SystemTime::now();
+    let mut tracked = Map::new();
+    for (name, source, age, lufs) in [
+        ("first", "hit.ogg", 30, -20.0),
+        ("second", "hit.ogg", 20, -14.0),
+        ("now", "hit.ogg", 10, -9.0),
+        ("other", "step.ogg", 5, -30.0),
+    ] {
+        let file = root.join(name);
+        fs::write(&file, name).unwrap();
+        let written = now - std::time::Duration::from_secs(age);
+        let open = fs::File::options().write(true).open(&file).unwrap();
+        open.set_modified(written).unwrap();
+        tracked.insert(
+            file.display().to_string(),
+            json!({ "source": source, "sha256": name, "file": file, "lufs": lufs }),
+        );
+    }
+    assert_eq!(loudness_before(&tracked, "hit.ogg", "now"), Some(-14.0));
+    assert_eq!(loudness_before(&tracked, "step.ogg", "other"), None);
+    assert_eq!(loudness_before(&tracked, "new.ogg", "new"), None);
+}

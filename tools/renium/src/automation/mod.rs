@@ -317,6 +317,17 @@ impl Response {
         notice
     }
 
+    /// A last notice for whose sake the command fails.
+    pub fn failing(id: u64, text: &str) -> Self {
+        let mut notice = Self::notice(id, text);
+        notice.r = Some(json!({ "notice": text, "last": true, "fails": true }));
+        notice
+    }
+
+    pub fn is_failing(&self) -> bool {
+        (self.r.as_ref()).is_some_and(|notice| notice["fails"] == true)
+    }
+
     pub fn is_last_notice(&self) -> bool {
         self.r.as_ref().is_some_and(|notice| notice["last"] == true)
     }
@@ -413,6 +424,9 @@ pub(crate) fn opened_studio(root: &Path) -> Option<(StudioReopenTarget, u32)> {
 
 /// The Studio in which a place of the project was last open.
 pub(crate) fn last_studio(root: &Path, target: &StudioReopenTarget) -> Kind {
+    if crate::studio::headless::had_open(target) {
+        return Kind::Headless;
+    }
     opened_places(root)
         .find(|open| same_place(&open.target, target))
         .map_or(Kind::Usual, |open| open.studio)
@@ -567,6 +581,31 @@ pub(crate) fn lookup_universe_for_place(place_id: i64) -> Result<i64> {
             }
         })?;
     parse_universe_lookup(place_id, &body)
+}
+
+#[cfg(test)]
+#[test]
+fn the_universe_of_a_place_is_what_roblox_says_or_why_it_says_none() {
+    let _web = crate::tests::web::Web::saying(|asked| {
+        let id = asked
+            .address
+            .strip_prefix("apis.roblox.com/universes/v1/places/")?;
+        Some(match id {
+            "20/universe" => json!({ "universeId": 10 }).into(),
+            "21/universe" => json!({ "universeId": null }).into(),
+            _ => (400, json!({ "message": "Invalid place" })).into(),
+        })
+    });
+    assert_eq!(lookup_universe_for_place(20).unwrap(), 10);
+    for (place, why) in [(21, "no universe for place 21"), (22, "Invalid place")] {
+        let error = lookup_universe_for_place(place).unwrap_err();
+        let told = format!("{:#}", unknown_universe_error(place, "--place ", &error));
+        assert!(told.contains(why), "{told}");
+        assert!(
+            told.contains(&format!("pass --place UNIVERSE_ID:{place}")),
+            "{told}"
+        );
+    }
 }
 
 pub(crate) fn unknown_universe_error(

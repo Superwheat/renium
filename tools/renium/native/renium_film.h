@@ -1,7 +1,10 @@
 #pragma once
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 
 // The memory a recording shares with Studio: this header, then the pictures in
 // NV12, or with all their colors, each at a place of its own. src/studio/film.rs
@@ -37,6 +40,35 @@ static_assert(sizeof(FilmHeader) <= kFilmPictures);
 inline std::uint8_t* FilmPicture(FilmHeader* header, std::size_t slot) {
     return reinterpret_cast<std::uint8_t*>(header) + kFilmPictures + slot * header->slot_bytes;
 }
+
+// The game draws in step with a film, as with a screen of that rate: whatever is
+// ready before its moment waits for it. So the pictures of the film are equally
+// far apart in the game, not only in the file.
+class FilmPace {
+public:
+    // For `a_second` ticks and a film of `fps`. The game answers its player as
+    // usual, so it draws several pictures for each of a slower film, and fewer
+    // where the computer is not ready in time for them.
+    FilmPace(double a_second, double fps)
+        : apart_(Apart(a_second, fps, 60)), slower_(Apart(a_second, fps, 30)) {}
+
+    // When the picture goes out that is ready `now`.
+    std::int64_t Due(std::int64_t now) {
+        if (next_) late_ = std::max(0, late_ + (now > next_ ? 4 : -1));
+        if (late_ > kOften) apart_ = slower_;
+        if (now >= next_ + apart_) next_ = now;
+        return std::max(now, std::exchange(next_, next_ + apart_));
+    }
+
+private:
+    // Reached once more than every fifth picture is late for a while.
+    static constexpr int kOften = 20;
+    static std::int64_t Apart(double a_second, double fps, double least) {
+        return static_cast<std::int64_t>(a_second / (fps * std::ceil(least / fps)));
+    }
+    std::int64_t apart_, slower_, next_ = 0;
+    int late_ = 0;
+};
 
 struct FilmRequest {
     std::uint32_t size, version, start, host;

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::thread;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
@@ -70,8 +70,12 @@ struct Session {
     changed: Vec<String>,
     /// The scripts it tries in place of the project's.
     trial: Option<(String, String)>,
-    /// The agents that know of them.
-    told_trial: HashSet<String>,
+    /// The other agents that were told of them, and when they last were.
+    told_trial: HashMap<String, Instant>,
+    /// Whether every command in it fails once the game raised an error.
+    fails_on_errors: bool,
+    /// Whether its one player has a server of its own for these alone.
+    lent: bool,
     /// The agents in it, each with how many of `changed` it was told of.
     agents: HashMap<String, usize>,
     /// The agents that were not told yet that the session they worked in, the
@@ -120,18 +124,58 @@ pub(super) fn began(
             outdated: false,
             changed: Vec::new(),
             trial: None,
-            told_trial: HashSet::new(),
+            told_trial: HashMap::new(),
+            fails_on_errors: false,
+            lent: false,
             lost,
         },
     );
 }
 
 /// Notes what the session that began last tries: what was `asked` for and the
-/// scripts it is.
-pub(super) fn tries(edit_runtime_id: &str, asked: &str, said: &str) {
+/// scripts it is. An ordinary Play that needs a server of its own for them is
+/// `lent` one.
+pub(super) fn tries(edit_runtime_id: &str, asked: &str, said: &str, lent: bool) {
     if let Some(session) = SESSIONS.lock_recover().get_mut(edit_runtime_id) {
         session.trial = Some((asked.to_string(), said.to_string()));
-        session.told_trial.insert(session.began.by.agent.clone());
+        session.lent = lent;
+    }
+}
+
+/// Has every command in the session that began last fail once an error of the
+/// game came.
+pub(super) fn fail_on_errors(edit_runtime_id: &str) {
+    if let Some(session) = SESSIONS.lock_recover().get_mut(edit_runtime_id) {
+        session.fails_on_errors = true;
+    }
+}
+
+/// Whether the last session was started so, and a restart does the same.
+pub(super) fn failed_on_errors(edit_runtime_id: &str) -> bool {
+    let sessions = SESSIONS.lock_recover();
+    (sessions.get(edit_runtime_id)).is_some_and(|session| session.fails_on_errors)
+}
+
+/// The servers of a running session whose commands fail once an error came.
+pub(crate) fn failing_on_errors(edit_runtime_id: &str) -> Option<Vec<String>> {
+    let sessions = SESSIONS.lock_recover();
+    let session = sessions.get(edit_runtime_id)?;
+    (session.fails_on_errors && session.ended.is_none()).then(|| session.servers.clone())
+}
+
+/// What a start says of the session that is in its way.
+pub(super) fn in_the_way(edit_runtime_id: &str) -> String {
+    let agent = request_caller().unwrap_or_default().agent;
+    let sessions = SESSIONS.lock_recover();
+    let of_another = sessions
+        .get(edit_runtime_id)
+        .filter(|session| session.ended.is_none() && session.began.by.agent != agent);
+    match of_another {
+        Some(session) => format!(
+            "a session of another agent is running, started {} (`-w 300` waits for its end)",
+            session.began.told()
+        ),
+        None => "a session is running".to_string(),
     }
 }
 
@@ -140,6 +184,11 @@ pub(super) fn tried(edit_runtime_id: &str) -> Option<String> {
     let sessions = SESSIONS.lock_recover();
     let (asked, _) = sessions.get(edit_runtime_id)?.trial.as_ref()?;
     Some(asked.clone())
+}
+
+pub(super) fn was_lent_a_server(edit_runtime_id: &str) -> bool {
+    let sessions = SESSIONS.lock_recover();
+    (sessions.get(edit_runtime_id)).is_some_and(|session| session.lent)
 }
 
 /// Notes the play servers of the session that began last.
@@ -459,27 +508,43 @@ pub(super) fn launched_as(edit_runtime_id: &str) -> Option<(PlayLaunchPlan, Save
 
 /// What the agent of this request does not know yet of the session it works
 /// in: that it replaced the one the agent used, and that it runs old code. A
-/// `test` of old code is told so each time.
+/// `test` of old code is told so each time. Nothing counts as told that a
+/// command threw away.
 pub(crate) fn news(edit_runtime_id: &str, tests: bool) -> Vec<String> {
+    const AGAIN: Duration = Duration::from_secs(10);
     let caller = request_caller().unwrap_or_default();
     let mut sessions = SESSIONS.lock_recover();
     let Some(session) = sessions.get_mut(edit_runtime_id) else {
         return Vec::new();
     };
     let mut news = Vec::new();
+    if !tests && !caller.hears {
+        session.agents.entry(caller.agent).or_default();
+        return news;
+    }
     if caller.process != session.began.by.process && session.lost.remove(&caller.agent) {
         news.push(format!(
             "This is a new Play, started {}; what was set up in the last one is gone",
             session.began.told()
         ));
     }
-    if let Some((asked, said)) = &session.trial
-        && (session.told_trial.insert(caller.agent.clone()) || tests)
-    {
-        news.push(format!(
-            "This Play, started {}, does not run the project's scripts but tries others, with {asked}: {said}. `rbx play -r` starts the project's",
-            session.began.told()
-        ));
+    let is_own = session.began.by.agent == caller.agent;
+    if let Some((asked, said)) = session.trial.as_ref().filter(|_| tests || !is_own) {
+        let began = session.began.told();
+        let known = session.told_trial.get(&caller.agent);
+        let again = known.is_none_or(|at| at.elapsed() >= AGAIN);
+        if known.is_none() || tests {
+            news.push(format!(
+                "This Play, started {began}, does not run the project's scripts but tries others, with {asked}: {said}. `rbx play -r` starts the project's"
+            ));
+        } else if again {
+            news.push(format!(
+                "Still the Play of another agent that tries scripts with {asked}, started {began}"
+            ));
+        }
+        if again {
+            (session.told_trial).insert(caller.agent.clone(), Instant::now());
+        }
     }
     let told = session.agents.entry(caller.agent).or_default();
     if *told < session.changed.len() || tests && *told > 0 {
@@ -566,6 +631,58 @@ mod tests {
         by("", 12, "play -r", begin);
         assert_eq!(hears("", 12), nothing);
         assert_eq!(hears("", 13), [restart]);
+    }
+
+    #[test]
+    fn whoever_works_in_a_trial_of_another_agent_keeps_hearing_of_it() {
+        let window = "trial-window";
+        by("ann", 1, "play -s --with ../new", || {
+            let saves = Saves {
+                mode: SavesMode::Real,
+                block_http: false,
+            };
+            began(
+                Instant::now(),
+                7,
+                window,
+                PlayLaunchPlan::Play,
+                saves,
+                Every::default(),
+            );
+            tries(window, "--with ../new", "Shop.luau is another", false);
+        });
+        let hears = |agent: &str| by(agent, 2, "lc", || news(window, false));
+        let unread = crate::daemon::fixture_request_notices(Caller {
+            agent: "bob".to_string(),
+            ..Caller::default()
+        });
+        assert!(news(window, false).is_empty());
+        unread();
+        assert!(hears("ann").is_empty());
+        assert_eq!(
+            hears("bob"),
+            [
+                "This Play, started 0 s ago by `rbx play -s --with ../new`, does not run the project's scripts but tries others, with --with ../new: Shop.luau is another. `rbx play -r` starts the project's"
+            ]
+        );
+        assert!(hears("bob").is_empty());
+        let earlier = Instant::now() - Duration::from_secs(11);
+        let mut sessions = SESSIONS.lock_recover();
+        let session = sessions.get_mut(window).unwrap();
+        session.told_trial.insert("bob".to_string(), earlier);
+        drop(sessions);
+        assert_eq!(
+            hears("bob"),
+            [
+                "Still the Play of another agent that tries scripts with --with ../new, started 0 s ago by `rbx play -s --with ../new`"
+            ]
+        );
+        assert_eq!(
+            by("bob", 3, "play -s", || in_the_way(window)),
+            "a session of another agent is running, started 0 s ago by `rbx play -s --with ../new` (`-w 300` waits for its end)"
+        );
+        let own = by("ann", 3, "play -s", || in_the_way(window));
+        assert_eq!(own, "a session is running");
     }
 
     #[test]

@@ -270,6 +270,52 @@ fn structure_edits_take_the_files_as_other_tools_left_them() {
 
 /// The files of ReplicatedStorage and ServerScriptService, and the folders of
 /// theirs that hold none.
+#[test]
+fn a_script_in_a_folder_of_its_own_stays_there() {
+    let fx = Fixture::new("own-folder");
+    let store = fx.store_arg("Workspace");
+    let dir = fx.service_dir("Workspace");
+    let write = |file: &str| {
+        let file = dir.join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "return 1\n").unwrap();
+    };
+    write("Touch/init.luau");
+    write("Tap/init.server.luau");
+    let add = |name: &str, parent: &[&str]| {
+        let words = ["ba", "-f", &store, "-n", name, "-c", "ModuleScript"];
+        fx.text(&[&words, parent].concat()).ok()
+    };
+    let stands = |file: &str| dir.join(file).is_file();
+    for name in ["New", "Newer"] {
+        add(name, &[]);
+        assert!(stands("Touch/init.luau") && !stands("Touch.luau"), "{name}");
+        assert!(stands("Tap/init.server.luau") && !stands("Tap.server.luau"));
+    }
+    fx.text(&["bs", "-f", &store, "New", "-p", "Name=Old"]).ok();
+    assert!(stands("Old.luau") && stands("Touch/init.luau") && !stands("Touch.luau"));
+    // A new name gets a folder of that name.
+    fx.text(&["bs", "-f", &store, "Touch", "-p", "Name=Hold"])
+        .ok();
+    assert!(stands("Hold/init.luau") && !stands("Hold.luau") && !dir.join("Touch").exists());
+    // Its folder goes with what was in it.
+    add("Part", &["-I", "Hold"]);
+    assert!(stands("Hold/init.luau") && stands("Hold/Part.luau"));
+    add("Inner", &["-I", "Old"]);
+    assert!(stands("Old/init.luau") && !stands("Old.luau"));
+    fx.text(&["br", "-f", &store, "Old.Inner"]).ok();
+    assert!(stands("Old.luau") && !dir.join("Old").exists());
+    // The folder of the first of two is not taken for the second's.
+    add("Pair", &["-p", "Source=\"return 'one'\""]);
+    add("Level", &["-I", "Pair"]);
+    add("Pair", &["-p", "Source=\"return 'two'\""]);
+    assert!(stands("Pair/init.luau") && stands("Pair_2.luau"));
+    fx.text(&["br", "-f", &store, "Pair[1]"]).ok();
+    assert!(!dir.join("Pair").exists() && !stands("Pair_2.luau"));
+    let left = fs::read_to_string(dir.join("Pair.luau")).unwrap();
+    assert_eq!(left, "return 'two'");
+}
+
 fn source_tree(fx: &Fixture) -> Vec<String> {
     let source = fx.root.join("src");
     let within = ["ReplicatedStorage", "ServerScriptService"]
@@ -2617,6 +2663,42 @@ fn store_edits_refuse_changes_inside_a_read_only_link() {
 }
 
 #[test]
+fn a_model_with_a_linked_package_comes_in_whole_without_the_link() {
+    use rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+    let fx = Fixture::new("model-package-link");
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let named = |class: &str, name: &str| InstanceBuilder::new(class).with_name(name);
+    let gear = named("Model", "Gear")
+        .with_child(named("PackageLink", "PackageLink"))
+        .with_child(named("Part", "Handle"));
+    dom.insert(
+        dom.root_ref(),
+        named("Model", "Kit")
+            .with_child(named("Part", "Base"))
+            .with_child(gear),
+    );
+    let file = fx.root.join("kit.rbxm");
+    write_model_file(&file, &dom);
+    let file = file.to_string_lossy();
+    let told = fx.json(&["mip", "Workspace", "-m", &file, "-r", &fx.path("")]);
+    let told = told.ok().to_string();
+    assert!(told.to_lowercase().contains("link"), "{told}");
+    let document = fx.read_store("Workspace");
+    let parent = |name: &str| {
+        let mut held = document.instances.iter();
+        let held = held.find(|instance| instance.name == name).unwrap();
+        document.instances[held.parent_index.unwrap()].name.as_str()
+    };
+    assert_eq!(
+        ["Base", "Gear", "Handle"].map(parent),
+        ["Kit", "Kit", "Gear"]
+    );
+    let classes = document.instances.iter().map(|held| &*held.class_name);
+    assert!(classes.into_iter().all(|class| class != "PackageLink"));
+}
+
+#[test]
 fn an_imported_model_is_edited_under_one_name_per_value() {
     use rbx_dom_weak::types::{CFrame, Color3uint8, Matrix3, Variant, Vector3};
     use rbx_dom_weak::{InstanceBuilder, WeakDom};
@@ -3488,6 +3570,20 @@ fn a_store_edit_notes_the_values_its_push_sends_and_reads_back() {
     );
     assert_eq!(read[0], json!(["Position", "Orientation"]));
     assert_eq!(read[2]["spare"]["components"][1], json!(4.0));
+}
+
+#[test]
+fn a_model_that_went_along_with_its_holder_is_not_read_back_where_it_was_put() {
+    let document = settings_document(vec![
+        settings_instance("root", "Workspace", "Workspace", None),
+        settings_instance("car", "Car", "Model", Some(0)),
+        settings_instance("door", "Door", "Model", Some(1)),
+    ]);
+    let mut edits = crate::bytecode::assign::Edits::new(true);
+    edits.note_place(&document, 2, ("Position", &json!("the door's")), &[]);
+    edits.note_place(&document, 1, ("Position", &json!("the car's")), &[2]);
+    let read = edits.split().1;
+    assert_eq!(json!(read.places), json!({ "car": "the car's" }));
 }
 
 #[test]

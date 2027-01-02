@@ -21,9 +21,7 @@ use crate::app::timing::elapsed_ms;
 use crate::cli::PushEditorChangesArgs;
 use crate::editor::diff::{editor_instance_descriptor_from_path, editor_sibling_group_counts};
 use crate::editor::document::is_protected_engine_container;
-use crate::editor::paths::{
-    build_editor_instance_paths_for_indices, build_editor_source_paths_by_index,
-};
+use crate::editor::paths::{build_editor_instance_paths_for_indices, named_source_paths_by_index};
 use crate::editor::review::{is_externally_managed_editor_property, local_place_path_for_runtime};
 use crate::editor::sync::{
     StudioChangeGuard, expand_editor_changed_paths, is_lua_source_class,
@@ -83,6 +81,7 @@ mod guards;
 mod held_back;
 mod identity;
 pub(crate) mod import_settle;
+mod kept_out;
 mod kept_scripts;
 mod left_stores;
 mod lost_files;
@@ -114,7 +113,7 @@ mod text_merge;
 mod types;
 mod unkept;
 mod unlike_rows;
-pub(crate) use types::NativeRelay;
+pub(crate) use types::{LiveRelay, NativeRelay};
 pub(crate) mod verify;
 
 pub(crate) use aside::{Aside, edited_aside, keep_aside, sent_aside, settle_aside, told_aside};
@@ -157,8 +156,8 @@ pub(crate) use studio_order::{
 use studio_order::{StudiosOrder, studios_order};
 pub(crate) use types::*;
 pub(crate) use unkept::{
-    Known as KnownUnkept, Unkept, UnkeptValues, note_not_taken, settle as settle_unkept,
-    unkept_note, unkept_path,
+    Known as KnownUnkept, Unkept, UnkeptValues, follow_unkept, note_not_taken,
+    settle as settle_unkept, unkept_note, unkept_path,
 };
 pub(crate) use unlike_rows::instances_at;
 pub(crate) use unlike_rows::under_ids_of;

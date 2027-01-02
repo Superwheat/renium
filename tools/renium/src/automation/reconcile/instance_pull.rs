@@ -564,7 +564,7 @@ impl StoreInstancePull {
             .map(|(path, now)| TouchedStore {
                 service: self.service.clone(),
                 path,
-                now: now.into(),
+                now: Some(now.into()),
                 restructured: None,
                 // `accepted_row` takes no reference.
                 refers_out: false,
@@ -583,7 +583,6 @@ pub(super) fn files_of_texts(
     (held, store): (&ProjectSnapshot, &Path),
     texts: Vec<(usize, String)>,
 ) -> std::result::Result<FilesOfTexts, String> {
-    use crate::system::text::normalized_source_bytes as normalized;
     let rows = texts.iter().map(|(row, _)| *row).collect::<Vec<_>>();
     let paths = super::merge::source_paths_of_rows(document, store, &rows)
         .map_err(|error| format!("{error:#}"))?;
@@ -597,10 +596,16 @@ pub(super) fn files_of_texts(
                 _ => None,
             })
             .ok_or("a script has no file")?;
-        let alike = normalized(was).eq(normalized(text.as_bytes()));
+        let alike = same_text(was, &text);
         files.push((path, (!alike).then(|| text.into_bytes())));
     }
     Ok(files)
+}
+
+/// Whether the file of a script holds its text, whatever ends the lines.
+pub(super) fn same_text(file: &[u8], text: &str) -> bool {
+    use crate::system::text::normalized_source_bytes as normalized;
+    normalized(file).eq(normalized(text.as_bytes()))
 }
 
 /// Whether more than `most` rows stand under `top`.
@@ -1104,7 +1109,7 @@ impl Sent {
     ) -> std::result::Result<(), String> {
         for path in self.scripts.get(service).into_iter().flatten() {
             let is_told = match files.entries.get(path) {
-                Some(SnapshotEntry::Directory) => holds_scripts(files, path),
+                Some(SnapshotEntry::Directory) => holds_scripts(files, path, |_| true),
                 None if !is_source_path(path) => true,
                 _ => told.contains(path),
             };
@@ -1135,10 +1140,15 @@ pub(super) fn numbered_as_in(
     Ok(numbered.collect())
 }
 
-/// Whether a script file stands under `folder` in `files`.
-pub(super) fn holds_scripts(files: &ProjectSnapshot, folder: &Path) -> bool {
-    (files.entries.at_and_below(folder))
-        .any(|(path, entry)| matches!(entry, SnapshotEntry::File(_)) && is_source_path(path))
+/// Whether a script file that `stays` stands under `folder` in `files`.
+pub(super) fn holds_scripts(
+    files: &ProjectSnapshot,
+    folder: &Path,
+    stays: impl Fn(&Path) -> bool,
+) -> bool {
+    (files.entries.at_and_below(folder)).any(|(path, entry)| {
+        matches!(entry, SnapshotEntry::File(_)) && is_source_path(path) && stays(path)
+    })
 }
 
 /// Why a pull of chosen instances does not take a store a push changed.
@@ -1374,7 +1384,8 @@ pub(crate) fn in_a_store(entry: &TouchedInstance, places: &[config::ToldPlace]) 
 pub(crate) struct TouchedStore {
     pub(crate) service: String,
     pub(crate) path: PathBuf,
-    pub(crate) now: FileBytes,
+    /// `None` for the file of a script that left it.
+    pub(crate) now: Option<FileBytes>,
     /// What `now` holds, where the files are to take it and instances came,
     /// left or took another place or name.
     pub(crate) restructured: Option<SettingsBytecode>,
@@ -1522,7 +1533,8 @@ fn settles_weld_states(before: &[u8], store: &mut TouchedStore) -> Result<bool> 
     if store.service == "Workspace" {
         return Ok(true);
     }
-    let (mut document, mut retained) = decode_for_property_edit(&store.now)?;
+    let now = store.now.as_ref().context("A store has no file")?;
+    let (mut document, mut retained) = decode_for_property_edit(now)?;
     let welds = (document.instances.iter().enumerate())
         .filter(|(_, instance)| instance.class_name == "WeldConstraint")
         .map(|(row, _)| row)
@@ -1605,7 +1617,7 @@ fn settles_weld_states(before: &[u8], store: &mut TouchedStore) -> Result<bool> 
             values.remove("State");
         }
     }
-    store.now = retained.encode(&document)?.into();
+    store.now = Some(retained.encode(&document)?.into());
     Ok(true)
 }
 
@@ -2010,10 +2022,14 @@ pub(super) fn stage_instance_stores(
     {
         let read = files.entries.get(path).map(entry_publish_state);
         anyhow::ensure!(
-            edited.contains(service) || read.is_some() && current.get(path) == read.as_ref(),
+            edited.contains(service) || current.get(path) == read.as_ref(),
             "A file changed since the pull read it"
         );
         let staged = stage.project_root.join(path);
+        let Some(now) = now else {
+            crate::system::files::unless_gone(fs::remove_file(&staged))?;
+            continue;
+        };
         if let Some(parent) = staged.parent() {
             fs::create_dir_all(parent)?;
         }

@@ -38,6 +38,7 @@ test("an edit waits for Studio only while Renium has just started", async () => 
   const seen: string[] = [];
   client.send = async (_config: unknown, label: string) => {
     seen.push(label);
+    assert.ok(seen.length < 9, "must not ask without a pause");
     return { code: 0, result: label === "bind" ? { id: 1 } : { clients: [] } };
   };
   await assert.rejects(client.ensureContext({ projectRoot: process.cwd(), bridgeWaitSeconds: 8 }, true, 0), NoStudioError);
@@ -61,6 +62,15 @@ test("a new project waits for Studio as long as Renium's answer takes, not count
     return { code: 0, result: { clients: [{ runtimeId: "studio" }] } };
   };
   assert.equal(await client.ensureContext({ projectRoot: process.cwd(), bridgeWaitSeconds: 8 }, true, 0), 1);
+});
+
+test("a project that cannot be opened says why, and its first request has time to start Renium", async () => {
+  const client = new AutomationClient({ appendLine() {} } as never, () => "") as any;
+  client.send = async (_config: unknown, _label: string, _op: number, _id: number, _parameters: unknown, options: { timeoutMs: number }) => {
+    assert.ok(options.timeoutMs >= 10_000);
+    return { code: 1, automationError: { c: "port_taken", m: "Another Renium has the port" }, output: "" };
+  };
+  await assert.rejects(client.ensureContext({ projectRoot: process.cwd(), bridgeWaitSeconds: 1 }, true), /Another Renium has the port/);
 });
 
 function reader(): { feed(data: Buffer | string): void; lines: string[]; errors: Error[] } {

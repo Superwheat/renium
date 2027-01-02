@@ -287,6 +287,14 @@ fn takes(image: &Image, function: u64) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_studio_behind_leaves_windows_and_pointer_to_the_user() {
+        let told = crate::tests::support::native_test("renium-launch-test")
+            .output()
+            .expect("the native test runs");
+        assert!(told.status.success(), "{told:?}");
+    }
+
+    #[test]
     fn a_task_of_a_test_does_not_wait_for_good_for_a_mesh() {
         assert!(
             crate::tests::support::native_test("renium-mesh-wait-test")

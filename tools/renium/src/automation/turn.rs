@@ -14,7 +14,7 @@ use crate::app::output::{ReportedFailure, print_json_output};
 use crate::cli::TurnArgs;
 use crate::daemon::daemon_control_request;
 use crate::project::copies::{self, Copy, Update, Works};
-use crate::studio::line::{KEEPS, turn_studio};
+use crate::studio::line::KEEPS;
 use crate::studio::renium::Kind;
 use crate::system::tools::{child_command, which};
 
@@ -330,6 +330,18 @@ struct Needs {
     window: bool,
 }
 
+/// The kind of Studio that a turn opens beside the one of `project`: one like it,
+/// unless the user chose.
+fn kind_beside(project: &Path, window: bool) -> Kind {
+    if window {
+        return Kind::Usual;
+    }
+    crate::project::config::user_turn_studio().unwrap_or_else(|| {
+        let own = super::studio_target_for_root(project);
+        own.map_or(Kind::Usual, |own| super::last_studio(project, &own))
+    })
+}
+
 /// Waits for a turn that works in the copy, and has a Studio ready for it.
 fn begin_in_copy(
     project: &Path,
@@ -348,12 +360,16 @@ fn begin_in_copy(
         }
         copy.set_works(None)?;
     }
+    let kind = kind_beside(project, needs.window);
     let started = Instant::now();
     loop {
         let (update, tries) = copy.update()?;
         without_conflicts(&copy, &update)?;
-        asks["copy"] =
-            json!({ "root": copy.root, "tries": tries && !needs.own, "window": needs.window });
+        asks["copy"] = json!({
+            "root": copy.root,
+            "tries": tries && !needs.own,
+            "window": kind != Kind::Headless,
+        });
         let left = seconds.map(|limit| (limit - started.elapsed().as_secs_f64()).max(0.0));
         let mut answer = begin(Some(project), asks.clone(), left)?;
         if answer["yours"] != true {
@@ -385,10 +401,6 @@ fn begin_in_copy(
         copies::set_here(Some(copy.clone()));
         held.copy = Some(copy.clone());
         if beside {
-            let kind = match needs.window {
-                true => Kind::Usual,
-                false => turn_studio(),
-            };
             open_beside(&copy, &folder_in(&copy, project), project, kind)?;
         }
         if let (Some(answer), Value::Object(told)) =
@@ -617,4 +629,42 @@ fn project_root(start: &Path) -> Result<PathBuf> {
     Ok(crate::system::files::canonical_path(
         project.parent().unwrap_or(start),
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::automation::{OpenStudio, StudioReopenTarget, write_studio_target_for_root};
+
+    #[test]
+    fn the_studio_of_a_turn_is_like_the_projects_unless_the_user_chose() {
+        let name = "automation::turn::tests::the_studio_of_a_turn_is_like_the_projects_unless_the_user_chose";
+        if !crate::tests::support::runs_for_a_new_user(name) {
+            return;
+        }
+        let project = crate::tests::support::temp_dir("turn-studio");
+        assert!(kind_beside(&project, false) == Kind::Usual);
+        let config = crate::project::config::user_config_path().unwrap();
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        for chosen in [None, Some(Kind::Headless), Some(Kind::Usual)] {
+            if let Some(chosen) = chosen {
+                let chosen = json!({ "studioHeadlessTurns": chosen == Kind::Headless });
+                std::fs::write(&config, chosen.to_string()).unwrap();
+            }
+            for studio in [Kind::Headless, Kind::Renium, Kind::Usual] {
+                let open = OpenStudio {
+                    target: StudioReopenTarget {
+                        file: None,
+                        game_id: Some(10),
+                        place_id: Some(5),
+                    },
+                    studio,
+                    pid: None,
+                };
+                write_studio_target_for_root(&project, &open).unwrap();
+                assert!(kind_beside(&project, false) == chosen.unwrap_or(studio));
+                assert!(kind_beside(&project, true) == Kind::Usual);
+            }
+        }
+    }
 }

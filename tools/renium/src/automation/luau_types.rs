@@ -2186,4 +2186,105 @@ mod tests {
         );
         assert_eq!(checked, BTreeSet::from([0]));
     }
+
+    fn analysis(told: &[(usize, usize, &str, &str)]) -> Analysis {
+        let named = |name: &str, text: &str| Checked {
+            name: name.into(),
+            ..script(text)
+        };
+        let told = told.iter().map(|(script, line, kind, text)| Told {
+            script: *script,
+            line: *line,
+            column: 1,
+            kind: kind.to_string(),
+            text: text.to_string(),
+            old: None,
+        });
+        Analysis {
+            scripts: vec![named("A", "one\n  two\nthree"), named("B", "four")],
+            told: told.collect(),
+            olds: Vec::new(),
+            unchecked: BTreeSet::new(),
+            checks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_check_tells_what_the_last_commit_does_not_have() {
+        let long = "a".repeat(200) + &"b".repeat(200);
+        let mut now = analysis(&[
+            (0, 2, "TypeError", "was there"),
+            (0, 1, "TypeError", "new"),
+            (0, 3, "TypeError", "new"),
+            (1, 1, "SyntaxError", &long),
+            (1, 1, "UnknownGlobal", "unused"),
+            (1, 1, "ImplicitReturn", "a matter of style"),
+            (1, 1, "DeprecatedApi", "old"),
+        ]);
+        now.unchecked.insert(1);
+        let last = LastCommit {
+            commit: "123456789abc".into(),
+            checked_by: String::new(),
+            told: vec![("A".into(), "was there".into(), "two".into())],
+        };
+        let mut result = json!({"ok": true});
+        now.tell(&mut result, None, Some(&last));
+        let (a, b) = ("a".repeat(150), "b".repeat(150));
+        assert_eq!(
+            result,
+            json!({
+                "ok": false,
+                "typeErrors": ["A:1,3: new", format!("B:1: {a} \u{2026} {b}")],
+                "warnings": ["B:1: unused"],
+                "asBefore": "1 type error the last commit (123456789) has too; --all lists them",
+                "notChecked": {
+                    "why": "not in the game, --!nocheck, or the type checker failed at them",
+                    "scripts": ["B"],
+                },
+            })
+        );
+        assert!(!now.is_long());
+
+        let texts = (0..41)
+            .map(|at| format!("no {at} here"))
+            .collect::<Vec<_>>();
+        let many = texts.iter().map(|text| (0, 1, "TypeError", &**text));
+        let many = analysis(&many.collect::<Vec<_>>());
+        assert!(many.is_long());
+        let mut result = json!({});
+        many.tell(&mut result, None, None);
+        assert_eq!(result["withoutTypeErrors"], 1);
+        assert_eq!(
+            result["typeErrors"],
+            json!({"count": 41, "scripts": 1, "mostSaid": ["41 no N here"], "most": ["41 A"]})
+        );
+    }
+
+    #[test]
+    fn changed_scripts_are_told_of_with_what_differs_for_the_checks() {
+        let of_strict = |text| (0, 1, OF_STRICT, text);
+        let mut before = analysis(&[of_strict("both"), of_strict("gone")]);
+        let mut now = analysis(&[
+            of_strict("both"),
+            (1, 1, "TypeError", "any"),
+            of_strict("new"),
+        ]);
+        before.checks = vec!["kept:1: a".into()];
+        now.checks = vec!["kept:1: a".into(), "kept:2: b".into()];
+        before.unchecked.insert(0);
+        now.unchecked.extend([0, 1]);
+        let [before, now] = sides_told([before, now], &HashSet::new());
+        let texts = |side: &Analysis| {
+            side.told
+                .iter()
+                .map(|told| told.text.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            (texts(&before), texts(&now)),
+            (vec!["gone".into()], vec!["any".into(), "new".into()])
+        );
+        assert_eq!(now.checks, ["kept:2: b"]);
+        assert_eq!(now.unchecked, BTreeSet::from([1]));
+    }
 }

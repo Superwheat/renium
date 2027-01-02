@@ -84,6 +84,41 @@ test("The filter shows the properties whose name, category or type has the text"
     { name: "Transparency", category: "Appearance", type: "number" }, { name: "Size", type: "Vector3" },
   ].filter(matchesFilter).map((prop) => prop.name).join()`);
   assert.deepEqual(["", "trans", "vector", "other", "zzz"].map(shown), ["Transparency,Size", "Transparency", "Size", "Size", ""]);
+  const input = Object.assign(new Element(), { value: "" });
+  Object.assign(view.context, { filterInput: input, render: () => view.run("drawn = filterText") });
+  for (const listener of source.match(/filterInput\.addEventListener\([^]*?\n {8}\}\);/g)!) { view.run(listener); }
+  input.value = " Trans ";
+  input.dispatch("input");
+  assert.equal(view.run("drawn"), "trans");
+  input.dispatch("keydown", { key: "Escape" });
+  assert.deepEqual([view.run("drawn"), input.value], ["", ""]);
+});
+
+test("Ctrl+Z and Ctrl+Shift+Z take back and repeat the edit of the row, or the last one where no row has the focus", () => {
+  const view = webview();
+  const source = fs.readFileSync(path.resolve(__dirname, "../../resources/properties.html"), "utf8");
+  const sent: { type: string; propertyName?: string }[] = [];
+  const body = Object.assign(new Element(), { closest: () => null });
+  const field = Object.assign(new Element(), { closest: () => ({ dataset: { propertyKey: "Size" } }) });
+  const filter = Object.assign(new Element(), { closest: () => null });
+  Object.assign(view.context, { Element, requestEditorFocusRestore: () => undefined, vscode: { postMessage: (message: typeof sent[0]) => { sent.push(message); } } });
+  Object.assign(view.document, { body });
+  view.run(/function undoOrRedo\([^]*?\n {8}\}/.exec(source)![0]);
+  view.run(/window\.addEventListener\("keydown"[^]*?\n {8}\}\);/.exec(source)![0]);
+  const press = (activeElement: Element, key: string, held: Record<string, boolean | undefined>) => {
+    sent.length = 0;
+    Object.assign(view.document, { activeElement });
+    view.window.dispatch("keydown", { key, preventDefault: () => undefined, ...held });
+    return sent.map(({ type, propertyName }) => [type, propertyName]).flat();
+  };
+  for (const held of [{ ctrlKey: true }, { metaKey: true }]) {
+    assert.deepEqual(press(field, "z", held), ["undo", "Size"]);
+    assert.deepEqual(press(field, "Z", { ...held, shiftKey: true }), ["redo", "Size"]);
+    assert.deepEqual(press(field, "y", held), ["redo", "Size"]);
+    assert.deepEqual(press(body, "z", held), ["undo", undefined], "a checkbox or list was drawn anew after its edit");
+    assert.deepEqual(press(filter, "z", held), [], "the filter keeps its own undo");
+  }
+  assert.deepEqual(press(field, "z", {}), []);
 });
 
 test("Sound rows do not retain document listeners; drag handlers end on release, blur and rerender", () => {
@@ -125,4 +160,33 @@ test("CFrame webview orientation edits carry the other axes and position", () =>
   `);
   const result = JSON.parse(view.run('JSON.stringify(editors["Orientation.Y"](90))'));
   assert.deepEqual(result, { Position: { X: 1, Y: 2, Z: 3 }, Rotation: { X: 30, Y: 90, Z: 60 } });
+});
+
+test("The curve editor keeps values beyond 0 to 1 and the envelopes, also of a point that is dragged", () => {
+  const view = webview();
+  const source = fs.readFileSync(path.resolve(__dirname, "../../resources/properties.html"), "utf8");
+  const canvas = Object.assign(new Element(), {
+    width: 260, height: 160, getContext: () => ({}), getBoundingClientRect: () => ({ left: 0, top: 0, width: 260, height: 160 }),
+  });
+  const shown: Record<string, Element> = { "curve-canvas": canvas };
+  Object.assign(view.document, { getElementById: (id: string) => shown[id] ??= new Element() });
+  view.run("var currentCurveProperty, currentCurveNodes, curveRange, curveCanvas, curveCtx, selectedNodeIndex, draggingNodeIndex; let curveCanvasListenersAttached = false; function updateCurveEditor() {}");
+  for (const name of ["openCurveEditor", "widenCurveRange", "curveHeight", "curveValue", "applyCurveEditor", "closeCurveEditor", "setupCurveCanvasListeners"]) {
+    view.run(new RegExp(`function ${name}\\([^]*?\\n {8}\\}`).exec(source)![0]);
+  }
+  const keypoints = [{ Time: 0, Value: 5, Envelope: 1 }, { Time: 1, Value: -3, Envelope: 0.5 }];
+  const edited = (edit: () => void) => {
+    let stored: unknown;
+    Object.assign(view.context, { shown: { name: "Size", value: { Keypoints: keypoints }, commit: (value: unknown) => { stored = value; } } });
+    view.run("openCurveEditor(shown)");
+    edit();
+    view.run("applyCurveEditor()");
+    return JSON.parse(JSON.stringify(stored)).Keypoints;
+  };
+  assert.deepEqual(edited(() => undefined), keypoints);
+  const dragged = edited(() => {
+    canvas.dispatch("mousedown", { clientX: 30, clientY: 30 });
+    canvas.dispatch("mousemove", { clientX: 30, clientY: 80 });
+  });
+  assert.deepEqual(dragged, [{ Time: 0, Value: 1, Envelope: 1 }, keypoints[1]]);
 });

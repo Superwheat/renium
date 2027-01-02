@@ -376,6 +376,31 @@ mod tests {
         assert_eq!(differ(keys_of(&texts, "Window")), "");
     }
 
+    /// Luau run in the game is checked again with the scripts it names.
+    #[test]
+    fn a_chunk_is_checked_again_once_a_script_it_names_changes() {
+        let key = |shop: &str, rain: &str, chunk: &str| {
+            let module = |name: &str| json!({ "name": name, "className": "ModuleScript", "filePaths": [name] });
+            let map = json!({ "name": "game", "className": "DataModel", "children": [module("Shop"), module("Rain")] });
+            let map = serde_json::from_value::<SourcemapNode>(map).unwrap();
+            let text = |asked: &str| Some(if asked == "Shop" { shop } else { rain });
+            Keys::new(&map, &[b"1"], text).of_chunk(chunk)
+        };
+        let chunk = "return require(game.Shop).Price";
+        let first = key("return {}", "return {}", chunk);
+        assert_eq!(first, key("return {}", "return 1", chunk));
+        assert_ne!(first, key("return 1", "return {}", chunk));
+        assert_ne!(
+            first,
+            key("return {}", "return {}", "return require(game.Shop).Cost")
+        );
+
+        let mut kept = Kept::new(None);
+        assert!(!kept.is_stale());
+        kept.seen -= NOTED + 1;
+        assert!(kept.is_stale());
+    }
+
     #[test]
     fn results_of_two_agents_are_both_kept() {
         let root = crate::tests::support::temp_dir("kept-types");

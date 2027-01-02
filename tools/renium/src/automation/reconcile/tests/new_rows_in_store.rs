@@ -342,8 +342,7 @@ fn push(
             .map(|row| (row.path_segments.clone(), row.path_ordinals.clone()))
             .collect();
         let mut import = build_native_import(&args, &changes, &bridge, selection)?;
-        let roots = (root, stores_root.as_path());
-        keep_beside_import(&mut changes, import.as_mut(), roots, &missing)?;
+        keep_beside_import(&mut changes, import.as_mut(), &stores_root, &missing)?;
         anyhow::Ok(import)
     })?;
     let mut sent = vec![(

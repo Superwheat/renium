@@ -66,6 +66,7 @@ rbx play -x
 - `--server`, `--client`, `--read`, `--console` and `--shot` are not repeated.
 - `play -x` returns when `BindToClose` and the saves have finished, with the errors they raised, and `play -s` can follow at once.
 - A reply holds the errors you have not been told yet, and `earlierErrors` names the most frequent of the others with how often they came. `rbx co -e` lists all of them while Play runs.
+- A script that filters replies loses these errors. Have it start with `rbx play -s --fail-on-errors`: once the game's scripts raise an error, the start and every later command in this session still answer but exit with 1, so nothing measured in a broken version passes. Roblox's own errors and those of your chunks do not count.
 
 ## Try other scripts in one test
 
@@ -85,6 +86,8 @@ rbx test --with ../old --random 7 --server 'return shared.score'
 - To compare old and new give both the same `--random`, and one of them `--with`.
 - With one player it is an ordinary Play in the open Studio, whose player has the saves of your account. `--saves copy` keeps what the scripts tried write out of them. `-p 2` and `-p 1 --mode play` start servers of their own as ever. An older Studio without a window does so with one player too, who is then Player1 without your saves.
 - `play -r` starts the project's scripts, also after a trial; give `--with` and `--random` again to keep them.
+- Whoever works in a trial that another agent started is told so, and by which command, until it ends.
+- `rbx ck -- rbx play -s --with ../try`, or `rbx ck -- bash turn.sh` for a whole script, tells before the start whether the folder fits the project.
 
 ## Several players, late joins and leaving
 
@@ -156,7 +159,7 @@ rbx do buy item=Cat price=80                 # with other values
 - Steps you write into a check by hand may also edit, push or publish.
 - What `l --edit` steps change is in the Play that starts after them, and `do` undoes it when the check ends.
 - `do` answers `same as before`, or only what differs with its step, or the failed step with a picture. `images:"all"` adds the pictures. The result stands in the first line, and again in the last one when notes follow.
-- An error that did not come when the check was kept fails it, whichever step it came in. Errors known then stand in its file as `# error:` lines. When a check fails, the reply names the scripts that changed since it last passed.
+- An error that did not come when the check was kept fails it, whichever step it came in, unless a script of Roblox's own raised it. Errors known then stand in its file as `# error:` lines. When a check fails, the reply names the scripts that changed since it last passed.
 - What sounds and what vanishes from the world beside an input depends on the moment, so in `changed` it is told and never fails a check. What came each time stands in the file as `# also:` lines; the reply says once when it did not come. To prove a sound, or that a thing is gone, read it: `--result` with what you expect.
 - An update of Renium does not break a check. Where an earlier version left a value open (`<varies>`), the reply names it once with what it is now: write that into the file if the check should prove it. Of a step whose whole answer is open it says that nothing is compared: delete the line `| <varies>` below it, and the next run keeps the answer.
 - When something differs, `do` runs the check once more. What was as kept in one of the two runs is told and stays checked. A number that is a little different every time gets a range (`<0.4..0.66s>`), and only long ids and times become `<varies>`, which is not checked; the reply names both. Anything else fails with the old and both new values until you `--accept` it: that gives numbers a range and leaves other parts open. Let the value you test settle first (`--until`), and start with `--saves fresh` when the check changes saved data.
@@ -168,10 +171,12 @@ rbx do buy item=Cat price=80                 # with other values
 ```powershell
 rbx test --offline                          # every NAME.spec.luau and NAME.test.luau, also in CI
 rbx test --offline checks/prices.luau       # any script, inside or outside src: what it prints and returns
+rbx test --offline --with ../try            # the tests as they end with the scripts of that folder
 ```
 
 Most game code is tried this way in a second, also while Studio is busy: `return require(game.ReplicatedStorage.Prices).of(5)`. `-` in place of a file takes the script below the command. A script outside `src` never reaches Studio.
 
+- `--with` takes a folder laid out like the project, or `Shop=try/Shop.luau`, as `play` does: those scripts stand in place of the project's, tests included, and the files stay as they are. Options that only a Play has are refused.
 - Scripts have the project's instances and those they make themselves, with events, attributes, tags, `Clone`, `PivotTo`, `ScaleTo` and `QueryDescendants`, and Roblox's value types. Values, errors, the order of events and `Random` with a seed come out as in Studio. Specs also have `describe`, `it` and `expect` as in TestEZ and Jest.
 - `Raycast`, `Spherecast`, `Blockcast`, `Shapecast` and the `GetPart...` calls meet the parts of the place by their shape, with filters and collision groups. A union or mesh is met by the collision shape saved with it. `notes` in the answer name what stood in as a box, and say when the place has Terrain, which casts pass through.
 - Also there: frames (`Heartbeat`, `BindToRenderStep`), tweens, `Debris`, bindables and remotes, attribute and tag signals, the camera's points and rays, health and damage, sounds as states, data stores in memory, JSON, Base64 and hashes.
@@ -180,6 +185,10 @@ Most game code is tried this way in a second, also while Studio is busy: `return
 - A test is the server's. Name it `Camera.client.spec.luau`, or keep it below StarterPlayer or StarterGui, and it is a client's: with `LocalPlayer`, `PlayerGui` and `RenderStepped`. Remotes reach whoever listens in the test, on both sides.
 - `fire(signal, ...)` sets off any event: `fire(part.Touched, root())`, `fire(remote.OnServerEvent, me, "buy")`, `fire(UserInputService.InputBegan, { KeyCode = Enum.KeyCode.E }, false)`.
 - `fake(instance, { Member = value })` stands in for what only a running game or Roblox has: `fake(MarketplaceService, { UserOwnsGamePassAsync = function() return true end })`. Without it such a member fails and says so. Physics, pathfinding, animations and the layout of UI are tested in Play.
+- `fake(module, value)` does it for a ModuleScript: whoever requires it after that gets `value`, until the next test file.
+- Every frame event comes 60 times a second of the test's time; `fps(120)` changes that from there on. A wait of the script itself that never ends is told with its line: mostly it looks at another instance of that name, or for a value nobody sets.
+- A folder with the files of a project is enough, without `renium.project.jsonc`: a copy to try things in.
+- A run ends when it has worked for 120 s, not counting what other programs take, and the answer has what came until then and the line it was at.
 - `model("map.rbxm")` gives the instances of a model file, to put into `workspace`. `rbx mep Workspace.Map -o map.rbxm --server` writes one out of the test that runs, with what scripts built there.
 - Scripts of the game do not run by themselves: require the module you test.
 - Waits take no time, and the clock moves only with them, `os.clock` too. `took(function() Path.find(a, b) end)` measures code by the real one: it runs it often enough, prints the milliseconds with their noise and returns them. `took({ old = function() ... end, new = function() ... end })` lets several take turns for a second and says how many times as long the slower ones take. That decides between two ways to write something; what it takes of a frame is measured in Play ([live Luau](runtime.md)). As in Roblox, only scripts with `--!native` run as machine code there. A run without `took` makes machine code of all that takes long, so that it ends sooner.

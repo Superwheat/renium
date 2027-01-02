@@ -171,6 +171,26 @@ end
 lines = ReviewModel.lines(ReviewModel.buildTree({}, { group("Workspace", {}, { { kind = "property", name = "MaterialColors", value = {} } }) }, colors).roots, 9)
 assert(lines[1] == "Workspace: MaterialColors Grass green -> Grass blue", lines[1])
 
+-- Tags are read as a list, from the files and from Studio alike.
+local tagged = table.clone(helpers)
+tagged.resolveInstance = colors.resolveInstance
+for _, row in {
+	{ { "Door", "Lit" }, {}, " Door, Lit -> None" },
+	{ {}, { "Door", "Lit" }, " None -> Door, Lit" },
+	{ nil, { "Door" }, " = Door" },
+} do
+	tagged.readProperty = function()
+		return row[1] ~= nil, row[1]
+	end
+	for _, decodes in { true, false } do
+		tagged.decodeValue = function(value)
+			return decodes, value
+		end
+		lines = ReviewModel.lines(ReviewModel.buildTree({}, { group("Workspace", {}, { { kind = "property", name = "Tags", value = row[2] } }) }, tagged).roots, 9)
+		assert(lines[1] == `Workspace: Tags{row[3]}`, lines[1])
+	end
+end
+
 -- One in its place under another class is changed.
 lines = ReviewModel.lines(ReviewModel.buildTree({}, { group("Snap", { "Rig", "ManualWeld" }, added) }, helpers).roots, 9)
 assert(table.concat(lines, "\n") == "Workspace.Rig.ManualWeld[1]: ClassName ManualWeld -> Snap", table.concat(lines, "\n"))

@@ -2419,7 +2419,7 @@ end
 -- Studio changes beside it.
 local function setColumnValue(instance: any, propName: string, value: any, followers: any, ctx: { [string]: any })
 	local beside, besideOld = BridgeFollowers.beside(instance, propName, readProperty)
-	ctx.noteWriting(instance, beside)
+	ctx.noteWriting(instance, beside or BridgeFollowers.otherName(instance, propName))
 	if propName == "LineDirection" then
 		local ok, err = writePropertyForSync(instance, propName, value, ctx)
 		if not ok then
@@ -4188,7 +4188,7 @@ local function applyPropertyChange(
 	if stats.verifyOnly then
 		local mismatches = #stats.verifyMismatches
 		verifyPropertyChange(instance, change, ctx, stats, unreadableNames, serviceName)
-		if #stats.verifyMismatches > mismatches and ctx.isInIncomingCharacter(instance) then
+		if #stats.verifyMismatches > mismatches and (change.extremes or ctx.isInIncomingCharacter(instance)) then
 			-- Studio's own value: left unproven, so that the readback names it.
 			for index = #stats.verifyMismatches, mismatches + 1, -1 do
 				stats.verifyMismatches[index] = nil

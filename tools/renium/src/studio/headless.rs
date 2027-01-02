@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -58,6 +58,8 @@ const CHANGES: &str = "changes";
 
 /// The engine ends this long after the last request.
 const IDLE_SECONDS: &str = "1800";
+/// What takes longer could outlast that, counted from the last request noted.
+const LONG_USE: Duration = Duration::from_secs(1700);
 // Its first start on Linux fetches Roblox Studio.
 const START_LIMIT: Duration = Duration::from_secs(1200);
 const OPEN_LIMIT: Duration = Duration::from_secs(120);
@@ -138,13 +140,17 @@ impl View {
 
     /// Starts to record the view, `seconds` at most, and what it plays.
     pub(crate) fn film(&self, fps: f64, seconds: f64, sound: bool) -> Film {
+        // Of a slower film the engine takes now this, now that frame of the
+        // game, so it draws more of them and `Frames` takes each in its turn.
+        const MOST: f64 = 60.0;
+        let drawn = (4.0 * fps).min(MOST).max(fps);
         let file = self.new_file();
         let mut film = json!({
             "on": self.on,
             "path": engine_path(&file),
             // It is ended before that, however long the recording took to begin.
-            "frames": ((seconds + 10.0) * fps).ceil() as u32,
-            "fps": fps,
+            "frames": ((seconds + 10.0) * drawn).ceil() as u32,
+            "fps": drawn,
             "sound": sound,
         });
         if let Some((width, height)) = self.size {
@@ -153,7 +159,13 @@ impl View {
         }
         Film {
             drawing: self.begin("capture", film, seconds),
-            left: Frames { file, frame: 0 },
+            left: Frames {
+                file,
+                frame: 0,
+                apart: if drawn > fps { 1.0 / fps } else { 0.0 },
+                early: 0.5 / drawn,
+                due: None,
+            },
             read: VecDeque::new(),
             begun: None,
         }
@@ -253,9 +265,35 @@ pub(crate) struct Film {
 struct Frames {
     file: PathBuf,
     frame: u32,
+    /// How many seconds apart the film has them, 0 for all there are, how much
+    /// earlier than it is due one may be, and when the next one is.
+    apart: f64,
+    early: f64,
+    due: Option<SystemTime>,
 }
 
 impl Frames {
+    /// Whether the film has the frame of this moment, or there is one closer to
+    /// when it is due.
+    fn is_due(&mut self, drawn: SystemTime) -> bool {
+        let late = match self.due {
+            Some(due) => match drawn.duration_since(due) {
+                Ok(late) => late.as_secs_f64(),
+                Err(early) => -early.duration().as_secs_f64(),
+            },
+            None => 0.0,
+        };
+        if self.apart > 0.0 && late < -self.early {
+            return false;
+        }
+        // It settles on the frames of the game: in the middle between two of
+        // them it would take now this, now that one.
+        let settles = if late < self.apart { 0.75 } else { 0.0 };
+        let next = (self.apart - late * settles).max(0.0);
+        self.due = Some(drawn + Duration::from_secs_f64(next));
+        true
+    }
+
     fn next(&self) -> PathBuf {
         self.at(self.frame)
     }
@@ -276,12 +314,18 @@ impl Frames {
     /// The frames that lie there by now, several at once where the reading
     /// is behind the drawing.
     fn take(&mut self) -> Result<Vec<(Picture, SystemTime)>> {
-        let ahead = (self.frame..).take(rayon::current_num_threads());
-        let files = ahead.map(|frame| self.at(frame));
-        let drawn = files.take_while(|file| file.exists()).collect::<Vec<_>>();
-        self.frame += drawn.len() as u32;
-        let read = |file: PathBuf| {
-            let drawn = fs::metadata(&file)?.modified()?;
+        let mut drawn = Vec::new();
+        while drawn.len() < rayon::current_num_threads() && self.next().exists() {
+            let file = self.next();
+            self.frame += 1;
+            let at = fs::metadata(&file)?.modified()?;
+            if self.is_due(at) {
+                drawn.push((file, at));
+            } else {
+                fs::remove_file(&file)?;
+            }
+        }
+        let read = |(file, drawn): (PathBuf, SystemTime)| {
             let picture = read_picture(&file);
             fs::remove_file(&file)?;
             Ok((picture?, drawn))
@@ -538,18 +582,33 @@ fn left_half_open(sessions: &Path, target: &StudioReopenTarget) -> Option<u32> {
     })
 }
 
-/// Notes that a request goes to the Studio `pid`: only a session that nobody
-/// uses reaches its idle end.
-pub(crate) fn note_use(pid: u32) {
+/// Notes that a request goes to the Studio `pid`, whose answer may take `time`:
+/// only a session that nobody uses reaches its idle end. Where that is long,
+/// the session is in use until the connection that this returns is closed.
+pub(crate) fn note_use(pid: u32, time: Duration) -> Option<TcpStream> {
+    if time > LONG_USE {
+        return of(pid)?.connection();
+    }
     static TOLD: Mutex<BTreeMap<u32, Instant>> = Mutex::new(BTreeMap::new());
     let mut told = TOLD.lock_recover();
     told.retain(|_, at| at.elapsed() < Duration::from_secs(60));
     if told.contains_key(&pid) {
-        return;
+        return None;
     }
     told.insert(pid, Instant::now());
     drop(told);
     thread::spawn(move || of(pid).map(|session| session.call("ping", json!({}), STATUS_LIMIT)));
+    None
+}
+
+/// Keeps the Studio `pid` from its idle end for the next `time`.
+pub(crate) fn stays_in_use(pid: u32, time: Duration) {
+    if let Some(mut connection) = note_use(pid, time) {
+        thread::spawn(move || {
+            let _ = connection.set_read_timeout(Some(time));
+            let _ = connection.read(&mut [0]);
+        });
+    }
 }
 
 /// The engine whose Edit window this is, if one of Renium Studio runs it.
@@ -570,6 +629,18 @@ struct Kept {
     at: SystemTime,
     file: PathBuf,
     note: PathBuf,
+}
+
+/// Whether the place was open without a window, whichever project opened it, and
+/// nobody closed it.
+pub(crate) fn had_open(target: &StudioReopenTarget) -> bool {
+    let sessions = folder().and_then(|folder| Ok(fs::read_dir(folder)?));
+    let sessions = sessions.into_iter().flatten().flatten();
+    sessions
+        .map(|entry| Session(entry.path()))
+        .filter(|session| session.0 == session.place_file())
+        .filter_map(|session| session.place())
+        .any(|place| same_place(&place, target))
 }
 
 pub(crate) fn left_behind(target: &StudioReopenTarget) -> Left {
@@ -1215,6 +1286,16 @@ impl Session {
         }
     }
 
+    /// A connection that asks for nothing.
+    fn connection(&self) -> Option<TcpStream> {
+        let Ready::Listens { port, token, .. } = self.ready().ok()?? else {
+            return None;
+        };
+        let mut stream = connect(port, STATUS_LIMIT).ok()?;
+        writeln!(stream, "{token}").ok()?;
+        Some(stream)
+    }
+
     fn call(&self, method: &str, parameters: Value, limit: Duration) -> Result<Value> {
         let Some(Ready::Listens { port, token, .. }) = self.ready()? else {
             bail!("This Rodium has ended");
@@ -1463,6 +1544,30 @@ impl Session {
     }
 }
 
+#[cfg(test)]
+mod program_tests {
+    use super::*;
+
+    #[test]
+    fn rodium_is_found_under_the_name_it_had_before_too() {
+        if !crate::tests::support::runs_for_a_new_user(
+            "studio::headless::program_tests::rodium_is_found_under_the_name_it_had_before_too",
+        ) {
+            return;
+        }
+        let places = installed().unwrap();
+        let places = places
+            .iter()
+            .flat_map(|folder| PROGRAMS.map(|name| folder.join(name)));
+        // Whatever comes later in the search is there already.
+        for place in places.collect::<Vec<_>>().into_iter().rev() {
+            fs::create_dir_all(place.parent().unwrap()).unwrap();
+            fs::write(&place, "").unwrap();
+            assert_eq!(program().unwrap(), place);
+        }
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::collections::HashSet;
@@ -1486,6 +1591,42 @@ mod tests {
         let written = fs::File::options().append(true).open(&part).unwrap();
         written.set_modified(drawn).unwrap();
         fs::rename(part, file).unwrap();
+    }
+
+    #[test]
+    fn a_slower_film_has_frames_equally_far_apart_in_the_game() {
+        let folder = crate::tests::support::temp_dir("headless-frames");
+        // How many ms apart which of the frames are that the engine draws
+        // `apart` ms from each other, each a little early or late.
+        let taken = |apart: u64| {
+            let mut frames = Frames {
+                file: folder.join("film.png"),
+                frame: 0,
+                apart: 1.0 / 30.0,
+                early: 1.0 / 120.0,
+                due: None,
+            };
+            for frame in 0..40 {
+                let file = frames.at(frame);
+                crate::studio::input::write_png(&file, 2, 1, &[7; 8], None).unwrap();
+                let at = 1000 + u64::from(frame) * apart + u64::from(frame * 7 % 9) - 4;
+                let written = fs::File::options().append(true).open(&file).unwrap();
+                let at = SystemTime::UNIX_EPOCH + Duration::from_millis(at);
+                written.set_modified(at).unwrap();
+            }
+            let all = std::iter::from_fn(|| {
+                let some = frames.take().unwrap();
+                (!some.is_empty()).then_some(some)
+            });
+            let times = all.flatten().map(|(_, at)| at).collect::<Vec<_>>();
+            let apart = times.windows(2).map(|two| two[1].duration_since(two[0]));
+            let apart = apart.map(|apart| apart.unwrap().as_millis());
+            (times.len(), apart.collect::<Vec<_>>())
+        };
+        let (count, apart) = taken(17);
+        assert!((19..=21).contains(&count), "{count}");
+        assert!(apart.iter().all(|ms| (25..43).contains(ms)), "{apart:?}");
+        assert_eq!(taken(50).0, 40, "a slow engine's are all kept");
     }
 
     /// Answers as the program does, whose place is `place` and whose engine
@@ -1902,6 +2043,37 @@ mod tests {
         fs::write(place.file.as_ref().unwrap(), "saved since").unwrap();
         let said = told().tell(None).unwrap();
         assert!(said.ends_with(" its program, and what was not saved is lost."));
+    }
+
+    #[test]
+    fn rodium_is_found_where_it_installs_itself_and_on_the_path() {
+        let test =
+            "studio::headless::tests::rodium_is_found_where_it_installs_itself_and_on_the_path";
+        if !crate::tests::support::runs_in_its_own_process(test) {
+            return;
+        }
+        let home = crate::tests::support::temp_dir("rodium-path");
+        let of_user = "HOME USERPROFILE APPDATA LOCALAPPDATA XDG_DATA_HOME XDG_CONFIG_HOME";
+        let on_path = home.join("bin");
+        let folders = of_user.split(' ').map(|name| (name, &home));
+        for (name, folder) in folders.chain([("PATH", &on_path)]) {
+            // SAFETY: this process runs this test alone.
+            unsafe { std::env::set_var(name, folder) };
+        }
+        let missing = program().unwrap_err().to_string();
+        assert!(missing.contains("not installed here"), "{missing}");
+        let [now, before] = installed().unwrap();
+        let [name, older] = PROGRAMS;
+        for program_file in [
+            on_path.join(older),
+            on_path.join(name),
+            before.join(older),
+            now.join(name),
+        ] {
+            fs::create_dir_all(program_file.parent().unwrap()).unwrap();
+            fs::write(&program_file, "").unwrap();
+            assert_eq!(program().unwrap(), program_file);
+        }
     }
 
     #[test]

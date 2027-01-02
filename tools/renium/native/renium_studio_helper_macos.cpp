@@ -57,6 +57,7 @@ extern "C" bool ReniumFindPanels();
 extern "C" bool ReniumKeepPlayerInput();
 extern "C" void ReniumHoldPanels();
 extern "C" void ReniumReleasePanelsAfter(int connection);
+extern "C" void ReniumHoldMouse(bool starts, int connection);
 void ReniumFilm(const std::string& name, double fps, int host, bool whole);
 extern "C" bool ReniumStudioIsActive();
 void ReniumStudioWindow(const std::string&, std::vector<unsigned char>&);
@@ -2404,7 +2405,7 @@ static bool HandleClient(int client)
     {
         // No Studio engine calls or global application changes: arm this
         // process's AppKit guard before it starts its own test processes.
-        if (request.pathLength != 0 || request.titleLength != 0 || request.reserved > 5)
+        if (request.pathLength != 0 || request.titleLength != 0 || request.reserved > 7)
             SetError(response, "invalid background launch request");
         else if (request.reserved == 4)
         {
@@ -2412,6 +2413,13 @@ static bool HandleClient(int client)
             response.status = 0;
             WriteExact(client, &response, sizeof(response));
             ReniumReleasePanelsAfter(client);
+            return true;
+        }
+        else if (request.reserved >= 6)
+        {
+            response.status = 0;
+            WriteExact(client, &response, sizeof(response));
+            ReniumHoldMouse(request.reserved == 6, client);
             return true;
         }
         else if (request.reserved == 3 || request.reserved == 5)

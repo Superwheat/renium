@@ -98,3 +98,31 @@ impl CapturedIdentities {
             .collect()
     }
 }
+
+#[test]
+fn an_instance_that_left_is_known_until_more_left_than_stayed() {
+    let told = |numbers: std::ops::Range<u32>| {
+        let ids = numbers.map(|number| {
+            let debug_id = debug_number(&format!("3_{number}")).unwrap();
+            (debug_id, UniqueId::new(number, 1, 1))
+        });
+        ids.collect::<Vec<_>>()
+    };
+    let known = CapturedIdentities::default();
+    let knows = |runtime: &str, number: u32| {
+        let id = UniqueId::new(number, 1, 1);
+        let debug_id = known.debug_id(runtime, "Workspace", &id.to_string());
+        let of = known.of(runtime, "Workspace", &[told(number..number + 1)[0].0]);
+        assert_eq!(debug_id.is_some(), of == [Some(id)]);
+        debug_id.is_some_and(|debug_id| debug_id == format!("3_{number}"))
+    };
+    let (one, two) = (("one", "Workspace"), ("two", "Workspace"));
+    known.learn(one, told(0..10), true, |_| true);
+    known.learn(two, told(0..1), true, |_| true);
+    known.learn(one, told(5..10), true, |_| true);
+    assert!(knows("one", 0) && knows("one", 9) && knows("two", 0));
+    known.learn(one, told(9..10), false, |_| true);
+    assert!(knows("one", 0));
+    known.learn(one, told(9..10), true, |_| false);
+    assert!(!knows("one", 0) && knows("one", 9) && !knows("two", 0));
+}

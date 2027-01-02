@@ -3274,6 +3274,80 @@ mod result_tests {
     }
 
     #[test]
+    fn the_end_of_an_older_update_goes_on_as_the_installed_program() {
+        if !crate::tests::support::runs_for_a_new_user(
+            "app::update::result_tests::the_end_of_an_older_update_goes_on_as_the_installed_program",
+        ) {
+            return;
+        }
+        let root = crate::tests::support::temp_dir("older-update");
+        let [target, plan, result] = ["renium", "plan.json", "result.json"].map(|n| root.join(n));
+        fs::write(&target, "").unwrap();
+        let text = json!({
+            "version": "0.7.10", "target": target, "stage": root.join("stage"),
+            "plugin": null, "extensionInstalls": [], "components": ["cli"],
+            "studioReopenTargets": [], "localStudiosLeftOpen": 0, "unattended": false,
+        });
+        fs::write(&plan, text.to_string()).unwrap();
+        // Nobody has reserved the place of a helper, so it ends there.
+        let ended = run_update_helper(UpdateHelperArgs {
+            parent_pid: 0,
+            plan,
+            fallback_result: result.clone(),
+            result,
+            transaction_id: "7-1".into(),
+        });
+        let ended = ended.unwrap_err().to_string();
+        assert!(ended.contains("reservation"), "{ended}");
+        let goes_on_as = resolved_current_executable().unwrap();
+        assert_eq!(goes_on_as, fs::canonicalize(target).unwrap());
+    }
+
+    /// A script stands in for `curl`, which downloads whatever is asked for as
+    /// the address itself.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_of_a_release_is_taken_only_with_the_hash_the_release_signed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if !crate::tests::support::runs_for_a_new_user(concat!(
+            "app::update::result_tests::",
+            "a_file_of_a_release_is_taken_only_with_the_hash_the_release_signed"
+        )) {
+            return;
+        }
+        let stage = crate::tests::support::temp_dir("artifact");
+        let programs = crate::tests::support::program_dir("artifact");
+        let curl = programs.join("curl");
+        let script = "#!/bin/sh\nwhile [ $# -gt 2 ]; do shift; done\nprintf %s \"$2\" > \"$1\"\n";
+        fs::write(&curl, script).unwrap();
+        fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", programs.display(), env::var("PATH").unwrap());
+        // SAFETY: this process runs this test alone, and nothing else of it
+        // reads its environment now.
+        unsafe { env::set_var("PATH", path) };
+        let url = "https://github.com/Superwheat/renium/releases/download/v9.9.9/Renium.rbxm";
+        let artifact = |url: &str, sha256: String| UpdateArtifact {
+            url: url.into(),
+            sha256,
+        };
+        let signed = artifact(url, sha256_hex(url.as_bytes()).to_uppercase());
+        let bytes = fetch_artifact(&signed, &stage, "Renium.rbxm").unwrap();
+        assert_eq!(bytes, url.as_bytes());
+        assert_eq!(fs::read(stage.join("Renium.rbxm")).unwrap(), bytes);
+
+        let other = artifact(url, sha256_hex(b"what was signed"));
+        let told = fetch_artifact(&other, &stage, "other").unwrap_err();
+        let told = format!("{told:#}");
+        for part in [&signed.sha256.to_lowercase(), &other.sha256] {
+            assert!(told.contains(part.as_str()), "{told}");
+        }
+        let open = artifact("http://github.com/x", sha256_hex(b"http://github.com/x"));
+        let told = fetch_artifact(&open, &stage, "other").unwrap_err();
+        assert!(told.to_string().contains("HTTPS"), "{told}");
+        assert!(!stage.join("other").exists());
+    }
+
+    #[test]
     fn a_helper_reads_its_reservation_while_the_update_writes_it() {
         let root = crate::tests::support::temp_dir("update-reservation");
         let _cleanup = crate::system::files::OnDrop::new(|| {
@@ -3468,7 +3542,7 @@ mod extension_tests {
 
     #[test]
     fn an_editor_that_takes_no_extension_is_named_with_the_way_to_try_again() {
-        let (folder, _removed) = crate::tests::support::folder_for_programs("editors");
+        let folder = crate::tests::support::program_dir("editors");
         let editor = |name: &str, script: &str| {
             let cli = folder.join(name);
             fs::write(&cli, format!("#!/bin/sh\n{script}\n")).unwrap();

@@ -185,6 +185,12 @@ fn show_summary(result: &Value) -> Value {
     summary
 }
 
+/// Whether a player's settings give it a slower connection or processor.
+pub(super) fn slows(settings: &Value) -> bool {
+    show_summary(&json!({ "settings": settings }))["active"] == true
+        || (settings["slower"].as_f64()).is_some_and(|times| times > 1.0)
+}
+
 #[derive(Args, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct NetworkValues {
@@ -980,6 +986,24 @@ mod tests {
         assert_eq!(own.put_in(&lent).unwrap(), settings);
         assert_eq!(own.put_in(&lent[..lent.len() - 4]), None);
         assert_eq!(Stored::read("<roblox></roblox>"), None);
+    }
+
+    #[test]
+    fn a_value_beside_a_preset_replaces_only_its_own() {
+        let mut request: NetworkRequest = serde_json::from_value(
+            json!({ "action": "set", "preset": "high", "values": { "inDelay": 7.0, "outRate": 2.0 } }),
+        )
+        .unwrap();
+        request.resolve_preset();
+        let mut wanted = json!(Preset::High.values());
+        let plain = json!({ "settings": wanted });
+        wanted["inDelay"] = json!(7.0);
+        wanted["outRate"] = json!(2.0);
+        let given = json!(request.values);
+        assert_eq!(given, wanted);
+        assert_eq!(told(&plain), "high");
+        assert_eq!(told(&json!({ "settings": given })), given);
+        assert_eq!(told(&json!({ "settings": Preset::Off.values() })), "off");
     }
 
     #[test]

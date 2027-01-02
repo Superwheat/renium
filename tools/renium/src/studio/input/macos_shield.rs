@@ -138,3 +138,28 @@ pub(super) fn input_shield(target_pid: i32, window_number: u32) -> Result<InputS
         false => Ok(shield),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_helper_is_asked_to_end_and_takes_its_filter_back() {
+        let folder = crate::tests::support::temp_dir("shield-ends");
+        let script =
+            "trap 'echo back > back; exit' TERM; echo ready > ready; while :; do sleep 0.05; done";
+        let mut helper = Command::new("sh");
+        let helper = helper.args(["-c", script]).current_dir(&folder);
+        let comes = |name: &str| {
+            (0..200).any(|_| {
+                std::thread::sleep(Duration::from_millis(20));
+                folder.join(name).is_file()
+            })
+        };
+        let child = Some(helper.spawn().unwrap());
+        assert!(comes("ready"));
+        let (_, started) = mpsc::channel();
+        drop(InputShield { child, started });
+        assert!(comes("back"));
+    }
+}

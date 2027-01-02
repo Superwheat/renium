@@ -1292,6 +1292,39 @@ mod tests {
     }
 
     #[test]
+    fn several_numbers_read_at_once_hold_the_changed_and_the_real_ones() {
+        let stores = Stores::default();
+        let live = Live {
+            pages: HashMap::from([
+                ("key=Top&target=8", json!(9)),
+                ("key=Top&target=9", Value::Null),
+            ]),
+            ..live()
+        };
+        let real: Option<&dyn Real> = Some(&live);
+        let sorted = format!("{SORTED}/increment{TOP}7&by=2");
+        body(&stores, real, "POST", &sorted, "");
+        let key = |target: &str| json!({"key": "Top", "scope": "global", "target": target});
+        let keys = ["7", "8", "9"].map(key);
+        let asked = json!({"keys": keys}).to_string();
+        let read = |real| {
+            let told = body(
+                &stores,
+                real,
+                "POST",
+                &format!("{SORTED}/multi-get"),
+                &asked,
+            );
+            let entries = told["entries"].as_array().unwrap().clone();
+            let of = |entry: &Value| (entry["target"].clone(), entry["value"].clone());
+            Vec::from_iter(entries.iter().map(of))
+        };
+        let changed = (json!("7"), json!(42));
+        assert_eq!(read(real), [changed.clone(), (json!("8"), json!(9))]);
+        assert_eq!(read(None), [changed]);
+    }
+
+    #[test]
     fn lists_mix_changed_rows_into_the_real_ones() {
         let stores = Stores::default();
         let mut live = live();

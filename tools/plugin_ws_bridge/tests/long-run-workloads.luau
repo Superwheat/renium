@@ -338,6 +338,10 @@ for role, parent in { edit = false, ["play-server"] = services.ServerScriptServi
 		assert(named.results[3]._type == "Nil" and named.results[4] == true, `{role}: a name that exists stays`)
 	end
 	assert(not parent or #parent.children == 1, `{role}: one set of modules serves every chunk`)
+	for _, names in { { "me" }, {} } do
+		local bracket = run(role, "(_G.kept or _G).value = 7 return _G.value", 10, names)
+		assert(bracket.ok and bracket.results[1] == 7, `{role}: a chunk may begin with a bracket: {bracket.error}`)
+	end
 	local count = run(role, "return select('#', ...)", 10)
 	assert(count.ok and count.results[1] == 0, `{role}: a chunk takes ... like a script: {count.error}`)
 	local broken = run(role, "\nlocal who = me\nerror('broke at ' .. who)", 10, { "me" }, "probe.luau")

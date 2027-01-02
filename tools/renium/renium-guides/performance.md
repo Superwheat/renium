@@ -30,7 +30,7 @@ rbx perf start -p 1 --seconds 60       # returns at once: act, then
 rbx perf stop -p 1                     # the same answer
 ```
 
-`perf` never starts Play, and without `--seconds` it only reads the counters of the moment. The answer has the largest first, in ms per frame:
+`perf stop` is an error when nothing has started to record since the last one; `--capture ID` gives that recording's answer again. `perf` never starts Play, and without `--seconds` it only reads the counters of the moment. The answer has the largest first, in ms per frame:
 
 - `limit` says in a sentence whether the CPU, the GPU or a frame cap sets the rate. Judge work by the CPU and GPU times it names, not by `fps`, which stays the same until the frame is full.
 - `overBudget` is the share of frames that need more than `--budget MS` (16.7). `slowestFrames` says what took `longer` in the spikes, without what Studio and Renium did in them. A frame that one of those made long, a chunk of yours included, is under `notTheGames`. `leftOut` counts frames too full to record, so a spike can be among them.

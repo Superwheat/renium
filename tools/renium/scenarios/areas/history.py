@@ -137,7 +137,7 @@ def git_moves_reach_studio(ctx: Context):
         ctx.rbx("lst", "--wait", "60", timeout=120)
         ctx.expect(not differs(), f"{after} did not last: {differs()}")
         left = _git(ctx, "status", "--porcelain").split()[1::2]
-        ctx.expect(changed is None or left == changed, f"{after} left these files changed: {left}")
+        ctx.expect(changed is None or left == changed, f"{after} left these files changed: {left} {_git(ctx, 'diff', '-U0')[-3000:]}")
 
     # The first pull takes the ids that Studio gave every service.
     ctx.rbx("pl", timeout=120)
@@ -162,20 +162,18 @@ def git_moves_reach_studio(ctx: Context):
     _git(ctx, "commit", "-qam", "main")
     _git(ctx, "merge", "-q", "--no-edit", "other")
     stands("return 'other'\n", "other", True, True, "the merge", [])
-    # A script that came back has a new id in Studio.
-    ctx.rbx("pl", timeout=120)
-    _git(ctx, "commit", "-qam", "ids", "--allow-empty")
 
     ctx.write(MAIN, "return 'stashed'\n")
+    (ctx.root / NEW).unlink()
     late = ctx.write("src/ReplicatedStorage/Shared/Late.luau", "return 'late'\n")
-    stands("return 'stashed'\n", "other", True, True, "the edits to stash")
+    stands("return 'stashed'\n", "other", False, True, "the edits to stash")
     _git(ctx, "stash", "-q", "-u")
     stands("return 'other'\n", "other", True, True, "the stash", [])
     ctx.expect(ctx.luau("return game.ReplicatedStorage.Shared:FindFirstChild('Late') == nil"), "a stashed new script stayed in Studio")
     ctx.luau(f"{SIGN} = 'studio' return true")
     stands("return 'other'\n", "studio", True, True, "the edit in Studio", [WORKSPACE])
     _git(ctx, "stash", "pop", "-q")
-    stands("return 'stashed'\n", "studio", True, True, "the pop")
+    stands("return 'stashed'\n", "studio", False, True, "the pop")
     ctx.expect(late.read_text(encoding="utf-8") == "return 'late'\n", "the stashed new script is back")
     ctx.expect(ctx.luau("return game.ReplicatedStorage.Shared.Late.Source") == "return 'late'\n", "the stashed new script is back in Studio")
 

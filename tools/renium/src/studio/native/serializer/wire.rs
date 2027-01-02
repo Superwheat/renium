@@ -193,7 +193,7 @@ macro_rules! calls {
             studio_window_title() -> String = crate::studio::input::studio_window_title;
             enlarge_small_view(view: [f64; 2]) -> () = crate::studio::input::enlarge_small_view;
             find_view() -> Option<i64> = super::windows::find_view;
-            view_place(view: i64) -> Option<Place> = crate::studio::input::view_place;
+            view_place(view: i64) -> Option<(Place, Frame)> = crate::studio::input::view_place;
             restore_minimized() -> () = crate::studio::input::restore_minimized;
             studio_build_number() -> u32 = super::studio_build_number;
             probe_operation(title: &str, operation: NativeOperation) -> Value = super::probes::run;

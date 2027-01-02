@@ -545,6 +545,15 @@ impl OpenCloudArgs {
 }
 
 pub(crate) fn run(args: OpenCloudArgs, project: Option<&Path>) -> Result<()> {
+    let mut result = result(args, project)?;
+    if app::output::compact_text_output() {
+        // Open Cloud bodies carry null and empty members on every record.
+        app::output::strip_empty(&mut result);
+    }
+    app::output::print_json_output(&result, false)
+}
+
+pub(super) fn result(args: OpenCloudArgs, project: Option<&Path>) -> Result<Value> {
     super::keys::select(args.key.clone());
     super::studio::offer(daemon_project_root(project));
     let (selected_universe, selected_place) =
@@ -642,17 +651,19 @@ pub(crate) fn run(args: OpenCloudArgs, project: Option<&Path>) -> Result<()> {
             result
         }
     };
-    let result = match args.command.into_route() {
+    Ok(match args.command.into_route() {
         Continue((category, route)) => native(category, route)?,
         Break(OpenCloudCommand::Key(key)) => match key.action {
             None => {
                 if anonymous || oauth_env.is_some() {
                     bail!("cloud key requires an API key");
                 }
-                match super::transport::keyless(&key_env) {
-                    true => super::studio::permissions()
-                        .context("There is no API key (`rbx oc key add NAME` stores one)")?,
-                    false => super::introspect_key(&key_env).map_err(cloud_error)?,
+                if super::transport::keyless(&key_env) {
+                    let universe = identity().ok().and_then(|found| found.game_id);
+                    super::studio::permissions(universe)
+                        .context("There is no API key (`rbx oc key add NAME` stores one)")?
+                } else {
+                    super::introspect_key(&key_env).map_err(cloud_error)?
                 }
             }
             Some(KeyAction::Add { name }) => {
@@ -758,13 +769,7 @@ pub(crate) fn run(args: OpenCloudArgs, project: Option<&Path>) -> Result<()> {
             .map_err(cloud_error)?
         }
         Break(_) => unreachable!("every other command is a route"),
-    };
-    let mut result = result;
-    if app::output::compact_text_output() {
-        // Open Cloud bodies carry null and empty members on every record.
-        app::output::strip_empty(&mut result);
-    }
-    app::output::print_json_output(&result, false)
+    })
 }
 
 /// A numeric global `--place` (placeId or gameId:placeId) names the place

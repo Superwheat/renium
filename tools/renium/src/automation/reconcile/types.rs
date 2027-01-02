@@ -94,6 +94,54 @@ pub(crate) const BASELINE_IDLE: Duration = Duration::from_secs(12 * 60 * 60);
 /// The native attribute observer a proof stands on, which ends with its holder.
 pub(crate) type NativeRelay = crate::studio::native::serializer::AttributeGuard;
 
+/// The observer of a live session while it syncs: a baseline that the sync
+/// drops, as one that fails does, would end it, and nothing else gives the
+/// session's next pulls a proof.
+pub(crate) struct LiveRelay<'a> {
+    bridge: &'a BridgeServer,
+    runtime: &'a str,
+    relay: Option<NativeRelay>,
+}
+
+impl<'a> LiveRelay<'a> {
+    pub(crate) fn hold(bridge: &'a BridgeServer, runtime: &'a str) -> Self {
+        let relay = of_held(bridge, runtime, |held| held.relay.take()).flatten();
+        Self {
+            bridge,
+            runtime,
+            relay,
+        }
+    }
+}
+
+impl Drop for LiveRelay<'_> {
+    fn drop(&mut self) {
+        let Self {
+            bridge, runtime, ..
+        } = *self;
+        if self.relay.is_some() {
+            of_held(bridge, runtime, |held| held.relay = self.relay.take());
+        }
+        if let Some(relay) = self.relay.take() {
+            (bridge.live_attribute_relays.lock_recover()).insert(runtime.into(), relay);
+        }
+    }
+}
+
+/// What `of` says of the runtime's baseline, whose files may yet follow.
+fn of_held<T>(
+    bridge: &BridgeServer,
+    runtime: &str,
+    of: impl FnOnce(&mut VerifiedFullPush) -> T,
+) -> Option<T> {
+    if let Some(held) = bridge.verified_full_pushes.lock_recover().get_mut(runtime) {
+        return Some(of(held));
+    }
+    let key = (std::ptr::from_ref(bridge) as usize, runtime.to_string());
+    let mut pending = PENDING_TARGETED_BASELINES.lock_recover();
+    pending.get_mut(&key).map(|pending| of(&mut pending.held))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum StructuralPathChange {
     WholeService,
@@ -3145,23 +3193,36 @@ impl ScopedPull {
         }
         let studio = studio.as_ref().unwrap_or(&self.held.project);
         let mut taken = self.touched_stores((bridge, runtime), args, (studio, &sent))?;
+        // What the switches of Studio's panel keep of a script that came or left
+        // is told beside all that its service holds.
+        let moves_script = |store: &TouchedStore| {
+            store.now.is_none() || !self.held.project.entries.contains_key(&store.path)
+        };
+        if (args.guard.as_ref()).is_some_and(|guard| guard.switches().is_some())
+            && taken.stores.iter().any(moves_script)
+        {
+            taken = TouchedStores::none(self.moved.captured());
+        }
         let read = taken.stores.iter().map(|store| store.path.clone());
         let mut read = read.collect::<Vec<_>>();
         // A push may have sent all of what Studio touched, or Studio has nothing
         // left there of what its switches held back.
         let (files, left) = (&self.held.project.entries, &mut self.held.left);
         (taken.stores).retain(|store| match files.get(&store.path) {
-            Some(SnapshotEntry::File(held)) if *held == store.now => {
+            Some(SnapshotEntry::File(held)) if Some(held) == store.now.as_ref() => {
                 left.told.remove(&store.path);
                 if let Some(there) = left.files.get_mut(&store.path) {
-                    *there = Some(SnapshotEntry::File(store.now.clone()));
+                    *there = Some(SnapshotEntry::File(held.clone()));
                 }
                 false
             }
             _ => true,
         });
         if let Some(known) = known {
-            (taken.stores).retain(|store| !known.is_there(&store.path, &store.now));
+            let is_there = |store: &TouchedStore| {
+                (store.now.as_ref()).is_some_and(|now| known.is_there(&store.path, now))
+            };
+            (taken.stores).retain(|store| !is_there(store));
         }
         let apart = args.guard.as_ref().map(PullGuard::stores_apart);
         let apart = self.moved.went_between(apart.unwrap_or_default());
@@ -3297,9 +3358,9 @@ impl ScopedPull {
             let is_synced = |files: &&FileBytes| {
                 last.is_some_and(|last| last.digest(&store.path) == Some(files.sha256()))
             };
-            match files.filter(is_synced) {
-                Some(files) if switches.leaves(files, &store.now)? => {
-                    studio.insert(store.path, Some(SnapshotEntry::File(store.now)));
+            match files.filter(is_synced).zip(store.now.as_ref()) {
+                Some((files, now)) if switches.leaves(files, now)? => {
+                    studio.insert(store.path, store.now.map(SnapshotEntry::File));
                 }
                 _ => stores.push(store),
             }
@@ -3546,6 +3607,9 @@ pub(crate) struct SnapshotSides<'a> {
     pub(crate) aligned: Option<&'a ProjectSnapshot>,
     /// The stores the files lost, which `editor` has as `with_lost_stores`.
     pub(crate) lost: &'a [PathBuf],
+    /// What the files and Studio moved into one another by way of another
+    /// service.
+    pub(crate) circles: &'a [Conflict],
     /// The store of a service that is no part of the merge, as the files have it
     /// and as it stands after.
     pub(crate) beside: Option<&'a StoreBeside<'a>>,

@@ -34,6 +34,7 @@ use crate::cli::PullArgs;
 use crate::daemon::daemon_control_request;
 use crate::editor::types::StoreWrite;
 use crate::project::config;
+use crate::project::git_filter;
 use crate::project::layout::apply_configured_project_layout;
 use crate::project::package_links::{PullLinkRestore, StudioOverrides};
 use crate::project::sourcemap::{generate_project_sourcemap, is_left_to_rojo};
@@ -42,7 +43,6 @@ use crate::project::structural::{
     MovedReference, NamedById, is_to_moved, moved_references_between_documents,
     rewrite_moved_references, store_paths,
 };
-use crate::roblox::schema::{configure_bridge_property_candidates, load_rbx_dom_property_schema};
 use crate::settings::bytecode::blocks::same_structure_frame;
 use crate::settings::bytecode::captured::{UNIQUE_ID, keep_unique_ids};
 use crate::settings::bytecode::property_edit::root_values;
@@ -776,12 +776,24 @@ impl ExportProjectStage {
         let Some(loaded) = loaded else {
             return Ok(());
         };
+        let project_file = loaded.tree_file();
+        let read = ScopeSet::new(&published);
+        if self.sent_as.is_none() {
+            let sent = SentStage::of(project_root, services);
+            if let Some(left) = sent.take() {
+                let tree_file = project_file.strip_prefix(project_root)?;
+                let stays = |path: &Path, is_folder: bool| {
+                    let entry = project.entries.get(path).filter(|_| read.contains(path));
+                    entry.is_some_and(|entry| (*entry == SnapshotEntry::Directory) == is_folder)
+                };
+                self.go_on_in(left, (project_root, tree_file), stays)?;
+            }
+            self.sent_as = Some(sent);
+        }
         let folders = (project_root, self.project_root.as_path());
         self.loaded = Some(staged_project(folders, &loaded, services, &published)?);
-        let read = ScopeSet::new(&published);
         let held = (project.entries.keys()).filter(|path| read.contains(path));
         apply_snapshot_paths(&self.project_root, &held.cloned().collect(), project)?;
-        let project_file = loaded.tree_file();
         for path in copied {
             let source = project_root.join(&path);
             if source != project_file && !read.contains(&path) && source.symlink_metadata().is_ok()
@@ -793,6 +805,50 @@ impl ExportProjectStage {
         (self.loaded.as_ref()).map_or(Ok(()), |loaded| {
             crate::project::storage::prepare(loaded, false)
         })
+    }
+
+    /// Takes the container that the last push of the same services `left` in
+    /// place of its own, which has nothing but the project file yet, with what
+    /// `stays` of it: a path, and whether it is a folder.
+    fn go_on_in(
+        &mut self,
+        left: PathBuf,
+        (project_root, tree_file): (&Path, &Path),
+        stays: impl Fn(&Path, bool) -> bool,
+    ) -> Result<()> {
+        let is_own = |path: &Path| path.as_os_str().is_empty() || path == tree_file;
+        let below = |root: &Path| {
+            let found = config::plain_stamps_below(root)?.into_iter();
+            let found = found.map(|(path, stamp)| {
+                let path = path.strip_prefix(root).ok()?.to_path_buf();
+                Some((path, stamp.is_none()))
+            });
+            found.collect::<Option<Vec<_>>>()
+        };
+        let place = staged_root(&left, project_root)?;
+        let is_new = self.copy.is_none()
+            && self.projection.is_none()
+            && below(&self.project_root)
+                .is_some_and(|found| found.iter().all(|(path, _)| is_own(path)));
+        let Some(found) = is_new.then(|| below(&place)).flatten() else {
+            crate::system::files::discard_directory(&left);
+            return Ok(());
+        };
+        let own = std::mem::replace(&mut self.container, left);
+        crate::system::files::discard_directory(&own);
+        self.import_project_root.clone_from(&place);
+        self.project_root = place;
+        clear_notes(&self.project_root)?;
+        // What is in a folder comes after it.
+        for (path, is_folder) in found.iter().rev() {
+            let at = self.project_root.join(path);
+            match is_folder {
+                _ if is_own(path) || stays(path, *is_folder) => {}
+                true => remove_empty(&at)?,
+                false => fs::remove_file(&at)?,
+            }
+        }
+        Ok(())
     }
 
     /// The project's source root a capture into this stage keeps the script
@@ -1869,6 +1925,8 @@ impl ExportProjectStage {
         }
         begun.into_iter().for_each(history::Unfinished::done);
         log_phase("file swaps", phase);
+        // Without Git, or with one that fails, there is nothing to tell it.
+        let _ = git_filter::look_again(project_root, &backup_root, &settings_candidates);
         drop(swapping);
         self.active = false;
         // Backups live under the container, so discarding it removes them too.
@@ -3141,19 +3199,7 @@ fn bring_up_to_date(
         return Ok(false);
     };
     let held = relative(staged_root, held)?;
-    let notes = fs::read_dir(staged_root.join(".renium"))
-        .into_iter()
-        .flatten();
-    for note in notes {
-        let note = note?;
-        let name = note.file_name();
-        if !["project-file", "some-services", "reconcile"]
-            .iter()
-            .any(|own| name == *own)
-        {
-            remove_path(&note.path())?;
-        }
-    }
+    clear_notes(staged_root)?;
     let is_own = |path: &Path| path.as_os_str().is_empty() || Some(path) == tree_file;
     for (path, stamp) in held.iter().rev().filter(|(path, _)| !is_own(path)) {
         let at = staged_root.join(path);
@@ -3181,6 +3227,31 @@ fn bring_up_to_date(
         copy_isolated_path(&project_root.join(path), &staged_root.join(path))?;
     }
     Ok(true)
+}
+
+/// Removes what a push left in the private folder of its stage but for what
+/// tells how the stage is read.
+fn clear_notes(staged_root: &Path) -> Result<()> {
+    let notes = fs::read_dir(staged_root.join(".renium"));
+    for note in notes.into_iter().flatten() {
+        let note = note?;
+        let name = note.file_name();
+        if !["project-file", "some-services", "reconcile"]
+            .iter()
+            .any(|own| name == *own)
+        {
+            remove_path(&note.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes a folder that the project has not, unless something in it stays.
+fn remove_empty(folder: &Path) -> Result<()> {
+    match fs::remove_dir(folder) {
+        Err(error) if error.kind() != std::io::ErrorKind::DirectoryNotEmpty => Err(error.into()),
+        _ => Ok(()),
+    }
 }
 
 /// `bring_up_to_date`, or an empty stage where that cannot be.
@@ -5354,13 +5425,7 @@ pub(crate) fn capture_exported_services<T: Send>(
 ) -> Result<Vec<T>> {
     let prelude = export_snapshots_prelude(args)?;
     validate_bridge_info(bridge_info)?;
-    prepare_export_bridge(
-        args,
-        bridge,
-        bridge_info,
-        &prelude.project_root,
-        prelude.total_started,
-    )?;
+    prepare_export_bridge(args, bridge, bridge_info, prelude.total_started)?;
     let outputs = Mutex::new(Vec::with_capacity(prelude.services.len()));
     // Consume each exported service immediately. Waiting for the last export
     // before projecting the first would serialize two otherwise parallel stages.
@@ -5418,7 +5483,6 @@ fn prepare_export_bridge(
     args: &PullArgs,
     bridge: &BridgeServer,
     bridge_info: &BridgeInfoPayload,
-    project_root: &Path,
     total_started: Instant,
 ) -> Result<ExportBridgeSetup> {
     let export_all_properties = args.export_all_properties;
@@ -5435,12 +5499,6 @@ fn prepare_export_bridge(
         bridge.cache_export_options_for_target(BridgeTarget::Edit, export_all_properties);
     }
     let bridge_info_done_ms = elapsed_ms(total_started);
-    let property_schema_by_class = load_rbx_dom_property_schema(project_root)?.unwrap_or_default();
-    if !property_schema_by_class.is_empty() {
-        println!("[renium] configuring plugin property candidates from rbx-dom schema");
-        configure_bridge_property_candidates(bridge, &property_schema_by_class)
-            .context("Failed to configure plugin property candidates")?;
-    }
     let property_schema_ready_ms = elapsed_ms(total_started);
     let bridge_info_to_property_schema_ready_ms =
         (property_schema_ready_ms - bridge_info_done_ms).max(0.0);
@@ -5704,7 +5762,7 @@ fn export_snapshots_core(
     let ExportBridgeSetup {
         property_schema_ready_ms,
         bridge_info_to_property_schema_ready_ms,
-    } = prepare_export_bridge(args, bridge, bridge_info, &project_root, total_started)?;
+    } = prepare_export_bridge(args, bridge, bridge_info, total_started)?;
     let ExportExecutionSetup {
         mut project_stage,
         sourcemap_writer,
@@ -5989,13 +6047,8 @@ pub(crate) fn exported_parts_to_service_state(
     }
     let native_properties_by_instance = parts.native_properties_by_instance;
     let class_defaults_by_class = normalize_class_defaults(parts.class_defaults);
-    let mut state = build_service_state_from_instances(
-        service,
-        None,
-        parts.instances,
-        class_defaults_by_class,
-        true,
-    )?;
+    let mut state =
+        build_service_state_from_instances(service, parts.instances, class_defaults_by_class)?;
     if let Some(native_properties) = native_properties_by_instance {
         if native_properties.len() != state.instances.len() {
             bail!(
@@ -6696,6 +6749,37 @@ mod publication_tests {
         assert_eq!(told, [true, false]);
     }
 
+    /// An editor that shows a file is told of its new text, also where the
+    /// whole folder changed places with another one.
+    #[test]
+    fn who_watches_a_file_is_told_when_its_folder_is_replaced() {
+        use notify::Watcher;
+        let mut fixture = Fixture::new();
+        let stage = fixture.stage.take().unwrap();
+        fs::write(stage.project_root.join(SOURCE), "return 'new'\n").unwrap();
+        let root = crate::system::files::canonical_path(&fixture.root).unwrap();
+        let (send, events) = std::sync::mpsc::channel();
+        let mut watcher = notify::recommended_watcher(move |event| drop(send.send(event))).unwrap();
+        let all = notify::RecursiveMode::Recursive;
+        watcher.watch(&root.join("src"), all).unwrap();
+        let swapped = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = swapped.clone();
+        let _hook = hook_publication_steps(move |step| {
+            let folder = Path::new(SOURCE).parent().unwrap();
+            seen.set(seen.get() || *step == PublicationStep::PublishedIn(folder.into()));
+        });
+        stage.publish(&fixture.root, false).unwrap();
+        assert!(swapped.get(), "the folder went as one");
+        let source = root.join(SOURCE);
+        loop {
+            let event = events.recv_timeout(std::time::Duration::from_secs(10));
+            let event = event.expect("the file is told").unwrap();
+            if event.kind.is_modify() && event.paths.contains(&source) {
+                break;
+            }
+        }
+    }
+
     /// What the project maps since and Studio never had is not taken as synced by a
     /// pull that merges what both sides changed.
     #[test]
@@ -6831,7 +6915,6 @@ mod publication_tests {
         let context = crate::editor::paths::editor_run_context_value;
         let state = build_service_state_from_instances(
             service,
-            None,
             vec![
                 row(1, service, service, json!({})),
                 row(2, "Shared", "Folder", json!({})),
@@ -6849,7 +6932,6 @@ mod publication_tests {
                 ),
             ],
             HashMap::new(),
-            true,
         )?;
         import_service_state_with_sourcemap_virtual(
             state,
@@ -6949,7 +7031,6 @@ mod publication_tests {
                 let texts = if first { [own, file] } else { [file, own] };
                 let state = build_service_state_from_instances(
                     service,
-                    None,
                     vec![
                         row(1, service, service, ""),
                         row(2, "Shared", "Folder", ""),
@@ -6957,7 +7038,6 @@ mod publication_tests {
                         row(4, "Lib", "ModuleScript", texts[1]),
                     ],
                     HashMap::new(),
-                    true,
                 )?;
                 let copy = twice.then(|| {
                     let (root, source) = (&stage.import_project_root, &stage.import_src_dir);
@@ -7067,6 +7147,83 @@ mod publication_tests {
         drop_sent_stages();
         crate::system::files::wait_for_discards();
         assert!(!place.exists());
+    }
+
+    /// The stage that a comparison left holds for the next one what a new stage
+    /// does: the project as that one read it.
+    #[test]
+    fn a_comparison_goes_on_in_the_stage_of_the_last_one() {
+        let container = crate::tests::support::temp_dir("held-stage");
+        let root = container.join("project");
+        let write = |root: &Path, path: &str, text: &str| {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        };
+        let project = r#"{"name":"P","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"shared"}}}"#;
+        write(&root, "default.project.json", project);
+        for (path, text) in [
+            ("shared/A.luau", "return 1"),
+            ("shared/Same/S.luau", "return 's'"),
+            ("shared/Gone/Deep/B.luau", "return 2"),
+            ("shared/Turns/init.luau", "return 4"),
+            ("shared/Back", "a file"),
+        ] {
+            write(&root, path, text);
+        }
+        let (src, services) = (Path::new("src"), ["ReplicatedStorage".to_string()]);
+        let read = || {
+            let (_, _, published) = export_paths(&root, src, &services, true).unwrap();
+            capture_snapshot(&root, &published).unwrap()
+        };
+        let hold = |project: &ProjectSnapshot| {
+            let mut stage =
+                ExportProjectStage::create_for_comparison(&root, src, &services).unwrap();
+            stage.hold((&root, src), &services, project).unwrap();
+            stage
+        };
+        let holds = |stage: &ExportProjectStage| {
+            let files = config::plain_stamps_below(&stage.project_root).unwrap();
+            let files = files.into_iter().map(|(path, stamp)| {
+                let text = stamp.map(|_| fs::read_to_string(&path).unwrap());
+                let below = path.strip_prefix(&stage.project_root).unwrap();
+                (below.to_path_buf(), text)
+            });
+            files.collect::<BTreeMap<_, _>>()
+        };
+        let first = hold(&read());
+        let place = first.container.clone();
+        for (path, text) in [
+            ("shared/A.luau", "return 9"),
+            ("shared/Made/New.luau", ""),
+            ("instances/ReplicatedStorage.renium", "store"),
+            (".renium/aside-1/A.luau", ""),
+        ] {
+            write(&first.project_root, path, text);
+        }
+        drop(first);
+        fs::remove_dir_all(root.join("shared/Gone")).unwrap();
+        fs::remove_dir_all(root.join("shared/Turns")).unwrap();
+        fs::remove_file(root.join("shared/Back")).unwrap();
+        write(&root, "shared/Turns", "a file now");
+        write(&root, "shared/Back/C.luau", "return 5");
+        let now = read();
+        // What is written after the project was read is not in its stage.
+        write(&root, "shared/Same/S.luau", "return 'l'");
+        let next = hold(&now);
+        assert_eq!(next.container, place);
+        assert!(!next.project_root.join(".renium/aside-1").exists());
+        let beside = hold(&now);
+        assert_ne!(beside.container, place);
+        assert_eq!(holds(&next), holds(&beside));
+        let same = fs::read_to_string(next.project_root.join("shared/Same/S.luau"));
+        assert_eq!(same.unwrap(), "return 's'");
+        assert_eq!(next.import_project_root, next.project_root);
+        drop((next, beside));
+        drop_sent_stages();
+        crate::system::files::wait_for_discards();
+        assert!(!place.exists());
+        fs::remove_dir_all(container).unwrap();
     }
 
     impl Fixture {
@@ -7542,7 +7699,6 @@ mod publication_tests {
             };
             build_service_state_from_instances(
                 "ReplicatedStorage",
-                None,
                 vec![
                     SnapshotInstance {
                         name: "ReplicatedStorage".into(),
@@ -7555,7 +7711,6 @@ mod publication_tests {
                     module(4, "Added", "return 'added'\n"),
                 ],
                 HashMap::new(),
-                true,
             )
             .unwrap()
         };
@@ -7735,7 +7890,6 @@ mod publication_tests {
         let stage_src = stage.import_project_root.join(&stage.import_src_dir);
         let state = build_service_state_from_instances(
             "ReplicatedStorage",
-            None,
             vec![
                 SnapshotInstance {
                     name: "ReplicatedStorage".into(),
@@ -7756,7 +7910,6 @@ mod publication_tests {
                 },
             ],
             HashMap::new(),
-            true,
         )
         .unwrap();
         let store_gate = Mutex::new(());
@@ -7793,7 +7946,6 @@ mod publication_tests {
         let stage_src = stage.import_project_root.join(&stage.import_src_dir);
         let state = build_service_state_from_instances(
             "ReplicatedStorage",
-            None,
             vec![
                 SnapshotInstance {
                     name: "ReplicatedStorage".into(),
@@ -7814,7 +7966,6 @@ mod publication_tests {
                 },
             ],
             HashMap::new(),
-            true,
         )
         .unwrap();
         let store_gate = Mutex::new(());
@@ -9295,17 +9446,26 @@ mod publication_tests {
     }
 
     /// A value that a file gave at the last sync and Studio still holds is no
-    /// change of Studio, also where the file no longer gives it.
+    /// change of Studio, also where the file no longer gives it, and neither is
+    /// what Studio keeps in place of one that the file has otherwise since.
     #[test]
     fn what_a_file_no_longer_gives_is_no_change_of_studio() -> Result<()> {
         let service = "Lighting".to_string();
         let services = std::slice::from_ref(&service);
         let source = Path::new("src");
         for own in [None, Some(3.0)] {
-            for [before, after] in [
-                [r#"{"Brightness":1.5}"#, "{}"],
-                [r#"{"Brightness":1.5,"FogEnd":9}"#, r#"{"FogEnd":9}"#],
-                [r#"{"Brightness":1.5,"FogEnd":9}"#, r#"{"FogEnd":8}"#],
+            for ([before, after], kept) in [
+                ([r#"{"Brightness":1.5}"#, "{}"], None),
+                (
+                    [r#"{"Brightness":1.5,"FogEnd":9}"#, r#"{"FogEnd":9}"#],
+                    None,
+                ),
+                (
+                    [r#"{"Brightness":1.5,"FogEnd":9}"#, r#"{"FogEnd":8}"#],
+                    None,
+                ),
+                ([r#"{"Brightness":50}"#, r#"{"Brightness":51}"#], Some(10)),
+                ([r#"{"Brightness":50}"#, r#"{"Brightness":51}"#], Some(11)),
             ] {
                 let mut fixture = Fixture::new();
                 drop(fixture.stage.take());
@@ -9350,15 +9510,27 @@ mod publication_tests {
                 let copied = crate::system::files::service_settings_path(&copy);
                 let mut document = SettingsBytecode::read_file(&copied)?;
                 (document.instances[0].properties).insert("GlobalShadows".into(), json!(true));
+                let mut held: Value = serde_json::from_str(before)?;
+                if let Some(kept) = kept {
+                    (document.instances[0].properties).insert("Brightness".into(), json!(kept));
+                    if kept != 10 {
+                        held["Brightness"] = json!(kept);
+                    }
+                }
                 document.write_file(&copied)?;
+                let known = json!([{
+                    "pathSegments": [service], "className": service, "name": "Brightness",
+                    "value": 50, "holds": 10, "described": true,
+                }]);
+                fs::write(files.unkept_path(), known.to_string())?;
+                let known = KnownUnkept::read(files.unkept_path())?;
                 stage.pull_guard = Some(files.guard());
                 stage.last_sync = Some(files);
-                stage.unkept = Mutex::new(UnkeptValues::Changed);
+                stage.unkept = Mutex::new(UnkeptValues::Known(known));
                 stage.finish_projection(false)?;
                 let part = Path::new("renium.project.jsonc").join(&service);
                 let part = config::ProjectParts::default().read(&stage.project_root, &part)?;
                 let part: Value = serde_json::from_slice(&part.context("No part")?)?;
-                let held: Value = serde_json::from_str(before)?;
                 assert_eq!(part, json!({ "$properties": held }), "{own:?} {after}");
                 let store = stage.project_root.join(store.strip_prefix(root)?);
                 let store = SettingsBytecode::read_file(&store)?;

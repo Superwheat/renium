@@ -685,6 +685,12 @@ fn macos_arch_flags() -> [String; 2] {
     ["-arch".to_string(), arch.to_string()]
 }
 
+/// Studio's own, which nothing here is linked with.
+const STUDIO_CALLS: [&str; 2] = [
+    "-Wl,-U,__ZN11QDataStream17commitTransactionEv",
+    "-Wl,-U,__ZN12QLocalSocket15connectToServerERK7QString6QFlagsIN9QIODevice12OpenModeFlagEE",
+];
+
 fn build_macos(out_dir: &Path, native_digest: &str) {
     let arch = macos_arch_flags();
     let helper_source = PathBuf::from("native").join("renium_studio_helper_macos.cpp");
@@ -721,11 +727,10 @@ fn build_macos(out_dir: &Path, native_digest: &str) {
                     "-framework",
                     "QuartzCore",
                     "-Wl,-dead_strip",
-                    "-Wl,-U,__ZN11QDataStream17commitTransactionEv",
-                    "-Wl,-U,__ZN12QLocalSocket15connectToServerERK7QString6QFlagsIN9QIODevice12OpenModeFlagEE",
-                    "-o",
                 ]);
                 helper_command
+                    .args(STUDIO_CALLS)
+                    .arg("-o")
                     .arg(&helper)
                     .arg(&helper_source)
                     .arg(&launch_guard_source)
@@ -1128,6 +1133,7 @@ fn build_native_test(out_dir: &Path, name: &str, source: &Path, native_digest: &
                     command.args(macos_arch_flags());
                     command.args(["-ObjC++", "-framework", "AppKit"]);
                     command.args(["-framework", "QuartzCore", "-Wl,-headerpad,0x200"]);
+                    command.args(STUDIO_CALLS);
                 }
                 command.arg(source).arg("-o").arg(&output);
             }
@@ -1147,6 +1153,9 @@ fn main() {
     unsafe { env::remove_var("CXXFLAGS") };
     println!("cargo:rerun-if-changed=native/renium_studio_functions.h");
     println!("cargo:rerun-if-changed=native/renium_requests_macos.h");
+    println!("cargo:rerun-if-changed=native/renium_connection_macos.h");
+    println!("cargo:rerun-if-changed=native/renium_game_mouse.h");
+    println!("cargo:rerun-if-changed=native/renium_game_mouse_qt.h");
     println!("cargo:rerun-if-changed=native/renium_package_call.h");
     println!("cargo:rerun-if-changed=native/renium_main_thread_release.h");
     println!("cargo:rerun-if-changed=native/renium_task_context_macos.h");
@@ -1195,6 +1204,7 @@ fn main() {
             ),
             ("property-many", Path::new("native/tests/property_many.cpp")),
             ("property-task", Path::new("native/tests/property_task.cpp")),
+            ("game-mouse", Path::new("native/tests/game_mouse.cpp")),
         ];
         if target_os == "windows" {
             tests.extend([
@@ -1215,6 +1225,7 @@ fn main() {
             ]);
         }
         if target_os == "macos" {
+            tests.push(("launch", Path::new("native/tests/launch_macos.mm")));
             tests.push(("sign-in", Path::new("native/tests/sign_in_macos.mm")));
             tests.push(("players", Path::new("native/tests/players.cpp")));
             tests.push(("pace", Path::new("native/tests/pace_macos.mm")));
@@ -1229,6 +1240,7 @@ fn main() {
         }
         if matches!(target_os.as_str(), "windows" | "macos") {
             tests.push(("weak", Path::new("native/tests/weak.cpp")));
+            tests.push(("film", Path::new("native/tests/film.cpp")));
             tests.push((
                 "terrain-transaction",
                 Path::new("native/tests/terrain_transaction.cpp"),

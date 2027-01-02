@@ -3,6 +3,7 @@
 // card turns each into NV12, or keeps all colors of a single picture, and a
 // thread of its own copies it to Renium.
 #define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #include <windows.h>
 #include <d3d11.h>
 #include <algorithm>
@@ -74,6 +75,7 @@ struct Film {
     bool whole = false;
     std::int64_t interval = 0;
     std::int64_t next = 0;
+    FilmPace pace;
 
     ID3D11Device* device = nullptr;
     D3D11_TEXTURE2D_DESC drawn{};
@@ -92,6 +94,8 @@ struct Film {
     std::uint64_t sent = 0;
     std::thread copier;
 
+    explicit Film(double a_second, double fps)
+        : interval(static_cast<std::int64_t>(a_second / fps)), pace(a_second, fps) {}
     ~Film() {
         { std::lock_guard lock(mutex); ends = true; }
         wake.notify_one();
@@ -102,7 +106,7 @@ struct Film {
     void Fit(ID3D11Device* device, const D3D11_TEXTURE2D_DESC& back);
     void Collect(ID3D11DeviceContext* context, bool wait);
     void Draw(ID3D11DeviceContext* context, ID3D11Texture2D* back, std::int64_t now);
-    void Present(IDXGISwapChain* chain);
+    bool Present(IDXGISwapChain* chain);
     bool Running() const { return shared.header->active.load(std::memory_order_acquire) != 0; }
 };
 
@@ -255,10 +259,35 @@ bool IsOf(const DXGI_SWAP_CHAIN_DESC& drawn, HWND window, bool whole) {
         room.bottom == static_cast<LONG>(drawn.BufferDesc.Height);
 }
 
-void Film::Present(IDXGISwapChain* chain) {
+std::int64_t Now() {
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return now.QuadPart;
+}
+
+void WaitUntil(std::int64_t due) {
+    static const HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    static const std::int64_t second = [] {
+        LARGE_INTEGER frequency;
+        QueryPerformanceFrequency(&frequency);
+        return frequency.QuadPart;
+    }();
+    // The timer may come a little late.
+    for (std::int64_t left; (left = due - Now()) > 0;) {
+        LARGE_INTEGER early{};
+        early.QuadPart = (second / 1000 - left) * 10'000'000 / second;
+        if (timer && early.QuadPart < 0 && SetWaitableTimer(timer, &early, 0, nullptr, nullptr, FALSE))
+            WaitForSingleObject(timer, INFINITE);
+        else
+            YieldProcessor();
+    }
+}
+
+// Answers whether the picture is one of this view.
+bool Film::Present(IDXGISwapChain* chain) {
     DXGI_SWAP_CHAIN_DESC desc{};
     const HWND window = reinterpret_cast<HWND>(shared.header->window.load(std::memory_order_relaxed));
-    if (FAILED(chain->GetDesc(&desc)) || !IsOf(desc, window, whole)) return;
+    if (FAILED(chain->GetDesc(&desc)) || !IsOf(desc, window, whole)) return false;
     Com<ID3D11Texture2D> back;
     Com<ID3D11Device> on;
     Com<ID3D11DeviceContext> context;
@@ -270,15 +299,16 @@ void Film::Present(IDXGISwapChain* chain) {
     if (device && on.it != device && count) throw std::runtime_error("Studio changed its graphics device");
     Collect(context.it, false);
 
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-    if (next && now.QuadPart < next - interval / 4) return;
+    if (!whole) WaitUntil(pace.Due(Now()));
+    const auto now = Now();
+    if (next && now < next - interval / 4) return true;
     Fit(on.it, size_of);
-    if (size_of.Width != drawn.Width || size_of.Height != drawn.Height || size_of.Format != drawn.Format) return;
-    next = next && now.QuadPart < next + interval ? next + interval : now.QuadPart + interval;
+    if (size_of.Width != drawn.Width || size_of.Height != drawn.Height || size_of.Format != drawn.Format) return true;
+    next = next && now < next + interval ? next + interval : now + interval;
     if (count == kPending) shared.header->lost.fetch_add(1, std::memory_order_relaxed);
-    else Draw(context.it, back.it, now.QuadPart);
+    else Draw(context.it, back.it, now);
     if (whole) Collect(context.it, true);
+    return true;
 }
 
 HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* chain, UINT interval, UINT flags) {
@@ -286,7 +316,8 @@ HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* chain, UINT interval, UI
         std::unique_lock lock(g_mutex, std::try_to_lock);
         if (lock) for (const auto& film : g_films) {
             if (!film->Running()) continue;
-            try { film->Present(chain); }
+            // The screen would add a beat of its own to that of the film.
+            try { if (film->Present(chain) && !film->whole) interval = 0; }
             catch (const std::exception& error) { Say(*film->shared.header, error.what()); }
         }
     }
@@ -343,7 +374,9 @@ void Start(const FilmRequest& request) {
     End(request.name);
     if (!request.whole && std::ranges::any_of(g_films, [](const auto& film) { return !film->whole; }))
         throw std::runtime_error("This Studio is being recorded already");
-    auto film = std::make_unique<Film>();
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    auto film = std::make_unique<Film>(static_cast<double>(frequency.QuadPart), request.fps);
     film->name = request.name;
     film->whole = request.whole != 0;
     auto& shared = film->shared;
@@ -353,9 +386,6 @@ void Start(const FilmRequest& request) {
     shared.header = static_cast<FilmHeader*>(MapViewOfFile(shared.mapping, FILE_MAP_WRITE, 0, 0, 0));
     if (!shared.header) throw std::runtime_error("Renium's memory for the pictures cannot be read");
     if (shared.header->version != kFilmVersion || shared.header->slots > kFilmSlots) throw std::runtime_error("Another version of Renium asked for pictures");
-    LARGE_INTEGER frequency;
-    QueryPerformanceFrequency(&frequency);
-    film->interval = static_cast<std::int64_t>(frequency.QuadPart / request.fps);
     Hook();
     film->copier = std::thread(&Film::Copy, film.get());
     g_films.push_back(std::move(film));

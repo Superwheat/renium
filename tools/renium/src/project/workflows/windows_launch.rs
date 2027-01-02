@@ -20,7 +20,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentThreadId, OpenEventW, OpenProcess, WaitForMultipleObjects,
+    CreateEventW, GetCurrentThreadId, OpenEventW, OpenProcess, ResetEvent, WaitForMultipleObjects,
     WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -33,6 +33,7 @@ pub(crate) mod apart;
 
 use apart::{Start, Started};
 
+use crate::studio::game_mouse::Held;
 use crate::studio::native::serializer::host;
 use crate::system::LockRecover;
 use crate::system::processes::{self, Process};
@@ -196,7 +197,7 @@ fn launch_module_path_in_with_bytes(base: &Path, bytes: &[u8]) -> Result<PathBuf
     Ok(path)
 }
 
-fn launch_module_path_for(studio_executable: Option<&Path>) -> Result<PathBuf> {
+pub(crate) fn launch_module_path_for(studio_executable: Option<&Path>) -> Result<PathBuf> {
     let base = crate::app::update::user_data_dir()
         .map(|dir| dir.join("native"))
         .unwrap_or_else(|_| std::env::temp_dir().join("renium-native"));
@@ -206,12 +207,15 @@ fn launch_module_path_for(studio_executable: Option<&Path>) -> Result<PathBuf> {
 
 /// The launch guard, loaded before a Studio starts: its first window comes
 /// as soon as the process has read its settings.
-struct LaunchModule(usize);
+pub(crate) struct LaunchModule(usize);
 
 impl LaunchModule {
     fn load(studio_executable: Option<&Path>) -> Result<Self> {
-        let path = launch_module_path_for(studio_executable)?;
-        Ok(Self(load_launch_module(&path)? as usize))
+        Self::at(&launch_module_path_for(studio_executable)?)
+    }
+
+    pub(crate) fn at(path: &Path) -> Result<Self> {
+        Ok(Self(load_launch_module(path)? as usize))
     }
 
     fn handle(&self) -> HMODULE {
@@ -577,10 +581,20 @@ fn call_on_ui_thread(
     pid: u32,
     hook: &std::ffi::CStr,
     parameter: usize,
-    (flags, wait_ms): (u32, u32),
+    limit: (u32, u32),
 ) -> Result<()> {
+    answers_on_ui_thread(pid, hook, parameter, limit).map(drop)
+}
+
+/// Whether the window took it within the limit: a busy one does not.
+fn answers_on_ui_thread(
+    pid: u32,
+    hook: &std::ffi::CStr,
+    parameter: usize,
+    (flags, wait_ms): (u32, u32),
+) -> Result<bool> {
     let Some((window, thread_id)) = find_process_window(pid) else {
-        return Ok(());
+        return Ok(false);
     };
     let guard = LaunchModule::load(None)?;
     let hook_proc = guard.hook(hook)?;
@@ -593,10 +607,9 @@ fn call_on_ui_thread(
         UnhookWindowsHookEx(hook);
     });
     let mut ignored = 0usize;
-    unsafe {
-        SendMessageTimeoutW(window, WM_NULL, parameter, 0, flags, wait_ms, &mut ignored);
-    }
-    Ok(())
+    let answered =
+        unsafe { SendMessageTimeoutW(window, WM_NULL, parameter, 0, flags, wait_ms, &mut ignored) };
+    Ok(answered != 0)
 }
 
 /// Watches for newly spawned child `RobloxStudioBeta.exe` processes under an
@@ -684,6 +697,26 @@ pub(crate) fn without_panels(pid: u32) -> impl Sized + use<> {
     holds
 }
 
+/// While the result lives, the game of a test in Studio `pid` gets the user's
+/// mouse only once they click into it. Each test that starts begins anew.
+pub(crate) fn hold_mouse(pid: u32, starts: bool) -> Result<Held> {
+    let name = event_name(&format!("test-{pid}"));
+    let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+    if event.is_null() {
+        return Err(std::io::Error::last_os_error()).context("Could not mark the test");
+    }
+    if starts {
+        unsafe { ResetEvent(event) };
+    }
+    let event = event as usize;
+    let _by = Box::new(crate::system::files::OnDrop::new(move || unsafe {
+        CloseHandle(event as HANDLE);
+    }));
+    let step = if starts { 1 } else { 2 };
+    let told = answers_on_ui_thread(pid, c"ReniumKeepMouse", step, ANSWER)?;
+    Ok(Held { told, _by })
+}
+
 /// Tells Studios whether an agent uses Studio's own tools. Its Assistant
 /// answers them, so a test loads that one then.
 fn note_tools() {
@@ -761,6 +794,8 @@ fn first_thread_of(pid: u32) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    use windows_sys::Win32::System::Threading::{EVENT_MODIFY_STATE, SetEvent};
+
     use super::apart::Asked;
     use super::*;
 
@@ -1027,6 +1062,36 @@ mod tests {
                 symbol
             );
         }
+    }
+
+    #[test]
+    fn studio_hears_of_a_test_until_it_ends_and_of_each_new_one() {
+        // No process has this number: Windows counts them in fours.
+        let pid = std::process::id() + 1;
+        let name = format!("test-{pid}");
+        let clicks = |click: bool| unsafe {
+            let access = SYNCHRONIZE | EVENT_MODIFY_STATE;
+            let event = OpenEventW(access, 0, event_name(&name).as_ptr());
+            assert!(!event.is_null());
+            if click {
+                SetEvent(event);
+            }
+            let clicked = WaitForSingleObject(event, 0) == WAIT_OBJECT_0;
+            CloseHandle(event);
+            clicked
+        };
+        assert!(!is_told(&name));
+        let start = hold_mouse(pid, true).unwrap();
+        assert!(!start.told && !clicks(false) && clicks(true));
+        let connection = hold_mouse(pid, false).unwrap();
+        drop(start);
+        assert!(clicks(false), "the connection forgets the click");
+        let next = hold_mouse(pid, true).unwrap();
+        assert!(!clicks(false), "the next test remembers the click");
+        drop(connection);
+        assert!(is_told(&name));
+        drop(next);
+        assert!(!is_told(&name));
     }
 
     #[test]

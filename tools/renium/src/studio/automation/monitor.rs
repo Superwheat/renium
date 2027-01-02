@@ -353,7 +353,16 @@ fn frames(text: &str) -> Result<(u32, u32), String> {
     }
 }
 
+/// Whether `args` go together, before anything is measured.
+pub(crate) fn check(args: MonitorArgs) -> Result<()> {
+    act(args, true)
+}
+
 pub(crate) fn command(args: MonitorArgs) -> Result<()> {
+    act(args, false)
+}
+
+fn act(args: MonitorArgs, only_checks: bool) -> Result<()> {
     use super::microprofiler::{Each, Moment, Worst};
     let during = args.during.as_deref().map(Moment::read).transpose()?;
     let each = args.each.as_deref().map(Each::read).transpose()?;
@@ -379,6 +388,9 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
                 "{} reads saved captures offline; live capture options do not apply",
                 args.action
             );
+        }
+        if only_checks {
+            return Ok(());
         }
         let result = if args.action == "compare" {
             super::microprofiler::compare(&args.files, args.budget)?
@@ -406,6 +418,9 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
             !args.files.is_empty(),
             "means takes names of scopes, as in `rbx perf means updatePerform Id_Screen`"
         );
+        if only_checks {
+            return Ok(());
+        }
         let names = args.files.iter().map(|name| name.to_string_lossy());
         let names = Vec::from_iter(names.map(|name| name.into_owned()));
         return print_tables(&super::microprofiler::meanings(&names, question.top));
@@ -492,13 +507,24 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
         return print_tables(&compare_over(&args, event, &variants, question.top)?);
     }
     if looks {
+        fits_look(&args)?;
+    }
+    let again = match args.repeat.as_slice() {
+        [runs, code] => Some((repeat::runs(&args, runs, code)?, code)),
+        _ => None,
+    };
+    if only_checks && (looks || again.is_some()) {
+        return Ok(());
+    }
+    if looks {
         return print_tables(&look(&args, question.top)?);
     }
-    if let [runs, code] = args.repeat.as_slice() {
+    if let Some((runs, code)) = again {
         return print_tables(&repeat::command(&args, runs, code)?);
     }
     let out = match args.out.clone() {
         Some(path) => Some(std::path::absolute(path)?),
+        _ if only_checks => None,
         None if heap => Some(captures::new_file("heap", "json")?),
         None if stops => Some(captures::new_file("perf", "gprx")?),
         None => None,
@@ -524,6 +550,9 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
         ..Default::default()
     };
     parameters.validate()?;
+    if only_checks {
+        return Ok(());
+    }
     let mut result = ask(&args.bridge, &parameters)?;
     let began = Instant::now();
     if let Some(code) = &args.since {
@@ -864,24 +893,26 @@ const TRAFFIC: &str = include_str!("monitor/traffic.luau");
 const SCRIPTS: &str = include_str!("monitor/scripts.luau");
 
 /// What of the game costs drawing, physics or traffic, by name.
+fn fits_look(args: &MonitorArgs) -> Result<()> {
+    let client = args.player.is_some();
+    ensure!(
+        client || args.server,
+        "{} looks at a running Play: `rbx perf {} -p 1`",
+        args.action,
+        args.action
+    );
+    ensure!(
+        client || args.action != "changing",
+        "changing looks at what a player sees: `rbx perf changing -p 1`"
+    );
+    Ok(())
+}
+
 fn look(args: &MonitorArgs, top: usize) -> Result<Value> {
     let client = args.player.is_some();
-    if !client && !args.server {
-        bail!(
-            "{} looks at a running Play: `rbx perf {} -p 1`",
-            args.action,
-            args.action
-        );
-    }
     let code = |code: &str| format!("local TOP = {top} {code}");
     match args.action.as_str() {
-        "changing" => {
-            ensure!(
-                client,
-                "changing looks at what a player sees: `rbx perf changing -p 1`"
-            );
-            scene::command(args)
-        }
+        "changing" => scene::command(args),
         "scene" => {
             let mut result = json!({});
             if client {
@@ -1332,6 +1363,11 @@ mod tests {
             };
             crate::app::output::capture_json_output(|| command(args))
         };
+        let checked = |words: &[&str]| {
+            let args = ["perf"].iter().chain(words).map(|word| word.to_string());
+            let step = crate::cli::queue::read(&args.collect::<Vec<_>>()).unwrap();
+            crate::cli::queue::check(step)
+        };
         for (words, problem) in [
             (
                 &[
@@ -1357,10 +1393,31 @@ mod tests {
             ),
             (&["--frame", "3"], "`rbx perf analyze FILE.gprx`"),
             (&["analyze", "a.gprx", "-p", "1"], "offline"),
+            (&["start", "--top", "5"], "--top with every list"),
+            (&["changing", "--server"], "what a player sees"),
+            (&["heap"], "pass --server or --player"),
         ] {
             let told = ran(words).unwrap_err().to_string();
             assert!(told.contains(problem), "{told}");
+            let told = checked(words).unwrap_err().to_string();
+            assert!(told.contains(problem), "ck {words:?}: {told}");
         }
+        crate::daemon::TEST_DAEMON.set(Some(|_, params| panic!("ck asked for {params}")));
+        for words in [
+            &["start", "-p", "1"][..],
+            &["-p", "1", "--seconds", "4", "--top", "5"],
+            &["-p", "1", "--repeat", "50", "x()"],
+            &["changing", "-p", "1"],
+            &["heap", "--server"],
+            &["analyze", "a.gprx", "b.gprx"],
+            &["means", "updatePerform"],
+        ] {
+            assert!(checked(words).is_ok(), "{words:?}");
+        }
+        crate::daemon::TEST_DAEMON.set(Some(|_, params| match params["action"].as_str() {
+            Some("heap") => json!({"path":params["outputPath"], "asked":params}),
+            _ => json!({"captureId":"one", "asked":params}),
+        }));
         let run = |words: &[&str]| ran(words).unwrap();
         assert_eq!(run(&["assets"])["asked"]["top"], 10);
         let measured = run(&["-p", "1", "--seconds", "0.1"]);

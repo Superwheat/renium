@@ -1,6 +1,29 @@
 use super::*;
 
 #[test]
+fn a_service_field_the_push_never_sends_is_not_demanded_from_studio() {
+    let root = |class: &str| {
+        SettingsBytecodeInstance::new("root".into(), class.into(), class.into(), None)
+    };
+    let one = |name: &str, value: Value| Map::from_iter([(name.to_string(), value)]);
+    let none = Map::new();
+    for (service, name, value) in [
+        ("Lighting", "Outlines", json!(false)),
+        ("StarterGui", "ResetPlayerGuiOnSpawn", json!(false)),
+        ("Workspace", "Wind", json!(3.0)),
+    ] {
+        let (root, files) = (root(service), one(name, value));
+        assert!(expected_map_mismatch(&files, &none, true, &root).is_none());
+        assert!(changed_map_mismatch(&none, &files, &none, true, &root).is_none());
+    }
+    let lighting = root("Lighting");
+    let [off, on] = [false, true].map(|value| one("Outlines", json!(value)));
+    assert!(changed_map_mismatch(&none, &off, &on, true, &lighting).is_some());
+    let brightness = one("Brightness", json!(3.0));
+    assert!(changed_map_mismatch(&none, &brightness, &none, true, &lighting).is_some());
+}
+
+#[test]
 fn a_scope_set_holds_its_scopes_and_what_is_below_them() {
     let mut rng = crate::tests::support::SimRng(7);
     let mut path = || -> PathBuf {
@@ -847,7 +870,7 @@ fn full_push_reuses_populated_instances_and_plans_only_the_delta() {
         reset_properties: Vec::new(),
         attributes: Map::from_iter([("Keep".into(), json!(false))]),
         deleted_attributes: vec!["Removed".into()],
-        attributes_complete: false,
+        ..Default::default()
     });
     amend_reconciled_changes(&mut changes, plan).unwrap();
     assert_eq!(changes.instance_changes[0].mode, "deleteInstances");
@@ -1151,6 +1174,7 @@ fn retention_checks_distinguish_editor_state_and_authored_attributes() {
         ("GuiObject", "AbsoluteSize"),
         ("Sound", "TimeLength"),
         ("ScrollingFrame", "CanvasPosition"),
+        ("Part", "CollisionGroupId"),
     ] {
         let instance = SettingsBytecodeInstance::new("id".into(), class.into(), class.into(), None);
         let values = |value| Map::from_iter([(name.to_string(), json!(value))]);
@@ -4112,12 +4136,20 @@ fn the_worker_refuses_a_vanished_store_and_names_an_undecodable_one() {
 /// One service with these `(identity, name, class)` instances under its
 /// root, and these script files.
 fn scripts_snapshot(instances: &[(&str, &str, &str)], files: &[(&str, &str)]) -> ProjectSnapshot {
+    service_snapshot("ReplicatedStorage", instances, files)
+}
+
+fn service_snapshot(
+    service: &str,
+    instances: &[(&str, &str, &str)],
+    files: &[(&str, &str)],
+) -> ProjectSnapshot {
     let mut document = SettingsBytecode {
         version: SETTINGS_BINARY_VERSION,
         instances: vec![SettingsBytecodeInstance::new(
             "root".into(),
-            "ReplicatedStorage".into(),
-            "ReplicatedStorage".into(),
+            service.into(),
+            service.into(),
             None,
         )],
     };
@@ -4130,13 +4162,14 @@ fn scripts_snapshot(instances: &[(&str, &str, &str)], files: &[(&str, &str)]) ->
         ));
     }
     let mut snapshot = ProjectSnapshot::default();
+    let folder = Path::new("src").join(service);
     snapshot.entries.insert(
-        PathBuf::from("src/ReplicatedStorage/__roblox_sync_settings.renium"),
+        folder.join("__roblox_sync_settings.renium"),
         SnapshotEntry::file(encode_settings_bytecode(&document).unwrap()),
     );
     for (name, source) in files {
         snapshot.entries.insert(
-            PathBuf::from("src/ReplicatedStorage").join(name),
+            folder.join(name),
             SnapshotEntry::file(source.as_bytes().to_vec()),
         );
     }
@@ -4151,6 +4184,35 @@ fn script_text(snapshot: &ProjectSnapshot, name: &str) -> Option<String> {
         Some(SnapshotEntry::File(bytes)) => Some(String::from_utf8_lossy(bytes).into_owned()),
         _ => None,
     }
+}
+
+/// The stores of older projects count their ids each for itself, and the last
+/// sync may lack one of them.
+#[test]
+fn a_folder_is_no_script_of_another_store_with_its_id() -> Result<()> {
+    let main = ("1", "Main", "Script");
+    let text = ("Main.server.luau", "print()");
+    let shared = ("1", "Shared", "Folder");
+    let synced = service_snapshot("ServerScriptService", &[main], &[text]);
+    let scripts = [main, ("new", "Live", "Script")];
+    let texts = [text, ("Live.server.luau", "")];
+    let mut files = service_snapshot("ServerScriptService", &scripts, &texts);
+    (files.entries).extend(scripts_snapshot(&[shared], &[]).entries);
+    let shop = [shared, ("2", "Shop", "ModuleScript")];
+    let mut studio = synced.clone();
+    (studio.entries).extend(scripts_snapshot(&shop, &[("Shop.luau", "return 1")]).entries);
+    let (merged, conflicts) =
+        merge_snapshots(Some(&synced), &files, &studio, ConflictPreference::None)?;
+    assert!(conflicts.is_empty(), "{conflicts:?}");
+    let store = Path::new("src/ReplicatedStorage/__roblox_sync_settings.renium");
+    let held = settings_document(merged.entries.get(store))?;
+    let held = held
+        .instances
+        .iter()
+        .map(|row| (&*row.name, &*row.class_name));
+    let wanted = [("Shared", "Folder"), ("Shop", "ModuleScript")];
+    assert_eq!(held.skip(1).collect::<Vec<_>>(), wanted);
+    Ok(())
 }
 
 /// The store of a Rojo project that maps folders keeps the row of a script
@@ -7387,4 +7449,81 @@ fn a_store_may_have_scripts_at_the_files_of_its_scripts_alone() -> Result<()> {
         assert!(!may_have(&folder.join(other))?, "{other}");
     }
     Ok(())
+}
+
+#[test]
+fn work_that_studio_changed_under_goes_once_more_and_no_other() {
+    let changed = "Studio changed Workspace during native export; retry the sync";
+    for (answers, tells, runs) in [
+        (vec![Some(changed), None], None, 2),
+        (vec![Some(changed), Some(changed), None], Some(changed), 2),
+        (
+            vec![Some("Studio is not open"), None],
+            Some("Studio is not open"),
+            1,
+        ),
+        (vec![None, None], None, 1),
+    ] {
+        let mut answers = answers.into_iter();
+        let count = answers.len();
+        let told = retry_where_studio_changed(|| match answers.next().unwrap() {
+            Some(error) => Err(anyhow::anyhow!(error).context("Failed to read the place")),
+            None => Ok(()),
+        });
+        let told = told.err().map(|error| error.root_cause().to_string());
+        assert_eq!((told.as_deref(), count - answers.len()), (tells, runs));
+    }
+}
+
+#[test]
+fn what_studio_computes_anew_by_itself_is_no_value_it_lost() {
+    use super::verify::verification_values_equal;
+    let frame = |x: f64, turned: f64| json!({"_type": "CFrame", "components": [x, 2.0, 3.0, 1.0, turned, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]});
+    let speed = |x: f64| json!({"_type": "Vector3", "x": x, "y": 0.0, "z": 0.0});
+    let pack = |id: &str| json!(id);
+    for (class, name, sent, held, is_kept) in [
+        (
+            "Part",
+            "CFrame",
+            frame(1.0, 0.0),
+            frame(1.0005, 0.00005),
+            true,
+        ),
+        ("Part", "CFrame", frame(1.0, 0.0), frame(1.01, 0.0), false),
+        ("Part", "CFrame", frame(1.0, 0.0), frame(1.0, 0.001), false),
+        (
+            "Part",
+            "AssemblyLinearVelocity",
+            speed(1.0),
+            speed(9.0),
+            true,
+        ),
+        (
+            "Attachment",
+            "AssemblyLinearVelocity",
+            speed(1.0),
+            speed(9.0),
+            false,
+        ),
+        ("Part", "Size", speed(1.0), speed(9.0), false),
+        ("PackageLink", "ModifiedState", json!(0), json!(2), true),
+        ("PackageLink", "Name", json!("a"), json!("b"), false),
+        (
+            "SurfaceAppearance",
+            "TexturePack",
+            pack("rbxassetid://1"),
+            pack("rbxassetid://2"),
+            true,
+        ),
+        (
+            "SurfaceAppearance",
+            "TexturePack",
+            pack("rbxassetid://1"),
+            pack(""),
+            false,
+        ),
+    ] {
+        let equal = verification_values_equal(true, class, name, Some(&sent), Some(&held));
+        assert_eq!(equal, is_kept, "{class}.{name}: {sent} and {held}");
+    }
 }

@@ -446,6 +446,8 @@ function BridgePerformance.create(context)
 		local current = capture
 		assert(current, "Nothing was measured in this runtime; `rbx perf --seconds 5` with --player 1, --server or neither (Edit) measures")
 		assert(params.captureId == nil or params.captureId == current.id, `This runtime holds capture {current.id}, not {params.captureId}; leave --capture out to use it`)
+		-- Whoever stops after a start that failed would take the last answer for its own.
+		assert(params.captureId or not current.told, `Nothing is recorded here: no recording has started since the last stop answered. rbx perf start begins one, and --capture {current.id} has stop answer with the last one again`)
 		finish(current)
 		local result = {}
 		if current.bytes then
@@ -471,7 +473,6 @@ function BridgePerformance.create(context)
 			pingMs = if context.edit then nil else context.pings(),
 			recorder = if context.edit then nil else current.recorder,
 			firstFrame = current.firstFrame, startedAt = current.startedAt, scripts = current.scripts, scriptsMissing = current.scriptsMissing, traceMissing = current.traceMissing,
-			again = if current.told then "an earlier stop answered with this recording already, and none has started here since" else nil,
 		}
 		current.told = true
 		return result

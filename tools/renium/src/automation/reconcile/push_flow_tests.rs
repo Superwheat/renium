@@ -3,10 +3,12 @@
 use super::*;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::thread;
 use tungstenite::{Message, WebSocket, protocol::Role};
 
 use crate::snapshot::export::{PublicationStep, hook_publication_steps};
+use crate::tests::support::Cases;
 
 mod day_sim;
 
@@ -1273,6 +1275,7 @@ fn a_push_of_an_instance_sends_what_studio_has_otherwise() -> Result<()> {
             attributes: Map::from_iter([("Kept".into(), json!(1))]),
             deleted_attributes: Vec::new(),
             attributes_complete: true,
+            ..Default::default()
         });
         common_state::leave_held_values(&mut changes, &synced.path, &mut found, whole)?;
         let row = &changes.property_changes[0];
@@ -1486,6 +1489,7 @@ fn an_edited_value_goes_without_the_one_studio_changes_along() -> Result<()> {
             attributes: Map::new(),
             deleted_attributes: Vec::new(),
             attributes_complete: true,
+            ..Default::default()
         });
         common_state::leave_held_values(&mut changes, &synced.path, &mut found, true)?;
         let row = &changes.property_changes[0];
@@ -1727,6 +1731,480 @@ fn a_value_studio_did_not_take_is_sent_and_named_by_every_push_until_it_does() -
 }
 
 #[test]
+fn files_remove_and_rename_an_instance_with_a_value_studio_did_not_take() -> Result<()> {
+    for renames in [false, true] {
+        let mut fixture = Fixture::new()?;
+        fixture.context.experience.clone_from(&fixture.context.root);
+        let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+        let root = Path::new(&context.root);
+        let store = PathBuf::from("instances/ReplicatedStorage.renium");
+        let without = fs::read(root.join(&store))?;
+        let holding = |name: &str, transparency: f64| {
+            let mut document = decode_settings_bytecode(&without)?;
+            let mut part =
+                SettingsBytecodeInstance::new("part".into(), name.into(), "Part".into(), Some(0));
+            (part.properties).insert("Transparency".into(), json!(transparency));
+            document.instances.push(part);
+            encode_settings_bytecode(&document)
+        };
+        let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
+        fs::write(root.join(&store), holding("Part", 0.0)?)?;
+        remember_pushed(context, bridge, &scopes, &capture_snapshot(root, &scopes)?)?;
+        let held = capture_snapshot(root, &scopes)?;
+        let push = |files: &[u8], before: Vec<u8>, after: Vec<u8>| {
+            fs::write(root.join(&store), files)?;
+            let studio = |bytes: Vec<u8>| {
+                let mut studio = held.clone();
+                (studio.entries).insert(store.clone(), SnapshotEntry::file(bytes));
+                studio
+            };
+            replace_capture(studio(before));
+            let after = studio(after);
+            CAPTURES.with(|slot| slot.borrow_mut().push_back(Box::new(move |_| Ok(after))));
+            MUTATION.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(|_, _| {
+                    Ok(StagedPushResult {
+                        read: HashSet::new(),
+                        generated: ProjectSnapshot::default(),
+                        summary: summary(false),
+                    })
+                }))
+            });
+            let mut args = fixture.push_args();
+            args.replace_studio = false;
+            let services = std::slice::from_ref(&fixture.service);
+            let answer = push_project_replacement(context, bridge, services, args)?;
+            CAPTURES.with(|slot| slot.borrow_mut().clear());
+            let sent = MUTATION.with(|slot| slot.borrow_mut().take().is_none());
+            anyhow::Ok((sent, answer))
+        };
+        let (sent, answer) = push(
+            &holding("Part", 0.5)?,
+            holding("Part", 0.0)?,
+            holding("Part", 0.0)?,
+        )?;
+        let named = json!(["ReplicatedStorage.Part.Transparency (Studio holds 0.0)"]);
+        assert_eq!((sent, &answer["unsupportedProperties"]), (true, &named));
+        let (files, after) = match renames {
+            true => (holding("Other", 0.5)?, holding("Other", 0.0)?),
+            false => (without.clone(), without.clone()),
+        };
+        // A pull and Live Sync take nothing of that for a change of Studio's.
+        let mut known = KnownUnkept::read(synced_files(context, bridge)?.unkept_path())?;
+        let there = || holding("Part", 0.0);
+        let stood = known.stand_in(&store, || Ok(files.clone()), there)?;
+        let stood = decode_settings_bytecode(&stood.context("Studio's value stands")?)?;
+        assert_eq!(stood.instances[2].properties["Transparency"], json!(0.5));
+        let (sent, answer) = push(&files, holding("Part", 0.0)?, after)?;
+        assert!(sent, "renames {renames}: {answer:?}");
+        let note = unkept_note(
+            root,
+            &PairIdentity::from_context(context, bridge)?.pair_key(),
+        )?;
+        let named = |name: &str| note.as_ref().is_some_and(|note| note.contains(name));
+        assert!(!named("Storage.Part"), "renames {renames}: {note:?}");
+        assert_eq!(named("Storage.Other"), renames, "{note:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn live_sync_follows_an_instance_with_a_value_studio_did_not_take() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.context.experience.clone_from(&fixture.context.root);
+    let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+    let root = Path::new(&context.root);
+    let store = PathBuf::from("instances/ReplicatedStorage.renium");
+    let without = fs::read(root.join(&store))?;
+    let holding = |name: &str, transparency: f64| {
+        let mut document = decode_settings_bytecode(&without)?;
+        let mut part =
+            SettingsBytecodeInstance::new("part".into(), name.into(), "Part".into(), Some(0));
+        (part.properties).insert("Transparency".into(), json!(transparency));
+        document.instances.push(part);
+        encode_settings_bytecode(&document)
+    };
+    let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
+    let synced = capture_snapshot(root, &scopes)?;
+    remember_pushed(context, bridge, &scopes, &synced)?;
+    let coordinator = Coordinator::default();
+    let setup = coordinator.prepare(context, bridge, writing_pair())?;
+    let mut record = load_record(context, &setup.key)?.unwrap();
+    record.baseline = Some(StoredSnapshot::write(root, &setup.key, &synced)?);
+    write_record(context, &setup.key, &record)?;
+    let push = |files: &[u8], made: u32| {
+        fs::write(root.join(&store), files)?;
+        MUTATION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |_, _| {
+                let mut summary = summary(false);
+                summary.insert("instanceCreated".into(), json!(made));
+                Ok(StagedPushResult {
+                    read: HashSet::new(),
+                    generated: ProjectSnapshot::default(),
+                    summary,
+                })
+            }))
+        });
+        let paths = std::slice::from_ref(&store);
+        let pushed =
+            coordinator.push_editor_changes(context, &setup.key, bridge, paths, (None, None))?;
+        assert!(MUTATION.with(|slot| slot.borrow_mut().take().is_none()));
+        anyhow::Ok(pushed.summary)
+    };
+    let mut studio = synced.clone();
+    (studio.entries).insert(store.clone(), SnapshotEntry::file(holding("Part", 0.0)?));
+    replace_capture(studio);
+    let told = push(&holding("Part", 0.5)?, 1)?;
+    let named = json!(["ReplicatedStorage.Part.Transparency (Studio holds 0.0)"]);
+    assert_eq!(told["unsupportedProperties"], named);
+    push(&holding("Other", 0.5)?, 0)?;
+    let note = unkept_note(root, &setup.key)?.context("the value is still known")?;
+    assert!(
+        note.contains("ReplicatedStorage.Other.Transparency"),
+        "{note}"
+    );
+    assert!(!note.contains("Storage.Part"), "{note}");
+    push(&without, 0)?;
+    assert_eq!(unkept_note(root, &setup.key)?, None);
+    Ok(())
+}
+
+#[test]
+fn what_filters_keep_out_of_a_push_stays_the_files_work() -> Result<()> {
+    for replaces in [false, true] {
+        let mut fixture = Fixture::new()?;
+        fixture.context.experience.clone_from(&fixture.context.root);
+        let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+        let root = Path::new(&context.root);
+        let filter = |action: &str, key: &str, value: &str| json!({"action": action, "direction": "files-to-studio", key: value});
+        let project = json!({"schemaVersion": 1, "filters": [
+            filter("ignore", "name", "Guarded"), filter("ignore", "class", "ModuleScript"),
+            filter("include", "name", "Shared"),
+        ]});
+        fs::write(root.join("renium.project.jsonc"), project.to_string())?;
+        let store = PathBuf::from("instances/ReplicatedStorage.renium");
+        let empty = decode_settings_bytecode(&fs::read(root.join(&store))?)?;
+        // (id, name, class, what holds it, Reflectance)
+        let holding = |rows: &[(&str, &str, &str, usize, f64)]| {
+            let mut document = empty.clone();
+            for (id, name, class, parent, value) in rows {
+                let [id, name, class] = [id, name, class].map(|text| (*text).to_string());
+                let mut row = SettingsBytecodeInstance::new(id, name, class.clone(), Some(*parent));
+                if class == "Part" {
+                    row.properties.insert("Reflectance".into(), json!(value));
+                }
+                document.instances.push(row);
+            }
+            encode_settings_bytecode(&document)
+        };
+        let script = |name: &str| PathBuf::from(format!("src/ReplicatedStorage/{name}.luau"));
+        let write = |name: &str, text: &str| fs::write(root.join(script(name)), text);
+        let modules = [
+            ("code", "Code", "ModuleScript", 0, 0.0),
+            ("shared", "Shared", "ModuleScript", 0, 0.0),
+        ];
+        let parts = [
+            ("guarded", "Guarded", "Part", 0, 0.0),
+            ("open", "Open", "Part", 0, 0.0),
+            ("other", "Other", "Part", 0, 0.0),
+        ];
+        fs::write(
+            root.join(&store),
+            holding(&[&modules[..], &parts].concat())?,
+        )?;
+        write("Code", "return 1\n")?;
+        write("Shared", "return 1\n")?;
+        let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
+        let mut studio = capture_snapshot(root, &scopes)?;
+        remember_pushed(context, bridge, &scopes, &studio)?;
+        let edited = [
+            ("open", "Open", "Part", 0, 0.25),
+            ("new", "Guarded", "Folder", 1, 0.0),
+            ("below", "Below", "Part", 5, 0.25),
+        ];
+        let files = holding(&[&modules[..], &edited].concat())?;
+        fs::write(root.join(&store), &files)?;
+        write("Code", "return 2\n")?;
+        write("Shared", "return 2\n")?;
+        write("New", "return 2\n")?;
+        let held = Rc::new(RefCell::new(None));
+        for is_first in [true, false] {
+            replace_capture(studio.clone());
+            let told = Rc::clone(&held);
+            CAPTURES.with(|slot| {
+                let read = move |_: &BoundContext| Ok(told.borrow().clone().unwrap());
+                slot.borrow_mut().push_back(Box::new(read));
+            });
+            let sent = Rc::clone(&held);
+            MUTATION.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |_, input| {
+                    *sent.borrow_mut() = input.merged.map(|merged| merged.clone());
+                    Ok(StagedPushResult {
+                        read: HashSet::new(),
+                        generated: ProjectSnapshot::default(),
+                        summary: summary(false),
+                    })
+                }))
+            });
+            let mut args = fixture.push_args();
+            args.replace_studio = replaces;
+            let services = std::slice::from_ref(&fixture.service);
+            let answer = push_project_replacement(context, bridge, services, args)?;
+            let went = MUTATION.with(|slot| slot.borrow_mut().take().is_none());
+            assert_eq!(went, is_first, "replaces {replaces}: {answer:?}");
+            assert_eq!(answer["ok"], true, "replaces {replaces}: {answer:?}");
+            assert_eq!(answer.get("unsupportedProperties"), None, "{answer:?}");
+            assert_eq!(fs::read(root.join(&store))?, files);
+            studio = held.borrow().clone().context("the push says what goes")?;
+            let text = |name: &str| match studio.entries.get(script(name)) {
+                Some(SnapshotEntry::File(text)) => Some(text.to_vec()),
+                _ => None,
+            };
+            assert_eq!(text("Code").unwrap(), b"return 1\n");
+            assert_eq!(text("Shared").unwrap(), b"return 2\n");
+            assert_eq!(text("New"), None);
+            let there = settings_document(studio.entries.get(&store))?;
+            let mut there = (there.instances.iter().skip(2))
+                .map(|row| {
+                    (
+                        &*row.settings_id,
+                        row.properties.get("Reflectance").cloned(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            there.sort_by_key(|(id, _)| *id);
+            let [none, some] = [0.0, 0.25].map(|value| Some(json!(value)));
+            let wanted = [
+                ("code", None),
+                ("guarded", none),
+                ("open", some),
+                ("shared", None),
+            ];
+            assert_eq!(there, wanted, "replaces {replaces}");
+            let synced = synced_files(context, bridge)?;
+            let last = decode_settings_bytecode(&synced.kept(&store).unwrap())?;
+            assert!(
+                last.instances
+                    .iter()
+                    .any(|row| row.settings_id == "guarded")
+            );
+            assert!(last.instances.iter().all(|row| row.settings_id != "new"));
+            assert!(super::file_edits::held_at_last_sync(
+                &synced,
+                &script("New"),
+                None
+            ));
+            let code = Some(&SnapshotEntry::file(b"return 1\n"));
+            assert!(super::file_edits::held_at_last_sync(
+                &synced,
+                &script("Code"),
+                code
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn live_sync_leaves_to_the_files_what_filters_keep_from_studio() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.context.experience.clone_from(&fixture.context.root);
+    let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+    let root = Path::new(&context.root);
+    let filter = |action: &str, key: &str, value: &str| json!({"action": action, "direction": "files-to-studio", key: value});
+    let project = json!({"schemaVersion": 1, "filters": [
+        filter("ignore", "name", "Guarded"), filter("ignore", "class", "ModuleScript"),
+        filter("include", "name", "Shared"),
+    ]});
+    fs::write(root.join("renium.project.jsonc"), project.to_string())?;
+    let store = PathBuf::from("instances/ReplicatedStorage.renium");
+    let empty = decode_settings_bytecode(&fs::read(root.join(&store))?)?;
+    // (id, name, class, what holds it, Reflectance)
+    let holding = |rows: &[(&str, &str, &str, usize, f64)]| {
+        let mut document = empty.clone();
+        for (id, name, class, parent, value) in rows {
+            let [id, name, class] = [id, name, class].map(|text| (*text).to_string());
+            let mut row = SettingsBytecodeInstance::new(id, name, class.clone(), Some(*parent));
+            if class == "Part" {
+                row.properties.insert("Reflectance".into(), json!(value));
+            }
+            document.instances.push(row);
+        }
+        encode_settings_bytecode(&document)
+    };
+    let script = |name: &str| PathBuf::from(format!("src/ReplicatedStorage/{name}.luau"));
+    let write = |name: &str, text: &str| {
+        crate::system::files::atomic_write_file(&root.join(script(name)), text.as_bytes())
+    };
+    let modules = |folder| {
+        [
+            ("code", "Code", "ModuleScript", 0, 0.0),
+            ("shared", "Shared", "ModuleScript", 0, 0.0),
+            ("box", folder, "Folder", 0, 0.0),
+            ("inner", "Inner", "ModuleScript", 4, 0.0),
+        ]
+    };
+    let guarded = ("guarded", "Guarded", "Part", 0, 0.0);
+    let open = |value| ("open", "Open", "Part", 0, value);
+    let made = |value| ("made", "Made", "Part", 0, value);
+    let stored = |parts: &[(&str, &str, &str, usize, f64)]| {
+        holding(&[&modules("Crate")[..], parts].concat())
+    };
+    fs::write(
+        root.join(&store),
+        holding(&[&modules("Box")[..], &[guarded, open(0.0)]].concat())?,
+    )?;
+    for name in ["Code", "Shared", "Box/Inner"] {
+        write(name, "return 1\n")?;
+    }
+    let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
+    let synced = capture_snapshot(root, &scopes)?;
+    remember_pushed(context, bridge, &scopes, &synced)?;
+    let coordinator = Coordinator::default();
+    let mut setup = coordinator.prepare(context, bridge, writing_pair())?;
+    let key = setup.key.clone();
+    let mut record = load_record(context, &key)?.unwrap();
+    record.baseline = Some(StoredSnapshot::write(root, &key, &synced)?);
+    write_record(context, &key, &record)?;
+    let last = || -> Result<ProjectSnapshot> {
+        let record = load_record(context, &key)?.unwrap();
+        record.baseline.unwrap().load(root, &key)
+    };
+    let values = |entry: Option<&SnapshotEntry>| -> Result<Vec<(String, f64)>> {
+        let document = settings_document(entry)?;
+        let parts = (document.instances.iter()).filter_map(|row| {
+            let value = row.properties.get("Reflectance")?.as_f64()?;
+            Some((row.name.clone(), value))
+        });
+        let mut parts = parts.collect::<Vec<_>>();
+        parts.sort_by(|left, right| left.0.cmp(&right.0));
+        Ok(parts)
+    };
+    let holds = |when: &str, files: &[(&str, f64)], synced: &[(&str, f64)]| -> Result<()> {
+        let named = |parts: &[(&str, f64)]| {
+            let parts = parts
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), *value));
+            parts.collect::<Vec<_>>()
+        };
+        let here = capture_snapshot(root, &scopes)?;
+        assert_eq!(values(here.entries.get(&store))?, named(files), "{when}");
+        let last = last()?;
+        assert_eq!(values(last.entries.get(&store))?, named(synced), "{when}");
+        for (name, text, known) in [
+            ("Code", Some(2), Some(1)),
+            ("Shared", Some(2), Some(2)),
+            ("New", Some(2), None),
+            ("Crate/Inner", Some(2), Some(1)),
+            ("Box/Inner", None, None),
+        ] {
+            let held = |number: Option<i32>| {
+                number.map(|number| SnapshotEntry::file(format!("return {number}\n")))
+            };
+            let sides = [&here, &last].map(|side| side.entries.get(script(name)).cloned());
+            assert!(sides == [held(text), held(known)], "{when}: {name}");
+        }
+        Ok(())
+    };
+
+    fs::write(root.join(&store), stored(&[open(0.25)])?)?;
+    fs::remove_dir_all(root.join("src/ReplicatedStorage/Box"))?;
+    for name in ["Code", "Shared", "New", "Crate/Inner"] {
+        write(name, "return 2\n")?;
+    }
+    let after = stored(&[guarded, open(0.25), made(0.0)])?;
+    MUTATION.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |_, input| {
+            assert!(input.plan.instance_deletes.is_empty());
+            let changes = input.collected()?;
+            let sent = (changes.source_changes.iter())
+                .map(|change| (change.settings_id.as_deref(), change.source.as_deref()))
+                .collect::<Vec<_>>();
+            let places = (changes.source_changes.iter())
+                .map(|change| (change.path_segments.join("."), change.settings_id.clone()))
+                .collect::<Vec<_>>();
+            let moved = (Some("inner"), Some("return 1\n"));
+            let edited = (Some("shared"), Some("return 2\n"));
+            assert_eq!(sent, [moved, edited], "{places:?}");
+            let store = PathBuf::from("instances/ReplicatedStorage.renium");
+            assert!(input.kept_stores.contains(&store));
+            Ok(StagedPushResult {
+                read: HashSet::new(),
+                generated: ProjectSnapshot {
+                    entries: [(store, SnapshotEntry::file(after))].into_iter().collect(),
+                },
+                summary: summary(false),
+            })
+        }));
+    });
+    let is_sent = || MUTATION.with(|slot| slot.borrow().is_none());
+    // The store is not named: a script says nothing of what it is.
+    let scripts = ["Code", "Shared", "New", "Crate/Inner", "Box/Inner"].map(script);
+    let push = |paths: &[PathBuf]| {
+        coordinator.push_editor_changes(context, &key, bridge, paths, (None, None))
+    };
+    let pushed = push(&scripts)?;
+    assert!(is_sent());
+    let files = [("Made", 0.0), ("Open", 0.25)];
+    let synced = [("Guarded", 0.0), ("Made", 0.0), ("Open", 0.25)];
+    holds("sent", &files, &synced)?;
+    let here = capture_snapshot(root, &scopes)?;
+    for path in scripts.iter().chain([&store]) {
+        let held = here.entries.get(path).map(super::entry_publish_state);
+        assert!(
+            pushed.accepted.get(root.join(path)) == Some(&held),
+            "{}",
+            path.display()
+        );
+    }
+
+    let none: Mutation = Box::new(|_, _| bail!("nothing is to be sent"));
+    MUTATION.with(|slot| *slot.borrow_mut() = Some(none));
+    let pushed = push(&[&scripts[..], std::slice::from_ref(&store)].concat())?;
+    assert_eq!(pushed.summary["unchanged"], true);
+    holds("sent again", &files, &synced)?;
+
+    // Studio changes a part of its own in the same store.
+    let studio = |parts: &[(&str, &str, &str, usize, f64)]| -> Result<ProjectSnapshot> {
+        let mut studio = last()?;
+        // A start reads services, not the folders they are in.
+        (studio.entries).retain(|path, _| !scopes.contains(path));
+        (studio.entries).insert(store.clone(), SnapshotEntry::file(stored(parts)?));
+        Ok(studio)
+    };
+    replace_capture(studio(&[guarded, open(0.5), made(0.0)])?);
+    coordinator.reconcile_with_gate_held(context, bridge, &mut setup)?;
+    assert_eq!(setup.error, None);
+    assert!(!is_sent());
+    let files = [("Made", 0.0), ("Open", 0.5)];
+    let synced = [("Guarded", 0.0), ("Made", 0.0), ("Open", 0.5)];
+    holds("started", &files, &synced)?;
+    assert!(setup.unsynced_paths.contains(&store));
+
+    fs::write(root.join(&store), stored(&[open(0.5), made(0.75)])?)?;
+    replace_capture(studio(&[guarded, open(0.125), made(0.0)])?);
+    let now = studio(&[guarded, open(0.125), made(0.75)])?;
+    CAPTURES.with(|slot| slot.borrow_mut().push_back(Box::new(|_| Ok(now))));
+    MUTATION.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(|_, input| {
+            assert!(input.plan.instance_deletes.is_empty());
+            assert!(input.collected()?.source_changes.is_empty());
+            Ok(StagedPushResult {
+                read: HashSet::new(),
+                generated: ProjectSnapshot::default(),
+                summary: summary(false),
+            })
+        }));
+    });
+    coordinator.reconcile_with_gate_held(context, bridge, &mut setup)?;
+    assert_eq!(setup.error, None);
+    assert!(is_sent());
+    let files = [("Made", 0.75), ("Open", 0.125)];
+    let synced = [("Guarded", 0.0), ("Made", 0.75), ("Open", 0.125)];
+    holds("started with edits of both", &files, &synced)
+}
+
+#[test]
 fn a_held_push_goes_where_a_value_studio_did_not_take_is_in_no_store() -> Result<()> {
     let mut fixture = Fixture::new()?;
     fixture.context.experience.clone_from(&fixture.context.root);
@@ -1799,6 +2277,22 @@ fn a_held_push_goes_where_a_value_studio_did_not_take_is_in_no_store() -> Result
         known.save()?;
         assert_eq!(unkept_note(root, &key)?.is_some(), described);
     }
+    // The store of its service says nothing of an instance in a folder that has
+    // a store of its own.
+    let folder = PathBuf::from("instances/ReplicatedStorage/Kit.renium");
+    document.instances[0].class_name = "Folder".into();
+    document.instances[0].name = "Kit".into();
+    (document.instances.last_mut().unwrap().properties).insert("Transparency".into(), json!(0.5));
+    fs::create_dir_all(root.join(&folder).parent().unwrap())?;
+    fs::write(root.join(&folder), encode_settings_bytecode(&document)?)?;
+    let paths = [folder];
+    remember_pushed(context, bridge, &paths, &capture_snapshot(root, &paths)?)?;
+    let mut row = stored;
+    row["pathSegments"] = json!(["ReplicatedStorage", "Kit", "Part"]);
+    atomic_write_file(&unkept_path(root, &key), &serde_json::to_vec(&[row])?)?;
+    let paths = std::slice::from_ref(&store);
+    remember_pushed(context, bridge, paths, &capture_snapshot(root, paths)?)?;
+    assert!(unkept_note(root, &key)?.is_some());
     Ok(())
 }
 
@@ -5737,40 +6231,44 @@ fn a_push_sends_that_files_of_one_name_went() -> Result<()> {
             ],
         ),
     ];
+    let mut checks = Cases::default();
     for shape in RojoPair::SHAPES {
         for (files, made) in &cases {
-            let pair = RojoPair::new(shape)?;
-            fs::write(pair.file("A.luau"), text)?;
-            fs::write(pair.file("A.meta.json"), "{}")?;
-            let (sent, answer) = pair.push([&[script]; 2], false)?;
-            assert_eq!(sent, [""; 0], "{shape:?} {answer:?}");
-            for (file, text) in files {
-                fs::write(pair.file(file), text)?;
-            }
-            let all = [&[script], &made[..]].concat();
-            let (sent, answer) = pair.push([&[script], &all], false)?;
-            assert_eq!(sent.len(), made.len(), "{shape:?} {files:?} {answer:?}");
-            for (file, _) in files {
-                fs::remove_file(pair.file(file))?;
-            }
-            let (mut sent, answer) = pair.push([&all, &[script]], false)?;
-            sent.sort();
-            let wanted = made.iter().map(|row| format!("deleteInstances {}", row.0));
-            let mut wanted = wanted.collect::<Vec<_>>();
-            wanted.sort();
-            assert_eq!(sent, wanted, "{shape:?} {files:?} {answer:?}");
-            let store = Path::new(&pair.fixture.context.root).join(match pair.source {
-                "src/shared" => "instances/ReplicatedStorage/Shared.renium",
-                _ => "instances/ReplicatedStorage.renium",
+            checks.add(move |_| {
+                let pair = RojoPair::new(shape)?;
+                fs::write(pair.file("A.luau"), text)?;
+                fs::write(pair.file("A.meta.json"), "{}")?;
+                let (sent, answer) = pair.push([&[script]; 2], false)?;
+                assert_eq!(sent, [""; 0], "{shape:?} {answer:?}");
+                for (file, text) in files {
+                    fs::write(pair.file(file), text)?;
+                }
+                let all = [&[script], &made[..]].concat();
+                let (sent, answer) = pair.push([&[script], &all], false)?;
+                assert_eq!(sent.len(), made.len(), "{shape:?} {files:?} {answer:?}");
+                for (file, _) in files {
+                    fs::remove_file(pair.file(file))?;
+                }
+                let (mut sent, answer) = pair.push([&all, &[script]], false)?;
+                sent.sort();
+                let wanted = made.iter().map(|row| format!("deleteInstances {}", row.0));
+                let mut wanted = wanted.collect::<Vec<_>>();
+                wanted.sort();
+                assert_eq!(sent, wanted, "{shape:?} {files:?} {answer:?}");
+                let store = Path::new(&pair.fixture.context.root).join(match pair.source {
+                    "src/shared" => "instances/ReplicatedStorage/Shared.renium",
+                    _ => "instances/ReplicatedStorage.renium",
+                });
+                if store.exists() {
+                    let mut held = SettingsBytecode::read_file(&store)?.instances;
+                    held.retain(|row| row.name.starts_with('T'));
+                    assert_eq!(held.len(), 0, "{shape:?} {files:?}");
+                }
+                Ok(())
             });
-            if store.exists() {
-                let mut held = SettingsBytecode::read_file(&store)?.instances;
-                held.retain(|row| row.name.starts_with('T'));
-                assert_eq!(held.len(), 0, "{shape:?} {files:?}");
-            }
         }
     }
-    Ok(())
+    checks.run()
 }
 
 /// Files of one name go after the folder of that name did.
@@ -6355,6 +6853,46 @@ fn a_push_by_id_follows_the_order_studio_is_known_to_have() -> Result<()> {
                 break;
             }
         }
+    }
+    Ok(())
+}
+
+/// Without the observer no later pull of the session gets a proof, and each
+/// reads the services whole.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_live_sync_that_drops_the_baseline_keeps_its_observer() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+    let args = automation_push_args(context, &json!({}), false)?;
+    for is_kept in [true, false] {
+        let held = VerifiedFullPush {
+            connections: bridge.runtime_connection_signature("push-fixture"),
+            input: plain_push_input(&args)?,
+            project: ProjectSnapshot::default(),
+            paths: Vec::new(),
+            proof: json!({"test": true}),
+            expires: Instant::now() + Duration::from_secs(600),
+            sourcemap: None,
+            pulled: None,
+            left: LeftAlone::default(),
+            held_back: None,
+            relay: Some(NativeRelay::of_nothing()),
+        };
+        keep_baseline(bridge, "push-fixture", held, "test");
+        let relay = LiveRelay::hold(bridge, "push-fixture");
+        let held = take_followed_baseline(context, bridge, &plain_push_input(&args)?);
+        let held = held.context("nothing is held")?;
+        assert!(held.held.relay.is_none());
+        if is_kept {
+            held.keep(bridge, "push-fixture", "test");
+        }
+        drop(relay);
+        let kept = bridge.verified_full_pushes.lock_recover();
+        let kept = kept.get("push-fixture").map(|held| held.relay.is_some());
+        assert_eq!(kept, is_kept.then_some(true));
+        let live = bridge.live_attribute_relays.lock_recover();
+        assert_eq!(live.contains_key("push-fixture"), !is_kept);
     }
     Ok(())
 }
@@ -9305,60 +9843,66 @@ fn staged_push_keeps_undo_only_if_the_mutation_may_have_started() -> Result<()> 
 
 #[test]
 fn a_new_library_takes_the_place_of_what_studio_has_there_alone() -> Result<()> {
+    let mut checks = Cases::default();
     for case in 0..16 {
-        let [is_twin, stood, has_more, is_file] = [0, 1, 2, 3].map(|bit| case >> bit & 1 == 1);
-        let pair = RojoPair::new(RojoPair::SHAPES[0])?;
-        let write = |file: &str, text: &str| {
-            fs::create_dir_all(pair.file(file).parent().unwrap())?;
-            fs::write(pair.file(file), text)
-        };
-        write("A.luau", "return 1")?;
-        let mut held = vec![("A", "ModuleScript", None)];
-        if is_twin {
+        checks.add(move |_| {
+            let [is_twin, stood, has_more, is_file] = [0, 1, 2, 3].map(|bit| case >> bit & 1 == 1);
+            let pair = RojoPair::new(RojoPair::SHAPES[0])?;
+            let write = |file: &str, text: &str| {
+                fs::create_dir_all(pair.file(file).parent().unwrap())?;
+                fs::write(pair.file(file), text)
+            };
+            write("A.luau", "return 1")?;
+            let mut held = vec![("A", "ModuleScript", None)];
+            if is_twin {
+                write(
+                    "Twin/default.project.json",
+                    r#"{"name":"Twin","tree":{"$path":"lib"}}"#,
+                )?;
+                write("Twin/lib/init.luau", "return 2")?;
+                write("Twin/lib/In.luau", "return 1")?;
+                write("Twin.luau", "return 1")?;
+                held.extend(
+                    ["Twin/init", "Twin/In", "Twin"].map(|name| (name, "ModuleScript", None)),
+                );
+            }
+            if stood {
+                fs::create_dir(pair.file("Lib"))?;
+                held.push(("Lib", "Folder", None));
+            }
+            pair.push([&held; 2], false)?;
+            let source = if is_file { "main.luau" } else { "lib" };
+            let project = format!(r#"{{"name":"Lib","tree":{{"$path":"{source}"}}}}"#);
+            write("Lib/default.project.json", &project)?;
             write(
-                "Twin/default.project.json",
-                r#"{"name":"Twin","tree":{"$path":"lib"}}"#,
+                if is_file {
+                    "Lib/main.luau"
+                } else {
+                    "Lib/lib/init.luau"
+                },
+                "return 1",
             )?;
-            write("Twin/lib/init.luau", "return 2")?;
-            write("Twin/lib/In.luau", "return 1")?;
-            write("Twin.luau", "return 1")?;
-            held.extend(["Twin/init", "Twin/In", "Twin"].map(|name| (name, "ModuleScript", None)));
-        }
-        if stood {
-            fs::create_dir(pair.file("Lib"))?;
-            held.push(("Lib", "Folder", None));
-        }
-        pair.push([&held; 2], false)?;
-        let source = if is_file { "main.luau" } else { "lib" };
-        let project = format!(r#"{{"name":"Lib","tree":{{"$path":"{source}"}}}}"#);
-        write("Lib/default.project.json", &project)?;
-        write(
-            if is_file {
-                "Lib/main.luau"
-            } else {
-                "Lib/lib/init.luau"
-            },
-            "return 1",
-        )?;
-        if has_more {
-            write("Lib/README.md", "x")?;
-        }
-        let mut after = held.clone();
-        after.retain(|(name, ..)| *name != "Lib");
-        after.push(("Lib", "ModuleScript", None));
-        let (sent, _) = pair.push([&held, &after], false)?;
-        let sent = sent
-            .iter()
-            .filter(|row| row.contains("Lib"))
-            .collect::<Vec<_>>();
-        let rows = match stood {
-            true if is_file && !is_twin => &["deleteInstances Lib", "upsertInstances Lib"][..],
-            true => &["upsertInstances Lib for a Folder"],
-            false => &["upsertInstances Lib"],
-        };
-        assert_eq!(sent, rows, "{is_twin} {stood} {has_more} {is_file}");
+            if has_more {
+                write("Lib/README.md", "x")?;
+            }
+            let mut after = held.clone();
+            after.retain(|(name, ..)| *name != "Lib");
+            after.push(("Lib", "ModuleScript", None));
+            let (sent, _) = pair.push([&held, &after], false)?;
+            let sent = sent
+                .iter()
+                .filter(|row| row.contains("Lib"))
+                .collect::<Vec<_>>();
+            let rows = match stood {
+                true if is_file && !is_twin => &["deleteInstances Lib", "upsertInstances Lib"][..],
+                true => &["upsertInstances Lib for a Folder"],
+                false => &["upsertInstances Lib"],
+            };
+            assert_eq!(sent, rows, "{is_twin} {stood} {has_more} {is_file}");
+            Ok(())
+        });
     }
-    Ok(())
+    checks.run()
 }
 
 #[test]

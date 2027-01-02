@@ -40,8 +40,8 @@ use crate::rbx::model::{
     RbxPlaceFormat, rbx_dom_instance_by_path_unique, rbx_dom_path_import_refs,
 };
 use crate::roblox::schema::{
-    MATERIAL_SERVICE_CLASS, PropertySchemaEntry, PropertySchemaMap, TEXTURE_PACK_PROPERTY,
-    USE_2022_MATERIALS_PROPERTY, has_protected_texture_pack,
+    MATERIAL_SERVICE_CLASS, TEXTURE_PACK_PROPERTY, USE_2022_MATERIALS_PROPERTY,
+    has_protected_texture_pack,
 };
 use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
 use crate::settings::tree::settings_children_by_parent;
@@ -266,17 +266,6 @@ pub(crate) fn is_user_facing_protected_write(row: &Value) -> bool {
     has_protected_texture_pack(class_name) && name == TEXTURE_PACK_PROPERTY
         || super::native_roots::is_property(class_name, name)
         || super::native_geometry::is_mesh_geometry_property(class_name, name)
-}
-
-pub(crate) fn property_schema_entry<'a>(
-    property_schema_by_class: &'a PropertySchemaMap,
-    class_name: &str,
-    property_name: &str,
-) -> Option<&'a PropertySchemaEntry> {
-    property_schema_by_class
-        .get(class_name)?
-        .iter()
-        .find(|entry| entry.name.eq_ignore_ascii_case(property_name))
 }
 
 /// How many targets of one store are looked up one by one before the
@@ -515,7 +504,6 @@ impl<'a> EditorReferenceIds<'a> {
 
 pub(crate) fn normalize_editor_bridge_value(
     value: &Value,
-    schema_entry: Option<&PropertySchemaEntry>,
     paths_by_index: &[Option<EditorInstancePath>],
     settings_ids_by_index: &EditorReferenceIds<'_>,
 ) -> Value {
@@ -527,23 +515,19 @@ pub(crate) fn normalize_editor_bridge_value(
             items
                 .iter()
                 .map(|item| {
-                    normalize_editor_bridge_value(item, None, paths_by_index, settings_ids_by_index)
+                    normalize_editor_bridge_value(item, paths_by_index, settings_ids_by_index)
                 })
                 .collect(),
         ),
-        Value::Object(object) => normalize_editor_bridge_object(
-            object,
-            schema_entry,
-            paths_by_index,
-            settings_ids_by_index,
-        ),
+        Value::Object(object) => {
+            normalize_editor_bridge_object(object, paths_by_index, settings_ids_by_index)
+        }
         _ => value.clone(),
     }
 }
 
 fn normalize_editor_bridge_object(
     object: &Map<String, Value>,
-    schema_entry: Option<&PropertySchemaEntry>,
     paths_by_index: &[Option<EditorInstancePath>],
     settings_ids_by_index: &EditorReferenceIds<'_>,
 ) -> Value {
@@ -583,14 +567,8 @@ fn normalize_editor_bridge_object(
     for (key, nested) in object {
         out.insert(
             key.clone(),
-            normalize_editor_bridge_value(nested, None, paths_by_index, settings_ids_by_index),
+            normalize_editor_bridge_value(nested, paths_by_index, settings_ids_by_index),
         );
-    }
-    if object.get("_type").and_then(Value::as_str) == Some("EnumItem")
-        && !object.contains_key("enumType")
-        && let Some(enum_type) = schema_entry.and_then(|entry| entry.enum_type.as_ref())
-    {
-        out.insert("enumType".to_string(), Value::String(enum_type.clone()));
     }
     Value::Object(out)
 }
@@ -604,7 +582,7 @@ fn normalize_editor_ref_value(
     for (key, nested) in object {
         out.insert(
             key.clone(),
-            normalize_editor_bridge_value(nested, None, paths_by_index, settings_ids_by_index),
+            normalize_editor_bridge_value(nested, paths_by_index, settings_ids_by_index),
         );
     }
     out.insert("_type".to_string(), Value::String("Ref".to_string()));
@@ -2032,6 +2010,20 @@ pub(crate) fn patch_place_protected_writes(path: &Path, rows: &[Value]) -> Resul
     Ok(applied)
 }
 
+/// How long a Studio that opens its place again gets to connect, for a command
+/// that waits `asked` for an open one: a busy computer needs over 20 s.
+fn reopen_seconds(asked: f64) -> f64 {
+    asked.max(90.0)
+}
+
+#[cfg(test)]
+#[test]
+fn a_studio_that_opens_again_gets_longer_than_an_open_one() {
+    for (asked, seconds) in [(0.0, 90.0), (20.0, 90.0), (300.0, 300.0)] {
+        assert_eq!(reopen_seconds(asked), seconds);
+    }
+}
+
 fn wait_for_reopened_local_studio(
     bridge: &BridgeServer,
     place: &Path,
@@ -2168,7 +2160,7 @@ pub(crate) fn apply_protected_writes_offline(
             bridge,
             &original_path,
             &previous_runtime_id,
-            args.bridge.wait_seconds.max(90.0),
+            reopen_seconds(args.bridge.wait_seconds),
         )?);
         if let Err(error) = fs::remove_file(&backup) {
             receipt["cleanupWarning"] =

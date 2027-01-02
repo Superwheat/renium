@@ -38,7 +38,7 @@ use crate::app::profile;
 use crate::daemon::memory;
 use crate::editor::types::{EditorNativeBatch, EditorNativePlan, EditorNativeReplacement};
 use crate::project::workflows::windows_launch;
-use crate::studio::input::Place;
+use crate::studio::input::{Frame, Place};
 use crate::studio::native::field_batch::{NativeField, NativePropertyPath};
 use crate::studio::native::test_copy::Swap;
 use crate::studio::{audio, film, fps, hang_box, sound};
@@ -76,11 +76,7 @@ fn serve(library: &str) -> Result<()> {
         let [input, output] = streams.map(|stream| File::from_raw_handle(stream));
         (input, Mutex::new(output))
     };
-    // Wine sets up its window classes at a process's first window call and
-    // loads a library for it. When that call comes from one thread while
-    // another loads the launch guard, whose own libraries ask for the classes,
-    // the two wait for each other for ever: so it comes before all others.
-    let classes = thread::spawn(|| unsafe { GetDesktopWindow() } as usize);
+    let classes = set_up_window_classes();
     let studio = studio_with(library).and_then(|pid| end_with(pid).map(|()| pid));
     let greeting = studio.as_ref().map(|_| ()).map_err(Problem::from);
     wire::send(
@@ -89,10 +85,7 @@ fn serve(library: &str) -> Result<()> {
         &[&wire::encode(&greeting)?],
     )?;
     let Ok(pid) = studio else { return Ok(()) };
-    let _ = classes.join();
-    crate::studio::input::watch_studio_windows();
-    crate::daemon::release_freed_memory_when_idle();
-    crate::start_worker_threads();
+    start_other_threads(classes);
     let mut input = BufReader::with_capacity(1 << 16, input);
     let output = Arc::new(output);
     let mut lines = HashMap::<u32, mpsc::Sender<Parts>>::new();
@@ -113,6 +106,21 @@ fn serve(library: &str) -> Result<()> {
         let _ = requests.send(parts);
     }
     Ok(())
+}
+
+/// Wine sets up its window classes at a process's first window call and loads
+/// a library for it. When that call comes from one thread while another loads
+/// the launch guard, whose own libraries ask for the classes, the two wait for
+/// each other for ever: so it comes before all others.
+fn set_up_window_classes() -> thread::JoinHandle<usize> {
+    thread::spawn(|| unsafe { GetDesktopWindow() } as usize)
+}
+
+fn start_other_threads(classes: thread::JoinHandle<usize>) {
+    let _ = classes.join();
+    crate::studio::input::watch_studio_windows();
+    crate::daemon::release_freed_memory_when_idle();
+    crate::start_worker_threads();
 }
 
 fn studio_with(library: &str) -> Result<u32> {
@@ -327,6 +335,7 @@ enum Kept {
     Audio(Box<audio::platform::Backend>),
     Tap(Box<AudioTap>),
     Heard(#[allow(dead_code)] Heard),
+    Mouse(#[allow(dead_code)] crate::studio::game_mouse::Held),
     Film(#[allow(dead_code)] Box<(FilmHook, film::Opened)>),
 }
 
@@ -416,6 +425,13 @@ impl Desk {
             "batch" => self.answer_batch(name, arguments),
             "guard" | "publish" => self.answer_studio(name, arguments),
             "fps" | "audio" | "tap" | "heard" => self.answer_control(name, arguments),
+            "mouse" => {
+                let (id, starts) = wire::decode(arguments)?;
+                let held = windows_launch::hold_mouse(self.pid, starts)?;
+                let answer = said(&held.told);
+                self.kept.insert(id, Kept::Mouse(held));
+                answer
+            }
             "film" => self.answer_film(arguments),
             _ => answer_bytes(self.pid, name, arguments, &blobs)
                 .unwrap_or_else(|| plainly(self.pid, name, arguments)),
@@ -722,4 +738,43 @@ fn read_service_payload(pid: u32, arguments: &[u8], payload: &[u8]) -> Answer {
             receipt
         });
     beside(&(invoked, receipt), vec![created])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::support::{is_wine, runs_in_its_own_process};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+
+    /// Without `set_up_window_classes` many of these starts stand still.
+    #[test]
+    fn the_helper_loads_the_launch_guard_while_its_threads_ask_for_windows() {
+        let is_this_one = || {
+            runs_in_its_own_process(
+                "studio::native::serializer::host::tests::the_helper_loads_the_launch_guard_while_its_threads_ask_for_windows",
+            )
+        };
+        if !is_wine() {
+            return;
+        }
+        if !is_this_one() {
+            return thread::scope(|starts| {
+                for _ in 0..6 {
+                    starts.spawn(|| (0..4).for_each(|_| assert!(!is_this_one())));
+                }
+            });
+        }
+        thread::spawn(|| {
+            thread::sleep(Duration::from_secs(30));
+            // SAFETY: this process's own. An ordinary end waits for the same lock.
+            unsafe { TerminateProcess(GetCurrentProcess(), 1) }
+        });
+        let guard = windows_launch::launch_module_path_for(None).unwrap();
+        start_other_threads(set_up_window_classes());
+        let window = thread::spawn(|| unsafe { GetDesktopWindow() } as usize);
+        for _ in 0..6 {
+            drop(windows_launch::LaunchModule::at(&guard).unwrap());
+        }
+        window.join().unwrap();
+    }
 }

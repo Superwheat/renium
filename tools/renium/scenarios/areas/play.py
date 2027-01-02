@@ -386,35 +386,55 @@ def _trial(ctx, started, mode):
     said = lambda text: ctx.rbx("co", "--server", "--grep", text, timeout=60).get("matched")
     for text, count in (("^tried$", 1), ("^extra$", 1), ("^own", 0)):
         ctx.expect(_poll(ctx, lambda: said(text) == count), f"{text} {count} times in the console of mode {mode}")
+    # Kits is new with the module it holds, Crate a folder of the place that became a module.
+    held = ctx.rbx("l", "--server", "(require(game.ReplicatedStorage.Kits) :: any).speed = 4 return Kits.speed, Kits.part, require(game.ReplicatedStorage.Crate), #game.ReplicatedStorage:QueryDescendants('#Kits')", timeout=60)
+    ctx.expect(held.get("results") == [4, "part", "held", 1], f"a new module has what it holds in mode {mode}: {held.stdout[:600]}")
     edit = ctx.rbx("l", "--edit", "return game.ServerScriptService.Main.Source", timeout=60)
     ctx.expect_in('print("own"', str(edit.json), "the Edit window keeps its script")
 
 
 def a_trial_runs_in_one_test_alone(ctx: Context):
     """PLAY-136: --with runs other scripts, a new one and none in place of the project's in one ordinary Play
-    or test with a server of its own, while the files and the Edit window keep theirs; --random gives two
-    starts the same numbers; play -r runs the project's."""
+    or test with a server of its own, also of two players, while the files and the Edit window keep theirs; one
+    with a mistake starts nothing; --random gives two starts the same numbers; play -r runs the project's, and keeps
+    the process and the slowness of its player."""
     ctx.write(MAIN, 'print("own", math.random(1, 1e9))\n')
-    ctx.rbx("ps", MAIN, "--yes", timeout=120)
+    lid = "src/ReplicatedStorage/Crate/Lid.luau"
+    ctx.write(lid, 'return "held"\n')
+    ctx.rbx("ps", MAIN, lid, "--yes", timeout=120)
     said = lambda text: ctx.rbx("co", "--server", "--grep", text, timeout=60)
     try:
         with tempfile.TemporaryDirectory() as other:
             tried = Path(other) / "src/ServerScriptService"
             tried.mkdir(parents=True)
-            (tried / "Main.server.luau").write_text('print("tried")\n', encoding="utf-8")
+            (tried / "Main.server.luau").write_text('print("tried"\n', encoding="utf-8")
             (tried / "Extra.server.luau").write_text('print("extra")\n', encoding="utf-8")
+            ctx.expect_in("Main.server.luau", ctx.rbx("play", "-s", "--with", other, ok=False, timeout=300).error, "a script with a mistake")
+            ctx.expect(ctx.rbx("status", timeout=60).get("availableDataModels") == ["Edit"], "a script with a mistake starts nothing")
+            (tried / "Main.server.luau").write_text('print("tried")\n', encoding="utf-8")
+            for file, text in {"Kits/Art.luau": 'return "part"', "Kits/init.luau": "return { speed = 1, part = require(script.Art) }", "Crate/init.luau": "return require(script.Lid)"}.items():
+                module = Path(other) / "src/ReplicatedStorage" / file
+                module.parent.mkdir(parents=True, exist_ok=True)
+                module.write_text(text + "\n", encoding="utf-8")
+            _trial(ctx, ctx.rbx("play", "-s", "-p", "2", "--with", other, timeout=300), "multi")
+            joined = ctx.rbx("l", "--server", "return #game:GetService('Players'):GetPlayers()", timeout=60)
+            ctx.expect(joined.get("results") == [2], f"two players with other scripts: {joined.json}")
+            _stop(ctx)
             started = ctx.rbx("play", "-s", "--with", other, timeout=300)
             _trial(ctx, started, "play")
             apart = ctx.rbx("play", "-r", "-p", "1", "--mode", "play", "--with", other, timeout=300)
             _trial(ctx, apart, "multi")
-        ctx.expect_in("new: src/ServerScriptService/Extra.server.luau", str(started.get("trial")), "trial")
+            ctx.rbx("pf", "use", "4x", "-p", "1", timeout=60)
+        ctx.expect(re.search(r"new: .*src/ServerScriptService/Extra\.server\.luau", str(started.get("trial"))), f"trial: {started.get('trial')}")
         ctx.expect_in('print("own"', ctx.read(MAIN), "the project keeps its script")
         again = ctx.rbx("play", "-r", timeout=300)
-        ctx.expect(again.get("mode") == "play" and str(again.get("trial")).startswith("none"), f"play -r after a trial: {again.json}")
+        ctx.expect(again.get("mode") == "multi" and str(again.get("trial")).startswith("none"), f"play -r after a trial: {again.json}")
+        slow = ctx.rbx("pf", "show", "-p", "1", timeout=60)
+        ctx.expect(slow.get("timesSlower") == 4, f"its player is as slow as before: {slow.json}")
         ctx.expect(_poll(ctx, lambda: said("^own").get("matched") == 1), "play -r runs the project's script")
         numbers = []
         for _ in range(2):
-            ctx.rbx("play", "-r", "--random", "7", timeout=300)
+            ctx.rbx("play", "-r", "-p", "1", "--random", "7", timeout=300)
             _poll(ctx, lambda: said("^own").get("matched") == 1)
             numbers.append(re.findall(r"own (\d+)", str(said("^own").json)))
         ctx.expect(numbers[0] and numbers[0] == numbers[1], f"--random 7 twice: {numbers}")
@@ -830,6 +850,19 @@ def text_results_are_short(ctx: Context):
     ctx.expect(any(line.startswith("... (") for line in shown) and not any("hint:" in line for line in shown), f"a cut result holds no hint: {shown[-2:]}")
 
 
+def chunk_many_times_at_once(ctx: Context):
+    """PLAY-190: --times runs a chunk that often at once and counts equal answers, errors among them."""
+    _play(ctx)
+    try:
+        code = "local by = ... shared.ran = (shared.ran or 0) + 1 local own = shared.ran task.wait(0.5) if own == %s then error('the last') end return shared.ran * by"
+        ran = ctx.rbx("l", "--server", "--times", "20", "-a", "2", code % 0, timeout=60)
+        ctx.expect(ran.get("results") == [[{"answer": 40, "times": 20}]], f"--times: {ran.json}")
+        ran = ctx.rbx("l", "--server", "--times", "20", "-a", "2", code % 40, ok=False, timeout=60)
+        ctx.expect("80 19" in ran.error and '"error: the last" 1' in ran.error, f"--times with one that fails: {ran.error}")
+    finally:
+        _stop(ctx)
+
+
 def captured_output(ctx: Context):
     """PLAY-045: a runner's print and warn come back in output and stay out of the console; a flood is cut in
     its middle, with a line that says how much is missing; Play runner prints stay out of the server
@@ -888,6 +921,48 @@ def luau_from_file_and_stdin(ctx: Context):
     ctx.expect(with_bom.get("results") == ["piped"], f"stdin with a BOM: {with_bom.json}")
     ctx.expect_in("Add the code, as in `rbx l 'return 1'`; -f FILE reads it from a file and - from stdin", ctx.rbx("l", ok=False, timeout=60).error, "l without code")
     ctx.expect_in("Failed to read", ctx.rbx("l", "-f", "nope.luau", ok=False, timeout=60).error, "l -f missing file")
+
+
+def a_play_fails_its_commands_once_the_game_raised_an_error(ctx: Context):
+    """PLAY-601: with --fail-on-errors every command in the Play answers and exits with 1 once a script of the
+    game raised an error, and with 0 before that, whatever Roblox's own scripts and the caller's chunks raise;
+    a restart keeps it, and a start without it does not."""
+    ctx.open_studio()
+    ctx.write("src/ServerScriptService/Breaks.server.luau",
+              'workspace:GetAttributeChangedSignal("Breaks"):Wait()\nerror("broken on purpose")\n')
+    ctx.rbx("ps", "--yes", timeout=120)
+
+    def answers():
+        told = ctx.rbx("l", "--server", "return 6 * 7", ok=None, timeout=60)
+        ctx.expect("42" in told.stdout, f"it answers: {told.stdout} {told.stderr}")
+        return told
+
+    def breaks():
+        ctx.rbx("l", "--server", 'workspace:SetAttribute("Breaks", true) return true', ok=None, timeout=60)
+        time.sleep(1)
+
+    try:
+        ctx.rbx("play", "-s", "--fail-on-errors", timeout=180)
+        ctx.rbx("l", "--server", 'error("of a chunk")', ok=None, timeout=60)
+        ctx.rbx("l", "--server", 'task.spawn(function() error("of a chunk") end) return 1', ok=None, timeout=60)
+        ctx.expect(answers().code == 0, "nothing of the game failed yet")
+        breaks()
+        told = answers()
+        ctx.expect(told.code == 1, "the error fails a command")
+        ctx.expect_in("broken on purpose", told.stderr, "which says why")
+        ctx.expect(ctx.rbx("play", "-x", ok=None, timeout=120).code == 1, "the end tells it too")
+        ctx.rbx("play", "-s", "--fail-on-errors", timeout=180)
+        breaks()
+        ctx.expect(ctx.rbx("play", "-r", timeout=180).code == 0, "the next Play begins clean")
+        ctx.expect(answers().code == 0, "and so do its commands")
+        breaks()
+        ctx.expect(answers().code == 1, "a restart keeps it")
+        ctx.rbx("play", "-x", ok=None, timeout=120)
+        ctx.rbx("play", "-s", timeout=180)
+        breaks()
+        ctx.expect(answers().code == 0, "a start without it")
+    finally:
+        ctx.rbx("play", "-x", ok=None, timeout=120)
 
 
 def luau_errors(ctx: Context):
@@ -1864,6 +1939,10 @@ def graphics_quality_show_set_restore(ctx: Context):
     try:
         changed = ctx.rbx("gfx", "set", "--edit", "5" if before[0] != 5 else "6", timeout=60)
         ctx.expect(changed.get("changed"), f"gfx set: {changed.json}")
+        plain = ctx.rbx("gfx", "7", timeout=60)
+        ctx.expect((plain.pointer("/settings/edit"), plain.pointer("/settings/play")) == (7, 7), f"gfx 7: {plain.json}")
+        play_only = ctx.rbx("gfx", "set", "--play", "9", timeout=60)
+        ctx.expect((play_only.pointer("/settings/edit"), play_only.pointer("/settings/play")) == (7, 9), f"gfx set --play 9: {play_only.json}")
         maxed = ctx.rbx("gfx", "max", timeout=60)
         ctx.expect((maxed.pointer("/settings/edit"), maxed.pointer("/settings/play")) == (21, 21), f"gfx max: {maxed.json}")
         auto = ctx.rbx("gfx", "auto", timeout=60)
@@ -2118,6 +2197,14 @@ def _keeps_global_sound(row):
     return kept
 
 
+def needs_sound_output() -> None:
+    """Skips the row on a Windows without anything that plays sound: Studio makes none there."""
+    if sys.platform == "win32" and not HEADLESS:
+        asked = ["powershell", "-NoProfile", "-Command", "@(Get-CimInstance Win32_SoundDevice).Count"]
+        if subprocess.run(asked, capture_output=True, text=True, timeout=60).stdout.strip() == "0":
+            raise ScenarioSkip("this computer has no sound output")
+
+
 @_keeps_global_sound
 def audio_mute_and_unmute(ctx: Context):
     """PLAY-126: audio status reports the mode and sessions; mute mutes every session, unmute and off clear
@@ -2126,10 +2213,7 @@ def audio_mute_and_unmute(ctx: Context):
     if HEADLESS:
         ctx.expect("never heard" in str(ctx.rbx("audio", "mute", timeout=60).get("note")), "audio mute without a window")
         return
-    if sys.platform == "win32":
-        asked = ["powershell", "-NoProfile", "-Command", "@(Get-CimInstance Win32_SoundDevice).Count"]
-        if subprocess.run(asked, capture_output=True, text=True, timeout=60).stdout.strip() == "0":
-            raise ScenarioSkip("this computer has no sound output")
+    needs_sound_output()
     ctx.rbx("audio", "off", "--global", ok=None, timeout=60)
     try:
         status = ctx.rbx("audio", timeout=60)
@@ -2253,6 +2337,25 @@ def collision_fidelity_allowlist(ctx: Context):
         _clean(ctx)
 
 
+def an_approval_holds_for_its_instance_only(ctx: Context):
+    """PLAY-191: what was approved for one instance is refused for another that took its name meanwhile, for one
+    instance as for several at once."""
+    ctx.open_studio()
+    _clean(ctx)
+    again = "for _, n in {'A', 'B'} do local old = workspace:FindFirstChild(n) if old then old:Destroy() end local new = Instance.new('Folder') new.Name = n new.Parent = workspace end return true"
+    try:
+        for more in ([], ["Workspace.B"]):
+            ctx.rbx("l", "--edit", again, timeout=60)
+            asked = ctx.rbx("access", "read", "Workspace.A", "Name", *more, ok=None, timeout=60)
+            if _mac_without_locator(asked):
+                return
+            ctx.expect(asked.get("status") == "approval-required", f"a read asks first: {asked.json}")
+            ctx.rbx("l", "--edit", again, timeout=60)
+            ctx.expect_in("Property target changed since approval; request access again", ctx.rbx("access", "approve", str(asked.get("requestId")), ok=False, timeout=60).error, f"another A, read with {more}")
+    finally:
+        ctx.rbx("l", "--edit", "for _, n in {'A', 'B'} do local old = workspace:FindFirstChild(n) if old then old:Destroy() end end return true", ok=None, timeout=60)
+
+
 def approval_expiry_and_revocation(ctx: Context):
     """PLAY-131: an approval request expires after 300 s; a mode change revokes pending requests; a
     protected call needs approval before it runs."""
@@ -2276,6 +2379,7 @@ def approval_expiry_and_revocation(ctx: Context):
 
 SCENARIOS = [
     Scenario("PLAY-001", "solo play starts and stops", "small", solo_play_starts_and_stops),
+    Scenario("PLAY-601", "a Play fails its commands once the game raised an error", "small", a_play_fails_its_commands_once_the_game_raised_an_error),
     Scenario("PLAY-002", "second start reports the running session", "small", second_start_reports_the_running_session),
     Scenario("PLAY-003", "--mode run and server", "small", run_and_server_modes),
     Scenario("PLAY-004", "play refusals before Studio", "small", play_refusals_before_studio),
@@ -2301,6 +2405,7 @@ SCENARIOS = [
     Scenario("PLAY-043", "lc argument mistakes", "small", lc_argument_mistakes),
     Scenario("PLAY-044", "value shapes", "small", value_shapes),
     Scenario("PLAY-045", "captured output", "small", captured_output),
+    Scenario("PLAY-190", "a chunk many times at once", "small", chunk_many_times_at_once),
     Scenario("PLAY-046", "Edit and Play lifetimes", "small", edit_and_play_lifetimes),
     Scenario("PLAY-047", "text results are short", "small", text_results_are_short),
     Scenario("PLAY-050", "luau from file and stdin", "small", luau_from_file_and_stdin),
@@ -2357,6 +2462,7 @@ SCENARIOS = [
     Scenario("PLAY-128", "access approvals", "small", access_approvals),
     Scenario("PLAY-129", "access modes and refusals", "small", access_modes_and_refusals),
     Scenario("PLAY-130", "CollisionFidelity allowlist", "small", collision_fidelity_allowlist),
+    Scenario("PLAY-191", "an approval holds for its instance only", "small", an_approval_holds_for_its_instance_only),
     Scenario("PLAY-131", "approval expiry and revocation", "small", approval_expiry_and_revocation, long=True),
     Scenario("PLAY-132", "play gates follow the request's client", "small", play_gates_follow_the_requests_client),
     Scenario("PLAY-133", "walk and jump a course", "small", walk_a_course),

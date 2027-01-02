@@ -462,6 +462,56 @@ fn set_result(property: &str) -> Value {
 }
 
 #[test]
+fn one_call_reads_several_saved_values() {
+    let fx = Fixture::new("several");
+    let root = fx.path("");
+    let names = |found: &Value| {
+        let found = found.as_array().unwrap().iter();
+        let named = found.map(|one| {
+            one["n"]
+                .as_str()
+                .or(one["name"].as_str())
+                .unwrap()
+                .to_string()
+        });
+        named.collect::<Vec<_>>()
+    };
+    assert_eq!(
+        fx.both(&[
+            "bg",
+            &fx.store_arg("Workspace"),
+            "Lobby.Door",
+            "Anchored",
+            "Transparency",
+            "Owner",
+        ]),
+        json!({ "Anchored": true, "Transparency": 0.5, "Owner": "Ada" })
+    );
+    let both = fx.both(&["in", "Workspace", "Lobby.Door", "Target", "-r", &root]);
+    assert_eq!(names(&both), ["Door", "Target"], "{both}");
+    let place = fx.path("several.rbxl");
+    fx.text(&["bep", "-r", &root, "-o", &place]).ok();
+    // Selectors of one kind are alternatives, those of two kinds narrow each other.
+    for (selectors, expected) in [
+        (&["-n", "Door", "-n", "Target"][..], &["Door", "Target"][..]),
+        (
+            &["-c", "ModuleScript", "-c", "ObjectValue"],
+            &["Config", "Link", "Target"],
+        ),
+        (
+            &["-s", "print('spawn')", "-s", "rounds"],
+            &["Config", "Spawner"],
+        ),
+        (&["-n", "Door", "-n", "Target", "-c", "Part"], &["Door"]),
+    ] {
+        let found = fx.json(&[&["q", &place], selectors].concat()).ok();
+        let mut found = names(&found["matches"]);
+        found.sort();
+        assert_eq!(found, expected, "{selectors:?}");
+    }
+}
+
+#[test]
 fn set_property_writes_every_value_form() {
     let fx = Fixture::new("set-values");
     let store = fx.store_arg("Workspace");
@@ -1724,6 +1774,79 @@ fn set_property_stores_a_value_in_the_property_type_or_refuses_it() {
             .ok()["differences"],
         json!([])
     );
+}
+
+#[test]
+fn an_edit_of_the_explorer_follows_the_filters_of_the_project() {
+    let fx = Fixture::new("property-batch-filters");
+    let project = json!({ "schemaVersion": 1, "filters": [
+        { "action": "ignore", "property": "Transparency" },
+        { "action": "ignore", "attribute": "Secret" },
+        { "action": "ignore", "name": "Target" },
+    ] });
+    fs::write(fx.root.join("renium.project.jsonc"), project.to_string()).unwrap();
+    let entry = |id: &str, path: &[&str], scope: &str, property: &str, value: Value| {
+        json!({
+            "service": "Workspace", "settingsId": id, "pathSegments": path,
+            "scope": scope, "property": property, "value": value,
+        })
+    };
+    let door = &["Workspace", "Lobby", "Door"][..];
+    let edits = json!([
+        entry("door", door, "property", "Transparency", json!(0.9)),
+        entry("door", door, "property", "Anchored", json!(false)),
+        entry("door", door, "attribute", "Secret", json!(1)),
+        entry("door", door, "attribute", "Owner", json!("Bob")),
+        entry(
+            "target",
+            &["Workspace", "Target"],
+            "attribute",
+            "Owner",
+            json!("Bob")
+        ),
+    ]);
+    let batch = fx.path("panel-edit.json");
+    fs::write(&batch, edits.to_string()).unwrap();
+    let root = fx.path("");
+    let words = ["bytecode-apply-property-batch", "--project-root", &root];
+    let told = fx.text(&[&words[..], &["--input", &batch]].concat()).ok();
+    assert_eq!(
+        (&told["applied"], &told["filtered"]),
+        (&json!(2), &json!(3))
+    );
+    let stored = fx.read_store("Workspace").instances;
+    let (door, target) = (&stored[2], &stored[6]);
+    assert_eq!(door.properties["Transparency"], json!(0.5));
+    assert_eq!(door.properties["Anchored"], json!(false));
+    assert_eq!(door.attributes["Owner"], json!("Bob"));
+    assert!(!door.attributes.contains_key("Secret"));
+    assert!(target.attributes.is_empty());
+}
+
+#[test]
+fn a_child_the_session_lacks_is_found_in_the_project() {
+    let fx = Fixture::new("saved-child");
+    let told = |error: &str| {
+        crate::bytecode::saved_children_line_in(&fx.root, std::path::Path::new("src"), error)
+    };
+    let lacks = |name: &str, path: &str| {
+        told(&format!(
+            "a:1: {name} is not a valid member of Folder \"{path}\""
+        ))
+    };
+    let found = lacks("Door", "Workspace.Lobby").unwrap();
+    assert!(
+        found.starts_with("the project has Door in Workspace.Lobby"),
+        "{found}"
+    );
+    for (name, path) in [
+        ("Window", "Workspace.Lobby"),
+        ("Door", "Workspace.Hall"),
+        ("Door", "Players.Ann"),
+    ] {
+        assert_eq!(lacks(name, path), None, "{name} in {path}");
+    }
+    assert_eq!(told("a:1: attempt to index nil"), None);
 }
 
 #[test]

@@ -91,8 +91,16 @@ pub(crate) fn download(url: &str) -> Result<Vec<u8>> {
     download_within(url, Duration::from_secs(120))
 }
 
+/// Whatever asks for something on the web begins with this.
+pub(crate) fn web() -> ureq::AgentBuilder {
+    let web = ureq::AgentBuilder::new();
+    #[cfg(test)]
+    let web = crate::tests::web::instead_of(web);
+    web
+}
+
 pub(crate) fn download_within(url: &str, limit: Duration) -> Result<Vec<u8>> {
-    let agent = ureq::AgentBuilder::new().timeout(limit).build();
+    let agent = web().timeout(limit).build();
     let response = agent
         .get(url)
         .set("User-Agent", "Renium")
@@ -376,6 +384,37 @@ pub(crate) fn tail_text(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_is_asked_again_while_another_one_writes_the_same_file() {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+        let held = [
+            "fatal: Unable to create '/game/.git/index.lock': File exists.",
+            "error: could not open '/game/.git/config': Permission denied",
+            "fatal: unable to access '/game/.git/config': Permission denied",
+            "warning: unable to access /game/.git/config: Permission denied",
+        ];
+        let others = ["fatal: '/game/.git/hooks': Permission denied"];
+        let asked = |says: &str| {
+            let mut asked = 0;
+            let answer = after_other_gits(|| {
+                asked += 1;
+                let stderr = if asked == 1 { says } else { "" };
+                Ok(Output {
+                    status: ExitStatusExt::from_raw(128 << if cfg!(unix) { 8 } else { 0 }),
+                    stdout: Vec::new(),
+                    stderr: stderr.into(),
+                })
+            });
+            assert!(answer.is_ok());
+            asked
+        };
+        assert_eq!(held.map(asked), [2; 4]);
+        assert_eq!(others.map(asked), [1]);
+    }
 
     #[cfg(windows)]
     #[test]

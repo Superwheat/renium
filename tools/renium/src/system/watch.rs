@@ -370,6 +370,24 @@ mod tests {
     use notify::event::Flag;
     use std::time::Duration;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn where_linux_has_no_watch_left_the_setting_to_raise_is_named() {
+        for (kind, setting) in [
+            (ErrorKind::MaxFilesWatch, "max_user_watches"),
+            (
+                ErrorKind::Io(std::io::Error::from_raw_os_error(libc::EMFILE)),
+                "max_user_instances",
+            ),
+        ] {
+            let told = watch_error(notify::Error::new(kind)).to_string();
+            let raises = format!("| sudo tee /etc/sysctl.d/90-{setting}.conf");
+            assert!(told.contains(&raises), "{told}");
+        }
+        let other = watch_error(notify::Error::generic("no such disk")).to_string();
+        assert!(!other.contains("sysctl"), "{other}");
+    }
+
     /// A pull that just ended still removes the copy it staged.
     #[test]
     fn a_folder_that_goes_meanwhile_ends_no_watch() {

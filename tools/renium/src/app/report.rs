@@ -521,7 +521,7 @@ fn upload_report(zip_path: &Path, id: &str) -> Result<Value> {
     let url = format!("{}/v1/reports", base.trim_end_matches('/'));
     let bytes =
         fs::read(zip_path).with_context(|| format!("Failed to read {}", zip_path.display()))?;
-    let agent = ureq::AgentBuilder::new()
+    let agent = crate::system::tools::web()
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(60))
         .timeout_write(Duration::from_secs(120))
@@ -1241,6 +1241,20 @@ pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_crash_report_stays_json_however_it_was_written() {
+        assert_eq!(crash_report_text(br#"{"at":"push"}"#), r#"{"at":"push"}"#);
+        let long = format!("\"{}\"", "a".repeat(CRASH_BYTES));
+        for (written, is_cut) in [(long.as_str(), true), ("{\"at\":", false)] {
+            let told = crash_report_text(written.as_bytes());
+            let told: Value = serde_json::from_str(&told).unwrap();
+            assert_eq!(told["truncated"], is_cut);
+            assert_eq!(told["originalBytes"], written.len());
+            let head = told["head"].as_str().unwrap();
+            assert_eq!(head, &written[..written.len().min(CRASH_BYTES)]);
+        }
+    }
 
     #[test]
     fn upload_receipts_must_name_the_sent_report() {

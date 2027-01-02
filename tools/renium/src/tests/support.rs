@@ -5,6 +5,7 @@ use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 
+use rayon_core::Chosen;
 use serde_json::json;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -93,12 +94,33 @@ fn a_stranger_is_not_taken_for_the_test_s_own_connection() {
 /// The folders a test made, which go when its thread ends.
 struct Made(RefCell<Vec<PathBuf>>);
 
+/// Folders that are gone, whose projects this process still knows.
+static GONE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+impl Made {
+    fn remove(&self) {
+        for folder in self.0.take() {
+            let known = crate::system::files::canonical_path(&folder);
+            let _ = fs::remove_dir_all(&folder);
+            let known = known.map(crate::system::files::strip_extended_prefix);
+            GONE.lock().unwrap().push(known.unwrap_or(folder));
+        }
+    }
+}
+
+/// Every look for the project of a file goes through all that are known: with
+/// those of a thousand tests each took longer than what was tested.
+fn forget_gone_projects() {
+    let gone = std::mem::take(&mut *GONE.lock().unwrap());
+    for folder in gone {
+        crate::project::config::remove_cached_script_naming(&folder);
+    }
+}
+
 impl Drop for Made {
     /// Waits for no other thread: on Windows none can start or end meanwhile.
     fn drop(&mut self) {
-        for folder in self.0.get_mut() {
-            let _ = fs::remove_dir_all(folder);
-        }
+        self.remove();
     }
 }
 
@@ -107,13 +129,25 @@ thread_local! {
 }
 
 pub(crate) fn temp_dir(tag: &str) -> PathBuf {
+    new_dir_in(&std::env::temp_dir(), tag)
+}
+
+/// `temp_dir` for a program that the test starts: nothing may be started from
+/// some temporary folders.
+#[cfg(unix)]
+pub(crate) fn program_dir(tag: &str) -> PathBuf {
+    new_dir_in(std::env::current_exe().unwrap().parent().unwrap(), tag)
+}
+
+fn new_dir_in(folder: &Path, tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+    forget_gone_projects();
     let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let path = std::env::temp_dir().join(format!("renium-test-{tag}-{timestamp}-{sequence}"));
+    let path = folder.join(format!("renium-test-{tag}-{timestamp}-{sequence}"));
     fs::create_dir_all(&path).unwrap();
     MADE.with(|made| made.0.borrow_mut().push(path.clone()));
     crate::system::files::canonical_path(&path)
@@ -230,17 +264,10 @@ pub(crate) fn run_seeds_and(
         && (seeds.len() == 1 || std::env::var_os("RENIUM_SIM_DUMP").is_some());
     let count = seeds.len();
     // The code under simulation runs its own work on the shared thread pool,
-    // so the seeds are spread over a few plain threads instead of that pool.
+    // so the seeds are spread over plain threads instead of that pool.
     let next = AtomicUsize::new(0);
     let failures = std::sync::Mutex::new(Vec::new());
-    let workers = number("RENIUM_SIM_THREADS").map_or_else(
-        || {
-            let auto =
-                std::thread::available_parallelism().map_or(2, |cores| cores.get().div_ceil(4));
-            if asked.is_some() { auto } else { auto.min(2) }
-        },
-        |threads| threads as usize,
-    );
+    let workers = places().min(count);
     let running = std::sync::Mutex::new(HashMap::new());
     let (works, ended) = std::sync::mpsc::channel::<()>();
     std::thread::scope(|scope| {
@@ -251,6 +278,7 @@ pub(crate) fn run_seeds_and(
             scope.spawn(move || {
                 let _works = works;
                 while let Some(&seed) = seeds.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let _place = Place::take();
                     let began = std::time::Instant::now();
                     running.lock().unwrap().insert(worker, (seed, began));
                     let mut log = Vec::new();
@@ -274,8 +302,8 @@ pub(crate) fn run_seeds_and(
                             .unwrap()
                             .push((seed, format!("{steps}seed {seed}: {failure}")));
                     }
+                    running.lock().unwrap().remove(&worker);
                 }
-                running.lock().unwrap().remove(&worker);
             });
         }
         drop(works);
@@ -294,6 +322,155 @@ pub(crate) fn run_seeds_and(
             .join("\n")
     );
     count as u64
+}
+
+/// How many seeds and cases run at once in all the tests of this process: each
+/// keeps its own workers and a Studio's answers busy beside it.
+fn places() -> usize {
+    static PLACES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PLACES.get_or_init(|| {
+        let named = std::env::var("RENIUM_SIM_THREADS").ok();
+        let named = named.and_then(|threads| threads.parse().ok());
+        let half = || std::thread::available_parallelism().map_or(4, |all| all.get() / 2);
+        named.unwrap_or_else(|| half().max(4)).max(1)
+    })
+}
+
+/// One of the `places`. They belong to all tests together, so the last ones
+/// that run have the whole machine.
+struct Place;
+
+/// How many are taken, and the worker threads of those that were.
+static TAKEN: std::sync::Mutex<(usize, Vec<Chosen>)> = std::sync::Mutex::new((0, Vec::new()));
+static LEFT: std::sync::Condvar = std::sync::Condvar::new();
+
+thread_local! {
+    static WORKERS: RefCell<Chosen> = RefCell::default();
+}
+
+impl Place {
+    fn take() -> Self {
+        static CHOICE: std::sync::Once = std::sync::Once::new();
+        CHOICE.call_once(|| rayon_core::choose_pools(|| WORKERS.with_borrow(Chosen::clone)));
+        let taken = TAKEN.lock().unwrap();
+        let mut taken = LEFT.wait_while(taken, |taken| taken.0 >= places()).unwrap();
+        taken.0 += 1;
+        let workers = taken.1.pop();
+        drop(taken);
+        WORKERS.set(workers.unwrap_or_else(own_workers));
+        Self
+    }
+}
+
+/// Workers for one place alone, as a command has them beside others: all places
+/// together stood in line for the shared ones.
+fn own_workers() -> Chosen {
+    let workers = rayon::ThreadPoolBuilder::new().num_threads(2);
+    let workers = workers.spawn_handler(crate::start_worker).build();
+    Chosen::new(Some(workers.unwrap()))
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        // What its seed or case made goes with it.
+        MADE.with(Made::remove);
+        let workers = WORKERS.take();
+        let mut taken = TAKEN.lock().unwrap();
+        taken.0 -= 1;
+        taken.1.push(workers);
+        drop(taken);
+        LEFT.notify_one();
+    }
+}
+
+type Case<'a> = Box<dyn FnOnce(&mut Vec<String>) -> anyhow::Result<()> + Send + 'a>;
+
+/// The cases of a test, each with a fixture of its own, which run beside each
+/// other on threads of their own.
+#[derive(Default)]
+pub(crate) struct Cases<'a>(Vec<Case<'a>>);
+
+impl<'a> Cases<'a> {
+    /// Adds one that puts what it finds wrong into the list it gets.
+    pub(crate) fn add(
+        &mut self,
+        case: impl FnOnce(&mut Vec<String>) -> anyhow::Result<()> + Send + 'a,
+    ) {
+        self.0.push(Box::new(case));
+    }
+
+    /// Fails with what any of them found wrong, in the order they were added.
+    pub(crate) fn run(self) -> anyhow::Result<()> {
+        let count = self.0.len();
+        assert!(count > 0, "no case was added");
+        let next = std::sync::Mutex::new(self.0.into_iter().enumerate());
+        let wrong = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..places().min(count) {
+                scope.spawn(|| {
+                    loop {
+                        let Some((at, case)) = next.lock().unwrap().next() else {
+                            return;
+                        };
+                        let _place = Place::take();
+                        let mut found = Vec::new();
+                        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            case(&mut found)
+                        }));
+                        match ended {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => found.push(format!("{error:#}")),
+                            Err(panic) => found.push(said(&*panic)),
+                        }
+                        let found = found.into_iter().map(|text| (at, text));
+                        wrong.lock().unwrap().extend(found);
+                    }
+                });
+            }
+        });
+        let mut wrong = wrong.into_inner().unwrap();
+        wrong.sort_by_key(|(at, _)| *at);
+        let told = wrong.iter().map(|(at, text)| format!("case {at}: {text}"));
+        let told = told.collect::<Vec<_>>().join("\n");
+        assert!(
+            wrong.is_empty(),
+            "{} in {count} cases:\n{told}",
+            wrong.len()
+        );
+        Ok(())
+    }
+}
+
+/// What a panic said.
+fn said(panic: &(dyn std::any::Any + Send)) -> String {
+    let text = panic.downcast_ref::<String>().map(String::as_str);
+    let text = text.or_else(|| panic.downcast_ref::<&str>().copied());
+    text.unwrap_or("it panicked").into()
+}
+
+#[test]
+fn every_case_runs_and_each_that_fails_is_told() {
+    let ran = AtomicUsize::new(0);
+    let mut cases = Cases::default();
+    for at in 0..100 {
+        let ran = &ran;
+        cases.add(move |wrong| {
+            ran.fetch_add(1, Ordering::Relaxed);
+            match at {
+                7 => wrong.extend(["one".into(), "two".into()]),
+                30 => anyhow::bail!("an error"),
+                61 => panic!("a panic"),
+                _ => {}
+            }
+            Ok(())
+        });
+    }
+    let told = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cases.run()));
+    assert_eq!(ran.into_inner(), 100);
+    assert_eq!(
+        said(&*told.unwrap_err()),
+        "4 in 100 cases:\ncase 7: one\ncase 7: two\ncase 30: an error\ncase 61: a panic"
+    );
 }
 
 /// Ends the process once one of the seeds `running` takes longer than any does.
@@ -396,32 +573,87 @@ pub(crate) fn is_wine() -> bool {
     false
 }
 
-/// A new folder that programs can be run from, which the temporary one is not
-/// everywhere, and what removes it at the end.
-#[cfg(unix)]
-pub(crate) fn folder_for_programs(tag: &str) -> (PathBuf, impl Drop) {
-    struct Removed(PathBuf);
-    impl Drop for Removed {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    let folder = crate::system::files::create_unique_directory(&built(""), tag).unwrap();
-    (folder.clone(), Removed(folder))
-}
-
 /// Whether this is the process that runs only `test`, the full name of the
 /// calling test. If not, starts it, and the test passed there.
 pub(crate) fn runs_in_its_own_process(test: &str) -> bool {
+    runs_alone_with(test, &[])
+}
+
+/// `runs_in_its_own_process` for somebody who has only now begun with Renium:
+/// their folders are empty, `KEY_ENV` holds the key `the-key`, and releases
+/// and Studio patches are signed with `signing_key`.
+pub(crate) fn runs_for_a_new_user(test: &str) -> bool {
+    let home = temp_dir("user");
+    let home = home.to_str().unwrap();
+    let folders = [
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+    ];
+    let state = format!("{home}/state");
+    let mut user = folders.map(|folder| (folder, home)).to_vec();
+    let signs = base64::encode(signing_key().verifying_key().to_bytes());
+    user.extend([
+        ("XDG_STATE_HOME", state.as_str()),
+        (KEY_ENV, "the-key"),
+        ("RENIUM_UPDATE_PUBLIC_KEY", &signs),
+    ]);
+    runs_alone_with(test, &user)
+}
+
+/// What `test` prints in a process of its own with `environment` and the
+/// place of `folder` in `TEST_FOLDER_ENV`; None in that process.
+pub(crate) fn said_alone(
+    test: &str,
+    folder: &Path,
+    environment: &[(&str, &str)],
+) -> Option<(String, String)> {
+    let mut environment = environment.to_vec();
+    let folder = folder.to_str().unwrap();
+    environment.push((TEST_FOLDER_ENV, folder));
+    let ran = run_alone(test, &["--nocapture"], &environment)?;
+    let said = [ran.stdout, ran.stderr].map(|said| String::from_utf8_lossy(&said).into_owned());
+    assert!(
+        ran.status.success(),
+        "{test} by itself: {}{}",
+        said[0],
+        said[1]
+    );
+    Some(said.into())
+}
+
+pub(crate) const TEST_FOLDER_ENV: &str = "RENIUM_TEST_FOLDER";
+pub(crate) const KEY_ENV: &str = "RENIUM_TEST_KEY";
+
+pub(crate) fn signing_key() -> ed25519_dalek::SigningKey {
+    ed25519_dalek::SigningKey::from_bytes(&[7; 32])
+}
+
+fn run_alone(
+    test: &str,
+    arguments: &[&str],
+    environment: &[(&str, &str)],
+) -> Option<std::process::Output> {
     const MARK: &str = "RENIUM_TEST_ALONE";
     if std::env::var_os(MARK).is_some() {
-        return true;
+        return None;
     }
     let ran = crate::system::tools::hidden_command(std::env::current_exe().unwrap())
         .args(["--exact", test])
+        .args(arguments)
+        .envs(environment.iter().copied())
         .env(MARK, "1")
-        .output()
-        .unwrap();
+        .output();
+    Some(ran.unwrap())
+}
+
+fn runs_alone_with(test: &str, environment: &[(&str, &str)]) -> bool {
+    let Some(ran) = run_alone(test, &[], environment) else {
+        return true;
+    };
     let said = String::from_utf8_lossy(&ran.stdout) + String::from_utf8_lossy(&ran.stderr);
     assert!(said.contains(" 1 passed;"), "{test} by itself: {said}");
     false

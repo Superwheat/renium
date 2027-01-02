@@ -262,3 +262,72 @@ fn start(program: &Path, arguments: &[&OsStr]) -> Result<impl FnMut() -> bool + 
 fn start(program: &Path, arguments: &[&OsStr]) -> Result<impl FnMut() -> bool + use<>> {
     headless::start(program, arguments, None)
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_place_opens_in_the_studio_the_user_chose() {
+    use std::os::unix::fs::PermissionsExt as _;
+    const NAME: &str = "studio::renium::a_place_opens_in_the_studio_the_user_chose";
+    if !crate::tests::support::runs_for_a_new_user(NAME) {
+        return;
+    }
+    let home = PathBuf::from(env::var_os("HOME").unwrap());
+    let put = |file: &str, text: &str| {
+        let file = home.join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, text).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    // Nothing may be started from some temporary folders.
+    let bin = crate::tests::support::program_dir("desktop");
+    std::os::unix::fs::symlink(&bin, home.join("bin")).unwrap();
+    // SAFETY: only this test runs in this process.
+    unsafe { env::set_var("PATH", home.join("bin")) };
+    let opener = |kind| {
+        let (program, kind) = opener(kind).map_err(|error| error.to_string())?;
+        let program = program.strip_prefix(&home).unwrap().to_str().unwrap();
+        Ok::<_, String>((program.to_owned(), kind))
+    };
+    let usual = || opener(Kind::Usual);
+    let opens = |program: &str, kind| Ok((program.to_owned(), kind));
+    let setting = |value: &str| {
+        let config = format!(r#"{{"studioProgram":"{value}"}}"#);
+        put("renium/config.json", &config);
+    };
+    let missing = |told: Result<_, String>, why: &str| {
+        let told = told.unwrap_err();
+        assert!(told.contains(why), "{told}");
+    };
+    let app = "renium-studio/app/renium-studio";
+
+    missing(opener(Kind::Renium), "`rbx cfg set studioProgram PATH`");
+    // A container has nowhere to install it to.
+    let vinegar = |told: Result<_, String>| {
+        let told = told.unwrap_err();
+        let why = ["Vinegar", "This is a container"];
+        assert!(why.iter().any(|why| told.contains(why)), "{told}");
+    };
+    vinegar(opener(Kind::Roblox));
+    vinegar(usual());
+    put("renium-studio/app/rodium", "");
+    let engine = opens("renium-studio/app/rodium", Kind::Headless);
+    assert_eq!(usual(), engine);
+    put(app, "");
+    assert_eq!(usual(), opens(app, Kind::Renium));
+    put("bin/vinegar", "");
+    let roblox = opens("bin/vinegar", Kind::Roblox);
+    assert_eq!(usual(), roblox);
+    put("bin/xdg-mime", "#!/bin/sh\necho renium-studio.desktop\n");
+    assert_eq!(usual(), opens(app, Kind::Renium));
+    setting("roblox");
+    assert_eq!(usual(), roblox);
+    assert_eq!(opener(Kind::Renium), opens(app, Kind::Renium));
+    setting("renium");
+    assert_eq!(usual(), opens(app, Kind::Renium));
+    let other = home.join("other/studio");
+    setting(other.to_str().unwrap());
+    missing(usual(), "which does not exist");
+    put("other/studio", "");
+    assert_eq!(usual(), opens("other/studio", Kind::Renium));
+    assert_eq!(opener(Kind::Headless), engine);
+}

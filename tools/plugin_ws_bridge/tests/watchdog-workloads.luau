@@ -1,6 +1,10 @@
 local fs = require("@lune/fs")
 local luau = require("@lune/luau")
 
+local console = {}
+local function toConsole(text)
+	table.insert(console, text)
+end
 local Watchdog = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeWatchdog.module.luau"), {
 	chunkName = "BridgeWatchdog",
 	environment = {
@@ -19,7 +23,8 @@ local Watchdog = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeWatchdog.mo
 		error = error,
 		ipairs = ipairs,
 		pairs = pairs,
-		warn = function() end,
+		warn = toConsole,
+		print = toConsole,
 	},
 })()
 
@@ -476,6 +481,10 @@ do
 			changed = true
 			for callback in seen do callback() end
 		end,
+		-- As a window of Studio does by itself.
+		changeWindow = function()
+			for callback in seen do callback("window") end
+		end,
 		Undo = function(to)
 			local below, own = string.gsub(step, " %(read%)$", "")
 			step, canRedo, changed = if own == 1 then below else to, true, false
@@ -485,6 +494,7 @@ do
 		runtimeId = "watchdog-test",
 		changedAt = function() end,
 		undoStep = function() return if step == "rbx (read)" then nil else step and string.gsub(step, " %(read%)$", "") end,
+		isSavedChange = function(item) return item ~= "window" end,
 		ownEdit = function() end,
 		bridgeRole = "edit",
 		assertRequestLeaseActive = function() end,
@@ -536,6 +546,7 @@ do
 		{ false, "rbx l", "plugin.change()", "rbx l ", own = true },
 		{ false, "rbx l (read)", "plugin.change()", "rbx l " },
 		{ true, "Move", "local read = 1", "Move", redo = true },
+		{ true, "Move", "plugin.changeWindow()", "Move", redo = true },
 		{ true, "Move", "plugin.change()", "rbx l" },
 		{ true, "Move", "plugin.change() error('no')", "rbx l" },
 		{ false, "rbx l", "plugin.Undo('Move')", "Move", redo = true },
@@ -558,4 +569,5 @@ do
 	end
 end
 
+assert(#console == 0, `the console of the game shows {table.concat(console, ", ")}`)
 print("watchdog sandboxing, auto-yielding, circuit breaking and stall attribution work")

@@ -1085,6 +1085,7 @@ fn pull_once(
     let reading = crate::app::profile::span("pull arguments read");
     let mut args = automation_pull_args(context, parameters)?;
     drop(reading);
+    let mapped = crate::project::config::mapped_places(Path::new(&context.root))?;
     let synced = crate::automation::reconcile::synced_files(context, bridge)?;
     let mut parsed_services = parse_services(&args.services)?;
     let mut followed = Vec::new();
@@ -1143,7 +1144,8 @@ fn pull_once(
         published.both.clone(),
     )?;
     drop(remembering);
-    remember_mapped(Path::new(&context.root), &last.path, &parsed_services)?;
+    let root = Path::new(&context.root);
+    remember_mapped((root, mapped), &last.path, &parsed_services)?;
     if !live {
         told_aside(&last.path, Path::new(&context.root), &published.unheld)?;
     }
@@ -3675,7 +3677,7 @@ fn automation_dispatch_with_retry(
 /// Sends a place that just opened the files it had taken and was not saved
 /// with, or `only_as_synced` those nobody changed since. The answer's note
 /// names them, or what a push that did not go through left missing.
-fn push_lost_work(
+pub(super) fn push_lost_work(
     context: &automation::BoundContext,
     state: &automation::State,
     bridge: &BridgeServer,
@@ -5230,16 +5232,22 @@ fn restore_studio_for_request(
     if let Some(outdated) = studio.and_then(crate::studio::diagnosis::outdated_studio) {
         crate::daemon::emit_request_notice(&outdated);
     }
-    if !state
-        .live_sync()
-        .enabled(&context, bridge)
-        .map_err(automation_failure)?
-    {
-        let lost =
-            automation::reconcile::lost_work(&context, bridge).map_err(automation_failure)?;
-        if !lost.paths.is_empty() && state.first_told_lost(&context) {
-            crate::daemon::emit_request_notice(&lost.told());
-        }
+    tell_lost_work(&context, state, bridge).map_err(automation_failure)
+}
+
+/// Says what the place of a Studio lost, where Live Sync does not send it again
+/// and nothing said it before.
+pub(super) fn tell_lost_work(
+    context: &automation::BoundContext,
+    state: &automation::State,
+    bridge: &BridgeServer,
+) -> Result<()> {
+    if state.live_sync().enabled(context, bridge)? {
+        return Ok(());
+    }
+    let lost = automation::reconcile::lost_work(context, bridge)?;
+    if !lost.paths.is_empty() && state.first_told_lost(context) {
+        crate::daemon::emit_request_notice(&lost.told());
     }
     Ok(())
 }
@@ -6934,6 +6942,14 @@ fn execute_gated(
             crate::daemon::emit_request_notice(&news);
         }
     }
+    let plays = in_play || acts_in_play(request.op);
+    // The Play that a restart starts begins without the errors of the last.
+    let restarts = request.op == op::PLAY_STOP && request.p["restart"] == true;
+    let failing = || {
+        let window = window.as_deref().filter(|_| plays && !restarts)?;
+        sessions::failing_on_errors(window)
+    };
+    let fails = failing();
     crate::daemon::memory::request_phase("queued for project", None);
     let _project_access = request_project_access(request, request_lease.map(Arc::as_ref))
         .map_err(automation_failure)?;
@@ -6955,7 +6971,11 @@ fn execute_gated(
         failure.0.m = format!("{ended}, and what this command ran there ended with it");
     }
     if let Some(window) = &window {
-        let plays = in_play || acts_in_play(request.op);
+        if let Some(servers) = failing().or(fails)
+            && let Some(why) = play_news::why_it_fails(bridge, window, &servers)
+        {
+            crate::daemon::emit_failure(&why);
+        }
         let project = request.cx.and_then(|id| state.context(id));
         let project = project.as_ref().map(|context| Path::new(&context.root));
         play_news::tell(bridge, window, plays, project, &result);
@@ -7558,6 +7578,125 @@ mod tests {
         }
     }
 
+    /// Two Studios, one with a place on Roblox, which has every edit or not, and
+    /// one with a place nobody has saved.
+    #[test]
+    fn an_update_asks_about_places_of_this_computer_and_closes_what_it_may() {
+        use crate::studio::bridge::routing_tests::{connect_from, edit_info, fixture, respond};
+        use tungstenite::{WebSocket, protocol::Role};
+        for (action, changed_at, refused, closes, left_open) in [
+            ("ask", 0, Some("1 "), [false, false], 0),
+            (
+                "saveAndClose",
+                0,
+                Some("no saved file path"),
+                [false, false],
+                0,
+            ),
+            ("leaveOpen", 0, None, [true, false], 1),
+            ("leaveOpen", 1, None, [false, false], 2),
+            ("terminate", 1, None, [true, true], 0),
+        ] {
+            let bridge = fixture();
+            let mut processes = [("published", Some(10)), ("unsaved", None)].map(|(name, game)| {
+                let process = crate::tests::support::sleeper();
+                let mut info = edit_info(name, 20);
+                info.game_id = game;
+                let peer = connect_from(process.id(), &bridge, 0, info);
+                respond(
+                    WebSocket::from_raw_socket(peer, Role::Client, None),
+                    json!({ "changedAt": changed_at }),
+                );
+                bridge.remember_team_create(name, false);
+                process
+            });
+            let told = prepare_studios_for_update(&json!({ "localAction": action }), &bridge);
+            for (process, closes) in processes.iter_mut().zip(closes) {
+                let began = Instant::now();
+                while closes && process.try_wait().unwrap().is_none() {
+                    assert!(
+                        began.elapsed() < Duration::from_secs(10),
+                        "{action}: {told:?}"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let closed = process.try_wait().unwrap().is_some();
+                let _ = process.kill();
+                process.wait().unwrap();
+                assert_eq!(closed, closes, "{action}: {told:?}");
+            }
+            match (told, refused) {
+                (Err(error), Some(refused)) => {
+                    assert!(
+                        format!("{error:#}").contains(refused),
+                        "{action}: {error:#}"
+                    );
+                }
+                (Ok(told), None) => {
+                    assert_eq!(told["localPlaces"], 1);
+                    assert_eq!(told["leftOpen"], left_open);
+                    let opens = told["reopenTargets"].as_array().unwrap();
+                    let opens = opens.iter().map(|open| [&open["gameId"], &open["placeId"]]);
+                    let opens = opens.collect::<Vec<_>>();
+                    let again = if closes[0] { &[[10, 20]][..] } else { &[] };
+                    assert_eq!(opens, again, "{told}");
+                }
+                (told, _) => panic!("{action}: {told:?}"),
+            }
+        }
+    }
+
+    /// Studio's own tool saves a place that is open from Roblox; the notes it
+    /// gets are the title in the version history.
+    #[test]
+    fn a_place_from_roblox_is_saved_there_under_the_title_it_was_given() {
+        use crate::studio::automation::roblox_tools::tests::studio_with_tools;
+        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture, respond};
+        use tungstenite::{WebSocket, protocol::Role};
+        let root = reopen_project("save-title", Some("published:10:5"));
+        let state = automation::State::default();
+        let mut processes = [(); 2].map(|()| crate::tests::support::sleeper());
+        let [first, second] = processes.each_ref().map(std::process::Child::id);
+        let alone = studio_with_tools(first, false);
+        let context = bind_as_command(&state, &alone, &root, op::STUDIO_SAVE, &json!({}));
+        let save = |bridge: &BridgeServer, pid: u32, note: Option<&str>| {
+            let parameters = json!({ "pid": pid, "note": note });
+            save_studio(&context, &parameters, &state, bridge, 5.)
+        };
+        let saved = save(&alone, first, Some("New shop")).unwrap();
+        let took = json!({ "studio_id": "mine", "notes": "New shop" });
+        assert_eq!(
+            saved,
+            json!({ "ok": true, "status": "Saved", "took": took })
+        );
+        let saved = save(&alone, first, None).unwrap();
+        assert_eq!(saved["took"], json!({ "studio_id": "mine" }));
+        let busy = save(&alone, first, Some("busy")).unwrap();
+        assert_eq!(busy["ok"], false, "{busy}");
+
+        let shared = studio_with_tools(second, true);
+        let saved = save(&shared, second, None).unwrap();
+        assert_eq!(saved["persistence"], "teamCreate", "{saved}");
+        let saved = save(&shared, second, Some("New shop")).unwrap();
+        assert_eq!(saved["took"], took);
+        for process in &mut processes {
+            process.kill().unwrap();
+            process.wait().unwrap();
+        }
+
+        let local = fixture();
+        let mut info = edit_info("file", 0);
+        info.game_id = None;
+        let peer = connect(&local, 0, info);
+        respond(
+            WebSocket::from_raw_socket(peer, Role::Client, None),
+            json!({}),
+        );
+        let told = save(&local, std::process::id(), Some("New shop"));
+        let told = told.unwrap_err().to_string();
+        assert!(told.contains("This place is a file"), "{told}");
+    }
+
     #[test]
     fn a_place_file_counts_as_written_once_its_end_is_there() {
         let file =
@@ -7916,6 +8055,38 @@ mod tests {
     }
 
     #[test]
+    fn a_place_that_two_commands_ask_for_together_opens_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static LAUNCHES: AtomicUsize = AtomicUsize::new(0);
+        if !crate::tests::support::runs_for_a_new_user(
+            "automation::runtime::tests::a_place_that_two_commands_ask_for_together_opens_once",
+        ) {
+            return;
+        }
+        let root = reopen_project("opened-together", None);
+        let (bridge, state) = (
+            crate::studio::bridge::routing_tests::fixture(),
+            automation::State::default(),
+        );
+        let context = bind_as_command(&state, &bridge, &root, op::STUDIO_OPEN, &json!({}));
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    TEST_LAUNCH.set(Some(|target, _| {
+                        LAUNCHES.fetch_add(1, Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_millis(300));
+                        json!({ "ok": true, "pid": std::process::id(), "target": target })
+                    }));
+                    let place = published(10, 5);
+                    reuse_or_launch(&context, place, &state, &bridge, true, Kind::Headless)
+                        .unwrap();
+                });
+            }
+        });
+        assert_eq!(LAUNCHES.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn a_project_goes_on_with_its_open_place_under_another_name() {
         use crate::automation::reconcile::synced_files;
         use crate::studio::bridge::routing_tests::{connect, edit_info, fixture, name_places};
@@ -7949,6 +8120,34 @@ mod tests {
             automation::studio_target_for_root(&root),
             Some(published(10, 7))
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_studio_that_kept_its_older_plugin_over_an_update_says_so() {
+        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
+        let root = reopen_project("older-plugin", None);
+        let (bridge, state) = (Arc::new(fixture()), automation::State::default());
+        let mut info = edit_info("old", 5);
+        info.bridge_version = "0.6.4".into();
+        let _old = connect(&bridge, 0, info);
+        let context = bind_as_command(&state, &bridge, &root, op::INPUT, &json!({}));
+        assert_eq!(context.runtime_id.as_deref(), Some("old"));
+        let request = json!({ "v": 1, "id": 1, "op": op::INPUT, "cx": context.id, "p": {} });
+        let request = serde_json::from_value(request).unwrap();
+        let told = || {
+            let notices = crate::daemon::fixture_request_notices(Default::default());
+            let restored = restore_studio_for_request(&request, &state, &bridge, 0.1);
+            assert!(restored.is_ok());
+            notices()
+        };
+        let first = told();
+        let hint = "This Studio still runs the plugin of Renium 0.6.4: ";
+        assert!(first[0].starts_with(hint), "{first:?}");
+        assert!(first[0].ends_with("restart Studio with `rbx sx --save` and `rbx ro`"));
+        assert_eq!(told(), [""; 0]);
+        let status = studio_status_result(&context, &json!({}), None, &bridge, 0.1);
+        assert_eq!(status["clients"][0]["outdated"], first[0]);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -8104,6 +8303,31 @@ mod tests {
     }
 
     #[test]
+    fn a_place_that_ended_without_a_window_comes_back_so_for_another_project() {
+        use crate::studio::bridge::routing_tests::fixture;
+        let name = "automation::runtime::tests::a_place_that_ended_without_a_window_comes_back_so_for_another_project";
+        if !crate::tests::support::runs_for_a_new_user(name) {
+            return;
+        }
+        record_launches();
+        let root = reopen_project("asks-for-it", Some("published:10:5"));
+        let opens_in = || {
+            let state = automation::State::default();
+            ro((&state, &fixture()), &root, (None, false), None).1["studio"].clone()
+        };
+        assert_eq!(opens_in(), "usual");
+        let sessions = crate::app::update::user_data_dir()
+            .unwrap()
+            .join("headless");
+        std::fs::create_dir_all(&sessions).unwrap();
+        for (place, studio) in [(6, "usual"), (5, "headless")] {
+            let ended = json!(published(10, place)).to_string();
+            std::fs::write(sessions.join("1-1.place"), ended).unwrap();
+            assert_eq!(opens_in(), studio, "place {place} ended without a window");
+        }
+    }
+
+    #[test]
     fn a_place_leased_to_another_task_is_refused_and_its_holder_opens_it() {
         use crate::studio::bridge::routing_tests::fixture;
         use renium_plugin_sdk::lease;
@@ -8132,7 +8356,10 @@ mod tests {
             parameters["root"] = json!(root);
             parameters["resourceLease"] = json!(claim);
             bound_context::bind(&state, &bridge, &parameters)
-                .map(|bound| state.context(bound["id"].as_u64().unwrap()).unwrap())
+                .map(|bound| {
+                    crate::plugins::verify_lease_ack(claim.is_some(), &bound).unwrap();
+                    state.context(bound["id"].as_u64().unwrap()).unwrap()
+                })
                 .map_err(|failure| failure.0.c)
         };
         for root in [synced.as_path(), placeless.as_path()] {
@@ -8403,6 +8630,7 @@ mod tests {
                     edit_runtime_id: "gate-a".into(),
                     every: Default::default(),
                     first: true,
+                    lent: false,
                 };
                 crate::studio::automation::start_fixture_launch(
                     &self.bridge,
@@ -8948,6 +9176,17 @@ mod tests {
             line::serve(studio, &ask)
         });
         assert!(begun.is_ok_and(|begun| begun["yours"] == true));
+        let status = automation_dispatch_managed(
+            op::STUDIO_STATUS,
+            &context,
+            &json!({}),
+            &studios.state,
+            &studios.bridge,
+            0.1,
+            true,
+        );
+        let status = status.unwrap_or_else(|failure| panic!("{}", failure.0.m));
+        assert!(status["turn"].as_str().unwrap().contains("lamps"));
         let review = |operation, parameters| json!({ "reviewId": studios.state.prepare_review(&context, operation, parameters) });
         let enters = |turn: &str, context: &automation::BoundContext, op: u16, p: &Value| {
             let request = json!({ "v": 1, "id": 1, "op": op, "cx": context.id, "p": p });
