@@ -589,6 +589,9 @@ pub(crate) struct EditorBulkPropertyPatch {
     pub(crate) expected_terrain_digest: Option<String>,
     pub(crate) return_old_values: bool,
     pub(crate) package_targets: Vec<BulkPackageTarget>,
+    /// Whether an instance of the files has another UniqueId than Studio's,
+    /// which no push sends and a pull writes.
+    pub(crate) other_ids: bool,
 }
 
 /// The names and ordinals that lead to an instance from its service down.

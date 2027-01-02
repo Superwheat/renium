@@ -41,6 +41,7 @@ local PARENTS = {
 	UIListLayout = { "UIGridStyleLayout" },
 	ScreenGui = { "LayerCollector" },
 	HingeConstraint = { "Constraint" },
+	SpecialMesh = { "DataModelMesh" },
 }
 
 -- The parts in Workspace, until something is put elsewhere.
@@ -176,7 +177,7 @@ function Fake:GetAttribute(name)
 	return self.attributes and self.attributes[name]
 end
 function Fake:Destroy()
-	self.Parent = nil
+	self.Parent, self.destroyed = nil, true
 end
 function Fake:GetPivot()
 	local part = self:QueryDescendants("BasePart")[1]
@@ -455,8 +456,8 @@ local environment = {
 		wait = function() end,
 	},
 }
-local function load(name)
-	return luau.load(fs.readFile(`tools/plugin_ws_bridge/{name}.module.luau`), { debugName = name, environment = environment })()
+local function load(name, inside)
+	return luau.load(fs.readFile(`tools/plugin_ws_bridge/{name}.module.luau`), { debugName = name, environment = inside or environment })()
 end
 local function pathOf(instance)
 	local names = {}
@@ -509,13 +510,14 @@ local looks = Looks.create({
 		return readsShapes.shapes(params)
 	end,
 })
-readsShapes = load("BridgeShape").create({
+readsShapes.from = {
 	find = looks.find,
 	things = looks.things,
 	partsOf = looks.partsOf,
 	box = looks.box,
 	pathOf = pathOf,
-})
+}
+readsShapes.shapes = load("BridgeShape").create(readsShapes.from).shapes
 environment.script, environment.require = { Parent = { BridgeWhich = "BridgeWhich" } }, load
 local visits = load("BridgeVisit")
 local watched = true
@@ -679,7 +681,10 @@ expect("one that stands out by a little", flush, "")
 flush.CFrame = CFrame.new(-200, 5, -0.5)
 local cover = part(Workspace, "Cover", Vector3.new(-200, 5, 1), Vector3.new(10, 10, 1))
 expect("one behind another board", flush, "")
+cover.CFrame, cover.Size = CFrame.new(-200, 5, 1.5), Vector3.new(20, 20, 1)
+expect("one with a board so close before it that nobody sees in between", flush, "")
 cover.Parent = nil
+assert(#looks.world(flush) == 1 and #looks.world(flush, true) == 0, "What is told with its shape is not told twice")
 part(Workspace, "Pin", Vector3.new(-200, 5, -3), Vector3.new(1, 1, 1))
 voxel = { Enum.Material.Water, 1, math.huge }
 expect("a fish in the water", part(Workspace, "Fish", Vector3.new(140, 30, 140), Vector3.new(1, 1, 3), { CanCollide = false }), "")
@@ -1204,12 +1209,18 @@ view.release()
 
 -- All sides of the things at once, each on a copy turned to the camera, and
 -- their shapes as Renium judges them.
-local function sidesShown(first)
-	shot = view.cameraCapture({ action = "prepare", path = "ReplicatedStorage.Models", around = first }, nil, "lease")
+local function sidesShown(first, path)
+	local compass = new("ScreenGui", CoreGui, { Name = "ViewSelectorScreenGui", Enabled = true })
+	arriving.axe = true
+	shot = view.cameraCapture({ action = "prepare", path = path or "ReplicatedStorage.Models", around = first }, nil, "lease")
 	assert(shot.ok, shot.error)
+	assert(not compass.Enabled, "Studio's compass is not in the picture")
+	assert(path or first > 1 or not arriving.axe, "The picture waits for its meshes")
 	local from, lens = frame()
-	local copies = eye.children[1].children
-	local columns, lines, sides = 4, #copies / 4, {}
+	local shelf = eye.children[1]
+	local copies = shelf.children
+	local columns = if #copies > 16 then 8 else 4
+	local lines, sides = #copies / columns, {}
 	for index, slot in copies do
 		local shown = slot:QueryDescendants("BasePart")[1]
 		local at = from:PointToObjectSpace(shown.Position)
@@ -1225,6 +1236,9 @@ local function sidesShown(first)
 		assert(math.max(shown.Size.X, shown.Size.Y) < 2 * tall / lines, "It is whole in its place")
 	end
 	view.release()
+	assert(compass.Enabled and shelf.destroyed, "The compass is back and the copies are gone")
+	compass:Destroy()
+	arriving.axe = nil
 	return `{#copies} {table.concat(sides, " ", 1, 8)}: {shot.note}`
 end
 local each = "8 00- +00 00+ -00 ++- -++ +-- --+: each from the front, the right, behind, the left; under it from above in front, above behind, below in front, below behind; from the top, with the studs of each: "
@@ -1232,6 +1246,12 @@ local both = sidesShown(1)
 assert(both == string.gsub(each, "^8", "16") .. "Axe 1x4x1, Mug 1x1x1", both)
 local second = sidesShown(2)
 assert(second == `{each}Mug 1x1x1; things 2 to 2 of 2`, second)
+second = sidesShown(1, "ReplicatedStorage.Models.Mug")
+assert(second == string.gsub(each, "; from the top.*", ""), second)
+part(models, "Pot", Vector3.new(5, 5, 5), Vector3.new(2, 1, 2))
+second = sidesShown(1)
+assert(second == string.gsub(string.gsub(each, "^8", "24"), "; under it from", ",") .. "Axe 1x4x1, Mug 1x1x1, Pot 2x1x2", second)
+models:FindFirstChild("Pot"):Destroy()
 shot = view.cameraCapture({ action = "prepare", path = "ReplicatedStorage.Models", around = 3 }, nil, "lease")
 assert(shot.error == "ReplicatedStorage.Models has 2 things with visible parts, so none with the number 3", shot.error)
 axe.MeshContent, axe.DoubleSided = { Uri = "axe" }, false
@@ -1240,7 +1260,7 @@ assert(shapes.ok and #shapes.things == 2 and shapes.next == nil, shapes.error)
 local head = shapes.things[1]
 assert(head.path == "ReplicatedStorage.Models.Axe" and head.parts[1].kind == "Mesh" and head.parts[1].mesh == 0 and head.bytes == 8 + 12 * 6)
 local data = buffer.fromstring(head.data)
-assert(buffer.readu32(data, 0) == 4 and buffer.readu32(data, 4) == 2 and buffer.readf32(data, 8 + 12) == 1)
+assert(buffer.readu32(data, 0) == 4 and buffer.readu32(data, 4) == 2 and buffer.readf32(data, 8 + 12) == 1 and buffer.readf32(data, 8 + 2 * 12 + 4) == 1)
 assert(buffer.readu32(data, 56 + 16) == 2 and buffer.readu32(data, 56 + 20) == 3, "A face with four corners is two triangles")
 assert(shapes.things[2].parts[1].kind == "Block" and shapes.things[2].bytes == 0)
 axe.MeshContent = { Uri = "somebody else's" }
@@ -1256,6 +1276,99 @@ arch:Destroy()
 shapes = looks.looks({ shape = "Workspace.Map.Crate", first = 1 })
 local near = shapes.things[1].parts
 assert(#near == 3 and near[1].near == nil and near[3].path == "Workspace.Baseplate" and near[3].near, "What it stands on is told too")
+do
+	local cast = Workspace.Raycast
+	function Workspace.Raycast(place, from, way, params)
+		return if params.list[1] == Workspace.Terrain then { Position = Vector3.new(from.X, -1, from.Z) } else cast(place, from, way, params)
+	end
+	near = looks.looks({ shape = "Workspace.Map.Crate", first = 1 }).things[1].parts
+	Workspace.Raycast = cast
+	local ground = near[4]
+	assert(ground.path == "Workspace.Terrain" and ground.kind == "Block" and ground.near and ground.at[2] + ground.size[2] / 2 == -3, "And the terrain, as high as it is there")
+
+	local kinds = new("Folder", ReplicatedStorage, { Name = "Kinds" })
+	local inner = new("Folder", kinds, { Name = "Inner" })
+	new("SpecialMesh", part(inner, "Sword", Vector3.zero, BLOCK))
+	part(inner, "Ramp", Vector3.zero, BLOCK, { class = "WedgePart" })
+	part(kinds, "Flag", Vector3.zero, BLOCK, { class = "MeshPart", MeshContent = { Uri = "axe" }, DoubleSided = true })
+	part(kinds, "Pole", Vector3.zero, BLOCK, { class = "MeshPart", MeshContent = { Uri = "axe" }, DoubleSided = false })
+	part(kinds, "Ball", Vector3.zero, BLOCK, { Shape = Enum.PartType.Ball })
+	part(kinds, "Ghost", Vector3.zero, BLOCK, { Transparency = 1 })
+	new("Script", kinds, { Name = "Restock" })
+	shapes = looks.looks({ shape = "ReplicatedStorage.Kinds", first = 1 })
+	local kindsTold = {}
+	for _, thing in shapes.things do
+		local one = thing.parts[1] or {}
+		table.insert(kindsTold, `{string.sub(thing.path, 25)} {#thing.parts} {one.kind} {one.mesh} {one.doubleSided}`)
+	end
+	local meant = "Inner.Sword 1 Box nil nil, Inner.Ramp 1 Wedge nil nil, Flag 1 Mesh 0 true, Pole 1 Mesh 0 nil, Ball 1 Ball nil nil"
+	assert(table.concat(kindsTold, ", ") == meant and shapes.unions == nil, table.concat(kindsTold, ", "))
+	kinds:Destroy()
+	local nobody = looks.looks({ shape = "ReplicatedStorage.Nobody", first = 1 })
+	assert(nobody.ok == false and nobody.error == "Path segment 'Nobody' not found", nobody.error)
+
+	-- Studio takes some frames for each mesh, which are read side by side.
+	local many = new("Folder", ReplicatedStorage, { Name = "Many" })
+	for index = 1, 45 do
+		part(many, `Stone{index}`, Vector3.zero, BLOCK, { class = "MeshPart", MeshContent = { Uri = `stone{index}` } })
+	end
+	local jobs, due, reading, most = {}, {}, 0, 0
+	local slow = table.clone(environment)
+	slow.task = {
+		spawn = function(job)
+			local thread = coroutine.create(job)
+			jobs[thread] = true
+			assert(coroutine.resume(thread))
+		end,
+		wait = function()
+			local thread = coroutine.running()
+			if jobs[thread] then
+				table.insert(due, thread)
+				coroutine.yield()
+				return
+			end
+			local turn = due
+			due = {}
+			for _, job in turn do
+				assert(coroutine.resume(job))
+			end
+		end,
+	}
+	local assets, encoding = services.AssetService, services.EncodingService
+	local create, compress = assets.CreateEditableMeshAsync, encoding.CompressBuffer
+	function assets.CreateEditableMeshAsync(service)
+		reading += 1
+		most = math.max(most, reading)
+		slow.task.wait()
+		slow.task.wait()
+		reading -= 1
+		return create(service, { Uri = "axe" })
+	end
+	tick = 0.01
+	shapes = load("BridgeShape", slow).create(readsShapes.from).shapes({ shape = "ReplicatedStorage.Many", first = 1 })
+	tick = 0
+	assets.CreateEditableMeshAsync = create
+	assert(shapes.ok and #shapes.things == 45 and shapes.next == nil and most == 40, `{shapes.error or #shapes.things} things, {most} read at once`)
+	for _, thing in shapes.things do
+		assert(thing.parts[1].kind == "Mesh" and thing.bytes == 8 + 12 * 6, `{thing.path} is told with its triangles`)
+	end
+	-- Three of these are all that goes into one answer.
+	function encoding.CompressBuffer()
+		return buffer.create(2 * 1024 * 1024)
+	end
+	shapes = looks.looks({ shape = "ReplicatedStorage.Many", first = 41 })
+	assert(#shapes.things == 3 and shapes.next == 44, `The next answer begins with {shapes.next}`)
+	shapes = looks.looks({ shape = "ReplicatedStorage.Many", first = 44 })
+	assert(#shapes.things == 2 and shapes.next == nil, `The last one says that {shapes.next} is next`)
+	encoding.CompressBuffer = compress
+	local gone = table.clone(readsShapes.from)
+	function gone.box()
+		error("its parts are gone", 0)
+	end
+	shapes = load("BridgeShape").create(gone).shapes({ shape = "ReplicatedStorage.Many", first = 1 })
+	assert(shapes.ok == false and shapes.error == "its parts are gone", shapes.error)
+	many:Destroy()
+end
 local leaf = part(models, "Leaf", Vector3.new(5, 5, 5), Vector3.new(2, 9, 2), { Transparency = 1 })
 new("Decal", leaf, { Transparency = 0, Texture = "" })
 shot = view.cameraCapture({ action = "prepare", path = "ReplicatedStorage.Models" }, nil, "lease")
@@ -1322,6 +1435,10 @@ expect("and behind glass", nil, (string.gsub(flickers, "Sign(.-)Board", "Board%1
 between.Parent = nil
 eye.CFrame = CFrame.lookAt(Vector3.new(-203, 6, -20), Vector3.new(-200, 5, 0))
 expect("and what flickers on the far side", nil, "")
+eye.CFrame, flush.Size = CFrame.lookAt(Vector3.new(-203, 6, 60), Vector3.new(-200, 5, 0)), Vector3.new(4, 1, 2)
+expect("what flickers too far away to be seen", nil, "")
+flush.Size = Vector3.new(4, 4, 2)
+expect("and there as soon as it is larger", nil, (string.gsub(flickers, "Sign(.-)Board", "Board%1Sign")))
 eye.CFrame = CFrame.new(0, 10, -300)
 local beast = dummy("Beast", Vector3.new(0, -1.5, -240), 180)
 expect("a rig of its own kind, whose box may reach lower than what is drawn", nil, "")

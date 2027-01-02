@@ -336,6 +336,32 @@ pub(crate) fn result(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::studio::automation::play_state_tests::data_model;
+    use crate::studio::bridge::routing_tests::{edit_info, fixture, play_info};
+
+    #[test]
+    fn a_level_is_asked_of_a_window_that_is_still_coming_and_told_with_its_player() {
+        let bridge = fixture();
+        let answer = |asked: &Value| json!({ "ok": true, "client": asked["client"] });
+        let pid = std::process::id();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(300));
+                data_model(&bridge, edit_info("edit", 20), answer);
+            });
+            assert_eq!(
+                result(&json!({ "action": "show" }), &bridge, 20.0).unwrap(),
+                json!({ "ok": true, "client": false, "pid": pid, "runtimeId": "edit", "player": null })
+            );
+        });
+        let ann = play_info("ann", "edit", BRIDGE_ROLE_PLAY_CLIENT, "Ann", 20);
+        data_model(&bridge, ann, answer);
+        let asked = json!({ "action": "set", "values": { "play": 5 }, "player": "Ann" });
+        assert_eq!(
+            result(&asked, &bridge, 1.0).unwrap(),
+            json!({ "ok": true, "client": true, "pid": pid, "runtimeId": "ann", "player": "Ann" })
+        );
+    }
 
     #[test]
     fn automatic_graphics_are_set_again_where_studio_goes_back() {

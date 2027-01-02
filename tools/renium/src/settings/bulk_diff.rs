@@ -284,7 +284,9 @@ impl BlockStore<'_> {
 
 const MAX_EXTRA_ROWS: usize = 256;
 
-type Found = (Vec<BulkEdit>, Vec<(usize, usize)>);
+/// What to write, the rows that differ in more, and whether one holds another
+/// UniqueId.
+type Found = (Vec<BulkEdit>, Vec<(usize, usize)>, bool);
 
 struct Sides<'a> {
     desired: &'a BlockStore<'a>,
@@ -695,12 +697,13 @@ fn diff_paired<'a>(
         compare(sides, columns)
     })?;
     drop(compared);
-    let mut edits = Vec::new();
+    let (mut edits, mut other_ids) = (Vec::new(), false);
     for unit in found {
-        let Some((mut unit_edits, left)) = unit else {
+        let Some((mut unit_edits, left, others)) = unit else {
             return Ok(BulkDiffOutcome::Fallback);
         };
         edits.append(&mut unit_edits);
+        other_ids |= others;
         for (d, o) in left {
             left_desired.push(d);
             left_observed[o] = true;
@@ -710,24 +713,22 @@ fn diff_paired<'a>(
     left_desired.dedup();
     let build = |edits| {
         let _built = crate::app::profile::span("bulk diff patch built");
-        build_bulk_property_patch_with_rows(
+        let (mut patch, _) = build_bulk_property_patch_with_rows(
             observed_rows,
             ordinals,
             observed_packages,
             edits,
             sides.database,
             service,
-        )
+        )?;
+        patch.other_ids = other_ids;
+        Some(patch)
     };
     if left_desired.is_empty() && !left_observed.contains(&true) {
         if edits.is_empty() {
             return Ok(BulkDiffOutcome::Unchanged);
         }
-        return Ok(
-            build(edits).map_or(BulkDiffOutcome::Fallback, |(patch, _)| {
-                BulkDiffOutcome::Patch(patch)
-            }),
-        );
+        return Ok(build(edits).map_or(BulkDiffOutcome::Fallback, BulkDiffOutcome::Patch));
     }
     if sides.edited.is_some() || left_desired.len().max(count(&left_observed)) > MAX_EXTRA_ROWS {
         log_fallback(service, format_args!("extra rows exceed limit"));
@@ -785,7 +786,7 @@ fn diff_paired<'a>(
     }
     let edit_obs_rows = edits.iter().map(BulkEdit::row).collect::<Vec<_>>();
     let patch = match build(edits) {
-        Some((patch, _)) => Some(patch),
+        Some(patch) => Some(patch),
         None => {
             bulk_handled_on_extra.clear();
             for o in edit_obs_rows {
@@ -1389,7 +1390,7 @@ fn pair_columns(
 fn compare(sides: &Sides<'_>, columns: &[Column]) -> Result<Option<Found>> {
     use ExtractedValue::Json;
     let mut cells = Cells::new(sides.database, sides.service);
-    let (mut edits, mut left) = (Vec::new(), Vec::new());
+    let (mut edits, mut left, mut other_ids) = (Vec::new(), Vec::new(), false);
     let mut addresses = BTreeMap::<(usize, usize), [serde_json::Map<String, Value>; 2]>::new();
     for (name, column) in columns {
         for (d_row, o_row, desired, observed) in column {
@@ -1421,7 +1422,10 @@ fn compare(sides: &Sides<'_>, columns: &[Column]) -> Result<Option<Found>> {
                         );
                         return Ok(None);
                     }
-                    UNIQUE_ID => Cell::Same,
+                    UNIQUE_ID => {
+                        other_ids |= d != o;
+                        Cell::Same
+                    }
                     "Attributes" if [d, o].into_iter().flatten().all(Value::is_object) => {
                         let mut given = Vec::new();
                         let Some(extra) = attribute_edits(
@@ -1470,7 +1474,7 @@ fn compare(sides: &Sides<'_>, columns: &[Column]) -> Result<Option<Found>> {
             }
         }
     }
-    Ok(Some((edits, left)))
+    Ok(Some((edits, left, other_ids)))
 }
 
 /// What a row holds for a content address, under the name a document gives it.
@@ -2304,6 +2308,7 @@ fn build_bulk_property_patch_with_rows<'a>(
             expected_terrain_digest: None,
             return_old_values: false,
             package_targets,
+            other_ids: false,
         },
         node_to_row,
     ))

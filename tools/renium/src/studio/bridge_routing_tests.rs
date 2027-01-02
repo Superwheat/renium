@@ -550,6 +550,17 @@ fn a_look_at_the_studios_sends_them_nothing_and_finds_a_closed_one() {
     assert_eq!(bridge.list_bridge_clients()[0]["runtimeId"], "one");
 }
 
+#[test]
+fn a_performance_profile_limits_each_studio_once_and_no_client() {
+    let bridge = listening_fixture();
+    let client = play_info("ann", "edit", BRIDGE_ROLE_PLAY_CLIENT, "Ann", 20);
+    let _client = handshake(&bridge, 0, &client).unwrap();
+    assert_eq!(bridge.list_bridge_clients().len(), 1);
+    assert_eq!(bridge.limited_studios(), HashSet::new());
+    let _edit = [0, 1].map(|channel| handshake(&bridge, channel, &edit_info("edit", 20)).unwrap());
+    assert_eq!(bridge.limited_studios(), [std::process::id()].into());
+}
+
 /// The connected Studios take values as patches, as those with our plugin do.
 pub(crate) fn take_patches(bridge: &BridgeServer) {
     let mut sockets = bridge.channels[0].sockets.lock().unwrap();

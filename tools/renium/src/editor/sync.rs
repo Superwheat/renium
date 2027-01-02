@@ -890,6 +890,7 @@ pub(super) mod transaction_recovery_tests {
             expected_terrain_digest: None,
             return_old_values: false,
             package_targets: Vec::new(),
+            other_ids: false,
         };
         let row = |names: [&str; 3], ordinals: [usize; 3], anchor_only| EditorInstanceDescriptor {
             path_segments: names.map(String::from).into(),
@@ -13791,6 +13792,7 @@ pub(crate) mod sync_tests {
             expected_terrain_digest: None,
             return_old_values: false,
             package_targets: Vec::new(),
+            other_ids: false,
         };
         let joint = EditorPropertyChange {
             service: "Workspace".into(),
@@ -13867,6 +13869,7 @@ pub(crate) mod sync_tests {
             expected_terrain_digest: None,
             return_old_values: false,
             package_targets: Vec::new(),
+            other_ids: false,
         };
         let large = EditorBulkPropertyPatch {
             field_count: 200_000,
@@ -13961,6 +13964,7 @@ pub(crate) mod sync_tests {
                     expected_terrain_digest: None,
                     return_old_values: false,
                     package_targets: Vec::new(),
+                    other_ids: false,
                 }],
                 ..Default::default()
             };
@@ -14970,6 +14974,7 @@ mod saved_field_review_tests {
                 expected_terrain_digest: None,
                 return_old_values: false,
                 package_targets: Vec::new(),
+                other_ids: false,
             }],
             ..Default::default()
         };

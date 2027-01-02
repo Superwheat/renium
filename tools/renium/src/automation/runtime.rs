@@ -8184,6 +8184,39 @@ mod tests {
     }
 
     #[test]
+    fn what_is_for_one_player_waits_for_that_player_alone() {
+        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
+        let root = reopen_project("one-player", None);
+        let (bridge, state) = (fixture(), automation::State::default());
+        let _edit = connect(&bridge, 0, edit_info("own", 5));
+        let keys = json!([{ "action": "key-press", "key": "E" }]);
+        for (operation, mut asked) in [
+            (op::INPUT, json!({ "actions": keys })),
+            (
+                op::RECORD_START,
+                json!({ "fps": 30, "quality": 80, "client": true }),
+            ),
+        ] {
+            let context = bind_as_command(&state, &bridge, &root, operation, &asked);
+            let refused = |asked: &Value| {
+                automation_dispatch_operation(operation, &context, asked, &bridge, 1.0, false)
+                    .unwrap_err()
+                    .to_string()
+            };
+            assert_eq!(
+                refused(&asked),
+                "No play client is connected: Play is stopped or still starting. Start it with rbx play -s"
+            );
+            asked["player"] = json!("Ann");
+            assert_eq!(
+                refused(&asked),
+                "No Play session is running. `rbx play -s` starts one"
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_studio_that_kept_its_older_plugin_over_an_update_says_so() {
         use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
         let root = reopen_project("older-plugin", None);

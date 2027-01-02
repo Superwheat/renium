@@ -6,10 +6,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
+import sys
 import time
 
-from run import FIXTURES, HEADLESS, Context, Scenario
+from run import FIXTURES, HEADLESS, Context, Scenario, ScenarioSkip
 
 WORKSPACE = "instances/Workspace.renium"
 SERVER = "instances/ServerScriptService.renium"
@@ -256,6 +258,8 @@ OLDER_FORMAT = b"RBSSET\0\x0b"
 def an_older_store_keeps_its_values(ctx: Context):
     """SYNC-421: a store from before today's format, as those of the fixture are, loses nothing when a pull takes in
     only the instance that came to Studio, got another name or went."""
+    if sys.platform == "darwin":
+        raise ScenarioSkip("on the Mac Studio tells the UniqueId of each service, so the first pull writes every older store in today's format")
     ctx.close_studio()
     # A place with the UniqueIds of the files, so that the first pull finds them alike and leaves them as they are.
     (ctx.root / ctx.place).unlink()
@@ -272,10 +276,6 @@ def an_older_store_keeps_its_values(ctx: Context):
             shutil.copyfile(before, store)
             ctx.open_studio()
             ctx.rbx("pl", timeout=120)
-            if store.read_bytes()[:8] != OLDER_FORMAT:
-                # On the Mac Studio tells the UniqueId of each service, which the first pull writes into every store.
-                shutil.copyfile(before, store)
-                ctx.rbx("ps", "--yes", timeout=120)
             ctx.expect(store.read_bytes()[:8] == OLDER_FORMAT, "the store is no longer one of the older format")
             ctx.luau(step + " return true")
             ctx.rbx("pl", timeout=120)
@@ -364,6 +364,39 @@ def scripts_whose_names_no_file_can_have(ctx: Context):
     ctx.expect(not ctx.rbx("pl", timeout=180).get("changedPaths"), "a pull after the push finds nothing")
 
 
+def studios_ids_come_with_the_next_pull(ctx: Context):
+    """SYNC-422: files from before, whose instances Studio has made anew since, go back by a push that sends
+    one value; the next pull brings Studio's UniqueIds of all of them and another finds nothing."""
+    store = "instances/ReplicatedStorage.renium"
+    ctx.open_studio()
+
+    def ids() -> dict:
+        told = ctx.rbx("vc-textconv", store, timeout=60).stdout
+        return {line.split(" [")[0]: line.split()[-1] for line in told.splitlines() if re.match(r"ReplicatedStorage\S* \[", line)}
+
+    older = {path: path.read_bytes() for path in (ctx.root / "instances").glob("*.renium")}
+    first = ids()
+    ctx.luau("game.ReplicatedStorage.Shared:Destroy() return true")
+    ctx.rbx("ps", "--yes", "--replace-studio", timeout=120)
+    ctx.rbx("pl", timeout=120)
+    made = ids()
+    shared = "ReplicatedStorage/Shared"
+    ctx.expect(made.get(shared, first[shared]) != first[shared], f"Studio made it anew: {first}, {made}")
+    for name, args in {"One": ["--replace-studio"], "Two": []}.items():
+        ctx.luau("game.Lighting.Brightness = 3.5 return true")
+        ctx.rbx("pl", timeout=120)
+        for path, held in older.items():
+            path.write_bytes(held)
+        ctx.rbx("ps", "--yes", *args, timeout=120)
+        ctx.expect(ctx.luau("return game.Lighting.Brightness") != 3.5 and ids()[shared] == first[shared], f"the push {args} sent the value and left the files theirs")
+        ctx.luau(f"Instance.new('Folder', game.ReplicatedStorage).Name = '{name}' return true")
+        ctx.rbx("pl", timeout=120)
+        now = ids()
+        wrong = {path: [now.get(path), was] for path, was in made.items() if now.get(path) != was}
+        ctx.expect(not wrong and f"ReplicatedStorage/{name}" in now, f"after the push {args} the pull left {wrong} in {now}")
+        ctx.expect(not ctx.rbx("pl", timeout=120).get("changedPaths"), f"after the push {args} a later pull finds nothing")
+
+
 SCENARIOS = [
     Scenario("SYNC-401", "edits push themselves", "small", edits_push_themselves),
     Scenario("SYNC-402", "values the engine keeps its way", "small", values_the_engine_keeps_its_way),
@@ -376,5 +409,6 @@ SCENARIOS = [
     Scenario("SYNC-409", "a push leaves the view and the undo of Studio", "small", a_push_leaves_the_view_and_the_undo_of_studio),
     Scenario("SYNC-419", "scripts whose names no file can have", "small", scripts_whose_names_no_file_can_have),
     Scenario("SYNC-421", "an older store keeps its values", "small", an_older_store_keeps_its_values),
+    Scenario("SYNC-422", "Studio's ids come with the next pull", "small", studios_ids_come_with_the_next_pull),
     Scenario("SYNC-418", "lists name what a push takes", "small", lists_name_what_a_push_takes),
 ]

@@ -1440,7 +1440,7 @@ pub(crate) enum BulkSourcemapPolicy {
 pub(crate) fn bulk_patches_sourcemap_policy(
     patches: &[crate::editor::types::EditorBulkPropertyPatch],
 ) -> BulkSourcemapPolicy {
-    if patches.is_empty() {
+    if patches.is_empty() || patches.iter().any(|patch| patch.other_ids) {
         return BulkSourcemapPolicy::Deny;
     }
     let mut has_property = false;
@@ -1490,9 +1490,12 @@ pub(crate) fn bulk_patches_allow_preserved_sourcemap(
 pub(super) struct ValuesAlone(Option<BulkSourcemapPolicy>);
 
 impl ValuesAlone {
-    pub(super) fn of(plan: &ReconcilePushPlan) -> Self {
+    pub(super) fn of(
+        plan: &ReconcilePushPlan,
+        sides: (&ProjectSnapshot, &ProjectSnapshot),
+    ) -> Self {
         let policy = || bulk_patches_sourcemap_policy(&plan.bulk_property_patches);
-        Self(is_bulk_only_values_plan(plan).then(policy))
+        Self(is_bulk_only_values_plan(plan, sides).then(policy))
     }
 
     /// Whether Studio said that it holds them as they were sent.
@@ -1501,7 +1504,13 @@ impl ValuesAlone {
     }
 }
 
-fn is_bulk_only_values_plan(plan: &ReconcilePushPlan) -> bool {
+/// Whether `plan` sends values alone, and the stores of the files that it
+/// sends nothing of are Studio's.
+fn is_bulk_only_values_plan(
+    plan: &ReconcilePushPlan,
+    (files, studio): (&ProjectSnapshot, &ProjectSnapshot),
+) -> bool {
+    let sent = |path: &PathBuf| plan.bulk_property_paths.contains(path);
     !plan.bulk_property_patches.is_empty()
         && plan.changed_paths.is_empty()
         && plan.target_settings_ids.is_empty()
@@ -1509,6 +1518,7 @@ fn is_bulk_only_values_plan(plan: &ReconcilePushPlan) -> bool {
         && plan.extra_property_changes.is_empty()
         && plan.instance_deletes.is_empty()
         && plan.property_removals.is_empty()
+        && (files.unlike_stores(studio).into_iter()).all(|(path, _)| sent(path))
 }
 
 pub(super) fn summary_has_pending_or_unsupported(summary: &Map<String, Value>) -> bool {
@@ -3329,7 +3339,7 @@ fn push_compared_project(
         fallback.inline_release_tracking = None;
         fallback
     });
-    let mut is_bulk_only_values_push = is_bulk_only_values_plan(&plan);
+    let mut is_bulk_only_values_push = is_bulk_only_values_plan(&plan, (&project, &aligned));
     let sourcemap_policy = bulk_patches_sourcemap_policy(&plan.bulk_property_patches);
     let mut pushed = push_staged_project(
         context,
@@ -6250,6 +6260,7 @@ mod stores_read_tests {
             expected_terrain_digest: None,
             return_old_values: false,
             package_targets: Vec::new(),
+            other_ids: false,
         };
         let mut proved = Map::new();
         proved.insert("exactRetained".into(), Value::Bool(true));
@@ -6963,6 +6974,71 @@ mod stores_read_tests {
                     .iter()
                     .any(|row| row.settings_id.as_deref() == Some("ws-ref")),
             "unchanged Workspace ObjectValue referring to class-changed ReplicatedStorage target must be resent"
+        );
+    }
+
+    /// No push sends the UniqueIds of the files, so where they are not Studio's
+    /// the next pull still has to bring those.
+    #[test]
+    fn a_push_of_values_beside_other_ids_leaves_the_pull_something_to_do() {
+        use crate::settings::bytecode::{
+            SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance,
+            encode_settings_bytecode,
+        };
+        let store = |service: &str, (id, transparency): (u32, f64)| {
+            let root =
+                SettingsBytecodeInstance::new("root".into(), service.into(), service.into(), None);
+            let (name, class) = ("Part".into(), "Part".into());
+            let mut part = SettingsBytecodeInstance::new("part".into(), name, class, Some(0));
+            let id = json!({"_type": "UniqueId", "value": format!("{id:032x}")});
+            part.properties.insert("UniqueId".into(), id);
+            (part.properties).insert("Transparency".into(), json!(transparency));
+            let document = SettingsBytecode {
+                version: SETTINGS_BINARY_VERSION,
+                instances: vec![root, part],
+            };
+            let path = PathBuf::from(format!("instances/{service}.renium"));
+            let store = encode_settings_bytecode(&document).unwrap();
+            (path, SnapshotEntry::file(store))
+        };
+        let snapshot = |workspace, storage| ProjectSnapshot {
+            entries: PathMap::from([
+                store("Workspace", workspace),
+                store("ReplicatedStorage", storage),
+            ]),
+        };
+        let studio = snapshot((1, 0.5), (2, 0.0));
+        let leaves_as_pulled = |workspace, storage| {
+            let files = snapshot(workspace, storage);
+            let (mut prepared, mut patches) = (HashMap::new(), BulkPatches::new());
+            let differences = collect_delta_bulk_differences(
+                (&files, &studio),
+                &BulkStores::All,
+                StoresRead::Changed,
+                &mut prepared,
+                &mut patches,
+            )
+            .unwrap();
+            let plan = plan_with_bulk_patches(
+                (StoresRead::Changed, false, true),
+                (&files, &studio),
+                &differences,
+                &mut prepared,
+                patches,
+            )
+            .unwrap();
+            assert_eq!(plan.bulk_property_paths.len(), 1);
+            let landed = Map::from_iter([("exactRetained".into(), json!(true))]);
+            ValuesAlone::of(&plan, (&files, &studio)).landed(&landed)
+        };
+        assert!(leaves_as_pulled((1, 0.0), (2, 0.0)));
+        assert!(
+            !leaves_as_pulled((9, 0.0), (2, 0.0)),
+            "the store it writes a value of has another id"
+        );
+        assert!(
+            !leaves_as_pulled((1, 0.0), (9, 0.0)),
+            "a store it sends nothing of has another id"
         );
     }
 }

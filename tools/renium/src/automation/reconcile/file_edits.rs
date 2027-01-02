@@ -1092,7 +1092,7 @@ impl MergedEdits {
         staged.extend(supporting_settings_scopes(context, &changes.studio)?);
         let staged = (staged, &*plan.changed_paths);
         let virtual_files = push_flow::stage_sent_paths(stage, staged, &merged, composed)?;
-        let values = push_flow::ValuesAlone::of(&plan);
+        let values = push_flow::ValuesAlone::of(&plan, (&merged, aligned));
         let has_adapters =
             (stage.loaded.as_ref()).is_some_and(|loaded| !loaded.project.adapters.is_empty());
         // Studio's own changes stay the ones that the files lack.

@@ -72,6 +72,7 @@
 - **Keeping an instance whose contents the other side deleted.** When a decision (`rbx lon --resolve`, `rbx vcm --prefer`) keeps an instance that the other side deleted, it now keeps everything inside it, and references between those instances no longer ask again. It could come back empty.
 - **Instance deleted in the files and moved elsewhere in Studio.** `rbx pl` and `rbx ps` now report it as one conflict and both decisions work. A pull could undo the deletion or lose the moved instance after the decision.
 - **`git stash pop` and `git checkout` after Git brought an instance back.** Studio gives such an instance a new id, and the next pull wrote it into the store, which Git then took for a change and refused to touch. New ids alone are no longer a change to Git.
+- **Pull after older files went back to Studio.** Where a push sent values alone of files from before, such as those of an earlier commit, `rbx pl` left the `UniqueId`s of these files in the stores. They changed only with a later pull of something else in the same service.
 - **`rbx init --with git` when Git refuses.** It no longer leaves a `.gitattributes` in the folder.
 - **VS Code warning about `studioHeadlessTurns`.** After `rbx cfg set studioHeadlessTurns true`, the extension no longer calls it an unknown setting.
 - **Scripts with `const`**, which Roblox takes as a word of Luau now. `rbx ck`, edits, `rbx l` and `rbx test --offline` called them invalid. Renium's own Luau is 0.728 now, it was 0.709.

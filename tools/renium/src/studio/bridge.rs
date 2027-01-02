@@ -2913,19 +2913,25 @@ impl BridgeServer {
             parameters.get("action").and_then(Value::as_str),
             Some("use" | "advanced")
         ) {
-            let mut found = HashSet::new();
-            for channel in &self.channels {
-                for snapshot in Self::cached_channel_snapshots(channel) {
-                    if Self::role_matches_target(&snapshot.role_key, BridgeTarget::Main)
-                        && let Ok(pid) = Self::studio_pid_for_peer(&snapshot.peer, snapshot.port)
-                    {
-                        found.insert(pid);
-                    }
-                }
-            }
-            pids.extend(found);
+            pids.extend(self.limited_studios());
         }
         manager.command_with_enrollments(parameters, &pids)
+    }
+
+    /// The processes that a performance profile limits: those of the Edit windows
+    /// and of the servers of tests.
+    fn limited_studios(&self) -> HashSet<u32> {
+        let mut found = HashSet::new();
+        for channel in &self.channels {
+            for snapshot in Self::cached_channel_snapshots(channel) {
+                if Self::role_matches_target(&snapshot.role_key, BridgeTarget::Main)
+                    && let Ok(pid) = Self::studio_pid_for_peer(&snapshot.peer, snapshot.port)
+                {
+                    found.insert(pid);
+                }
+            }
+        }
+        found
     }
 
     fn check_for_update(

@@ -3392,6 +3392,34 @@ mod tests {
     }
 
     #[test]
+    fn the_worst_frames_of_a_server_hold_nothing_that_its_window_draws() {
+        use super::super::Worst;
+        let inside = |whose| {
+            let read = Worst::read("scripts").unwrap();
+            let question = Question {
+                worst: Some((&read, "scripts")),
+                whose,
+                ..question(None)
+            };
+            let mut study = Study::new();
+            study.whose = whose;
+            study.segment(recorded(2), &question);
+            let study = study.summed();
+            let worst = study.worst([Ok(recorded(2))].into_iter(), &question, "scripts", None);
+            worst.unwrap()["frames"].to_string()
+        };
+        let [window, server] = [Whose::default(), Whose::Server].map(inside);
+        assert!(
+            window.contains("Pets") && window.contains("Prepare"),
+            "{window}"
+        );
+        assert!(
+            server.contains("Pets") && !server.contains("Prepare"),
+            "{server}"
+        );
+    }
+
+    #[test]
     fn each_variant_is_told_beside_the_first() {
         let names = ["all", "half", "same"];
         let mut frames = vec![(None, 500, 0)];

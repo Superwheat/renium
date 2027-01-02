@@ -7791,6 +7791,7 @@ mod source_change_tests {
             expected_terrain_digest: None,
             return_old_values: false,
             package_targets: Vec::new(),
+            other_ids: false,
         }
     }
 
