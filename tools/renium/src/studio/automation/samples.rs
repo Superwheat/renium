@@ -296,6 +296,59 @@ mod tests {
     }
 
     #[test]
+    fn a_call_is_set_against_its_first_run_in_this_studio() {
+        use std::cell::RefCell;
+        let bridge = crate::studio::bridge::routing_tests::fixture();
+        let asked = RefCell::new(Vec::new());
+        let speed = |speed: f64, call: &str| {
+            let run = |parameters: &Value| {
+                asked.borrow_mut().push(parameters.clone());
+                Ok(json!({"state": {
+                    "times": [0.0, 1.0], "series": {"speed": [speed, speed]}, "problem": "no root",
+                }}))
+            };
+            finish(
+                &run,
+                &bridge,
+                Some("1"),
+                &json!(["a_call_is_set_against", call]),
+            )
+            .unwrap()
+        };
+        let first = speed(10.0, "hold W");
+        assert_eq!(
+            first[1..],
+            ["speed: always 10", "some frames could not be read: no root"]
+        );
+        assert_eq!(speed(99.0, "hold S").len(), 3, "another call");
+        for now in [20.0, 30.0] {
+            let later = speed(now, "hold W");
+            assert_eq!(later[1], format!("speed: always {now}"));
+            assert!(
+                later[2].starts_with("  first run, ") && later[2].ends_with(" ago: always 10"),
+                "{later:?}"
+            );
+        }
+        assert!(asked.borrow().iter().all(|asked| asked["collect"] == RUNNER
+            && asked["stop"] == true
+            && asked["player"] == "1"));
+
+        let sent = RefCell::new(Value::Null);
+        let run = |parameters: &Value| {
+            sent.replace(parameters.clone());
+            bail!("speed is not a number")
+        };
+        let told = start(&run, Some("1"), &["hum(me).WalkSpeed".to_string()]).unwrap_err();
+        assert!(told.to_string().starts_with("Nothing was sent"), "{told}");
+        let sent = sent.take();
+        assert_eq!(
+            [&sent["detach"], &sent["client"]],
+            [&json!(RUNNER), &json!(true)]
+        );
+        assert!(sent["code"].as_str().unwrap().contains("hum(me).WalkSpeed"));
+    }
+
+    #[test]
     fn a_sampler_is_valid_luau_for_expressions_tables_and_chunks() {
         for written in [
             "root(me).Position.Y",
