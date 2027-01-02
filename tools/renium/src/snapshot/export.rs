@@ -7143,7 +7143,19 @@ mod publication_tests {
         for stage in [&next, &beside] {
             assert_eq!(baseline(&stage.project_root).unwrap(), ours);
         }
-        drop((next, beside));
+        drop(beside);
+        // A file as it was is not copied again: this text stays in the stage.
+        let kit = "shared/Kit.luau";
+        let staged = next.project_root.join(kit);
+        let written = fs::metadata(root.join(kit)).unwrap().modified().unwrap();
+        fs::write(&staged, "return 9").unwrap();
+        let file = fs::File::options().write(true).open(&staged).unwrap();
+        file.set_modified(written).unwrap();
+        drop((file, next));
+        let last = send();
+        assert_eq!(last.container, place);
+        assert_eq!(fs::read_to_string(&staged).unwrap(), "return 9");
+        drop(last);
         drop_sent_stages();
         crate::system::files::wait_for_discards();
         assert!(!place.exists());
