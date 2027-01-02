@@ -1498,6 +1498,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_button_that_is_disabled_is_not_pressed() {
+        let bridge = crate::studio::bridge::routing_tests::fixture();
+        let side = Side {
+            bridge: &bridge,
+            target: BridgeTarget::Edit,
+            player: None,
+        };
+        let before = State {
+            shown: None,
+            panels: Vec::new(),
+        };
+        let item = json!({ "id": "user_Fruit.lua_Tools_open", "text": "Fruit", "enabled": false });
+        let item: Item = serde_json::from_value(item).unwrap();
+        let told = press(&side, &Host::Window(0), &before, &item, &[]).unwrap_err();
+        assert_eq!(told.to_string(), "\"Fruit\" is disabled right now");
+    }
+
+    #[test]
     fn a_name_nothing_has_is_answered_with_those_there_are() {
         let told = |shown: Value, name: &str| {
             let panel = Panel {

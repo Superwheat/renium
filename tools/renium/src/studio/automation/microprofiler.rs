@@ -685,6 +685,34 @@ mod tests {
     }
 
     #[test]
+    fn recordings_are_compared_in_turns_or_told_what_they_lack() {
+        for count in [0, 1, 3] {
+            let told = compare(&vec![PathBuf::from("a.gprx"); count], 16.7).unwrap_err();
+            assert!(told.to_string().contains("in turns"), "{told}");
+        }
+        let folder = crate::tests::support::temp_dir("compared");
+        let page = folder.join("phone.html");
+        fs::write(&page, include_bytes!("fixtures/microprofiler.x.html")).unwrap();
+        let told = compare_variants(&page, &["a", "b", "c"], 16.7).unwrap_err();
+        assert!(
+            (told.to_string()).ends_with("of the two rounds of 3 variants that a comparison needs: give more --seconds, or fewer variants at once"),
+            "{told}"
+        );
+        let question = Question {
+            top: 3,
+            scope: Some("no such scope"),
+            ..Question::default()
+        };
+        let gone = PathBuf::from("gone.gprx");
+        let told = overview(&[page.clone(), gone], question).unwrap();
+        let lines = told["captures"].as_array().unwrap();
+        let line = lines[0].as_str().unwrap();
+        assert!(line.starts_with(&format!("{}: ", page.display())), "{line}");
+        assert!(line.ends_with("; no such scope"), "{line}");
+        assert!(lines[1].as_str().unwrap().contains("Cannot open gone.gprx"));
+    }
+
+    #[test]
     fn a_held_window_is_named_wherever_its_frames_are_judged() {
         let held = json!({"held": "Studio drew 15 of 60 frames a second", "viewport": "800x600"});
         let free = json!({"viewport": "1153x520, quality 21"});

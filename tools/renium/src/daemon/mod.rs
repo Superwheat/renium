@@ -2472,6 +2472,40 @@ mod named_daemon_port_tests {
         assert_eq!(ports("renium mcp --ports 8791,8792"), None);
     }
 
+    #[test]
+    fn a_port_that_is_taken_says_who_may_have_it() {
+        let held = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let said = |error: io::Error| format!("{:#}", port_error(port, error));
+        let taken = said(TcpListener::bind(("127.0.0.1", port)).unwrap_err());
+        assert!(
+            taken.starts_with(&format!("Port {port} is held by another program")),
+            "{taken}"
+        );
+        let refused = said(io::ErrorKind::PermissionDenied.into());
+        assert!(
+            refused.starts_with(&format!("Could not listen on port {port}: ")),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn no_wait_helps_where_several_studios_fit() {
+        let failure = |detail: Option<Value>| {
+            anyhow::Error::from(automation::DaemonFailure {
+                code: "ambiguous_studio".into(),
+                message: "Two Studios fit".into(),
+                detail,
+            })
+            .context("Could not bind")
+        };
+        assert!(fits_several(&failure(Some(
+            json!({ "candidates": [1, 2] })
+        ))));
+        assert!(!fits_several(&failure(Some(json!({ "pid": 1 })))));
+        assert!(!fits_several(&failure(None)));
+    }
+
     use super::*;
     use std::cell::RefCell;
     use std::collections::BTreeSet;

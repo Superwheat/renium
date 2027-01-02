@@ -145,7 +145,7 @@ end
 do
 	local runtime = fs.readFile("tools/plugin_ws_bridge/BridgePluginRuntime.module.luau")
 	local begin = assert(runtime:find("local function getDefaultTransportProperties(", 1, true))
-	local finish = assert(runtime:find("\n\tlocal function sanitizePropertySchemaEntry(", begin, true))
+	local finish = assert(runtime:find("\n\tgetClassPropertySchema = function(", begin, true))
 	local defaultsOf = luau.load(runtime:sub(begin, finish - 1) .. "\nreturn getDefaultTransportProperties", { environment = {
 		Instance = { new = function() return { CollisionFidelity = "Default", Transparency = 0, Destroy = function() end } end },
 		DEFAULT_TRANSPORT_PROPERTY_CACHE = {}, NO_DEFAULTS = {},

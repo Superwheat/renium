@@ -72,7 +72,7 @@ local function studio(schemas, fresh, exportAll)
 		tostring = function(value) return if typeof(value) == "Enum" then string.gsub(tostring(value), "^Enum%.", "") else tostring(value) end,
 		CODEC_VERSION = "codec", EXPORT_ALL_PROPERTIES = exportAll == true,
 		ALLOWED_SERVICES = {}, NO_DEFAULTS = {}, NO_PROPERTIES = {},
-		CLASS_PROPERTY_SCHEMA_CACHE = {}, DEFAULT_TRANSPORT_PROPERTY_CACHE = {}, PROPERTY_SCHEMAS_BY_CLASS = schemas, EXTERNAL_PROPERTY_SCHEMAS_BY_CLASS = schemas,
+		CLASS_PROPERTY_SCHEMA_CACHE = {}, DEFAULT_TRANSPORT_PROPERTY_CACHE = {}, PROPERTY_SCHEMAS_BY_CLASS = schemas,
 		demandSerializerGate = { Fire = function() end },
 		Instance = { new = function(className) return fresh(className) end },
 		IdentityModule = made.identity,

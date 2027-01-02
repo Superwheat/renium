@@ -4433,16 +4433,32 @@ fn leftover_test_processes(edit_pid: u32) -> Vec<u32> {
 
 /// The windows of tests that ended, and when. Studio has closed the place and
 /// saved then, but its process takes up to half a minute to go.
-static ENDED_WINDOWS: std::sync::Mutex<Vec<(u32, u32, Instant)>> =
-    std::sync::Mutex::new(Vec::new());
+static ENDED_WINDOWS: std::sync::Mutex<Vec<EndedWindow>> = std::sync::Mutex::new(Vec::new());
+
+struct EndedWindow {
+    edit: u32,
+    pid: u32,
+    at: Instant,
+    is_player: bool,
+}
 
 /// Notes windows of a test of the Edit window `edit` that have ended. That of an
 /// ordinary Play is the Edit window itself, which goes on.
-fn note_ended_windows(edit: u32, windows: impl IntoIterator<Item = u32>) {
+fn note_ended_windows(
+    edit: u32,
+    windows: impl IntoIterator<Item = u32>,
+    is_player: impl Fn(u32) -> bool,
+) {
     let at = Instant::now();
     let windows = windows.into_iter().filter(|pid| *pid != edit);
-    crate::system::LockRecover::lock_recover(&ENDED_WINDOWS)
-        .extend(windows.map(|pid| (edit, pid, at)));
+    crate::system::LockRecover::lock_recover(&ENDED_WINDOWS).extend(windows.map(|pid| {
+        EndedWindow {
+            edit,
+            pid,
+            at,
+            is_player: is_player(pid),
+        }
+    }));
 }
 
 /// The windows of a test that `edit_pid` runs, without those of an earlier one
@@ -4452,20 +4468,23 @@ fn running_test_processes(edit_pid: u32) -> Vec<u32> {
 }
 
 fn without_ended(mut windows: Vec<u32>) -> Vec<u32> {
-    let ended = ended_windows(None);
+    let ended = ended_windows(|_| true);
     windows.retain(|pid| !ended.contains(pid));
     windows
 }
 
-/// The windows of the ended tests of one Edit window, or of all, whose
-/// processes are still there.
-fn ended_windows(edit: Option<u32>) -> Vec<u32> {
+/// The `asked` windows of ended tests whose processes are still there.
+fn ended_windows(asked: impl Fn(&EndedWindow) -> bool) -> Vec<u32> {
     let mut ended = crate::system::LockRecover::lock_recover(&ENDED_WINDOWS);
-    ended.retain(|(_, pid, at)| at.elapsed() < Duration::from_secs(60) && remains(*pid));
-    let own = ended
-        .iter()
-        .filter(|(of, ..)| edit.is_none_or(|edit| edit == *of));
-    own.map(|(_, pid, _)| *pid).collect()
+    ended.retain(|window| window.at.elapsed() < Duration::from_secs(60) && remains(window.pid));
+    let asked = ended.iter().filter(|window| asked(window));
+    asked.map(|window| window.pid).collect()
+}
+
+/// Those of the last test of an Edit window whose end Studio could take for the
+/// end of the next test. Its players are not waited for.
+fn ended_servers(edit: u32) -> Vec<u32> {
+    ended_windows(|window| window.edit == edit && !window.is_player)
 }
 
 /// Whether a process is there, also one that has ended but that nobody has
@@ -4478,7 +4497,7 @@ fn remains(pid: u32) -> bool {
     return unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
 }
 
-/// Windows of the last test that stand still. When its server ends between the
+/// The server of the last test, which stands still. When it ends between the
 /// request for a test and the start of the new server, Studio takes that for
 /// the end of the new test, whose server then never learns what it is to run.
 struct StandingStill(Vec<u32>);
@@ -4577,7 +4596,7 @@ fn close_test_processes(edit: u32, mut pids: Vec<u32>) -> Vec<u32> {
             5,
             format_args!("[renium] closed leftover Studio test processes: {pids:?}"),
         );
-        note_ended_windows(edit, pids.iter().copied());
+        note_ended_windows(edit, pids.iter().copied(), |_| false);
     }
     pids
 }
@@ -5379,9 +5398,9 @@ impl LaunchWatch {
     fn hold_last_test(&mut self) {
         // One that is ending has no command line any more that tells its test,
         // so the list of those that ended is all there is.
-        let going = ended_windows(Some(self.edit_pid.unwrap_or_default()));
-        self.follows = !going.is_empty();
-        self.last_test = Some(StandingStill::new(going));
+        let edit = self.edit_pid.unwrap_or_default();
+        self.follows = !ended_windows(|window| window.edit == edit).is_empty();
+        self.last_test = Some(StandingStill::new(ended_servers(edit)));
     }
 
     /// Whether the window of the test's server runs.
@@ -9554,19 +9573,22 @@ pub(crate) fn stop_play_session(
     (runtimes.filter_map(Value::as_str)).for_each(fps::put_back_in);
     let outlived = (state.running.iter()).any(|client| has_ended(&state.status, client));
     let mut connected = HashSet::new();
+    let mut players = HashSet::new();
     let mut frozen = None;
     let mut result = if !ask_edit && state.closing.is_empty() {
         state.status
     } else {
         let request = json!({ "stop": true, "launchNonce": launch_nonce });
         loop {
-            connected.extend(
-                state
-                    .running
-                    .iter()
-                    .chain(&state.closing)
-                    .filter_map(|client| u32::try_from(client["pid"].as_u64()?).ok()),
-            );
+            for client in state.running.iter().chain(&state.closing) {
+                let Some(pid) = client["pid"].as_u64().and_then(|pid| pid.try_into().ok()) else {
+                    continue;
+                };
+                connected.insert(pid);
+                if client["role"] == BRIDGE_ROLE_PLAY_CLIENT {
+                    players.insert(pid);
+                }
+            }
             let tests = connected.iter().filter(|pid| Some(**pid) != engine);
             tests.copied().for_each(shortage::closes);
             if ask_runtimes {
@@ -9655,7 +9677,7 @@ pub(crate) fn stop_play_session(
     if Instant::now() < deadline
         && let Ok(edit) = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id)
     {
-        note_ended_windows(edit, connected);
+        note_ended_windows(edit, connected, |pid| players.contains(&pid));
     }
     let closed =
         close_leftover_test_processes(bridge, edit_runtime_id, Duration::from_secs(5), wait);
@@ -10935,10 +10957,19 @@ mod play_state_tests {
     fn a_start_leaves_the_windows_of_an_ended_test_alone_while_they_go() {
         let (going, gone, new) = (std::process::id(), 0x7fff_fff0, 0x7fff_fff4);
         // An ordinary Play runs in the Edit window, which nobody may hold.
-        note_ended_windows(going, [going]);
-        assert!(ended_windows(Some(going)).is_empty());
-        note_ended_windows(1, [going, gone]);
+        note_ended_windows(going, [going], |_| false);
+        assert!(ended_servers(going).is_empty());
+        note_ended_windows(1, [going, gone], |_| false);
         assert_eq!(without_ended(vec![going, gone, new]), [gone, new]);
+    }
+
+    #[test]
+    fn a_start_does_not_wait_for_the_players_of_the_last_test() {
+        let (edit, here) = (0x7fff_fff1, std::process::id());
+        for (is_player, awaited) in [(true, &[][..]), (false, &[here])] {
+            note_ended_windows(edit, [here], |_| is_player);
+            assert_eq!(ended_servers(edit), awaited);
+        }
     }
 
     #[test]
@@ -11052,6 +11083,21 @@ mod play_state_tests {
             "error": "DataModel stopped",
         })));
         assert!(play_status_is_running(&json!({ "running": true })));
+    }
+
+    #[test]
+    fn players_come_and_go_only_in_a_test_that_runs() {
+        let bridge = crate::studio::bridge::routing_tests::fixture();
+        let told = add_test_players_result(&bridge, 1, &|_| {}).unwrap_err();
+        assert!(
+            (told.to_string()).starts_with("No play test is running; start one"),
+            "{told}"
+        );
+        let told = leave_test_result(&bridge, 1, 0.0).unwrap_err();
+        assert!(
+            (told.to_string()).starts_with("No play server is connected; --leave"),
+            "{told}"
+        );
     }
 
     #[test]

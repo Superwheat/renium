@@ -788,6 +788,11 @@ fn prepare_camera_for_encode(
         .attributes
         .values_mut()
         .for_each(crate::settings::held::resolve_all);
+    for value in camera.attributes.values_mut() {
+        if let Some(canonical) = canonical_attribute_value(value) {
+            *value = canonical;
+        }
+    }
     let has_ref = camera
         .properties
         .values()
@@ -2676,30 +2681,12 @@ fn changed_rows<'a>(
     if !(kept || check_told_in_place()) {
         return whole("nothing tells every instance for the stored one at its place");
     }
-    // The alignment puts the stored camera back before it compares anything
-    // where the state's camera carries the stored one's id. Under another id
-    // it knows the camera only once it matched the instances, and puts a
-    // stored camera that names an instance by its place back in another form
-    // than it compares: that one it decides.
-    let camera_by_id = now
-        .viewport_camera
-        .is_none_or(|camera| places.ids[camera] == written_ids[camera]);
-    if !camera_by_id
-        && camera_names_a_place
-        && let Some((stored, captured)) = &camera_pair
-        && (!crate::settings::held::same_properties(&stored.properties, &captured.properties)
-            || stored.attributes != captured.attributes)
-    {
-        return whole("the stored viewport camera names an instance by its place and differs");
-    }
     // The alignment first compares the instances at their places as they
     // hold their values; where that fails, it matches them and compares
     // what they hold under the names their properties go by today. A store
-    // that says the same either way stays, with two limits. A stored camera
-    // that names an instance by its place never compares alike the second way,
-    // so such a store is written. And under other ids than the state's the first
-    // comparison is not the comparison of instance with instance made here,
-    // so only the second counts. One with other instances is written.
+    // that says the same either way stays. Under other ids than the state's the
+    // first comparison is not the comparison of instance with instance made
+    // here, so only the second counts. One with other instances is written.
     let same_as_held = same_values.iter().all(|same| *same);
     // Paired each by itself, the two hold the same instances where each of
     // one is one of the other: those the alignment compares under the names
@@ -2708,7 +2695,7 @@ fn changed_rows<'a>(
         && ids.len() == records.len()
         && (0..records.len()).all(|index| stored_at(index).is_some());
     if (moved.is_none() || all_paired) && !renamed {
-        let same_as_named = same_under_todays_names && !camera_names_a_place;
+        let same_as_named = same_under_todays_names;
         if same_as_named || !paired && own_ids && same_as_held {
             return Ok(Some(SettingsAlignment::Equivalent));
         }
