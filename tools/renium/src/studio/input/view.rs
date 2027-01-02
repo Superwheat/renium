@@ -37,6 +37,7 @@ pub struct Place {
 }
 
 /// Where the content of a window begins in it, and its size with the frame.
+#[cfg(not(target_os = "macos"))]
 pub(crate) type Frame = [(i32, i32); 2];
 
 impl Place {
@@ -228,9 +229,24 @@ impl View {
     }
 }
 
-/// One picture of the view, all of it where the window shows a part.
-pub(super) fn picture(view: &Mutex<View>, drawn_size: DrawnSize<'_>) -> Result<Pixels> {
+/// One picture of the view, all of it where the window shows a part. Where that
+/// goes on showing another one, which `still` tells, the plugin has waited until
+/// this one was drawn. An interface `opened` in it was drawn once or twice, and
+/// gets a frame more.
+pub(super) fn picture(
+    view: &Mutex<View>,
+    drawn_size: DrawnSize<'_>,
+    (still, opened): (Option<&film::Still>, bool),
+) -> Result<Pixels> {
     const LIMIT: Duration = Duration::from_secs(3);
+    if let Some(still) = still {
+        if opened {
+            still.picture()?;
+        }
+        if let Some(pixels) = still.picture()? {
+            return Ok(pixels);
+        }
+    }
     let mut view = view.lock_recover();
     let pid = view.pid;
     let taken = view.picture(drawn_size, LIMIT, |place| match place.is_cut() {

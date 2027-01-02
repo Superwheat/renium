@@ -58,6 +58,9 @@
       "BridgeMaterialService": {
         "$path": "BridgeMaterialService.module.luau"
       },
+      "BridgeQuietValues": {
+        "$path": "BridgeQuietValues.module.luau"
+      },
       "BridgeCollisionGroups": {
         "$path": "BridgeCollisionGroups.module.luau"
       },

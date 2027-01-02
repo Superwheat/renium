@@ -474,6 +474,39 @@ int main() {
     renium_history::ReniumHistoryFinish(fakeHistory, &unusedSynth, 1, &options);
     check(history == callsBefore);
 
+    // A change that Renium takes back leaves a saved place saved and a changed
+    // one changed.
+    {
+        std::array<unsigned char, 2048> place{};
+        auto own = renium_history::modelHistories.extract(modelAddr);
+        renium_history::modelHistories[reinterpret_cast<std::uintptr_t>(place.data())] = {fakeHistory, weak};
+        const auto mark = [&](const char* what) -> std::string {
+            auto asked = std::string(renium_history::kMarkPrefix) + what;
+            try { renium_history::ReniumHistoryFinish(fakeHistory, &asked, 0, &options); }
+            catch (const std::exception& error) { return error.what(); }
+            return {};
+        };
+        const auto change = [&] { place[984] = 1; ++place[40]; };
+        const auto learns = [&] {
+            place[40] = 0;
+            if (!mark("take").empty()) return false;
+            change(), change();
+            if (!mark("find").empty()) return false;
+            change(), change();
+            return mark("prove").empty();
+        };
+        place[7] = 1;
+        place[984] = 1;
+        check(mark("keep") == "unknown" && !learns() && place[984] == 1 && mark("keep") == "unknown");
+        place[984] = 0;
+        check(learns() && mark("ask") == "saved");
+        check(mark("keep").empty() && (change(), mark("ask") == "changed") && mark("back").empty() && mark("ask") == "saved");
+        change();
+        check(mark("keep").empty() && (change(), mark("back").empty()) && mark("ask") == "changed" && place[7] == 1);
+        renium_history::modelHistories.clear();
+        renium_history::modelHistories.insert(std::move(own));
+    }
+
     steps.undone = {};
     check(!renium_history::Understood(steps));
     steps.undone = steps.all.end();

@@ -120,7 +120,6 @@ pub(super) fn measure(service: &str, state: &ServiceState) {
             ("name", Some(&instance.name)),
             ("path", Some(&instance.path)),
             ("parentPath", instance.parent_path.as_ref()),
-            ("sourceKey", instance.source_key.as_ref()),
             ("debugId", instance.debug_id.as_ref()),
             ("parentDebugId", instance.parent_debug_id.as_ref()),
             ("settingsId", instance.transported_settings_id.as_ref()),

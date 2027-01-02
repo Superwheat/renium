@@ -3383,9 +3383,9 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "all: CPU 5.01 ms",
-                "half: CPU 3.01 ms (-2 ±0)",
-                "same: CPU 5.01 ms (same ±0)"
+                "all: 100 FPS, CPU 5.01 ms",
+                "half: 100 FPS (same ±0), CPU 3.01 ms (-2 ±0)",
+                "same: 100 FPS (same ±0), CPU 5.01 ms (same ±0)"
             ]
             .map(|line| format!("{line}, 640 draw calls, 1.2M triangles"))
         );

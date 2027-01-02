@@ -57,8 +57,8 @@ kernel void keep(texture2d<float, access::read> picture [[texture(0)]], device u
 
 struct Film : std::enable_shared_from_this<Film> {
     std::string name;
-    // Whether it takes all colors.
-    bool whole = false;
+    // Whether it takes all colors, and whether the window keeps its picture.
+    bool whole = false, still = false;
     FilmHeader* header = nullptr;
     std::size_t bytes = 0;
     pid_t host = 0;
@@ -73,10 +73,14 @@ struct Film : std::enable_shared_from_this<Film> {
     id<MTLBuffer> memory = nil;
     // What Studio draws the view into and has not handed over yet.
     id<CAMetalDrawable> drawn = nil;
+    // The picture that the window keeps, and until when.
+    id<MTLTexture> kept = nil;
+    std::int64_t until = 0;
 
     explicit Film(double fps) : interval(static_cast<std::int64_t>(1e9 / fps)), pace(1e9, fps) {}
     ~Film() {
         [drawn release];
+        [kept release];
         [memory release];
         [turn release];
         [device release];
@@ -86,6 +90,7 @@ struct Film : std::enable_shared_from_this<Film> {
     bool Shows(CAMetalLayer* other);
     void Use(id<MTLDevice> on);
     void Take(id<MTLCommandBuffer> commands, id<CAMetalDrawable> shown);
+    void Stay(id<MTLCommandBuffer> commands, id<CAMetalDrawable> shown);
 };
 
 std::mutex filmMutex;
@@ -134,7 +139,8 @@ bool Film::Shows(CAMetalLayer* other) {
 
 void Film::Take(id<MTLCommandBuffer> commands, id<CAMetalDrawable> shown) {
     const auto now = Now();
-    if (next && now < next - interval / 4) return;
+    if (still ? busy[0] || header->slot[0].number.load(std::memory_order_acquire) != kFilmAsked
+              : next && now < next - interval / 4) return;
     id<MTLTexture> back = shown.texture;
     if (back.framebufferOnly) return;
     if (kill(host, 0) && errno == ESRCH) return Say(*header, "Renium has ended");
@@ -154,7 +160,7 @@ void Film::Take(id<MTLCommandBuffer> commands, id<CAMetalDrawable> shown) {
     const std::uint64_t wanted = whole ? std::uint64_t{width} * height * 4 : std::uint64_t{pitch} * height / 2 * 3;
     if (wanted > header->slot_bytes) return header->wanted.store(wanted, std::memory_order_release);
     std::uint32_t at = 0;
-    while (at < header->slots && (busy[at] || header->slot[at].number.load(std::memory_order_acquire))) ++at;
+    while (!still && at < header->slots && (busy[at] || header->slot[at].number.load(std::memory_order_acquire))) ++at;
     if (at == header->slots) {
         header->lost.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -187,6 +193,35 @@ void Film::Take(id<MTLCommandBuffer> commands, id<CAMetalDrawable> shown) {
         kept->busy[at] = false;
         kept->header->slot[at].number.store(number, std::memory_order_release);
     }];
+}
+
+// Puts the picture of the window over each later one, once that was taken.
+void Film::Stay(id<MTLCommandBuffer> commands, id<CAMetalDrawable> shown) {
+    const auto now = Now();
+    id<MTLTexture> back = shown.texture;
+    if (back.framebufferOnly) return;
+    id<MTLTexture> from = back, to = kept;
+    if (!kept) {
+        MTLTextureDescriptor* like = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:back.pixelFormat
+            width:back.width height:back.height mipmapped:NO];
+        like.storageMode = MTLStorageModePrivate;
+        to = kept = [commands.device newTextureWithDescriptor:like];
+        if (!kept) throw std::runtime_error("No room for a picture");
+        until = now + interval;
+    } else if (now > until || kept.device != commands.device || kept.width != back.width || kept.height != back.height
+        || kept.pixelFormat != back.pixelFormat) {
+        throw std::runtime_error("The view changed or stood still for too long");
+    } else {
+        from = kept;
+        to = back;
+    }
+    id<MTLBlitCommandEncoder> encoder = [commands blitCommandEncoder];
+    [encoder copyFromTexture:from toTexture:to];
+    [encoder endEncoding];
+    header->lost.fetch_add(1, std::memory_order_release);
+    // Studio's commands keep nothing alive.
+    const auto alive = shared_from_this();
+    [commands addCompletedHandler:^(id<MTLCommandBuffer>) { (void)alive; }];
 }
 
 std::atomic<bool> wanted{false};
@@ -235,14 +270,13 @@ void See(id<MTLCommandBuffer> commands) {
     }
     WaitUntil(due);
     std::lock_guard lock(filmMutex);
-    for (const auto& film : films) {
-        const auto shown = std::exchange(film->drawn, nil);
-        if (!shown) continue;
-        try {
-            if (film->Running()) film->Take(commands, shown);
-        } catch (const std::exception& error) { Say(*film->header, error.what()); }
-        [shown release];
+    // All take their picture before a window gets its own back.
+    for (const bool stays : {false, true}) for (const auto& film : films) {
+        if (!film->drawn || (stays && !film->still) || !film->Running()) continue;
+        try { stays ? film->Stay(commands, film->drawn) : film->Take(commands, film->drawn); }
+        catch (const std::exception& error) { Say(*film->header, error.what()); }
     }
+    for (const auto& film : films) [std::exchange(film->drawn, nil) release];
 }
 
 using NextDrawable = id (*)(id, SEL);
@@ -316,9 +350,9 @@ FilmHeader* Room(const std::string& name, std::size_t& bytes) {
 }
 }
 
-// Starts to hand pictures to the process `host` at most `fps` times a second,
-// with all their colors where they are `whole`, or ends that without `fps`.
-void ReniumFilm(const std::string& name, double fps, int host, bool whole) {
+// Starts to hand pictures to the process `host` at most `fps` times a second, or
+// what else `kind` asks for, or ends that without `fps`.
+void ReniumFilm(const std::string& name, double fps, int host, std::uint32_t kind) {
     @autoreleasepool {
         if (!fps) {
             std::lock_guard lock(filmMutex);
@@ -328,9 +362,11 @@ void ReniumFilm(const std::string& name, double fps, int host, bool whole) {
         }
         auto next = std::make_shared<Film>(fps);
         next->name = name;
-        next->whole = whole;
+        next->whole = kind != kFilm;
+        next->still = kind == kStill;
         next->header = Room(name, next->bytes);
         next->host = host;
+        if (next->still) next->interval = kStillSeconds * std::int64_t{1'000'000'000};
         if (next->header->version != kFilmVersion || next->header->slots > kFilmSlots
             || kFilmPictures + next->header->slots * next->header->slot_bytes > next->bytes)
             throw std::runtime_error("This Studio still runs the recorder of another Renium: restart Studio");
@@ -339,7 +375,7 @@ void ReniumFilm(const std::string& name, double fps, int host, bool whole) {
         next->Use(device);
         std::lock_guard lock(filmMutex);
         std::erase_if(films, [](const auto& film) { return !film->Running(); });
-        if (!whole && std::ranges::any_of(films, [](const auto& film) { return !film->whole; }))
+        if (kind == kFilm && std::ranges::any_of(films, [](const auto& film) { return !film->whole; }))
             throw std::runtime_error("This Studio is being recorded already");
         Hook(device);
         films.push_back(std::move(next));

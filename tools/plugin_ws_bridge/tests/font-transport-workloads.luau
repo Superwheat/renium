@@ -1,5 +1,6 @@
 local fs = require("@lune/fs")
 local luau = require("@lune/luau")
+local roblox = require("@lune/roblox")
 
 local normal, italic = { Name = "Normal" }, { Name = "Italic" }
 local weight = { Name = "Medium" }
@@ -73,6 +74,15 @@ raw.family = "other"
 assert(not codec.decode(raw), "payload fields must match the requested Font")
 raw._nativeFont = string.rep("x", 16385)
 assert(not codec.decode(raw), "payload size must be bounded before deserialization")
+-- Without its payload, as before a push knows the font, it is made by its name.
+environment.Font = { new = function(family, weight, style) return `{family} {weight.Name} {style.Name}` end }
+environment.Enum = roblox.Enum
+local named = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeValueCodec.module.luau"), { environment = environment })()
+ok, decoded = named.decode({ _type = "Font", family = "family", weight = "Bold", style = "Italic" })
+assert(ok and decoded == "family Bold Italic", decoded)
+ok, decoded = named.decode({ family = "family" }, "FontFace")
+assert(ok and decoded == "family Regular Normal", decoded)
+assert(not named.decode({ _type = "Font", family = "family", weight = "Fat" }), "a weight that there is not")
 print("Font transport: exact cache replacement and rollback, expected events, bounded native payload validation")
 
 do

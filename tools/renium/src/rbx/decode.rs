@@ -195,14 +195,26 @@ pub(crate) fn is_class_default(
     class.and_then(|class| database.find_default_property(class, name)) == Some(value)
 }
 
+/// Whether this is the switch of a script, which a place saves as its Disabled
+/// flag, or of a weld, whose State of 0 says that it is off. Every capture and
+/// store names it Enabled and carries it only where it is off, and reflection
+/// alone would call it not saved.
+pub(crate) fn is_switch(
+    database: &ReflectionDatabase<'_>,
+    class_name: &str,
+    property_name: &str,
+) -> bool {
+    property_name == "Enabled"
+        && (class_name == "WeldConstraint"
+            || rbx_reflection_class_is_a(database, class_name, "BaseScript"))
+}
+
 pub(crate) fn property_has_serialized_form(
     database: &ReflectionDatabase<'_>,
     class_name: &str,
     property_name: &str,
 ) -> bool {
-    // A script's Enabled is the saved Disabled flag under Renium's canonical
-    // name; reflection knows only the legacy spelling as serialized.
-    if property_name == "Enabled" && rbx_reflection_class_is_a(database, class_name, "BaseScript") {
+    if is_switch(database, class_name, property_name) {
         return true;
     }
     match crate::rbx::encode::rbx_property_descriptor(database, class_name, property_name) {
@@ -919,16 +931,12 @@ impl NativeOverlayRequest<'_> {
             "overlayCacheKey": crate::system::files::sha256_hex(&names),
             "overlayPropertiesByClass": self.overlay_names,
             "supportsStableInstanceIds": self.include_debug_ids,
-            "supportsCompressedPayload": true,
-            "supportsPayloadCache": true,
         }))
     }
 
     fn of_service(&self, chunk_start: usize, known_payload_hash: Option<&str>) -> Value {
         json!({
             "service": self.service,
-            "startIndex": 1,
-            "maxCount": self.instance_count,
             "chunkStart": chunk_start,
             "knownPayloadHash": known_payload_hash,
         })

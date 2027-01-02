@@ -1838,6 +1838,38 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// Two pushes that end in one millisecond are two to undo.
+    #[test]
+    fn every_push_has_a_stamp_of_its_own() {
+        let root =
+            create_unique_directory(&std::env::temp_dir(), "renium-history-stamps-").unwrap();
+        let stamp = |_| {
+            let entry = EditorHistoryEntry {
+                service: "Workspace".into(),
+                source_path: None,
+                settings_id: Some("editor:1".into()),
+                path_segments: vec!["Workspace".into(), "Part".into()],
+                path_ordinals: vec![1, 1],
+                class_name: "Part".into(),
+                source_key: None,
+                settings_before: Some(Arc::default()),
+            };
+            let push = write_editor_history_entries(&root, &[entry], &HashMap::new());
+            let push = push.unwrap().unwrap();
+            let mut entries = fs::read_dir(&push.stage_root).unwrap();
+            let name = entries.next().unwrap().unwrap().file_name();
+            name.to_str()
+                .unwrap()
+                .split('-')
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        let stamps = (0..64).into_par_iter().map(stamp).collect::<HashSet<_>>();
+        assert_eq!(stamps.len(), 64);
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// The newest of entries that share a stamp is the one its push wrote
     /// last, in whichever order a lookup finds them, also in the names entries
     /// had before their sequences were padded: as text, `-10-` comes before

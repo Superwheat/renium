@@ -49,13 +49,6 @@ fn told(target: &PackageTarget, action: &str, changed: bool, link: Link) -> Pack
     }
 }
 
-pub(super) fn status(
-    package: &mut impl Package,
-    target: &PackageTarget,
-) -> Result<PackageActionResult> {
-    Ok(told(target, "status", false, package.link()?))
-}
-
 pub(super) fn run(
     package: &mut impl Package,
     target: &PackageTarget,

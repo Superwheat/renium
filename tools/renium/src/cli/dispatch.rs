@@ -94,9 +94,6 @@ fn run(command: Commands, project: Option<&Path>) -> Result<()> {
         Commands::UpdateHelper(args) => update::run_update_helper(args),
         Commands::NativeProbe(args) => crate::studio::native::serializer::probes::command(args),
         Commands::NativePatch(args) => crate::studio::native::patches::command(args),
-        Commands::NativePackage(args) => {
-            crate::studio::native::serializer::native_package_command(args)
-        }
         Commands::ImportPath(args) => import_path_command(args, project),
         Commands::ImportPlace(args) => crate::snapshot::place_import::import_place_file(args),
         Commands::Create(args) => create_instance_command(args, project),

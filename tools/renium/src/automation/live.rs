@@ -6254,6 +6254,75 @@ mod tests {
         assert!(live.control(7).is_none());
     }
 
+    /// The copies of a large service take a while, and only a push that sends
+    /// some of it waits for them.
+    #[test]
+    fn a_push_waits_only_for_the_copies_of_its_own_service() -> Result<()> {
+        let root = crate::tests::support::temp_dir("live-copies");
+        let [copied, other] = ["ServerStorage", "ReplicatedStorage"].map(|service| {
+            let file = root.join("src").join(service).join("A.luau");
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, "return 1").unwrap();
+            file
+        });
+        let project = root.join("renium.project.jsonc");
+        fs::write(&project, r#"{"schemaVersion":1,"sourceRoot":"src"}"#)?;
+        let context = BoundContext {
+            id: 1,
+            initialized: true,
+            project: project.to_string_lossy().into_owned(),
+            root: root.to_string_lossy().into_owned(),
+            experience: root.to_string_lossy().into_owned(),
+            source: root.join("src").to_string_lossy().into_owned(),
+            resource_lease: None,
+            place_id: None,
+            game_id: None,
+            selector: String::new(),
+            runtime_id: None,
+            plugin_build: None,
+            fingerprint: String::new(),
+        };
+        let project = WatchedProject::open(&context)?;
+        let files = scan(&project)?;
+        let control = Control::new(root, true, false, PairMode::Reconcile, false);
+        let control = Arc::new(control);
+        let mut live = LiveLoop::new(Worker {
+            context,
+            bridge: Arc::new(crate::studio::bridge::routing_tests::fixture()),
+            project,
+            baseline: files.clone(),
+            current: files,
+            control: Arc::clone(&control),
+            coordinator: Arc::default(),
+            pair_key: "pair".into(),
+        })?;
+        let (ended, copies) = mpsc::channel::<()>();
+        live.readying = Some(Readying {
+            service: Some("ServerStorage".into()),
+            work: thread::spawn(move || {
+                let _ = copies.recv();
+                vec!["ReplicatedStorage".into()]
+            }),
+        });
+        live.pending.insert(other);
+        assert!(!live.waits_for_a_copy());
+        live.pending.insert(copied);
+        assert!(live.waits_for_a_copy());
+        drop(ended);
+        while live.still_copies() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!live.waits_for_a_copy());
+        // The next one begins, and the loop goes on meanwhile.
+        live.pending.clear();
+        live.last_event = Instant::now().checked_sub(SETTLE_QUIET_PERIOD).unwrap();
+        live.make_ready();
+        let begun = live.readying.take().and_then(|begun| begun.service);
+        assert_eq!(begun.as_deref(), Some("ReplicatedStorage"));
+        control.request_stop();
+        Ok(())
+    }
+
     #[test]
     fn a_session_that_ended_does_not_try_the_terrain_again() {
         let session = Control::new("root".into(), true, false, PairMode::Reconcile, false);

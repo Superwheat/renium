@@ -8,7 +8,33 @@ local BridgeValueCodec = require(script.Parent.BridgeValueCodec)
 -- with the JSON around it.
 local OUTPUT_BYTES = 1024 * 1024
 local LINE_BYTES = 40
+local LONGEST_DRAG = 8
 local BridgeRun = {}
+
+-- Whether Studio still has the button held after the longest drag: it does not
+-- hear of every release outside its window.
+local stays = false
+
+-- What a person drags in the 3D view is one step of Studio's undo only where
+-- nothing else goes into the history meanwhile, and what moves under their mouse
+-- is not where they see it. So this waits until they let go.
+function BridgeRun.awaitDrag()
+	local input = game:GetService("UserInputService")
+	local function isHeld()
+		return input:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+	end
+	if stays or not isHeld() then
+		stays = stays and isHeld()
+		return
+	end
+	local deadline = os.clock() + LONGEST_DRAG
+	repeat
+		task.wait()
+		stays = isHeld()
+	until not stays or os.clock() > deadline
+	-- Their step ends in the frame in which they let go.
+	task.wait()
+end
 
 -- Runs `callback`, which may not yield, without a trace in Studio's undo. The
 -- native helper acts on the two tokens; without it the changes are recorded.
@@ -19,6 +45,47 @@ function BridgeRun.withoutUndo(callback)
 	local results = table.pack(pcall(callback))
 	if paused then
 		pcall(history.FinishRecording, history, "__ReniumResume", Enum.FinishRecordingOperation.Commit)
+	end
+	if not results[1] then
+		error(results[2], 0)
+	end
+	return table.unpack(results, 2, results.n)
+end
+
+-- Asks the native helper about what Studio keeps of a place that was changed
+-- since it was saved. Says whether it could.
+local function mark(action: string): boolean
+	local history = game:GetService("ChangeHistoryService")
+	return (pcall(history.FinishRecording, history, `__ReniumMark:{action}`, Enum.FinishRecordingOperation.Cancel))
+end
+
+-- In a saved place the helper finds it by two changes and two more. Nobody
+-- listens to what comes into this service.
+local function learnMark(): boolean
+	local thing = Instance.new("Folder")
+	local function comesAndGoes()
+		thing.Parent = game:GetService("Debris")
+		thing.Parent = nil
+	end
+	if not mark("take") then
+		return false
+	end
+	BridgeRun.withoutUndo(comesAndGoes)
+	if not mark("find") then
+		return false
+	end
+	BridgeRun.withoutUndo(comesAndGoes)
+	return mark("prove")
+end
+
+-- Runs `callback`, which may not yield and whose change is taken back later the
+-- same way: no undo has it, and a saved place stays saved, so that Studio does
+-- not ask to save it.
+function BridgeRun.withoutTrace(callback)
+	local kept = mark("keep") or learnMark() and mark("keep")
+	local results = table.pack(pcall(BridgeRun.withoutUndo, callback))
+	if kept then
+		mark("back")
 	end
 	if not results[1] then
 		error(results[2], 0)

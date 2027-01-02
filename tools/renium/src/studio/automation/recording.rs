@@ -1554,7 +1554,7 @@ fn first_picture(
         Ok((tap, (first, at))) => Ok((Source::Tap(Box::new(tap)), (Picture::Drawn(first), at))),
         Err(why) => {
             let why = refuse(format!("{why:#}"))?;
-            let copied = input_inject::capture_window_rgba(window, drawn_size);
+            let copied = input_inject::capture_window_rgba(window, drawn_size, false);
             let mut pixels = copied.with_context(|| format!("Studio gave no pictures ({why})"))?;
             input_inject::swap_red_and_blue(&mut pixels.2);
             let first = (Picture::new(pixels, true)?, Instant::now());

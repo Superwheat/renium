@@ -54,18 +54,19 @@ local function studioProfiler(sent)
 end
 
 -- 30 frames of 10 ms and one of 200 ms, in which Core.step took 90 ms, 60 of
--- them in an engine call, and a plugin took 50 ms. The profiler goes on from an
+-- them in an engine call, and Core.load 6.2 ms, and a plugin took 50 ms. The profiler goes on from an
 -- earlier session, in which Core.step took 10 ms and Old 2 s.
-local function profile(main, step, raycast, tool)
+local function profile(main, step, raycast, tool, load)
 	return serde.encode("json", {
 		Categories = { { Name = "Heartbeat", NodeId = 1 } },
 		Nodes = {
-			{ TotalDuration = main + step + tool + 2000000, FunctionIds = { 1, 4, 5 }, NodeIds = { 2, 5, 6 } },
+			{ TotalDuration = main + step + tool + load + 2000000, FunctionIds = { 1, 4, 5, 6 }, NodeIds = { 2, 5, 6, 7 } },
 			{ TotalDuration = main + step, FunctionIds = { 2 }, NodeIds = { 3 } },
 			{ TotalDuration = step, FunctionIds = { 3 }, NodeIds = { 4 } },
 			{ TotalDuration = raycast },
 			{ TotalDuration = tool },
 			{ TotalDuration = 2000000 },
+			{ TotalDuration = load },
 		},
 		Functions = {
 			{ Source = "ServerScriptService.Main", Line = 4 },
@@ -73,10 +74,11 @@ local function profile(main, step, raycast, tool)
 			{ Source = "[C]", Name = "Raycast" },
 			{ Source = "user_Tool.rbxm.Tool", Line = 1, Flags = 2 },
 			{ Source = "ServerScriptService.Old", Line = 1 },
+			{ Source = "ServerScriptService.Core", Name = "load", Line = 2 },
 		},
 	})
 end
-local REPORTS = { profile(0, 10000, 0, 0), profile(3100, 100000, 60000, 50000) }
+local REPORTS = { profile(0, 10000, 0, 0, 0), profile(3100, 100000, 60000, 50000, 6200) }
 
 for side, answers in { server = true, client = false } do
 	local now, deliver, calls, sent = 0, nil, {}, {}
@@ -136,7 +138,10 @@ for side, answers in { server = true, client = false } do
 			return timer
 		end,
 		cancel = function(timer) assert(timer ~= coroutine.running(), "cannot cancel thread") end,
-		heapProfiler = function() return { ServerRequestDataAsync = function() return "{}" end } end,
+		heapProfiler = function() return {
+			ServerRequestDataAsync = function() return "{}" end,
+			ClientRequestDataAsync = function(_, player) return `of {player}` end,
+		} end,
 		spawn = function(callback, ...) callback(...) end,
 		wait = function() now += 0.5 end,
 	})
@@ -179,8 +184,8 @@ for side, answers in { server = true, client = false } do
 	assert(string.find(calls[#calls], "Stop$"), "the profiler ends with the capture")
 	if answers then
 		local core, main = table.unpack(measured.scripts)
-		assert(#measured.scripts == 2 and core.script == "ServerScriptService.Core" and core.ms == 2.903)
-		assert(core.functions[1] == "step:21 2.903" and main.functions[1] == "anonymous:4 0.1")
+		assert(#measured.scripts == 2 and core.script == "ServerScriptService.Core" and core.ms == 3.103)
+		assert(core.functions[1] == "step:21 2.903" and core.functions[2] == "load:2 0.2" and main.functions[1] == "anonymous:4 0.1")
 	else
 		assert(measured.scripts == nil and string.find(measured.scriptsMissing, "did not answer", 1, true))
 	end
@@ -189,6 +194,14 @@ for side, answers in { server = true, client = false } do
 	assert(string.find(calls[#calls], "RequestData$") and not table.find(sent, 10006, commands + 1), "no recording is made beside the scripts")
 	api.cleanup()
 	api.start({ seconds = 5 })
+	for _ = 1, 20 do
+		now += 0.01
+		fire("Heartbeat", 0.01)
+	end
+	assert(coroutine.resume(later[#later]))
+	now += 60
+	assert(api.stop({}).measured.seconds < 1, "a capture ends by itself after its seconds")
+	api.start({ seconds = 5 })
 	api.cleanup()
 	for _ = 1, 5 do
 		fire("Heartbeat", 0.01)
@@ -196,6 +209,8 @@ for side, answers in { server = true, client = false } do
 	assert(not listening(), "a capture that is dropped stops counting")
 	assert(sent[#sent] == 60 and table.find(sent, 20) and table.find(sent, 10), "the slot is free again")
 	assert(api.heap({ target = "server" }).bytes == 2 and api.page({ captureId = "one", page = 1 }).ok)
+	local ofClient, heap = pcall(api.heap, { target = "client" })
+	assert(ofClient == (side == "client") and (not ofClient or buffer.tostring(heap.data) == "of Ann"), "a client reports itself")
 	assert(coroutine.resume(later[#later]))
 	assert(not pcall(api.page, { captureId = "one", page = 1 }), "a report is dropped after a minute")
 	assert(string.find(api.snapshot({}).memory.studioProcess.largestMb, "^not counted yet"))
