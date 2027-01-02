@@ -145,14 +145,14 @@ end
 do
 	local runtime = fs.readFile("tools/plugin_ws_bridge/BridgePluginRuntime.module.luau")
 	local begin = assert(runtime:find("local function getDefaultTransportProperties(", 1, true))
-	local finish = assert(runtime:find("local function getDefaultTransportFastCompareProperties(", begin, true))
+	local finish = assert(runtime:find("\n\tlocal function sanitizePropertySchemaEntry(", begin, true))
 	local defaultsOf = luau.load(runtime:sub(begin, finish - 1) .. "\nreturn getDefaultTransportProperties", { environment = {
 		Instance = { new = function() return { CollisionFidelity = "Default", Transparency = 0, Destroy = function() end } end },
-		DEFAULT_TRANSPORT_PROPERTY_CACHE = {}, DEFAULT_TRANSPORT_FAST_COMPARE_CACHE = {}, NO_DEFAULTS = {},
+		DEFAULT_TRANSPORT_PROPERTY_CACHE = {}, NO_DEFAULTS = {},
 		COMPACT_TYPE_IDS = { EnumItem = 1 },
 		getClassPropertySchema = function() return { { "CollisionFidelity", 1 }, { "Transparency", 2 } } end,
 		tryRead = function(instance, name) return true, instance[name] end,
-		encodeSchemaComparableValue = function(_, _, value) return value end,
+		comparableDefault = function(_, value) return value end,
 		pcall = pcall, ipairs = ipairs, type = type, typeof = typeof,
 	} })()
 	local mesh, union = defaultsOf("MeshPart"), defaultsOf("UnionOperation")

@@ -796,15 +796,6 @@ fn native_export_stays_in_edit_during_rapid_play_server_replacement() {
                 "{method}, cycle {cycle}"
             );
         }
-        // The same snapshot also fetches ordinary source chunks. Its explicit
-        // Edit binding must survive role-preference changes for those requests.
-        assert_eq!(
-            bridge
-                .call_chunk("getSourceRangeBatchCompactChunk", json!({}))
-                .unwrap()
-                .chunk,
-            "edit"
-        );
         // A runtime command chooses Play even while the Edit pin stands.
         assert_eq!(
             bridge.call("getGuiBounds", json!({})).unwrap()["runtime"],

@@ -121,9 +121,6 @@ do
 		instanceIdByInstance = {}, pathSegmentsByInstance = {}, pathOrdinalsByInstance = {}, debugIdByInstance = { [child] = false },
 	}, child)
 	assert(reference.pathSegments[1] == "ServerStorage", "A reference into a renamed service starts with its class name")
-	local keyed = { pathByInstance = {} }
-	assert(Identity.getCachedInstancePath(keyed, child) == "ServerStorage.Item", "A dotted path into a renamed service starts with its class name")
-	assert(Identity.getCachedInstancePath(keyed, stray) == "ServerStorage.Item" and keyed.pathByInstance[namesake] == "ServerStorage")
 	mockGame.FindService = nil
 	mockGame.GetService = nil
 end

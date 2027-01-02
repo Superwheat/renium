@@ -11,7 +11,6 @@ use crate::roblox::schema::{
     TYPE_ID_UDIM, TYPE_ID_UDIM2, TYPE_ID_VECTOR2, TYPE_ID_VECTOR3,
 };
 use crate::snapshot::types::NativeOverlayItem;
-use crate::studio::bridge::SourceBatchMap;
 use crate::studio::native::editor::decode_bridge_buffer;
 
 pub(crate) fn decode_native_overlay_debug_ids(
@@ -118,10 +117,6 @@ fn compact_class_index_from_value(value: Value, class_names: &[String]) -> Resul
         }
         _ => bail!("Compact class entry must be a string or class id"),
     }
-}
-
-fn parse_hex_instance_index(text: &str) -> Option<usize> {
-    usize::from_str_radix(text, 16).ok()
 }
 
 fn decode_compact_v5_string(raw: Value, strings: &[String], label: &str) -> Result<String> {
@@ -674,38 +669,6 @@ pub(crate) fn parse_native_overlay_class_groups(
                 attributes,
             });
         }
-    }
-    Ok(out)
-}
-
-pub(crate) fn parse_source_range_batch(raw: Value) -> Result<SourceBatchMap> {
-    let items = raw
-        .get("items")
-        .and_then(Value::as_array)
-        .with_context(|| "Source range payload items must be an array")?;
-    if items.len() % 2 != 0 {
-        bail!("Source range payload items must contain key/source pairs");
-    }
-
-    let mut out = SourceBatchMap::default();
-    for pair in items.as_chunks::<2>().0 {
-        let source = pair[1]
-            .as_str()
-            .with_context(|| "Source range value must be a string")?;
-        if let Some(index) = pair[0].as_u64() {
-            out.by_index.insert(index as usize, source.to_string());
-            continue;
-        }
-
-        let key = pair[0]
-            .as_str()
-            .with_context(|| "Source range key must be a string or non-negative integer")?;
-        if let Some(index_text) = key.strip_prefix("id:")
-            && let Some(index) = parse_hex_instance_index(index_text)
-        {
-            out.by_index.insert(index, source.to_string());
-        }
-        out.by_key.insert(key.to_string(), source.to_string());
     }
     Ok(out)
 }

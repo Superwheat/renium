@@ -1076,8 +1076,6 @@ pub(crate) struct EditorBinaryExportGroup {
     pub(crate) identity_carrier_slots: Vec<String>,
     #[serde(default)]
     pub(crate) identity_carrier_count: usize,
-    #[serde(default)]
-    pub(crate) script_count: usize,
     pub(crate) class_names: Vec<String>,
     #[serde(default)]
     pub(crate) non_archivable_indices: Vec<usize>,

@@ -1393,12 +1393,6 @@ local function instanceSettingsIdKeys(
 			keys[instanceId] = true
 		end
 	end
-	if type(state.instanceIndexByInstance) == "table" then
-		local instanceIndex = state.instanceIndexByInstance[instance]
-		if type(instanceIndex) == "number" and instanceIndex >= 1 then
-			keys[string.format("%x", instanceIndex)] = true
-		end
-	end
 	local identityModule = ctx.identityModule
 	local index = identityModule.getCachedInstanceIndex(state, instance)
 	if type(index) == "number" and index >= 1 then
@@ -1452,17 +1446,6 @@ local function rememberReplacementIdentity(
 		if oldId ~= nil then
 			state.instanceIdByInstance[replacement] = oldId
 		end
-	end
-	if type(state.instanceIndexByInstance) == "table" then
-		local oldIndex = state.instanceIndexByInstance[oldInstance]
-		if oldIndex ~= nil then
-			state.instanceIndexByInstance[replacement] = oldIndex
-		elseif index then
-			state.instanceIndexByInstance[replacement] = index
-		end
-	end
-	if type(state.pathByInstance) == "table" then
-		state.pathByInstance[replacement] = nil
 	end
 	if type(state.pathSegmentsByInstance) == "table" then
 		state.pathSegmentsByInstance[replacement] = nil
@@ -9348,10 +9331,9 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		end
 		local exportId = tostring(params.exportId or "")
 		local partitioned = params.partitioned == true
-		local metadataOnly = params.metadataOnly == true
 		local nativeCapture = params.nativeCapture == true
-		if nativeCapture and (not partitioned or metadataOnly) then
-			error("Native capture requires a partitioned full export")
+		if nativeCapture and not partitioned then
+			error("Native capture requires a partitioned export")
 		end
 		if exportId == "" then
 			error("Invalid native export id")
@@ -9480,18 +9462,16 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		local captureIgnoredProperties = { archivable = not nativeCapture }
 		BridgeConnection.profileStep("export service selection and roots", profileStarted, { services = #serviceNames })
 		profileStarted = os.clock()
-		if not metadataOnly then
-			local guardedServices = table.create(#serviceNames)
-			for index, serviceName in ipairs(serviceNames) do
-				guardedServices[index] = {
-					serviceName = serviceName,
-					service = game:GetService(serviceName),
-				}
-			end
-			session.nativeGuard = ReferenceOverlay.beginNativeGuard(
-				guardedServices, true, captureIgnoredProperties, ctx.attributeObservation,
-				nativeCapture and params.nativeAttributeGuard == true)
+		local guardedServices = table.create(#serviceNames)
+		for index, serviceName in ipairs(serviceNames) do
+			guardedServices[index] = {
+				serviceName = serviceName,
+				service = game:GetService(serviceName),
+			}
 		end
+		session.nativeGuard = ReferenceOverlay.beginNativeGuard(
+			guardedServices, true, captureIgnoredProperties, ctx.attributeObservation,
+			nativeCapture and params.nativeAttributeGuard == true)
 		session.cleanupSnapshot = function()
 			if session.activeSerializations > 0 then
 				session.snapshotCleanupPending = true
@@ -9519,75 +9499,61 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		binaryExports[exportId] = session
 		armSessionExpiry(binaryExports, exportId, session)
 		local beginOk, beginResult = xpcall(function()
-			if not metadataOnly then
-				local documentsStarted = os.clock()
-				local scriptSourcesByInstance = {}
-				for _, entry in ipairs(ScriptDocumentState.capture(serviceNames)) do
-					scriptSourcesByInstance[entry.instance] = entry.source
-				end
-				BridgeConnection.profileStep("export open script documents", documentsStarted)
+			local serializerWorkerCount = if partitioned and not nativeCapture
+				then math.clamp(math.floor(tonumber(params.serializationWorkers) or #groups), 1, #groups)
+				else 0
+			if partitioned and not nativeCapture then
+				session.firstUnscheduledSerializationGroup = serializerWorkerCount + 1
+				session.serializerWorkerCount = serializerWorkerCount
+				NativeSerialization.startWorkers(session, serializerWorkerCount)
+			end
+			local pause = BridgeParallel.newWorkBudget(0.1)
+			for serviceIndex, serviceName in ipairs(serviceNames) do
 				assertSessionOwnership(operationCancellation)
-				local serializerWorkerCount = if partitioned and not nativeCapture
-					then math.clamp(math.floor(tonumber(params.serializationWorkers) or #groups), 1, #groups)
-					else 0
-				if partitioned and not nativeCapture then
-					session.firstUnscheduledSerializationGroup = serializerWorkerCount + 1
-					session.serializerWorkerCount = serializerWorkerCount
-					NativeSerialization.startWorkers(session, serializerWorkerCount)
+				local serviceStarted = os.clock()
+				local state = ctx.prepareNativeState(serviceName, if session.chosen then rootsByService[serviceName] else nil)
+				BridgeConnection.profileStep(`{serviceName}: enumerate native state`, serviceStarted, { instances = #state.instances })
+				serviceStarted = os.clock()
+				pause()
+				-- ItemChanged does not cover every attribute edit. Subscribe to
+				-- the already enumerated graph before its serializer can start.
+				ReferenceOverlay.watchNativeDescendantAttributes(session.nativeGuard, serviceName, state.instances)
+				session.nativeStates[serviceName] = state
+				session.nonArchivableByService[serviceName] = state.nonArchivableInstances
+				local group = groupByService[serviceName]
+				if not nativeCapture then
+					NativeSerialization.prepareRoots(session, group, rootsByService[serviceName], state, pause)
 				end
-				local pause = BridgeParallel.newWorkBudget(0.1)
-				for serviceIndex, serviceName in ipairs(serviceNames) do
-					assertSessionOwnership(operationCancellation)
-					local serviceStarted = os.clock()
-					local state = ctx.prepareNativeState(serviceName, scriptSourcesByInstance,
-						if session.chosen then rootsByService[serviceName] else nil)
-					BridgeConnection.profileStep(`{serviceName}: enumerate native state`, serviceStarted, { instances = #state.instances })
-					serviceStarted = os.clock()
-					pause()
-					-- ItemChanged does not cover every attribute edit. Subscribe to
-					-- the already enumerated graph before its serializer can start.
-					ReferenceOverlay.watchNativeDescendantAttributes(session.nativeGuard, serviceName, state.instances)
-					session.nativeStates[serviceName] = state
-					session.nonArchivableByService[serviceName] = state.nonArchivableInstances
-					local group = groupByService[serviceName]
-					if not nativeCapture then
-						NativeSerialization.prepareRoots(session, group, rootsByService[serviceName], state, pause)
-					end
-					local values = ctx.readRootProperties(serviceName, state)
-					if type(values) == "table" and next(values) then
-						group.rootProperties = values
-					end
-					if partitioned and serviceIndex <= serializerWorkerCount then
-						NativeSerialization.appendServiceJobs(session, serviceName, rootsByService[serviceName], #state.instances)
-					end
-					BridgeConnection.profileStep(`{serviceName}: attributes, identities and root properties`, serviceStarted)
+				local values = ctx.readRootProperties(serviceName, state)
+				if type(values) == "table" and next(values) then
+					group.rootProperties = values
 				end
-				if nativeCapture then
-					session.serializationScheduleReady = true
-					session.status = "ready"
+				if partitioned and serviceIndex <= serializerWorkerCount then
+					NativeSerialization.appendServiceJobs(session, serviceName, rootsByService[serviceName], #state.instances)
 				end
-				ReferenceOverlay.assertNativeGuard(session.nativeGuard)
-				if not partitioned then
-					table.clear(roots)
-					for _, serviceName in ipairs(serviceNames) do
-						for _, root in ipairs(rootsByService[serviceName]) do
-							roots[#roots + 1] = root
-						end
-					end
-					local job = {
-						roots = roots,
-						instanceCount = 0,
-						nonArchivableInstances = NativeSerialization.nonArchivableInstances(session, serviceNames),
-					}
-					for _, instance in ipairs(job.nonArchivableInstances) do
-						session.originalNonArchivableInstances[instance] = true
-					end
-					task.spawn(NativeSerialization.runJob, session, job)
-				end
-			else
-				session.pendingPayloads = 0
+				BridgeConnection.profileStep(`{serviceName}: attributes, identities and root properties`, serviceStarted)
+			end
+			if nativeCapture then
 				session.serializationScheduleReady = true
 				session.status = "ready"
+			end
+			ReferenceOverlay.assertNativeGuard(session.nativeGuard)
+			if not partitioned then
+				table.clear(roots)
+				for _, serviceName in ipairs(serviceNames) do
+					for _, root in ipairs(rootsByService[serviceName]) do
+						roots[#roots + 1] = root
+					end
+				end
+				local job = {
+					roots = roots,
+					instanceCount = 0,
+					nonArchivableInstances = NativeSerialization.nonArchivableInstances(session, serviceNames),
+				}
+				for _, instance in ipairs(job.nonArchivableInstances) do
+					session.originalNonArchivableInstances[instance] = true
+				end
+				task.spawn(NativeSerialization.runJob, session, job)
 			end
 			local propertySchemaByClass = {}
 			local schemaStarted = os.clock()
@@ -9595,24 +9561,12 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			for _, serviceName in ipairs(serviceNames) do
 				assertSessionOwnership(operationCancellation)
 				local state = session.nativeStates[serviceName]
-				if state == nil then
-					state = ctx.getState(serviceName)
-					session.nativeStates[serviceName] = state
-				end
 				state.originalNonArchivableInstances = session.originalNonArchivableInstances
-				local instances = state.instances or {}
 				local group = groupByService[serviceName]
-				if group.rootProperties == nil then
-					local values = ctx.readRootProperties(serviceName, state)
-					if type(values) == "table" and next(values) then
-						group.rootProperties = values
-					end
-				end
-				group.instanceCount = #instances
-				group.scriptCount = #(state.scriptObjects or {})
-				group.classNames = state.classNames or {}
-				group.nonArchivableIndices = state.nativeNonArchivableIndices or {}
-				for _, className in ipairs(state.classNames or {}) do
+				group.instanceCount = #state.instances
+				group.classNames = state.classNames
+				group.nonArchivableIndices = state.nativeNonArchivableIndices
+				for _, className in ipairs(state.classNames) do
 					if propertySchemaByClass[className] == nil then
 						local schema = ctx.getPropertySchema(className)
 						propertySchemaByClass[className] = schema

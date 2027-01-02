@@ -246,8 +246,7 @@ fn bridge_response_timeout(method: &str) -> Duration {
         | "appendEditorPushReview"
         | "finishEditorBinaryImport"
         | "awaitEditorBinaryExport"
-        | "getEditorBinaryOverlayChunk"
-        | "getSourceRangeBatchCompactChunk" => BRIDGE_SLOW_RESPONSE_TIMEOUT,
+        | "getEditorBinaryOverlayChunk" => BRIDGE_SLOW_RESPONSE_TIMEOUT,
         _ => BRIDGE_DEFAULT_RESPONSE_TIMEOUT,
     }
 }
@@ -659,12 +658,6 @@ impl BridgeInfoPayload {
 /// collaborators had joined says false where a later one says true.
 pub(crate) fn merge_team_create(values: impl Iterator<Item = Option<bool>>) -> Option<bool> {
     values.flatten().max()
-}
-
-#[derive(Default)]
-pub(crate) struct SourceBatchMap {
-    pub(crate) by_index: HashMap<usize, String>,
-    pub(crate) by_key: HashMap<String, String>,
 }
 
 pub(crate) struct BridgeSocket {

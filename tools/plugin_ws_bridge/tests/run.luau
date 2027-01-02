@@ -276,23 +276,20 @@ do
 		for _, nonArchivable in { false, true } do
 			local api, exports = {}, {}
 			local starts, carriers, jobs, finished, destroyed = 0, 0, 0, 0, 0
-			local ignore, capturedDocuments
+			local ignore
 			local attributesWatched = false
 			local child = {}
 			local service = { GetChildren = function() return {child} end }
 			local state = {
 				instances = {service, child}, classNames = {"Workspace", "Part"},
-				scriptObjects = {}, nativeStructureGeneration = 7,
+				nativeStructureGeneration = 7,
 				nonArchivableInstances = if nonArchivable then {child} else {},
 				nativeNonArchivableIndices = if nonArchivable then {2} else {},
 			}
 			local ctx = {
 				allowedServices = {Workspace = true},
 				includeExportInstance = function() return true end,
-				prepareNativeState = function(_, sources)
-					capturedDocuments = sources
-					return state
-				end,
+				prepareNativeState = function() return state end,
 				readRootProperties = function() return {Gravity = 196.2} end,
 				getPropertySchema = function() return {} end,
 			}
@@ -325,7 +322,6 @@ do
 				pruneExpiredSessions = function() end, armSessionExpiry = function() end,
 				captureOperationCancellation = function() return {} end,
 				assertSessionOwnership = function() end, currentRequestLeaseId = function() return "lease" end,
-				ScriptDocumentState = {capture = function() return {{instance = child, source = "unsaved buffer"}} end},
 				ReferenceOverlay = {
 					beginNativeGuard = function(_, allProperties, ignored)
 						equal(allProperties, true, "capture guards properties")
@@ -352,7 +348,6 @@ do
 			equal(starts, if selected then 0 else 1, "one serializer backend")
 			equal(carriers, if selected then 0 else 1, "native identities need no carriers")
 			equal(jobs, if selected then 0 else 1, "native capture creates no plugin job")
-			equal(capturedDocuments[child], "unsaved buffer", "ScriptDocument overlay retained")
 			equal(ignore.archivable, not selected, "native capture observes outside Archivable changes")
 			equal(exports.test.leaseId, "lease", "capture lease retained")
 			equal(result.groups[1].nonArchivableIndices[1], if nonArchivable then 2 else nil, "Archivable metadata retained")

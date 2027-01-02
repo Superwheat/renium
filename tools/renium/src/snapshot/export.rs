@@ -73,7 +73,6 @@ use crate::system::listing::{Kind, Listing, list_again, standing_at};
 use crate::system::path_map::{PathMap, in_order};
 
 pub(crate) const BRIDGE_PROTOCOL_VERSION: &str = "compact-v5";
-pub(crate) const LARGE_SERVICE_DETERMINISTIC_FETCH_MIN_INSTANCES: usize = 20_000;
 const BRIDGE_CODEC_VERSION_SCHEMA9: &str = "compact-v5-schema-9";
 const BRIDGE_CODEC_VERSION_SCHEMA8: &str = "compact-v5-schema-8";
 const BRIDGE_CODEC_VERSION: &str = BRIDGE_CODEC_VERSION_SCHEMA9;
@@ -6454,32 +6453,6 @@ fn decompress_bridge_text(
         );
     }
     String::from_utf8(decoded).context("Compressed bridge payload is not valid UTF-8")
-}
-
-pub(crate) fn fetch_json_payload<F>(
-    chunk_size: usize,
-    mut fetcher: F,
-) -> Result<(Value, ChunkFetchMetrics)>
-where
-    F: FnMut(usize, usize) -> Result<BridgeChunk>,
-{
-    fetch_typed_payload_with_size(chunk_size, &mut fetcher)
-}
-
-pub(crate) fn fetch_typed_payload_with_size<T, F>(
-    chunk_size: usize,
-    fetcher: F,
-) -> Result<(T, ChunkFetchMetrics)>
-where
-    T: DeserializeOwned,
-    F: FnMut(usize, usize) -> Result<BridgeChunk>,
-{
-    let (text, mut metrics) = fetch_text_chunks(chunk_size, fetcher)?;
-    metrics.bytes = text.len();
-    let parse_started = Instant::now();
-    let value = serde_json::from_slice(text.as_bytes()).context("Invalid chunked JSON payload")?;
-    metrics.json_parse_ms = elapsed_ms(parse_started);
-    Ok((value, metrics))
 }
 
 pub(crate) fn fetch_typed_payload_with_size_cached<T, F>(

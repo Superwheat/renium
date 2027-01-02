@@ -49,9 +49,8 @@ local prepare = luau.load(source:sub(first, last - 1) .. "\nreturn " .. prepareS
 	nativeStateByService = states,
 	nativeExportGeneration = function(name) return config.exportProofGeneration(name) end,
 	refreshMatchedSettingsIds = function() return false end,
-	prepareService = function(_, _, _, _, instances)
-		return nil, { instances = instances, batchCacheByKey = {}, batchCacheKeys = {},
-			sourceBatchCacheByKey = {}, sourceBatchCacheKeys = {}, scriptObjects = {}, scriptSourcesByIndex = {},
+	prepareService = function(_, _, instances)
+		return { instances = instances, batchCacheByKey = {}, batchCacheKeys = {},
 			pathSegmentsByInstance = {}, pathOrdinalsByInstance = {}, debugIdByInstance = {}, instanceIdByInstance = {},
 			outsideReferences = {} }
 	end,
@@ -120,7 +119,7 @@ for _, watched in { true, false } do
 	storage.GetChildren = function() return inside[storage] end
 	box.GetChildren = function() return inside[box] end
 	local referenceFirst = assert(source:find("local function encodeComparableRefValue(", 1, true))
-	local referenceLast = assert(source:find("\n\tencodeSchemaComparableValue = ", referenceFirst, true))
+	local referenceLast = assert(source:find("\n\tConfig.encodeValueV5ByTypeId = ", referenceFirst, true))
 	local encode = luau.load(source:sub(referenceFirst, referenceLast - 1) .. "\nreturn encodeComparableRefValue", {
 		environment = { IdentityModule = Identity },
 	})()
@@ -161,28 +160,22 @@ cached = prepare("ServerStorage")
 -- and refer to an instance that is not exported with them by its path.
 local other = { ClassName = "NumberValue", Parent = right }
 left.GetDescendants = function() return { target } end
-local chosen = prepare("ServerStorage", nil, { {}, left })
+local chosen = prepare("ServerStorage", { {}, left })
 assert(#chosen.instances == 3 and chosen.instances[2] == left and chosen.instances[3] == target)
 assert(prepare("ServerStorage") == cached, "an export of chosen instances must leave the cached state")
 local exporterFirst = assert(source:find("local function compactPropertyMask(", last, true))
-local exporterLast = assert(source:find("\tfunction Config.dynamicCompactTypeIdForValue(", exporterFirst, true))
+local exporterLast = assert(source:find("\tfunction Config.acquireDemandSerializerSlot(", exporterFirst, true))
 local export = luau.load(source:sub(exporterFirst, exporterLast - 1) .. "\nreturn Config.buildCompactV5Exporter", { environment = {
 	Config = {},
 	EXPORT_ALL_PROPERTIES = true,
 	typeof = function() return "Instance" end,
 } })()("ObjectValue", {
-	count = 1, names = { "Value" }, typeIds = {}, defaults = {}, fastDefaults = {}, fastCompareModes = {}, compareFns = {},
-	skipEncode = {}, maskWordIndices = { 1 }, maskBitValues = { 1 }, maxMaskWords = 1,
-	encodeFns = { function(value) return value end }, nativeRefs = { true },
+	count = 1, names = { "Value" }, typeIds = {}, defaults = {}, encodeFns = { function(value) return value end },
+	nativeRefs = { true }, nativeRefReadIndices = { false },
 })
-for _, row in { { cached, target, false }, { cached, other, false }, { chosen, target, false }, { chosen, other, true } } do
+for _, row in { { cached, target, false }, { cached, other, false }, { chosen, other, true } } do
 	local state, value, exported = row[1], row[2], row[3]
-	state.classValueByIndex, state.parentIndexByIndex = { 1, 1, 1 }, {}
-	state.instanceIdByInstance = {}
-	for index, instance in ipairs(state.instances) do
-		state.instanceIdByInstance[instance] = index
-	end
 	value.IsDescendantOf = function() return true end
-	local answer = export(state, { Value = value }, 2, false, {}, {}, true)
-	assert((answer ~= false) == exported, "the plugin exports the references no native capture of the instances holds")
+	assert((export(state, { Value = value }, 2, {}, {}) ~= nil) == exported,
+		"the plugin exports the references no native capture of the instances holds")
 end

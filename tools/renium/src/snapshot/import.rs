@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use crate::app::profile;
 use crate::app::timing::{elapsed_ms, log_timing, log_timing_ms, verbose_timing_logs};
@@ -42,13 +42,8 @@ use crate::settings::equivalence::{
     align_pulled_settings_documents_to_reference, align_pulled_settings_documents_without_state,
     viewport_camera_lacks_enum_types,
 };
-use crate::snapshot::codec::parse_source_range_batch;
-use crate::snapshot::export::{
-    LARGE_SERVICE_DETERMINISTIC_FETCH_MIN_INSTANCES, exported_parts_to_service_state,
-    fetch_json_payload, log_chunk_fetch_metrics, merge_chunk_fetch_metrics,
-};
+use crate::snapshot::export::exported_parts_to_service_state;
 use crate::snapshot::types::{ExportedSnapshotParts, ServiceState, SnapshotInstance};
-use crate::studio::bridge::{BridgeServer, ChunkFetchMetrics, SourceBatchMap};
 use crate::system::LockRecover;
 use crate::system::contents::read_own;
 use crate::system::files::{
@@ -808,186 +803,6 @@ pub(crate) fn direct_import_export_order(services: &[String]) -> Vec<String> {
     });
 
     ranked.into_iter().map(|(_, service, _)| service).collect()
-}
-
-pub(crate) fn resolve_source_worker_count(
-    channel_count: usize,
-    script_count: usize,
-    instance_count: usize,
-) -> usize {
-    if script_count <= 1 {
-        return 1;
-    }
-
-    let channel_count = channel_count.max(1);
-    let large_service_cap = if instance_count >= LARGE_SERVICE_DETERMINISTIC_FETCH_MIN_INSTANCES {
-        1
-    } else if instance_count >= 10_000 {
-        2
-    } else {
-        channel_count
-    };
-    let soft_target = channel_count.min(large_service_cap);
-    let hard_cap = channel_count.saturating_mul(2).min(64);
-    let cpu_cap = std::thread::available_parallelism()
-        .map_or(8, |v| v.get().saturating_mul(2))
-        .max(4);
-    let effective_cap = hard_cap.min(cpu_cap).min(script_count);
-    soft_target.min(effective_cap)
-}
-
-pub(crate) fn fetch_script_sources(
-    bridge: &BridgeServer,
-    service: &str,
-    chunk_size: usize,
-    script_count: usize,
-    source_worker_count: usize,
-    export_id: Option<&str>,
-) -> Result<SourceBatchMap> {
-    const SOURCE_BATCH_SIZE: usize = 128;
-    let mut source_map = SourceBatchMap::default();
-    let source_batches: Vec<(usize, usize)> = (1..=script_count)
-        .step_by(SOURCE_BATCH_SIZE)
-        .map(|start_index| {
-            let batch_len = (script_count - start_index + 1).min(SOURCE_BATCH_SIZE);
-            (start_index, batch_len)
-        })
-        .collect();
-    if script_count <= 1 || source_worker_count <= 1 {
-        let mut loaded_scripts = 0usize;
-        let mut metrics = ChunkFetchMetrics::default();
-        for (start_index, batch_len) in &source_batches {
-            if verbose_timing_logs() {
-                println!(
-                    "[renium] {service}: script {}/{}",
-                    loaded_scripts + 1,
-                    script_count
-                );
-            }
-            let (payload, batch_metrics) =
-                fetch_json_payload(chunk_size, |chunk_start, max_len| {
-                    bridge.call_chunk(
-                        "getSourceRangeBatchCompactChunk",
-                        json!({
-                            "service": service,
-                            "startIndex": start_index,
-                            "maxCount": batch_len,
-                            "chunkStart": chunk_start,
-                            "maxLen": max_len,
-                            "exportId": export_id,
-                        }),
-                    )
-                })?;
-            merge_chunk_fetch_metrics(&mut metrics, batch_metrics);
-            let fetched = parse_source_range_batch(payload)
-                .with_context(|| format!("Invalid source range payload for {service}"))?;
-            loaded_scripts += *batch_len;
-            source_map.by_index.extend(fetched.by_index);
-            source_map.by_key.extend(fetched.by_key);
-        }
-        log_chunk_fetch_metrics(&format!("{service}: source payloads"), metrics);
-    } else {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(source_worker_count)
-            .build()
-            .context("Failed to create script source worker pool")?;
-        let request = crate::studio::bridge::RequestBinding::of_this_thread();
-        let fetched = pool.install(|| {
-            source_batches
-                .par_iter()
-                .enumerate()
-                .map(|(index, (start_index, batch_len))| -> Result<(SourceBatchMap, ChunkFetchMetrics)> {
-                    let _request = request.enter();
-                    let progress_scripts = ((index + 1) * SOURCE_BATCH_SIZE).min(script_count);
-                    if verbose_timing_logs()
-                        && (index == 0 || progress_scripts == script_count || (index + 1) % 2 == 0)
-                    {
-                        println!("[renium] {service}: script {progress_scripts}/{script_count}");
-                    }
-                    let (payload, metrics) = fetch_json_payload(chunk_size, |chunk_start, max_len| {
-                        bridge.call_chunk(
-                            "getSourceRangeBatchCompactChunk",
-                            json!({
-                                "service": service,
-                                "startIndex": start_index,
-                                "maxCount": batch_len,
-                                "chunkStart": chunk_start,
-                                "maxLen": max_len,
-                                "exportId": export_id,
-                            }),
-                        )
-                    })?;
-                    Ok((
-                        parse_source_range_batch(payload).context("Invalid source range payload")?,
-                        metrics,
-                    ))
-                })
-                .collect::<Result<Vec<_>>>()
-        })?;
-
-        let mut metrics = ChunkFetchMetrics::default();
-        for (batch_sources, batch_metrics) in fetched {
-            merge_chunk_fetch_metrics(&mut metrics, batch_metrics);
-            source_map.by_index.extend(batch_sources.by_index);
-            source_map.by_key.extend(batch_sources.by_key);
-        }
-        log_chunk_fetch_metrics(&format!("{service}: source payloads"), metrics);
-    }
-
-    Ok(source_map)
-}
-
-pub(crate) fn merge_script_sources(
-    instances: &mut [SnapshotInstance],
-    source_map: &SourceBatchMap,
-) {
-    for instance in instances {
-        if !matches!(
-            instance.class_name.as_str(),
-            "Script" | "LocalScript" | "ModuleScript"
-        ) {
-            instance.source_key = None;
-            continue;
-        }
-        let source = instance
-            .instance_index
-            .and_then(|index| source_map.by_index.get(&index))
-            .or_else(|| {
-                instance
-                    .source_key
-                    .as_deref()
-                    .and_then(|key| source_map.by_key.get(key))
-            })
-            .or_else(|| {
-                instance
-                    .instance_id
-                    .as_deref()
-                    .and_then(|id| source_map.by_key.get(&format!("id:{id}")))
-            })
-            .or_else(|| {
-                instance
-                    .instance_index
-                    .and_then(|index| source_map.by_key.get(&format!("id:{index:x}")))
-            })
-            .or_else(|| {
-                instance
-                    .debug_id
-                    .as_deref()
-                    .and_then(|id| source_map.by_key.get(&format!("debug:{id}")))
-            })
-            .or_else(|| source_map.by_key.get(&instance.path));
-        if let Some(source) = source {
-            instance
-                .properties
-                .insert("Source".to_string(), Value::String(source.clone()));
-        } else if instance.source_key.is_some() {
-            instance
-                .properties
-                .entry("Source".to_string())
-                .or_insert_with(|| Value::String(EXTERNAL_SOURCE_MARKER.to_string()));
-        }
-        instance.source_key = None;
-    }
 }
 
 fn direct_import_cpu_cap() -> usize {
@@ -3129,6 +2944,7 @@ fn write_script_source_file(source_path: &Path, source: &str, fresh_stage: bool)
 #[cfg(test)]
 mod projection_tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn two_scripts_for_one_file_are_refused_by_name_and_keep_the_first() -> Result<()> {
