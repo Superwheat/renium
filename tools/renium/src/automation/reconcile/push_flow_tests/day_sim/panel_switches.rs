@@ -686,7 +686,7 @@ fn run_all(how: [bool; 2]) {
     let decided = decided.into_inner() as u64;
     eprintln!("{decided} of {seeds} ended at a decision");
     // Values that Studio does not keep take one often, with a switch or without.
-    let few = how[0] || seeds < 100 || decided * 3 < seeds * 2;
+    let few = how[0] || seeds < 30 || decided * 3 < seeds * 2;
     assert!(few, "{decided} of {seeds}");
 }
 
