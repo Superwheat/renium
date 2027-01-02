@@ -426,7 +426,7 @@ for _, how in { Enum.ImageCombineType.Overwrite, Enum.ImageCombineType.Differenc
 end
 local drawn = buffer.readu8(image:ReadPixelsBuffer(Vector2.zero, Vector2.one), 0)
 local _, refused = pcall(function() image:DrawTriangle() end)
-return drawn, Enum.PartType.Capsule.Name, refused, Instance.new("UIDragDetector").ClassName
+return drawn, Enum.PartType.Capsule.Name, refused, Instance.new("AnimationPlayer").TimePosition
 "#;
     write_files(
         &fx,
@@ -449,6 +449,7 @@ return drawn, Enum.PartType.Capsule.Name, refused, Instance.new("UIDragDetector"
     assert!(returned.starts_with("0, \"Capsule\", "), "{told}");
     let refused = "The current thread cannot call 'DrawTriangle' (lacking capability RobloxScript)";
     assert!(returned.contains(refused), "{told}");
+    assert!(returned.ends_with(", 0"), "{told}");
 }
 
 #[test]

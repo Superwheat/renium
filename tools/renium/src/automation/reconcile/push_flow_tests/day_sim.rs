@@ -3336,6 +3336,30 @@ fn a_script_edited_after_its_save_is_missed_when_the_place_opens_again() -> Resu
         "{:?}",
         lost.paths
     );
+    for opened_it in [false, true] {
+        let state = crate::automation::State::default();
+        if opened_it {
+            // The command that opened the place tells what it could not send.
+            let sent = crate::automation::runtime::push_lost_work(
+                day.context,
+                &state,
+                day.bridge,
+                0.1,
+                false,
+            );
+            let sent = sent.unwrap_or_else(|failure| panic!("{}", failure.0.m));
+            assert_eq!(
+                (&sent["ok"], &sent["note"]),
+                (&json!(false), &json!(lost.told()))
+            );
+        }
+        let notices = crate::daemon::fixture_request_notices(Default::default());
+        for _ in 0..2 {
+            crate::automation::runtime::tell_lost_work(day.context, &state, day.bridge)?;
+        }
+        let told = notices().into_iter().filter(|line| *line == lost.told());
+        assert_eq!(told.count(), usize::from(!opened_it));
+    }
     Ok(())
 }
 
