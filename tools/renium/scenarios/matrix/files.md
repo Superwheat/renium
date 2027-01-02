@@ -106,6 +106,7 @@ Size small = baseplate fixture. All rows run on Windows, macOS and Linux.
 | FILM-109 | animations | `rs --studio --look-at R15 --play` a KeyframeSequence, `re` | other poses half a second later; `motion`; nothing left in Workspace |
 | FILM-110 | where a film goes | `re -o clips/film.mp4` with and without `--no-review`, `re -o film.mov` | the film in a new folder, read by `rf` with its `gameTime`; refused, and the recording goes on |
 | FILM-111 | even motion | a bar that crosses the picture once a second, filmed for 4 s at 30 FPS | 40 pictures in a row 33.3 ms of the game apart; `re` without `uneven` |
+| PLAY-107 | film in the background | `rs --studio` in Edit and `rs -p 1` in a test at 30 FPS, Studio with a window and without the focus | 30 frames a second, at least 16 of 20 in a row different; no `throttled`, `captureFallback` or `resizedFrames`; focus and window as before |
 | FILM-112 | motion that jerks | small things that cross the picture among others that stand, filmed once as they go on and once as they jerk back for three frames every 50 | `jumps` names the jerk with its area in the second film and no motion in the first |
 
 ## F. Tests and what is read from them (areas/sessions.py)

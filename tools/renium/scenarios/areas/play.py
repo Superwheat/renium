@@ -23,7 +23,6 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from run import HEADLESS, ScenarioSkip, RBX, Context, Scenario, terminate_pids
-from recording_fps import recording_keeps_its_rate_unfocused
 
 MOST_PLAYERS = 50 if HEADLESS else 8
 MAIN = "src/ServerScriptService/Main.server.luau"
@@ -2418,7 +2417,6 @@ SCENARIOS = [
     Scenario("PLAY-104", "capture paths relative to the cwd (D7)", "small", capture_paths_relative_to_the_cwd),
     Scenario("PLAY-105", "recording conflicts and validation", "small", recording_conflicts_and_validation),
     Scenario("PLAY-106", "stop a recording behind an Edit holder (D11)", "small", stop_recording_behind_an_edit_holder),
-    Scenario("PLAY-107", "unfocused recording keeps its frame rate", "small", recording_keeps_its_rate_unfocused, long=True),
     Scenario("PLAY-110", "device simulator", "small", device_simulator, exclusive=True),
     Scenario("PLAY-134", "screens of several clients", "small", several_client_screens, exclusive=True),
     Scenario("PLAY-111", "device errors", "small", device_errors, exclusive=True),

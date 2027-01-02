@@ -3,12 +3,14 @@ sounds in them (matrix/files.md, FILM rows)."""
 
 from __future__ import annotations
 
+import ctypes
+import os
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from run import Context, Scenario
+from run import HEADLESS, Context, Scenario, ScenarioSkip
 
 from areas.looks import WALK, _blue, _pixels, _played, _red, _size, _stop
 from areas.play import needs_sound_output
@@ -394,6 +396,72 @@ def moves_as_in_the_game(ctx: Context):
         _stop(ctx)
 
 
+def _window(pid: int) -> tuple[bool, tuple]:
+    """Whether a process has the focus, and where the largest of its windows stands."""
+    if os.name != "nt":
+        return False, ()
+    user, number, places = ctypes.WinDLL("user32"), ctypes.c_ulong(), []
+    user.GetForegroundWindow.restype = ctypes.c_void_p
+
+    def owner(window) -> int:
+        user.GetWindowThreadProcessId(ctypes.c_void_p(window), ctypes.byref(number))
+        return number.value
+
+    @ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+    def visit(window, _):
+        if user.IsWindowVisible(ctypes.c_void_p(window)) and owner(window) == pid:
+            place = (ctypes.c_long * 4)()
+            user.GetWindowRect(ctypes.c_void_p(window), place)
+            places.append(tuple(place))
+        return 1
+
+    user.EnumWindows(visit, None)
+    return owner(user.GetForegroundWindow()) == pid, max(places, key=lambda at: (at[2] - at[0]) * (at[3] - at[1]))
+
+
+def film_in_the_background(ctx: Context):
+    """PLAY-107: a film of a Studio in the background has the frames that were asked for, in Edit and in a test, and
+    nearly each shows something new, though Studio draws one frame in four there by itself. Filming leaves the focus
+    and the window alone."""
+    if HEADLESS:
+        raise ScenarioSkip("this Studio has no window")
+    pid = ctx.open_studio().get("pid")
+    motion = (
+        "local c, p = workspace.CurrentCamera, Instance.new('Part') p.Anchored, p.Size, p.Parent = true, Vector3.new(8, 8, 2), workspace c.CameraType = Enum.CameraType.Scriptable "
+        "c.CFrame = CFrame.lookAt(Vector3.new(0, 908, 25), Vector3.new(0, 904, 0)) local began = os.clock() while os.clock() - began < 6 do local t = os.clock() - began "
+        "p.CFrame = CFrame.new(math.sin(t * 3) * 6, 904, 0) * CFrame.Angles(t, t * 2, 0) p.Color = Color3.fromHSV(t * 0.17 % 1, 1, 1) task.wait() end p:Destroy() c.CameraType = Enum.CameraType.Custom return true"
+    )
+
+    def filmed(name: str, *of: str):
+        film, before = ctx.root / f"{name}.mp4", _window(pid)
+        ctx.expect(not before[0], "Studio is in the background")
+        with ThreadPoolExecutor(1) as pool:
+            moving = pool.submit(ctx.rbx, *(["lc", motion, "1"] if name == "test" else ["l", "--edit", motion]), timeout=60)
+            ctx.rbx("rs", *of, "--fps", "30", "--max-seconds", "4", "-o", str(film), timeout=120)
+            while not moving.done():
+                ctx.expect(_window(pid) == before, f"{name}: the window was {before} and is {_window(pid)}")
+                time.sleep(0.05)
+            moving.result()
+        ended = _ended(ctx, "--no-review")
+        ctx.expect(ended.get("achievedFps") > 27 and not any(ended.get(key) for key in ("throttled", "captureFallback", "resizedFrames")), f"{name}: {ended.json}")
+
+        def picture(frame: int) -> bytes:
+            shown = ctx.root / f"{name}{frame}.png"
+            ctx.rbx("rf", str(film), "--frame", str(frame), "--crop", "0.25,0.25,0.5,0.5", "-o", str(shown), timeout=60)
+            return shown.read_bytes()
+
+        with ThreadPoolExecutor(4) as pool:
+            pictures = len(set(pool.map(picture, range(40, 60))))
+        ctx.expect(pictures >= 16, f"{name}: {pictures} different pictures in 20 frames")
+
+    filmed("edit", "--studio")
+    _played(ctx)
+    try:
+        filmed("test", "-p", "1")
+    finally:
+        _stop(ctx)
+
+
 def motion_that_jerks(ctx: Context) -> None:
     """FILM-112: jumps names where things jerk back while they move, with the area, and says nothing of the same
     things while they go on."""
@@ -438,4 +506,5 @@ SCENARIOS = [
     Scenario("FILM-110", "film put where re says", "small", film_put_where_re_says),
     Scenario("FILM-111", "a film moves as the game does", "small", moves_as_in_the_game),
     Scenario("FILM-112", "motion that jerks", "small", motion_that_jerks),
+    Scenario("PLAY-107", "film in the background", "small", film_in_the_background, exclusive=True),
 ]
