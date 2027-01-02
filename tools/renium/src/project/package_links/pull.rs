@@ -14,7 +14,7 @@ pub(crate) struct PullLinkRestore {
     src_dir: PathBuf,
     pub(crate) services: Vec<String>,
     inputs: Vec<(PathBuf, Option<String>)>,
-    policy: PullRestorePolicy,
+    pub(super) policy: PullRestorePolicy,
     /// What the lock has of the links whose source cannot be reached.
     unreachable: BTreeMap<String, BTreeMap<String, String>>,
 }

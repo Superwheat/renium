@@ -675,3 +675,23 @@ pub(crate) fn document_is_empty(awareness: &Arc<Mutex<Awareness>>) -> bool {
     document::entry_count(&txn, &files) == 0
         && document::meta_value(&txn, &meta, "project").is_none()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_connection_brings_ends_its_silence() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut other = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut counted = Counted::new(listener.accept().unwrap().0).unwrap();
+        let mut silence = Silence::new(Arc::clone(&counted.heard));
+        silence.sent = SLOWEST_BYTES_PER_SECOND;
+        assert!(!silence.is_over());
+        assert_eq!(silence.sent, SLOWEST_BYTES_PER_SECOND, "nothing was heard");
+        other.write_all(b"ping").unwrap();
+        counted.read_exact(&mut [0; 4]).unwrap();
+        assert!(!silence.is_over());
+        assert_eq!((silence.before, silence.sent), (4, 0));
+    }
+}

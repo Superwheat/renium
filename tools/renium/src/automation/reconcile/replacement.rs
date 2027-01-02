@@ -3133,6 +3133,9 @@ mod heavy_delta_tests {
         }
         let weight = delta_weight(&current, &previous);
         assert_eq!(weight.native_writes, 64);
+        assert_eq!(weight.service_instances, 100, "the service itself stays");
+        let fields = BTreeMap::from([("MeshPart.CollisionFidelity".to_string(), 64)]);
+        assert_eq!(weight.fields, fields);
         assert!(weight.heavy());
         // Of those Studio holds one: the others are new and come as an import.
         previous.instances.truncate(2);

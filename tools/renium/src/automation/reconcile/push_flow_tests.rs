@@ -912,6 +912,15 @@ fn a_push_of_unchanged_files_writes_a_lost_record_again() -> Result<()> {
     assert_eq!(synced_files(context, bridge)?.hashes, hashes);
     let held = SyncedFiles::read(place_state_path(root, &place)?)?;
     assert_eq!(held.map(|held| held.hashes), Some(hashes));
+    // A record that is there and names no file is not a lost one.
+    fs::remove_dir_all(root.join(".renium"))?;
+    pair()?;
+    let key = PairIdentity::from_context(context, bridge)?.pair_key();
+    let record = pull_state_path(root, &key);
+    SyncedFiles::default().copy_to(&record)?;
+    assert!(record.exists());
+    assert_eq!(push()?["unchanged"], true);
+    assert!(synced_files(context, bridge)?.hashes.is_empty());
     Ok(())
 }
 

@@ -285,3 +285,140 @@ pub(super) fn pair_moved(before: &SettingsBytecode, after: &mut SettingsBytecode
     let ids = ids.collect();
     take_settings_ids(after, ids);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A store of rows, each with its id, name, class and parent, and a value
+    /// of its own where it has one.
+    type Rows<'a> = [(&'a str, &'a str, &'a str, usize, &'a str)];
+
+    fn store(rows: &Rows) -> SettingsBytecode {
+        let row =
+            |(at, (id, name, class, parent, value)): (usize, &(&str, &str, &str, usize, &str))| {
+                let parent = (at > 0).then_some(*parent);
+                let mut row = SettingsBytecodeInstance::new(
+                    (*id).into(),
+                    (*name).into(),
+                    (*class).into(),
+                    parent,
+                );
+                if !value.is_empty() {
+                    row.attributes.insert("Kind".into(), json!(value));
+                }
+                row
+            };
+        SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: rows.iter().enumerate().map(row).collect(),
+        }
+    }
+
+    /// The ids that the second place has once its rows are paired.
+    fn paired(before: &Rows, after: &Rows) -> Vec<String> {
+        let mut after = store(after);
+        pair_moved(&store(before), &mut after);
+        let rows = after.instances.into_iter();
+        rows.map(|row| row.settings_id).collect()
+    }
+
+    const ROOT: (&str, &str, &str, usize, &str) = ("root", "Workspace", "Workspace", 0, "");
+
+    #[test]
+    fn renamed_folders_are_told_apart_by_what_is_inside() {
+        let before = [
+            ROOT,
+            ("red", "A", "Folder", 0, ""),
+            ("red seat", "Seat", "Part", 1, "red"),
+            ("blue", "B", "Folder", 0, ""),
+            ("blue seat", "Seat", "Part", 3, "blue"),
+        ];
+        let after = [
+            ROOT,
+            ("1", "C", "Folder", 0, ""),
+            ("2", "Seat", "Part", 1, "blue"),
+            ("3", "D", "Folder", 0, ""),
+            ("4", "Seat", "Part", 3, "red"),
+        ];
+        let wanted = ["root", "blue", "blue seat", "red", "red seat"];
+        assert_eq!(paired(&before, &after), wanted);
+    }
+
+    #[test]
+    fn what_was_renamed_once_is_one_of_its_copies() {
+        let before = [ROOT, ("old", "Old", "Part", 0, "red")];
+        let after = [
+            ROOT,
+            ("1", "New", "Part", 0, "red"),
+            ("2", "Copy", "Part", 0, "red"),
+        ];
+        assert_eq!(paired(&before, &after), ["root", "old", "2"]);
+
+        let before = [
+            ROOT,
+            ("folder", "Old", "Folder", 0, ""),
+            ("seat", "Seat", "Part", 1, "red"),
+        ];
+        let after = [
+            ROOT,
+            ("1", "New", "Folder", 0, ""),
+            ("2", "Seat", "Part", 1, "blue"),
+            ("3", "Seat", "Part", 1, "red"),
+        ];
+        assert_eq!(paired(&before, &after), ["root", "folder", "2", "seat"]);
+
+        let before = [
+            ROOT,
+            ("folder", "Old", "Folder", 0, ""),
+            ("seat", "Seat", "Part", 1, "red"),
+            ("other", "Seat", "Part", 1, "green"),
+        ];
+        let after = [
+            ROOT,
+            ("1", "New", "Folder", 0, ""),
+            ("2", "Seat", "Part", 1, "red"),
+            ("3", "Seat", "Part", 1, "blue"),
+        ];
+        let wanted = ["root", "folder", "seat", "other"];
+        assert_eq!(paired(&before, &after), wanted);
+    }
+
+    #[test]
+    fn what_moved_with_its_folder_is_no_other_of_its_name() {
+        let before = [
+            ROOT,
+            ("folder", "Old", "Folder", 0, ""),
+            ("seat", "Seat", "Part", 1, "red"),
+            ("deleted", "Seat", "Part", 0, "red"),
+        ];
+        let after = [
+            ROOT,
+            ("1", "New", "Folder", 0, ""),
+            ("2", "Seat", "Part", 1, "red"),
+        ];
+        assert_eq!(paired(&before, &after), ["root", "folder", "seat"]);
+    }
+
+    #[test]
+    fn a_folder_with_another_name_and_value_is_known_by_what_it_holds() {
+        let seats = |class| [("Seat", class), ("Door", class), ("Lamp", class)];
+        let folder = |name, value, class| {
+            let inside = seats(class).map(|(name, class)| (name, name, class, 1, ""));
+            let mut rows = vec![ROOT, (name, name, "Folder", 0, value)];
+            rows.extend(inside);
+            rows
+        };
+        let mut before = folder("Old", "red", "Part");
+        let mut after = folder("New", "blue", "Part");
+        after.iter_mut().skip(1).for_each(|row| row.0 = "new");
+        assert_eq!(paired(&before, &after)[1], "Old");
+
+        // Of another class it is another thing, also under the same name.
+        before.truncate(3);
+        after.truncate(3);
+        assert_eq!(paired(&before, &after)[1], "Old");
+        after[2].2 = "Model";
+        assert_eq!(paired(&before, &after)[1], "new");
+    }
+}

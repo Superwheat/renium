@@ -8245,6 +8245,19 @@ mod tests {
     }
 
     #[test]
+    fn a_push_that_only_compares_restores_nothing_first() {
+        let bridge = Arc::new(crate::studio::bridge::routing_tests::fixture());
+        let state = automation::State::default();
+        let restores = |parameters: Value| {
+            let request = json!({ "v": 1, "id": 1, "op": op::PUSH, "cx": 99, "p": parameters });
+            let request = serde_json::from_value(request).unwrap();
+            restore_studio_for_request(&request, &state, &bridge, 0.1)
+        };
+        assert!(restores(json!({ "verify": true })).is_ok());
+        assert!(restores(json!({})).is_err(), "no such context is there");
+    }
+
+    #[test]
     fn a_given_or_pinned_place_is_never_saved_as_the_project_place() {
         use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
         let root = reopen_project("given-pinned-place", Some("published:10:5"));
@@ -9253,6 +9266,25 @@ mod tests {
             (&json!(true), &json!(false))
         );
         assert!(kept.is_none(), "a review counts once");
+        let _ = std::fs::remove_dir_all(&studios.root);
+    }
+
+    #[test]
+    fn a_comparison_is_not_left_to_live_sync() {
+        if !runs_in_its_own_process("a_comparison_is_not_left_to_live_sync") {
+            return;
+        }
+        let studios = TwoStudios::open();
+        let context = studios.state.context(studios.a).unwrap();
+        (studios.state.live_sync()).fixture_writing(studios.a, &studios.root, None);
+        let is_left = |verify: bool| {
+            let push = json!({ "deferToLiveSync": true, "verify": verify });
+            let (state, bridge) = (&studios.state, &studios.bridge);
+            let answer =
+                automation_dispatch_managed(op::PUSH, &context, &push, state, bridge, 0.1, false);
+            answer.is_ok_and(|answer| answer["liveSync"] == true)
+        };
+        assert_eq!([is_left(false), is_left(true)], [true, false]);
         let _ = std::fs::remove_dir_all(&studios.root);
     }
 

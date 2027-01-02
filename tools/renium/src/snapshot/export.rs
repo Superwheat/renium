@@ -10438,3 +10438,19 @@ mod publication_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn a_capture_that_read_everything_asks_for_no_last_sync() -> Result<()> {
+    let parts = ExportedSnapshotParts {
+        class_defaults: serde_json::json!({}),
+        unread_root_fields: Vec::new(),
+        open_root_fields: Vec::new(),
+        instances: vec![Default::default()],
+        native_properties_by_instance: None,
+    };
+    let last_sync = || bail!("The last sync is read for nothing");
+    let held = parts.unread_from("Workspace", last_sync, Path::new("no.renium"))?;
+    assert!(held.is_none());
+    Ok(())
+}

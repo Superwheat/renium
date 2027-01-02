@@ -2424,4 +2424,191 @@ mod tests {
         assert!(id("Deleted").is_some_and(|id| id.starts_with(OPENED_ID)));
         Ok(())
     }
+
+    /// A store of a service with these below it: the id, which is the name too,
+    /// the parent and a value.
+    fn store_of(below: &[(&str, usize, &str)]) -> SettingsBytecode {
+        let new = |id: &str, class: &str, parent| {
+            SettingsBytecodeInstance::new(id.into(), id.into(), class.into(), parent)
+        };
+        let below = below.iter().map(|(id, parent, value)| {
+            let mut row = new(id, "Folder", Some(*parent));
+            row.attributes.insert("Kind".into(), json!(value));
+            row
+        });
+        SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: std::iter::once(new("service", "ServerStorage", None))
+                .chain(below)
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn what_moved_since_the_save_is_put_back_where_it_was() {
+        let was = store_of(&[("Other", 0, "was"), ("Shop", 1, "was"), ("Door", 2, "was")]);
+        let mut now = store_of(&[("New", 0, "now"), ("Door", 0, "now"), ("Other", 0, "now")]);
+        put_back(&was, &mut now, &["Shop", "Door"].map(str::to_string).into());
+        let rows = (now.instances.iter())
+            .map(|row| {
+                (
+                    row.settings_id.as_str(),
+                    row.parent_index,
+                    row.attributes.get("Kind"),
+                )
+            })
+            .collect::<Vec<_>>();
+        let [is_was, is_now] = [json!("was"), json!("now")];
+        let wanted = [
+            ("service", None, None),
+            ("New", Some(0), Some(&is_now)),
+            // It is there, so it stays and gets its values.
+            ("Door", Some(0), Some(&is_was)),
+            ("Other", Some(0), Some(&is_now)),
+            ("Shop", Some(3), Some(&is_was)),
+        ];
+        assert_eq!(rows, wanted);
+
+        let mut now = store_of(&[("New", 0, "now"), ("Other", 0, "now")]);
+        put_back(&was, &mut now, &["Shop", "Door"].map(str::to_string).into());
+        let parents = now.instances.iter().map(|row| row.parent_index);
+        assert_eq!(
+            parents.collect::<Vec<_>>(),
+            [None, Some(0), Some(0), Some(2), Some(3)],
+            "one inside another that went with it"
+        );
+    }
+
+    #[test]
+    fn what_another_store_has_is_taken_from_studio() -> Result<()> {
+        let root = crate::tests::support::project_dir("taken-beside");
+        let _cleanup = OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        let files = SyncedFiles {
+            path: pull_state_path(&root, "pair"),
+            ..Default::default()
+        };
+        let path = |name: &str| PathBuf::from(format!("instances/{name}.renium"));
+        let keep = |name: &str, rows: &[(&str, usize, &str)]| -> Result<_> {
+            let path = path(name);
+            let digest = files.keep(&path, &encode_settings_bytecode(&store_of(rows))?)?;
+            Ok((path, digest))
+        };
+        let own = keep("Lighting", &[("Shop", 0, ""), ("Door", 0, "")])?;
+        let first = keep("ReplicatedStorage", &[("Shop", 0, ""), ("Else", 0, "")])?;
+        let second = keep("ServerStorage", &[("Door", 0, "")])?;
+        let broken = PathBuf::from("instances/Workspace.renium");
+        let broken = (broken.clone(), files.keep(&broken, b"no store".to_vec())?);
+        let script = PathBuf::from("src/ReplicatedStorage/Shop.luau");
+        let script = (script.clone(), files.keep(&script, b"return 1".to_vec())?);
+        let taken = |ids: &[&str], held: &[&(PathBuf, String)], changed: &[&(PathBuf, String)]| {
+            let held = SyncedFiles {
+                path: files.path.clone(),
+                hashes: Arc::new(held.iter().map(|entry| (*entry).clone()).collect()),
+                ..Default::default()
+            };
+            let changed = changed
+                .iter()
+                .map(|(path, digest)| (path.clone(), Some(digest.clone())));
+            let ids = ids.iter().map(ToString::to_string).collect();
+            let found = taken_beside(&own.0, &ids, (&held, &files, &changed.collect()))?;
+            let mut found = found.into_iter().collect::<Vec<_>>();
+            found.sort();
+            Ok::<_, anyhow::Error>(found)
+        };
+        assert_eq!(
+            taken(&["Shop", "Door"], &[&own, &script, &first], &[])?,
+            ["Shop"]
+        );
+        let both = taken(&["Shop", "Door"], &[&own, &first], &[&second])?;
+        assert_eq!(both, ["Door", "Shop"]);
+        // What comes after all are found is not read.
+        assert!(taken(&["Shop"], &[&first, &broken], &[]).is_ok());
+        assert!(taken(&["Shop", "Door"], &[&first, &broken], &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_sync_learns_what_moved_out_of_a_store_since_the_save() -> Result<()> {
+        let root = crate::tests::support::project_dir("learn-moved");
+        let _cleanup = OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        let place = root.join("place.rbxl");
+        fs::write(&place, "saved")?;
+        fs::create_dir_all(root.join("instances"))?;
+        let [from, to] = ["ReplicatedStorage", "ServerStorage"]
+            .map(|name| PathBuf::from(format!("instances/{name}.renium")));
+        let bytes = |rows: &[(&str, usize, &str)]| encode_settings_bytecode(&store_of(rows));
+        let synced = |entries: Vec<(&PathBuf, Vec<u8>)>| -> Result<SyncedFiles> {
+            let mut files = SyncedFiles {
+                path: pull_state_path(&root, "pair"),
+                ..Default::default()
+            };
+            let entries = entries
+                .into_iter()
+                .map(|(path, bytes)| Ok((path.clone(), files.keep(path, bytes)?)));
+            files.hashes = Arc::new(entries.collect::<Result<_>>()?);
+            Ok(files)
+        };
+        // The files moved it, and Studio had changed it there since the last sync.
+        fs::write(root.join(&from), bytes(&[])?)?;
+        fs::write(root.join(&to), bytes(&[("Shop", 0, "synced")])?)?;
+        synced(vec![
+            (&from, bytes(&[])?),
+            (&to, bytes(&[("Shop", 0, "synced")])?),
+        ])?
+        .copy_to(&pull_state_path(&root, "pair"))?;
+        let studio = synced(vec![
+            (&from, bytes(&[])?),
+            (&to, bytes(&[("Shop", 0, "studio")])?),
+        ])?;
+
+        for (replaced, assumed, stores, kind, left) in [
+            (false, None, 2, "saved", true),
+            (false, Some(Assumed::Some), 2, "saved", true),
+            (false, Some(Assumed::All), 2, "saved", false),
+            (true, None, 2, "studio", false),
+            // What left the store before is found in the other one later.
+            (false, None, 1, "saved", true),
+            (false, Some(Assumed::All), 1, "saved", false),
+        ] {
+            let held = synced(vec![(&from, bytes(&[("Shop", 0, "saved")])?)])?;
+            let state = PlaceState::of(&root, place.to_str())?.unwrap();
+            held.copy_to(&state.held)?;
+            let before = OpenPlace {
+                left: if left || stores == 1 {
+                    ["Shop".to_string()].into()
+                } else {
+                    BTreeSet::new()
+                },
+                ..Default::default()
+            };
+            state.write(&before)?;
+            let state = PlaceState::of(&root, place.to_str())?.unwrap();
+            let changed = [&to, &from].into_iter().take(stores);
+            let changed = changed.map(|path| (path.clone(), studio.hashes.get(path).cloned()));
+            state.learn(
+                &studio,
+                changed.collect(),
+                (vec![to.clone()], replaced),
+                || assumed,
+            )?;
+            let state = PlaceState::of(&root, place.to_str())?.unwrap();
+            let held = state.held()?.kept(&from).map(SnapshotEntry::file);
+            let held = settings_document(held.as_ref())?;
+            let shop = held.instances.iter().find(|row| row.settings_id == "Shop");
+            let said = format!("{replaced} {assumed:?} {stores}");
+            assert_eq!(shop.unwrap().attributes["Kind"], kind, "{said}");
+            let known = state.known.as_ref().unwrap();
+            assert_eq!(!known.left.is_empty(), left, "{said}");
+
+            let mut open = known.clone();
+            open.left = ["Shop".to_string()].into();
+            state.saved(&mut open, None)?;
+            assert!(open.left.is_empty() && open.saved.is_empty() && open.elsewhere.is_empty());
+        }
+        Ok(())
+    }
 }

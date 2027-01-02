@@ -1998,6 +1998,116 @@ mod tests {
         }
     }
 
+    /// Two people with two files each, which lie in the folder itself.
+    const OTHER: &str = "wally.toml";
+
+    fn joined_pair_with_two_files() -> (Side, Side) {
+        let sides = [
+            Side::new("collab-two-host", 1),
+            Side::new("collab-two-guest", 2),
+        ];
+        for side in &sides {
+            std::fs::write(side.root.join(OTHER), FIVE).unwrap();
+        }
+        let [host, guest] = sides;
+        join(host, guest)
+    }
+
+    fn save_both(side: &Side, text: &str) {
+        for file in [FILE, OTHER] {
+            std::fs::write(side.root.join(file), text).unwrap();
+        }
+    }
+
+    /// How many files still wait beside their places.
+    fn waiting(folder: &Path) -> usize {
+        let beside = crate::system::files::temp_path_for(&folder.join(FILE));
+        std::fs::read_dir(beside.parent().unwrap()).map_or(0, |entries| {
+            let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+            (names.filter(|name| name.starts_with(FILE) || name.starts_with(OTHER)))
+                .filter(|name| name != FILE && name != OTHER)
+                .count()
+        })
+    }
+
+    #[test]
+    fn a_folder_that_comes_to_a_room_does_not_wait_for_the_disk_file_by_file() {
+        let forced = |text: &str| {
+            let mut host = Side::new("collab-wait-host", 1);
+            let mut guest = Side::new("collab-wait-guest", 2);
+            save_both(&host, FIVE);
+            save_both(&guest, text);
+            host.open("host").seed_from_disk("").unwrap();
+            send(&host, &guest);
+            guest.open("guest");
+            let before = crate::system::files::FORCED.get();
+            guest.take_room(false);
+            assert_eq!(guest.read(), FIVE);
+            crate::system::files::FORCED.get() - before
+        };
+        assert_eq!(forced("mine\n"), forced(FIVE));
+    }
+
+    #[test]
+    fn many_files_are_written_beside_their_places_first() {
+        let (_host, mut guest) = joined_pair_with_two_files();
+        let new = Content::Text("new\n".into());
+        let same = Content::Text(FIVE.into());
+        let [file, other] = [FILE, OTHER].map(String::from);
+        let mirror = guest.mirror();
+        mirror.prepare([(&file, &new), (&other, &same)].into_iter());
+        assert!(mirror.prepared.is_empty(), "one file is written at once");
+        mirror.prepare([(&file, &new), (&other, &new)].into_iter());
+        assert_eq!(mirror.prepared.len(), 2);
+        assert_eq!(waiting(&guest.root), 2);
+        for key in [&file, &other] {
+            guest.mirror().put(key, Some(&new), Source::Remote).unwrap();
+        }
+        assert_eq!(waiting(&guest.root), 0);
+        assert_eq!(guest.read(), "new\n");
+    }
+
+    #[test]
+    fn what_was_written_beside_a_file_goes_when_the_file_has_it_already() {
+        let (mut host, mut guest) = joined_pair_with_two_files();
+        let mut text = FIVE.to_string();
+        for is_restart in [false, true] {
+            text = text.replacen("line 1", "line 1 host", 1);
+            save_both(&host, &text);
+            host.mirror().rescan().unwrap();
+            let mine = text.replacen("line 5", "line 5 guest", 1);
+            if is_restart {
+                guest.mirror = None;
+                save_both(&guest, &mine);
+                guest.restart(3, &host, "guest");
+            } else {
+                save_both(&guest, &mine);
+                send(&host, &guest);
+                guest.mirror().flush_remote().unwrap();
+            }
+            assert_eq!(guest.read(), mine);
+            assert_eq!(waiting(&guest.root), 0);
+            send(&guest, &host);
+            host.mirror().flush_remote().unwrap();
+            assert_eq!(host.read(), mine);
+            text = mine;
+        }
+    }
+
+    #[test]
+    fn a_text_taken_back_keeps_its_place_among_the_versions() {
+        let (mut host, _guest) = joined_pair();
+        let hash = |text: &str| hash_of(Some(&Content::Text(text.into())));
+        let mut expected = Lineage::default();
+        expected.go_on(hash(FIVE), false);
+        for text in ["other\n", FIVE, "last\n"] {
+            host.save(text);
+            host.flush_save();
+            expected.go_on(hash(text), true);
+        }
+        assert_eq!(host.mirror().versions.line(FILE), Some(&expected));
+    }
+
     #[test]
     fn several_saves_apart_from_each_other_keep_both_versions_marked_and_like_ones_once() {
         let (mut host, mut guest) = joined_pair();
@@ -2394,5 +2504,101 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_folder_that_is_new_to_a_room_gets_its_files_over_the_own_ones() {
+        let mut host = Side::new("collab-over-host", 1);
+        host.open("host").seed_from_disk("").unwrap();
+        let mut guest = Side::new("collab-over-guest", 2);
+        guest.save("what stood here before\n");
+        send(&host, &guest);
+        guest.open("guest");
+        guest.take_room(false);
+        assert_eq!(guest.read(), FIVE);
+        for side in [&mut host, &mut guest] {
+            assert_eq!(side.mirror().stats.trouble(), None);
+            assert_eq!(side.mirror().stats.files.load(Ordering::Acquire), 1);
+        }
+        meet(&mut host, &mut guest);
+        assert_eq!(host.read(), FIVE);
+        host.save("a later edit\n");
+        host.flush_save();
+        send(&host, &guest);
+        guest.mirror().flush_remote().unwrap();
+        let brought = &guest.mirror().stats.remote_changes;
+        assert_eq!(brought.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn a_room_of_a_project_without_files_is_no_empty_room() {
+        let mut host = Side::new("collab-bare-host", 1);
+        std::fs::remove_file(host.root.join(FILE)).unwrap();
+        host.open("host").seed_from_disk("").unwrap();
+        assert!(!super::super::room::document_is_empty(&host.awareness));
+        let guard = host.awareness.lock_recover();
+        let meta = document::meta_map(guard.doc());
+        let version = document::meta_value(&guard.doc().transact(), &meta, "version");
+        assert_eq!(version.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn a_new_file_goes_to_the_others_only_from_a_folder_the_project_shares() {
+        let mut host = Side::new("collab-input-host", 1);
+        std::fs::write(host.root.join("renium.project.jsonc"), PROJECT).unwrap();
+        let source = host.root.join("src/ReplicatedStorage");
+        std::fs::create_dir_all(&source).unwrap();
+        host.open("host").seed_from_disk("").unwrap();
+        let mut guest = Side::new("collab-input-guest", 2);
+        send(&host, &guest);
+        guest.open("guest");
+        guest.take_room(false);
+        let [shared, own] = [source.join("New.luau"), host.root.join("notes.txt")];
+        for path in [&shared, &own] {
+            std::fs::write(path, "return 1\n").unwrap();
+        }
+        let paths = BTreeSet::from([shared, own]);
+        assert!(host.mirror().flush_local(paths).unwrap());
+        exchange(&mut host, &mut guest);
+        let new = guest.root.join("src/ReplicatedStorage/New.luau");
+        assert_eq!(std::fs::read_to_string(new).unwrap(), "return 1\n");
+        assert!(!guest.root.join("notes.txt").exists());
+    }
+
+    #[test]
+    fn a_project_file_that_cannot_be_read_is_named_until_it_can() {
+        let mut host = Side::new("collab-broken-host", 1);
+        let project = host.root.join("renium.project.jsonc");
+        std::fs::write(&project, PROJECT).unwrap();
+        host.open("host").seed_from_disk("").unwrap();
+        for (text, is_named) in [("<<<<<<< host\n", true), (PROJECT, false)] {
+            std::fs::write(&project, text).unwrap();
+            host.mirror().follow_inputs();
+            let trouble = host.mirror().stats.trouble();
+            let names = |trouble: &String| trouble.starts_with("renium.project.jsonc: ");
+            assert_eq!(trouble.as_ref().is_some_and(names), is_named, "{trouble:?}");
+        }
+    }
+
+    #[test]
+    fn a_folder_has_its_room_for_good_once_the_disk_has_the_files() {
+        let (_host, mut guest) = joined_pair();
+        let mut mirror = guest.mirror.take().unwrap();
+        assert!(mirror.versions.shared().arriving.is_some());
+        let stats = Arc::clone(&mirror.stats);
+        stats.set_error(Some("not looked at yet".into()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let task = std::thread::spawn(move || {
+            mirror.run(&worker_stop).unwrap();
+            mirror
+        });
+        let started = Instant::now();
+        while stats.trouble().is_some() && started.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(POLL);
+        }
+        stop.store(true, Ordering::Release);
+        let mirror = guest.mirror.insert(task.join().unwrap());
+        assert!(mirror.versions.shared().arriving.is_none());
     }
 }

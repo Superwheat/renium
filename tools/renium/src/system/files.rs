@@ -960,10 +960,18 @@ fn copy_flushed(from: &Path, to: &Path) -> io::Result<()> {
 /// system: their folders go with them, and thousands of forced writes a run
 /// only wear the disk.
 pub(crate) fn force_to_disk(file: &File) -> io::Result<()> {
+    #[cfg(test)]
+    FORCED.set(FORCED.get() + 1);
     if cfg!(test) {
         return Ok(());
     }
     file.sync_all()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many files this thread had the disk hold.
+    pub(crate) static FORCED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// What `act` answers once Windows no longer denies it, asked for a second:

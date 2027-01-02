@@ -4380,3 +4380,46 @@ fn a_script_with_windows_line_ends_goes_to_studio_without_them() -> Result<()> {
     assert_eq!(fs::read(&file)?, b"local a = 1\r\nreturn a\r\n");
     Ok(())
 }
+
+/// A service of the build replaces the one of the base with all below it.
+#[cfg(test)]
+#[test]
+fn only_what_stays_of_a_base_refers_into_the_build() {
+    use rbx_dom_weak::InstanceBuilder;
+    let target = || InstanceBuilder::new("Folder").with_name("Target");
+    let mut base = RbxWeakDom::new(InstanceBuilder::new("DataModel"));
+    let add = |dom: &mut RbxWeakDom, parent: RbxRef, class: &str| {
+        dom.insert(parent, InstanceBuilder::new(class).with_name(class))
+    };
+    let root = base.root_ref();
+    let [workspace, storage, lighting] =
+        ["Workspace", "ReplicatedStorage", "Lighting"].map(|class| add(&mut base, root, class));
+    let to = base.insert(storage, target());
+    let mut pointer = |parent| {
+        let pointer = InstanceBuilder::new("ObjectValue").with_property("Value", to);
+        base.insert(parent, pointer)
+    };
+    let (_replaced, stays) = (pointer(workspace), pointer(lighting));
+    let mut dom = RbxWeakDom::new(InstanceBuilder::new("DataModel"));
+    let root = dom.root_ref();
+    let roots = ["Workspace", "ReplicatedStorage"]
+        .map(|class| (class.to_string(), add(&mut dom, root, class)));
+    dom.insert(roots[1].1, target());
+    let build = RbxPlaceBuild {
+        import_rows: Default::default(),
+        omitted_properties_by_ref: HashMap::new(),
+        dom,
+        settings_ids_by_ref: HashMap::new(),
+        service_roots: roots.to_vec(),
+        total_instances: 3,
+        has_package_links: false,
+        omitted_properties_by_class: HashMap::new(),
+        logical_properties_by_ref: HashMap::new(),
+        unresolved_reference_properties_by_ref: HashMap::new(),
+        outside_references: Vec::new(),
+        left_folders: Vec::new(),
+    };
+    let found = references_to_built(&build, &base);
+    let owners = found.iter().map(|reference| reference.owner);
+    assert_eq!(owners.collect::<Vec<_>>(), [stays]);
+}

@@ -1220,6 +1220,33 @@ pub(crate) fn append_editor_property_changes(
 }
 
 #[cfg(test)]
+#[test]
+fn only_a_few_namesakes_are_told_apart_by_their_values() {
+    use crate::tests::support::{settings_document, settings_instance};
+    for (namesakes, is_told) in [
+        (1, false),
+        (2, true),
+        (MAX_EDITOR_MATCH_CANDIDATES_TO_SCORE, true),
+        (MAX_EDITOR_MATCH_CANDIDATES_TO_SCORE + 1, false),
+    ] {
+        let mut rows = vec![settings_instance("root", "Workspace", "Workspace", None)];
+        for index in 0..namesakes {
+            let mut lamp = settings_instance(format!("lamp{index}"), "Lamp", "Part", Some(0));
+            let transparency = serde_json::json!(index as f64 / 64.0);
+            (lamp.properties).insert("Transparency".into(), transparency);
+            rows.push(lamp);
+        }
+        let document = settings_document(rows);
+        let siblings = HashMap::from([((0, "Lamp"), (1..=namesakes).collect())]);
+        let path = ["Workspace", "Lamp"].map(String::from).to_vec();
+        let lamp = editor_instance_descriptor_from_path(&document, 1, path, vec![1, 1], &siblings);
+        let lamp = lamp.unwrap();
+        assert_eq!(lamp.ambiguous_siblings, namesakes > 1);
+        assert_eq!(!lamp.match_properties.is_empty(), is_told, "{namesakes}");
+    }
+}
+
+#[cfg(test)]
 mod native_property_tests {
     use super::*;
     use crate::bytecode::edit::instance_path_parts_key;

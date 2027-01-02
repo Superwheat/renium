@@ -4800,6 +4800,40 @@ fn what_studio_moved_into_a_folder_the_files_removed_stays_until_it_is_decided()
 }
 
 #[test]
+fn what_the_files_moved_out_of_what_studio_removed_stays_whole_until_it_is_decided() -> Result<()> {
+    for side in [ConflictSide::Editor, ConflictSide::Studio] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("shelf", "Shelf", "Folder", "root"),
+                ("box", "Box", "Folder", "shelf"),
+                ("pin", "Pin", "StringValue", "box"),
+            ],
+        )?;
+        day.run_next("ps")?;
+        let service = "ReplicatedStorage";
+        day.edit_row(json!({"op": "move", "service": service, "path": "box", "parent": "root"}))?;
+        let mut studio = day.studio.borrow_mut();
+        for id in ["shelf", "box", "pin"] {
+            studio.nodes.remove(id);
+        }
+        drop(studio);
+        let answer = day.pull(&[])?;
+        let both = ["Box", "Box/Pin"].map(|place| format!("{service}/{place}"));
+        let [files, _] = day.stand()?;
+        assert_eq!(files, BTreeSet::from(both.clone()), "{answer}");
+        day.start_deciding(side)?;
+        let left = match side {
+            ConflictSide::Editor => BTreeSet::from(both),
+            ConflictSide::Studio => BTreeSet::new(),
+        };
+        assert_eq!(day.stand()?, [left.clone(), left], "{side:?}: {answer}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_reference_stays_where_its_target_has_another_name_in_a_service_that_is_not_sent() -> Result<()>
 {
     let named = "ps instances/ServerStorage.renium src/ServerStorage";

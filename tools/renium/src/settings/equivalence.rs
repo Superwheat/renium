@@ -6095,7 +6095,7 @@ impl<'a> IdentityAssignment<'a> {
         lookup: &IdentityLookup<'a>,
         initial_camera_ref: Option<usize>,
         obs_unique_ids: Option<&[Option<Box<str>>]>,
-    ) -> bool {
+    ) {
         let reference = self.reference;
         let observed = self.observed;
         let mut used_exact_ids = (!lookup.reference_ids_unique).then(|| {
@@ -6105,7 +6105,6 @@ impl<'a> IdentityAssignment<'a> {
             }
             set
         });
-        let mut progressed = false;
         for (index, instance) in observed.instances.iter().enumerate() {
             if self.is_assigned(index) {
                 continue;
@@ -6145,9 +6144,7 @@ impl<'a> IdentityAssignment<'a> {
                 used.insert(reference.instances[candidate].settings_id.as_str());
             }
             self.assign(index, candidate);
-            progressed = true;
         }
-        progressed
     }
 
     fn run_unique(&mut self, reference_groups: &AHashMap<IdentityGroupKey<'a>, GroupIndices>) {
@@ -11227,6 +11224,73 @@ mod tests {
                     "{left} and {right}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn values_that_say_the_same_are_written_as_the_reference_has_them() {
+        let typed = |number: f64| json!({"_type": "Float32", "value": number});
+        let row = |id: &str, size: Value, mark: Value| {
+            let mut row = SettingsBytecodeInstance::new(id.into(), id.into(), "Part".into(), None);
+            row.properties.insert("Transparency".into(), size);
+            row.attributes.insert("Mark".into(), mark);
+            row
+        };
+        let store = |instances| SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances,
+        };
+        let reference = store(vec![
+            row("a", typed(0.5), typed(2.0)),
+            row("b", typed(0.25), typed(3.0)),
+        ]);
+        let mut observed = store(vec![
+            row("b", json!(0.75), json!(4)),
+            row("a", json!(0.5), json!(2)),
+            row("new", json!(0.5), json!(2)),
+        ]);
+        let mut expected = observed.clone();
+        expected.instances[1] = reference.instances[0].clone();
+        align_equivalent_values(&reference, &mut observed);
+        assert_eq!(observed, expected);
+    }
+
+    #[test]
+    fn what_the_engine_works_out_itself_is_left_out() {
+        for rows in [1, 2_048] {
+            let mut row =
+                SettingsBytecodeInstance::new("a".into(), "A".into(), "Attachment".into(), None);
+            for name in ["WorldCFrame", "VertexCount", SHAPE_MEASURES[0], "Visible"] {
+                row.properties.insert(name.into(), json!(1));
+            }
+            let mut store = SettingsBytecode {
+                version: SETTINGS_BINARY_VERSION,
+                instances: vec![row; rows],
+            };
+            remove_reconciliation_derived_properties(&mut store);
+            for row in &store.instances {
+                let kept = row.properties.keys().map(String::as_str);
+                let kept = kept.collect::<std::collections::BTreeSet<_>>();
+                assert_eq!(kept, [SHAPE_MEASURES[0], "Visible"].into());
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_camera_is_the_camera_of_the_viewport() {
+        let row = |id: &str, class: &str, parent| {
+            SettingsBytecodeInstance::new(id.into(), id.into(), class.into(), parent)
+        };
+        for (class, is_camera) in [("Camera", true), ("Part", false)] {
+            let mut root = row("root", "Workspace", None);
+            let view = json!({"_type": "Ref", "settingsId": "view"});
+            root.properties.insert("CurrentCamera".into(), view);
+            let store = SettingsBytecode {
+                version: SETTINGS_BINARY_VERSION,
+                instances: vec![root, row("view", class, Some(0))],
+            };
+            let found = workspace_current_camera_index(&store);
+            assert_eq!(found, is_camera.then_some(1), "{class}");
         }
     }
 

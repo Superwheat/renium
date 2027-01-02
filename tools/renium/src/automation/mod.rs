@@ -1149,6 +1149,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn what_changes_nothing_is_never_reviewed() {
+        let destructive = json!({"destructive": true});
+        for operation in [op::CAP, op::STUDIOS, op::STUDIO_STATUS] {
+            let opcode = opcode_by_id(operation).unwrap();
+            assert!(
+                !opcode.requires_review(&destructive, true),
+                "{}",
+                opcode.name
+            );
+        }
+    }
+
+    #[test]
+    fn a_package_command_alone_names_its_studio_instead_of_a_context() {
+        let asks = |op, p| {
+            let (v, id, cx) = (PROTOCOL_VERSION, 1, None);
+            Request { v, id, op, cx, p }.validate().is_ok()
+        };
+        for operation in [op::PACKAGE_DESYNC, op::PACKAGE_PUBLISH, op::PACKAGE_UPDATE] {
+            assert!(asks(operation, json!({"pid": 7})));
+            assert!(!asks(operation, json!({})));
+        }
+        for operation in [op::PUSH, op::PULL, op::LUAU] {
+            assert!(!asks(operation, json!({"pid": 7})));
+        }
+    }
+
+    #[test]
     fn requests_require_a_context_and_reject_unknown_fields() {
         let request = Request {
             v: 1,

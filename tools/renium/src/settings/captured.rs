@@ -3753,3 +3753,31 @@ fn normalize_complex(
     reader.finish()?;
     Ok(value)
 }
+
+#[cfg(test)]
+#[test]
+fn a_script_with_another_text_leaves_its_store_as_it_is() {
+    let shared = SharedValueDigests::new();
+    let digest = |class: &str, name: &str, value: &str| {
+        let instance = SnapshotInstance {
+            name: "Shop".into(),
+            class_name: class.into(),
+            properties: Map::from_iter([(name.to_string(), serde_json::json!(value))]),
+            ..Default::default()
+        };
+        let local = AHashMap::new();
+        let shared = &shared;
+        instance_state_digest(
+            &instance,
+            None,
+            false,
+            &mut SharedValueCache { shared, local },
+        )
+        .values
+    };
+    for class in ["Script", "LocalScript", "ModuleScript"] {
+        assert!(digest(class, "Source", "return 1") == digest(class, "Source", "return 2"));
+        assert!(digest(class, "RunContext", "Server") != digest(class, "RunContext", "Client"));
+    }
+    assert!(digest("StringValue", "Source", "a") != digest("StringValue", "Source", "b"));
+}

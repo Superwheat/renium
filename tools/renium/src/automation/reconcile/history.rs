@@ -2290,6 +2290,46 @@ mod tests {
     }
 
     #[test]
+    fn an_undo_knows_the_own_values_of_what_it_takes_back() -> Result<()> {
+        let root = temp_dir("undo-own-values");
+        let source = root.join("src");
+        let store = Path::new("instances/Workspace.renium");
+        let paths = HashSet::from([store.to_path_buf()]);
+        let entry = || {
+            let sides = [b"1", b"2"].map(|held| snapshot(&[(store.to_str().unwrap(), held)]));
+            SyncHistory::begin(&root, &source, &sides[0], &paths)?
+                .commit(&sides[1], &ProjectSnapshot::default())
+        };
+        let first = entry()?;
+        let at = |name: &str| ("part".to_string(), name.to_string());
+        let own = OwnOfStore {
+            values: [(at("Size"), Some(json!(1)))].into(),
+            synced: [(at("Color"), None)].into(),
+            unknown: ["Shape".to_string()].into(),
+            lacked: ["lamp".to_string()].into(),
+        };
+        SyncHistory::note_own(&root, &first, store, own.clone())?;
+        let second = entry()?;
+        let mut undo = SyncHistory::of_id(&root, &second)?;
+        undo.record.undid.push(first.clone());
+        undo.save()?;
+        let is_own = |side: &OwnValues| side.get(store).is_some_and(|held| *held == own);
+        assert_eq!(
+            SyncHistory::own_values(&root, &first)
+                .each_ref()
+                .map(is_own),
+            [true, false]
+        );
+        assert_eq!(
+            SyncHistory::own_values(&root, &second)
+                .each_ref()
+                .map(is_own),
+            [false, true]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn range_preview_checks_the_entire_chain_before_writing() -> Result<()> {
         let root = temp_dir("undo-range");
         let source = root.join("src");

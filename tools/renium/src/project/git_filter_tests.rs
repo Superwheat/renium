@@ -626,3 +626,14 @@ fn git_waits_for_another_one_that_writes_the_same_file() {
     assert_eq!(git(&["ls-files"]), "a.txt");
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn a_repository_that_names_no_stores_is_left_as_it_is() {
+    let root = temp_dir("git-filter-foreign");
+    run_git_checked("git", &["init".to_string()], &root).unwrap();
+    fs::write(root.join(".gitattributes"), "*.png binary\n").unwrap();
+    keep_set_up(&root);
+    let config = fs::read_to_string(root.join(".git").join("config")).unwrap();
+    assert!(!is_set_up(&config), "{config}");
+    assert!(!config.contains("vc-filter"), "{config}");
+}

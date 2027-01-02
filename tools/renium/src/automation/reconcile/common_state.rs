@@ -4220,3 +4220,89 @@ fn placed_as_in(files: &Store, base: &Arc<Store>, ids: &AHashSet<String>) -> Res
         Ok(())
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::support::{settings_document, settings_instance};
+
+    /// A store of folders, each with its id, name and the row of its parent.
+    fn folders(rows: &[(&str, &str, usize)]) -> Vec<u8> {
+        let root = settings_instance("root", "Workspace", "Workspace", None);
+        let rows = rows
+            .iter()
+            .map(|(id, name, parent)| settings_instance(*id, *name, "Folder", Some(*parent)));
+        let rows = std::iter::once(root).chain(rows).collect();
+        encode_settings_bytecode(&settings_document(rows)).unwrap()
+    }
+
+    fn held(sides: [&[(&str, &str, usize)]; 3], removed: &[&str]) -> Vec<String> {
+        let [base, studio, files] = sides.map(folders);
+        let removed = removed.iter().map(|id| id.to_string()).collect();
+        let held = without_own_changes([&base, &studio, &files], &removed).unwrap();
+        let rows = held.rows().unwrap();
+        let mut places = (rows.at.keys())
+            .map(|id| rows.names(id).join("/"))
+            .collect::<Vec<_>>();
+        places.sort();
+        places
+    }
+
+    #[test]
+    fn what_the_files_alone_have_is_not_held_by_both() {
+        // Both sides gave the folder another name, and moved the same one there.
+        let sides: [&[_]; 3] = [
+            &[("shelf", "Shelf", 0), ("box", "Box", 1)],
+            &[
+                ("shelf", "Shelf", 0),
+                ("new", "Theirs", 0),
+                ("box", "Box", 2),
+            ],
+            &[("new", "Mine", 0), ("box", "Box", 1), ("pin", "Pin", 2)],
+        ];
+        let places = ["Workspace", "Workspace/Shelf", "Workspace/Shelf/Box"];
+        assert_eq!(held(sides, &[]), places);
+    }
+
+    #[test]
+    fn what_is_new_on_both_sides_is_held_without_what_differs() {
+        let store = |mark: Option<i32>| {
+            let mut rows = vec![settings_instance("root", "Workspace", "Workspace", None)];
+            if let Some(mark) = mark {
+                let mut lamp = settings_instance("lamp", "Lamp", "Part", Some(0));
+                lamp.attributes.insert("Same".into(), json!(1));
+                lamp.attributes.insert("Mark".into(), json!(mark));
+                rows.push(lamp);
+            }
+            Store::of(encode_settings_bytecode(&settings_document(rows)).unwrap())
+        };
+        let (base, studio, files) = (store(None), store(Some(2)), store(Some(3)));
+        let both = with_new_on_both(&base, [&studio, &files]).unwrap();
+        let lamp = both.values_of([&"lamp".to_string()]).unwrap();
+        let held = lamp["lamp"].attributes.keys().collect::<Vec<_>>();
+        assert_eq!(held, ["Same"]);
+        let same = with_new_on_both(&both, [&studio, &files]).unwrap();
+        assert!(
+            Arc::ptr_eq(&both, &same),
+            "the store is written for nothing"
+        );
+    }
+
+    #[test]
+    fn an_attribute_says_what_it_says_whatever_its_name_is() {
+        let [one, other] = ["rbxassetid://7", "http://www.roblox.com/asset/?id=7"].map(|text| {
+            let mut row = settings_instance("row", "Row", "Folder", None);
+            row.attributes.insert("IconContent".into(), json!(text));
+            Store::of(encode_settings_bytecode(&settings_document(vec![row])).unwrap())
+        });
+        let edited = EditedValues {
+            names: ["@IconContent".to_string()].into(),
+            ids: vec!["row".into()],
+        };
+        let was = one.values_of(&edited.ids).unwrap();
+        let found = (&[edited][..], &FoundValues::default());
+        let own = own_values_beside(Some(&other), (&one, was), found).unwrap();
+        let synced = own.synced.into_values().collect::<Vec<_>>();
+        assert_eq!(synced, [Some(json!("http://www.roblox.com/asset/?id=7"))]);
+    }
+}

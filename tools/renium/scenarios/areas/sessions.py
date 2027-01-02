@@ -270,6 +270,37 @@ def a_film_goes_on_as_the_window_grows(ctx: Context):
         ctx.expect(_red(pixel), f"at {at} ms: {pixel}")
 
 
+KIT = """<Item class="Model" referent="A"><Properties><string name="Name">Kit</string></Properties>
+<Item class="Part" referent="B"><Properties><string name="Name">Lid</string><bool name="Anchored">true</bool></Properties></Item>
+<Item class="PackageLink" referent="C"><Properties><string name="Name">PackageLink</string>
+<Content name="PackageIdSerialize"><url>rbxassetid://999999999999999</url></Content><int64 name="VersionIdSerialize">1</int64></Properties></Item>
+</Item>"""
+
+
+def an_edit_inside_a_package(ctx: Context):
+    """SESS-604: an edit inside a package of Roblox reaches Studio with its notice answered, and names the package as
+    changed the first time; a push of another one too, and the package keeps its link."""
+    ctx.close_studio()
+    # Only a place file brings a package along: no command of Renium makes one.
+    made, other = ctx.root / "kit.rbxlx", ctx.root / "imported"
+    ctx.rbx("bep", "-o", str(made), timeout=120)
+    text = made.read_text("utf-8")
+    at = text.index("</Properties>", text.index('<Item class="ServerStorage"')) + len("</Properties>")
+    made.write_text(text[:at] + KIT + text[at:], "utf-8")
+    ctx.rbx("pi", str(made), "-r", str(other), timeout=120)
+    (ctx.root / ctx.place).unlink()
+    ctx.rbx("bep", "-o", str(ctx.root / ctx.place), cwd=other, timeout=120)
+    ctx.open_studio()
+    look = "local k = game.ServerStorage.Kit local l = k:FindFirstChildOfClass('PackageLink') return { k.Lid.Transparency, k.Lid.CanCollide, l ~= nil, l and l.PackageId }"
+    ctx.expect(ctx.luau(look)[2], f"the package in Studio: {ctx.luau(look)}")
+    ctx.rbx("pl", "-s", "ServerStorage", timeout=120)
+    told = ctx.rbx("prop", "ServerStorage.Kit.Lid", "-n", "Transparency", "-j", "0.5", "--yes", timeout=120)
+    ctx.expect(told.get("autoDesyncedPackages") == ["ServerStorage.Kit"], f"a direct edit: {told.json}")
+    again = ctx.rbx("prop", "ServerStorage.Kit.Lid", "-n", "CanCollide", "-j", "false", "--yes", timeout=120)
+    ctx.expect(not again.get("autoDesyncedPackages"), f"the next one: {again.json}")
+    ctx.expect(ctx.luau(look)[:3] == [0.5, False, True], f"in Studio: {ctx.luau(look)}")
+
+
 PLAYS_WITH = """local input = game:GetService("UserInputService")
 local KINDS = { "Touch", "Keyboard", "Mouse", "Gamepad" }
 shared.PlaysWith = {}
@@ -364,6 +395,7 @@ SCENARIOS = [
     Scenario("SESS-601", "a gamepad holds, lets go and comes back", "small", a_gamepad_holds_lets_go_and_comes_back),
     Scenario("SESS-602", "a minimized Studio on Linux is seen", "small", a_minimized_studio_is_seen_on_linux, platforms=("posix",), exclusive=True),
     Scenario("SESS-603", "a film as Studio's window grows", "small", a_film_goes_on_as_the_window_grows, exclusive=True),
+    Scenario("SESS-604", "an edit inside a package of Roblox", "small", an_edit_inside_a_package),
     Scenario("SESS-006", "where memory and traffic go", "small", where_memory_and_traffic_go),
     Scenario("SESS-007", "queries of the guide", "small", queries_of_the_guide, needs_studio=False),
     Scenario("SESS-008", "a device has only its own input", "small", a_device_has_only_its_own_input, exclusive=True),

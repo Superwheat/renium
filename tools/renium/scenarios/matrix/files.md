@@ -139,3 +139,4 @@ Size small = baseplate fixture. All rows run on Windows, macOS and Linux.
 | SESS-601 | a gamepad over several commands | `inp kd ButtonA`, a trigger and a stick beside a key, a list that fails, `--profile`, another Play | down until the list fails, then all up; times; nothing down in the next Play |
 | SESS-602 | a minimized Studio on Linux | with a window: minimized before `sc --studio` and `rs --studio`, another window in front | both show the game; the other window keeps the focus |
 | SESS-603 | a film as Studio's window grows | with a window on Windows and Linux: 1000x700, then 1700x1000 during `rs --studio` | it goes on, and shows the 3D view before and after |
+| SESS-604 | an edit inside a package | a place with a package of Roblox in ServerStorage, `prop` of its part twice | both reach Studio; the first names the package as changed; its link stays |

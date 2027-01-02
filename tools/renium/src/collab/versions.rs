@@ -791,4 +791,16 @@ mod tests {
             [theirs.tip().unwrap(), again]
         );
     }
+
+    #[test]
+    fn a_line_keeps_its_newest_steps_alone() {
+        let mut line = Lineage::of(VersionId::first(0));
+        for hash in 1..=MOST_STEPS as u64 + 8 {
+            line.go_on(hash, false);
+        }
+        assert_eq!(line.len(), MOST_STEPS);
+        let newest = VersionId::first(MOST_STEPS as u64 + 8);
+        assert_eq!(line.tip(), Some(newest));
+        assert!(!line.knows(VersionId::first(8)) && line.knows(VersionId::first(9)));
+    }
 }

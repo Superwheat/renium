@@ -155,6 +155,58 @@ fn pull_aborts_when_package_or_project_changes_during_export() {
 }
 
 #[test]
+fn what_changes_while_links_are_restored_aborts_the_pull() {
+    for is_referrer in [true, false] {
+        let root = local_package_fixture("pull-changed-input");
+        let other = root.join("instances/ServerStorage.renium");
+        let mut rows = vec![settings_instance(
+            "ss",
+            "ServerStorage",
+            "ServerStorage",
+            None,
+        )];
+        settings_document(rows.clone()).write_file(&other).unwrap();
+        let staged = local_package_fixture("pull-changed-input-stage");
+        if !is_referrer {
+            // Restored in the project itself, its own lock is what changes.
+            fs::remove_file(link_lock_path(&root)).unwrap();
+        }
+        let into = if is_referrer { &staged } else { &root };
+        let services = [SERVICE.to_string()];
+        let scratch = temp_dir("pull-changed-input-scratch");
+        let restore = super::super::PullLinkRestore::prepare(
+            &root,
+            Path::new("src"),
+            into,
+            &scratch,
+            &services,
+        )
+        .unwrap()
+        .unwrap();
+        if is_referrer {
+            restore.policy.outside_references().unwrap();
+            rows.push(settings_instance("new", "New", "Folder", Some(0)));
+            settings_document(rows).write_file(&other).unwrap();
+        } else {
+            local_studio_copy(&root);
+        }
+        let error = restore.apply(into).err().expect("an input changed");
+        let changed = match is_referrer {
+            true => "ServerStorage.renium",
+            false => "link.lock.json",
+        };
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("Link input changed during pull") && error.contains(changed),
+            "{error}"
+        );
+        for folder in [root, staged, scratch] {
+            let _ = fs::remove_dir_all(folder);
+        }
+    }
+}
+
+#[test]
 fn pull_cannot_remove_an_identity_referenced_by_an_unpulled_service() {
     let root = local_package_fixture("pull-unpulled-reference");
     let store = service_settings_path(&root.join("src/ReplicatedStorage"));
@@ -234,6 +286,8 @@ fn pull_restores_shared_stray_only_drift_without_overwriting_previous_replacemen
         .collect::<Vec<_>>();
     assert!(backups.contains(&"return 'studio stray'".to_string()));
     assert!(result.studio_overrides[&stray] == Some(SnapshotEntry::file(b"return 'studio stray'")));
+    // The folders above it stand as they did.
+    assert!(!result.studio_overrides.contains_key(Path::new("src")));
     let _ = fs::remove_dir_all(fixture.root);
 }
 
