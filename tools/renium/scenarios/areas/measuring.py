@@ -286,12 +286,16 @@ def variants_over_an_event(ctx: Context):
     _played(ctx)
     event = "task.spawn(function() local t = os.clock() while os.clock() - t < 1 do local f = os.clock() while os.clock() - f < _G.cost / 1000 do end task.wait() end end)"
     compare = lambda a, b: ctx.rbx("perf", "-p", "1", "--seconds", "6", "--every", "1", "--since", event, "--a", f"_G.cost = {a}", "--b", f"_G.cost = {b}", timeout=300)
+    # What the event itself took more with B. Drawing can take less meanwhile and hide a part of it in cpuMs.
+    event_ms = lambda told: sum(float(line.split(" ")[0]) for line in told.get("changed") or [] if "Script/delayedThreads" in line)
+    # Without a graphics card there is no verdict, only the numbers.
+    says = lambda told, words: re.search(f"{words}|has no graphics card", str(told.get("answer"))) is not None
     try:
         other = compare(1, 40)
-        ctx.expect(other.pointer("/cpuMs/difference") > 20 and "instead of" in str(other.get("answer")), f"39 ms more with B: {str(other.json)[:1200]}")
+        ctx.expect(event_ms(other) > 30 and says(other, "instead of"), f"39 ms more with B: {str(other.json)[:1200]}")
         same = compare(3, 3)
-        # Without a card, and where the display sets the rate, there is no word on the frame rate.
-        ctx.expect(re.search("no difference (shown|that can be measured)", str(same.get("answer"))) is not None and abs(same.pointer("/cpuMs/difference")) < 10, f"the same twice: {str(same.json)[:1200]}")
+        # Where the display sets the rate, there is no word on the frame rate.
+        ctx.expect(abs(event_ms(same)) < 3 and says(same, "no difference (shown|that can be measured)"), f"the same twice: {str(same.json)[:1200]}")
     finally:
         _stop(ctx)
 
