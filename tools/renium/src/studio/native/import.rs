@@ -821,6 +821,99 @@ mod canonical_tests {
         );
     }
 
+    /// Workspace with the package Kept and the folder Plain, a part in each, and
+    /// an instance in one of them that names the part of the other.
+    fn place_with_a_package(holder: &str, class: &str, property: &str) -> (RbxWeakDom, RbxRef) {
+        let mut dom = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let workspace = dom.insert(root, RbxInstanceBuilder::new("Workspace"));
+        let [kept, plain] = [("Model", "Kept"), ("Folder", "Plain")].map(|(class, name)| {
+            let root = dom.insert(workspace, RbxInstanceBuilder::new(class).with_name(name));
+            (root, dom.insert(root, RbxInstanceBuilder::new("Part")))
+        });
+        dom.insert(kept.0, RbxInstanceBuilder::new("PackageLink"));
+        let (holder, part) = match holder {
+            "Kept" => (kept.0, plain.1),
+            _ => (plain.0, kept.1),
+        };
+        let names = RbxInstanceBuilder::new(class).with_property(property, RbxVariant::Ref(part));
+        dom.insert(holder, names);
+        (dom, workspace)
+    }
+
+    #[test]
+    fn a_reference_across_a_package_that_stays_is_refused_where_it_would_be_lost() {
+        let weld = ("WeldConstraint", "Part0Internal");
+        let value = ("ObjectValue", "Value");
+        let database = rbx_reflection_database::get().unwrap();
+        let services = HashSet::from(["Workspace".to_string()]);
+        let pushed = |files: (&str, (&str, &str)), studio: (&str, (&str, &str)), stays: bool| {
+            let [(desired, workspace), (live, _)] = [files, studio]
+                .map(|(holder, (class, property))| place_with_a_package(holder, class, property));
+            let roots = [("Workspace".to_string(), workspace)];
+            let groups = pending_editor_binary_groups(&desired, &roots).unwrap();
+            let kept = desired.get_by_ref(workspace).unwrap().children()[0];
+            assert_eq!(
+                package_roots_for_groups(&desired, &groups),
+                HashSet::from([kept])
+            );
+            let retained = EditorBinaryRetainedRoot {
+                path_segments: vec!["Workspace".into(), "Kept".into()],
+                path_ordinals: vec![1, 1],
+                class_name: "Model".into(),
+                payload_index: 1,
+                instance_count: 3,
+                payload_omitted: true,
+            };
+            let plan = EditorPackageGroupPlan {
+                retained_roots: Vec::from_iter(stays.then_some(retained)),
+                package_roots: Vec::new(),
+                mutation_package_roots: Vec::new(),
+                change_generation: None,
+            };
+            let logical = HashMap::new();
+            reject_unsafe_package_reference_crossings(
+                &desired,
+                &logical,
+                &live,
+                &groups,
+                &[plan],
+                &services,
+                database,
+            )
+            .map_err(|error| error.to_string())
+        };
+        // What scripts can set is set again once the new instances stand.
+        assert_eq!(pushed(("Plain", value), ("Kept", value), true), Ok(()));
+        assert_eq!(
+            pushed(("Plain", weld), ("Kept", value), true).unwrap_err(),
+            "Native import cannot retarget WeldConstraint.Part0Internal into a retained package root"
+        );
+        assert_eq!(
+            pushed(("Plain", value), ("Kept", weld), true).unwrap_err(),
+            "Native import cannot retarget WeldConstraint.Part0Internal away from a replaced root"
+        );
+        assert_eq!(pushed(("Plain", weld), ("Kept", weld), false), Ok(()));
+    }
+
+    #[test]
+    fn the_services_a_package_refers_to_are_read_with_it() {
+        let services = |elsewhere: bool| {
+            let (mut dom, workspace) = place_with_a_package("Kept", "ObjectValue", "Value");
+            let kept = dom.get_by_ref(workspace).unwrap().children()[0];
+            let root = dom.root_ref();
+            let storage = dom.insert(root, RbxInstanceBuilder::new("ReplicatedStorage"));
+            let refs = canonical_rbx_import_refs(&dom);
+            let target = if elsewhere { RbxRef::new() } else { storage };
+            let logical = [("Value".into(), RbxVariant::Ref(target))];
+            let logical = HashMap::from([(kept, HashMap::from(logical))]);
+            desired_package_reference_services(&dom, &HashSet::from([kept]), &logical, &refs)
+        };
+        let both = ["Workspace", "ReplicatedStorage"].map(str::to_string);
+        assert_eq!(services(false), Some(HashSet::from(both)));
+        assert_eq!(services(true), None);
+    }
+
     #[test]
     fn package_comparison_remaps_internal_references_from_global_dom_ids() {
         let build = |leading_folders: usize| {
