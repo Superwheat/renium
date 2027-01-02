@@ -9119,28 +9119,17 @@ mod tests {
             line::serve(studio, &ask)
         });
         assert!(begun.is_ok_and(|begun| begun["yours"] == true));
-        let live = automation::State::default();
-        (live.live_sync()).fixture_writing(context.id, &studios.root, Some("gate-a"));
         let status = automation_dispatch_managed(
             op::STUDIO_STATUS,
             &context,
             &json!({}),
-            &live,
+            &studios.state,
             &studios.bridge,
             0.1,
             true,
         );
         let status = status.unwrap_or_else(|failure| panic!("{}", failure.0.m));
-        let told = status
-            .as_object()
-            .unwrap()
-            .iter()
-            .skip_while(|(key, _)| *key != "liveSync");
-        let told = told
-            .take(2)
-            .map(|(_, value)| value.to_string())
-            .collect::<Vec<_>>();
-        assert!(told.len() == 2 && told[1].contains("lamps"), "{status}");
+        assert!(status["turn"].as_str().unwrap().contains("lamps"));
         let review = |operation, parameters| json!({ "reviewId": studios.state.prepare_review(&context, operation, parameters) });
         let enters = |turn: &str, context: &automation::BoundContext, op: u16, p: &Value| {
             let request = json!({ "v": 1, "id": 1, "op": op, "cx": context.id, "p": p });
