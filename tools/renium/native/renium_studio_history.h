@@ -44,6 +44,7 @@ static_assert(sizeof(Binding) == 80);
 inline constexpr const char* kInitToken = "__ReniumInit";
 inline constexpr const char* kPauseToken = "__ReniumPause";
 inline constexpr const char* kResumeToken = "__ReniumResume";
+inline constexpr const char* kMarkPrefix = "__ReniumMark:";
 inline constexpr const char* kSyntheticPrefix = "__RTx:";
 inline constexpr const char* kEndReadPrefix = "__ReniumEndRead:";
 using Options = std::optional<std::shared_ptr<const void>>;
@@ -352,6 +353,54 @@ static Finish CertifiedPredecessor(std::uintptr_t current, const Binding& bindin
     return reinterpret_cast<Finish>(active() ? current : binding.finish);
 }
 
+// Studio asks whether to save a place by one byte of its model: 0 once it was
+// saved, and 1 from the next change on. Which byte that is shows by itself, as
+// two changes leave it at 1, where they would leave a count at 2. So a change
+// that Renium takes back can leave the place as it was, saved or not.
+struct Mark {
+    std::array<unsigned char, 2048> before{};
+    std::size_t found = 0, known = 0;
+    bool changed = true;
+};
+static Mark mark;
+static std::function<bool(std::uintptr_t, void*, std::size_t)> readModel;
+
+// "take" and then "find" after two changes, "prove" after two more, "keep"
+// before a change and "back" after it. "ask" tells as an error.
+static void UseMark(void* history, const std::string& what) {
+    std::uintptr_t model = 0;
+    {
+        std::lock_guard lock(registrationsMutex);
+        for (const auto& [address, one] : modelHistories)
+            if (one.history == history && one.modelOwner->Alive()) model = address;
+    }
+    if (!model) throw std::runtime_error("The place of this history is not known");
+    auto* const bytes = reinterpret_cast<unsigned char*>(model);
+    if (what == "take") {
+        mark = {};
+        if (!readModel(model, mark.before.data(), mark.before.size())) throw std::runtime_error("The place cannot be read");
+    } else if (what == "find") {
+        decltype(mark.before) now;
+        if (!readModel(model, now.data(), now.size())) throw std::runtime_error("The place cannot be read");
+        std::size_t fitting = 0;
+        for (std::size_t at = 1; at < now.size(); ++at)
+            if (!mark.before[at] && now[at] == 1) mark.found = at, ++fitting;
+        if (fitting != 1) throw std::runtime_error(std::to_string(fitting) + " bytes could be the mark");
+        bytes[mark.found] = 0;
+    } else if (what == "prove") {
+        if (!mark.found || bytes[mark.found] != 1) throw std::runtime_error("That byte is not the mark");
+        bytes[mark.known = mark.found] = 0;
+    } else if (!mark.known) {
+        throw std::runtime_error("unknown");
+    } else if (what == "keep") {
+        mark.changed = bytes[mark.known];
+    } else if (what == "back") {
+        if (!mark.changed) bytes[mark.known] = 0;
+    } else {
+        throw std::runtime_error(bytes[mark.known] ? "changed" : "saved");
+    }
+}
+
 static Binding GetBinding() {
     Prune();
     std::lock_guard lock(installationMutex);
@@ -369,6 +418,7 @@ extern "C" RENIUM_HISTORY_EXPORT void ReniumHistoryFinish(void* history, std::st
             SuppressExit(history);
             return;
         }
+        if (engineToken->rfind(kMarkPrefix, 0) == 0) return UseMark(history, engineToken->substr(std::strlen(kMarkPrefix)));
         if (engineToken->rfind(kEndReadPrefix, 0) == 0) EndRead(engineToken->substr(std::strlen(kEndReadPrefix)));
     }
     const std::string token(*engineToken);
@@ -447,6 +497,7 @@ static void Register(const Binding& binding, void* history, std::uintptr_t model
     } else if (binding.descriptor != installed.descriptor) {
         throw std::runtime_error("Studio history registration targets another engine binding");
     }
+    readModel = read;
     std::lock_guard lock(registrationsMutex);
     auto owner = std::make_shared<WeakOwner>(modelOwner);
     modelHistories[model] = ModelHistory{history, owner};

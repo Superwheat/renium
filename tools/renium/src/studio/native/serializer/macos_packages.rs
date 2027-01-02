@@ -101,21 +101,6 @@ impl Package for RunningPackage<'_> {
     }
 }
 
-pub(in super::super::super) fn platform_package_status(
-    pid: u32,
-    title: &str,
-    target: &PackageTarget,
-) -> Result<PackageActionResult> {
-    let mut package = RunningPackage {
-        pid,
-        title,
-        target,
-        timeout: field_batch::NATIVE_LIMIT,
-        found: None,
-    };
-    packages::status(&mut package, target)
-}
-
 pub(in super::super::super) fn platform_package_action(
     pid: u32,
     title: &str,

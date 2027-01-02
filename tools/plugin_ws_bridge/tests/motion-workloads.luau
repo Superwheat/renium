@@ -364,5 +364,22 @@ do
 	end
 	holds("one that did not load", table.concat(wrong, " | "), "plays Slash, whose rbxassetid://3 did not load")
 	assert(#wrong == 2, `a pose that loaded is no fault: {table.concat(wrong, " | ")}`)
+	local hit, heard = signal(), nil
+	tracks = { track(nil, "Swing", "rbxassetid://4", 1, 1) }
+	tracks[1].GetMarkerReachedSignal = function(_, marker)
+		heard = marker
+		return hit
+	end
+	report, stop = Motion.create({ markersOf = function()
+		return { { "Hit", 0.05 } }
+	end }).watch(rig)
+	for frame = 1, 10 do
+		services.RunService.Heartbeat.fire(1 / 60)
+		if frame == 6 then hit.fire() end
+	end
+	stop()
+	local _, swing = report(0, 5)
+	assert(heard == "Hit" and swing.played[1] == 'Swing 0.02 to 0.17 s, marker "Hit" at 0.10 s', swing.played[1])
+	assert(next(hit.connected) == nil, "the marker is heard no longer")
 	assert(table.concat(facts.played, " | ") == "idle 0.02 to 0.17 s | mood 0.02 to 0.17 s", table.concat(facts.played, " | "))
 end

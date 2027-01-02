@@ -878,6 +878,33 @@ local waited = go({ "Bench" })
 arrives(waited, 1, "somebody who leaves the only way")
 assert(string.find(waited.stoodStill[1], "s for Workspace.Guard at", 1, true), waited.stoodStill[1])
 
+-- Who comes through the only way goes first: the character steps back before them.
+garden(5)
+guard = somebody("Guard", Vector3.new(0, 0, -34))
+local foremost, back = 0, 0
+world.onFrame = function()
+	local z = character.feet.Z
+	foremost = math.min(foremost, z)
+	back = math.max(back, z - foremost)
+	if guard.feet.Z < 12 then
+		guard.put(guard.feet + Vector3.new(0, 0, 8 * FRAME))
+	elseif guard.feet.X < 14 then
+		guard.put(guard.feet + Vector3.new(8 * FRAME, 0, 0))
+	end
+end
+arrives(go({ "Bench" }), 1, "somebody who comes through the only way")
+assert(back > 5, `it went back {back} studs`)
+
+-- Of what shuts a target in, the way goes to its gate, also where that is on the far side.
+scene()
+part(Workspace, "Ground", Vector3.new(0, -0.5, 0), Vector3.new(300, 1, 300))
+part(Workspace, "Statue", Vector3.new(0, 2, -40), Vector3.new(2, 4, 2))
+for name, place in { Front = { 0, -30, 21, 1 }, MainGate = { 0, -50, 21, 1 }, LeftWall = { -10, -40, 1, 21 }, RightWall = { 10, -40, 1, 21 } } do
+	part(Workspace, name, Vector3.new(place[1], 10, place[2]), Vector3.new(place[3], 20, place[4]))
+end
+says(go({ "Statue" }), "Workspace.MainGate closes the way", "a target behind a gate")
+assert(character.feet.Z < -45, `it stands at {character.feet}`)
+
 garden(5)
 part(Workspace, "GardenDoor", Vector3.new(0, 6, -20), Vector3.new(5, 12, 1))
 for name, x in { West = -60, East = 60 } do

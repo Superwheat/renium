@@ -235,18 +235,22 @@ impl GeometryWrite {
                 && self.path_ordinals.iter().all(|ordinal| *ordinal > 0),
             "Invalid mesh geometry path"
         );
+        let held = || {
+            format!(
+                "{}.{} holds {}",
+                self.path_segments.join("."),
+                self.name,
+                self.value
+            )
+        };
         let number = |value: &Value| -> Result<f64> {
-            let number = value.as_f64().with_context(|| {
-                format!(
-                    "Mesh geometry requires numeric values: {}.{} holds {}",
-                    self.path_segments.join("."),
-                    self.name,
-                    value
-                )
-            })?;
+            let number = value
+                .as_f64()
+                .with_context(|| format!("Mesh geometry requires numeric values: {}", held()))?;
             ensure!(
                 number.is_finite() && (number as f32).is_finite(),
-                "Mesh geometry value is outside the finite Float32 range"
+                "Mesh geometry value is outside the finite Float32 range: {}",
+                held()
             );
             Ok(number)
         };
@@ -255,7 +259,8 @@ impl GeometryWrite {
         }
         ensure!(
             self.value["_type"] == "Vector3",
-            "Mesh geometry requires a Vector3"
+            "Mesh geometry requires a Vector3: {}",
+            held()
         );
         Ok(format!(
             "{}, {}, {}",
@@ -362,6 +367,44 @@ mod tests {
             assert_eq!(names.collect::<Vec<_>>(), ["One", "Two", "Three"]);
             let asked = peer.join().unwrap();
             assert_eq!(asked[0]["meshGeometry"].is_array(), many_at_once);
+        }
+    }
+
+    #[test]
+    fn a_measure_that_mesh_data_cannot_hold_is_told_with_its_part_and_property() {
+        let told = |name: &str, value: Value| {
+            let write = GeometryWrite {
+                class_name: "MeshPart".into(),
+                path_segments: vec!["Workspace".into(), "Ship".into(), "Hull".into()],
+                path_ordinals: vec![1, 1, 1],
+                name: name.into(),
+                value,
+            };
+            write.text().unwrap_err().to_string()
+        };
+        let vector = |x: Value| json!({"_type": "Vector3", "x": x, "y": 2.0, "z": 3.0});
+        for (name, value, said) in [
+            ("UnscaledVolume", json!("big"), "requires numeric values"),
+            (
+                "UnscaledVolume",
+                json!(1e300),
+                "outside the finite Float32 range",
+            ),
+            (
+                "UnscaledCofm",
+                vector(json!(null)),
+                "requires numeric values",
+            ),
+            (
+                "UnscaledCofm",
+                vector(json!(1e39)),
+                "outside the finite Float32 range",
+            ),
+            ("UnscaledCofm", json!(4), "requires a Vector3"),
+        ] {
+            let wrong = told(name, value.clone());
+            let named = format!("Workspace.Ship.Hull.{name} holds {value}");
+            assert!(wrong.contains(said) && wrong.contains(&named), "{wrong}");
         }
     }
 

@@ -1073,8 +1073,11 @@ fn a_first_push_finds_the_copies_of_a_large_service_made_ready() -> Result<()> {
         fingerprint: String::new(),
     };
     let _selection = bound_context::select_for_thread(&context);
+    let places_looked_up = || config::LOOKED_UP.with(|[places, _]| places.take());
+    places_looked_up();
     let services = services_to_make_ready(&context, files.iter())?;
     assert_eq!(services, ["ReplicatedStorage"]);
+    assert_eq!(places_looked_up(), 1, "once for all folders");
     make_ready_to_send(&context, &services[0])?;
     let copies = |folder: PathBuf| {
         let listing = crate::system::listing::Listing::anew(&folder);
@@ -2936,6 +2939,52 @@ fn native_import_settlement_keeps_checked_values_and_rejects_failed_captures() -
         "A failed verification must not produce settled bytes"
     );
     Ok(())
+}
+
+/// Studio has to let go of the parts that a removed joint holds, also one
+/// below what goes, before a push places them.
+#[test]
+fn a_plan_names_the_joints_among_what_it_removes() {
+    let instance = |id: &str, class: &str, parent: Option<usize>| {
+        SettingsBytecodeInstance::new(id.into(), id.into(), class.into(), parent)
+    };
+    let document = |instances: &[SettingsBytecodeInstance]| SettingsBytecode {
+        version: SETTINGS_BINARY_VERSION,
+        instances: instances.to_vec(),
+    };
+    let before = [
+        instance("Workspace", "Workspace", None),
+        instance("Torso", "Part", Some(0)),
+        instance("Stays", "Weld", Some(1)),
+        instance("Arm", "Model", Some(0)),
+        instance("Hand", "Part", Some(3)),
+        instance("Grip", "WeldConstraint", Some(4)),
+        instance("Wrist", "Motor6D", Some(4)),
+        instance("Rope", "RopeConstraint", Some(4)),
+    ];
+    let path = PathBuf::from("instances/Workspace.renium");
+    let mut plan = ReconcilePushPlan::default();
+    append_aligned_settings_push_plan(
+        &path,
+        &document(&before[..3]),
+        &document(&before),
+        &mut plan,
+    )
+    .unwrap();
+    let mut told = (plan.removed_joints.iter())
+        .map(|joint| {
+            assert_eq!(joint.reset_properties, ["Part1"]);
+            format!("{}:{}", joint.class_name, joint.path_segments.join("."))
+        })
+        .collect::<Vec<_>>();
+    told.sort();
+    assert_eq!(
+        told,
+        [
+            "Motor6D:Workspace.Arm.Hand.Wrist",
+            "WeldConstraint:Workspace.Arm.Hand.Grip"
+        ]
+    );
 }
 
 #[test]
@@ -7456,7 +7505,7 @@ fn work_that_studio_changed_under_goes_once_more_and_no_other() {
     let changed = "Studio changed Workspace during native export; retry the sync";
     for (answers, tells, runs) in [
         (vec![Some(changed), None], None, 2),
-        (vec![Some(changed), Some(changed), None], Some(changed), 2),
+        (vec![Some(changed), Some(changed), None], None, 3),
         (
             vec![Some("Studio is not open"), None],
             Some("Studio is not open"),

@@ -310,9 +310,13 @@ fn saved_fields_are_set_at_once_and_each_says_what_came_of_it() -> Result<()> {
             ("A[1]:StreamingMinRadius", "64"),
             ("B[1]:Technology", "ShadowMap"),
             ("D[1]:Level", "0.5"),
+            ("E[1]:Refused", "true"),
         ],
     );
-    fixture.native.borrow_mut().settling = vec![(2, "D[1]:Level".into(), "0.25".into())];
+    fixture.native.borrow_mut().settling = vec![
+        (2, "D[1]:Level".into(), "0.25".into()),
+        (usize::MAX, "E[1]:Refused".into(), "false".into()),
+    ];
     let field = |name: &str, property: &str, value| SavedFieldDifference {
         path_segments: vec![name.into()],
         path_ordinals: vec![1],
@@ -327,7 +331,9 @@ fn saved_fields_are_set_at_once_and_each_says_what_came_of_it() -> Result<()> {
         field("B", "Technology", json!("ShadowMap")),
         field("C", "Gone", json!("text")),
         field("D", "Level", json!(0.25)),
+        field("E", "Refused", json!(false)),
     ];
+    let began = std::time::Instant::now();
     let bridge = fixture.bridge.as_ref().unwrap();
     let runtime = "root-write-test";
     let written = write_saved_fields(bridge, runtime, &fields.each_ref())?;
@@ -343,13 +349,18 @@ fn saved_fields_are_set_at_once_and_each_says_what_came_of_it() -> Result<()> {
             "false",
             "no such property",
             "true",
+            "Studio took the write but holds true",
         ]
     );
+    assert!(began.elapsed() < std::time::Duration::from_secs(10));
     assert_eq!(
         fixture.native.borrow().fields["A[1]:StreamingMinRadius"],
         "128"
     );
-    assert_eq!(fixture.native.borrow().tasks, [(4, 2), (2, 0), (1, 0)]);
+    assert_eq!(
+        fixture.native.borrow().tasks[..4],
+        [(5, 3), (3, 0), (2, 0), (1, 0)]
+    );
     assert!(fixture.native.borrow().recordings.is_empty());
     assert!(fixture.fences().is_empty());
     Ok(())
