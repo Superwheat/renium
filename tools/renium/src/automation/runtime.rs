@@ -2814,7 +2814,7 @@ fn studio_status_result(
     });
     let mut changed_at = None;
     if let Some(state) = studio_state {
-        for key in ["teamCreate", "placeVersion"] {
+        for key in ["teamCreate", "placeVersion", "graphics"] {
             if let Some(value) = state.get(key).filter(|value| !value.is_null()) {
                 result[key] = value.clone();
             }
@@ -3309,9 +3309,13 @@ fn automation_dispatch_operation(
                 BridgeTarget::Edit
             };
             let pid = bridge.studio_pid_for_selector(target, player)?;
-            let action = serde_json::from_value(
+            let action: crate::studio::fps::Action = serde_json::from_value(
                 parameters.get("action").cloned().unwrap_or(json!("status")),
             )?;
+            if target != BridgeTarget::Edit && action.most() > 0 {
+                let runtime = bridge.runtime_pin_for_selector(target, player)?.runtime_id;
+                return crate::studio::fps::cap_in_test(bridge, runtime, pid, action);
+            }
             crate::studio::fps::command(pid, action)
         }
         op::PULL => {
@@ -8120,6 +8124,34 @@ mod tests {
     }
 
     #[test]
+    fn a_studio_that_kept_its_older_plugin_over_an_update_says_so() {
+        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
+        let root = reopen_project("older-plugin", None);
+        let (bridge, state) = (Arc::new(fixture()), automation::State::default());
+        let mut info = edit_info("old", 5);
+        info.bridge_version = "0.6.4".into();
+        let _old = connect(&bridge, 0, info);
+        let context = bind_as_command(&state, &bridge, &root, op::INPUT, &json!({}));
+        assert_eq!(context.runtime_id.as_deref(), Some("old"));
+        let request = json!({ "v": 1, "id": 1, "op": op::INPUT, "cx": context.id, "p": {} });
+        let request = serde_json::from_value(request).unwrap();
+        let told = || {
+            let notices = crate::daemon::fixture_request_notices(Default::default());
+            let restored = restore_studio_for_request(&request, &state, &bridge, 0.1);
+            assert!(restored.is_ok());
+            notices()
+        };
+        let first = told();
+        let hint = "This Studio still runs the plugin of Renium 0.6.4: ";
+        assert!(first[0].starts_with(hint), "{first:?}");
+        assert!(first[0].ends_with("restart Studio with `rbx sx --save` and `rbx ro`"));
+        assert_eq!(told(), [""; 0]);
+        let status = studio_status_result(&context, &json!({}), None, &bridge, 0.1);
+        assert_eq!(status["clients"][0]["outdated"], first[0]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_given_or_pinned_place_is_never_saved_as_the_project_place() {
         use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
         let root = reopen_project("given-pinned-place", Some("published:10:5"));
@@ -8596,7 +8628,7 @@ mod tests {
                 let launch = crate::studio::automation::TestLaunch {
                     nonce: "gate-launch".into(),
                     edit_runtime_id: "gate-a".into(),
-                    net: None,
+                    every: Default::default(),
                     first: true,
                     lent: false,
                 };

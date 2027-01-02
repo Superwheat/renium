@@ -32,6 +32,8 @@ struct State {
     std::mutex mutex;
     std::atomic<unsigned> mode{renium_fps::kActionDefault};
     std::atomic<std::uint64_t> deadline{0};
+    std::atomic<std::uint32_t> most{0};
+    renium_fps::Pace pace;
     std::atomic<ShouldSkipRenderFn> original_should_skip{nullptr};
     std::atomic<std::uint32_t> frame_counter_offset{0};
     std::atomic<std::uint32_t> throttle_count_offset{0};
@@ -132,22 +134,39 @@ bool IsExecutable(std::uint64_t addr) {
     return PageRangeMatches(addr, 1, kExecutable);
 }
 
+void WaitFor(renium_fps::Pace::Clock::duration waits) {
+    using namespace std::chrono;
+    const auto until = renium_fps::Pace::Clock::now() + waits;
+    // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION; older Windows versions lack it.
+    static const HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, 2, TIMER_ALL_ACCESS);
+    LARGE_INTEGER due{};
+    due.QuadPart = -duration_cast<microseconds>(waits - milliseconds(1)).count() * 10;
+    if (due.QuadPart < 0 && timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+        WaitForSingleObject(timer, 1000);
+    }
+    while (renium_fps::Pace::Clock::now() < until) SwitchToThread();
+}
+
 bool __fastcall HookedShouldSkipRender(void* self, void* a2, void* a3, void* a4) {
     auto& state = GetState();
     auto* original = state.original_should_skip.load(std::memory_order_acquire);
     const auto seq = state.render_checks.fetch_add(1, std::memory_order_relaxed) + 1;
     bool bypassed_throttle = false;
+    const bool unlocked = renium_fps::Unlocked(
+        state.mode.load(std::memory_order_acquire),
+        state.deadline.load(std::memory_order_acquire),
+        GetTickCount64());
+    if (const auto most = state.most.load(std::memory_order_acquire); unlocked && most > 0) {
+        const auto waits = state.pace.Waits(self, renium_fps::Pace::Clock::now(), most);
+        if (waits.count() > 0) WaitFor(waits);
+    }
     if (self != nullptr) {
         const auto throttle_offset = state.throttle_count_offset.load(std::memory_order_acquire);
         const auto throttle_count = *reinterpret_cast<const std::int32_t*>(
             static_cast<const char*>(self) + throttle_offset);
         RecordSchedulerThrottle(state, self, throttle_count, seq);
         if (throttle_count > 0 &&
-            state.mode.load(std::memory_order_acquire) == renium_fps::kActionUnlock &&
-            renium_fps::Unlocked(
-                renium_fps::kActionUnlock,
-                state.deadline.load(std::memory_order_acquire),
-                GetTickCount64())) {
+            unlocked) {
             const auto counter_offset =
                 state.frame_counter_offset.load(std::memory_order_acquire);
             *reinterpret_cast<std::int32_t*>(static_cast<char*>(self) + counter_offset) =
@@ -227,7 +246,8 @@ struct Parameters {
     std::uint64_t expected_should_skip_addr;
     std::uint32_t status;
     std::uint32_t unlocked;
-    std::uint32_t reserved_focused;
+    /// The frames a second that an unlock allows, 0 for all.
+    std::uint32_t most;
     std::uint32_t hook_installed;
     std::int32_t last_throttle_count;
     std::uint32_t reserved_focus_throttled;
@@ -267,6 +287,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI ReniumFpsStep(void* input) {
         if (params->action == renium_fps::kActionUnlock) {
             InstallRenderHook(state, layout);
             state.deadline.store(now + renium_fps::kLeaseMs, std::memory_order_release);
+            state.most.store(params->most, std::memory_order_release);
             state.mode.store(renium_fps::kActionUnlock, std::memory_order_release);
         } else if (params->action == renium_fps::kActionDefault) {
             state.mode.store(renium_fps::kActionDefault, std::memory_order_release);
@@ -279,7 +300,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI ReniumFpsStep(void* input) {
             state.deadline.load(std::memory_order_acquire),
             GetTickCount64());
         params->unlocked = is_unlocked ? 1 : 0;
-        params->reserved_focused = 0;
+        params->most = is_unlocked ? state.most.load(std::memory_order_acquire) : 0;
         params->hook_installed = state.hook_installed ? 1 : 0;
         params->last_throttle_count = ReadActiveThrottleCount(state);
         params->reserved_focus_throttled = 0;

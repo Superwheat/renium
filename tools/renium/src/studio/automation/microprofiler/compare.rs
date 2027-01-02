@@ -90,6 +90,17 @@ impl Difference {
         }
     }
 
+    /// `152 FPS with B instead of 148: +4, noise ±9, no difference shown`.
+    fn fps(&self) -> String {
+        let [by, a, b, noise] = [self.difference, self.a, self.b, self.noise].map(rounded);
+        let shown = if self.sure() {
+            ""
+        } else {
+            ", no difference shown"
+        };
+        format!("{b} FPS with B instead of {a}: {by:+}, noise ±{noise}{shown}")
+    }
+
     fn json(&self) -> Value {
         json!({"a": rounded(self.a), "b": rounded(self.b), "difference": rounded(self.difference), "noise": rounded(self.noise)})
     }
@@ -113,6 +124,12 @@ impl Frames {
         let turns: Vec<_> = self.turns.iter().filter_map(both).collect();
         let all = both(&self.all)?;
         (turns.len() > 1).then(|| Difference::new(all, &turns, &self.certain))
+    }
+
+    /// The frames a second, over all the time of each turn.
+    fn rate(&self) -> Option<Difference> {
+        let rate = |times: Vec<f64>| times.len() as f64 * 1000.0 / times.iter().sum::<f64>();
+        self.difference(|row| Some(row.ms), rate)
     }
 
     /// Who has the shorter slow frames and fewer over the budget.
@@ -187,14 +204,18 @@ pub(super) fn lines(names: &[&str], rounds: &[Round], budget: f64) -> (String, V
             ("p95 ".to_owned(), " ms", of(Row::work, 0.95)),
             (format!("over {budget} ms "), "%", over),
         ];
+        let rate = frames.rate().map(|by| (String::new(), " FPS", by));
         let known = values
             .into_iter()
             .filter_map(|(what, unit, by)| Some((what, unit, by?)));
         let known = Vec::from_iter(known.filter(|(.., by)| by.a > 0.0 || by.b > 0.0));
-        let parts = known.iter().map(|(what, unit, by)| match variant {
-            0 => format!("{what}{}{unit}", rounded(by.a)),
-            _ => format!("{what}{}", by.beside(unit)),
-        });
+        let parts = rate
+            .iter()
+            .chain(&known)
+            .map(|(what, unit, by)| match variant {
+                0 => format!("{what}{}{unit}", rounded(by.a)),
+                _ => format!("{what}{}", by.beside(unit)),
+            });
         let parts = Vec::from_iter(parts).join(", ");
         lines.push(format!("{name}: {parts}{}", drawn(frames.all.1.iter())));
         let any = |way: fn(&Difference) -> bool| known.iter().any(|(.., by)| way(by));
@@ -233,6 +254,11 @@ pub(super) fn answer(mut turns: Vec<Pair>, budget: f64) -> Value {
     };
     let mut result = Map::new();
     let mut told = vec![frames.verdict(budget, &mut result)];
+    let is_capped = told[0].starts_with("No verdict on the frame rate");
+    if let Some(rate) = frames.rate().filter(|_| !is_capped) {
+        told.push(rate.fps());
+        result.insert("fps".into(), rate.json());
+    }
     for (key, name, value) in [
         ("cpuMs", "CPU", (|row| Some(row.cpu())) as fn(&Row) -> _),
         ("gpuMs", "GPU", |row| row.gpu),
@@ -323,6 +349,35 @@ mod tests {
         assert!(!together.sure(), "{}", together.beside(" ms"));
         let turns = [(67.1, 46.0), (44.7, 22.1), (43.4, 21.8), (44.7, 22.8)];
         assert!(Difference::new((45.0, 23.0), &turns, &OF_MANY).less());
+    }
+
+    #[test]
+    fn a_frame_rate_says_whether_its_difference_is_noise() {
+        let pair = |a: f64, b: f64| [a, b].map(|ms| vec![Row::of(ms, None); 20]).into();
+        for (turns, told) in [
+            (
+                vec![pair(20.0, 25.0), pair(25.0, 20.0), pair(20.0, 20.0)],
+                "46.15 FPS with B instead of 46.15: +0, noise ±24.83, no difference shown",
+            ),
+            (
+                vec![pair(25.0, 20.0), pair(25.0, 20.0), pair(25.0, 20.0)],
+                "50 FPS with B instead of 40: +10, noise ±0",
+            ),
+        ] {
+            let result = answer(turns.clone(), 16.7);
+            let said = result["answer"].as_str().unwrap();
+            assert!(said.contains(told), "{said}");
+            let rounds = Vec::from_iter(turns.into_iter().map(|(a, b)| vec![a, b]));
+            let (_, lines) = lines(&["old", "new"], &rounds, 16.7);
+            assert!(
+                lines[1].starts_with(if told.starts_with("50") {
+                    "new: 50 FPS (+10 ±0)"
+                } else {
+                    "new: 46.15 FPS (same"
+                }),
+                "{lines:?}"
+            );
+        }
     }
 
     #[test]

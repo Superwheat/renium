@@ -6486,6 +6486,12 @@ updateMouse()
 			or (editModeOk and editModeActive == false)
 	end
 
+	-- Edit of a Studio without a window does not notice a test with processes of
+	-- its own.
+	function api.isInTest()
+		return playSession.active or api.isPlayModeRunning()
+	end
+
 	local function releasePlayOwnership()
 		playSession.mode = nil
 		playSession.players = nil
@@ -6900,6 +6906,7 @@ updateMouse()
 			launchNonce = status.launchNonce,
 			teamCreate = RunService:IsEdit() and #game:GetService("Players"):GetChildren() > 0,
 			placeVersion = game.PlaceVersion,
+			graphics = if RunService:IsEdit() then runtimeContext.renderQuality.told() else nil,
 			changedAt = runtimeContext.changedAt(),
 		}
 	end

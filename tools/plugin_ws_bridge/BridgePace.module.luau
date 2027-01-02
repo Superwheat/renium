@@ -157,6 +157,7 @@ function BridgePace.create()
 	local pace = {}
 	local id = math.random(1, 999999)
 	local commands, realTime = 0, 0
+	local watcher = nil
 	local state, isPlaying = nil, nil
 	local queued, queuedAt = 0, 0
 	local frames, counted, began = 0, 0, 0
@@ -251,17 +252,32 @@ function BridgePace.create()
 		tell()
 	end
 
+	local function wantReal(change: number)
+		realTime += change
+		tell()
+		if watcher and realTime == math.max(change, 0) then
+			watcher(change > 0)
+		end
+	end
+
+	-- Calls `callback` with whether somebody measures or the player is a slow
+	-- one, each time that changes.
+	function pace.onReal(callback)
+		watcher = callback
+		if realTime > 0 then
+			callback(true)
+		end
+	end
+
 	-- Keeps the test at real time until the returned function is called, or for
 	-- `seconds` at the longest.
 	function pace.keepReal(seconds: number?)
 		local ended = false
-		realTime += 1
-		tell()
+		wantReal(1)
 		local function stop()
 			if not ended then
 				ended = true
-				realTime -= 1
-				tell()
+				wantReal(-1)
 			end
 		end
 		if seconds then

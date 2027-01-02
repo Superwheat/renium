@@ -184,6 +184,10 @@ Platform: `perf` everywhere; `pf` Windows only (elsewhere E"Performance profiles
 | MEAS-105 | `pf use 4x -p 1`, `perf` | H1, Play with a client of its own | the same sums with and without; a script of the game that fails | about four times the time and a note; the error by name | studio/automation/weak.rs | measuring.py:a_slow_player_and_errors | small |
 | MEAS-106 | `play -s --join` | H1 | a script in ReplicatedFirst that works for 0.5 s | the script in `join` | microprofiler/join.rs | measuring.py:what_a_join_waits_for | small |
 | MEAS-107 | `perf` with `--budget`, `--step`, `--top`, `--capture`; `analyze --thread`, `--counter` | H1, Play | 12 ms of work against 8; steps of 0.25 s | almost every frame over it; each filter shows its own | studio/automation/monitor.rs | measuring.py:choices_of_a_measurement | small |
+| MEAS-108 | `gfx set --play 3 -p 1`, `perf` | H1, Play with a client of its own, then ordinary | `play`, `gfx` and `gfx set` in Edit after it; the shadows of lamps counted | level 3 and no shadows after each; the own level after the test; `ordinaryPlay` only in the ordinary one | BridgeRenderQuality, render_quality.rs, monitor.rs | measuring.py:level_of_a_player_with_its_own_process | small |
+| MEAS-109 | `fps 30 -p 1` | H1, Play with a client of its own, then ordinary | heartbeats counted for 3 s | 30 a second for the player, the full rate for the server, no cap after the test; refused without a window | studio/fps.rs, renium_fps_policy.h | measuring.py:no_more_frames_than_asked | small |
+| MEAS-110 | `play -s --pf 6x`, `--add-players`, `-r` | H1 | a script in ReplicatedFirst times its first work, also in a start without it | slow in each join | studio/automation/weak.rs | measuring.py:slow_from_the_join_on | small |
+| MEAS-111 | `perf --since` with `--a` and `--b` | H1, Play | an event of 1 s with 1 against 40 ms a frame, then twice 3 ms | the slower one named; `no difference shown` | monitor.rs, microprofiler/compare.rs | measuring.py:variants_over_an_event | small |
 
 ## L. A day of testing (areas/playtest.py)
 

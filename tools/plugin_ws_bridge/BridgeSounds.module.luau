@@ -24,6 +24,8 @@ local FAR_CUT = 0.2
 local ENDLESS = 10000
 -- So long the plays of a game wait to be judged when nobody asks anything.
 local UNASKED = 30
+-- So long after a measurement it goes on: the next one often comes at once.
+local RESTED = 3
 local LOADING = 0.3
 local SOUNDS_TOLD = 12
 local FAULTS_TOLD = 8
@@ -450,12 +452,14 @@ end
 -- fault of a sound once. That one is still loading is no news right after a
 -- start, and that it cannot be loaded stands in the console. It begins once the
 -- game is there: a map that arrives would call it for each of its instances.
-function BridgeSounds.watch(pathOf, news)
+-- Looking at each sound that plays takes time of the game's frames, most on a
+-- slow player, so it rests while `onReal` tells that somebody measures.
+function BridgeSounds.watch(pathOf, news, onReal)
 	if not game:IsLoaded() then
 		game.Loaded:Wait()
 	end
-	local _, _, plays = BridgeSounds.follow(pathOf, EVERY)
-	local latest, known = {}, {}
+	local stop, plays = nil, {}
+	local latest, known, rests = {}, {}, false
 	local function listen()
 		local open = {}
 		for _, play in plays do
@@ -483,6 +487,23 @@ function BridgeSounds.watch(pathOf, news)
 		table.clear(plays)
 		table.move(open, 1, #open, 1, plays)
 	end
+	local function follow()
+		if not rests and not stop then
+			local _, ends, all = BridgeSounds.follow(pathOf, EVERY)
+			stop, plays = ends, all
+		end
+	end
+	onReal(function(isReal: boolean)
+		rests = isReal
+		if not isReal then
+			task.delay(RESTED, follow)
+		elseif stop then
+			listen()
+			stop()
+			stop, plays = nil, {}
+		end
+	end)
+	follow()
 	news.beforeAnswers(listen)
 	task.spawn(function()
 		while task.wait(UNASKED) do

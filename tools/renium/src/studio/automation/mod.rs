@@ -96,7 +96,7 @@ pub(crate) use console::{
 pub(crate) use input::input_result;
 pub(crate) use microprofiler::named_scope;
 pub(crate) use movers::attach_script_notes;
-use network::Preset;
+use network::Every;
 pub(crate) use own_lines::nil_at;
 pub(crate) use pushed::PushedScripts;
 pub(crate) use recording::{end as record_end_result, start as record_start_result};
@@ -1145,6 +1145,11 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
         ));
     }
     play_names::Explainer::new(bridge, target, player).explain_run(&written, &mut result);
+    if target == BridgeTarget::Edit
+        && let Some(note) = render_quality::chunk_note(bridge, &written)
+    {
+        result["note"] = json!(note);
+    }
     if args.at_once.times.is_some() {
         count_answers(&mut result);
     }
@@ -1686,7 +1691,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         })
         .map(LastStart::read);
     // One given anew is for every client, also those `rbx net set` changed.
-    let forget_connections = args.plain || args.net.is_some();
+    let forget_connections = args.plain || args.net.is_some() || args.pf.is_some();
     let repeated = last.as_ref().and_then(|last| last.repeat_in(&mut args));
     let fixture = check_play(&args)?;
     if !args.seed.is_empty() {
@@ -1739,6 +1744,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         "blockHttp": args.block_http,
         "failOnErrors": args.fail_on_errors,
         "net": args.net,
+        "pf": args.pf,
         "device": args.device,
         "orientation": args.orientation,
         "scalingMode": args.scaling_mode,
@@ -2011,6 +2017,7 @@ fn rejoin(
         "restart": true,
         "blockHttp": args.block_http,
         "net": args.net,
+        "pf": args.pf,
         "trial": args.trial,
         "coverSeconds": args.cover_seconds,
         "sessionDevice": stopped["sessionDevice"],
@@ -3615,7 +3622,7 @@ pub(crate) fn trim_quiet_live_status(result: &mut Value) {
 }
 
 const NO_LINE_WITHOUT_PLAYERS: &str =
-    "A test without players has no line to one: leave out --mode run, or --net";
+    "A test without players has nobody to slow down: leave out --mode run, or --net and --pf";
 const JOINS_ORDINARY_PLAY: &str = "--join records ordinary Play, which runs in the Edit window; a server and clients of their own start before anything can record them. `rbx play -r -p 1 --join` starts that one";
 
 fn validate_play_args(args: &StartStopPlayArgs) -> Result<()> {
@@ -3679,9 +3686,9 @@ fn validate_play_args(args: &StartStopPlayArgs) -> Result<()> {
         if args.players.is_some_and(|players| players > 1) || args.mode.is_some() {
             bail!("{JOINS_ORDINARY_PLAY}");
         }
-        if args.net.is_some_and(|net| net.rates().is_some()) {
+        if Every::of(args).needs_own_process() {
             bail!(
-                "A player on a slow line has a window of its own, which --join cannot record: leave it out, `rbx net watch -p 1` tells what arrived in each second"
+                "A player on a slow line or processor has a window of its own, which --join cannot record: leave it out, `rbx net watch -p 1` tells what arrived in each second"
             );
         }
     }
@@ -3697,6 +3704,16 @@ fn validate_play_args(args: &StartStopPlayArgs) -> Result<()> {
         }
         if mode != "play" {
             bail!("--net delays a client, and --mode {mode} starts none; leave out one of them");
+        }
+    }
+    if args.pf.is_some() {
+        if !args.start && !args.restart && args.players.is_none() {
+            bail!(
+                "--pf goes with a start: `rbx play -s --pf galaxy-a14`. A client that runs takes `rbx pf use galaxy-a14 -p 1`"
+            );
+        }
+        if mode != "play" {
+            bail!("{NO_LINE_WITHOUT_PLAYERS}");
         }
     }
     Ok(())
@@ -3872,8 +3889,11 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
     if let Some(engine) = watch.edit_pid.and_then(crate::studio::headless::of) {
         engine.expect_players(before.len() as u32 + count)?;
     }
-    let every = sessions::net(&edit.runtime_id);
-    let _lent = every.map(network::lend);
+    let every = sessions::every(&edit.runtime_id);
+    let _lent = every.net.map(network::lend);
+    let _joins = (watch.edit_pid)
+        .filter(|_| every.slower.is_some())
+        .map(|edit| weak::joins(edit, count, Every { net: None, ..every }));
     let ask = |count| add_players(bridge, &server, count);
     #[cfg(target_os = "linux")]
     crate::project::workflows::sign_in_turn::start_players(
@@ -4352,7 +4372,7 @@ fn new_play_launch(
     bridge: &BridgeServer,
     label: &str,
     edit_runtime_id: &str,
-    net: Option<Preset>,
+    every: Every,
 ) -> Result<TestLaunch> {
     keep_behind(bridge, edit_runtime_id)?;
     let sequence = bridge
@@ -4365,7 +4385,7 @@ fn new_play_launch(
             current_millis()
         ),
         edit_runtime_id: edit_runtime_id.to_string(),
-        net,
+        every,
         first: true,
         lent: false,
     })
@@ -4812,7 +4832,7 @@ impl PlayLaunchPlan {
             }
             Self::Play | Self::Run => request["mode"] = json!(self.plugin_mode()),
         }
-        if let Some(net) = launch.net {
+        if let Some(net) = launch.every.net {
             request["network"] = json!(net.values().lag());
         }
         request
@@ -4894,10 +4914,11 @@ fn start_play_with_retries(
     device: Option<&Value>,
     wait: PollWait<'_>,
 ) -> Result<Value> {
-    let rates = args.net.and_then(Preset::rates);
+    let every = Every::of(args);
+    let own_process = every.needs_own_process();
     let plan = match plan {
-        PlayLaunchPlan::Play if rates.is_some() => PlayLaunchPlan::Multi(1),
-        PlayLaunchPlan::Run if rates.is_some() => bail!("{NO_LINE_WITHOUT_PLAYERS}"),
+        PlayLaunchPlan::Play if own_process => PlayLaunchPlan::Multi(1),
+        PlayLaunchPlan::Run if own_process => bail!("{NO_LINE_WITHOUT_PLAYERS}"),
         plan => plan,
     };
     let edit_runtime_id = bridge
@@ -4923,11 +4944,11 @@ fn start_play_with_retries(
         &test_processes::studio_process_table(),
     );
     let _lent = args.net.map(network::lend);
-    let joins = |(in_rate, _)| {
+    let joins = plan.players().filter(|_| own_process).map(|players| {
         let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &edit_runtime_id)?;
-        Ok::<_, anyhow::Error>(weak::joins(edit, in_rate))
-    };
-    let joins = rates.map(joins).transpose()?;
+        Ok::<_, anyhow::Error>(weak::joins(edit, players, every))
+    });
+    let joins = joins.transpose()?;
     let connections = if args.restart && !args.plain {
         sessions::connections(&edit_runtime_id)
     } else {
@@ -4938,7 +4959,7 @@ fn start_play_with_retries(
     let mut attempts = 0;
     loop {
         attempts += 1;
-        let mut launch = new_play_launch(bridge, plan.label(), &edit_runtime_id, args.net)?;
+        let mut launch = new_play_launch(bridge, plan.label(), &edit_runtime_id, every)?;
         launch.first = attempts == 1;
         launch.lent = lent;
         let outcome = start_attempt(bridge, &launch, plan, args, saves, device, wait)?;
@@ -4998,7 +5019,7 @@ fn start_play_with_retries(
         }
         if let Some(clients) = result["clients"].as_array() {
             // Windows of their own do not share the Edit window's network.
-            let every = args.net.filter(|_| plan.players().is_some());
+            let every = plan.players().map_or_else(Every::default, |_| every);
             let connected = network::connect(bridge, &connections, every, clients);
             if !connected.is_empty() {
                 result["network"] = json!(connected);
@@ -5044,6 +5065,9 @@ fn start_play_with_retries(
         }
         if let Some(net) = args.net {
             result["net"] = json!(net);
+        }
+        if let Some(times) = every.slower {
+            result["slower"] = json!(times);
         }
         let started = result["alreadyRunning"] != true && result["readyError"].is_null();
         if let Some(problem) = (joins.as_ref())
@@ -5108,6 +5132,11 @@ fn ensure_same_session(
         bail!(
             "--net goes with a start, and {session}: `rbx play -r --net {0}` restarts it with that network, and `rbx net set -p 1 --preset {0}` changes client 1 without a restart",
             net.name()
+        );
+    }
+    if let Some(times) = args.pf {
+        bail!(
+            "--pf goes with a start, and a session is running: `rbx play -r --pf {times}x` restarts it, and `rbx pf use {times}x -p 1` slows client 1 without a restart"
         );
     }
     if let Some(trial) = &args.trial {
@@ -5187,7 +5216,7 @@ fn start_attempt(
             &launch.edit_runtime_id,
             plan,
             saves,
-            launch.net,
+            launch.every,
         );
         if args.fail_on_errors {
             sessions::fail_on_errors(&launch.edit_runtime_id);
@@ -5710,7 +5739,7 @@ fn started_result(
     });
     if let Some(players) = plan.players() {
         result["players"] = json!(players);
-        if launch.net.is_none_or(|net| net.rates().is_none()) {
+        if !launch.every.needs_own_process() {
             result["note"] = json!(multi_client_note(players));
         }
     }
@@ -5809,7 +5838,8 @@ fn launch_play_session(
     let mut last_seen = (false, 0usize);
     let mut ask_again = started;
     let mut unseen = started;
-    let slow_line = launch.net.is_some_and(|net| net.rates().is_some());
+    let slow_line = launch.every.rates().is_some();
+    let slow_start = launch.every.needs_own_process();
     let mut arrived = 0;
     let mut given = started;
     let first = plan.players().map_or(0, first_players);
@@ -5875,7 +5905,7 @@ fn launch_play_session(
         // A window that waits for a slow network or a busy computer looks the
         // same as one that stands still, so the next try gets all its time.
         let tries_again =
-            launch.first && !slow_line && started.elapsed() < START_RETRY_WINDOW * 9 / 10;
+            launch.first && !slow_start && started.elapsed() < START_RETRY_WINDOW * 9 / 10;
         if own_windows && let Some(reason) = watch.check_windows(&clients, tries_again)? {
             return Ok(LaunchOutcome::Ignored(reason));
         }
@@ -5902,8 +5932,10 @@ fn launch_play_session(
             last_progress = Instant::now();
         }
         let mut deadline = plan.start_deadline(started, last_progress);
-        if slow_line {
-            deadline = deadline.max(last_progress + Duration::from_secs(60));
+        if slow_start {
+            // A join takes a few seconds of work, here so many times over.
+            let times = launch.every.slower.unwrap_or(1.0).min(4.0);
+            deadline = deadline.max(last_progress + Duration::from_secs(60).mul_f64(times));
         }
         let now = Instant::now();
         if now >= deadline.max(given) {
@@ -6009,6 +6041,7 @@ fn restart_plan(
         // Device and network checks and trials need a client. Keep an existing multiplayer count.
         Some(PlayLaunchPlan::Run)
             if args.net.is_some()
+                || args.pf.is_some()
                 || args.trial.is_some()
                 || args
                     .device
@@ -9687,11 +9720,12 @@ pub(crate) fn stop_play_session(
         }
     }
     let had_device = session_device.is_object();
+    let restores_device = had_device && !own_processes;
     let leaves_level =
         [&result, &result["status"]].map(|status| status["restoringDevice"] == true) != [false; 2];
-    if !own_processes && (had_device || leaves_level) {
+    if restores_device || leaves_level {
         match device::restore(bridge, edit_runtime_id) {
-            Ok(()) if had_device => result["device"] = json!("restored"),
+            Ok(()) if restores_device => result["device"] = json!("restored"),
             Ok(()) => {}
             Err(error) => {
                 result["deviceError"] = json!(format!(
@@ -9796,7 +9830,7 @@ fn wait_for_studio_play_ready(
 pub(crate) struct TestLaunch {
     pub(crate) nonce: String,
     pub(crate) edit_runtime_id: String,
-    pub(crate) net: Option<Preset>,
+    pub(crate) every: Every,
     /// Whether this is the first try of its command.
     pub(crate) first: bool,
     /// Whether an ordinary Play has a server of its own for what it tries.
@@ -10117,7 +10151,7 @@ mod play_state_tests {
             sessions::connects(window, "Player1".into(), Some(settings));
         };
         for (lent, kept) in [(false, Multi(1)), (true, Play)] {
-            sessions::began(Instant::now(), 0, window, Multi(1), saves, None);
+            sessions::began(Instant::now(), 0, window, Multi(1), saves, Every::default());
             sessions::tries(window, "--with try", "Main", lent);
             assert_eq!(kept_plan(Some(Multi(1)), window, &again), Some(kept));
             slower(1.0);
@@ -10193,6 +10227,11 @@ mod play_state_tests {
             (&["play", "--net", "high"], false),
             (&["play", "-s", "--mode", "run", "--net", "high"], false),
             (&["play", "-s", "--join", "--net", "high"], true),
+            (&["play", "-s", "--pf", "galaxy-a14"], true),
+            (&["play", "-r", "--pf", "off", "--join"], true),
+            (&["play", "--pf", "4x"], false),
+            (&["play", "-s", "--mode", "run", "--pf", "4x"], false),
+            (&["play", "-s", "--join", "--pf", "4x"], false),
             (&["play", "-r", "-p", "1", "--join"], true),
             (&["play", "-s", "-p", "2", "--join"], false),
             (&["play", "--join"], false),
@@ -10223,7 +10262,7 @@ mod play_state_tests {
             "saves-window",
             PlayLaunchPlan::Run,
             saves(SavesMode::Fresh),
-            None,
+            Every::default(),
         );
         assert_eq!(
             sessions::launched_as("saves-window"),
@@ -10759,7 +10798,14 @@ mod play_state_tests {
                 block_http: false,
             };
             let plan = PlayLaunchPlan::Play;
-            sessions::began(Instant::now(), 0, "ends-itself", plan, saves, None);
+            sessions::began(
+                Instant::now(),
+                0,
+                "ends-itself",
+                plan,
+                saves,
+                Every::default(),
+            );
             let args = <StartStopPlayArgs as clap::Parser>::try_parse_from(["play", "-s"]).unwrap();
             for window in ["ends-itself", "a-person-s"] {
                 let mut result = json!({ "mode": "play" });
@@ -10773,7 +10819,7 @@ mod play_state_tests {
                 edit_info(window, 20),
                 |_| json!({ "ok": true, "running": true, "starting": true }),
             );
-            sessions::began(Instant::now(), 0, window, plan, saves, None);
+            sessions::began(Instant::now(), 0, window, plan, saves, Every::default());
             sessions::ended(window, false);
             assert!(sessions::over(&bridge, window).is_none());
             let window = "stopped-meanwhile";
@@ -10781,7 +10827,7 @@ mod play_state_tests {
                 sessions::ended(window, false);
                 json!({ "ok": true, "running": false, "lastResult": true })
             });
-            sessions::began(Instant::now(), 0, window, plan, saves, None);
+            sessions::began(Instant::now(), 0, window, plan, saves, Every::default());
             let stopped = sessions::how_it_ended(&bridge, window).unwrap();
             assert_eq!(stopped, "Play was stopped 0 s ago by `rbx `");
             let window = "ends-itself";
@@ -10812,7 +10858,7 @@ mod play_state_tests {
         let launch = TestLaunch {
             nonce: "launch".into(),
             edit_runtime_id: "edit".into(),
-            net: None,
+            every: Every::default(),
             first: true,
             lent: false,
         };
@@ -10879,12 +10925,19 @@ mod play_state_tests {
             mode: SavesMode::Real,
             block_http: false,
         };
-        sessions::began(Instant::now(), 0, window, PlayLaunchPlan::Run, saves, None);
+        sessions::began(
+            Instant::now(),
+            0,
+            window,
+            PlayLaunchPlan::Run,
+            saves,
+            Every::default(),
+        );
         sessions::ended(window, false);
         let launch = TestLaunch {
             nonce: "late".into(),
             edit_runtime_id: window.into(),
-            net: None,
+            every: Every::default(),
             first: true,
             lent: false,
         };
@@ -12212,7 +12265,7 @@ mod wait_condition_tests {
         ] {
             let bridge = fixture();
             play_state_tests::data_model(&bridge, edit_info(window, 20), |_| json!({ "ok": true }));
-            sessions::began(Instant::now(), 20, window, plan, saves, None);
+            sessions::began(Instant::now(), 20, window, plan, saves, Every::default());
             let mut explainer = play_names::Explainer::new(&bridge, BridgeTarget::Server, None);
             explainer.unnamed =
                 vec![json!({ "name": "p2", "why": "is nil: this Play has Ann (p1) now" })];

@@ -5,6 +5,9 @@
 ### New
 
 - **`rbx play -s --fail-on-errors`.** Once the game's scripts raise an error, the start and every later command in that session still answer but exit with 1, so a script that filters or discards replies no longer measures a broken version.
+- **A phone that is slow from its join on.** `rbx play -s --pf galaxy-a14` (or `--pf 4x`) starts a test whose players work that slowly from the first packet of their join, so loading screens and the first scripts of the game run as slowly too. `play -r` and `play --add-players` keep it, and `rbx test` takes it as well.
+- **A fixed frame rate.** `rbx fps 30 -p 1` draws no more frames a second than that (5 to 500), as on a slower display or device, on Windows, Mac and Linux. The server of a player with a process of its own keeps its rate. It ends with the test.
+- **Compare two versions of an event.** `rbx perf -p 1 --since LUAU --a LUAU --b LUAU` (or `--variant`) compares them over something that comes once in a while, such as a wave every 20 s: each run of it belongs to one of them, in turns. The answer tells the FPS of both with the noise of their difference, or says `no difference shown`.
 
 ### Fixes
 
@@ -19,6 +22,16 @@
 - **Your mouse stays yours when you look at a test.** In a test that an agent started, a first-person game took the mouse to the middle of its view as soon as you switched to Studio. Now it takes the mouse only once you click into the game, and lets go when you leave. A test you start in Studio yourself behaves as before. Since 0.8.1 this happened more often, because tests with `--with` and `--random` run in the Studio you have open. Applies on Windows, macOS and Linux.
 - **Even motion in films:** while a recording runs, the game draws in step with it, so its pictures are equally far apart in the game. With a game at 100 to 170 FPS they were 10 to 24 ms apart instead of 16.7, and a film looked as if it had a low frame rate. In a Studio without a window, films at `--fps 30` were uneven too, 14 to 54 ms instead of 33. Where the computer draws too slowly for that, `uneven` in the answer of `rbx re` says so.
 - **`jumps` names motion that does not run on.** `rbx re` and `rbx rf` follow small things and the view through the film and say, with second and area, where something jerks back for a moment, turns round at once, stands and goes by turns, or where many things that stood start in the same frame. Before, `jumps` named only what appears, vanishes or changes at once, so a swarm that jerked back and forth passed as good. It also names a flash of a single frame over a larger part of the picture while smoke rolls through it, which it missed.
+- **The graphics level of a player with a window of its own.** After `rbx gfx set --play 3 -p 1` the level was gone as soon as anything asked the Edit window or another Studio on the same computer, for example `rbx play`, while `rbx gfx -p 1` still said 3. Lamps then drew their shadows again, and measurements of a weak phone were wrong. It now stays until the test ends.
+- **`rbx gfx auto` in Edit holds.** Studio went back to the level it had saved within two seconds. In a Studio without a window it still does, and the answer says so.
+- **A test that starts right after `rbx gfx`** draws at the new level. Within the first half second it could take the one that Studio had saved before.
+- **A graphics level set in Edit while a test runs** ends with the test. It stayed in Studio's settings for good. `rbx status` now tells of a level that `rbx gfx` set and nobody put back.
+- **Automatic graphics after a test whose player has a window of its own** come back. Where a Studio without a window keeps the level that it saved, `rbx status` and `rbx gfx restore` say so; `restore` only said `restored`.
+- **A player slowed by `rbx pf` on a busy Mac** stays as slow as asked. Beside other Studios it was hardly slower than usual, 1.0 to 1.8 times in place of 4.
+- **`rbx gfx` without `-p`, or Luau in Edit that sets a graphics level,** now says when the running player has a process of its own and keeps its level.
+- **`rbx perf` says when the FPS are not those of a player.** In an ordinary Play the server and the editor work in the same frames; `ordinaryPlay` names the command that gives the player a process of its own.
+- **Renium's own share of a measurement with many sounds.** It looked at every playing sound ten times a second, also while it measured and in players slowed by `rbx pf`, where that took a part of almost every frame.
+- **A player slowed by `rbx pf` stays on one group of processors** on computers whose processors fall into groups with a cache each. The system moved it between them, and the same scene measured differently.
 - **Film of a moment in which Studio stood still:** it is as long as what it shows. The pictures drawn right after it were spread out, so the film could come out a second too long.
 - **A death told by `rbx inp`:** it is told also where the game destroys the character as soon as it dies. On a Mac without a window, about one in three was missed.
 - **Pictures and films of a Studio window on Linux:** they show its view to the last row and column. In a maximized Studio they lay 4 pixels too far up and left, with a strip of Studio's frame at their edge, and `rbx sc --like` called everything in a design moved.
