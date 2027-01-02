@@ -2943,7 +2943,7 @@ impl Coordinator {
             let stores = stores
                 .iter()
                 .filter_map(|path| path.strip_prefix(root).ok());
-            unkept::follow_unkept(root, &setup.key, stores)?;
+            unkept::follow_unkept(root, &setup.key, stores, true)?;
         }
         let unkept = unkept_note(root, &setup.key)?;
         setup.note = joined([setup.note.take(), unkept]);

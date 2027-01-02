@@ -354,11 +354,15 @@ impl Known {
     }
 
     /// Has these stand where the stores at `paths` have their instances now,
-    /// and forgets those whose instance is gone from there.
+    /// and forgets those whose instance is gone from there. With `renamed`, a
+    /// reference the files had as it was sent when they were last compared is
+    /// theirs as they have it now: the sync since led it to where its target
+    /// stands.
     fn follow<'a>(
         &mut self,
         paths: impl IntoIterator<Item = &'a PathBuf>,
         read: impl Fn(&Path) -> Option<SnapshotEntry>,
+        renamed: bool,
     ) -> Result<()> {
         if self.rows.is_empty() {
             return Ok(());
@@ -401,6 +405,14 @@ impl Known {
                 changed |= (&row.path_segments, &row.path_ordinals, &row.id)
                     != (&segments, &ordinals, &id);
                 (row.path_segments, row.path_ordinals, row.id) = (segments, ordinals, id);
+            }
+            let value = row.held(&store.instances[place]);
+            let is_reference = [&row.files, &value]
+                .iter()
+                .all(|side| side["_type"] == "Ref");
+            if renamed && is_reference && row.is_named() && row.files != value {
+                row.files = value;
+                changed = true;
             }
             true
         });
@@ -513,7 +525,11 @@ impl Known {
     pub(crate) fn forget_replaced(files: &SyncedFiles, stores: &[(PathBuf, String)]) -> Result<()> {
         let mut known = Self::read(files.unkept_path())?;
         let paths = stores.iter().map(|(path, _)| path);
-        known.follow(paths, |path| files.kept(path).map(SnapshotEntry::file))?;
+        known.follow(
+            paths,
+            |path| files.kept(path).map(SnapshotEntry::file),
+            false,
+        )?;
         for (path, _) in stores {
             let synced = || files.kept(path).map(SnapshotEntry::file);
             known.forget(path, synced, |_, _| false)?;
@@ -675,11 +691,13 @@ pub(super) fn leave_unsent(
 }
 
 /// Has what the pair knows stand where the project at `root` has it, whose
-/// stores at `paths` are as Studio is.
+/// stores at `paths` are as Studio is. `renamed` is for a start of Live Sync,
+/// as `Known::follow` has it.
 pub(crate) fn follow_unkept<'a>(
     root: &Path,
     key: &str,
     paths: impl Iterator<Item = &'a Path>,
+    renamed: bool,
 ) -> Result<()> {
     let mut known = Known::read(unkept_path(root, key))?;
     let paths = (paths.filter(|path| is_store_path(path)))
@@ -687,7 +705,7 @@ pub(crate) fn follow_unkept<'a>(
         .collect::<Vec<_>>();
     if paths.iter().any(|path| known.known_target(path).is_some()) {
         let read = |path: &Path| fs::read(root.join(path)).ok().map(SnapshotEntry::file);
-        known.follow(&paths, read)?;
+        known.follow(&paths, read, renamed)?;
         known.save()?;
     }
     Ok(())
@@ -717,10 +735,11 @@ fn read_after_live_push(
 ) -> Result<()> {
     let root = Path::new(&context.root);
     let mut known = Known::read(unkept_path(root, key))?;
-    known.follow(changed, |path| match sides.1.entries.get(path) {
+    let read = |path: &Path| match sides.1.entries.get(path) {
         None if !changed.contains(path) => fs::read(root.join(path)).ok().map(SnapshotEntry::file),
         entry => entry.cloned(),
-    })?;
+    };
+    known.follow(changed, read, false)?;
     known.save()?;
     if unproven.is_empty() {
         return Ok(());

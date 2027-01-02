@@ -5,9 +5,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use notify::event::{AccessKind, AccessMode, ModifyKind};
-use notify::{Config, ErrorKind, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{
+    Config, ErrorKind, Event, EventKind, PathOp, RecommendedWatcher, UpdatePathsError, Watcher,
+};
 
 use crate::system::LockRecover;
 use crate::system::files::{canonical_path, path_key};
@@ -17,21 +19,95 @@ type Sender = mpsc::SyncSender<notify::Result<Event>>;
 
 /// Ends a wait for the next event, with one that names no path.
 #[derive(Clone, Debug)]
-pub(crate) struct Waker(Weak<Sender>);
+pub(crate) struct Waker {
+    sender: Weak<Sender>,
+    #[cfg(target_os = "macos")]
+    marks: Weak<MarkFolder>,
+}
 
 impl Waker {
     pub(crate) fn wake(&self) {
-        if let Some(sender) = self.0.upgrade() {
+        if let Some(sender) = self.sender.upgrade() {
             // Where the queue is full, nobody waits.
             let _ = sender.try_send(Ok(Event::new(EventKind::Other)));
         }
     }
 
     /// Puts `mark` behind the events so far, as the tracker of one that names
-    /// no path. Whether the queue took it.
+    /// no path. Whether the queue took it, or a Mac will tell of it.
     pub(crate) fn mark(&self, mark: usize) -> bool {
-        let event = Event::new(EventKind::Other).set_tracker(mark);
-        (self.0.upgrade()).is_some_and(|sender| sender.try_send(Ok(event)).is_ok())
+        #[cfg(target_os = "macos")]
+        if (self.marks.upgrade()).is_some_and(|folder| folder.write(mark)) {
+            return true;
+        }
+        (self.sender.upgrade()).is_some_and(|sender| sender.try_send(Ok(marked(mark))).is_ok())
+    }
+}
+
+fn marked(mark: usize) -> Event {
+    Event::new(EventKind::Other).set_tracker(mark)
+}
+
+/// A Mac tells of a file up to a few tenths of a second after it was saved, in
+/// the order in which files were, and of some at once out of order where the watch
+/// began anew. So a mark is a file in this folder, and another one as soon as the
+/// system told of that.
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+struct MarkFolder(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl MarkFolder {
+    const SECOND: &str = "second";
+
+    fn new() -> Self {
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        let temp = std::env::temp_dir();
+        let temp = canonical_path(&temp).unwrap_or(temp);
+        Self(temp.join(format!("renium-marks-{}-{count}", std::process::id())))
+    }
+
+    fn is_there(&self) -> bool {
+        std::fs::create_dir_all(&self.0).is_ok()
+    }
+
+    fn write(&self, mark: usize) -> bool {
+        self.is_there() && std::fs::write(self.0.join(mark.to_string()), "1").is_ok()
+    }
+
+    /// Whether `event` is of this folder, whose mark goes on to the queue once.
+    fn takes(&self, event: &Event, sender: &Sender) -> bool {
+        let Some(path) = (event.paths.first()).filter(|path| path.starts_with(&self.0)) else {
+            return false;
+        };
+        let mark = path
+            .file_stem()
+            .and_then(|mark| mark.to_str()?.parse().ok());
+        if let Some(mark) = mark.filter(|_| path.exists()) {
+            let is_done = match path.extension() {
+                Some(_) => sender.try_send(Ok(marked(mark))).is_ok(),
+                None => std::fs::write(path.with_extension(Self::SECOND), "1").is_ok(),
+            };
+            if is_done {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        true
+    }
+
+    /// Has the system tell again of the marks that did not come through.
+    fn tell_again(&self) {
+        for mark in (std::fs::read_dir(&self.0).into_iter().flatten()).flatten() {
+            let _ = std::fs::write(mark.path(), "1");
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MarkFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -40,6 +116,8 @@ pub(crate) struct FileWatcher {
     receiver: mpsc::Receiver<notify::Result<Event>>,
     waker: Waker,
     lost: Arc<Lost>,
+    #[cfg(target_os = "macos")]
+    marks: Arc<MarkFolder>,
     roots: BTreeMap<PathBuf, bool>,
     /// The links below each folder of the inputs, and where they lead.
     links: BTreeMap<PathBuf, BTreeMap<PathBuf, PathBuf>>,
@@ -153,11 +231,25 @@ impl FileWatcher {
     pub(crate) fn new(capacity: usize) -> Result<Self> {
         let (sender, receiver) = mpsc::sync_channel(capacity);
         let sender = Arc::new(sender);
-        let waker = Waker(Arc::downgrade(&sender));
+        #[cfg(target_os = "macos")]
+        let marks = Arc::new(MarkFolder::new());
+        let waker = Waker {
+            sender: Arc::downgrade(&sender),
+            #[cfg(target_os = "macos")]
+            marks: Arc::downgrade(&marks),
+        };
         let lost = Arc::new(Lost::default());
         let callback_lost = Arc::clone(&lost);
+        #[cfg(target_os = "macos")]
+        let callback_marks = Arc::clone(&marks);
         let watcher = RecommendedWatcher::new(
-            move |event| pass_on(event, &sender, &callback_lost),
+            move |event: notify::Result<Event>| {
+                #[cfg(target_os = "macos")]
+                if (event.as_ref()).is_ok_and(|event| callback_marks.takes(event, &sender)) {
+                    return;
+                }
+                pass_on(event, &sender, &callback_lost)
+            },
             Config::default().with_follow_symlinks(false),
         )
         .map_err(watch_error)?;
@@ -166,6 +258,8 @@ impl FileWatcher {
             receiver,
             waker,
             lost,
+            #[cfg(target_os = "macos")]
+            marks,
             roots: BTreeMap::new(),
             links: BTreeMap::new(),
         })
@@ -175,22 +269,38 @@ impl FileWatcher {
     /// arrives in between would go unseen.
     pub(crate) fn cover(&mut self, directory: &Path) -> Result<()> {
         if cfg!(target_os = "linux") {
-            self.watch(directory, RecursiveMode::Recursive)?;
+            self.watch(vec![PathOp::watch_recursive(directory)])?;
         }
         Ok(())
     }
 
-    /// Linux is given the folders below `root` one by one, and one that is
-    /// removed meanwhile ends that, so they are walked again without it.
-    fn watch(&mut self, root: &Path, mode: RecursiveMode) -> Result<()> {
-        let mut outcome = self.watcher.watch(root, mode);
-        for _ in 0..100 {
-            if !outcome.as_ref().is_err_and(is_gone) || !root.exists() {
-                break;
+    /// All at once, as a Mac begins its watch of all folders anew each time. Linux
+    /// is given the folders below each one by one, and one that is removed
+    /// meanwhile ends that, so they are walked again without it.
+    fn watch(&mut self, mut changes: Vec<PathOp>) -> Result<()> {
+        let mut tries = 0;
+        while let Err(error) = self.watcher.update_paths(changes) {
+            let UpdatePathsError {
+                source,
+                origin,
+                remaining,
+                ..
+            } = error;
+            changes = remaining;
+            match origin {
+                Some(PathOp::Unwatch(_)) => {}
+                Some(change) if is_gone(&source) && change.as_path().exists() && tries < 100 => {
+                    tries += 1;
+                    changes.insert(0, change);
+                }
+                Some(change) => {
+                    let root = change.as_path().display().to_string();
+                    return Err(watch_error(source).context(format!("Failed to watch {root}")));
+                }
+                None => return Err(watch_error(source)),
             }
-            outcome = self.watcher.watch(root, mode);
         }
-        outcome.map_err(watch_error)
+        Ok(())
     }
 
     /// Watches these inputs and no other, with what the links in them lead to,
@@ -279,25 +389,26 @@ impl FileWatcher {
         for root in covered {
             roots.remove(&root);
         }
-        for (root, recursive) in &self.roots {
-            if roots.get(root) != Some(recursive) {
-                let _ = self.watcher.unwatch(root);
-            }
+        #[cfg(target_os = "macos")]
+        if self.marks.is_there() {
+            roots.insert(self.marks.0.clone(), false);
         }
+        let gone =
+            (self.roots.iter()).filter(|(root, recursive)| roots.get(*root) != Some(*recursive));
+        let mut changes = gone
+            .map(|(root, _)| PathOp::unwatch(root))
+            .collect::<Vec<_>>();
         self.roots
             .retain(|root, recursive| !renewed && roots.get(root) == Some(recursive));
-        for (root, recursive) in &roots {
-            if self.roots.get(root) == Some(recursive) {
-                continue;
-            }
-            let mode = match recursive {
-                true => RecursiveMode::Recursive,
-                false => RecursiveMode::NonRecursive,
-            };
-            self.watch(root, mode)
-                .with_context(|| format!("Failed to watch {}", root.display()))?;
-            self.roots.insert(root.clone(), *recursive);
-        }
+        let new = (roots.iter()).filter(|(root, _)| !self.roots.contains_key(*root));
+        changes.extend(new.map(|(root, recursive)| match recursive {
+            true => PathOp::watch_recursive(root),
+            false => PathOp::watch_non_recursive(root),
+        }));
+        self.watch(changes)?;
+        self.roots = roots;
+        #[cfg(target_os = "macos")]
+        self.marks.tell_again();
         Ok(())
     }
 
@@ -345,7 +456,12 @@ impl FileWatcher {
             self.lost.folders.store(true, Ordering::Release);
             self.lost.events.store(true, Ordering::Release);
         }
-        self.lost.events.swap(false, Ordering::AcqRel)
+        let overflowed = self.lost.events.swap(false, Ordering::AcqRel);
+        #[cfg(target_os = "macos")]
+        if overflowed {
+            self.marks.tell_again();
+        }
+        overflowed
     }
 
     /// Drops what was told so far, for a caller that reads all files next. Of
@@ -456,6 +572,61 @@ mod tests {
         std::fs::write(folder.join("a.luau"), "return 1").unwrap();
         let told = watcher.receiver().recv_timeout(Duration::from_secs(10));
         told.unwrap().unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mark_comes_behind_the_news_of_files_saved_before_it() {
+        let root = canonical_path(&crate::tests::support::temp_dir("watch-marks")).unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        let mut watcher = FileWatcher::new(64).unwrap();
+        let mut inputs = BTreeSet::from([root.join("src")]);
+        watcher.set_inputs(&BTreeSet::new(), &inputs).unwrap();
+        let waker = watcher.waker();
+        let told_until = |watcher: &FileWatcher, mark: usize| {
+            let mut told = BTreeSet::new();
+            loop {
+                let event = watcher.receiver().recv_timeout(Duration::from_secs(10));
+                let event = event.unwrap().unwrap();
+                if event.tracker() == Some(mark) {
+                    return told;
+                }
+                told.extend(event.paths);
+            }
+        };
+        for mark in 1..=100 {
+            let file = root.join(format!("src/{mark}.luau"));
+            std::fs::write(&file, "return 1").unwrap();
+            assert!(waker.mark(mark));
+            assert!(told_until(&watcher, mark).contains(&file), "{mark}");
+        }
+        // The watch begins anew with each other folder, one mark under way.
+        for mark in 101..=130 {
+            let folder = root.join(format!("more/{mark}"));
+            let file = folder.join("Main.luau");
+            std::fs::create_dir_all(&folder).unwrap();
+            assert!(waker.mark(mark));
+            inputs.insert(folder);
+            watcher.set_inputs(&BTreeSet::new(), &inputs).unwrap();
+            std::fs::write(&file, "return 1").unwrap();
+            assert!(waker.mark(mark + 100));
+            let told = told_until(&watcher, mark + 100);
+            assert!(told.contains(&file), "{mark}");
+        }
+        // One that the queue had no room for.
+        for file in 0..200 {
+            std::fs::write(root.join(format!("src/more{file}.luau")), "").unwrap();
+        }
+        assert!(waker.mark(300));
+        std::thread::sleep(Duration::from_secs(1));
+        let told = watcher.receiver().try_iter().count();
+        assert!(told <= 64, "{told}");
+        assert!(watcher.take_overflowed());
+        told_until(&watcher, 300);
+        let folder = watcher.marks.0.clone();
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+        drop(watcher);
+        assert!(!folder.exists());
     }
 
     /// pnpm puts another link where the one to a package's older version was.

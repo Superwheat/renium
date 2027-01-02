@@ -4917,6 +4917,7 @@ impl LiveLoop {
             &self.project.root,
             &self.pair_key,
             written.map(PathBuf::as_path),
+            false,
         )?;
         let note = unkept_note(&self.project.root, &self.pair_key)?;
         let mut status = self.control.status.lock_recover();

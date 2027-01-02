@@ -4,8 +4,14 @@ mouse and gamepad, and where memory and traffic go (matrix/files.md, SESS rows).
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
+import sys
+import time
 
-from run import Context, Scenario
+from areas.films import HELD_CAMERA, WALL, _middle
+from areas.looks import _pixels, _red, _size
+from run import HEADLESS, Context, Scenario, ScenarioSkip
 
 PAD = (
     "local s = Instance.new('ScreenGui') s.Name = 'Pad' s.Parent = game.StarterGui "
@@ -111,6 +117,159 @@ def touch_drag_and_gamepad(ctx: Context):
         _stop(ctx)
 
 
+BUTTONS = (
+    "local c = Instance.new('LocalScript') c.Name = 'Buttons' c.Source = [[local me = game.Players.LocalPlayer "
+    "local function count(kind) return function(i) if i.UserInputType.Name:find('Gamepad') then "
+    "local n = kind .. i.KeyCode.Name me:SetAttribute(n, (me:GetAttribute(n) or 0) + 1) end end end "
+    "local U = game:GetService('UserInputService') U.InputBegan:Connect(count('Down')) U.InputEnded:Connect(count('Up'))]] "
+    "c.Parent = game.StarterPlayer.StarterPlayerScripts return true"
+)
+
+
+def a_gamepad_holds_lets_go_and_comes_back(ctx: Context):
+    """SESS-601: a gamepad's button stays down from one command to the next, beside keys and other controls, goes up
+    when a list fails, is timed by --profile and is not down in the next Play, which has the gamepad again."""
+    ctx.open_studio()
+    ctx.luau(BUTTONS)
+    inp = lambda *args, **how: ctx.rbx("inp", "-p", "1", *args, timeout=90, **how)
+    counts = lambda: ctx.rbx("lc", "return game.Players.LocalPlayer:GetAttributes()", "1", timeout=60).get("results")[0] or {}
+    ctx.rbx("play", "-s", timeout=300)
+    try:
+        held = inp("kd", "ButtonA")
+        ctx.expect(held.get("inputMethod") == "gamepad" and held.get("heldGamepadButtons") == ["ButtonA"], f"a held button: {held.json}")
+        ctx.expect(held.get("gamepadObserved") == {"ButtonA": True}, f"the game has it: {held.json}")
+        more = inp("trigger", "R2", "0.7", "stick", "R", "0.5,0", "key", "E")
+        ctx.expect(more.get("inputMethod") == "gamepad+virtual" and more.get("heldGamepadButtons") == ["ButtonA"], f"beside a key: {more.json}")
+        ctx.expect(more.get("gamepadTriggers") == {"ButtonR2": 0.7} and more.get("gamepadSticks") == {"Thumbstick2": [0.5, 0]}, f"trigger and stick: {more.json}")
+        seen = counts()
+        ctx.expect(seen.get("DownButtonA") == 1 and "UpButtonA" not in seen, f"down all the time: {seen}")
+        failed = inp("kd", "ButtonX", "click", "Shop.Missing", ok=False)
+        ctx.expect_in("Action 2 of 2", failed.error, "which action failed")
+        late = time.monotonic() + 10
+        while not {"UpButtonA", "UpButtonX"} <= set(seen := counts()) and time.monotonic() < late:
+            time.sleep(0.3)
+        ctx.expect({"DownButtonX", "UpButtonA", "UpButtonX"} <= set(seen), f"all are up after a failure: {seen}")
+        timed = inp("key", "ButtonB", "--profile", "0.5")
+        ctx.expect(timed.get("profile") and counts().get("UpButtonB") == 1, f"--profile: {str(timed.json)[:800]}")
+        inp("kd", "ButtonY")
+        _stop(ctx)
+        ctx.rbx("play", "-s", timeout=300)
+        again = inp("key", "ButtonA")
+        ctx.expect(again.get("inputMethod") == "gamepad" and not again.get("heldGamepadButtons"), f"in the next Play: {again.json}")
+        seen = counts()
+        ctx.expect(seen.get("DownButtonA") == 1 and "DownButtonY" not in seen, f"nothing is left of the last one: {seen}")
+    finally:
+        _stop(ctx)
+
+
+def _titled(ctx: Context) -> str:
+    """What only the window of this Studio has in its title, which names the file with its folders."""
+    return f"{ctx.root.resolve().name}\\{ctx.place}"
+
+
+def a_minimized_studio_is_seen_on_linux(ctx: Context):
+    """SESS-602: on Linux a minimized Studio comes back behind the window somebody works in, without the focus, for a
+    picture and for a film, and both show the game."""
+    ctx.open_studio()
+    if HEADLESS:
+        return
+    if sys.platform != "linux" or not shutil.which("xdotool"):
+        raise ScenarioSkip("needs an X11 desktop with xdotool")
+    x = lambda *args: subprocess.run(["xdotool", *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30).stdout.split()
+    work = subprocess.Popen([sys.executable, "-I", "-c", "import tkinter as t; w = t.Tk(className='ownwork'); w.geometry('400x220+40+40'); w.mainloop()"], stdin=subprocess.DEVNULL)
+    studio = []
+    try:
+        own = x("search", "--sync", "--onlyvisible", "--class", "ownwork")[-1]
+        x("windowactivate", "--sync", own)
+        ctx.luau(WALL + HELD_CAMERA)
+        title = _titled(ctx)
+        studio = [window for window in x("search", "--name", "Roblox Studio") if title in " ".join(x("getwindowname", window))]
+        ctx.expect(len(studio) == 1, f"the window of {title}: {studio}")
+        picture, film = ctx.root / "minimized.png", ctx.root / "minimized.mp4"
+
+        def sees(*command: str):
+            x("windowminimize", "--sync", studio[0])
+            ctx.expect(studio[0] not in x("search", "--onlyvisible", "--name", "Roblox Studio"), "it is minimized")
+            told = ctx.rbx(*command, timeout=120)
+            # Others may work on this desktop too, so another window may have it by now.
+            ctx.expect(x("getactivewindow") != studio, f"{command[0]}: Studio {studio} leaves the focus to {own}")
+            return told
+
+        sees("sc", "--studio", "--crop", "0.45,0.45,0.1,0.1", "-o", str(picture))
+        rows = _pixels(picture)
+        pixel = rows[len(rows) // 2][len(rows[0]) // 2]
+        ctx.expect(_red(pixel), f"the picture shows the wall: {pixel}")
+        sees("rs", "--studio", "--max-seconds", "1", "-o", str(film))
+        time.sleep(1.5)
+        done = ctx.rbx("re", "--no-review", timeout=120)
+        ctx.expect((done.get("frames") or 0) > 5 and not done.get("hidden"), f"the film: {str(done.json)[:800]}")
+        pixel = _middle(ctx, film, "--at-ms", "500")
+        ctx.expect(_red(pixel), f"the film shows the wall: {pixel}")
+    finally:
+        for window in studio:
+            x("windowactivate", window)
+        work.kill()
+        work.wait(timeout=30)
+
+
+def _sized(title: str, width: int, height: int):
+    """Gives the window of the place `title` this size, without the focus."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        user, found = ctypes.windll.user32, []
+        user.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND] + [ctypes.c_int] * 4 + [wintypes.UINT]
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def look(window, _):
+            text = ctypes.create_unicode_buffer(300)
+            user.GetWindowTextW(window, text, 300)
+            if user.IsWindowVisible(window) and title in text.value and "Roblox Studio" in text.value:
+                found.append(window)
+            return True
+
+        user.EnumWindows(look, 0)
+        for window in found:
+            user.ShowWindow(window, 4)
+            user.SetWindowPos(window, None, 20, 20, width, height, 0x14)
+        return len(found)
+    x = lambda *args: subprocess.run(["xdotool", *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30).stdout.split()
+    found = [window for window in x("search", "--name", "Roblox Studio") if title in " ".join(x("getwindowname", window))]
+    for window in found:
+        x("windowsize", window, str(width), str(height))
+    return len(found)
+
+
+def a_film_goes_on_as_the_window_grows(ctx: Context):
+    """SESS-603: a film of Studio goes on while its window becomes much larger than it was at the start, and shows the
+    3D view before and after that at one size."""
+    ctx.open_studio()
+    if HEADLESS:
+        return
+    if sys.platform == "darwin" or sys.platform == "linux" and not shutil.which("xdotool"):
+        raise ScenarioSkip("needs Windows, or an X11 desktop with xdotool")
+    ctx.luau(WALL + HELD_CAMERA)
+    title, film = _titled(ctx), ctx.root / "grows.mp4"
+    ctx.expect(_sized(title, 1000, 700) == 1, f"one window of {title}")
+    time.sleep(1)
+    small = ctx.root / "small.png"
+    ctx.rbx("sc", "--studio", "-o", str(small), timeout=60)
+    ctx.rbx("rs", "--studio", "-o", str(film), "--max-seconds", "60", timeout=120)
+    time.sleep(1.5)
+    _sized(title, 1700, 1000)
+    time.sleep(2)
+    large = ctx.root / "large.png"
+    ctx.rbx("sc", "--studio", "-o", str(large), timeout=60)
+    (width, height), (wide, high) = _size(small), _size(large)
+    ctx.expect(wide * high > 1.5 * width * height, f"the view grew: {width}x{height} to {wide}x{high}")
+    ended = ctx.rbx("re", "--no-review", timeout=180)
+    ctx.expect(ended.get("durationMs") > 3000 and ended.get("frames") > 60, f"it went on: {str(ended.json)[:800]}")
+    for at in (300, ended.get("durationMs") - 300):
+        pixel = _middle(ctx, film, "--at-ms", str(at))
+        ctx.expect(_red(pixel), f"at {at} ms: {pixel}")
+
+
 PLAYS_WITH = """local input = game:GetService("UserInputService")
 local KINDS = { "Touch", "Keyboard", "Mouse", "Gamepad" }
 shared.PlaysWith = {}
@@ -202,6 +361,9 @@ SCENARIOS = [
     Scenario("SESS-003", "fixture around a session", "small", fixture_around_a_session),
     Scenario("SESS-004", "lag of a whole test", "small", lag_of_a_whole_test, exclusive=True),
     Scenario("SESS-005", "touch, drag and gamepad", "small", touch_drag_and_gamepad, exclusive=True),
+    Scenario("SESS-601", "a gamepad holds, lets go and comes back", "small", a_gamepad_holds_lets_go_and_comes_back),
+    Scenario("SESS-602", "a minimized Studio on Linux is seen", "small", a_minimized_studio_is_seen_on_linux, platforms=("posix",), exclusive=True),
+    Scenario("SESS-603", "a film as Studio's window grows", "small", a_film_goes_on_as_the_window_grows, exclusive=True),
     Scenario("SESS-006", "where memory and traffic go", "small", where_memory_and_traffic_go),
     Scenario("SESS-007", "queries of the guide", "small", queries_of_the_guide, needs_studio=False),
     Scenario("SESS-008", "a device has only its own input", "small", a_device_has_only_its_own_input, exclusive=True),

@@ -740,7 +740,11 @@ fn take_push(
     let mut gone = HashSet::new();
     for (service, row) in deleted {
         let held = held_in(studio, service, &row.settings_id);
-        if let Some(id) = held.or_else(|| instance_at(studio, &row.path_segments).cloned()) {
+        let is_it = |id: &&String| {
+            studio.name_path(id) == row.path_segments && studio.number_path(id) == row.path_ordinals
+        };
+        let there = || studio.nodes.keys().find(is_it).cloned();
+        if let Some(id) = held.or_else(there) {
             for id in studio.subtree(&id) {
                 studio.nodes.remove(&id);
                 gone.insert(id);
@@ -842,6 +846,9 @@ fn take_push(
             let known = instance_of(studio, service, &there).or_else(|| {
                 instance_of(&before, service, &there).filter(|id| !studio.nodes.contains_key(id))
             });
+            // One that the push makes anew under the id of another that it
+            // leaves in Studio is not that one, which the plugin tells apart.
+            let known = known.filter(|known| known == id || !input.plan.recreates(service, known));
             let is_other = |known: &&String| ![id, &twin(id, service)].contains(known);
             if let Some(known) = known.as_ref().filter(is_other) {
                 found_by_place.insert(id.clone(), known.clone());
@@ -1312,9 +1319,11 @@ impl<'a> Day<'a> {
                 };
                 let outdated = (self.outdated.iter())
                     .any(|(holder, held)| *holder == row.settings_id && held == value);
-                // An earlier session gave the same instance another number.
+                // An earlier session gave the same instance another number,
+                // and a push that followed a move its id in the files.
                 let [held, stands] = [&*value, there].map(|side| {
-                    let id = side.get("debugId").and_then(Value::as_str);
+                    let id = side.get("debugId").or_else(|| side.get("settingsId"));
+                    let id = id.and_then(Value::as_str);
                     id.and_then(|id| id.split('#').next())
                 });
                 if outdated && held == stands {
@@ -1661,6 +1670,40 @@ impl<'a> Day<'a> {
         Ok(marks)
     }
 
+    /// What the rows hold that a script of the files stands below.
+    fn marks_above_scripts(&self) -> Result<BTreeSet<String>> {
+        let mut marks = Marks::new();
+        let scripts = self.scripts()?;
+        for (service, [store, folder]) in self.scopes.iter() {
+            if !self.root.join(store).is_file() {
+                continue;
+            }
+            let document = SettingsBytecode::read_file(&self.root.join(store))?;
+            let mut above = HashSet::new();
+            for file in scripts.iter().filter(|file| file.starts_with(folder)) {
+                let names = names_of(file.strip_prefix(folder)?);
+                above.extend((1..names.len()).map(|end| {
+                    let names = names[..end].iter().map(String::as_str);
+                    std::iter::once(&**service)
+                        .chain(names)
+                        .collect::<Vec<_>>()
+                        .join("/")
+                }));
+            }
+            for row in 0..document.instances.len() {
+                let place =
+                    std::iter::successors(Some(row), |row| document.instances[*row].parent_index);
+                let mut place =
+                    (place.map(|row| &*document.instances[row].name)).collect::<Vec<_>>();
+                place.reverse();
+                if above.contains(&place.join("/")) {
+                    count_row(&mut marks, &document.instances[row]);
+                }
+            }
+        }
+        Ok(marks.into_keys().collect())
+    }
+
     /// Where a command wrote a store again that Git took away, the files lost
     /// what that alone held and Studio has not: such as what moved into it is
     /// still where it stood there.
@@ -1892,7 +1935,7 @@ impl<'a> Day<'a> {
             let mut marks = Marks::new();
             count_lines(&mut marks, &text);
             self.note_copied(marks);
-            self.back_in_use(&place);
+            self.back_in_use(&place)?;
         }
         Ok(format!("files: cp {} {}", from.display(), to.display()))
     }
@@ -2061,15 +2104,31 @@ impl<'a> Day<'a> {
             .collect())
     }
 
-    /// A file put into a folder that was left behind brings that back.
-    fn back_in_use(&mut self, file: &Path) {
-        for name in names_of(file) {
+    /// A file put into a folder that was left behind brings that back. Below
+    /// a script whose own file went elsewhere it can go there with the script.
+    fn back_in_use(&mut self, file: &Path) -> Result<()> {
+        let mut moving = HashSet::new();
+        for [store, _] in self.scopes.values() {
+            if self.root.join(store).is_file() {
+                let document = SettingsBytecode::read_file(&self.root.join(store))?;
+                let rows = self.fileless(&document, store)?.into_iter();
+                moving.extend(rows.map(|row| names_down_to(&document, row)));
+            }
+        }
+        let place = names_of(file.strip_prefix("src")?);
+        for (at, name) in place.iter().enumerate() {
+            let name = name.clone();
+            if moving.contains(&place[..=at]) {
+                self.revived.insert(name);
+                continue;
+            }
             self.leaving.remove(&name);
             if self.dropped[0].remove(&name) || self.dropped[1].contains(&name) {
                 self.synced.remove(&name);
             }
             self.revived.insert(name);
         }
+        Ok(())
     }
 
     /// A folder that moved goes with the last script it has: nothing says
@@ -2167,7 +2226,7 @@ impl<'a> Day<'a> {
                 fs::create_dir_all(self.root.join(&within))?;
                 let source = with_line_ends(&long_source(&mut self.counter), fresh);
                 fs::write(self.root.join(&script), source)?;
-                self.back_in_use(&script);
+                self.back_in_use(&script)?;
                 format!("files: add {}", script.display())
             }
             5..=8 => {
@@ -2224,7 +2283,7 @@ impl<'a> Day<'a> {
                 if old != new {
                     self.leaving.extend(old);
                 }
-                self.back_in_use(&to);
+                self.back_in_use(&to)?;
                 self.moved.push([from.clone(), to.clone()]);
                 let mut left = from.parent().unwrap().to_path_buf();
                 while self.rng.below(2) == 0
@@ -3131,6 +3190,7 @@ impl<'a> Day<'a> {
                 marks
             };
             let stood_in_studio = &before[1];
+            let above = self.marks_above_scripts()?;
             for (stands_in_files, after, before) in [
                 (true, stay(&after[0]), stay(&before[0])),
                 (false, after[1].clone(), before[1].clone()),
@@ -3138,12 +3198,20 @@ impl<'a> Day<'a> {
                 let marks = before.iter().chain(&after);
                 let changed = marks.filter(|(mark, _)| before.get(*mark) != after.get(*mark));
                 let changed = changed.filter(|(mark, times)| {
-                    // A script that its store lacks gets its row, as both had it.
+                    // A script that its store lacks gets its row, as both had it,
+                    // and so does what it stands in.
                     let studio = self.studio.borrow();
                     let mut held = studio
                         .nodes
                         .values()
                         .filter(|node| (node.attributes.values()).any(|value| value == *mark));
+                    if stands_in_files
+                        && !before.contains_key(*mark)
+                        && self.synced.contains(*mark)
+                        && above.contains(*mark)
+                    {
+                        return false;
+                    }
                     before.contains_key(*mark)
                         || !stands_in_files
                         || stood_in_studio.get(*mark) != Some(*times)
@@ -10624,15 +10692,15 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
     run_seeds_and(
         6,
         &[
-            1650000228, 1640000333, 1640000417, 1610000020, 1610000117, 9, 11, 202, 455, 588, 813,
-            1017, 5000084, 5000089, 5000485, 6000107, 6000285, 6000464, 6000589, 6000594, 6000769,
-            6000891, 6000900, 6000934, 6001033, 6001276, 6001414, 6001976, 1054000134, 997100011,
-            998000001, 999000325, 999000677, 999000819, 1000001130, 1002000999, 1002001047,
-            1003001062, 1003001801, 1003002068, 1003002188, 1003002538, 1003002719, 1003002802,
-            1006000935, 1006003489, 1006005375, 1006006869, 6000094, 6000321, 6000384, 6000408,
-            6000581, 6000912, 7100113, 7200064, 7200509, 7200587, 7300117, 7300303, 7500062,
-            7900198, 8000053, 8000261, 8000347, 8100589, 8200529, 1006014453, 8311181, 8311968,
-            8312343, 1800040172, 1800090328, 2300000001, 2500000037,
+            2600002500, 2600002307, 1650000228, 1640000333, 1640000417, 1610000020, 1610000117, 9,
+            11, 202, 455, 588, 813, 1017, 5000084, 5000089, 5000485, 6000107, 6000285, 6000464,
+            6000589, 6000594, 6000769, 6000891, 6000900, 6000934, 6001033, 6001276, 6001414,
+            6001976, 1054000134, 997100011, 998000001, 999000325, 999000677, 999000819, 1000001130,
+            1002000999, 1002001047, 1003001062, 1003001801, 1003002068, 1003002188, 1003002538,
+            1003002719, 1003002802, 1006000935, 1006003489, 1006005375, 1006006869, 6000094,
+            6000321, 6000384, 6000408, 6000581, 6000912, 7100113, 7200064, 7200509, 7200587,
+            7300117, 7300303, 7500062, 7900198, 8000053, 8000261, 8000347, 8100589, 8200529,
+            1006014453, 8311181, 8311968, 8312343, 1800040172, 1800090328, 2300000001, 2500000037,
         ],
         |seed, log| run_day(seed, [true, false, false, false], log).map_err(|error| told(&error)),
     );
@@ -10653,12 +10721,12 @@ fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
 /// place, so nothing but where they stand tells them apart.
 #[test]
 fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
-    const FAILED: [u64; 33] = [
-        1910000418, 1900000536, 1680000480, 1670000253, 1660000451, 1660000052, 1660000181,
-        1660000207, 1660000426, 1650000294, 1630000179, 1620000059, 1620000062, 1610000203,
-        8600000457, 8600002152, 1540000567, 1540000163, 1550000351, 1560000067, 1560000534,
-        1560000671, 1550001706, 1800070056, 1800090007, 1800130321, 1800150323, 1800150431,
-        1800140155, 1800160291, 1800170430, 1800170398, 2500000386,
+    const FAILED: [u64; 35] = [
+        2600002368, 2600000528, 1910000418, 1900000536, 1680000480, 1670000253, 1660000451,
+        1660000052, 1660000181, 1660000207, 1660000426, 1650000294, 1630000179, 1620000059,
+        1620000062, 1610000203, 8600000457, 8600002152, 1540000567, 1540000163, 1550000351,
+        1560000067, 1560000534, 1560000671, 1550001706, 1800070056, 1800090007, 1800130321,
+        1800150323, 1800150431, 1800140155, 1800160291, 1800170430, 1800170398, 2500000386,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, true, false], log).map_err(|error| told(&error))
@@ -10668,16 +10736,61 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 35] = [
-        1910000050, 1910000131, 1690000017, 1680000304, 1680000104, 1670000153, 1640000007,
-        1630000314, 1610000621, 1610000213, 1542000210, 1570000274, 1580000279, 1610000307,
-        1610000338, 1610000437, 1610000521, 8700000556, 8700001562, 8700002282, 8700003568,
-        8700003634, 8700004094, 8700004153, 8900000087, 8900000282, 8900000303, 8900000786,
-        8900000914, 1800050096, 1800030355, 1800080137, 1800060212, 1800100201, 1800130016,
+    const FAILED: [u64; 37] = [
+        2600000757, 2600001010, 1910000050, 1910000131, 1690000017, 1680000304, 1680000104,
+        1670000153, 1640000007, 1630000314, 1610000621, 1610000213, 1542000210, 1570000274,
+        1580000279, 1610000307, 1610000338, 1610000437, 1610000521, 8700000556, 8700001562,
+        8700002282, 8700003568, 8700003634, 8700004094, 8700004153, 8900000087, 8900000282,
+        8900000303, 8900000786, 8900000914, 1800050096, 1800030355, 1800080137, 1800060212,
+        1800100201, 1800130016,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))
     });
+}
+
+/// Studio opens without a value that refers into a service whose store is away,
+/// and gives the target another name before the files have that again.
+#[test]
+fn a_reference_studio_lacked_outlasts_a_new_name_of_its_target() -> Result<()> {
+    for next in ["pl", "ps", "lon"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(&fixture, &[("four", "Four", "Folder", "root2")])?;
+        let mut six = day.studio.borrow().nodes["four"].clone();
+        day.save()?;
+        (six.name, six.class) = ("Six".into(), "ObjectValue".into());
+        (six.parent, six.value) = (Some("root".into()), Some("four".into()));
+        day.studio.borrow_mut().nodes.insert("six".into(), six);
+        day.run("pl")?;
+        day.reopen()?;
+        let mut studio = day.studio.borrow_mut();
+        studio.nodes.get_mut("four").unwrap().name = "Five".into();
+        drop(studio);
+        fs::remove_file(day.root.join("instances/ServerStorage.renium"))?;
+        let answer = day.run_next("ps")?;
+        assert!(
+            answer.contains("Six.Value (Studio does not have it)"),
+            "{answer}"
+        );
+        day.start_deciding(ConflictSide::Studio)?;
+        let answer = day.run_next(next)?;
+        let store =
+            SettingsBytecode::read_file(&day.root.join("instances/ReplicatedStorage.renium"))?;
+        let mut rows = store.instances.iter();
+        let six = rows.find(|row| row.name == "Six").context("no value")?;
+        let there = day.studio.borrow().nodes["six"].value.clone();
+        assert!(next != "ps" || there.as_deref() == Some("four"), "{answer}");
+        let names = six
+            .properties
+            .get("Value")
+            .map(|value| &value["pathSegments"]);
+        assert_eq!(
+            names,
+            Some(&json!(["ServerStorage", "Five"])),
+            "{next}: {answer}"
+        );
+    }
+    Ok(())
 }
 
 #[test]

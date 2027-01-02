@@ -3165,24 +3165,31 @@ fn bring_up_to_date(
         let found = found.map(|(path, stamp)| Ok((path.strip_prefix(root)?.to_path_buf(), stamp)));
         found.collect::<Result<BTreeMap<_, _>>>()
     };
-    let mut wanted = BTreeMap::new();
-    for path in paths {
-        let Some(found) = config::plain_stamps_below(&project_root.join(path)) else {
-            return Ok(false);
-        };
-        if !found.is_empty() {
-            wanted.extend(
-                path.ancestors()
-                    .skip(1)
-                    .map(|path| (path.to_path_buf(), None)),
-            );
+    let wanted = || {
+        let mut wanted = BTreeMap::new();
+        for path in paths {
+            let Some(found) = config::plain_stamps_below(&project_root.join(path)) else {
+                return Ok(None);
+            };
+            if !found.is_empty() {
+                wanted.extend(
+                    path.ancestors()
+                        .skip(1)
+                        .map(|path| (path.to_path_buf(), None)),
+                );
+            }
+            wanted.extend(relative(project_root, found)?);
         }
-        wanted.extend(relative(project_root, found)?);
-    }
-    let Some(held) = config::plain_stamps_below(staged_root) else {
+        Ok::<_, anyhow::Error>(Some(wanted))
+    };
+    let held = || {
+        let held = config::plain_stamps_below(staged_root);
+        held.map(|held| relative(staged_root, held)).transpose()
+    };
+    let (wanted, held) = rayon::join(wanted, held);
+    let (Some(wanted), Some(held)) = (wanted?, held?) else {
         return Ok(false);
     };
-    let held = relative(staged_root, held)?;
     clear_notes(staged_root)?;
     let is_own = |path: &Path| path.as_os_str().is_empty() || Some(path) == tree_file;
     for (path, stamp) in held.iter().rev().filter(|(path, _)| !is_own(path)) {
