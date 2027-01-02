@@ -44,7 +44,7 @@ use crate::project::structural::{
     rewrite_moved_references, store_paths,
 };
 use crate::settings::bytecode::blocks::same_structure_frame;
-use crate::settings::bytecode::captured::{UNIQUE_ID, keep_unique_ids};
+use crate::settings::bytecode::captured::{UNIQUE_ID, keep_unread};
 use crate::settings::bytecode::property_edit::root_values;
 use crate::settings::bytecode::{SettingsBytecode, encode_settings_bytecode, holds_any_string_set};
 use crate::settings::equivalence::{SettingsAlignment, align_settings_bytes_to_reference};
@@ -72,7 +72,6 @@ use crate::system::listing::{Kind, Listing, list_again, standing_at};
 use crate::system::path_map::{PathMap, in_order};
 
 pub(crate) const BRIDGE_PROTOCOL_VERSION: &str = "compact-v5";
-pub(crate) const LARGE_SERVICE_DETERMINISTIC_FETCH_MIN_INSTANCES: usize = 20_000;
 const BRIDGE_CODEC_VERSION_SCHEMA9: &str = "compact-v5-schema-9";
 const BRIDGE_CODEC_VERSION_SCHEMA8: &str = "compact-v5-schema-8";
 const BRIDGE_CODEC_VERSION: &str = BRIDGE_CODEC_VERSION_SCHEMA9;
@@ -679,17 +678,7 @@ impl ExportProjectStage {
                 staged_project(folders, loaded, services, &publish_paths)
             })
             .transpose()?;
-        // One without the project's files has none to compose.
-        let composes = match &loaded {
-            Some(loaded) if stage_use != StageUse::Capture => {
-                !config::project_requires_temporary_stage(loaded)?
-            }
-            _ => true,
-        };
-        let projection = (staged_loaded.as_ref().filter(|_| composes))
-            .map(config::stage_project)
-            .transpose()?
-            .map(config::ProjectionStage::dated);
+        let projection = composed(stage_use, loaded.as_ref().zip(staged_loaded.as_ref()))?;
         let (import_project_root, import_src_dir) = match projection.as_ref() {
             Some(projection) if projection.is_temporary() => {
                 (projection.root().to_path_buf(), PathBuf::from("."))
@@ -4663,6 +4652,99 @@ fn what_a_capture_cannot_read_stays_as_the_last_sync_left_it() -> Result<()> {
     Ok(())
 }
 
+/// The keys of a curve and the emotes of a description stay in the files where
+/// the plugin alone captures, whatever the format of the store; what the native
+/// part read stands as it is.
+#[test]
+fn a_capture_of_the_plugin_alone_has_the_values_that_only_functions_read() -> Result<()> {
+    use crate::settings::bytecode::SettingsBytecodeInstance;
+
+    let keys = |text: &str| json!({"_type": "BinaryString", "base64": text});
+    let held = [
+        ("Walk", "FloatCurve", "ValuesAndTimes", keys("AAAB")),
+        ("Walk", "FloatCurve", "ValuesAndTimes", keys("AAAC")),
+        (
+            "Rig",
+            "HumanoidDescription",
+            "EmotesDataInternal",
+            json!("Wave^5^\\"),
+        ),
+        ("Was", "RotationCurve", "ValuesAndTimes", keys("AAAD")),
+    ];
+    let service = "ReplicatedStorage";
+    let mut document = SettingsBytecode {
+        version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
+        instances: vec![SettingsBytecodeInstance::new(
+            "root".into(),
+            service.into(),
+            service.into(),
+            None,
+        )],
+    };
+    for (index, (name, class, property, value)) in held.iter().enumerate() {
+        let id = format!("one{index}");
+        let mut one = SettingsBytecodeInstance::new(id, (*name).into(), (*class).into(), Some(0));
+        one.properties.insert((*property).into(), value.clone());
+        document.instances.push(one);
+    }
+    let root = crate::tests::support::temp_dir("unread-values");
+    let _cleanup = OnDrop::new(|| {
+        let _ = fs::remove_dir_all(&root);
+    });
+    fs::create_dir_all(&root)?;
+    let store = root.join("held.renium");
+    let now = [
+        ("Rig", "HumanoidDescription", "EmotesDataInternal"),
+        ("Walk", "FloatCurve", "ValuesAndTimes"),
+        ("New", "FloatCurve", "ValuesAndTimes"),
+        ("Was", "FloatCurve", "ValuesAndTimes"),
+        ("Walk", "FloatCurve", "ValuesAndTimes"),
+    ];
+    let captured = |native: bool| -> Result<Vec<Option<Value>>> {
+        let instance =
+            |index: usize, name: &str, class: &str| crate::snapshot::types::SnapshotInstance {
+                name: name.into(),
+                class_name: class.into(),
+                instance_index: Some(index + 1),
+                parent_index: (index > 0).then_some(1),
+                debug_id: Some(format!("0_{}", index + 90)),
+                ..Default::default()
+            };
+        let mut instances = vec![instance(0, service, service)];
+        let rows = now.iter().enumerate();
+        instances.extend(rows.map(|(index, (name, class, _))| instance(index + 1, name, class)));
+        let parts = ExportedSnapshotParts {
+            class_defaults: json!({}),
+            unread_root_fields: Vec::new(),
+            open_root_fields: Vec::new(),
+            native_properties_by_instance: native.then(|| vec![Vec::new(); instances.len()]),
+            instances,
+        };
+        let held = parts.unread_from(service, || Ok(None), &store)?;
+        let state = exported_parts_to_service_state(service, parts, held)?;
+        let rows = state.instances[1..].iter().zip(now);
+        Ok(rows
+            .map(|(row, (.., name))| row.properties.get(name).cloned())
+            .collect())
+    };
+    let kept = [
+        Some(held[2].3.clone()),
+        Some(held[0].3.clone()),
+        None,
+        None,
+        Some(held[1].3.clone()),
+    ];
+    for bytes in [
+        encode_settings_bytecode(&document)?,
+        crate::settings::bytecode::encode_settings_bytecode_v11(&document)?,
+    ] {
+        fs::write(&store, bytes)?;
+        assert_eq!(captured(false)?, kept);
+        assert_eq!(captured(true)?, [const { None }; 5]);
+    }
+    Ok(())
+}
+
 /// The publication baseline of a stage's publish paths.
 pub(crate) type PublishBaseline<'a> = &'a dyn Fn(&[PathBuf]) -> Result<PathMap<PublishEntryState>>;
 
@@ -5307,7 +5389,6 @@ pub(crate) fn pull_from_studio(mut args: PullArgs) -> Result<()> {
         "services": args.services,
         "bridgeWaitSeconds": args.bridge.wait_seconds,
         "bridgePorts": args.bridge.ports,
-        "exportAllProperties": args.export_all_properties,
         "replaceLocal": args.replace_local,
         OPENS_STUDIO: true,
     });
@@ -5425,7 +5506,6 @@ pub(crate) fn capture_exported_services<T: Send>(
 ) -> Result<Vec<T>> {
     let prelude = export_snapshots_prelude(args)?;
     validate_bridge_info(bridge_info)?;
-    prepare_export_bridge(args, bridge, bridge_info, prelude.total_started)?;
     let outputs = Mutex::new(Vec::with_capacity(prelude.services.len()));
     // Consume each exported service immediately. Waiting for the last export
     // before projecting the first would serialize two otherwise parallel stages.
@@ -5472,44 +5552,6 @@ fn log_export_bridge_connection(
         bridge_info.codec_version
     );
     cli_to_listen_ms
-}
-
-struct ExportBridgeSetup {
-    property_schema_ready_ms: f64,
-    bridge_info_to_property_schema_ready_ms: f64,
-}
-
-fn prepare_export_bridge(
-    args: &PullArgs,
-    bridge: &BridgeServer,
-    bridge_info: &BridgeInfoPayload,
-    total_started: Instant,
-) -> Result<ExportBridgeSetup> {
-    let export_all_properties = args.export_all_properties;
-    if export_all_properties {
-        println!("[renium] full property export requested; default-value elision disabled");
-    }
-    if bridge_info.export_all_properties != export_all_properties {
-        bridge
-            .call(
-                "setExportOptions",
-                json!({ "exportAllProperties": export_all_properties }),
-            )
-            .context("Failed to apply plugin export options")?;
-        bridge.cache_export_options_for_target(BridgeTarget::Edit, export_all_properties);
-    }
-    let bridge_info_done_ms = elapsed_ms(total_started);
-    let property_schema_ready_ms = elapsed_ms(total_started);
-    let bridge_info_to_property_schema_ready_ms =
-        (property_schema_ready_ms - bridge_info_done_ms).max(0.0);
-    log_timing_ms(
-        "bridge info to property schema ready",
-        bridge_info_to_property_schema_ready_ms,
-    );
-    Ok(ExportBridgeSetup {
-        property_schema_ready_ms,
-        bridge_info_to_property_schema_ready_ms,
-    })
 }
 
 struct ServiceExportRun<'a> {
@@ -5759,10 +5801,7 @@ fn export_snapshots_core(
         all_channels_connected_to_bridge_info_ms,
         bridge_info,
     );
-    let ExportBridgeSetup {
-        property_schema_ready_ms,
-        bridge_info_to_property_schema_ready_ms,
-    } = prepare_export_bridge(args, bridge, bridge_info, total_started)?;
+    let bridge_info_ms = elapsed_ms(total_started);
     let ExportExecutionSetup {
         mut project_stage,
         sourcemap_writer,
@@ -5800,17 +5839,17 @@ fn export_snapshots_core(
     )?;
     let first_service_export_ms = service_export_spans
         .first()
-        .map_or(property_schema_ready_ms, |span| span.export_start_ms);
+        .map_or(bridge_info_ms, |span| span.export_start_ms);
     let last_service_export_ms = service_export_spans
         .last()
-        .map_or(property_schema_ready_ms, |span| span.export_end_ms);
-    let property_schema_ready_to_first_service_export_ms =
-        (first_service_export_ms - property_schema_ready_ms).max(0.0);
+        .map_or(bridge_info_ms, |span| span.export_end_ms);
+    let bridge_info_to_first_service_export_ms =
+        (first_service_export_ms - bridge_info_ms).max(0.0);
     let first_service_export_to_last_service_export_ms =
         (last_service_export_ms - first_service_export_ms).max(0.0);
     log_timing_ms(
-        "property schema ready to first service export",
-        property_schema_ready_to_first_service_export_ms,
+        "bridge info to first service export",
+        bridge_info_to_first_service_export_ms,
     );
     log_timing_ms(
         "first service export to last service export",
@@ -5861,8 +5900,8 @@ fn export_snapshots_core(
 
     let total_run_ms = elapsed_ms(total_started);
     let handshake_ms = all_channels_connected_to_bridge_info_ms;
-    let core_export_ms = property_schema_ready_to_first_service_export_ms
-        + first_service_export_to_last_service_export_ms;
+    let core_export_ms =
+        bridge_info_to_first_service_export_ms + first_service_export_to_last_service_export_ms;
     let import_critical_tail_ms = last_service_export_to_dispatcher_drain_start_ms
         + dispatcher_drain_ms
         + sourcemap_finalize_ms
@@ -5870,7 +5909,6 @@ fn export_snapshots_core(
     let unmeasured_or_scheduler_gap_ms = (total_run_ms
         - cli_start_to_bridge_listen_ms
         - handshake_ms
-        - bridge_info_to_property_schema_ready_ms
         - core_export_ms
         - import_critical_tail_ms)
         .max(0.0);
@@ -5886,7 +5924,7 @@ fn export_snapshots_core(
         }
     }
     println!(
-        "[renium] run timing spans: cli_start_to_bridge_listen_ms={cli_start_to_bridge_listen_ms:.1}, all_channels_connected_to_bridge_info_ms={all_channels_connected_to_bridge_info_ms:.1}, bridge_info_to_property_schema_ready_ms={bridge_info_to_property_schema_ready_ms:.1}, property_schema_ready_to_first_service_export_ms={property_schema_ready_to_first_service_export_ms:.1}, first_service_export_to_last_service_export_ms={first_service_export_to_last_service_export_ms:.1}, cumulative_service_latency_ms={cumulative_service_latency_ms:.1}, last_service_export_to_dispatcher_drain_start_ms={last_service_export_to_dispatcher_drain_start_ms:.1}, dispatcher_drain_ms={dispatcher_drain_ms:.1}, sourcemap_finalize_ms={sourcemap_finalize_ms:.1}, publish_ms={publish_ms:.1}, total_run_ms={total_run_ms:.1}"
+        "[renium] run timing spans: cli_start_to_bridge_listen_ms={cli_start_to_bridge_listen_ms:.1}, all_channels_connected_to_bridge_info_ms={all_channels_connected_to_bridge_info_ms:.1}, bridge_info_to_first_service_export_ms={bridge_info_to_first_service_export_ms:.1}, first_service_export_to_last_service_export_ms={first_service_export_to_last_service_export_ms:.1}, cumulative_service_latency_ms={cumulative_service_latency_ms:.1}, last_service_export_to_dispatcher_drain_start_ms={last_service_export_to_dispatcher_drain_start_ms:.1}, dispatcher_drain_ms={dispatcher_drain_ms:.1}, sourcemap_finalize_ms={sourcemap_finalize_ms:.1}, publish_ms={publish_ms:.1}, total_run_ms={total_run_ms:.1}"
     );
     println!(
         "[renium] run timing summary: total_ms={total_run_ms:.1}, core_export_ms={core_export_ms:.1}, bridge_startup_ms={cli_start_to_bridge_listen_ms:.1}, handshake_ms={handshake_ms:.1}, cumulative_service_latency_ms={cumulative_service_latency_ms:.1}, import_critical_tail_ms={import_critical_tail_ms:.1}, unmeasured_or_scheduler_gap_ms={unmeasured_or_scheduler_gap_ms:.1}"
@@ -6060,7 +6098,7 @@ pub(crate) fn exported_parts_to_service_state(
         state.native_properties_by_instance = Some(native_properties);
     }
     if let Some(store) = store {
-        keep_unique_ids(&mut state, &store)?;
+        keep_unread(&mut state, &store)?;
     }
     #[cfg(feature = "count-live-memory")]
     super::memory::measure(service, &state);
@@ -6437,32 +6475,6 @@ fn decompress_bridge_text(
     String::from_utf8(decoded).context("Compressed bridge payload is not valid UTF-8")
 }
 
-pub(crate) fn fetch_json_payload<F>(
-    chunk_size: usize,
-    mut fetcher: F,
-) -> Result<(Value, ChunkFetchMetrics)>
-where
-    F: FnMut(usize, usize) -> Result<BridgeChunk>,
-{
-    fetch_typed_payload_with_size(chunk_size, &mut fetcher)
-}
-
-pub(crate) fn fetch_typed_payload_with_size<T, F>(
-    chunk_size: usize,
-    fetcher: F,
-) -> Result<(T, ChunkFetchMetrics)>
-where
-    T: DeserializeOwned,
-    F: FnMut(usize, usize) -> Result<BridgeChunk>,
-{
-    let (text, mut metrics) = fetch_text_chunks(chunk_size, fetcher)?;
-    metrics.bytes = text.len();
-    let parse_started = Instant::now();
-    let value = serde_json::from_slice(text.as_bytes()).context("Invalid chunked JSON payload")?;
-    metrics.json_parse_ms = elapsed_ms(parse_started);
-    Ok((value, metrics))
-}
-
 pub(crate) fn fetch_typed_payload_with_size_cached<T, F>(
     chunk_size: usize,
     cache_slot: &str,
@@ -6651,6 +6663,26 @@ fn collect_configured_export_paths(
         }
     }
     Ok(())
+}
+
+/// What a stage for `stage_use` composes of its project, which is
+/// `loaded` and, in the stage, `staged`: nothing where that takes files of the
+/// project, which only a capture goes without.
+fn composed(
+    stage_use: StageUse,
+    project: Option<(&config::LoadedProject, &config::LoadedProject)>,
+) -> Result<Option<config::ProjectionStage>> {
+    let Some((loaded, staged)) = project else {
+        return Ok(None);
+    };
+    let projection = if stage_use == StageUse::Capture {
+        config::stage_captured(staged)?
+    } else if config::project_requires_temporary_stage(loaded)? {
+        return Ok(None);
+    } else {
+        config::stage_project(staged)?
+    };
+    Ok(Some(projection.dated()))
 }
 
 /// Writes the project file of a stage of `services`, whose configuration is
@@ -6876,6 +6908,78 @@ mod publication_tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:?}");
+        Ok(())
+    }
+
+    /// Filters hold for a pull also in a project that maps nothing, whose
+    /// stores take Studio's otherwise as they are.
+    #[test]
+    fn a_pull_leaves_what_filters_name_where_nothing_is_mapped() -> Result<()> {
+        use crate::tests::support::{settings_document, settings_instance};
+        let root = crate::tests::support::temp_dir("plain-filters");
+        let store = root.join("instances/Workspace.renium");
+        fs::create_dir_all(store.parent().unwrap())?;
+        fs::create_dir_all(root.join("src/Workspace"))?;
+        let services = ["Workspace".to_string()];
+        let crate_with = |clear: f64, held: &str, shown: &str| {
+            let mut row = settings_instance("crate", "Crate", "Part", Some(0));
+            row.properties.insert("Transparency".into(), json!(clear));
+            row.properties.insert("Reflectance".into(), json!(clear));
+            row.attributes.insert("Held".into(), json!(held));
+            row.attributes.insert("Shown".into(), json!(shown));
+            row
+        };
+        let workspace = || settings_instance("root", "Workspace", "Workspace", None);
+        let pulled = |filters: &str| -> Result<_> {
+            let project = format!(r#"{{"schemaVersion": 1, "filters": {filters}}}"#);
+            fs::write(root.join("renium.project.jsonc"), project)?;
+            settings_document(vec![workspace(), crate_with(0.25, "files", "files")])
+                .write_file(&store)?;
+            let mut stage = ExportProjectStage::create(&root, Path::new("src"), &services)?;
+            stage.last_sync = Some(SyncedFiles::default());
+            let folder = (stage.import_project_root)
+                .join(&stage.import_src_dir)
+                .join("Workspace");
+            settings_document(vec![
+                workspace(),
+                crate_with(0.5, "studio", "studio"),
+                settings_instance("lamp", "Lamp", "PointLight", Some(1)),
+                settings_instance("inbox", "Inbox", "Folder", Some(0)),
+                settings_instance("made", "Made", "ModuleScript", Some(3)),
+            ])
+            .write_file(&crate::system::files::service_settings_path(&folder))?;
+            fs::create_dir_all(folder.join("Inbox"))?;
+            fs::write(folder.join("Inbox/Made.luau"), "return 1\n")?;
+            stage.finish_projection(false)?;
+            let held = stage.project_root.join("instances/Workspace.renium");
+            let held = SettingsBytecode::read_file(&held)?.instances;
+            let names = held.iter().map(|row| row.name.clone()).collect::<Vec<_>>();
+            let taken = &held.iter().find(|row| row.name == "Crate").unwrap();
+            let script = stage.project_root.join("src/Workspace/Inbox/Made.luau");
+            Ok((
+                names.join(" "),
+                ["Transparency", "Reflectance"].map(|name| taken.properties[name].as_f64()),
+                ["Held", "Shown"].map(|name| taken.attributes[name].clone()),
+                script.exists(),
+            ))
+        };
+        let all = "Workspace Crate Lamp Inbox Made";
+        for filters in [
+            "[]",
+            r#"[{"class": "Part", "direction": "files-to-studio"}]"#,
+        ] {
+            let (names, numbers, texts, script) = pulled(filters)?;
+            assert_eq!(names, all, "{filters}");
+            assert_eq!((numbers, script), ([Some(0.5); 2], true), "{filters}");
+            assert_eq!(texts, ["studio", "studio"], "{filters}");
+        }
+        let (names, numbers, texts, script) = pulled(
+            r#"[{"isA": "Light"}, {"name": "Inbox", "direction": "studio-to-files"}, {"name": "Made"},
+                {"property": "Transparency"}, {"attribute": "Held"}]"#,
+        )?;
+        assert_eq!(names, "Workspace Crate");
+        assert_eq!((numbers, script), ([Some(0.25), Some(0.5)], false));
+        assert_eq!(texts, ["files", "studio"]);
         Ok(())
     }
 
@@ -7143,7 +7247,19 @@ mod publication_tests {
         for stage in [&next, &beside] {
             assert_eq!(baseline(&stage.project_root).unwrap(), ours);
         }
-        drop((next, beside));
+        drop(beside);
+        // A file as it was is not copied again: this text stays in the stage.
+        let kit = "shared/Kit.luau";
+        let staged = next.project_root.join(kit);
+        let written = fs::metadata(root.join(kit)).unwrap().modified().unwrap();
+        fs::write(&staged, "return 9").unwrap();
+        let file = fs::File::options().write(true).open(&staged).unwrap();
+        file.set_modified(written).unwrap();
+        drop((file, next));
+        let last = send();
+        assert_eq!(last.container, place);
+        assert_eq!(fs::read_to_string(&staged).unwrap(), "return 9");
+        drop(last);
         drop_sent_stages();
         crate::system::files::wait_for_discards();
         assert!(!place.exists());

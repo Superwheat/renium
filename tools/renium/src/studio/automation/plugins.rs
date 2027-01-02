@@ -21,6 +21,7 @@ use crate::app::output;
 use crate::automation::commands::{daemon_result, input_actions};
 use crate::automation::op;
 use crate::cli::BridgeConnectionArgs;
+use crate::editor::sync::keeps_out_of_undo;
 use crate::studio::bridge::{BridgeServer, BridgeTarget};
 use crate::studio::headless::{self, Session};
 use crate::studio::native::serializer;
@@ -833,6 +834,9 @@ impl Side<'_> {
         let waits = commands.iter().filter_map(|command| command["ms"].as_u64());
         let limit = PANEL_LIMIT + Duration::from_millis(waits.sum());
         let act = json!({ "panel": panel, "actions": commands });
+        if self.target == BridgeTarget::Edit {
+            keeps_out_of_undo(self.bridge);
+        }
         self.call("pluginPanel", act, limit)
     }
 

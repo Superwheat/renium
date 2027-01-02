@@ -351,13 +351,16 @@ def film_in_the_background(ctx: Context):
 
 
 def _hand(user, what: int, *to):
-    """Somebody's hand: presses (2) or lets go (4) of the left button, moves (0) the pointer, or brings (-1) a window to
-    the front."""
+    """Somebody's hand: presses (2) or lets go (4) of the left button, moves (0) the pointer, brings (-1) a window to
+    the front, or presses (-3) keys one after the other, where 256 more lets one go."""
     if POINTER > 1:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as hand:
             hand.settimeout(10)
             hand.sendto(" ".join(map(str, (what, *to))).encode(), ("127.0.0.1", POINTER))
             hand.recv(99)
+    elif what == -3:
+        for key in to:
+            user.keybd_event(key & 255, 0, 2 if key & 256 else 0, 0)
     elif what < 0:
         for up in (0, 2):  # Windows lets whoever typed last change the window in front
             user.keybd_event(0, 0, up, 0)

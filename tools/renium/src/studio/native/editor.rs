@@ -48,9 +48,6 @@ use crate::roblox::schema::{
 };
 use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
 use crate::snapshot::export::{log_chunk_fetch_metrics, merge_chunk_fetch_metrics};
-use crate::snapshot::import::{
-    fetch_script_sources, merge_script_sources, resolve_source_worker_count,
-};
 use crate::snapshot::types::{
     ExportedSnapshotParts, NativeConditionalOverlayFetch, NativeConditionalOverlayRequest,
     NativeOverlayFetch, NativeOverlayItem, NativeServiceFetch, NativeServiceFinishDependencies,
@@ -58,8 +55,7 @@ use crate::snapshot::types::{
     ServiceExportOutput, SnapshotInstance,
 };
 use crate::studio::bridge::{
-    BridgeChunk, BridgeServer, ChunkFetchMetrics, DEFAULT_EXPORT_CHUNK_SIZE,
-    MAX_BRIDGE_CHUNK_BYTES, SourcesByIndex, for_request, while_asking,
+    BridgeChunk, BridgeServer, ChunkFetchMetrics, MAX_BRIDGE_CHUNK_BYTES, for_request, while_asking,
 };
 use crate::system::files::sanitize_name;
 use crate::system::files::{OnDrop, fnv1a_hex};
@@ -206,7 +202,6 @@ pub(crate) fn begin_editor_binary_export(
         false,
         None,
         service_filter,
-        false,
         None,
         BinaryExportMode::Snapshot,
     )
@@ -217,15 +212,12 @@ fn begin_editor_binary_export_for_runtime(
     partitioned: bool,
     service_order: Option<&[String]>,
     service_filter: Option<&[String]>,
-    metadata_only: bool,
     runtime_id: Option<&str>,
     mode: BinaryExportMode<'_>,
 ) -> Result<EditorBinaryExport> {
     let export_id = format!("{}-{}", current_millis(), std::process::id());
-    let request_native_capture = cfg!(not(target_os = "macos"))
-        && partitioned
-        && !metadata_only
-        && mode == BinaryExportMode::NativeCapture;
+    let request_native_capture =
+        cfg!(not(target_os = "macos")) && partitioned && mode == BinaryExportMode::NativeCapture;
     #[cfg(not(target_os = "macos"))]
     let request_native_capture = request_native_capture
         && studio_pid_for_bridge(bridge).is_ok_and(serializer::native_capture_verified);
@@ -263,7 +255,6 @@ fn begin_editor_binary_export_for_runtime(
         "serviceOrder": service_order,
         "serviceFilter": service_filter,
         "serializationWorkers": partitioned.then_some(4),
-        "metadataOnly": metadata_only,
         "nativeCapture": request_native_capture,
         "nativeAttributeGuard": native_attribute_guard,
         "chosen": match mode {
@@ -315,7 +306,7 @@ fn begin_editor_binary_export_for_runtime(
             !native_capture || request_native_capture,
             "Studio returned an unrequested native capture"
         );
-        if !metadata_only && !native_capture {
+        if !native_capture {
             for piece in groups.iter().flat_map(native_export_pieces) {
                 native_identity_carrier_count(&piece)?;
             }
@@ -1015,7 +1006,6 @@ fn receive_editor_binary_export_for_runtime(
         false,
         None,
         None,
-        false,
         Some(runtime_id),
         BinaryExportMode::Snapshot,
     )?;
@@ -2218,7 +2208,6 @@ mod native_identity_tests {
             identity_carrier_prefix: "__ReniumNativeIdentity:Workspace:".to_string(),
             identity_carrier_slots: (1..=22).map(|index| format!("Slot{index}")).collect(),
             identity_carrier_count: carrier_count,
-            script_count: 0,
             class_names: vec!["Folder".to_string(), "Part".to_string()],
             non_archivable_indices: Vec::new(),
             root_properties: Map::new(),
@@ -2303,18 +2292,6 @@ mod native_identity_tests {
     }
 
     #[test]
-    fn script_sources_follow_identity_remapping() {
-        let mut sources = SourcesByIndex::default();
-        sources.insert(2, "first".to_string());
-        sources.insert(3, "second".to_string());
-
-        remap_script_source_indices(&mut sources, &[0, 2, 1]).unwrap();
-
-        assert_eq!(sources.get(&2).map(String::as_str), Some("second"));
-        assert_eq!(sources.get(&3).map(String::as_str), Some("first"));
-    }
-
-    #[test]
     fn identity_carriers_map_overlay_rows_to_native_order() {
         let group = EditorBinaryExportGroup {
             service: "Workspace".to_string(),
@@ -2325,7 +2302,6 @@ mod native_identity_tests {
             identity_carrier_prefix: "__ReniumNativeIdentity:test:Workspace:".to_string(),
             identity_carrier_slots: vec!["Chest".to_string(), "HeadBase".to_string()],
             identity_carrier_count: 1,
-            script_count: 0,
             class_names: vec!["Folder".to_string()],
             non_archivable_indices: Vec::new(),
             root_properties: Map::new(),
@@ -2477,7 +2453,6 @@ mod native_identity_tests {
 
 struct NativeServiceExportResult {
     output: ServiceExportOutput,
-    native_index_by_overlay_index: Vec<usize>,
     metrics: ChunkFetchMetrics,
     compact_expand_ms: f64,
 }
@@ -3163,26 +3138,6 @@ fn remap_native_overlay_items(
     Ok(())
 }
 
-fn remap_script_source_indices(
-    source_map: &mut SourcesByIndex,
-    native_index_by_overlay_index: &[usize],
-) -> Result<()> {
-    let by_overlay_index = std::mem::take(source_map);
-    source_map.reserve(by_overlay_index.len());
-    for (overlay_index, source) in by_overlay_index {
-        let native_index = overlay_index
-            .checked_sub(1)
-            .and_then(|index| native_index_by_overlay_index.get(index))
-            .copied()
-            .context("Script source instance index is out of range")?
-            + 1;
-        if source_map.insert(native_index, source).is_some() {
-            bail!("Script source identity map contains a duplicate index");
-        }
-    }
-    Ok(())
-}
-
 fn convert_native_service_output(
     dependencies: &NativeServiceFinishDependencies<'_, '_>,
     group: &EditorBinaryExportGroup,
@@ -3551,7 +3506,6 @@ fn editor_binary_export_parts_once<'a>(
         true,
         Some(requested_services),
         Some(requested_services),
-        false,
         None,
         mode,
     )?;
@@ -4103,7 +4057,7 @@ fn editor_binary_export_parts_once<'a>(
                                 })
                                 .transpose()?;
                             let group = captured_group.unwrap_or(group);
-                            let mut result = finish_native_service_export(
+                            finish_native_service_export(
                                 finish_dependencies,
                                 group,
                                 NativeServiceFinishInput {
@@ -4116,28 +4070,7 @@ fn editor_binary_export_parts_once<'a>(
                                     reference_request,
                                     export_started_ms,
                                 },
-                            )?;
-                            if group.script_count > 0 {
-                                let worker_count = resolve_source_worker_count(
-                                    bridge.channel_count(),
-                                    group.script_count,
-                                    group.instance_count,
-                                );
-                                let mut sources = fetch_script_sources(
-                                    bridge,
-                                    &group.service,
-                                    DEFAULT_EXPORT_CHUNK_SIZE,
-                                    group.script_count,
-                                    worker_count,
-                                    Some(export_id),
-                                )?;
-                                remap_script_source_indices(
-                                    &mut sources,
-                                    &result.native_index_by_overlay_index,
-                                )?;
-                                merge_script_sources(&mut result.output.parts.instances, &sources);
-                            }
-                            Ok(result)
+                            )
                         },
                     );
                     priority_release.run();
@@ -4615,7 +4548,7 @@ fn finish_native_service_export(
             export_started_ms,
         )
     };
-    let (output, native_index_by_overlay_index) = if has_reference_work {
+    let output = if has_reference_work {
         let fetch = || {
             if let Some(receiver) = reference_prefetch {
                 return receiver
@@ -4659,13 +4592,12 @@ fn finish_native_service_export(
             merge_chunk_fetch_metrics(&mut service_metrics, reference_overlay.metrics);
             service_compact_expand_ms += reference_overlay.compact_expand_ms;
         }
-        (output, native_index_by_overlay_index)
+        output
     } else {
-        convert()?
+        convert()?.0
     };
     Ok(NativeServiceExportResult {
         output,
-        native_index_by_overlay_index,
         metrics: service_metrics,
         compact_expand_ms: service_compact_expand_ms,
     })
@@ -6288,7 +6220,7 @@ pub(crate) fn send_editor_change_batches_with_options(
     let import = binary_import.as_deref();
     let instance_changes = instances_beside(changes, import);
     let source_changes = sources_beside(changes, import);
-    let property_changes = collect_post_import_property_changes(changes, import, native_import);
+    let mut property_changes = collect_post_import_property_changes(changes, import, native_import);
     let is_import_alone =
         instance_changes.is_empty() && source_changes.is_empty() && property_changes.is_empty();
     // Where the rest of the push is one request, the commit can go with it.
@@ -6353,6 +6285,17 @@ pub(crate) fn send_editor_change_batches_with_options(
         }
     }
 
+    // A joint holds its parts from its row on: the patch that places these goes
+    // ahead of that.
+    let after_patch = |row: &EditorPropertyChange| {
+        let mut patches = after_delta_patches.iter();
+        patches.any(|patch| patch.service == row.service && patch.places_instances())
+            && row.fits_joint()
+    };
+    property_changes.sort_by_key(&after_patch);
+    let (rows, joint_rows) =
+        property_changes.split_at(property_changes.partition_point(|row| !after_patch(row)));
+
     let mut committed;
     let mut read_back = None;
     if sends_all {
@@ -6383,7 +6326,7 @@ pub(crate) fn send_editor_change_batches_with_options(
             (transaction_id, ending),
             &mut summary,
         )?;
-        send_property_batches(send, &property_changes, transaction_id, &mut summary)?;
+        send_property_batches(send, rows, transaction_id, &mut summary)?;
         log_timing("native editor change batches in turn", started);
     }
     summary.insert("sourceSent".to_string(), json!(source_changes.len() as u64));
@@ -6428,11 +6371,11 @@ pub(crate) fn send_editor_change_batches_with_options(
         &format!("native editor geometry apply ({geometry_writes} writes)"),
         started,
     );
-    if mesh_writes && !property_changes.is_empty() {
+    if mesh_writes && !rows.is_empty() {
         let started = Instant::now();
         // The root writes above are already finished; a second pass must not
         // register new ones, so only the ordinary setters are applied again.
-        let ordinary_rows = property_changes
+        let ordinary_rows = rows
             .iter()
             .filter_map(|row| {
                 let mut row = row.clone();
@@ -6526,6 +6469,7 @@ pub(crate) fn send_editor_change_batches_with_options(
             ending,
             &mut summary,
         )?;
+        send_property_batches(send, joint_rows, transaction_id, &mut summary)?;
         log_timing("native editor bulk property patches", started);
         bulk_verified_services.extend(verified);
         committed = ended;
@@ -7561,6 +7505,18 @@ fn merge_editor_summary(summary: &mut Map<String, Value>, result: &Value) {
 /// that path: class, ordinals, previous path and the match values the plugin
 /// compared, so a refused twin push can be read without the plugin's state.
 fn log_rejected_entries<T: serde::Serialize>(error: &anyhow::Error, entries: &[T]) {
+    for (level, line) in rejected_entries(error, entries) {
+        crate::app::output::log_global(level, format_args!("{line}"));
+    }
+}
+
+/// What the log says of them, each with its level: most of a long list only
+/// where everything is logged.
+fn rejected_entries<T: serde::Serialize>(
+    error: &anyhow::Error,
+    entries: &[T],
+) -> Vec<(u8, String)> {
+    let mut lines = Vec::new();
     let text = format!("{error:#}");
     let Some(path) = text
         .split_once("Could not uniquely identify ")
@@ -7583,7 +7539,7 @@ fn log_rejected_entries<T: serde::Serialize>(error: &anyhow::Error, entries: &[T
                 })
         })
     else {
-        return;
+        return lines;
     };
     let mut shown = 0;
     for entry in entries {
@@ -7619,9 +7575,9 @@ fn log_rejected_entries<T: serde::Serialize>(error: &anyhow::Error, entries: &[T
                 .map(|map| map.keys().cloned().collect::<Vec<_>>())
                 .unwrap_or_default()
         };
-        crate::app::output::log_global(
+        lines.push((
             level,
-            format_args!(
+            format!(
                 "[renium] rejected push entry {segments} class={} ordinals={} previous={}/{} identity={} id={} anchor={} recreate={} match={:?} properties={:?} attributes={:?}",
                 entry
                     .get("className")
@@ -7662,7 +7618,7 @@ fn log_rejected_entries<T: serde::Serialize>(error: &anyhow::Error, entries: &[T
                 keys("properties"),
                 keys("attributes"),
             ),
-        );
+        ));
     }
     if shown == 0 {
         let sample = entries
@@ -7676,14 +7632,15 @@ fn log_rejected_entries<T: serde::Serialize>(error: &anyhow::Error, entries: &[T
                     .unwrap_or_default()
             })
             .collect::<Vec<_>>();
-        crate::app::output::log_global(
+        lines.push((
             3,
-            format_args!(
+            format!(
                 "[renium] rejected push batch of {} entries had none at {path}; first paths {sample:?}",
                 entries.len()
             ),
-        );
+        ));
     }
+    lines
 }
 
 fn merge_editor_summary_checked(summary: &mut Map<String, Value>, result: &Value) -> Result<()> {
@@ -8188,6 +8145,35 @@ mod source_change_tests {
             let batches = batches.iter().map(|(batch, _)| batch.len());
             assert_eq!(batches.collect::<Vec<_>>(), sizes);
         }
+    }
+
+    /// A refused push names the entries Studio could not tell apart: three
+    /// of them always, the others where everything is logged.
+    #[test]
+    fn a_refused_push_logs_three_entries_and_the_rest_on_request() {
+        let entry = |ordinal: usize| {
+            json!({
+                "pathSegments": ["Workspace", "Twin"], "pathOrdinals": [1, ordinal],
+                "className": "Part", "settingsId": format!("twin{ordinal}"),
+            })
+        };
+        let twins = (1..=5).map(entry).collect::<Vec<_>>();
+        let refused = |text: &str| rejected_entries(&anyhow::anyhow!("{text}"), &twins);
+        let lines = refused("Could not uniquely identify Workspace.Twin (5 candidates)");
+        let levels = lines.iter().map(|(level, _)| *level);
+        assert_eq!(levels.collect::<Vec<_>>(), [3, 3, 3, 5, 5]);
+        assert!(lines[4].1.contains("id=twin5"), "{}", lines[4].1);
+        let keyed =
+            refused("Ambiguous class replacement at Workspace\0Twin\0ord\x001\x002; pull first");
+        assert_eq!(keyed, lines);
+        let elsewhere = refused("Could not uniquely identify Workspace.Other (2 candidates)");
+        assert_eq!(elsewhere.len(), 1);
+        assert!(
+            elsewhere[0]
+                .1
+                .contains("of 5 entries had none at Workspace.Other")
+        );
+        assert!(refused("Studio closed").is_empty());
     }
 
     #[test]

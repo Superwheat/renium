@@ -46,8 +46,7 @@ pub(crate) fn log_timing_ms(label: &str, elapsed_ms: f64) {
             label,
             "cli start to bridge listen"
                 | "all channels connected to bridge info"
-                | "bridge info to property schema ready"
-                | "property schema ready to first service export"
+                | "bridge info to first service export"
                 | "first service export to last service export"
                 | "last service export to dispatcher drain start"
                 | "direct import dispatcher drain"

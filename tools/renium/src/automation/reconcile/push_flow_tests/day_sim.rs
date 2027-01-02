@@ -32,6 +32,8 @@ thread_local! {
     static EXPORTS: Cell<usize> = const { Cell::new(0) };
     /// How many captures this thread had asked for as its last push imported.
     static IMPORTED: Cell<Option<usize>> = const { Cell::new(None) };
+    /// The stores as the last push of this thread found them in its stage.
+    static STAGED: RefCell<ProjectSnapshot> = RefCell::default();
 }
 /// How often a pull took no capture of a service: beside unsent edits, with
 /// none, and with something of Studio's; and how often an import read none back.
@@ -1492,6 +1494,9 @@ impl<'a> Day<'a> {
                 }
                 let imports = !input.plan.initial_native_services.is_empty();
                 IMPORTED.set(imports.then(capture_requests));
+                let stores = scopes.values().map(|[store, _]| store.clone());
+                let staged = &input.args.project.project_root;
+                STAGED.set(capture_snapshot(staged, &stores.collect::<Vec<_>>())?);
                 let mut not_taken = Vec::new();
                 let mut there = studio.borrow_mut();
                 let (generated, read) = take_push(&scopes, &mut there, &mut input, &mut not_taken)?;
@@ -4675,10 +4680,13 @@ fn a_reference_stays_where_its_target_has_another_name_in_a_service_that_is_not_
 {
     let named = "ps instances/ServerStorage.renium src/ServerStorage";
     let mut checks = Cases::default();
-    for (command, by_id, swapped) in ["ps -s ServerStorage", named]
+    for (command, by_id, swapped, is_new) in ["ps -s ServerStorage", named]
         .into_iter()
         .flat_map(|command| [false, true].map(|by_id| (command, by_id)))
         .flat_map(|(command, by_id)| [false, true].map(|swapped| (command, by_id, swapped)))
+        .flat_map(|(command, by_id, swapped)| {
+            [false, true].map(|is_new| (command, by_id, swapped, is_new))
+        })
     {
         checks.add(move |_| {
             let fixture = day_fixture()?;
@@ -4692,7 +4700,8 @@ fn a_reference_stays_where_its_target_has_another_name_in_a_service_that_is_not_
                     ("early", "Early", "ObjectValue", "root2"),
                 ],
             )?;
-            (day.studio.borrow_mut().nodes.get_mut("early").unwrap()).value = Some("kit".into());
+            (day.studio.borrow_mut().nodes.get_mut("early").unwrap()).value =
+                (!is_new).then(|| "kit".into());
             day.run("pl")?;
             let rename = |path: &str, name: &str| {
                 day.edit_row(json!({
@@ -4707,7 +4716,12 @@ fn a_reference_stays_where_its_target_has_another_name_in_a_service_that_is_not_
             let file = day.root.join(&day.scopes["ServerStorage"][0]);
             let mut store = SettingsBytecode::read_file(&file)?;
             let early = store.instances.iter_mut().find(|row| row.name == "Early");
-            let value = early.unwrap().properties.get_mut("Value").unwrap();
+            let path = json!({
+                "_type": "Ref", "pathSegments": ["ReplicatedStorage", "Tool", "Kit"],
+                "pathOrdinals": [1, 1, 1],
+            });
+            let value = &mut early.unwrap().properties;
+            let value = value.entry("Value").or_insert(path);
             value["pathSegments"][1] = json!(name);
             value.as_object_mut().unwrap().remove("debugId");
             if by_id {
@@ -4717,7 +4731,7 @@ fn a_reference_stays_where_its_target_has_another_name_in_a_service_that_is_not_
             for command in [command, "ps"] {
                 let answer = day.run(command)?;
                 let value = day.studio.borrow().nodes["early"].value.clone();
-                let what = format!("{command}, {by_id}, {swapped}: {answer}");
+                let what = format!("{command}, {by_id}, {swapped}, {is_new}: {answer}");
                 assert_eq!(value.as_deref(), Some("kit"), "{what}");
             }
             assert_eq!(day.studio.borrow().nodes["tool"].name, name);
@@ -6769,6 +6783,36 @@ fn a_running_live_sync_leaves_out_what_a_switch_of_the_panel_holds_back() -> Res
                 false => assert_eq!(now.unwrap().0, json!("studio 3"), "{switches:?}"),
             }
         }
+    }
+    Ok(())
+}
+
+/// What a push writes into a store of its stage counts as what Studio has, so
+/// it finds each there as Studio has it.
+#[test]
+fn a_push_finds_what_a_switch_of_the_panel_holds_back_in_its_stage() -> Result<()> {
+    for switches in [[true, false], [false, true], [true, true]] {
+        let fixture = day_fixture()?;
+        let mut day = day_held_back(&fixture, switches, |nodes| {
+            nodes.get_mut("mark").unwrap().value = Some("studio".into());
+        })?;
+        day.tracker.lock_recover().renumbers = false;
+        fs::write(day.root.join("src/ServerStorage/New.luau"), "return 1")?;
+        day.run("lon")?;
+        let staged = STAGED.take();
+        let store = staged
+            .entries
+            .get(Path::new("instances/ReplicatedStorage.renium"));
+        let Some(SnapshotEntry::File(store)) = store else {
+            panic!("{switches:?}: the store is not staged");
+        };
+        let rows = decode_settings_bytecode(store)?.instances;
+        let mark = rows.iter().find(|row| row.name == "Mark").unwrap();
+        assert_eq!(
+            mark.properties.get("Value"),
+            Some(&json!("studio")),
+            "{switches:?}"
+        );
     }
     Ok(())
 }

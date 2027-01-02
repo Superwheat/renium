@@ -1,4 +1,5 @@
 use super::*;
+use crate::editor::sync::keeps_out_of_undo;
 use crate::snapshot::export::fetch_text_chunks;
 use crate::system::picture;
 
@@ -28,6 +29,24 @@ impl Source {
         }
     }
 
+    /// Hides the views that are taken from who works in Studio, if it can.
+    pub(super) fn keep_still(&mut self) {
+        if let Self::Window(window) = self
+            && let Err(error) = window.keep_still()
+        {
+            log_global(
+                5,
+                format_args!("[renium] The view was not kept still: {error:#}"),
+            );
+        }
+    }
+
+    pub(super) fn let_go(&mut self) {
+        if let Self::Window(window) = self {
+            window.let_go();
+        }
+    }
+
     pub(super) fn pixels(
         &self,
         bridge: &BridgeServer,
@@ -36,9 +55,10 @@ impl Source {
         preview: &Value,
     ) -> Result<(u32, u32, Vec<u8>)> {
         match self {
-            Self::Window(window) => input_inject::capture_window_rgba(window, &|| {
-                drawn_viewport_size(bridge, target, player)
-            }),
+            Self::Window(window) => {
+                let drawn_size = || drawn_viewport_size(bridge, target, player);
+                input_inject::capture_window_rgba(window, &drawn_size, !preview.is_null())
+            }
             Self::View => drawn_view(bridge, target, player, preview),
         }
     }
@@ -50,6 +70,9 @@ fn drawn_view(
     player: Option<&str>,
     preview: &Value,
 ) -> Result<(u32, u32, Vec<u8>)> {
+    if target == BridgeTarget::Edit && !preview.is_null() {
+        keeps_out_of_undo(bridge);
+    }
     let taken =
         bridge.call_for_selector("takePicture", json!({"preview":preview}), target, player)?;
     ensure_plugin_api_ok(&taken)?;

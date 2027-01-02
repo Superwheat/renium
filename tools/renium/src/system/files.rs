@@ -53,6 +53,22 @@ fn still_there(program: PathBuf) -> PathBuf {
     }
 }
 
+/// Linux tells names in upper and lower case apart.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn a_file_is_known_by_its_name_on_disk_also_below_a_linked_folder() {
+    let root = crate::tests::support::temp_dir("spelled-otherwise");
+    let [packages, shared] = ["packages", "Shared"].map(|name| root.join(name));
+    fs::create_dir(&packages).unwrap();
+    fs::write(packages.join("Door.luau"), "").unwrap();
+    crate::automation::reconcile::create_symlink(&packages, &shared, true).unwrap();
+    for folder in ["packages", "Shared"] {
+        let told = ["Door.luau", "door.luau", "Gate.luau"]
+            .map(|name| is_spelled_otherwise(&root, &root.join(folder).join(name)));
+        assert_eq!(told, [false, true, false], "{folder}");
+    }
+}
+
 /// The end of an older update runs from a copy that is thrown away.
 #[test]
 fn what_an_update_starts_runs_from_the_installed_program() {
@@ -1812,6 +1828,27 @@ pub(crate) fn resolve_link_project_root(raw: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod reach_tests {
     use super::*;
+
+    /// The short form of a folder, also above something that is not there
+    /// yet, is the folder that projects are known by.
+    #[cfg(windows)]
+    #[test]
+    fn a_short_windows_name_is_the_folder_it_stands_for() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+        let long = PathBuf::from(std::env::var_os("ProgramFiles").unwrap());
+        let wide = long.as_os_str().encode_wide().chain([0]);
+        let wide = wide.collect::<Vec<_>>();
+        let mut short = vec![0u16; 260];
+        let length = unsafe { GetShortPathNameW(wide.as_ptr(), short.as_mut_ptr(), 260) };
+        short.truncate(length as usize);
+        let short = PathBuf::from(std::ffi::OsString::from_wide(&short));
+        assert!(short.to_string_lossy().contains('~'), "{}", short.display());
+        let store = Path::new("Later").join("Workspace.renium");
+        assert_eq!(expand_short_names(short.join(&store)), long.join(&store));
+        assert_eq!(place_file_path(&short), long);
+    }
 
     /// What another program reads is moved aside and replaced once it is done.
     #[test]

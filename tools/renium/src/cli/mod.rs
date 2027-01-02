@@ -2701,6 +2701,11 @@ const BLOCK_HTTP_HELP: &str = "With --saves copy or fresh: start a game that can
 pub(super) struct StartStopPlayArgs {
     #[arg(long, hide = true, requires = "stop")]
     pub(crate) owned_launch: Option<String>,
+    #[arg(
+        long,
+        help = "End a Play that the user started in Studio, when they asked for that"
+    )]
+    pub(crate) users_play: bool,
     #[command(flatten)]
     pub(crate) fixture: FixtureArgs,
     #[command(flatten)]
@@ -3019,7 +3024,7 @@ pub(super) struct TestPlayArgs {
         long,
         num_args = 0..,
         value_name = "PATH",
-        conflicts_with_all = ["fixture", "setup", "teardown", "push", "restart", "keep_open", "plain", "players", "mode", "saves", "seed", "random", "block_http", "net", "at", "until", "client_until", "until_console", "until_timeout", "result", "client_result", "rejoin", "shot", "read", "no_settle", "console", "device", "orientation", "scaling_mode", "wait_seconds", "ports"],
+        conflicts_with_all = ["fixture", "setup", "teardown", "push", "restart", "keep_open", "plain", "players", "mode", "saves", "seed", "random", "block_http", "net", "pf", "at", "until", "client_until", "until_console", "until_timeout", "result", "client_result", "rejoin", "shot", "read", "no_settle", "console", "device", "orientation", "scaling_mode", "wait_seconds", "ports"],
         help = "Run scripts on the project's files without Studio, as CI does: these files or folders, in `src` or not, `-` for one on stdin, or every NAME.spec.luau and NAME.test.luau of the project. --with has other scripts in place of the project's. They have describe, it and expect (TestEZ or Jest style), require the project's modules, read, make and move instances, cast rays, hear events and wait in no time; scripts asked for by name also tell what they print and return. Physics, animations and Roblox's web services need Studio, or a stand-in with fake(instance, {Member = value})"
     )]
     pub(super) offline: Option<Vec<PathBuf>>,
@@ -3167,6 +3172,7 @@ impl TestPlayArgs {
         let restart = self.restart || self.push.is_some() && !self.bridge.waits_for_turn();
         StartStopPlayArgs {
             owned_launch: None,
+            users_play: false,
             fixture: self.fixture,
             bridge: self.bridge,
             start: true,
@@ -4693,12 +4699,6 @@ pub(super) struct PullArgs {
     pub(super) services: Vec<String>,
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
-    #[arg(
-        help = "Store every property, including defaults",
-        long,
-        alias = "all-props"
-    )]
-    pub(super) export_all_properties: bool,
     #[arg(help = "Hide timing output", short, long)]
     pub(super) quiet_timings: bool,
     /// The source root whose existing script files decide the names and forms
