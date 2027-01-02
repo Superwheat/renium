@@ -1290,8 +1290,7 @@ fn mask_pending_fields(
             given |= actual.properties.remove(name).is_some();
             continue;
         };
-        let normalized =
-            crate::editor::review::normalize_editor_bridge_value(saved, None, paths, ids);
+        let normalized = crate::editor::review::normalize_editor_bridge_value(saved, paths, ids);
         if reconciliation_property_values_equal(
             &row.class_name,
             name,
