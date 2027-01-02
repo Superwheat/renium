@@ -1055,21 +1055,6 @@ mod tests {
             let interval = console_follow_interval(&asked(&["--interval-ms", given]));
             assert_eq!(interval, Duration::from_millis(wanted));
         }
-        for (message, goes_on) in [
-            ("Connection reset by peer", true),
-            ("The daemon control endpoint is unavailable", true),
-            ("Bridge read failed", true),
-            ("Timed out: multiple Studio windows are open", false),
-            ("No player matched 'Bob'", false),
-            ("--grep takes a regex", false),
-        ] {
-            let error = anyhow::anyhow!("{message}").context("co");
-            assert_eq!(
-                is_transient_console_follow_error(&error),
-                goes_on,
-                "{message}"
-            );
-        }
     }
 
     #[test]

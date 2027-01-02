@@ -192,7 +192,7 @@ mod tests {
         if !crate::tests::support::runs_for_a_new_user(name) {
             return;
         }
-        set_aside_recovery_files("place");
+        assert_eq!(set_aside_recovery_files("place", None), None);
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
         let roblox = match std::env::consts::OS {
             "windows" => "Roblox",
@@ -204,7 +204,8 @@ mod tests {
         for name in ["place_AutoRecovery_0.rbxl", "other_AutoRecovery_0.rbxl"] {
             fs::write(folder.join(name), name).unwrap();
         }
-        set_aside_recovery_files("place");
+        let told = set_aside_recovery_files("place", None).unwrap();
+        assert!(told.contains("Archived"), "{told}");
         assert!(!folder.join("place_AutoRecovery_0.rbxl").exists());
         assert!(folder.join("other_AutoRecovery_0.rbxl").exists());
         assert_eq!(fs::read_dir(folder.join("Archived")).unwrap().count(), 1);
