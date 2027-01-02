@@ -4396,6 +4396,45 @@ fn what_both_sides_moved_to_one_place_is_settled_by_the_decisions() -> Result<()
     Ok(())
 }
 
+/// The decisions for the files' moves would put a folder into itself by what
+/// Studio moved, which is told, and the other decision goes through.
+#[test]
+fn decisions_that_cannot_be_applied_together_are_told_as_such() -> Result<()> {
+    let below = [
+        ("home", "Home", "ModuleScript", "root"),
+        ("hall", "Hall", "ModuleScript", "root2"),
+        ("yard", "Yard", "Folder", "root2"),
+        ("room", "Room", "Folder", "home"),
+        ("door", "Door", "Folder", "root"),
+        ("lamp", "Lamp", "Folder", "door"),
+    ];
+    let services = ["ReplicatedStorage", "ServerStorage"];
+    let fixture = day_fixture()?;
+    let mut day = day_of(&fixture, &below)?;
+    day.move_row("door", [services[0]; 2], "room")?;
+    day.move_row("home", services, "hall")?;
+    day.move_row("hall", [services[1]; 2], "yard")?;
+    studio_moves(&day, &[["yard", "lamp"], ["hall", "room"]]);
+    day.run("ps")?;
+    let before = day.stand()?;
+    let refused = day.start_deciding(ConflictSide::Editor).unwrap_err();
+    let refused = refused.to_string();
+    assert!(refused.contains("cannot be applied together"), "{refused}");
+    assert!(!refused.contains("changed since"), "{refused}");
+    assert_eq!(day.stand()?, before);
+    let mut configuration = writing_pair();
+    let asked = day.start(writing_pair())?;
+    let side = |conflict: &Conflict| conflict.only.unwrap_or(ConflictSide::Studio);
+    let sides = (asked.conflicts.iter()).map(|conflict| (conflict.id.clone(), side(conflict)));
+    configuration.decisions = sides.collect();
+    day.arm();
+    assert_eq!(day.start(configuration)?.error, None);
+    let [files, studio] = day.stand()?;
+    assert_eq!(files, studio);
+    assert_eq!(files.len(), below.len(), "{files:?}");
+    Ok(())
+}
+
 #[test]
 fn what_studio_put_into_a_script_goes_with_it_to_another_service() -> Result<()> {
     let mut checks = Cases::default();
