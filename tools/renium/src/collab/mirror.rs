@@ -2028,6 +2028,56 @@ mod tests {
     }
 
     #[test]
+    fn of_two_values_for_one_property_the_room_has_one_and_says_so() {
+        use crate::settings::bytecode::SettingsBytecode;
+        use crate::tests::support::{settings_document, settings_instance};
+
+        const STORE: &str = "instances/Workspace.renium";
+        let host = Side::new("collab-store-host", 1);
+        std::fs::write(host.root.join("renium.project.jsonc"), PROJECT).unwrap();
+        std::fs::create_dir(host.root.join("instances")).unwrap();
+        let mut document = settings_document(vec![
+            settings_instance("ws", "Workspace", "Workspace", None),
+            settings_instance("door", "Door", "Part", Some(0)),
+        ]);
+        document.write_file(&host.root.join(STORE)).unwrap();
+        let (mut host, mut guest) = join(host, Side::new("collab-store-guest", 2));
+        for (side, own, seen) in [
+            (&mut host, "Anchored", 0.25),
+            (&mut guest, "Massless", 0.75),
+        ] {
+            let door = &mut document.instances[1].properties;
+            door.clear();
+            door.insert("Transparency".into(), seen.into());
+            door.insert(own.into(), true.into());
+            let path = side.root.join(STORE);
+            document.write_file(&path).unwrap();
+            side.mirror().flush_local(BTreeSet::from([path])).unwrap();
+        }
+        meet(&mut host, &mut guest);
+        let door = |side: &Side| {
+            let document = SettingsBytecode::read_file(&side.root.join(STORE)).unwrap();
+            document.instances[1].properties.clone()
+        };
+        let kept = door(&host);
+        assert_eq!(kept, door(&guest));
+        assert!(
+            kept["Anchored"] == true && kept["Massless"] == true,
+            "{kept:?}"
+        );
+        let told = [&mut host, &mut guest].map(|side| {
+            let told = side.mirror().stats.overruled.lock_recover();
+            told.iter().cloned().collect::<Vec<_>>()
+        });
+        let told = told.concat();
+        assert!(
+            !told.is_empty() && told.iter().all(|one| one.starts_with(STORE)),
+            "{told:?}"
+        );
+        assert!(told[0].contains("Transparency"), "{told:?}");
+    }
+
+    #[test]
     fn work_from_before_a_restart_and_from_while_nothing_ran_meets_the_rooms() {
         let (mut host, mut guest) = joined_pair();
         guest.save("line 1\nline 2\nline 3 unsent\nline 4\nline 5\n");

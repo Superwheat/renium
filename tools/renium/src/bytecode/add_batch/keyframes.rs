@@ -127,6 +127,28 @@ fn eased(props: &Map<String, Value>, t: f64) -> f64 {
     }
 }
 
+#[test]
+fn a_pose_goes_on_its_way_as_its_easing_says() {
+    let at = |style: &str, direction: &str| {
+        let props =
+            json!({ "EasingStyle": { "name": style }, "EasingDirection": { "name": direction } });
+        [0.25, 0.5, 0.75].map(|t| eased(props.as_object().unwrap(), t))
+    };
+    let (slow, quick) = ([0.015625, 0.125, 0.421875], [0.578125, 0.875, 0.984375]);
+    for (style, direction, way) in [
+        ("Linear", "In", [0.25, 0.5, 0.75]),
+        ("Constant", "In", [0.0; 3]),
+        ("CubicV2", "In", slow),
+        ("CubicV2", "Out", quick),
+        ("CubicV2", "InOut", [0.0625, 0.5, 0.9375]),
+        // The older one has its directions the wrong way round.
+        ("Cubic", "In", quick),
+        ("Cubic", "Out", slow),
+    ] {
+        assert_eq!(at(style, direction), way, "{style} {direction}");
+    }
+}
+
 impl BatchAddItem {
     /// The path of the rig, for one that is no character's name.
     pub(super) fn rig_path(&self) -> Option<&str> {

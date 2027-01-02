@@ -275,6 +275,12 @@ fn align_settings_bytes_oracle(
         drop_settings_documents(reference, observed);
         return Ok(SettingsAlignment::Equivalent);
     }
+    let viewport_camera = viewport_camera.map(|camera| camera.naming_by_ids(&reference));
+    let keep_camera = |observed: &mut SettingsBytecode| {
+        viewport_camera
+            .as_ref()
+            .is_some_and(|camera| keep_reference_viewport_camera(camera, observed))
+    };
     // A store whose instances stand where the reference's stand, under the
     // same ids, already carries the reference's identities: nothing is left
     // to align, and its own bytes are what the encoder writes for it again.
@@ -300,8 +306,10 @@ fn align_settings_bytes_oracle(
     }
     match align_settings_ids_for_contiguous_structural_change(&mut reference, &mut observed) {
         ContiguousStructuralAlignment::Aligned { .. } => {
-            keep_camera(&mut observed);
-            let aligned = encode_settings_bytecode_with_dense_references(&observed)?;
+            let aligned = match keep_camera(&mut observed) {
+                true => encode_settings_bytecode(&observed)?,
+                false => encode_settings_bytecode_with_dense_references(&observed)?,
+            };
             drop_settings_documents(reference, observed);
             return Ok(SettingsAlignment::Changed(aligned));
         }

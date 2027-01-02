@@ -311,4 +311,66 @@ mod tests {
         let read: Record = serde_json::from_str("{}").unwrap();
         assert!(!read.disabled && read.version.is_none());
     }
+
+    /// The installed program is this test program here, which refuses the words
+    /// of an update, and `ps` lists what the test says.
+    #[cfg(unix)]
+    #[test]
+    fn a_release_installs_by_itself_once_nothing_else_of_renium_runs() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let test = "app::update::auto::tests::a_release_installs_by_itself_once_nothing_else_of_renium_runs";
+        if !crate::tests::support::runs_for_a_new_user(test) {
+            return;
+        }
+        let folder = crate::tests::support::program_dir("auto-update");
+        let program = resolved_current_executable().unwrap();
+        symlink(program.parent().unwrap(), folder.join("renium")).unwrap();
+        let listed = folder.join("listed");
+        let runs = |line: &str| fs::write(&listed, line).unwrap();
+        runs("");
+        let ps = folder.join("ps");
+        fs::write(&ps, format!("#!/bin/sh\ncat '{}'\n", listed.display())).unwrap();
+        fs::set_permissions(&ps, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:/usr/bin:/bin", folder.display());
+        // SAFETY: this test is alone in its process.
+        unsafe { std::env::set_var("PATH", path) };
+
+        let (newer, quiet) = ("99.0.0", Some(QUIET_BEFORE_INSTALL));
+        let of = |version| install_when_idle(version, false, quiet);
+        assert!(!of(newer), "not a program of a folder of its own");
+        // SAFETY: as above.
+        unsafe { std::env::set_var("XDG_DATA_HOME", &folder) };
+        assert!(!install_when_idle(newer, true, quiet), "a Studio is open");
+        let soon = QUIET_BEFORE_INSTALL - Duration::from_secs(1);
+        assert!(!install_when_idle(newer, false, Some(soon)));
+        assert!(!install_when_idle(newer, false, None), "it serves");
+        assert!(!of("0.0.1") && !of(env!("CARGO_PKG_VERSION")));
+        set_enabled(false).unwrap();
+        assert!(!of(newer), "switched off");
+        set_enabled(true).unwrap();
+        let said = crate::app::output::daemon_log_path()
+            .unwrap()
+            .with_file_name("auto-update.log");
+        fs::create_dir_all(said.parent().unwrap()).unwrap();
+        runs("  4 /opt/renium mcp\n");
+        assert!(!of(newer), "an agent uses it");
+        assert!(read_record().version.is_none());
+
+        let own = std::process::id();
+        runs(&format!(
+            "{own} renium bd\n 5 renium fps-worker\n 6 vim renium\n"
+        ));
+        assert!(of(newer));
+        let started = std::time::Instant::now();
+        while !fs::read_to_string(&said).is_ok_and(|said| said.contains("unattended")) {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "no install ran"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!of(newer), "the same one again at once");
+        assert!(of("99.0.1"));
+    }
 }

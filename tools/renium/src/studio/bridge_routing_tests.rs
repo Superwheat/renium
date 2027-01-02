@@ -775,7 +775,6 @@ fn native_export_stays_in_edit_during_rapid_play_server_replacement() {
             "rollbackEditorTransaction",
             "getLiveSourceBatch",
             "getStudioChangeState",
-            "configurePropertyCandidates",
             "setExportOptions",
             "recordSyncCompletion",
         ] {

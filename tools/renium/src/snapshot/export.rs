@@ -43,7 +43,6 @@ use crate::project::structural::{
     MovedReference, NamedById, is_to_moved, moved_references_between_documents,
     rewrite_moved_references, store_paths,
 };
-use crate::roblox::schema::{configure_bridge_property_candidates, load_rbx_dom_property_schema};
 use crate::settings::bytecode::blocks::same_structure_frame;
 use crate::settings::bytecode::captured::{UNIQUE_ID, keep_unique_ids};
 use crate::settings::bytecode::property_edit::root_values;
@@ -5426,13 +5425,7 @@ pub(crate) fn capture_exported_services<T: Send>(
 ) -> Result<Vec<T>> {
     let prelude = export_snapshots_prelude(args)?;
     validate_bridge_info(bridge_info)?;
-    prepare_export_bridge(
-        args,
-        bridge,
-        bridge_info,
-        &prelude.project_root,
-        prelude.total_started,
-    )?;
+    prepare_export_bridge(args, bridge, bridge_info, prelude.total_started)?;
     let outputs = Mutex::new(Vec::with_capacity(prelude.services.len()));
     // Consume each exported service immediately. Waiting for the last export
     // before projecting the first would serialize two otherwise parallel stages.
@@ -5490,7 +5483,6 @@ fn prepare_export_bridge(
     args: &PullArgs,
     bridge: &BridgeServer,
     bridge_info: &BridgeInfoPayload,
-    project_root: &Path,
     total_started: Instant,
 ) -> Result<ExportBridgeSetup> {
     let export_all_properties = args.export_all_properties;
@@ -5507,12 +5499,6 @@ fn prepare_export_bridge(
         bridge.cache_export_options_for_target(BridgeTarget::Edit, export_all_properties);
     }
     let bridge_info_done_ms = elapsed_ms(total_started);
-    let property_schema_by_class = load_rbx_dom_property_schema(project_root)?.unwrap_or_default();
-    if !property_schema_by_class.is_empty() {
-        println!("[renium] configuring plugin property candidates from rbx-dom schema");
-        configure_bridge_property_candidates(bridge, &property_schema_by_class)
-            .context("Failed to configure plugin property candidates")?;
-    }
     let property_schema_ready_ms = elapsed_ms(total_started);
     let bridge_info_to_property_schema_ready_ms =
         (property_schema_ready_ms - bridge_info_done_ms).max(0.0);
@@ -5776,7 +5762,7 @@ fn export_snapshots_core(
     let ExportBridgeSetup {
         property_schema_ready_ms,
         bridge_info_to_property_schema_ready_ms,
-    } = prepare_export_bridge(args, bridge, bridge_info, &project_root, total_started)?;
+    } = prepare_export_bridge(args, bridge, bridge_info, total_started)?;
     let ExportExecutionSetup {
         mut project_stage,
         sourcemap_writer,

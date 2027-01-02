@@ -185,6 +185,69 @@ fn a_changed_copy_is_checked_as_part_of_the_project() {
 }
 
 #[test]
+fn copies_outside_of_a_project_are_checked_with_one_named_for_them() {
+    let fx = empty_folder("check-types-alone");
+    write_files(&fx, &[("new/Price.luau", "return 1\n")]);
+    let copy = fx.path("new/Price.luau");
+    let refused = fx.text(&["ck", "--types", &copy]).err();
+    let asked = "<root>/new/Price.luau is in no project, and types come from all of a project's scripts. For copies of its scripts: `rbx -r PROJECT ck --types --with ";
+    assert!(refused.starts_with(asked), "{refused}");
+}
+
+#[test]
+fn what_the_project_tree_defines_is_changed_in_the_project_file() {
+    const TREE: &str = r#""tree": {"ReplicatedStorage": {
+        "Kit": {"$className": "Folder"}, "Prices": {"$path": "prices.model.json"}
+    }}"#;
+    let prices =
+        r#"{"ClassName": "Folder", "Children": [{"Name": "Door", "ClassName": "Folder"}]}"#;
+    let kit = (
+        "Kit",
+        "renium.project.jsonc under tree.ReplicatedStorage.Kit",
+    );
+    let ours = [
+        kit,
+        (
+            "Prices",
+            "renium.project.jsonc under tree.ReplicatedStorage.Prices",
+        ),
+        (
+            "Prices.Door",
+            "prices.model.json (renium.project.jsonc under tree.ReplicatedStorage.Prices)",
+        ),
+    ];
+    let as_rojo_has_it = [
+        kit,
+        ("Prices", "prices.model.json"),
+        ("Prices.Door", "prices.model.json"),
+    ];
+    for (tag, version, defined) in [
+        ("tree-defines", r#""schemaVersion": 1, "#, ours),
+        ("tree-defines-rojo", "", as_rojo_has_it),
+    ] {
+        let fx = empty_folder(tag);
+        write_files(
+            &fx,
+            &[
+                ("renium.project.jsonc", &format!("{{{version}{TREE}}}")),
+                ("prices.model.json", prices),
+            ],
+        );
+        let project = fx.path("renium.project.jsonc");
+        let of = |words: &[&str]| fx.text(&[words, &["--project", &project]].concat());
+        of(&["ba", "ReplicatedStorage", "-n", "Own", "-c", "Folder"]).ok();
+        for (named, file) in defined {
+            assert_eq!(
+                of(&["bs", "ReplicatedStorage", named, "-p", "Archivable=false"]).err(),
+                format!(
+                    "{named} is defined in {file}, not in the ReplicatedStorage store; change it there"
+                )
+            );
+        }
+    }
+}
+
+#[test]
 fn a_check_takes_what_git_has_as_changed_in_the_project() {
     let fx = empty_folder("check-git");
     let script = |name: &str| format!("game/src/ReplicatedStorage/{name}.luau");

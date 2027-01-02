@@ -369,19 +369,4 @@ function BridgePropertySchema.buildCandidatesFromSchemas(schemas)
 	end)
 end
 
-function BridgePropertySchema.mergeSchemas(baseSchemas, overrideSchemas)
-	return perClass(function(className)
-		local merged, indexByName = {}, {}
-		for _, schemas in { baseSchemas, overrideSchemas } do
-			for _, entry in schemas[className] or {} do
-				local key = string.lower(entry[1])
-				indexByName[key] = indexByName[key] or #merged + 1
-				merged[indexByName[key]] = entry
-			end
-		end
-		table.sort(merged, byName)
-		return if #merged > 0 then merged else nil
-	end)
-end
-
 return BridgePropertySchema

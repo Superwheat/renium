@@ -48,6 +48,8 @@
 - **`rbx re -o film.mp4`** puts the film there. It ended the recording and wrote nothing at that path. With an ending that is neither `.mp4` nor `.png` it now refuses and the recording goes on.
 - **Settings of older versions in the editor.** The extension no longer refuses a settings file that still holds one that is gone, such as `playTeleportNative`.
 - **Commit & Push in the editor works in a project without an `instances` folder.** It ended with "pathspec 'instances' did not match any files".
+- **What the saved camera refers to**, such as its `CameraSubject`, stays the same instance in `rbx pl` and Live Sync. When Studio had added or removed instances before that one, another was saved in its place. In services with 4,096 instances or more, a BrickColor attribute of the camera also became a plain number.
+- **Instances from a mapped model file, in a project file of Rojo's form.** Changing one offline names the file it comes from. It said that the instance was missing and that `rbx pl` would bring it.
 - **Git in the editor for a project opened by another path.** Under a short Windows name (`C:\Users\SOMEBO~1\...`) or through a link to a folder above it, every Git action ended with "Configured projectRoot is outside the Git repository".
 - **New modules with children in `rbx play --with`.** A module and the scripts below it, new or taken into a folder of its own, stand as in the project. The children could land in a folder of the same name beside it, so `require` found nothing in the module.
 - **`rbx test --offline --with`** runs the tests with the scripts tried. It left the option out and answered for the project's. Options that only a Play has, such as `--setup` or `--net`, are refused instead of ignored.

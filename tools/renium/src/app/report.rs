@@ -1243,6 +1243,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_crash_report_stays_json_however_it_was_written() {
+        assert_eq!(crash_report_text(br#"{"at":"push"}"#), r#"{"at":"push"}"#);
+        let long = format!("\"{}\"", "a".repeat(CRASH_BYTES));
+        for (written, is_cut) in [(long.as_str(), true), ("{\"at\":", false)] {
+            let told = crash_report_text(written.as_bytes());
+            let told: Value = serde_json::from_str(&told).unwrap();
+            assert_eq!(told["truncated"], is_cut);
+            assert_eq!(told["originalBytes"], written.len());
+            let head = told["head"].as_str().unwrap();
+            assert_eq!(head, &written[..written.len().min(CRASH_BYTES)]);
+        }
+    }
+
+    #[test]
     fn upload_receipts_must_name_the_sent_report() {
         let receipt = upload_receipt(
             br#"{"ok":true,"id":"RNM-20261021-AB12CD","key":"reports/2026/10/21/RNM-20261021-AB12CD.zip","bytes":4096,"sha256":"00","receivedAt":"2026-10-21T03:00:00.000Z"}"#,
