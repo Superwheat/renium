@@ -587,6 +587,44 @@ pub(crate) fn play_info(
 }
 
 #[test]
+fn a_wait_names_what_keeps_the_studio_or_the_project_busy() {
+    let (bridge, place) = (fixture(), project_gate("place"));
+    let waits = |project| bridge.busy_text("one", project);
+    assert_eq!(waits(None), "Waiting for another request to Studio to end");
+    let own = bridge.try_acquire_edit_gate(None, "place", "pushEditorChanges");
+    let busy = waits(Some(place.as_str()));
+    assert!(
+        busy.starts_with("Waiting for this project, where `"),
+        "{busy}"
+    );
+    assert!(busy.ends_with("` has run for 0 s"), "{busy}");
+    let studio = bridge.try_acquire_runtime_gate("one", "executeLuau");
+    let busy = waits(Some(place.as_str()));
+    assert!(busy.starts_with("Waiting for Studio, where `"), "{busy}");
+    drop((own, studio));
+}
+
+#[test]
+fn a_studio_is_found_by_its_process_while_one_edit_window_is_its() {
+    let bridge = fixture();
+    let found = |pid| {
+        let found = bridge.runtime_id_for_studio_pid(BridgeTarget::Edit, pid);
+        found.map_err(|error| error.to_string())
+    };
+    let _one = connect_from(71, &bridge, 0, edit_info("one", 1));
+    let played = play_info("played", "two", BRIDGE_ROLE_PLAY_SERVER, "", 2);
+    let _played = connect_from(72, &bridge, 1, played);
+    assert_eq!(found(71), Ok("one".to_string()));
+    let none = "Studio process 72 has no connected edit bridge";
+    assert_eq!(found(72), Err(none.to_string()));
+    let _two = connect_from(71, &bridge, 1, edit_info("two", 2));
+    assert_eq!(
+        found(71),
+        Err("Studio process 71 has 2 edit runtimes".to_string())
+    );
+}
+
+#[test]
 fn a_studio_goes_on_to_the_daemon_that_launched_it() {
     let holder = listening_fixture();
     let info = edit_info("launched", 20);

@@ -394,6 +394,39 @@ mod tests {
     }
 
     #[test]
+    fn a_launched_studio_is_awaited_while_it_runs_and_has_not_come() {
+        let mut ended = crate::tests::support::sleeper();
+        let own = std::process::id();
+        let of_these = |pids: Vec<u32>| {
+            let mut pids = pids;
+            pids.retain(|pid| [own, ended.id()].contains(pid));
+            pids
+        };
+        let launched = |pid: u32, at: Instant| {
+            FORWARDER.lock_recover().awaited.push((pid, at));
+        };
+        launched(own, Instant::now());
+        launched(ended.id(), Instant::now());
+        assert_eq!(of_these(still_awaited()), [own, ended.id()]);
+        ended.kill().unwrap();
+        ended.wait().unwrap();
+        let awaited = still_awaited();
+        assert!(awaited.contains(&own) && !awaited.contains(&ended.id()));
+        FORWARDER
+            .lock_recover()
+            .awaited
+            .retain(|(pid, _)| *pid != own);
+        if let Some(long_ago) = Instant::now().checked_sub(LAUNCH_LIMIT) {
+            launched(own, long_ago);
+            assert!(!still_awaited().contains(&own));
+        }
+        FORWARDER
+            .lock_recover()
+            .awaited
+            .retain(|(pid, _)| *pid != own);
+    }
+
+    #[test]
     fn a_stand_in_gives_its_port_to_a_starting_daemon() {
         let stand_in = StandIn::start();
         // On a busy machine the stand-in may let go only after the asker gave up.

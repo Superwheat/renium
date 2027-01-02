@@ -197,8 +197,14 @@ mod tests {
         }
         assert_eq!(boxes(is_left).len(), 2);
         assert!(own_box.try_wait().unwrap().is_none());
-        assert!(stands(own, true));
-        let answer = own_box.wait().unwrap();
+        end_chunk(own, Duration::ZERO);
+        let answer = loop {
+            if let Some(answer) = own_box.try_wait().unwrap() {
+                break answer;
+            }
+            assert!(started.elapsed() < Duration::from_secs(40));
+            std::thread::sleep(Duration::from_millis(50));
+        };
         #[cfg(windows)]
         assert_eq!(answer.code(), Some(6));
         #[cfg(unix)]
