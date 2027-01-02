@@ -651,6 +651,113 @@ pub(super) fn gone_with_stores<'a>(
         .filter(gone)
 }
 
+/// A store goes with the library it is of once the files lost that, and nothing else
+/// does.
+#[test]
+fn the_store_of_a_library_goes_with_it_alone() -> Result<()> {
+    use crate::tests::support::{settings_document, settings_instance};
+    let store = |rows: &[&str]| {
+        let root = settings_instance("lib", "Lib", "ModuleScript", None);
+        let rows = rows.iter();
+        let rows = rows.map(|name| settings_instance(*name, *name, "Folder", Some(0)));
+        let store = settings_document([root].into_iter().chain(rows).collect());
+        SnapshotEntry::file(encode_settings_bytecode(&store).unwrap())
+    };
+    let own = PathBuf::from("lib/instances/Lib.renium");
+    let (project, root_project) = ("lib/default.project.json", "default.project.json");
+    let script = PathBuf::from("lib/src/init.luau");
+    let text = || SnapshotEntry::file(b"{}".to_vec());
+    let side = |names: &[&str], stores: &[(&Path, SnapshotEntry)]| {
+        let named = names.iter().map(|name| (PathBuf::from(name), text()));
+        let stores = stores.iter();
+        let stores = stores.map(|(path, store)| (path.to_path_buf(), store.clone()));
+        ProjectSnapshot {
+            entries: named.chain(stores).collect(),
+        }
+    };
+    let (empty, edited) = (store(&[]), store(&["Studios"]));
+    let (is, edited) = ((&*own, empty.clone()), (&*own, edited));
+    let all = [project, root_project];
+    let last = side(&all, &[is.clone(), (&script, text())]);
+    for (what, files, studio, merged, goes) in [
+        (
+            "the library is gone",
+            side(&all[1..], &[]),
+            true,
+            Some(&is),
+            true,
+        ),
+        (
+            "Studio has it no more",
+            side(&all[1..], &[]),
+            false,
+            Some(&is),
+            true,
+        ),
+        (
+            "Studio has more in it",
+            side(&all[1..], &[]),
+            true,
+            Some(&edited),
+            false,
+        ),
+        (
+            "the merge left it out",
+            side(&all[1..], &[]),
+            true,
+            None,
+            false,
+        ),
+        ("the library stays", side(&all, &[]), true, Some(&is), false),
+        (
+            "its store stays",
+            side(&all[1..], std::slice::from_ref(&is)),
+            true,
+            Some(&is),
+            false,
+        ),
+        (
+            "another project is gone",
+            side(&all[..1], &[]),
+            true,
+            Some(&is),
+            false,
+        ),
+    ] {
+        let stores = |has: bool| has.then(|| is.clone()).into_iter().collect::<Vec<_>>();
+        let studio_has = studio;
+        let studio = side(&[], &stores(studio));
+        let sides = SnapshotSides {
+            baseline: Some(&last),
+            editor: &files,
+            studio: &studio,
+            paired: None,
+            aligned: None,
+            lost: &[],
+            circles: &[],
+            beside: None,
+        };
+        let held = merged.cloned().into_iter().collect::<Vec<_>>();
+        let held = [&held[..], &[(&*script, text())]].concat();
+        let mut merged = side(&[], &held);
+        let before = merged.clone();
+        let mut changes = MergeChanges::default();
+        changes
+            .aligned_studio
+            .insert(own.clone(), settings_document(Vec::new()));
+        drop_stores_of_libraries(&sides, &mut merged, &mut changes)?;
+        let mut expected = before;
+        if goes {
+            expected.entries.remove(&own);
+        }
+        assert!(merged == expected, "{what}");
+        assert_eq!(changes.aligned_studio.contains_key(&own), !goes, "{what}");
+        let told = (goes && studio_has).then(|| own.clone());
+        assert_eq!(changes.studio, told.into_iter().collect(), "{what}");
+    }
+    Ok(())
+}
+
 #[test]
 fn only_a_folder_stands_for_a_script_whose_file_is_gone() {
     let [folder, script, part] = ["Folder", "ModuleScript", "Part"].map(|class| {

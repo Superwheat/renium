@@ -6317,6 +6317,10 @@ mod stores_read_tests {
         let tag_policy = bulk_patches_sourcemap_policy(&[make_patch(BulkColumnKind::Tag, "Tags")]);
         assert_eq!(tag_policy, BulkSourcemapPolicy::MetadataOnly);
         assert!(bulk_patches_allow_preserved_sourcemap(tag_policy, &empty));
+        assert_eq!(
+            bulk_patches_sourcemap_policy(&[]),
+            BulkSourcemapPolicy::Deny
+        );
         let mut with_assertions = make_patch(BulkColumnKind::Attribute, "@attributes");
         with_assertions.columns.insert(
             0,

@@ -137,3 +137,58 @@ pub(super) fn probe(
 fn a_window_keeps_its_picture_while_others_are_drawn_and_taken() {
     crate::tests::support::native_test_passes("renium-film-test");
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+
+    /// This program lists the limit as Studio's does.
+    #[repr(C)]
+    struct Row {
+        name: &'static u8,
+        length: usize,
+        value: &'static AtomicU32,
+    }
+    static NAME: [u8; 24] = *b"\0TaskSchedulerTargetFps\0";
+    static VALUE: AtomicU32 = AtomicU32::new(0);
+    static ROW: Row = Row {
+        name: &NAME[1],
+        length: NAME.len() - 2,
+        value: &VALUE,
+    };
+
+    #[test]
+    fn the_limit_is_told_only_of_the_program_that_runs() -> Result<()> {
+        let pid = std::process::id();
+        let (memory, loaded) = (ProcessMemory::open(pid)?, modules(pid)?);
+        let program = std::env::current_exe()?;
+        let named = |name: &str| {
+            let found = loaded
+                .iter()
+                .find(|module| module.name.eq_ignore_ascii_case(name));
+            found.cloned().context(name.to_string())
+        };
+        let own = named(&program.file_name().unwrap().to_string_lossy())?;
+        let place = std::ptr::from_ref(std::hint::black_box(&ROW).value) as usize;
+        assert_eq!(limit(&memory, &own)?, place);
+        let replaced = ModuleEntry {
+            path: own.path.clone(),
+            ..named("kernel32.dll")?
+        };
+        let refused = limit(&memory, &replaced).unwrap_err().to_string();
+        assert!(refused.contains("restart Studio"), "{refused}");
+
+        let refused = probe(&memory, &[], &own).unwrap_err().to_string();
+        assert!(refused.contains("Direct3D 11"), "{refused}");
+        let draws = ModuleEntry {
+            name: "D3D11.dll".into(),
+            ..own.clone()
+        };
+        assert!(probe(&memory, &[draws], &own)?["limitRva"].is_null());
+        let (file, unstarted) = file::FileMemory::program(&program)?;
+        let found = probe(&ProcessMemory::of_file(file), &[], &unstarted)?;
+        assert_eq!(found["limitRva"], place - own.base);
+        Ok(())
+    }
+}

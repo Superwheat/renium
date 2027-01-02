@@ -258,7 +258,7 @@ def input_and_what_it_shows(ctx: Context):
     it, --failure-shot shows why one failed, a point names what it hit, and wait gives a value and a picture."""
     ctx.open_studio()
     ctx.luau(
-        "local s = Instance.new('ScreenGui') s.Name = 'Shop' s.ResetOnSpawn = false s.IgnoreGuiInset = true local b = Instance.new('TextButton') b.Name = 'Buy' b.Text = 'Buy' b.Size = UDim2.fromOffset(200, 100) b.Position = UDim2.fromOffset(200, 150) b.BackgroundColor3 = Color3.new(1, 0, 0) b.AutoButtonColor = false b.TextTransparency = 1 b.BorderSizePixel = 0 b.Parent = s "
+        "local s = Instance.new('ScreenGui') s.Name = 'Shop' s.ResetOnSpawn = false s.IgnoreGuiInset = true s.DisplayOrder = 10 local b = Instance.new('TextButton') b.Name = 'Buy' b.Text = 'Buy' b.Size = UDim2.fromOffset(200, 100) b.Position = UDim2.fromOffset(200, 150) b.BackgroundColor3 = Color3.new(1, 0, 0) b.AutoButtonColor = false b.TextTransparency = 1 b.BorderSizePixel = 0 b.Parent = s "
         "local c = Instance.new('LocalScript') c.Source = [[script.Parent.Buy.Activated:Connect(function() script.Parent.Buy.BackgroundColor3 = Color3.new(0, 0, 1) end)]] c.Parent = s s.Parent = game.StarterGui return true"
     )
     _played(ctx)

@@ -431,7 +431,7 @@ impl ExportProjectStage {
 
     /// Like `create`, but copies existing files in the background. Only callers
     /// that wait through `copy_gate` before touching staged files may use it.
-    fn create_with_background_copy(
+    pub(crate) fn create_with_background_copy(
         project_root: &Path,
         src_dir: &Path,
         services: &[String],

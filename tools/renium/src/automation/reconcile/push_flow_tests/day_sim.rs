@@ -4817,6 +4817,75 @@ fn what_may_have_moved_into_a_lost_store_is_kept() -> Result<()> {
     Ok(())
 }
 
+/// The push is for the other service alone, so the script that left is all it takes from
+/// this one.
+#[test]
+fn what_went_with_a_lost_store_stays_when_a_script_leaves_its_service() -> Result<()> {
+    let of_one = "ps instances/ServerStorage.renium src/ServerStorage";
+    let commands = [
+        of_one,
+        "ps -s ServerStorage",
+        "ps src/ServerStorage",
+        "ps",
+        "lon",
+    ];
+    // A push that knows what Studio holds looks at every service.
+    let commands = commands.map(|command| [false, true].map(|known| (command, known)));
+    for (command, known) in commands.into_iter().flatten() {
+        for gone in [&["Shop.luau"][..], &["Shop.luau", "Box/Bag/init.luau"], &[]] {
+            let fixture = day_fixture()?;
+            let mut day = day_of(
+                &fixture,
+                &[
+                    ("shop", "Shop", "ModuleScript", "root"),
+                    ("box", "Box", "Folder", "root"),
+                    ("tool", "Tool", "ModuleScript", "box"),
+                    ("bag", "Bag", "ModuleScript", "box"),
+                    ("coin", "Coin", "ModuleScript", "bag"),
+                    ("level", "Level", "StringValue", "root"),
+                    ("sign", "Sign", "ObjectValue", "root2"),
+                ],
+            )?;
+            (day.studio.borrow_mut().nodes.get_mut("sign").unwrap()).value = Some("bag".into());
+            if known {
+                day.run(KNOWN)?;
+            }
+            day.run("pl")?;
+            let texts = |day: &Day<'_>| {
+                let studio = day.studio.borrow();
+                ["shop", "bag", "coin"].map(|id| studio.nodes.get(id).map(|it| it.source.clone()))
+            };
+            let before = texts(&day);
+            let source = day.root.join("src/ReplicatedStorage");
+            fs::create_dir_all(day.root.join("src/ServerStorage"))?;
+            fs::rename(
+                source.join("Box/Tool.luau"),
+                day.root.join("src/ServerStorage/Tool.luau"),
+            )?;
+            fs::remove_file(day.root.join(&day.scopes["ReplicatedStorage"][0]))?;
+            for file in gone {
+                fs::remove_file(source.join(file))?;
+            }
+            for (round, command) in [command, "ps", of_one].into_iter().enumerate() {
+                let what = format!("{command} {known} {gone:?} {round}");
+                if round > 0 {
+                    let tool = day.root.join("src/ServerStorage/Tool.luau");
+                    fs::write(tool, format!("return {round}\n"))?;
+                }
+                day.run(command).context(what.clone())?;
+                let [_, studio] = day.stand()?;
+                assert!(studio.contains("ServerStorage/Tool"), "{what}: {studio:?}");
+                assert!(
+                    studio.contains("ReplicatedStorage/Level"),
+                    "{what}: {studio:?}"
+                );
+                assert_eq!(texts(&day), before, "{what}: {studio:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn what_a_lost_store_had_below_one_that_moved_out_of_it_stays_in_studio() -> Result<()> {
     for command in ["ps", "lon"] {
@@ -11940,14 +12009,14 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 43] = [
+    const FAILED: [u64; 44] = [
         3100001318, 1800160134, 1800120159, 2600000757, 2600001010, 1910000050, 1910000131,
         1690000017, 1680000304, 1680000104, 1670000153, 1640000007, 1630000314, 1610000621,
         1610000213, 1542000210, 1570000274, 1580000279, 1610000307, 1610000338, 1610000437,
         1610000521, 8700000556, 8700001562, 8700002282, 8700003568, 8700003634, 8700004094,
         8700004153, 8900000087, 8900000282, 8900000303, 8900000786, 8900000914, 1800050096,
         1800030355, 1800080137, 1800060212, 1800100201, 1800130016, 2900000427, 3100000350,
-        3100000860,
+        3100000860, 366,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))

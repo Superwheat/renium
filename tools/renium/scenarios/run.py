@@ -622,7 +622,12 @@ def assign_shards(scenarios: list, count: int, seed: int) -> list:
 def order_within_shard(rows: list, seed: int) -> list:
     """Rows expected to run for minutes start first so their wait overlaps
     other work; globally exclusive rows run last, when few readers remain for
-    their gate to wait on; everything else keeps a random order."""
+    their gate to wait on; everything else keeps a random order. A file
+    order.txt beside this one names rows in the order to repeat."""
+    given = HERE / "order.txt"
+    if given.is_file():
+        named = given.read_text(encoding="utf-8").strip().split(",")
+        return sorted((s for s in rows if s.id in named), key=lambda s: named.index(s.id))
     durations = load_durations()
     rows = list(rows)
     random.Random(seed).shuffle(rows)

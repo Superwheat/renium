@@ -403,7 +403,7 @@ pub(super) fn leave_out_told(
             change.instances.retain(|gone| {
                 let mut kind = row(&change.service, gone);
                 let place = (&*change.service, &*gone.path_segments, &*gone.settings_id);
-                if let Some(class) = classes.get(&place).filter(|_| by_id) {
+                if let Some(class) = classes.get(&place) {
                     (*class).clone_into(&mut kind.2);
                 }
                 let Some(ids) = rows.get_mut(&kind) else {
@@ -2641,6 +2641,115 @@ mod review_threshold_tests {
         Ok(())
     }
 
+    /// A push names what went along with the folder it stands in by where Studio
+    /// still has it, and nothing else.
+    #[test]
+    fn what_goes_along_with_its_folder_is_named_by_its_old_place() {
+        use crate::tests::support::{settings_document, settings_instance};
+        let store = |name: &str, above: usize| {
+            settings_document(vec![
+                settings_instance("root", "Workspace", "Workspace", None),
+                settings_instance("still", "Still", "Folder", Some(0)),
+                settings_instance("beside", "Beside", "Folder", Some(1)),
+                settings_instance("moved", name, "Folder", Some(above)),
+                settings_instance("inside", "Inside", "Folder", Some(3)),
+            ])
+        };
+        let held = store("Old", 0);
+        for (name, above, is_told) in [("Old", 0, false), ("New", 0, true), ("Old", 1, true)] {
+            let mut plan = ReconcilePushPlan::default();
+            append_places_moved_along("Workspace", &store(name, above), &held, &mut plan);
+            let told = (plan.previous_paths.iter())
+                .map(|((_, id), place)| (id.as_str(), place.path_segments.join("/")));
+            let inside = is_told.then(|| ("inside", "Workspace/Old/Inside".to_string()));
+            assert_eq!(
+                told.collect::<Vec<_>>(),
+                Vec::from_iter(inside),
+                "{name} {above}"
+            );
+        }
+    }
+
+    /// Only the files that describe instances are taken back to what they were to
+    /// tell what these change: what a store or a library that stays has now is no
+    /// change of theirs.
+    #[test]
+    fn a_described_file_tells_nothing_of_what_changed_beside_it() -> Result<()> {
+        const SERVICE: &str = "ReplicatedStorage";
+        const LIBRARY: &str = "src/shared/Lib/default.project.json";
+        let root = crate::tests::support::temp_dir("described-beside");
+        let _cleanup = crate::system::files::OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        fs::create_dir_all(config::remembered_files(&root))?;
+        fs::create_dir_all(root.join("src/shared/Lib/lib"))?;
+        fs::create_dir_all(root.join("instances"))?;
+        fs::write(
+            root.join("default.project.json"),
+            r#"{"name":"x","tree":{"$className":"DataModel","ReplicatedStorage":{"Shared":{"$path":"src/shared"}}}}"#,
+        )?;
+        for (path, text) in [
+            ("src/shared/Main.luau", "return 1"),
+            ("src/shared/Note.txt", "a"),
+            ("src/shared/Lib/lib/init.luau", "return 1"),
+            ("src/shared/Lib/lib/In.luau", "return 1"),
+            (LIBRARY, r#"{"name":"Lib","tree":{"$path":"lib"}}"#),
+        ] {
+            fs::write(root.join(path), text)?;
+        }
+        let services = [SERVICE.to_string()];
+        let store = PathBuf::from("instances/ReplicatedStorage.renium");
+        let mut made = config::composed_services(&root, &services, &[])?[SERVICE].clone();
+        let mut mark = |value: u8| -> Result<()> {
+            let row = made.instances.iter_mut().find(|row| row.name == "Main");
+            let attributes = &mut row.context("No Main")?.attributes;
+            attributes.insert("N".into(), json!(value));
+            made.write_file(&root.join(&store)).map(drop)
+        };
+        mark(1)?;
+        let held = capture_snapshot(&root, &["src".into(), "instances".into()])?;
+        mark(2)?;
+        fs::write(root.join("src/shared/Main.luau"), "return 2")?;
+        fs::write(root.join("src/shared/Note.txt"), "b")?;
+        fs::write(
+            root.join(LIBRARY),
+            r#"{"name":"Lib","tree":{ "$path":"lib"}}"#,
+        )?;
+        fs::remove_file(root.join("src/shared/Lib/lib/In.luau"))?;
+        let described = ["src/shared/Note.txt", LIBRARY].map(PathBuf::from);
+        let described = HashSet::from(described);
+        let beside = [&*store, "src/shared/Main.luau".as_ref()];
+        let changed = beside.into_iter().map(Path::to_path_buf);
+        let changed = changed.chain(described.iter().cloned());
+        let changed = changed
+            .chain(["src/shared/Lib/lib/In.luau".into()])
+            .collect::<HashSet<PathBuf>>();
+        let stage = ExportProjectStage::create(&root, Path::new("src"), &services)?;
+        let folders = (stage.project_root.as_path(), root.as_path());
+        let was = services_as_held(&stage, folders, &held, (&described, &changed), &services)?;
+        let now = config::services_to_send(folders, &services, &[])?;
+        let rows = |documents: &HashMap<String, SettingsBytecode>| {
+            let rows = documents[SERVICE].instances.iter();
+            let rows = rows.filter(|row| row.name != "Note");
+            let rows = rows.map(|row| {
+                let (own, values) = (&row.name, (&row.properties, &row.attributes));
+                format!("{own} {values:?}")
+            });
+            rows.collect::<Vec<_>>()
+        };
+        assert_eq!(rows(&was), rows(&now));
+        let note = |documents: &HashMap<String, SettingsBytecode>| {
+            let rows = documents[SERVICE].instances.iter();
+            let mut notes = rows.filter(|row| row.name == "Note");
+            notes.next().map(|row| row.properties["Value"].clone())
+        };
+        assert_eq!(
+            [note(&was), note(&now)],
+            [Some(json!("a")), Some(json!("b"))]
+        );
+        Ok(())
+    }
+
     /// A folder without files is an instance where the project maps it alone.
     #[test]
     fn an_empty_folder_that_is_mapped_is_sent() -> Result<()> {
@@ -2887,13 +2996,15 @@ mod review_threshold_tests {
         let services = [SERVICE.to_string()];
         let source = Path::new("src");
         for (tree, files, expected) in rows {
-            for replace in [false, true] {
-                let case = format!("{tree} {files:?} {replace}");
+            // Studio can have lost again what the last push gave it.
+            for (replace, is_lost) in [(false, false), (true, false), (false, true)] {
+                let case = format!("{tree} {files:?} {replace} {is_lost}");
                 let root = crate::tests::support::temp_dir("first-push-folders");
                 let _cleanup = crate::system::files::OnDrop::new(|| {
                     let _ = fs::remove_dir_all(&root);
                 });
                 fs::create_dir_all(root.join("src"))?;
+                fs::create_dir_all(config::remembered_files(&root))?;
                 for file in files {
                     let path = root.join(file);
                     if file.ends_with('/') {
@@ -2907,6 +3018,10 @@ mod review_threshold_tests {
                     root.join("renium.project.jsonc"),
                     format!(r#"{{"schemaVersion":1,"tree":{{"{SERVICE}":{tree}}}}}"#),
                 )?;
+                if is_lost {
+                    let sent = ExportProjectStage::create(&root, source, &services)?;
+                    config::services_to_send((&sent.project_root, &root), &services, &[])?;
+                }
                 let mut stage = ExportProjectStage::create(&root, source, &services)?;
                 let captured = stage.import_project_root.join(SERVICE);
                 fs::remove_dir_all(&captured)?;

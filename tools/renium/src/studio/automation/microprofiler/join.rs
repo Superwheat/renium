@@ -45,12 +45,12 @@ pub(super) struct Join {
     walk: Walk,
 }
 
-/// A long frame: when it began, how long it took and the script that worked
-/// the most in it.
+/// A long frame: when it began, how long it took and the seconds each script
+/// worked in it.
 struct Frozen {
     begin: f64,
     length: f64,
-    worked: Option<(String, f64)>,
+    work: HashMap<String, f64>,
 }
 
 /// Whether a script stops in this call until there is an answer.
@@ -138,17 +138,14 @@ impl Join {
                 .collect();
             ran.sort_by(|a, b| a.begin.total_cmp(&b.begin));
             if length >= FROZEN_SECONDS {
-                let mut work: HashMap<&str, f64> = HashMap::default();
+                let mut work: HashMap<String, f64> = HashMap::default();
                 for run in &ran {
-                    *work.entry(&run.script).or_default() += run.end - run.begin;
+                    *work.entry(run.script.clone()).or_default() += run.end - run.begin;
                 }
                 self.frozen.push(Frozen {
                     begin,
                     length,
-                    worked: work
-                        .into_iter()
-                        .max_by(|a, b| a.1.total_cmp(&b.1))
-                        .map(|(script, seconds)| (script.to_owned(), seconds)),
+                    work,
                 });
             }
             for run in ran {
@@ -248,10 +245,10 @@ impl Join {
             .iter()
             .take(LISTED / 2)
             .map(|frame| {
-                let worked = (frame.worked.iter())
-                    .filter(|(script, seconds)| {
-                        paths[script].is_string() && *seconds >= frame.length / 10.0
-                    })
+                let worked = (frame.work.iter())
+                    .filter(|(script, _)| paths[*script].is_string())
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .filter(|(_, seconds)| **seconds >= frame.length / 10.0)
                     .map(|(script, seconds)| {
                         format!(", {} s of it in {}", rounded(*seconds), path(script))
                     });
@@ -259,7 +256,7 @@ impl Join {
                     "{} s from {}{}",
                     rounded(frame.length),
                     rounded(frame.begin),
-                    worked.collect::<String>()
+                    worked.unwrap_or_default()
                 )
             })
             .collect();
@@ -367,10 +364,11 @@ mod tests {
             ]
         };
         // A second has 100 000 ticks: the first call waits for 0.68 s, 0.5 s of
-        // it in a frozen frame; what the third resumption waited in was not
-        // recorded.
+        // it in a frozen frame, where a script of Roblox worked longer than the
+        // game's; what the third resumption waited in was not recorded.
         let mut frozen: Vec<Did> = asks("InvokeServer", "RemoteFunction");
-        frozen.extend([Enter(100, 0), Leave(30_100, 0)]);
+        frozen.extend([Enter(100, 0), Leave(20_100, 0)]);
+        frozen.extend([Enter(20_100, 3), Leave(49_100, 3)]);
         let mut frames: Vec<(u64, Vec<Vec<Did>>)> = vec![
             (50_000, vec![frozen]),
             (9_000, vec![asks("Connect", "RBXScriptSignal")]),
@@ -409,7 +407,7 @@ mod tests {
         );
         assert_eq!(
             told["frozen"],
-            json!(["0.5 s from 0, 0.3 s of it in StarterPlayer.StarterPlayerScripts.Client"])
+            json!(["0.5 s from 0, 0.2 s of it in StarterPlayer.StarterPlayerScripts.Client"])
         );
         assert_eq!(told["assets"], "requested until 1.2, up to 7 at once");
         assert!(

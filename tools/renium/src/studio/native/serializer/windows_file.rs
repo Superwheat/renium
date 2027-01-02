@@ -77,14 +77,21 @@ pub(super) struct FileMemory {
 }
 
 impl FileMemory {
-    pub(super) fn open(studio: &Path) -> Result<(Self, Vec<ModuleEntry>)> {
+    /// A program alone, without the objects that only Studio has.
+    pub(super) fn program(path: &Path) -> Result<(Self, ModuleEntry)> {
         let mut memory = Self {
             images: Vec::new(),
             layout: LAYOUT,
             written: RefCell::default(),
             members: RefCell::default(),
         };
-        let mut loaded = vec![memory.load(studio, None)?];
+        let program = memory.load(path, None)?;
+        Ok((memory, program))
+    }
+
+    pub(super) fn open(studio: &Path) -> Result<(Self, Vec<ModuleEntry>)> {
+        let (mut memory, program) = Self::program(studio)?;
+        let mut loaded = vec![program];
         let directory = studio.parent().unwrap_or(Path::new("."));
         for library in [
             "mimalloc.dll",

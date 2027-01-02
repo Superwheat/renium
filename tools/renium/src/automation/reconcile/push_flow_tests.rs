@@ -5691,6 +5691,87 @@ fn imported_large_store_keeps_retained_previous_and_catches_unchanged_missing_fi
     Ok(())
 }
 
+/// Only a large store that was read whole is checked row by row, and lets go of
+/// what the push wants of it.
+#[test]
+fn a_store_is_checked_by_its_rows_where_it_is_large_and_read_whole() -> Result<()> {
+    use crate::tests::support::{settings_document, settings_instance};
+    let path = PathBuf::from("src/Workspace/Workspace.renium");
+    for (count, is_unread, keeps) in [(1, false, true), (3, true, true), (3, false, false)] {
+        let rows = (0..count).map(|row: usize| {
+            let name = ["Workspace", "A", "B"][row];
+            let class = if row == 0 { "Workspace" } else { "Folder" };
+            settings_instance(name, name, class, (row > 0).then_some(0))
+        });
+        let mut document = settings_document(rows.collect());
+        let bytes = encode_settings_bytecode(&document)?;
+        if is_unread {
+            crate::settings::held::stand_unchanged(&mut document.instances[2].properties);
+        }
+        let project = ProjectSnapshot {
+            entries: PathMap::from([(path.clone(), SnapshotEntry::file(bytes))]),
+        };
+        let mut previous = document.clone();
+        previous.instances.truncate(3);
+        let change = PreparedEditorSettingsChange {
+            previous,
+            current: document,
+        };
+        let (_, checked) =
+            split_prepared_settings_for_push([(path.clone(), change)].into(), &project)?;
+        let desired = checked.get(&path).and_then(|it| it.desired.as_ref());
+        assert_eq!(desired.is_some(), keeps, "{count} {is_unread}");
+    }
+    Ok(())
+}
+
+/// The stage gets what Studio read back also where it holds no script of the files:
+/// a folder that is new, and a script that changed in one the files have.
+#[test]
+fn a_readback_brings_new_folders_and_changed_scripts_into_the_stage() -> Result<()> {
+    let root = crate::tests::support::temp_dir("readback-folders");
+    let _cleanup = OnDrop::new(|| {
+        let _ = fs::remove_dir_all(&root);
+    });
+    let service = Path::new("src/ReplicatedStorage");
+    let (script, new) = (service.join("Kit/A.luau"), service.join("New"));
+    fs::create_dir_all(root.join(service.join("Kit")))?;
+    fs::write(root.join(&script), "return 1")?;
+    let services = ["ReplicatedStorage".to_string()];
+    let mut stage =
+        ExportProjectStage::create_with_background_copy(&root, Path::new("src"), &services)?;
+    assert!(stage.virtual_scripts().is_some());
+    let files = capture_snapshot(&root, stage.publish_paths())?;
+    let mut readback = files.clone();
+    let changed = SnapshotEntry::file(b"return 2".to_vec());
+    readback.entries.insert(script.clone(), changed);
+    readback
+        .entries
+        .insert(new.clone(), SnapshotEntry::Directory);
+    super::push_flow::stage_verified_import_readback(&mut stage, &readback, files.entries.keys())?;
+    stage.publish(&root, false)?;
+    assert_eq!(fs::read_to_string(root.join(&script))?, "return 2");
+    assert!(root.join(&new).is_dir());
+    Ok(())
+}
+
+#[test]
+fn what_studio_did_not_take_is_still_to_be_told() {
+    use super::push_flow::summary_has_pending_or_unsupported as is_open;
+    for name in [
+        "protectedPending",
+        "supplementalImportPendingWrites",
+        "unsupportedProperties",
+        "leftByFilters",
+    ] {
+        assert!(
+            is_open(&Map::from_iter([(name.into(), json!(1))])),
+            "{name}"
+        );
+    }
+    assert!(!is_open(&Map::from_iter([("changed".into(), json!(1))])));
+}
+
 /// What a file made of a place that was saved with it is known when the file
 /// is long gone from the last sync.
 #[test]

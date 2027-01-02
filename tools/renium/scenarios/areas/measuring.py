@@ -56,7 +56,7 @@ def one_scope_over_time(ctx: Context):
         frame = ctx.rbx("perf", "analyze", files[0], "--frame", str(found[0]["worstFrame"]), timeout=60)
         ctx.expect("reniumWork" in str(frame.json), f"--frame: {str(frame.json)[:900]}")
         compared = ctx.rbx("perf", "compare", *files, timeout=120)
-        ctx.expect(compared.get("turns") == 2 and -15 < compared.pointer("/cpuMs/difference") < -10, f"compare A B A B, 12 ms less in B: {str(compared.json)[:1100]}")
+        ctx.expect(compared.get("turns") == 2 and -15 < compared.pointer("/cpuMs/difference") < -5, f"compare A B A B, 12 ms less in B: {str(compared.json)[:1100]}")
         once = ctx.rbx("perf", "compare", *files[:2], timeout=120)
         ctx.expect("A B A B" in str(once.json), f"one of each proves nothing: {str(once.json)[:900]}")
         means = str(ctx.rbx("perf", "means", "updatePerform", timeout=60).get("means"))

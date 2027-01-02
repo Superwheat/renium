@@ -232,11 +232,12 @@ mod tests {
         ] {
             assert!(!is_kept(source, root), "{source} of {root}");
         }
-        let system = if cfg!(windows) {
-            "Program Files (x86)/a"
+        let (system, work) = if cfg!(windows) {
+            ("Program Files (x86)/a", "ProgramData/work")
         } else {
-            "etc/a"
+            ("etc/a", "var/work")
         };
+        assert!(!is_kept(&format!("{work}/shared"), &format!("{work}/game")));
         for (source, root) in [
             ("home/me/.keys/one", "home/me/game"),
             ("home/me/Documents", "home/me/Downloads/game"),
@@ -249,6 +250,7 @@ mod tests {
             ("home", "home/me/game"),
             ("", "srv/game"),
             (system, "srv/game"),
+            ("private", "srv/game"),
             (&format!("private/{system}"), "private/tmp/game"),
         ] {
             assert!(is_kept(source, root), "{source} of {root}");

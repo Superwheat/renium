@@ -2509,7 +2509,7 @@ mod tests {
             let text = sample.text(name);
             sample.data(DATA + 0x40, 0);
             sample.constants(&[text, length, place.unwrap_or(text)]);
-            let found = frame_limit(&sample.image()).ok();
+            let found = Build::new(sample.image()).frame_limit().ok();
             assert_eq!(found, place.filter(|_| works));
         }
     }

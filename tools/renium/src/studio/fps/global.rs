@@ -435,6 +435,78 @@ mod tests {
     }
 
     #[test]
+    fn only_a_studio_that_refuses_and_runs_is_waited_for() {
+        let unlock = Setting {
+            revision: "\"unlock\"".into(),
+            mode: Action::Unlock,
+        };
+        for refuses in [false, true] {
+            let mut studio = crate::tests::support::sleeper();
+            let live = BTreeMap::from([(studio.id(), "ident".to_string())]);
+            let studio = std::sync::Mutex::new(&mut studio);
+            let end = || {
+                let mut studio = studio.lock().unwrap();
+                studio.kill().unwrap();
+                studio.wait().unwrap();
+            };
+            let began = Instant::now();
+            step(
+                &unlock,
+                &live,
+                &mut BTreeMap::new(),
+                &mut HashMap::new(),
+                |_, _| {
+                    anyhow::ensure!(!refuses, {
+                        end();
+                        "It has closed"
+                    });
+                    Ok(Status::default())
+                },
+            );
+            assert!(began.elapsed() < CLOSING, "refuses: {refuses}");
+            if !refuses {
+                end();
+            }
+        }
+    }
+
+    #[test]
+    fn the_worker_ends_once_no_studio_is_left_to_hold() {
+        if !crate::tests::support::runs_for_a_new_user(concat!(
+            "studio::fps::global::tests::",
+            "the_worker_ends_once_no_studio_is_left_to_hold"
+        )) {
+            return;
+        }
+        let dir = directory().unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        let mut closed = crate::tests::support::sleeper();
+        closed.kill().unwrap();
+        closed.wait().unwrap();
+        let held = Process {
+            pid: closed.id(),
+            identity: "ident".into(),
+            revision: "\"unlock\"".into(),
+            status: Status {
+                mode: "unlock".into(),
+                unlocked: true,
+                ..Status::default()
+            },
+        };
+        let before = Snapshot {
+            processes: vec![held],
+            ..Snapshot::default()
+        };
+        let status = dir.join("status.json");
+        fs::write(&status, serde_json::to_vec(&before).unwrap()).unwrap();
+        let (ended, end) = std::sync::mpsc::channel();
+        std::thread::spawn(move || ended.send(run_worker()));
+        end.recv_timeout(Duration::from_secs(20)).unwrap().unwrap();
+        let after: Snapshot = serde_json::from_slice(&fs::read(status).unwrap()).unwrap();
+        assert!(after.processes.is_empty());
+    }
+
+    #[test]
     fn a_window_is_unlocked_again_once_nothing_holds_it_so() {
         let root = crate::tests::support::temp_dir("fps-global-again");
         let [unlock, default] = [Action::Unlock, Action::Default].map(|mode| Setting {

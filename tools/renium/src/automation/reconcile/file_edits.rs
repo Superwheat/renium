@@ -545,6 +545,27 @@ fn keep_the_bytes_of<'a>(
     Ok(())
 }
 
+/// Has the `last` sync be as the `files` at the paths that a push leaves `aside`, and have
+/// nothing of what went with a store among these: it says as little as the store.
+fn leave_aside(last: &mut ProjectSnapshot, files: &ProjectSnapshot, aside: [&[PathBuf]; 3]) {
+    let has_file = |path: &Path| files.entries.contains_key(path);
+    let aside = || aside.into_iter().flatten();
+    let lost = aside()
+        .filter(|path| is_store_path(path) && !has_file(path) && last.entries.contains_key(*path));
+    let lost = lost.cloned().collect::<Vec<_>>();
+    let went = gone_with_stores(&lost, last.entries.keys(), &has_file);
+    let went = went.filter(|path| !is_store_path(path)).cloned();
+    for path in went.collect::<Vec<_>>() {
+        last.entries.remove(&path);
+    }
+    for path in aside() {
+        match files.entries.get(path) {
+            Some(entry) => last.entries.insert(path.clone(), entry.clone()),
+            None => last.entries.remove(path),
+        };
+    }
+}
+
 /// What a push of the file edits sends where Studio changed too: the merge
 /// from the last sync, or nothing where both changed the same thing in a file
 /// that `args` name. One that `replace`s all of Studio leaves it the scripts
@@ -813,12 +834,7 @@ pub(super) fn edits_over_studio(
     }
     placed.retain(|path| !undecided.contains(path));
     if !undecided.is_empty() || !unnamed.is_empty() {
-        for path in undecided.iter().chain(&placed).chain(&unnamed) {
-            match both.entries.get(path) {
-                Some(entry) => baseline.entries.insert(path.clone(), entry.clone()),
-                None => baseline.entries.remove(path),
-            };
-        }
+        leave_aside(&mut baseline, &both, [&undecided, &placed, &unnamed]);
         let found = conflicts.into_iter().map(|conflict| conflict.id);
         let found = found.collect::<HashSet<_>>();
         (merged, conflicts, changes) = merge(&baseline)?;

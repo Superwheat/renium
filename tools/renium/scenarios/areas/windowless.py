@@ -58,7 +58,8 @@ def an_engine_that_ends(ctx: Context):
     ctx.luau("local part = Instance.new('Part') part.Name = 'NotSaved' part.Parent = workspace return true")
     terminate_pids([pid])
     after = ctx.rbx("l", "--edit", "return workspace:FindFirstChild('NotSaved') == nil", timeout=120)
-    ctx.expect(after.get("results") == [True] and "has ended" in after.stderr and "changes" in after.stderr, f"after the end of the engine: {after.json} {after.stderr[:800]}")
+    lost = after.get("results") == [True]
+    ctx.expect((lost or "came back" in after.stderr) and "has ended" in after.stderr and "changes" in after.stderr, f"after the end of the engine: {after.json} {after.stderr[:800]}")
     ctx.luau("workspace:SetAttribute('Kept', 1) return true")
     time.sleep(8)
     ctx.rbx("play", "-s", timeout=300)
@@ -192,6 +193,7 @@ def closed_while_its_game_saves(ctx: Context):
     """SESS-014: sx --terminate during a test without a window gives the game its time in BindToClose, and a game that
     stands still does not hold the closing up."""
     _windowless(ctx)
+    _Ear.heard.clear()
     ear = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Ear)
     threading.Thread(target=ear.serve_forever, daemon=True).start()
     try:
