@@ -588,18 +588,18 @@ pub(crate) fn play_info(
 
 #[test]
 fn a_wait_names_what_keeps_the_studio_or_the_project_busy() {
-    let bridge = fixture();
+    let (bridge, place) = (fixture(), project_gate("place"));
     let waits = |project| bridge.busy_text("one", project);
     assert_eq!(waits(None), "Waiting for another request to Studio to end");
     let own = bridge.try_acquire_edit_gate(None, "place", "pushEditorChanges");
-    let busy = waits(Some(project_gate("place").as_str()));
+    let busy = waits(Some(place.as_str()));
     assert!(
         busy.starts_with("Waiting for this project, where `"),
         "{busy}"
     );
     assert!(busy.ends_with("` has run for 0 s"), "{busy}");
     let studio = bridge.try_acquire_runtime_gate("one", "executeLuau");
-    let busy = waits(Some(project_gate("place").as_str()));
+    let busy = waits(Some(place.as_str()));
     assert!(busy.starts_with("Waiting for Studio, where `"), "{busy}");
     drop((own, studio));
 }
