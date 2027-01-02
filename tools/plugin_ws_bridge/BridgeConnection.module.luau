@@ -204,10 +204,6 @@ function BridgeConnection.createTransactionOutcomeStore(ttlSeconds: number, maxR
 		return if record then table.clone(record.response) else nil
 	end
 
-	function store.clear()
-		table.clear(records)
-	end
-
 	return store
 end
 

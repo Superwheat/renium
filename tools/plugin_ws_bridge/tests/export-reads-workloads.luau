@@ -339,3 +339,39 @@ do
 	made.native.runJob(session, job("D", 1))
 	equal(#gates, 0, "work begun after the end")
 end
+
+-- How a pull is packed: small services together up to a limit, a large one by
+-- itself and a very large one in parts, all in their order.
+do
+	local first = assert(source:find("function NativeSerialization.appendServiceJobs(", 1, true))
+	local last = assert(source:find("function BridgeEditorSync.create(", first, true)) - 1
+	local native = {
+		appendJob = function(session, id, services, roots, left, count)
+			table.insert(session.jobs, `{id} = {table.concat(services, ",")}: {table.concat(roots, " ")} -{table.concat(left, " ")} x{count}`)
+		end,
+		nonArchivableInstances = function(_, services) return { `{#services} left` } end,
+		updateStatus = function(session) session.status = #session.jobs end,
+	}
+	luau.load(source:sub(first, last), { environment = { NativeSerialization = native, NATIVE_SERIALIZATION_SERVICE_LIMIT = 10, NATIVE_SERIALIZATION_BATCH_LIMIT = 12 } })()
+	local function packed(groups, parts, from)
+		local session, roots = { jobs = {}, partsByService = parts or {}, serializationBatches = {}, fired = 0 }, {}
+		session.payloadReadyEvent = { Fire = function() session.fired += 1 end }
+		for index, group in groups do
+			groups[index] = { service = group[1], instanceCount = group[2] }
+			roots[group[1]] = { string.lower(group[1]) }
+		end
+		native.finishSchedule(session, groups, roots, from or 1)
+		assert(session.serializationScheduleReady and session.status == #session.jobs and session.fired == 1, "who waits for it is told")
+		return table.concat(session.jobs, "; "), session
+	end
+	local function is(actual, expected, label) assert(actual == expected, `{label}: {actual}`) end
+	local jobs, session = packed({ { "A", 5 }, { "B", 7 }, { "C", 1 }, { "D", 10 }, { "E", 2 } })
+	is(jobs, "A+B = A,B: a b -2 left x12; C = C: c -1 left x1; D = D: d -1 left x10; E = E: e -1 left x2", "small and large ones")
+	is(`{#session.serializationBatches} {session.serializationBatches[1].id} {table.concat(session.serializationBatches[1].services, ",")}`, "1 A+B A,B", "those that share their bytes")
+	is((packed({ { "A", 5 }, { "B", 7 } }, nil, 2)), "B = B: b -1 left x7", "the rest after the first ones")
+	is((packed({})), "", "nothing at all")
+	is((packed({ { "A", 30 } }, { A = {
+		{ roots = { "one" }, nonArchivableInstances = { "x" }, instances = { 1, 2 } },
+		{ roots = { "two", "three" }, nonArchivableInstances = {}, instances = { 1, 2, 3 } },
+	} })), "A = A: one -x x2; A/2 = A: two three - x3", "one in parts")
+end

@@ -6311,15 +6311,19 @@ updateMouse()
 		env.print = output.print
 		env.warn = output.warn
 		env._G = editGlobals
+		-- A level counts from whoever calls, and this function is one more.
+		local function oneUp(target)
+			return if target == nil then 2 elseif type(target) == "number" and target >= 1 then target + 1 else target
+		end
 		env.getfenv = function(target)
-			local resolved = baseGetfenv(target)
+			local resolved = baseGetfenv(oneUp(target))
 			return if resolved == baseEnv then env else resolved
 		end
 		env.setfenv = function(target, replacement)
 			if replacement == baseEnv then
 				error("The Studio global environment cannot be assigned to Renium automation", 2)
 			end
-			return baseSetfenv(target, replacement)
+			return baseSetfenv(oneUp(target), replacement)
 		end
 		env.require = createRunRequire(env, baseEnv.require, instrumentSource)
 		setfenv(chunk, env)

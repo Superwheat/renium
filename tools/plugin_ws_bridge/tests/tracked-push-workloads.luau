@@ -99,6 +99,26 @@ do
 	equal(told(made), "", "what Renium has taken is told once")
 end
 
+-- Once a push has settled, the value it wrote is an edit like any other when
+-- somebody sets it again.
+do
+	local made = studio()
+	made.tracker.getState({ services = { "ReplicatedStorage" } })
+	local changes = { row("ReplicatedStorage/Speed", "IntValue", { properties = { Value = 5 }, attributes = { Team = "red" } }) }
+	made.begin({ services = { "ReplicatedStorage" }, propertyChanges = changes })
+	equal(made.api.applyChanges({ transactionId = "t", propertyChanges = changes }).error, nil, "what went wrong")
+	equal(made.api.commitTransaction({ transactionId = "t" }).state, "committed", "the end")
+	made.place.pass(1)
+	equal(told(made), "", "what the push wrote is no edit")
+	for _, value in { 9, 5 } do
+		made.speed.Value = value
+		made.speed:SetAttribute("Team", if value == 5 then "red" else "blue")
+		local lines, state = told(made)
+		equal(lines, "ReplicatedStorage.Speed Team, ReplicatedStorage.Speed Value", `set to {value}`)
+		made.tracker.getState({ ackSeq = state.seq, runtimeId = "runtime" })
+	end
+end
+
 -- An edit while a push is under way ends that push, and stays when it is taken
 -- back.
 do

@@ -165,3 +165,71 @@ for name, case in { ["a quick camera"] = { 0.012, 2 }, ["a slow one"] = { 0.0015
 	assert(given == 1, `{name}: the mouse is given back`)
 end
 print("The view turns and stays with each of Roblox's cameras")
+
+-- Somebody is looked at in the face, a model in its middle and a part where it is.
+do
+	local middleOf = player(true, Touch.UserChoice, Enum.TouchCameraMovementMode.Default).gaze.middleOf
+	local function model(more)
+		return {
+			IsA = function(_, class) return class == "Model" end,
+			FindFirstChildOfClass = function(_, class) return if class == "Humanoid" then more.humanoid else nil end,
+			FindFirstChild = function(_, name) return if name == "Head" then more.head else nil end,
+			GetBoundingBox = function() return CFrame.new(Vector3.new(1, 2, 3)), Vector3.one end,
+		}
+	end
+	local head = { Position = Vector3.new(0, 9, 0) }
+	assert(middleOf(model({ humanoid = {}, head = head })) == head.Position, "the face of somebody")
+	assert(middleOf(model({ head = head })) == Vector3.new(1, 2, 3), "a model whose part is called Head")
+	assert(middleOf(model({ humanoid = {} })) == Vector3.new(1, 2, 3), "somebody without a head")
+	assert(middleOf({ IsA = function() return false end, Position = Vector3.new(7, 8, 9) }) == Vector3.new(7, 8, 9), "a part")
+end
+
+-- `look at` in Play: where the view turns to for a point, a part and an element
+-- of a screen or of a sign, and what it says is in its middle then.
+do
+	local source = string.gsub(fs.readFile("tools/plugin_ws_bridge/BridgeRuntimeApi.module.luau"), "\r\n", "\n")
+	local first = assert(source:find("\t\tfunction hand.look(", 1, true))
+	local after = assert(source:find("\t\t-- While the game holds the mouse, the engine takes only", first, true))
+	local camera = { CameraType = Enum.CameraType.Custom, ViewportPointToRay = function(_, x, y) return { Direction = `ray {x} {y}` } end }
+	local firstPerson, held, stopped, turned, depth = false, false, 0, nil, 1
+	local aim, under, problem = {}, {}, nil
+	local game = {}
+	local function thing(name, isGui, parent) return { name = name, Parent = parent, IsA = function() return isGui end, IsDescendantOf = function(_, other) return other == game or other == parent end } end
+	local sign = thing("Sign")
+	local layer = { Parent = sign }
+	local hand = {}
+	luau.load(source:sub(first, after - 1), { environment = {
+		hand = hand, game = game, workspace = { CurrentCamera = camera }, Enum = Enum, Vector3 = Vector3, LOOK_SECONDS = 2, OVER_THE_HEAD = 0.1, operationGeneration = 7,
+		BridgeGaze = { middleOf = function() return Vector3.new(0, 0, -10) end, pivot = function() return Vector3.zero end, isFirstPerson = function() return firstPerson end, create = function()
+			local toward
+			return { follow = function(call) toward = call end, settle = function(_, wait) turned = toward(camera) wait() end, isHeld = function() return held end, stop = function() stopped += 1 end }
+		end },
+		RunService = { Heartbeat = { Wait = function() end } }, assertOperationOwnership = function(generation) assert(generation == 7) if problem then error(problem, 0) end end,
+		mouseHeld = function() return false end, layerOf = function(one) return one.layer or layer end, canvasOf = function(one) return one end, standsInWorld = function(one) return one == layer end,
+		guiPlace = function(_, canvas) assert(canvas == layer) return { X = 40, Y = 30 }, nil, depth end, viewportCutout = function() return { X = 4, Y = 10 } end,
+		worldBox = function(one) assert(one == sign) return { Position = Vector3.new(0, 10, 0) } end, viewportCenter = function() return "middle" end,
+		aimAtGui = function() return aim end, aimAtWorld = function() return aim end, underPointer = function() return under end, pathOf = function(one) return one.name end,
+	} })()
+	local button, part = thing("Button", true), thing("Door")
+	assert(hand.look(button) == "its middle is on nothing, not on Button" and turned == "ray 36 20", "an element on the screen")
+	depth = -1
+	aim = { position = "there" }
+	assert(hand.look(button) == "on Button" and turned == Vector3.new(0, 9, 0), "one behind the view: its sign, over the head")
+	firstPerson = true
+	assert(hand.look(part) == "its middle is on nothing, not on Door" and turned == Vector3.new(0, 0, -10), "a part")
+	aim.position = "middle"
+	assert(hand.look(part) == "on Door")
+	aim, under = {}, { part = thing("Wall") }
+	assert(hand.look(Vector3.new(3, 0, 0)) == "on Wall" and turned == Vector3.new(3, 0, 0), "a point")
+	assert(hand.look(part) == "its middle is on Wall, not on Door")
+	held = true
+	assert(hand.look(part) == "the game moves the camera itself and takes no mouse now: its middle is on Wall")
+	aim = { problem = "Wall is before it", center = "far" }
+	assert(hand.look(part) == "Wall is before it", "what stands before it")
+	aim, under = {}, { gui = button }
+	assert(hand.look(sign) == "on Sign", "a name over it is part of it")
+	problem = "stopped"
+	local before = stopped
+	local ok, told = pcall(hand.look, part)
+	assert(not ok and told == "stopped" and stopped == before + 1, "a run that ends gives the camera back")
+end
