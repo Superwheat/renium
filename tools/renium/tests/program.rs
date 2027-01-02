@@ -1328,6 +1328,53 @@ impl Tree {
     }
 }
 
+fn json(text: &str) -> Value {
+    serde_json::from_str(text).unwrap()
+}
+
+fn shows_what_was_chosen(tree: &mut Tree) {
+    let told = tree.ask_of("det", "Door", json("{}"));
+    let door = &told["details"];
+    assert_eq!(door["pathSegments"], json(r#"["Workspace","Door"]"#));
+    assert_eq!(door["properties"]["Transparency"], 0.5);
+    assert_eq!(door["parentId"], tree.ids["Workspace"]);
+    let told = tree.ask_of("det", "Main", json("{}"));
+    let source = told["details"]["sourcePath"].as_str().unwrap();
+    assert!(source.ends_with("Main.server.luau"), "{source}");
+    let told = tree.ask_of("det", "Lighting", json("{}"));
+    assert_eq!(told["details"]["kind"], "service");
+    let told = tree.ask("det", json(r#"{"n":"Workspace:gone"}"#));
+    assert_eq!(told["code"], "not_found");
+}
+
+fn finds_by_name(tree: &mut Tree) {
+    let told = tree.ask("ss", json(r#"{"q":"a","sid":3}"#));
+    assert_eq!(
+        (&told["searchId"], &told["matchCount"]),
+        (&3.into(), &5.into())
+    );
+    let told = tree.ask("sr", json(r#"{"a":0,"c":50}"#));
+    assert_eq!(told["matchCount"], 5);
+    assert_eq!(
+        tree.rows(&told),
+        "0Workspace>v* 1Yard>v*- 2Gate*- 2Lamp*- 1Main*x-"
+    );
+    let told = tree.ask_of("col", "Yard", json(r#"{"m":"search"}"#));
+    assert_eq!(tree.rows(&told), "0Workspace>v* 1Yard>*- 1Main*x-");
+    for (from, step, to) in [
+        ("Workspace", 1, "Yard"),
+        ("Yard", 1, "Main"),
+        ("Main", 1, "Workspace"),
+        ("Workspace", -1, "Main"),
+        ("Yard", -1, "Workspace"),
+        ("Main", -1, "Yard"),
+    ] {
+        let told = tree.ask_of("sm", from, serde_json::json!({ "d": step }));
+        assert_eq!(told["nodeId"], tree.ids[to], "{from} {step}");
+    }
+    assert_eq!(tree.ask("cs", json("{}"))["totalRows"], 5);
+}
+
 #[test]
 fn the_editor_opens_searches_and_follows_the_tree() {
     let (scratch, game) = project("program-tree");
@@ -1339,8 +1386,7 @@ fn the_editor_opens_searches_and_follows_the_tree() {
     ] {
         run(&scratch, &game, args).success();
     }
-    let json = |text: &str| serde_json::from_str::<Value>(text).unwrap();
-    let (all, found) = (json(r#"{"a":0,"c":50}"#), json(r#"{"m":"search"}"#));
+    let all = json(r#"{"a":0,"c":50}"#);
     let mut tree = Tree::of(&scratch, &game, std::process::id());
 
     assert_eq!(tree.ask("init", all.clone())["totalRows"], 2);
@@ -1355,44 +1401,8 @@ fn the_editor_opens_searches_and_follows_the_tree() {
     let told = tree.ask_of("col", "Yard", all.clone());
     assert_eq!(tree.rows(&told), closed);
 
-    let told = tree.ask_of("det", "Door", json("{}"));
-    let door = &told["details"];
-    assert_eq!(door["pathSegments"], json(r#"["Workspace","Door"]"#));
-    assert_eq!(door["properties"]["Transparency"], 0.5);
-    assert_eq!(door["parentId"], tree.ids["Workspace"]);
-    let told = tree.ask_of("det", "Main", json("{}"));
-    let source = told["details"]["sourcePath"].as_str().unwrap();
-    assert!(source.ends_with("Main.server.luau"), "{source}");
-    let told = tree.ask_of("det", "Lighting", json("{}"));
-    assert_eq!(told["details"]["kind"], "service");
-    let told = tree.ask("det", json(r#"{"n":"Workspace:gone"}"#));
-    assert_eq!(told["code"], "not_found");
-
-    let told = tree.ask("ss", json(r#"{"q":"a","sid":3}"#));
-    assert_eq!(
-        (&told["searchId"], &told["matchCount"]),
-        (&3.into(), &5.into())
-    );
-    let told = tree.ask("sr", all.clone());
-    assert_eq!(told["matchCount"], 5);
-    assert_eq!(
-        tree.rows(&told),
-        "0Workspace>v* 1Yard>v*- 2Gate*- 2Lamp*- 1Main*x-"
-    );
-    let told = tree.ask_of("col", "Yard", found);
-    assert_eq!(tree.rows(&told), "0Workspace>v* 1Yard>*- 1Main*x-");
-    for (from, step, to) in [
-        ("Workspace", 1, "Yard"),
-        ("Yard", 1, "Main"),
-        ("Main", 1, "Workspace"),
-        ("Workspace", -1, "Main"),
-        ("Yard", -1, "Workspace"),
-        ("Main", -1, "Yard"),
-    ] {
-        let told = tree.ask_of("sm", from, serde_json::json!({ "d": step }));
-        assert_eq!(told["nodeId"], tree.ids[to], "{from} {step}");
-    }
-    assert_eq!(tree.ask("cs", json("{}"))["totalRows"], 5);
+    shows_what_was_chosen(&mut tree);
+    finds_by_name(&mut tree);
 
     let told = tree.ask_of("rv", "Lamp", json("{}"));
     assert_eq!(

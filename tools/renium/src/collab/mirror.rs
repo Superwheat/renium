@@ -2033,7 +2033,7 @@ mod tests {
         use crate::tests::support::{settings_document, settings_instance};
 
         const STORE: &str = "instances/Workspace.renium";
-        let mut host = Side::new("collab-store-host", 1);
+        let host = Side::new("collab-store-host", 1);
         std::fs::write(host.root.join("renium.project.jsonc"), PROJECT).unwrap();
         std::fs::create_dir(host.root.join("instances")).unwrap();
         let mut document = settings_document(vec![
