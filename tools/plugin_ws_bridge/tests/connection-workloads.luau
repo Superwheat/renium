@@ -80,7 +80,12 @@ local lastResponse, lastRefusal
 local settings = { autoConnect = false, autoReconnect = true, logLevel = "off" }
 local pluginSettings = {}
 local liveSyncReleases = 0
+local tellIncident, heldNews = nil, {}
 local context = {
+	news = { hand = function(send)
+		if #heldNews > 0 and send(table.clone(heldNews)) then table.clear(heldNews) end
+	end },
+	watchdog = setmetatable({ setIncidentSink = function(sink) tellIncident = sink end }, { __index = function() return noop end }),
 	config = config,
 	plugin = {
 		GetSetting = function(_, key) return pluginSettings[key] end,
@@ -238,6 +243,36 @@ end
 failMethod = false
 sockets[#sockets].MessageReceived:Fire('{"id":2,"method":"getBridgeInfo","params":{}}')
 assert(config.bridgeChannels[1].ready, "legacy daemons become ready after the successful handshake")
+
+-- What nobody asked for goes to the program by itself: another name of the
+-- place, a part of the plugin that hangs and what happens in a Play.
+do
+	config.getBridgeInfo = function() return { placeName = "Arena 2" } end
+	lastRefusal = nil
+	config.notifyBridgeInfoChanged()
+	assert(lastRefusal.event == "bridgeInfoChanged" and lastRefusal.result.placeName == "Arena 2")
+	assert(tellIncident({ kind = "slow" }) and lastRefusal.event == "watchdogIncident" and lastRefusal.result.kind == "slow")
+	table.insert(heldNews, "Player1 died")
+	context.news.flush()
+	assert(lastRefusal.event == "news" and lastRefusal.result[1] == "Player1 died" and #heldNews == 0)
+	-- One that does not arrive waits for the next time, and one before the handshake too.
+	failSend = true
+	table.insert(heldNews, "Player2 died")
+	context.news.flush()
+	failSend = false
+	config.bridgeChannels[1].ready, lastRefusal = false, nil
+	context.news.flush()
+	assert(lastRefusal == nil and #heldNews == 1)
+	config.bridgeChannels[1].ready = true
+	context.news.flush()
+	assert(lastRefusal.result[1] == "Player2 died")
+	local client = config.bridgeChannels[1].client
+	config.bridgeChannels[1].client, lastRefusal = nil, nil
+	config.notifyBridgeInfoChanged()
+	context.news.flush()
+	assert(not tellIncident({ kind = "slow" }) and lastRefusal == nil, "nobody is there to hear it")
+	config.bridgeChannels[1].client = client
+end
 
 local returned = false
 scheduler.spawn(function()

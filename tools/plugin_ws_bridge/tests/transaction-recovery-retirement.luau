@@ -182,6 +182,24 @@ for _, finished in { false, true } do
 	end
 end
 
+-- An import that is called off makes room for another one. One that Studio
+-- still reads stays, for what it replaced may have to come back.
+do
+	local h = base.harness()
+	local s = h.begin("called-off")
+	local function start(id) return pcall(h.api.withRequestLease, "owner", false, h.api.beginBinaryImport, importParams(s.transactionId, id)) end
+	local function cancel(id) return h.api.withRequestLease("owner", false, h.api.cancelBinaryImport, { importId = id }) end
+	for index = 1, 4 do assert(start(`open-{index}`)) end
+	assert(not start("fifth"), "four at a time")
+	local ended = cancel("open-1")
+	assert(ended.ok and ended.found and ended.released and h.r.imports["open-1"] == nil)
+	assert(start("fifth"), "the place of the one called off")
+	assert(not cancel("open-1").found and not cancel("open-1").released, "one that is not there")
+	h.r.beginOp(h.r.imports["open-2"])
+	ended = cancel("open-2")
+	assert(ended.found and not ended.released and h.r.imports["open-2"].cancelRequested, "one at work ends by itself")
+end
+
 -- A delayed retention callback belongs to a particular terminal transfer, not
 -- an id that may be reused after the ordinary 300-second outcome TTL.
 do

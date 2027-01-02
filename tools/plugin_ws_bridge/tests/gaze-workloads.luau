@@ -165,3 +165,21 @@ for name, case in { ["a quick camera"] = { 0.012, 2 }, ["a slow one"] = { 0.0015
 	assert(given == 1, `{name}: the mouse is given back`)
 end
 print("The view turns and stays with each of Roblox's cameras")
+
+-- Somebody is looked at in the face, a model in its middle and a part where it is.
+do
+	local middleOf = player(true, Touch.UserChoice, Enum.TouchCameraMovementMode.Default).gaze.middleOf
+	local function model(more)
+		return {
+			IsA = function(_, class) return class == "Model" end,
+			FindFirstChildOfClass = function(_, class) return if class == "Humanoid" then more.humanoid else nil end,
+			FindFirstChild = function(_, name) return if name == "Head" then more.head else nil end,
+			GetBoundingBox = function() return CFrame.new(Vector3.new(1, 2, 3)), Vector3.one end,
+		}
+	end
+	local head = { Position = Vector3.new(0, 9, 0) }
+	assert(middleOf(model({ humanoid = {}, head = head })) == head.Position, "the face of somebody")
+	assert(middleOf(model({ head = head })) == Vector3.new(1, 2, 3), "a model whose part is called Head")
+	assert(middleOf(model({ humanoid = {} })) == Vector3.new(1, 2, 3), "somebody without a head")
+	assert(middleOf({ IsA = function() return false end, Position = Vector3.new(7, 8, 9) }) == Vector3.new(7, 8, 9), "a part")
+end

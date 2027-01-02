@@ -82,8 +82,18 @@ do
 	equal(storage.Shared.Speed, speed, "and below it")
 	equal(`{stats.instanceCreated} {stats.instanceReplaced} {stats.instanceDeleted}`, "1 1 4", "what was made, replaced and removed")
 	equal(#table.clone(made.failures()), 0, "what was left undone")
-	-- Nothing of it stays when the push is taken back.
+	-- Nothing of it stays when the push is taken back, and whoever asks
+	-- meanwhile hears that it is at work.
+	local work
+	made.place.onWrite = function(_, _, value)
+		work = work or made.api.operationState()
+		return value
+	end
+	equal(made.api.operationState(), nil, "what is at work before")
 	equal(made.api.rollbackTransaction({ transactionId = "t" }).state, "rolledBack", "the end")
+	made.place.onWrite = nil
+	assert(work and work.kind == "editorRollback" and type(work.phase) == "string" and work.elapsedMs >= work.phaseMs, "what is at work meanwhile")
+	equal(made.api.operationState(), nil, "what is at work after")
 	equal(sorted(made.place.tree(storage)), before, "what the service holds after a rollback")
 	equal(storage.Shared.Speed, speed, "the same instance after a rollback")
 	begin(made, { transactionId = "u" })
@@ -136,6 +146,35 @@ do
 	assert(failed.ok == false and failed.error:find("was cancelled", 1, true), failed.error)
 	assert(storage:FindFirstChild("Stray"), "a push that was cancelled removes nothing")
 	refuses("Invalid editor reconcile service", "a service Renium leaves alone", made.api.cancelReconcile, { service = "Players", reconcileSession = "s" })
+end
+
+-- One that is called off while it writes goes no further.
+do
+	local made = editor({ "Workspace", "ReplicatedStorage", "ServerStorage" })
+	filled(made)
+	local storage = made.place.game.ReplicatedStorage
+	begin(made)
+	local writes = 0
+	made.place.onWrite = function(_, _, value)
+		writes += 1
+		if writes == 1 then made.api.requestCancellation() end
+		return value
+	end
+	local ok, ended = pcall(apply, made, change("reconcileService", WANTED, { preserveInstances = KEPT }))
+	local why = tostring(if ok then ended.error else ended)
+	assert(why:find("Renium operation was cancelled", 1, true), why)
+	assert(storage:FindFirstChild("Stray"), "nothing is removed after it was called off")
+end
+
+-- The review shows what Studio has and what a new one would have.
+do
+	local made = editor({ "Workspace", "ReplicatedStorage", "ServerStorage" })
+	local speed = filled(made).Speed
+	speed.Value = 7
+	local read, value = made.api.readReviewProperty(speed, "Value")
+	equal(`{read} {value}`, "true 7", "the value in Studio")
+	read, value = made.api.readReviewProperty(speed, "Value", true)
+	equal(`{read} {value}`, "true 0", "the value of a new one")
 end
 
 -- A script whose folders Studio lacks brings them along.

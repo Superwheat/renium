@@ -514,6 +514,14 @@ local walker = load("BridgeWalk").create({
 	pathOf = function(instance)
 		return instance:GetFullName()
 	end,
+	-- All that is at a path, or why nothing is.
+	all = function(path)
+		local found = {}
+		for _, child in Workspace:GetChildren() do
+			if child.Name == path then table.insert(found, child) end
+		end
+		return if #found > 0 then found else nil, if #found > 0 then nil else `no {path}`
+	end,
 })
 local function go(targets, options)
 	local params = { targets = targets, near = 0, tp = false, timeout = 300, speedMultiplier = 1 }
@@ -1005,3 +1013,20 @@ assert(string.find(stretch.planned[2], "Workspace.Far1 to Workspace.Far2: a jump
 Workspace:FindFirstChild("Spawn"):Destroy()
 local alone = walker.planCourse({ targets = { "Pad1" }, near = 0, speedMultiplier = 1 })
 says(alone, "There is no SpawnLocation to start from; name the part before Workspace.Pad1 too", "nowhere to start")
+
+-- Where the server has what a player cannot see yet: a model with its parts,
+-- every one of a name, and why there is none.
+new("Folder", Workspace, { Name = "Notes" })
+part(Workspace, "Twin", Vector3.new(1, 2, 3), Vector3.one)
+part(Workspace, "Twin", Vector3.new(4, 5, 6), Vector3.one)
+local where = walker.whereIs({ paths = { "Garage", "Twin", "Notes", "Nothing" } })
+local function told(path)
+	local spots = {}
+	for _, spot in where.places[path] or {} do table.insert(spots, table.concat(spot, " ")) end
+	return table.concat(spots, ", ")
+end
+assert(where.ok and told("Garage") == "0 7 16 2" and told("Twin") == "1 2 3 1, 4 5 6 1", `{told("Garage")}; {told("Twin")}`)
+assert(where.places.Notes == nil and where.places.Nothing == nil and where.lacks.Nothing == "no Nothing", "what is nowhere")
+where = walker.whereIs({ paths = { "Nothing" } })
+assert(where.places == nil and where.lacks.Nothing == "no Nothing", "none of them is there")
+assert(walker.whereIs({ paths = { "Twin" } }).lacks == nil, "none is missing")
