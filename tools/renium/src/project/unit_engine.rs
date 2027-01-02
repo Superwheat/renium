@@ -430,6 +430,8 @@ return sum";
 
     #[test]
     fn what_runs_long_becomes_machine_code_while_it_runs() {
+        // Luau makes none on Windows for ARM.
+        let is_supported = unsafe { ffi::luau_codegen_supported() } == 1;
         for (seconds, warms, is_hot, expected) in [
             (0.1, true, false, true),
             (0.0, true, false, false),
@@ -448,6 +450,7 @@ return sum";
                 assert_eq!(n, f64::from(expected), "the same value after {turns} turns");
             }
             let found = is_machine_code(&lua, &sum);
+            let expected = expected && is_supported;
             assert_eq!(found, expected, "{seconds} s, warms {warms}, hot {is_hot}");
         }
     }
