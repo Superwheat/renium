@@ -426,12 +426,18 @@ def a_saved_place_stays_saved(ctx: Context):
     ctx.open_studio()
     picture = str(ctx.root.parent / f"{ctx.root.name}-person.png")
     ctx.luau("""local part = Instance.new("Part") part.Name = "Mine" part.Anchored = true part.Position = Vector3.new(0, 503, 0) part.Parent = workspace
-local stored = part:Clone() stored.Name = "Stored" stored.Parent = game.ReplicatedStorage return true""")
+local stored = part:Clone() stored.Name = "Stored" stored.Parent = game.ReplicatedStorage
+local rig = game.Players:CreateHumanoidModelFromDescription(Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R15)
+rig.Name = "Rig" rig:PivotTo(CFrame.new(20, 503, 0)) rig.Parent = workspace
+local clip, frame = Instance.new("KeyframeSequence"), Instance.new("Keyframe") clip.Name = "Wave" frame.Time = 1
+local root, torso = Instance.new("Pose"), Instance.new("Pose") root.Name, torso.Name = "HumanoidRootPart", "LowerTorso"
+torso.CFrame = CFrame.Angles(0, 1, 0) torso.Parent = root root.Parent = frame frame.Parent = clip clip.Parent = game.ReplicatedStorage return true""")
     looks = {
         "sc --look-at": ["sc", "--look-at", "Workspace.Mine"],
         "sc --around": ["sc", "--look-at", "Workspace.Mine", "--around"],
         "sc of a stored part": ["sc", "--look-at", "ReplicatedStorage.Stored"],
         "sc --no-ui": ["sc", "--no-ui"],
+        "sc --play": ["sc", "--look-at", "Workspace.Rig", "--play", "ReplicatedStorage.Wave"],
     }
     ctx.rbx("save", timeout=120)
     for name, asked in looks.items():

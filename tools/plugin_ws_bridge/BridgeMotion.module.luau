@@ -794,9 +794,7 @@ function BridgeMotion.create(context)
 				if running then
 					RunService.PreSimulation:Wait()
 				else
-					context.unseen(function()
-						animator:StepAnimations(0)
-					end)
+					animator:StepAnimations(0)
 				end
 				local turned = {}
 				for index, part in rig.parts do
@@ -850,6 +848,7 @@ function BridgeMotion.create(context)
 					best, columns = fits, across
 				end
 			end
+			context.move(copy, nil)
 			for _, object in copy:GetDescendants() do
 				if object:IsA("JointInstance") or object:IsA("Constraint") or object:IsA("WeldConstraint") or object:IsA("Animator") then
 					object:Destroy()
@@ -905,7 +904,6 @@ function BridgeMotion.create(context)
 			local rows = figures // columns
 			facts.box = place * CFrame.new(0, -rows * cell.Y / 2, 0)
 			facts.size = Vector3.new(columns * cell.X, rows * cell.Y, wide)
-			context.move(copy, nil)
 			context.move(shown, holder)
 			copy = shown
 		end)
