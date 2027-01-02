@@ -319,8 +319,8 @@ retry-pending
   retry-pending {"ackActionResults":"{}","compact":true,"contextBound":false,"manageFiles":true,"replaceServices":false,"reset":false,"takeOver":false}
 discard-pending
   discard-pending {"ackActionResults":"{}","compact":true,"contextBound":false,"manageFiles":true,"replaceServices":false,"reset":false,"takeOver":false}
-pl -s Workspace --replace-local --export-all-properties --quiet-timings --src-dir src
-  pull {"exportAllProperties":true,"opensStudio":true,"replaceLocal":true,"services":["Workspace"],"srcDir":"src"}
+pl -s Workspace --replace-local --quiet-timings --src-dir src
+  pull {"opensStudio":true,"replaceLocal":true,"services":["Workspace"],"srcDir":"src"}
 ps ROOT/src/Workspace/Spawner.server.luau --no-check --yes
   push (approved) {"allowProtectedWrites":true,"changedPaths":["<root>/src/Workspace/Spawner.server.luau"],"deferToLiveSync":false,"destructive":false,"disableServiceReader":false,"exactTargetIds":false,"opensStudio":true,"overridePackages":false,"replaceStudio":false,"reviewReport":true,"slowImport":false,"srcDir":"src","upsertInstancesOnly":false,"verify":false,"verifySources":false,"yes":true}
 ps --verify ROOT/src/Workspace/Spawner.server.luau

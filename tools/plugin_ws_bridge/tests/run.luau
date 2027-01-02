@@ -23,6 +23,7 @@ require("./value-rewrite-workloads")
 require("./identity-workloads")
 require("./work-budget-workloads")
 require("./watchdog-workloads")
+require("./overlay-workloads")
 require("./performance-workloads")
 require("./held-anchored-workloads")
 require("./script-documents-workloads")
@@ -74,6 +75,15 @@ require("./motion-workloads")
 require("./pace-workloads")
 require("./received-workloads")
 require("./packaged-workloads")
+require("./package-roots-workloads")
+require("./uploads-workloads")
+require("./notices-workloads")
+require("./user-selection-workloads")
+require("./value-writes-workloads")
+require("./export-reads-workloads")
+require("./whole-service-workloads")
+require("./edit-transactions-workloads")
+require("./tracked-push-workloads")
 require("./sibling-order-workloads")
 require("./sibling-burst-workloads")
 require("./startup-workloads")
@@ -88,6 +98,7 @@ require("./pushed-identity-workloads")
 require("./imported-subtree-identity-workloads")
 require("./separate-saves-workloads")
 require("./plugins-workloads")
+require("./settings-rollback-workloads")
 
 local function equal(actual, expected, label)
 	if actual ~= expected then
@@ -276,23 +287,20 @@ do
 		for _, nonArchivable in { false, true } do
 			local api, exports = {}, {}
 			local starts, carriers, jobs, finished, destroyed = 0, 0, 0, 0, 0
-			local ignore, capturedDocuments
+			local ignore
 			local attributesWatched = false
 			local child = {}
 			local service = { GetChildren = function() return {child} end }
 			local state = {
 				instances = {service, child}, classNames = {"Workspace", "Part"},
-				scriptObjects = {}, nativeStructureGeneration = 7,
+				nativeStructureGeneration = 7,
 				nonArchivableInstances = if nonArchivable then {child} else {},
 				nativeNonArchivableIndices = if nonArchivable then {2} else {},
 			}
 			local ctx = {
 				allowedServices = {Workspace = true},
 				includeExportInstance = function() return true end,
-				prepareNativeState = function(_, sources)
-					capturedDocuments = sources
-					return state
-				end,
+				prepareNativeState = function() return state end,
 				readRootProperties = function() return {Gravity = 196.2} end,
 				getPropertySchema = function() return {} end,
 			}
@@ -325,7 +333,6 @@ do
 				pruneExpiredSessions = function() end, armSessionExpiry = function() end,
 				captureOperationCancellation = function() return {} end,
 				assertSessionOwnership = function() end, currentRequestLeaseId = function() return "lease" end,
-				ScriptDocumentState = {capture = function() return {{instance = child, source = "unsaved buffer"}} end},
 				ReferenceOverlay = {
 					beginNativeGuard = function(_, allProperties, ignored)
 						equal(allProperties, true, "capture guards properties")
@@ -352,7 +359,6 @@ do
 			equal(starts, if selected then 0 else 1, "one serializer backend")
 			equal(carriers, if selected then 0 else 1, "native identities need no carriers")
 			equal(jobs, if selected then 0 else 1, "native capture creates no plugin job")
-			equal(capturedDocuments[child], "unsaved buffer", "ScriptDocument overlay retained")
 			equal(ignore.archivable, not selected, "native capture observes outside Archivable changes")
 			equal(exports.test.leaseId, "lease", "capture lease retained")
 			equal(result.groups[1].nonArchivableIndices[1], if nonArchivable then 2 else nil, "Archivable metadata retained")
@@ -568,13 +574,9 @@ end
 
 do
 	local Status = require("../BridgeStatus.module")
-	local editor = { lastAtUnix = 0, requests = 0, lastMs = 0, sourceCreated = 0, sourceUpdated = 0,
-		sourceDeleted = 0, instanceCreated = 0, instanceReplaced = 0, instanceDeleted = 0,
-		propertyUpdated = 0, attributeUpdated = 0, noops = 0, errors = 0 }
+	local editor = { lastAtUnix = 0 }
 	local state = { channels = { { open = true, ready = true } }, editorSyncStats = editor,
-		connectionStatus = "Connected", connectRequested = true, pendingEditCount = 8, host = "localhost",
-		ports = { "34872" }, bridgeVersion = "test", bridgeBuildUnix = 0, target = "test", runtimeId = "edit",
-		codecVersion = 1, pendingReviewCount = 0 }
+		connectionStatus = "Connected", connectRequested = true, pendingEditCount = 8 }
 	equal(Status.view(state).title, "Connected", "older daemon status still works")
 	editor.liveSync = { running = true, error = "native snapshot count mismatch" }
 	local failed = Status.view(state)
@@ -1178,9 +1180,19 @@ do
 		overlay.finishNativeGuard(guard)
 		guard = overlay.beginNativeGuard(groups, true)
 	end
-	service.DescendantRemoving.callback(gui)
-	equal(pcall(overlay.assertNativeGuard, guard), false, "native guard retains removals")
+	for kind, event in { added = service.DescendantAdded, removed = service.DescendantRemoving } do
+		event.callback(gui)
+		local ok, detail = pcall(overlay.assertNativeGuard, guard)
+		equal(ok, false, `native guard retains what was {kind}`)
+		equal(string.find(detail, `StarterGui.ReniumFinalGui ({kind})`, 1, true) ~= nil, true, `what was {kind} is named`)
+		overlay.finishNativeGuard(guard)
+		guard = overlay.beginNativeGuard(groups, true)
+	end
 	overlay.finishNativeGuard(guard)
+	local own, native = { [gui] = "own" }, { [gui] = "native" }
+	overlay.chainReplacements(own, native)
+	native[service] = "made meanwhile"
+	equal(`{own[gui]}, {own[service]}`, "own, made meanwhile", "what a native commit replaces is found while it runs")
 	equal(changed.callback, nil, "native guard disconnects")
 	for _, mode in { "unchanged", "attribute", "disconnect", "uncovered" } do
 		local observation = { active = true, generation = 7, connections = if mode == "uncovered" then {} else { [gui] = "StarterGui" } }

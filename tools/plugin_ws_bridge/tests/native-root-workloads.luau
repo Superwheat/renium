@@ -950,6 +950,17 @@ for _, interruption in ipairs({ "change", "cancel" }) do
 	assert(finished == previouslyFinished and active.historyRecording == "recording",
 		"A change or cancellation during proof capture must leave rollback available")
 end
+do
+	-- Which imports are through is known for a while, of the newest ones.
+	local through = { old = { completedAt = 1, expiresAt = 5 }, broken = true }
+	for index = 1, 66 do through[`i{index}`] = { completedAt = index, expiresAt = 99 } end
+	extract("local function pruneCompletedBinaryImports()", "\narmSessionExpiry = function(", {
+		completedBinaryImports = through, MAX_COMPLETED_BINARY_IMPORTS = 64, os = { clock = function() return 10 end },
+	}, "pruneCompletedBinaryImports")()
+	local left = 0
+	for _ in through do left += 1 end
+	assert(left == 64 and through.old == nil and through.i1 == nil and through.i2 == nil and through.i3 ~= nil, `{left} are left`)
+end
 print("Commit proof: post-commit edits invalidate equality; capture-time edits and cancellation retain rollback")
 
 generation = 0

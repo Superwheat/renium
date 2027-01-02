@@ -33,7 +33,8 @@ local function studio(services)
 	local api = luau.load(SOURCE, { environment = environment })().create({
 		withoutUndo = function(change) return change() end,
 		assertRequestLeaseActive = function()
-			if game.leaseEnds then error("the request has ended", 0) end
+			if game.leaseLeft then game.leaseLeft -= 1 end
+			if game.leaseEnds or game.leaseLeft == 0 then error("the request has ended", 0) end
 		end,
 	})
 	return api, world:GetService("Workspace"), game
@@ -217,6 +218,47 @@ do
 	assert(uploaded[3] == "Renium image: ")
 	assert(string.find(job({ images = { "https://a/none.png" } }).error, "could not load images[1]", 1, true))
 	assert(string.find(job({ images = { "https://a/1.png" }, name = "Refused" }).error, "failed: Moderated", 1, true))
+end
+
+-- Wherever a request ends on the way, nothing of it stays in the place.
+do
+	local api, workspace, game = studio()
+	game.CreatorId, game.CreatorType, game.GameId, game.PlaceId = 11, "Group", 22, 33
+	local holder = part("Holder", workspace)
+	for _, try in {
+		function()
+			game.objects = { part("Loaded", holder) }
+			return api.insertAsset({ assetId = 77, parentPath = "Workspace" })
+		end,
+		function() return api.multiEdit({ path = "Workspace.Made", className = "Script", edits = { { oldString = "", newString = "return 1" } } }) end,
+	} do
+		local ends, result = 0, nil
+		repeat
+			ends += 1
+			game.leaseLeft = ends
+			local ok
+			ok, result = pcall(try)
+			result = if ok then result else { ok = false, error = result }
+			if not result.ok then
+				assert(string.find(tostring(result.error), "the request has ended", 1, true), tostring(result.error))
+				assert(#workspace:GetChildren() == 1, `{#workspace:GetChildren() - 1} left behind at {ends}`)
+				if #holder:GetChildren() > 0 then
+					holder:ClearAllChildren()
+					assert(ends <= 2, "what had come is left where it was")
+				end
+			end
+		until result.ok
+		assert(ends > 2 and #workspace:GetChildren() == 2, `it goes through at {ends}`)
+		workspace:GetChildren()[2]:Destroy()
+	end
+end
+
+-- Whose place it is, for what is uploaded to it.
+do
+	local api, _, game = studio({ StudioService = { GetUserId = function() return 9 end } })
+	game.CreatorId, game.CreatorType, game.GameId, game.PlaceId = 11, "Group", 22, 33
+	local context = api.creatorContext()
+	assert(context.ok and context.userId == 9 and context.creatorId == 11 and context.creatorType == "Group" and context.gameId == 22 and context.placeId == 33)
 end
 
 print("Creator: assets, generated models and uploads go where the command says, and their jobs end")

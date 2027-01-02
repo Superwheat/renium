@@ -31,6 +31,24 @@ assert(equality.valuesEqual(content(canonical .. "&version=2"), "https://www.rob
 assert(not equality.valuesEqual(canonical, "http://www.roblox.com/asset/?id=123"), "ordinary strings keep their spelling")
 assert(not equality.valuesEqual({ SourceType = kinds.Object }, ""), "object content is not empty URI content")
 
+-- How a part takes up sound is one of its physical values, which an older Studio does not have.
+do
+	local function physical(density, acoustic)
+		return setmetatable({ kind = "PhysicalProperties", Density = density, Friction = 1, Elasticity = 1, FrictionWeight = 1, ElasticityWeight = 1 }, {
+			__index = function(_, name)
+				return if name == "AcousticAbsorption" and acoustic then acoustic else error(`{name} is not a valid member`)
+			end,
+		})
+	end
+	local values = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeValueEquality.module.luau"), { environment = {
+		Enum = { ContentSourceType = kinds }, game = { GetService = function() end },
+		typeof = function(value) return if type(value) == "table" then value.kind else typeof(value) end,
+	} })().valuesEqual
+	assert(values(physical(1, 0.5), physical(1, 0.5)) and values(physical(1), physical(1)))
+	assert(not values(physical(1, 0.5), physical(2, 0.5)) and not values(physical(1, 0.5), physical(1, 0.25)))
+	assert(not values(physical(1, 0.5), physical(1)) and not values(physical(1), physical(1, 0.5)))
+end
+
 local source = fs.readFile("tools/plugin_ws_bridge/BridgeEditorSync.module.luau")
 local first = assert(source:find("local valuesEqual = BridgeValueEquality.valuesEqual", 1, true))
 local last = assert(source:find("BridgeEditorSync.decodeValue =", first, true))

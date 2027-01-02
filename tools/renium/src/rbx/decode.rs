@@ -919,16 +919,12 @@ impl NativeOverlayRequest<'_> {
             "overlayCacheKey": crate::system::files::sha256_hex(&names),
             "overlayPropertiesByClass": self.overlay_names,
             "supportsStableInstanceIds": self.include_debug_ids,
-            "supportsCompressedPayload": true,
-            "supportsPayloadCache": true,
         }))
     }
 
     fn of_service(&self, chunk_start: usize, known_payload_hash: Option<&str>) -> Value {
         json!({
             "service": self.service,
-            "startIndex": 1,
-            "maxCount": self.instance_count,
             "chunkStart": chunk_start,
             "knownPayloadHash": known_payload_hash,
         })

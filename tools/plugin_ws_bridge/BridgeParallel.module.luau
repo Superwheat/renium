@@ -1,7 +1,5 @@
 local BridgeParallel = {}
 
-local MAX_PARALLEL_CHUNK_WORKERS = 4
-local PARALLEL_TARGET_ITEMS_PER_WORKER = 256
 
 local FRAME_SECONDS = 1 / 30
 local MIN_SLICE_SECONDS = 0.008
@@ -115,53 +113,6 @@ function BridgeParallel.newRequestBudget(wrapWait: ((() -> ()) -> ())?)
 		end
 		deadline = os.clock() + math.clamp(resumed - started, REQUEST_SLICE_SECONDS, MAX_REQUEST_SLICE_SECONDS)
 		return true
-	end
-end
-
-function BridgeParallel.getParallelChunkWorkerCount(totalItems, minItems)
-	if totalItems < minItems then
-		return 1
-	end
-	return math.clamp(math.ceil(totalItems / PARALLEL_TARGET_ITEMS_PER_WORKER), 1, MAX_PARALLEL_CHUNK_WORKERS)
-end
-
-function BridgeParallel.runParallelChunks(totalItems, workerCount, job)
-	if totalItems <= 0 then
-		return
-	end
-
-	local clampedWorkers = math.clamp(workerCount, 1, totalItems)
-	if clampedWorkers <= 1 then
-		job(1, totalItems)
-		return
-	end
-
-	local completedWorkers = 0
-	local firstError = nil
-	local finished = Instance.new("BindableEvent")
-
-	for workerIndex = 1, clampedWorkers do
-		local startIndex = math.floor(((workerIndex - 1) * totalItems) / clampedWorkers) + 1
-		local endIndex = math.floor((workerIndex * totalItems) / clampedWorkers)
-		task.spawn(function()
-			local ok, err = pcall(job, startIndex, endIndex)
-			if not ok and firstError == nil then
-				firstError = err
-			end
-			completedWorkers += 1
-			if completedWorkers == clampedWorkers then
-				finished:Fire()
-			end
-		end)
-	end
-
-	if completedWorkers < clampedWorkers then
-		finished.Event:Wait()
-	end
-	finished:Destroy()
-
-	if firstError ~= nil then
-		error(firstError)
 	end
 end
 

@@ -4699,12 +4699,6 @@ pub(super) struct PullArgs {
     pub(super) services: Vec<String>,
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
-    #[arg(
-        help = "Store every property, including defaults",
-        long,
-        alias = "all-props"
-    )]
-    pub(super) export_all_properties: bool,
     #[arg(help = "Hide timing output", short, long)]
     pub(super) quiet_timings: bool,
     /// The source root whose existing script files decide the names and forms

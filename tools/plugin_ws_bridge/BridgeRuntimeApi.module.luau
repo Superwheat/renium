@@ -451,8 +451,6 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		engineStarted = false,
 		lastError = nil,
 		lastResult = nil,
-		lastStartedAt = 0,
-		lastStoppedAt = 0,
 		launchNonce = nil,
 		endedLaunchNonce = nil,
 		executionPending = false,
@@ -6539,7 +6537,6 @@ updateMouse()
 		playSession.active = false
 		playSession.starting = false
 		playSession.stopRequested = false
-		playSession.lastStoppedAt = os.clock()
 		if playSession.launchNonce then
 			playSession.endedLaunchNonce = playSession.launchNonce
 			playSession.lastTest = if playSession.mode == "multi"
@@ -6817,7 +6814,6 @@ updateMouse()
 				end
 				playSession.lastError = nil
 				playSession.lastResult = nil
-				playSession.lastStartedAt = os.clock()
 				if requestedLaunchNonce == "" then
 					requestedLaunchNonce = HttpService:GenerateGUID(false)
 				end

@@ -2166,7 +2166,7 @@ fn chosen_services(args: &crate::cli::PullArgs) -> Result<Option<BTreeSet<String
 
 /// Whether a pull writes what the export says of its services as it stands.
 fn pulls_the_export(args: &crate::cli::PullArgs) -> Result<bool> {
-    if args.export_all_properties || args.layout_src_root.is_some() {
+    if args.layout_src_root.is_some() {
         return Ok(false);
     }
     Ok(config::try_load_project(None, Some(&args.project_root))?
