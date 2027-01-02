@@ -364,8 +364,10 @@ std::vector<Hook> Hooks() {
 
 Shared* OpenShared(const std::string& test) {
     char folder[1024];
-    if (!confstr(_CS_DARWIN_USER_TEMP_DIR, folder, sizeof(folder))) return nullptr;
-    const int file = open((folder + test).c_str(), O_CREAT | O_RDWR, 0600);
+    // The folder that Renium shares with a Studio without a window, which may write into no other.
+    const char* given = getenv("RENIUM_NATIVE_DIR");
+    if (!given && !confstr(_CS_DARWIN_USER_TEMP_DIR, folder, sizeof(folder))) return nullptr;
+    const int file = open((std::string(given ? given : folder) + "/" + test).c_str(), O_CREAT | O_RDWR, 0600);
     if (file < 0) return nullptr;
     void* memory = ftruncate(file, sizeof(Shared)) ? MAP_FAILED : mmap(nullptr, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
     close(file);

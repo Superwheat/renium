@@ -706,3 +706,48 @@ pub(super) fn saved(data: &[u8], size: V, made: V) -> Result<Option<Vec<Shape>>>
     ensure!(!shapes.is_empty(), "it holds no body");
     Ok(Some(shapes))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The one Studio writes now is in scenarios/areas/same_shapes.rbxm.
+    #[test]
+    fn a_shape_is_read_in_every_format_studio_had() {
+        let corners =
+            [0, 1, 2, 3].map(|at| [1, 2, 3].map(|axis| if at == axis { 2.0 } else { 0.0 }));
+        for (version, head) in [(3, 0), (5, 0), (6, 40), (7, 41)] {
+            let mut data = b"CSGPHS".to_vec();
+            let numbers = |numbers: &[u32]| {
+                numbers
+                    .iter()
+                    .flat_map(|n| n.to_le_bytes())
+                    .collect::<Vec<_>>()
+            };
+            data.extend(numbers(&[version]));
+            data.resize(data.len() + head, 1);
+            data.extend(numbers(&[4, 0, 4, 0, 12, 4]));
+            data.extend(
+                corners
+                    .as_flattened()
+                    .iter()
+                    .flat_map(|n: &f32| n.to_le_bytes()),
+            );
+            data.extend(numbers(&[3, 0, 1, 2]));
+            let shapes = saved(&data, [4.0, 2.0, 2.0], [2.0; 3]).unwrap().unwrap();
+            let [Shape::Hull(hull)] = &shapes[..] else {
+                panic!("version {version} holds one body");
+            };
+            assert_eq!(hull.corners[1], [4.0, 0.0, 0.0]);
+            assert_eq!(hull.sides.len(), 4);
+        }
+        for of_box in [
+            &b"CSGPHS\0\0\0\0BLOCK"[..],
+            b"CSGPHS\x07\0\0\0\x02",
+            b"CSGPHS\x08\0\0\0\x02",
+        ] {
+            assert!(saved(of_box, [1.0; 3], [1.0; 3]).unwrap().is_none());
+        }
+        assert!(saved(b"CSGPHS\x09\0\0\0\x01", [1.0; 3], [1.0; 3]).is_err());
+    }
+}

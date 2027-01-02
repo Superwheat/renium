@@ -1161,6 +1161,13 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
     if kept.is_some() {
         strip_kept_runner_fields(&mut result);
     }
+    if args.runner.detach.is_some()
+        && let Ok(pin) = bridge.runtime_pin_for_selector(target, player)
+        && let Ok(pid) = bridge.studio_pid_for_runtime(target, &pin.runtime_id)
+    {
+        let time = Duration::from_secs_f64(args.runner.lifetime);
+        crate::studio::headless::stays_in_use(pid, time);
+    }
     if let Some(lift) = lift {
         match args.runner.detach.as_deref() {
             Some(name) => fps::leave_on(
@@ -4359,6 +4366,13 @@ fn cancel_test_launch_best_effort(bridge: &BridgeServer, launch: &TestLaunch, wa
         &launch.edit_runtime_id,
         Some(Duration::from_secs(2)),
     );
+    // Studio ends a test whose windows are gone, and an engine may wait for them.
+    let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &launch.edit_runtime_id);
+    if let Some(engine) = edit.ok().and_then(crate::studio::headless::of)
+        && engine.in_test() == Some(true)
+    {
+        let _ = engine.stop_test();
+    }
     close_leftover_test_processes(
         bridge,
         &launch.edit_runtime_id,
@@ -9793,6 +9807,16 @@ mod play_state_tests {
             default_luau_run_timeout("workspace:WaitForChild('Map', 9e9)"),
             DEFAULT_LUAU_TIMEOUT_SECONDS
         );
+        for (code, seconds) in [
+            ("workspace:WaitForChild('Map', 15)", 25.0),
+            (
+                "local started = os.clock() while os.clock() - started < 40 do task.wait() end",
+                50.0,
+            ),
+            ("return 1 -- task.wait(90)", DEFAULT_LUAU_TIMEOUT_SECONDS),
+        ] {
+            assert_eq!(default_luau_run_timeout(code), seconds, "{code}");
+        }
         assert_eq!(result_run_seconds(400.0, 50.0), 350.0);
         assert_eq!(wait_probe_run_limit(5.0, 300.0, true), 300.0);
         assert_eq!(fixed_wait_seconds("5000s"), Some(5000.0));
@@ -10701,6 +10725,24 @@ mod play_state_tests {
     }
 
     #[test]
+    fn a_start_out_of_time_tells_how_far_studio_came_and_how_to_go_on() {
+        for (status, came) in [
+            (json!({ "error": "no place" }), "Edit controller: no place"),
+            (
+                json!({ "engineStarted": true }),
+                "Studio started the engine but",
+            ),
+            (json!({}), "Studio did not finish launching Play"),
+        ] {
+            let plan = PlayLaunchPlan::Multi(2);
+            let told = start_timeout_error(plan, (true, 1), &status).to_string();
+            assert!(told.contains(came), "{told}");
+            assert!(told.contains("clients connected: 1/2"), "{told}");
+            assert!(told.contains("`rbx play -x`"), "{told}");
+        }
+    }
+
+    #[test]
     fn a_failed_start_is_told_of_instead_of_the_stop_before_it() {
         let window = "fails";
         let bridge = fixture();
@@ -10950,6 +10992,38 @@ mod play_state_tests {
 #[cfg(test)]
 mod compact_result_tests {
     use super::*;
+
+    #[test]
+    fn a_run_is_told_how_to_spend_less_and_which_line_failed() {
+        let mut advice = TokenAdvice::default();
+        let line = "workspace:FindFirstChild(name).Position += Vector3.new(1, speed, 3)\n";
+        let chunk = |speed: u32| {
+            format!("local name, speed = 'Crate{speed}', {speed} -- {speed}\n") + &line.repeat(4)
+        };
+        let told = (1..=12).map(|speed| advice.resent(&chunk(speed)).unwrap_or_default());
+        assert_eq!(
+            told.collect::<Vec<_>>(),
+            [0, 0, 3, 0, 0, 6, 0, 0, 0, 0, 0, 12]
+        );
+        assert!((0..9).all(|_| advice.resent("return 1").is_none()));
+
+        let values = json!({ "results": [1.23456789, r#"{"a":1.2345678,"b":2.3456789,"c":3.4567891,"d":4.5678912}"#] });
+        let text = json!({
+            "results": ["1.2345678 2.3456789 3.4567891"],
+            "output": [{ "message": "4.5678912" }],
+        });
+        assert!((0..4).all(|_| !advice.long_floats(&values)));
+        assert_eq!(
+            [(); 4].map(|()| advice.long_floats(&text)),
+            [false, true, false, true]
+        );
+
+        let error = "__ReniumServerRunner_12:2: attempt to index nil with 'Name'\nstack";
+        let mut failed = json!({ "error": error });
+        quote_own_line(&mut failed, "local part = nil\n  print(part.Name)\n");
+        let told = error.replace("\nstack", "\n  2 | print(part.Name)\nstack");
+        assert_eq!(failed["error"], told);
+    }
 
     #[test]
     fn a_push_that_was_not_applied_keeps_play_from_starting() {
