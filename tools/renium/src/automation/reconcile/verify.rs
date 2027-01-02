@@ -873,7 +873,8 @@ fn settings_delta_verification(
     let viewport = policy
         .settle
         .then(|| crate::settings::equivalence::reference_viewport_camera(&desired))
-        .flatten();
+        .flatten()
+        .map(|camera| camera.naming_by_ids(&desired));
     let externally_managed = if policy.settle {
         reference_externally_managed_properties(&desired)
     } else {
