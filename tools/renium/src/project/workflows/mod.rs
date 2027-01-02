@@ -4510,6 +4510,44 @@ mod daemon_record_tests {
     }
 
     #[test]
+    fn all_daemons_are_stopped_at_once() {
+        let name = "project::workflows::daemon_record_tests::all_daemons_are_stopped_at_once";
+        if !crate::tests::support::runs_for_a_new_user(name) {
+            return;
+        }
+        let file = crate::daemon::daemon_discovery_paths().remove(0);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let running = ["daemon.json", "daemon-other.json"].map(|name| {
+            let (daemon, serves) = stand_in(vec![json!({})], Duration::ZERO);
+            let record = file.with_file_name(name);
+            let written = json!({
+                "name": name, "host": daemon.host, "controlPort": daemon.control_port,
+                "pid": daemon.pid, "processStartIdentity": daemon.process_start_identity,
+            });
+            fs::write(&record, written.to_string()).unwrap();
+            (record, daemon.pid, serves)
+        });
+        let stopped = crate::app::output::capture_json_output(|| stop_all_daemons(true)).unwrap();
+        assert_eq!(
+            stopped,
+            json!({ "ok": true, "stopped": ["daemon-other.json", "daemon.json"] })
+        );
+        for (record, pid, serves) in running {
+            assert_eq!(serves.join().unwrap(), 0);
+            assert!(!record.exists() && !crate::daemon::is_process_alive(pid));
+        }
+    }
+
+    #[test]
+    fn a_process_counts_as_new_from_its_start_on() {
+        let mut process = crate::tests::support::sleeper();
+        assert!(is_new(process.id()));
+        process.kill().unwrap();
+        process.wait().unwrap();
+        assert!(!is_new(process.id()));
+    }
+
+    #[test]
     fn a_daemon_that_is_slow_to_answer_is_stopped_all_the_same() {
         let (daemon, serves) = stand_in(vec![json!({ "active": [] })], Duration::from_millis(2500));
         let record = crate::tests::support::temp_dir("slow-daemon").join("daemon-stand-in.json");

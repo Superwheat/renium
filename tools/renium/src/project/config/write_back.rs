@@ -2,7 +2,7 @@
 //! the tree of a project file, metadata files and the files of sync rules.
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,7 +13,8 @@ use serde_json::{Map, Value, json};
 use crate::automation::reconcile::{Unkept, is_source_path};
 use crate::editor::paths::infer_source_script;
 use crate::settings::bytecode::{
-    SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance,
+    SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance, for_each_reference,
+    visit_reference_objects_mut,
 };
 use crate::settings::equivalence::{
     align_settings_ids_to_reference, reconciliation_maps_equal, reconciliation_values_map_equal,
@@ -29,9 +30,9 @@ use super::adapter_format::{AdapterFormat, localization_json_to_csv};
 use super::parts::{DescribedFiles, given_or_empty, part_bytes, project_part, tree_with_part};
 use super::projection::{
     is_metadata_sidecar, is_of_files, metadata_sidecar_target, normalize_property_map,
-    projection_field_owners, set_stage_properties, stage_services,
+    projection_field_owners, projection_settings_id, set_stage_properties, stage_services,
 };
-use super::projection_references::{complete_outward_references, rojo_references};
+use super::projection_references::{complete_outward_references, id_in_file, rojo_references};
 use super::syncback::{
     ProjectedPart, StagedServices, export_model_json, is_nested_project_path,
     model_json_bytes_are_hierarchical, owners_in, projection_copy, reverse_model_bytes,
@@ -1166,7 +1167,7 @@ fn made_as_held(
         true => path.to_path_buf(),
         false => moved_file(loaded, path, target, &place)?,
     };
-    let made = with_texts(made.services.held(target)?);
+    let mut made = with_texts(made.services.held(target)?);
     let mut held = with_texts(studio.services.held(&place)?);
     held.instances[0].name.clone_from(&names[names.len() - 1]);
     align_settings_ids_to_reference(&made, &mut held);
@@ -1188,6 +1189,7 @@ fn made_as_held(
         }
         Some(format @ AdapterFormat::Text) => reversible_bytes(path, format, &held, root, None)?,
         Some(AdapterFormat::ModelJson) => {
+            give_ids(&mut made, &mut held, &names.join("/"));
             let bytes = model_as_held(start, &made, &held, root)?;
             let refers = |bytes: &[u8]| -> Result<bool> {
                 let model = parse_jsonc_value(std::str::from_utf8(bytes)?)?;
@@ -1208,6 +1210,48 @@ fn made_as_held(
     Ok(files)
 }
 
+/// Gives the instances of a model at `place` the ids its file has for them,
+/// and those it does not have yet ids that nothing else goes by.
+fn give_ids(made: &mut SettingsBytecode, held: &mut SettingsBytecode, place: &str) {
+    rename_instances(made, |id| id_in_file(id).to_string());
+    let given = made.instances.iter().map(|row| row.settings_id.as_str());
+    let given = given.collect::<HashSet<_>>();
+    rename_instances(held, |id| {
+        let own = (0..).map(|time| format!("{place}/{id}/{time}"));
+        let own = own.map(|own| projection_settings_id("model-json-added", &own));
+        std::iter::once(id_in_file(id).to_string())
+            .filter(|id| given.contains(id.as_str()))
+            .chain(own.filter(|own| !given.contains(own.as_str())))
+            .next()
+            .unwrap_or_default()
+    });
+}
+
+/// Gives every instance the id that `to` makes of the one it has, and the
+/// references to it too.
+fn rename_instances(document: &mut SettingsBytecode, to: impl Fn(&str) -> String) {
+    let ids = (document.instances.iter())
+        .map(|row| (row.settings_id.clone(), to(&row.settings_id)))
+        .collect::<HashMap<_, _>>();
+    for instance in &mut document.instances {
+        instance.settings_id.clone_from(&ids[&instance.settings_id]);
+        for record in [&mut instance.properties, &mut instance.attributes] {
+            give_references(record, &ids);
+        }
+    }
+}
+
+/// Gives the references that go by an id alone the one it has in `ids`.
+pub(super) fn give_references(record: &mut Map<String, Value>, ids: &HashMap<String, String>) {
+    visit_reference_objects_mut(record, |reference| {
+        let id = reference.get("settingsId").and_then(Value::as_str);
+        let own = id.and_then(|id| ids.get(id));
+        if let Some(own) = own.filter(|_| !reference.contains_key("pathSegments")) {
+            reference.insert("settingsId".to_string(), json!(own));
+        }
+    });
+}
+
 fn model_as_held(
     start: &[u8],
     made: &SettingsBytecode,
@@ -1219,7 +1263,16 @@ fn model_as_held(
         let (made, held) = (Lookup::new(made), Lookup::new(held));
         let raw = parse_jsonc_value(text)?;
         let node = raw.as_object().context("A model is a JSON object")?;
-        model_node(node, Some((&made, 0)), (&held, 0))?
+        let mut named = HashSet::new();
+        let model = model_node(node, Some((&made, 0)), (&held, 0), &named)?;
+        for_each_reference(&model, &mut |reference| {
+            let id = reference.get("settingsId").and_then(Value::as_str);
+            named.extend(id.map(str::to_string));
+        });
+        match named.is_empty() {
+            true => model,
+            false => model_node(node, Some((&made, 0)), (&held, 0), &named)?,
+        }
     } else {
         serde_json::from_slice(&export_model_json(held, root, false)?)?
     };
@@ -1227,11 +1280,13 @@ fn model_as_held(
 }
 
 /// The node of a model for an instance Studio holds, with `raw` as far as
-/// that says it.
+/// that says it. Those that a reference of the file has to find are `named`
+/// by their ids.
 fn model_node(
     raw: &Map<String, Value>,
     made: Option<(&Lookup<'_>, usize)>,
     (studio, index): (&Lookup<'_>, usize),
+    named: &HashSet<String>,
 ) -> Result<Value> {
     let mut node = raw.clone();
     let held = studio.held(index);
@@ -1249,10 +1304,14 @@ fn model_node(
         node.insert(key_for(&node, "name"), json!(held.instance.name));
         node.insert(key_for(&node, "className"), json!(held.instance.class_name));
     }
+    let id = &held.instance.settings_id;
+    if named.contains(id) && !node.contains_key("id") && !node.contains_key("$id") {
+        node.insert("id".to_string(), json!(id));
+    }
     let as_made = made.map(|(lookup, index)| lookup.held(index));
     give_fields(&mut node, as_made.as_ref().unwrap_or(&unmade), &held, true)?;
     let key = key_for(&node, "children");
-    let named = (node
+    let given = (node
         .get(&key)
         .and_then(Value::as_array)
         .into_iter()
@@ -1261,7 +1320,7 @@ fn model_node(
     .collect::<Vec<_>>();
     let mut taken = BTreeSet::new();
     let mut kept = BTreeMap::new();
-    for child in &named {
+    for child in &given {
         let name = child
             .get("name")
             .or(child.get("Name"))
@@ -1279,7 +1338,7 @@ fn model_node(
     let position = |child: &usize| {
         let id = &studio.document.instances[*child].settings_id;
         let raw = kept.get(id).map(|(raw, _)| *raw);
-        raw.and_then(|raw| named.iter().position(|named| std::ptr::eq(*named, raw)))
+        raw.and_then(|raw| given.iter().position(|given| std::ptr::eq(*given, raw)))
     };
     let mut present = studio.children[index].clone();
     present.sort_by_key(|child| position(child).unwrap_or(usize::MAX));
@@ -1287,10 +1346,10 @@ fn model_node(
         .map(|child| {
             let instance = &studio.document.instances[child];
             let Some((raw, found)) = kept.get(&instance.settings_id) else {
-                return model_node(&like(&node), None, (studio, child));
+                return model_node(&like(&node), None, (studio, child), named);
             };
             let made = made.map(|(made, _)| (made, *found));
-            let mut child = model_node(raw, made, (studio, child))?;
+            let mut child = model_node(raw, made, (studio, child), named)?;
             if let Some(node) = child.as_object_mut() {
                 let key = key_for(node, "name");
                 node.insert(key, json!(instance.name));

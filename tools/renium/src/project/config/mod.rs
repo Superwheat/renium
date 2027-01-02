@@ -6279,6 +6279,62 @@ mod tests {
     }
 
     #[test]
+    fn what_a_user_chose_for_studio_is_kept_beside_their_other_settings() -> Result<()> {
+        let name = "project::config::tests::what_a_user_chose_for_studio_is_kept_beside_their_other_settings";
+        if !crate::tests::support::runs_for_a_new_user(name) {
+            return Ok(());
+        }
+        let first = earlier_user_config_path().map_or_else(user_config_path, Ok)?;
+        fs::create_dir_all(first.parent().unwrap())?;
+        fs::write(&first, r#"{"studioProgram": "renium"}"#)?;
+        assert_eq!(user_studio_program()?.as_deref(), Some("renium"));
+        assert_eq!(user_studio_audio_mode()?, "off");
+        set_user_studio_audio_mode(json!("auto"))?;
+        set_user_studio_fps_mode(json!("unlock"))?;
+        assert!(set_user_studio_audio_mode(json!("loud")).is_err());
+        assert!(set_user_studio_fps_mode(json!("fast")).is_err());
+        assert_eq!(user_studio_audio_mode()?, "auto");
+        assert_eq!(user_studio_fps_mode()?, "unlock");
+        assert_eq!(user_studio_program()?.as_deref(), Some("renium"));
+        let now = user_config_path()?;
+        assert!(now.is_file());
+        assert_eq!(first.exists(), first == now);
+        Ok(())
+    }
+
+    /// A Rojo project without a name has that of its folder.
+    #[test]
+    fn a_library_without_a_name_is_called_as_its_folder() -> Result<()> {
+        let root = crate::tests::support::temp_dir("unnamed").join("Kit");
+        fs::create_dir_all(root.join("src"))?;
+        let file = root.join("default.project.json");
+        fs::write(&file, r#"{"tree": {"$path": "src"}}"#)?;
+        let target = convert_rojo_project(&file)?.build_target.unwrap();
+        assert_eq!(target.segments(), ["ReplicatedStorage", "Kit"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_of_a_project_inside_is_written_where_that_one_keeps_it() -> Result<()> {
+        let root = crate::tests::support::temp_dir("write-inside");
+        fs::create_dir_all(root.join("lib/source"))?;
+        fs::write(
+            root.join("default.project.json"),
+            r#"{"name": "Game", "tree": {"$className": "DataModel", "ReplicatedStorage": {"Lib": {"$path": "lib"}}}}"#,
+        )?;
+        fs::write(
+            root.join("lib/default.project.json"),
+            r#"{"name": "Lib", "tree": {"$path": "source"}}"#,
+        )?;
+        let loaded = load_project(Some(&root), None)?;
+        let place = ["ReplicatedStorage", "Lib", "Deep", "A.luau"].map(str::to_string);
+        let found = resolve_project_write_segments(&loaded, &place)?;
+        assert_eq!(found.path, loaded.root.join("lib/source/Deep/A.luau"));
+        assert_eq!(found.consumed_segments, 2);
+        Ok(())
+    }
+
+    #[test]
     fn earlier_user_settings_are_read_in_place_and_moved_by_a_save() -> Result<()> {
         let root = crate::tests::support::temp_dir("carry-user-config");
         let earlier = root.join("earlier").join("config.json");
@@ -8327,6 +8383,54 @@ mod tests {
                 assert_eq!(read.as_deref(), text, "{name}: {file}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn an_overlay_of_a_project_inside_takes_edits_and_nothing_new() -> Result<()> {
+        use crate::tests::support::{settings_instance, temp_dir};
+        let root = temp_dir("overlay-inside");
+        for (file, text) in [
+            (
+                "renium.project.jsonc",
+                r#"{"schemaVersion": 1, "mounts": [{"source": "kit/renium.project.jsonc", "target": "ReplicatedStorage.Kit"}]}"#,
+            ),
+            (
+                "kit/renium.project.jsonc",
+                r#"{"schemaVersion": 1, "sourceRoot": "own", "mounts": [{"source": "more", "target": "More", "ownership": "overlay"},
+                    {"source": "further", "target": "Further", "ownership": "overlay"}]}"#,
+            ),
+            ("kit/own/Own.luau", "own"),
+            ("kit/more/A.luau", "a"),
+            ("kit/further/B.luau", "b"),
+        ] {
+            let file = root.join(file);
+            fs::create_dir_all(file.parent().unwrap())?;
+            fs::write(file, text)?;
+        }
+        let loaded = load_project(None, Some(&root))?;
+        let stage = stage_project(&loaded)?.dated();
+        let staged = stage.root().join("ReplicatedStorage");
+        let store = service_settings_path(&staged);
+        let mut document = SettingsBytecode::read_file(&store)?;
+        let more = (document.instances.iter()).position(|row| row.name == "More");
+        let added = settings_instance("new", "New", "ModuleScript", more);
+        document.instances.push(added);
+        document.write_file(&store)?;
+        fs::write(staged.join("Kit/More/A.luau"), "a of Studio")?;
+        fs::write(staged.join("Kit/More/New.luau"), "new")?;
+        fs::write(staged.join("Kit/Further/B.luau"), "b of Studio")?;
+        syncback_project_projection(&loaded, &stage, None, &mut Default::default())?;
+        assert_eq!(
+            fs::read_to_string(root.join("kit/more/A.luau"))?,
+            "a of Studio"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("kit/further/B.luau"))?,
+            "b of Studio"
+        );
+        assert_eq!(fs::read_to_string(root.join("kit/own/Own.luau"))?, "own");
+        assert!(!root.join("kit/more/New.luau").exists());
         Ok(())
     }
 

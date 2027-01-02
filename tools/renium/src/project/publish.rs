@@ -2002,6 +2002,73 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn a_publish_that_did_not_go_through_says_why_and_how_to_go_on() {
+        let root = crate::tests::support::temp_dir("publish-unfinished");
+        let context = context_at(&root, 20);
+        let log = root.join("studio.log");
+        fs::write(&log, "").unwrap();
+        let publishing = |method: &str| Publishing {
+            pid: std::process::id(),
+            log: log.clone(),
+            since: humantime_parse("2026-09-22T13:15:00.000Z").unwrap(),
+            before: None,
+            asked: None,
+            result: json!({ "published": true, "method": method, "gameId": 10, "placeId": 21 }),
+        };
+        let refused = |method, outcome| {
+            let told = publishing(method).told(&context, "asks", outcome);
+            told.unwrap_err().to_string()
+        };
+        let closed = refused(PUBLISH_AS, Outcome::Closed);
+        assert!(closed.contains("closed without an answer"), "{closed}");
+        assert!(closed.ends_with("`rbx publish --as 21` starts it again"));
+        let closed = refused("studioPublishCommand", Outcome::Closed);
+        assert!(closed.ends_with("`rbx publish` starts it again"));
+        let failed = refused(PUBLISH_AS, Outcome::Failed("no right".into()));
+        assert!(failed.ends_with("did not complete: no right"), "{failed}");
+        let silent = refused(PUBLISH_AS, Outcome::Silent);
+        assert!(silent.contains("log reported no result"), "{silent}");
+
+        let question = OpenQuestion {
+            text: "Grant the assets?".into(),
+            answers: vec!["Grant".into(), "Cancel".into()],
+            is_drawn: false,
+        };
+        let asks = publishing(PUBLISH_AS).told(&context, "asks", Outcome::Asks(question));
+        let asks = asks.unwrap();
+        assert_eq!(
+            (&asks["ok"], &asks["published"], &asks["answers"]),
+            (&json!(false), &json!(false), &json!(["Grant", "Cancel"]))
+        );
+        assert!(
+            asks["error"]
+                .as_str()
+                .unwrap()
+                .ends_with("Grant the assets?")
+        );
+        assert!(
+            asks["next"]
+                .as_str()
+                .unwrap()
+                .contains("--answer \"Grant\"")
+        );
+
+        // The user answered in Studio, and its log tells that it went through.
+        let went = "2026-09-22T13:15:11.403Z,1,a8fc,6,Info [FLog::CreatorOutput] Add publish notes to v7\n";
+        fs::write(&log, went).unwrap();
+        let bridge = crate::studio::bridge::routing_tests::fixture();
+        let told = answered(&context, &bridge, "asks", "").unwrap();
+        assert_eq!(told["versionNumber"], 7);
+        assert!(progress("asks").is_none());
+        let none = answered(&context, &bridge, "asks", "").unwrap_err();
+        assert!(none.to_string().contains("waits for an answer"), "{none}");
+        let straight = publishing(PUBLISH_AS).followed(&context, "asks").unwrap();
+        assert_eq!(straight["versionNumber"], 7);
+        let running = under_way("asks", 0, || progress("asks"));
+        assert_eq!(running.as_deref(), Some("under way for 0 s"));
+    }
+
     fn context_at(root: &Path, place: i64) -> BoundContext {
         let root = root.to_string_lossy().into_owned();
         BoundContext {

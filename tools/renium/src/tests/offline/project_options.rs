@@ -120,6 +120,19 @@ fn a_comparison_shows_what_its_options_ask_for() {
         "{names}"
     );
     assert!(values.contains("0.9") && values.contains("0.5"), "{values}");
+    let sides = [
+        "--against",
+        &after,
+        "--path",
+        "Workspace.Lobby.Door",
+        "--bounds",
+    ];
+    let size = crate::project::place_file::words_of_folders(Path::new(&before), &fx.root, &sides);
+    let size = size.unwrap();
+    assert!(
+        size.contains("before.rbxl: 1 parts from -2,0,-") && size.contains(" to 2,8,"),
+        "{size}"
+    );
     let short = cmp(&["--limit", "1"]).to_string();
     assert!(short.len() < said.len(), "{short}");
     let rows = cmp(&["--rows"]).to_string();
@@ -545,4 +558,34 @@ fn a_copy_of_a_package_keeps_its_name_and_place_when_the_package_changes() {
         let at = [0, 1, 2].map(|axis| at[axis].as_f64().unwrap().round());
         assert_eq!(at, place, "{name}: {shown}");
     }
+}
+
+#[test]
+fn a_place_named_as_a_branch_is_only_taken_by_its_folder() {
+    let fx = Fixture {
+        root: temp_dir("offline-place-or-branch"),
+    };
+    let places =
+        json!({"gameId": 1, "places": {"arena": {"root": "arena"}, "lobby": {"root": "lobby"}}});
+    fs::write(fx.path("renium.experience.json"), places.to_string()).unwrap();
+    for place in ["arena", "lobby"] {
+        let scripts = fx.root.join(place).join("src/ServerScriptService");
+        fs::create_dir_all(&scripts).unwrap();
+        fs::write(scripts.join("Main.luau"), place).unwrap();
+        fs::write(fx.root.join(place).join(PROJECT), r#"{"schemaVersion": 1}"#).unwrap();
+    }
+    let lobby = fx.path("lobby");
+    let compared = || fx.json(&["cmp", "arena", "--against", "lobby", "--project", &lobby]);
+    let told = compared().ok().to_string();
+    assert!(told.contains("Main"), "{told}");
+    assert!(git(&fx.root, &["init"]));
+    assert!(git(&fx.root, &["add", "."]));
+    assert!(git(&fx.root, &["commit", "-m", "one"]));
+    compared().ok();
+    assert!(git(&fx.root, &["branch", "arena"]));
+    let refused = compared().err();
+    assert!(
+        refused.contains("arena is a place of this project and a Git revision; write "),
+        "{refused}"
+    );
 }

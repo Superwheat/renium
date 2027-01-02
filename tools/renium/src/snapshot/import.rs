@@ -39,8 +39,7 @@ use crate::settings::bytecode::{
 };
 use crate::settings::equivalence::{
     SettingsAlignment, align_pulled_settings_bytes_to_reference,
-    align_pulled_settings_documents_to_reference, align_pulled_settings_documents_without_state,
-    viewport_camera_lacks_enum_types,
+    align_pulled_settings_documents_to_reference, viewport_camera_lacks_enum_types,
 };
 use crate::snapshot::codec::parse_source_range_batch;
 use crate::snapshot::export::{
@@ -455,12 +454,6 @@ fn par_drop_service_state(mut state: ServiceState) {
     drop(state);
 }
 
-fn finish_optional_service_state_drop(state: &mut Option<ServiceState>) {
-    if let Some(state) = state.take() {
-        par_drop_service_state(state);
-    }
-}
-
 #[derive(Clone)]
 struct DirectImportWorker {
     queue: Arc<DirectImportTaskQueue>,
@@ -730,15 +723,17 @@ pub(crate) fn import_service_state_with_sourcemap_virtual(
 ) -> Result<SourcemapNode> {
     let import_started = Instant::now();
     let write_tree_started = Instant::now();
-    let node = import_service_tree_owned_with_store_gate(
-        state,
+    let node = import_service_tree_with_store_gate(
+        &state,
         project_root,
         src_root,
         layout_src_root,
         service,
         stores,
         virtual_scripts,
-    )?;
+    );
+    rayon::spawn(move || par_drop_service_state(state));
+    let node = node?;
     log_timing(&format!("{service}: write src tree"), write_tree_started);
     log_timing(&format!("{service}: import service total"), import_started);
     Ok(node)
@@ -1144,135 +1139,6 @@ fn import_service_tree(
     )
 }
 
-fn existing_settings_is_block_store(service_dir: &Path) -> bool {
-    use std::io::Read as _;
-    let Ok(mut file) = fs::File::open(service_settings_path(service_dir)) else {
-        return false;
-    };
-    let mut head = [0u8; 16];
-    let Ok(n) = file.read(&mut head) else {
-        return false;
-    };
-    crate::settings::bytecode::blocks::reads_in_blocks(&head[..n])
-}
-
-fn import_service_tree_owned_with_store_gate(
-    state: ServiceState,
-    project_root: &Path,
-    src_root: &Path,
-    layout_src_root: Option<&Path>,
-    service: &str,
-    stores: StoreImport<'_>,
-    virtual_scripts: Option<&Arc<VirtualScriptStage>>,
-) -> Result<SourcemapNode> {
-    let service_dir = src_root.join(sanitize_name(service));
-    if state.instances.len() >= 4_096
-        && service_settings_path(&service_dir).exists()
-        && (pull_aligns_whole_documents() || !existing_settings_is_block_store(&service_dir))
-    {
-        let layout_dir = layout_src_root.map_or_else(
-            || service_dir.clone(),
-            |root| root.join(sanitize_name(service)),
-        );
-        let cleanup_required = ensure_import_service_dir(&service_dir)?;
-        name_scripts_of_rows(&service_dir, BTreeMap::new());
-        let fresh_service_dir = !cleanup_required;
-        let expected_paths = Arc::new(ImportPathSets::default());
-        track_expected_dir(&expected_paths, &service_dir);
-        if let Some(vs) = virtual_scripts {
-            vs.record_service_root(&service_dir);
-        }
-
-        let has_scripts = state
-            .source_in_subtree
-            .get(state.service_root_index)
-            .copied()
-            .unwrap_or(false);
-        let known_files = if has_scripts {
-            let visited = (0..state.instances.len())
-                .map(|_| AtomicBool::new(false))
-                .collect::<Vec<_>>();
-            mark_visited(&visited, state.service_root_index);
-            let root_children = child_indices_for_instance(&state, state.service_root_index);
-            let emitting = profile::span(&format!("{service}: write script files"));
-            let output = match virtual_scripts {
-                Some(vs) => SourceOutput::VirtualFiles {
-                    stage: Arc::clone(vs),
-                },
-                None => SourceOutput::Files {
-                    fresh: fresh_service_dir,
-                },
-            };
-            let mut expected_batch = emit_children_indices(
-                &state,
-                root_children,
-                &service_dir,
-                &layout_dir,
-                &output,
-                &visited,
-            )?;
-            let service_files = virtual_scripts.map(|vs| {
-                let mut files = HashSet::with_capacity(expected_batch.virtual_files.len());
-                expected_batch.merge_virtual(vs, &mut files);
-                files
-            });
-            expected_batch.merge_into(&expected_paths);
-            drop(emitting);
-            service_files
-        } else {
-            virtual_scripts.map(|_| HashSet::new())
-        };
-
-        let mapping = profile::span(&format!("{service}: build sourcemap"));
-        let node = match &known_files {
-            Some(files) => {
-                crate::project::sourcemap::build_service_sourcemap_from_state_with_files(
-                    &state,
-                    project_root,
-                    &service_dir,
-                    files,
-                )
-            }
-            None => build_service_sourcemap_from_state(&state, project_root, &service_dir),
-        };
-        drop(mapping);
-
-        write_service_settings_file_owned(
-            service,
-            Some(state),
-            None,
-            &service_dir,
-            &expected_paths,
-            fresh_service_dir,
-            stores,
-        )?;
-
-        log_timing_ms(
-            &format!("{service}: expected-path tracking"),
-            expected_path_tracking_ms(&expected_paths),
-        );
-        if cleanup_required && virtual_scripts.is_none() {
-            let _cleaning = profile::span(&format!("{service}: remove files Studio dropped"));
-            let cleanup_handle =
-                spawn_cleanup_service_dir(service_dir.clone(), Arc::clone(&expected_paths));
-            join_cleanup_handle(service, cleanup_handle)?;
-        }
-        return Ok(node);
-    }
-
-    let result = import_service_tree_with_store_gate(
-        &state,
-        project_root,
-        src_root,
-        layout_src_root,
-        service,
-        stores,
-        virtual_scripts,
-    );
-    rayon::spawn(move || par_drop_service_state(state));
-    result
-}
-
 fn import_service_tree_with_store_gate(
     state: &ServiceState,
     project_root: &Path,
@@ -1298,10 +1164,9 @@ fn import_service_tree_with_store_gate(
     }
     thread::scope(|scope| -> Result<SourcemapNode> {
         let settings_task = scope.spawn(crate::studio::bridge::for_request(|| {
-            write_service_settings_file_owned(
+            write_service_settings_file(
                 service,
-                None,
-                Some(state),
+                state,
                 &service_dir,
                 &expected_paths,
                 fresh_service_dir,
@@ -1523,7 +1388,7 @@ fn try_streamed_alignment(
         [u8; 32],
     )>,
 > {
-    if pull_aligns_whole_documents() || state_to_write.instances.len() < 4_096 {
+    if state_to_write.instances.len() < 4_096 {
         return None;
     }
     let (Ok(Some((bytes, digest, _))), Some(pulled_ref)) = (stored_file, pulled) else {
@@ -1587,25 +1452,15 @@ fn compared_by_instance(
     })
 }
 
-fn write_service_settings_file_owned(
+fn write_service_settings_file(
     service: &str,
-    mut owned_state: Option<ServiceState>,
-    borrowed_state: Option<&ServiceState>,
+    state: &ServiceState,
     service_dir: &Path,
     expected_paths: &ImportPathSets,
     fresh_stage: bool,
     stores: StoreImport<'_>,
 ) -> Result<()> {
     let store_gate = stores.gate;
-    fn state_ref<'a>(
-        owned: &'a Option<ServiceState>,
-        borrowed: Option<&'a ServiceState>,
-    ) -> &'a ServiceState {
-        owned
-            .as_ref()
-            .or(borrowed)
-            .expect("write_service_settings_file requires a ServiceState")
-    }
     let settings_path = service_settings_path(service_dir);
     // A cloned project can retain its store without an empty script folder.
     // Fresh scripts do not imply a fresh store or disposable instance IDs.
@@ -1622,7 +1477,6 @@ fn write_service_settings_file_owned(
     }
     let started = Instant::now();
     if fresh_stage {
-        let state = state_ref(&owned_state, borrowed_state);
         // A fresh capture encodes every store while other services are still
         // converting. Bound those temporary buffers per export; scripts,
         // sourcemaps, comparisons of small stores and other places can proceed.
@@ -1642,8 +1496,7 @@ fn write_service_settings_file_owned(
             &format!("{service}: acquire settings file lock"),
             lock_started,
         );
-        let state_to_write = state_ref(&owned_state, borrowed_state);
-        let instance_count = state_to_write.instances.len();
+        let instance_count = state.instances.len();
         // A store whose file and observed state are the ones the last pull
         // found unchanged is unchanged again, and nothing is decoded for it.
         // One whose file holds an earlier state's own document, where only
@@ -1656,7 +1509,7 @@ fn write_service_settings_file_owned(
         let (stored_file, pulled) = if has_stored_file {
             rayon::join(
                 || read_stored_settings_file(service, &settings_path),
-                || pulled_digest_from_service_state(state_to_write).ok(),
+                || pulled_digest_from_service_state(state).ok(),
             )
         } else {
             (Ok(None), None)
@@ -1672,10 +1525,10 @@ fn write_service_settings_file_owned(
         );
         let changed_values = (stored_file.as_ref().ok().and_then(Option::as_ref))
             .zip(pulled.as_ref())
-            .filter(|_| !unchanged_again && !pull_aligns_whole_documents())
+            .filter(|_| !unchanged_again)
             .and_then(|(stored, pulled)| {
                 let _comparing = profile::span(&format!("{service}: changed values"));
-                compared_by_instance(state_to_write, stored, pulled, store_gate)
+                compared_by_instance(state, stored, pulled, store_gate)
             });
         let stored_digest = match &stored_file {
             Ok(Some((_, digest, _))) => Some(*digest),
@@ -1684,15 +1537,11 @@ fn write_service_settings_file_owned(
         let in_place = unchanged_again
             || matches!(&changed_values, Some((_, _, beside)) if *beside != Beside::Unsure);
         let whole = !unchanged_again && changed_values.is_none();
-        if has_stored_file
-            && !in_place
-            && stores.stand_as_studio(&settings_path, state_to_write, whole)?
-        {
+        if has_stored_file && !in_place && stores.stand_as_studio(&settings_path, state, whole)? {
             drop(lock);
-            return write_service_settings_file_owned(
+            return write_service_settings_file(
                 service,
-                owned_state,
-                borrowed_state,
+                state,
                 service_dir,
                 expected_paths,
                 false,
@@ -1704,7 +1553,7 @@ fn write_service_settings_file_owned(
         }
         let streamed_alignment = if whole {
             try_streamed_alignment(
-                state_to_write,
+                state,
                 &settings_path,
                 &stored_file,
                 pulled.as_ref(),
@@ -1719,14 +1568,6 @@ fn write_service_settings_file_owned(
         } else {
             None
         };
-        let can_drop_state_before_reference = owned_state.is_some()
-            && instance_count >= 4_096
-            && matches!(&stored_file, Ok(Some(_)))
-            && pulled
-                .as_ref()
-                .is_some_and(|p| p.rows.encodes_as_its_document());
-        let mut dropped_state = false;
-        let mut oracle_state: Option<ServiceState> = None;
         let (stored, observed) = if unchanged_again
             || changed_values.is_some()
             || streamed_alignment.is_some()
@@ -1744,48 +1585,20 @@ fn write_service_settings_file_owned(
                         bytes,
                     }))
                 };
-            if can_drop_state_before_reference {
-                let observed = {
-                    let _converting = profile::span(&format!("{service}: captured store document"));
-                    let state_to_write = state_ref(&owned_state, borrowed_state);
-                    Ok::<_, anyhow::Error>(Some(settings_bytecode_from_service_state(
-                        state_to_write,
-                    )?))
-                };
-                if matches!(&observed, Ok(Some(_))) {
-                    let released = owned_state.take();
-                    if cfg!(debug_assertions) {
-                        oracle_state = released;
-                    } else {
-                        drop(released);
-                    }
-                    dropped_state = true;
-                    if instance_count >= 32_768 {
-                        crate::daemon::memory::release_between_phases();
-                    }
-                }
-                let stored = decode_stored(stored_file);
-                (stored, observed)
-            } else if instance_count >= 4_096 {
-                let state_to_write = state_ref(&owned_state, borrowed_state);
+            if instance_count >= 4_096 {
                 let stored = decode_stored(stored_file);
                 let observed = {
                     let _converting = profile::span(&format!("{service}: captured store document"));
-                    Ok::<_, anyhow::Error>(Some(settings_bytecode_from_service_state(
-                        state_to_write,
-                    )?))
+                    Ok::<_, anyhow::Error>(Some(settings_bytecode_from_service_state(state)?))
                 };
                 (stored, observed)
             } else {
-                let state_to_write = state_ref(&owned_state, borrowed_state);
                 rayon::join(
                     || decode_stored(stored_file),
                     || {
                         let _converting =
                             profile::span(&format!("{service}: captured store document"));
-                        Ok::<_, anyhow::Error>(Some(settings_bytecode_from_service_state(
-                            state_to_write,
-                        )?))
+                        Ok::<_, anyhow::Error>(Some(settings_bytecode_from_service_state(state)?))
                     },
                 )
             }
@@ -1851,35 +1664,19 @@ fn write_service_settings_file_owned(
             // A captured state the decoder would refuse goes the way it went
             // before: its own bytes are written or compared as they are.
             let Ok(Some(observed)) = observed else {
-                let state_to_write = state_ref(&owned_state, borrowed_state);
-                return pull_from_bytes(state_to_write, &settings_path);
+                return pull_from_bytes(state, &settings_path);
             };
             Ok(match stored? {
                 Some(stored) => {
                     let reference = stored.document;
                     let answer_follows_camera = viewport_camera_lacks_enum_types(&reference);
-                    let pulled_alignment = if dropped_state {
-                        align_pulled_settings_documents_without_state(
-                            reference,
-                            observed,
-                            alignment_started,
-                            &stored.bytes,
-                        )
-                    } else {
-                        let state_to_write = state_ref(&owned_state, borrowed_state);
-                        align_pulled_settings_documents_to_reference(
-                            reference,
-                            observed,
-                            &|| {
-                                encode_service_settings_binary_over(
-                                    state_to_write,
-                                    Some(&stored.bytes),
-                                )
-                            },
-                            alignment_started,
-                            &stored.bytes,
-                        )
-                    }
+                    let pulled_alignment = align_pulled_settings_documents_to_reference(
+                        reference,
+                        observed,
+                        &|| encode_service_settings_binary_over(state, Some(&stored.bytes)),
+                        alignment_started,
+                        &stored.bytes,
+                    )
                     .with_context(|| format!("Failed to align {}", settings_path.display()))?;
                     // The rows are those of the file only where it holds the
                     // state's document as the state itself encodes it.
@@ -1914,17 +1711,11 @@ fn write_service_settings_file_owned(
                     }
                 }
                 // A store that is not there yet gets the captured state's own bytes.
-                None => {
-                    let state_to_write = state_ref(&owned_state, borrowed_state);
-                    Some(encode_service_settings_binary(state_to_write)?)
-                }
+                None => Some(encode_service_settings_binary(state)?),
             })
         })();
         if cfg!(debug_assertions) {
-            let state_to_write = oracle_state
-                .as_ref()
-                .unwrap_or_else(|| state_ref(&owned_state, borrowed_state));
-            assert_pull_matches_the_byte_path(state_to_write, &settings_path, &aligned);
+            assert_pull_matches_the_byte_path(state, &settings_path, &aligned);
         }
         let aligned = aligned?;
         log_timing(
@@ -1939,9 +1730,7 @@ fn write_service_settings_file_owned(
             &format!("{service}: publish settings file"),
             publish_started,
         );
-        finish_optional_service_state_drop(&mut oracle_state);
     }
-    finish_optional_service_state_drop(&mut owned_state);
     log_timing(&format!("{service}: write settings file"), started);
     Ok(())
 }
@@ -2072,13 +1861,6 @@ pub(crate) fn remember_pulled_encoding(bytes: &[u8], service: &str) -> Result<()
 /// A file a pull replaced is not read again.
 fn forget_pull(stored: &[u8; 32]) {
     remembered_pulls().lock_recover().remove(stored);
-}
-
-/// `RENIUM_PULL_WHOLE_DOCUMENTS` makes every changed store take the whole
-/// alignment, to measure it against the comparison of changed instances.
-fn pull_aligns_whole_documents() -> bool {
-    static WHOLE: OnceLock<bool> = OnceLock::new();
-    *WHOLE.get_or_init(|| std::env::var_os("RENIUM_PULL_WHOLE_DOCUMENTS").is_some())
 }
 
 /// The pull as it worked before it aligned documents: the captured state is

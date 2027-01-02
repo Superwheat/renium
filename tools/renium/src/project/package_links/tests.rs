@@ -1,8 +1,8 @@
 use super::*;
 use crate::app::output::capture_json_output;
 use crate::cli::{
-    BridgeConnectionArgs, LinkAddArgs, LinkApplyArgs, LinkDeletePackageArgs, LinkPackArgs,
-    LinkStatusArgs, LinkTargetArgs, ProjectSourceArgs, PushEditorChangesArgs,
+    BridgeConnectionArgs, LinkAddArgs, LinkApplyArgs, LinkDeletePackageArgs, LinkMoveTargetArgs,
+    LinkPackArgs, LinkStatusArgs, LinkTargetArgs, ProjectSourceArgs, PushEditorChangesArgs,
 };
 use crate::editor::document::read_editor_service_settings;
 use crate::editor::paths::build_editor_source_paths_by_index;
@@ -443,6 +443,100 @@ fn a_package_deleted_with_its_uses_takes_their_instances_and_scripts() {
     let store = SettingsBytecode::read_file(&service_settings_path(&service_dir)).unwrap();
     let left = store.instances.iter().map(|left| left.name.as_str());
     assert_eq!(left.collect::<Vec<_>>(), ["ReplicatedStorage"]);
+}
+
+#[test]
+fn a_moved_target_gets_its_package_where_it_leads_now() {
+    let dir = project_dir("link-move");
+    let service_dir = dir.join("src/ReplicatedStorage");
+    write_link_test_service(&service_dir);
+    write_package_link_manifest(&dir, "ReplicatedStorage", true, &["Pkg", "Again"]);
+    write_code_package(&dir, "return 1");
+    let move_to = |old: &str, new: &str| {
+        capture_json_output(|| {
+            link_move_target(LinkMoveTargetArgs {
+                project: ProjectSourceArgs {
+                    project_root: dir.clone(),
+                    src_root: PathBuf::from("src"),
+                },
+                manifest: PathBuf::from("renium-link.json"),
+                old_service: None,
+                old_path_segments_json: format!("ReplicatedStorage.{old}"),
+                old_path_ordinals_json: "[]".into(),
+                new_service: None,
+                new_path_segments_json: format!("ReplicatedStorage.{new}"),
+                new_path_ordinals_json: "[]".into(),
+                pretty: false,
+            })
+        })
+    };
+    let taken = move_to("Pkg", "Again").unwrap_err().to_string();
+    assert!(
+        taken.contains("already a renium-link target owned by link pkg"),
+        "{taken}"
+    );
+    let none = move_to("Nothing", "New").unwrap_err().to_string();
+    assert!(
+        none.contains("ReplicatedStorage.Nothing is not a renium-link target"),
+        "{none}"
+    );
+    assert_eq!(
+        move_to("Pkg", "Other.Deep.Pkg").unwrap()["links"],
+        json!(["pkg"])
+    );
+    link_apply(test_link_apply_args(&dir)).unwrap();
+    let code = service_dir.join("Other/Deep/Pkg/Code.luau");
+    assert_eq!(fs::read_to_string(code).unwrap(), "return 1");
+    let store = SettingsBytecode::read_file(&service_settings_path(&service_dir)).unwrap();
+    let classes = |name: &str| {
+        let named = store.instances.iter().filter(|one| one.name == name);
+        named.map(|one| one.class_name.as_str()).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        [classes("Other"), classes("Deep")],
+        [["Folder"], ["Folder"]]
+    );
+}
+
+/// A folder that the project maps in the place of the target.
+#[test]
+fn a_link_takes_over_a_mapped_folder_as_a_whole() {
+    let dir = temp_dir("link-mapped-folder");
+    let kit = dir.join("kit");
+    fs::create_dir_all(&kit).unwrap();
+    let project = dir.join("renium.project.jsonc");
+    fs::write(
+        &project,
+        r#"{"schemaVersion": 1, "mounts": [{"source": "kit", "target": "ReplicatedStorage.Pkg"}]}"#,
+    )
+    .unwrap();
+    config::load_project(Some(&project), None).unwrap();
+    write_link_test_service(&dir.join("src/ReplicatedStorage"));
+    let store = service_settings_path(&kit);
+    settings_document(vec![
+        settings_instance("kit", "Pkg", "Model", None),
+        settings_instance("old", "Old", "ModuleScript", Some(0)),
+    ])
+    .write_file(&store)
+    .unwrap();
+    fs::write(kit.join("Old.luau"), "return 0").unwrap();
+    write_package_link_manifest(&dir, "ReplicatedStorage", true, &["Pkg"]);
+    write_code_package(&dir, "return 1");
+    link_apply(test_link_apply_args(&dir)).unwrap();
+    let held = SettingsBytecode::read_file(&store).unwrap();
+    let held = held
+        .instances
+        .iter()
+        .map(|one| (one.name.as_str(), one.class_name.as_str()));
+    assert_eq!(
+        held.collect::<Vec<_>>(),
+        [("Pkg", "Folder"), ("Code", "ModuleScript")]
+    );
+    assert_eq!(
+        fs::read_to_string(kit.join("Code.luau")).unwrap(),
+        "return 1"
+    );
+    assert!(!kit.join("Old.luau").exists());
 }
 
 #[test]

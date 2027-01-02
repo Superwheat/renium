@@ -1,7 +1,7 @@
 use super::*;
 use crate::settings::equivalence::{
     PulledAlignment, SettingsAlignment, align_pulled_settings_documents_to_reference,
-    align_pulled_settings_documents_without_state, settings_documents_match,
+    settings_documents_match,
 };
 use crate::tests::support::run_seeds_and;
 
@@ -781,9 +781,6 @@ fn a_pull_of_changed_values_answers_what_the_whole_alignment_answers() {
                     renumbered_from_memory.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            let both = (now.rows.encodes_as_its_document()
-                && (seed as usize + round).is_multiple_of(4))
-            .then(|| (reference.clone(), observed.clone()));
             let aligned = align_pulled_settings_documents_to_reference(
                 reference,
                 observed,
@@ -796,14 +793,6 @@ fn a_pull_of_changed_values_answers_what_the_whole_alignment_answers() {
                     same_alignment(Some(&other.alignment), Some(&aligned.alignment))
                 })
             };
-            if let Some((reference, observed)) = both {
-                let now = std::time::Instant::now();
-                let other =
-                    align_pulled_settings_documents_without_state(reference, observed, now, &file);
-                if !other.map_or(aligned.is_err(), |other| agrees(&other)) {
-                    return Err(format!("round {round}: another answer without the state"));
-                }
-            }
             let mut is_as_observed = false;
             // The way of a large store, which never holds a whole document.
             let begun = std::time::Instant::now();

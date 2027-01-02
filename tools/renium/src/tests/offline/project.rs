@@ -5156,4 +5156,234 @@ fn a_path_is_explained_with_the_filters_that_hold_it_back() {
     );
     let by = told["filters"].as_array().unwrap().iter();
     assert_eq!(by.map(|rule| &rule["index"]).collect::<Vec<_>>(), [0, 1]);
+
+    // What describes a script stands for it.
+    let described = fx.path("src/Workspace/Spawner.meta.json");
+    fs::write(&described, r#"{"ignoreUnknownInstances": true}"#).unwrap();
+    let told = fx.json(&["xp", &described, "--project", &project]).ok();
+    assert_eq!(
+        told["filterCandidates"][0]["path"], "Workspace/Spawner",
+        "{told}"
+    );
+}
+
+/// The values typed in the panel of the editor come in one file.
+#[test]
+fn values_set_together_go_into_the_file_that_makes_their_instance() {
+    let fx = empty_folder("batch-mapped");
+    write_files(
+        &fx,
+        &[
+            (
+                "default.project.json",
+                r#"{"name": "doors", "tree": {"$className": "DataModel", "ReplicatedStorage": {"Door": {"$path": "door.model.json"}}}}"#,
+            ),
+            (
+                "door.model.json",
+                r#"{"className": "Part", "properties": {"Transparency": 0.5}}"#,
+            ),
+            (
+                "batch.json",
+                r#"[{"service": "ReplicatedStorage", "className": "Part", "pathSegments": ["ReplicatedStorage", "Door"],
+                    "property": "Transparency", "value": 0.25}]"#,
+            ),
+        ],
+    );
+    let (root, batch) = (fx.path(""), fx.path("batch.json"));
+    let told = fx
+        .json(&[
+            "bytecode-apply-property-batch",
+            "--project-root",
+            &root,
+            "--input",
+            &batch,
+        ])
+        .ok();
+    assert_eq!(told["applied"], 1, "{told}");
+    let changed = told["changedPaths"].as_array().unwrap();
+    assert!(changed.contains(&json!("<root>/door.model.json")), "{told}");
+    let door = fs::read_to_string(fx.path("door.model.json")).unwrap();
+    assert!(door.contains("0.25"), "{door}");
+}
+
+/// A model file keeps how it writes its keys, for what is new in it too.
+#[test]
+fn what_studio_adds_to_a_model_is_written_as_the_rest_of_it() {
+    let fx = empty_folder("model-keys");
+    write_files(
+        &fx,
+        &[
+            (
+                "renium.project.jsonc",
+                r#"{"schemaVersion": 1, "tree": {"ReplicatedStorage": {"Shared": {"$path": "shared"}}},
+                    "syncRules": [{"pattern": "**/*.model.json", "suffix": ".model.json", "use": "model-json"}]}"#,
+            ),
+            (
+                "shared/Door.model.json",
+                r#"{"ClassName": "Folder", "Children": [
+                    {"Name": "Leaf", "ClassName": "Folder"},
+                    {"Name": "Of", "ClassName": "ObjectValue"}]}"#,
+            ),
+        ],
+    );
+    let (root, place) = (fx.path(""), fx.path("keys.rbxlx"));
+    fx.json(&["bep", "-r", &root, "-o", &place]).ok();
+    let built = fs::read_to_string(&place).unwrap();
+    let at = built.find(">Leaf<").unwrap();
+    let item = built[..at].rfind("<Item ").unwrap();
+    let knob = r#"<Item class="Folder" referent="KNOB"><Properties><string name="Name">Knob</string></Properties></Item>"#;
+    let to = r#"<string name="Name">Of</string>"#;
+    assert_eq!(built.matches(to).count(), 1, "{built}");
+    let edited = format!("{}{knob}{}", &built[..item], &built[item..]);
+    let edited = edited.replace(to, &format!(r#"{to}<Ref name="Value">KNOB</Ref>"#));
+    fs::write(&place, edited).unwrap();
+    fx.json(&["pi", &place, "-r", &root, "--replace-local"])
+        .ok();
+    let door: Value =
+        serde_json::from_str(&fs::read_to_string(fx.path("shared/Door.model.json")).unwrap())
+            .unwrap();
+    let children = door["Children"].as_array().unwrap();
+    let named = |name: &str| {
+        let named = children.iter().find(|one| one["Name"] == name);
+        named.unwrap_or_else(|| panic!("{name}: {door}"))
+    };
+    assert_eq!(named("Knob")["ClassName"], "Folder", "{door}");
+    assert!(named("Of").get("Properties").is_some(), "{door}");
+    // A copy of the file refers to its own.
+    fs::copy(
+        fx.path("shared/Door.model.json"),
+        fx.path("shared/Gate.model.json"),
+    )
+    .unwrap();
+    let again = fx.path("again.rbxl");
+    fx.json(&["bep", "-r", &root, "-o", &again]).ok();
+    for model in ["Door", "Gate"] {
+        let at = format!("ReplicatedStorage.Shared.{model}");
+        let target = place_reference_target(Path::new(&again), &format!("{at}.Of"), "Value");
+        assert_eq!(target, Some(format!("{at}.Knob")), "{door}");
+    }
+}
+
+#[test]
+fn sounds_are_told_as_loud_as_they_play_and_why_one_is_not_heard() {
+    use crate::tests::web::Web;
+    if !crate::tests::support::runs_for_a_new_user(
+        "tests::offline::project::sounds_are_told_as_loud_as_they_play_and_why_one_is_not_heard",
+    ) {
+        return;
+    }
+    let turn = std::f64::consts::TAU / 48.0;
+    let wave = (0..48_000).map(|at| [(0.1 * (turn * f64::from(at)).sin()) as f32; 2]);
+    let tone = crate::studio::sound::tests::wav(&wave.collect::<Vec<_>>());
+    let fx = empty_folder("sounds-heard");
+    write_files(
+        &fx,
+        &[
+            ("renium.project.jsonc", r#"{"schemaVersion": 1}"#),
+            (
+                "Sounds.luau",
+                "return { Horn = 11, Door = \"rbxassetid://1000904\" }\n",
+            ),
+        ],
+    );
+    fs::write(fx.path("tone.wav"), &tone).unwrap();
+    let sound = |id: &str, name: &str, parent, asset: u32, volume: f64| {
+        let mut sound = settings_instance(id, name, "Sound", Some(parent));
+        let content = json!(format!("rbxassetid://{asset}"));
+        sound.properties.insert("AudioContent".into(), content);
+        sound.properties.insert("Volume".into(), json!(volume));
+        sound
+    };
+    let mut group = settings_instance("effects", "Effects", "SoundGroup", Some(0));
+    group.properties.insert("Volume".into(), json!(0.5));
+    let mut boss = sound("boss", "Boss", 0, 1_000_904, 0.5);
+    boss.properties.insert(
+        "SoundGroup".into(),
+        json!({"_type": "Ref", "settingsId": "effects", "pathSegments": ["SoundService", "Effects"], "pathOrdinals": [1, 1]}),
+    );
+    fs::create_dir_all(fx.path("instances")).unwrap();
+    fx.write_store(
+        "SoundService",
+        &settings_document(vec![
+            settings_instance("root", "SoundService", "SoundService", None),
+            group,
+            sound("step", "Step", 1, 904, 1.0),
+            boss,
+            sound("gone", "Gone", 0, 999, 1.0),
+            sound("anns", "Anns", 0, 908, 1.0),
+        ]),
+    );
+    // SAFETY: the test has this process to itself, and no other thread runs yet.
+    unsafe { std::env::set_var(crate::cloud::DEFAULT_KEY_ENV, "the-key") };
+    let _web = Web::saying(move |asked| {
+        let (site, rest) = asked.address.split_once('/')?;
+        let id = rest.rsplit(['/', '=']).next();
+        Some(match (site, id) {
+            ("files.rbxcdn.com", _) => tone.as_slice().into(),
+            ("assetdelivery.roblox.com", Some("904")) => tone.as_slice().into(),
+            ("assetdelivery.roblox.com", _) => (401, json!({})).into(),
+            (_, Some("1000904")) => json!({ "location": "https://files.rbxcdn.com/twelve" }).into(),
+            _ => return None,
+        })
+    });
+    let project = fx.path("renium.project.jsonc");
+    let heard = |what: &str| fx.json(&["rf", what, "--project", &project]).ok();
+    let told = heard("SoundService");
+    let sounds = told["sounds"].as_array().unwrap().iter();
+    let mut sounds = sounds.filter_map(Value::as_str).collect::<Vec<_>>();
+    sounds.sort_unstable();
+    assert_eq!(sounds.len(), 2, "{told}");
+    assert!(
+        sounds[0].starts_with("SoundService.Boss: 1 s, ") && sounds[0].ends_with("peak -32 dB"),
+        "{told}"
+    );
+    assert!(
+        sounds[1].starts_with("SoundService.Effects.Step: 1 s, ")
+            && sounds[1].ends_with("peak -20 dB"),
+        "{told}"
+    );
+    let wrong = told["soundsWrong"].to_string();
+    for part in [
+        "SoundService.Effects: its volume and effects do not reach Step",
+        "SoundService.Gone: Roblox has no asset 999",
+    ] {
+        assert!(wrong.contains(part), "{told}");
+    }
+    let private = told["notPublic"].to_string();
+    assert!(
+        private.contains("SoundService.Anns") && private.contains("Studio X"),
+        "{told}"
+    );
+    let of_script = heard(&fx.path("Sounds.luau"))["sounds"].to_string();
+    assert!(
+        of_script.contains("1000904 \\\"Punch\\\": 1 s, "),
+        "{of_script}"
+    );
+    let of_file = heard(&fx.path("tone.wav"))["sounds"].to_string();
+    assert!(of_file.contains("tone.wav: 1 s, "), "{of_file}");
+    let nothing = fx.json(&["rf", "ReplicatedStorage", "--project", &project]);
+    assert!(nothing.error.is_some(), "{}", nothing.value);
+}
+
+#[test]
+fn scripts_another_command_wrote_are_pushed_by_their_files() {
+    let fx = Fixture::new("push-files");
+    let file = fx.source_path("ReplicatedStorage", 2);
+    let push = || crate::automation::script_edit::push_files(&fx.root, std::slice::from_ref(&file));
+    crate::daemon::TEST_DAEMON.set(Some(|operation, asked| {
+        assert_eq!(operation, crate::automation::op::PUSH);
+        let named = asked["changedPaths"].to_string().contains("Config.luau");
+        json!({ "ok": true, "verified": named })
+    }));
+    let pushed = push().unwrap();
+    assert_eq!(pushed["verified"], true, "{pushed}");
+    crate::daemon::TEST_DAEMON.set(Some(
+        |_, _| json!({ "ok": false, "error": "Both changed it", "conflicts": ["Config"], "next": "Decide." }),
+    ));
+    let refused = format!("{:#}", push().unwrap_err());
+    assert!(
+        refused.contains("the push failed") && refused.contains("Both changed it: Config. Decide."),
+        "{refused}"
+    );
+    crate::daemon::TEST_DAEMON.set(None);
 }

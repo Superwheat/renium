@@ -79,12 +79,6 @@ impl From<String> for PropertyName {
     }
 }
 
-impl PartialEq<str> for PropertyName {
-    fn eq(&self, other: &str) -> bool {
-        self.0 == other
-    }
-}
-
 impl PartialEq<&str> for PropertyName {
     fn eq(&self, other: &&str) -> bool {
         self.0 == *other

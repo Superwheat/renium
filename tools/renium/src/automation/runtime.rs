@@ -7389,6 +7389,136 @@ mod tests {
     }
 
     #[test]
+    fn a_request_that_is_too_long_or_meets_a_busy_studio_says_so() {
+        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
+        let long = oversized_automation_request_response();
+        let why = long.e.unwrap();
+        assert_eq!((long.ok, why.c.as_str(), why.rt), (0, "bad_req", 0));
+        assert!(why.m.contains(&MAX_DAEMON_LINE_BYTES.to_string()));
+
+        let bridge = fixture();
+        let _studio = connect(&bridge, 0, edit_info("one", 5));
+        let held = bridge.try_acquire_runtime_gate("one", "screenshot");
+        assert!(held.is_some());
+        let busy = busy_failure(op::LUAU, &bridge, "one").0;
+        assert_eq!((busy.c.as_str(), busy.rt), ("busy", 1));
+        assert!(busy.m.contains("`rbx l` did not run"), "{}", busy.m);
+        assert_eq!(busy.d.unwrap()["operation"], "screenshot");
+    }
+
+    #[test]
+    fn what_a_place_lost_is_told_once_for_each_studio() {
+        use crate::studio::bridge::routing_tests::fixture;
+        let root = reopen_project("told-once", None);
+        let (bridge, state) = (fixture(), automation::State::default());
+        let mut context = bind_as_command(&state, &bridge, &root, op::PUSH, &json!({}));
+        for (studio, first) in [("one", true), ("one", false), ("two", true)] {
+            context.runtime_id = Some(studio.into());
+            assert_eq!(state.first_told_lost(&context), first, "{studio}");
+        }
+    }
+
+    #[test]
+    fn a_place_file_that_cannot_be_written_is_told_before_studio_saves() {
+        use crate::studio::bridge::routing_tests::fixture;
+        let file = crate::tests::support::temp_dir("unwritable").join("Gone.rbxl");
+        let studio = ConnectedStudio {
+            pid: 0,
+            runtime_id: "one".into(),
+            local: true,
+            target: published(10, 5),
+        };
+        let refused = write_place_file(&studio, &file, &fixture()).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            format!("{} cannot be written; nothing was saved", file.display())
+        );
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_studio_that_is_starting_is_waited_for_once_more() {
+        let starting = json!({ "starting": [5] });
+        for (diagnosis, seconds, extended, waits) in [
+            (&starting, 8.0, false, true),
+            (&starting, 8.0, true, false),
+            (&starting, RECENT_STUDIO_LAUNCH_WAIT_SECONDS, false, false),
+            (&json!({ "starting": [] }), 8.0, false, false),
+            (&json!({}), 8.0, false, false),
+        ] {
+            let asked = should_extend_wait_for_starting(diagnosis, seconds, extended);
+            assert_eq!(asked, waits, "{diagnosis} {seconds} {extended}");
+        }
+    }
+
+    #[test]
+    fn the_universe_of_a_place_is_looked_up_once() {
+        use crate::studio::bridge::routing_tests::fixture;
+        let root = reopen_project("universe-once", None);
+        let (bridge, state) = (fixture(), automation::State::default());
+        let asked =
+            automation::commands::reopen_parameters(Some(Path::new("5")), Some(&root), false)
+                .unwrap();
+        let context = bind_as_command(&state, &bridge, &root, op::STUDIO_OPEN, &asked);
+        let mut lookups = 0;
+        for looked_up in [true, false] {
+            let mut lookup = |place| {
+                assert_eq!(place, 5);
+                lookups += 1;
+                Ok(10)
+            };
+            let found = reopen_target_with(&context, &asked, &state, &[], &mut lookup);
+            let (target, _, from_lookup) = found.unwrap().unwrap();
+            assert!(target == published(10, 5));
+            assert_eq!(from_lookup, looked_up);
+        }
+        assert_eq!(lookups, 1);
+    }
+
+    #[test]
+    fn a_project_that_became_another_one_is_bound_anew() {
+        use crate::studio::bridge::routing_tests::fixture;
+        let root = reopen_project("became-another", None);
+        let (bridge, state) = (fixture(), automation::State::default());
+        let id = bind_as_command(&state, &bridge, &root, op::PUSH, &json!({})).id;
+        assert!(bound_context::resolve_project(&state, id).is_ok());
+        let other = r#"{"schemaVersion":1,"sourceRoot":"other","tree":{}}"#;
+        std::fs::write(root.join("renium.project.jsonc"), other).unwrap();
+        let stale = bound_context::resolve_project(&state, id).err().unwrap();
+        assert_eq!(stale.0.c, "stale_cx");
+        assert!(state.context(id).is_none());
+    }
+
+    #[test]
+    fn an_update_by_itself_waits_for_studios_and_requests() {
+        use crate::app::update::{END_WHEN_SERVED, NO_STUDIO};
+        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
+        if !runs_in_its_own_process("an_update_by_itself_waits_for_studios_and_requests") {
+            return;
+        }
+        let asked = |action: &str, bridge: &BridgeServer| {
+            let answer = update_studios_result(&json!({ "localAction": action }), bridge);
+            answer.map_err(|error| error.to_string())
+        };
+        let (open, none) = (fixture(), fixture());
+        let _studio = connect(&open, 0, edit_info("one", 5));
+        let waits = asked(NO_STUDIO, &open).unwrap_err();
+        assert!(
+            waits.contains("1 Studio runtime(s) are connected"),
+            "{waits}"
+        );
+        assert_eq!(asked(NO_STUDIO, &none).unwrap()["leftOpen"], 0);
+        let push = crate::daemon::memory::begin_request("push");
+        let waits = asked(NO_STUDIO, &none).unwrap_err();
+        assert!(waits.contains("running push"), "{waits}");
+        assert_eq!(
+            asked(END_WHEN_SERVED, &none).unwrap(),
+            json!({ "ends": false, "active": [{ "op": "push", "seconds": 0 }] })
+        );
+        drop(push);
+    }
+
+    #[test]
     fn a_place_without_a_file_is_told_what_makes_one() {
         let told = no_place_file(0);
         assert!(told.contains("rbx publish --as") && told.contains("rbx bep"));

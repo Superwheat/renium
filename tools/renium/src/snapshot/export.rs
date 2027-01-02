@@ -6714,6 +6714,26 @@ mod publication_tests {
         stage: Option<ExportProjectStage>,
     }
 
+    /// The copy of a folder that a pull works in.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_copied_as_a_link() {
+        let root = crate::tests::support::temp_dir("copied-links");
+        fs::create_dir_all(root.join("from/in")).unwrap();
+        fs::write(root.join("from/in/A.luau"), "a").unwrap();
+        std::os::unix::fs::symlink("in/A.luau", root.join("from/B.luau")).unwrap();
+        std::os::unix::fs::symlink("gone", root.join("from/C")).unwrap();
+        for (from, to) in [("from", "to"), ("from/B.luau", "alone/B.luau")] {
+            copy_isolated_path(&root.join(from), &root.join(to)).unwrap();
+        }
+        let leads = |path: &str| fs::read_link(root.join(path)).unwrap();
+        for copy in ["to/B.luau", "alone/B.luau"] {
+            assert_eq!(leads(copy), Path::new("in/A.luau"));
+        }
+        assert_eq!(leads("to/C"), Path::new("gone"));
+        assert_eq!(fs::read_to_string(root.join("to/in/A.luau")).unwrap(), "a");
+    }
+
     #[test]
     fn a_file_written_during_a_build_is_not_told_as_built_from() {
         let fixture = Fixture::new();

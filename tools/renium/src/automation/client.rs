@@ -501,6 +501,8 @@ fn a_daemon_tells_what_it_serves_and_what_fails_the_command() {
     let answer = try_send_request(&asked).unwrap().unwrap();
     assert_eq!(answer.r, Some(json!("done")));
     assert!(crate::daemon::tell_last().is_err());
+    let forwarded = forward_proxy_request(&asked, &Default::default(), "", 0.0);
+    assert_eq!(forwarded.r, Some(json!("done")));
     let lost = transport_failure(7, anyhow::anyhow!("gone"));
     let error = lost.e.unwrap();
     assert_eq!((lost.id, &*error.c, error.rt), (7, "bridge_off", 1));
