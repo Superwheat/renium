@@ -1374,6 +1374,8 @@ def main() -> int:
     if args.only:
         wanted = {item.strip() for item in args.only.split(",") if item.strip()}
         scenarios = [s for s in scenarios if s.id in wanted]
+        if unknown := wanted - {s.id for s in scenarios}:
+            parser.error(f"no such rows: {', '.join(sorted(unknown))}")
     if args.size:
         scenarios = [s for s in scenarios if s.size == args.size]
     if args.list:
