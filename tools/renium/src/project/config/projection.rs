@@ -39,9 +39,10 @@ use crate::settings::tree::{editor_child_stems, settings_children_by_parent};
 use crate::system::contents::note_own;
 use crate::system::files::{
     FILES_PER_TASK, FOLDERS_PER_TASK, KEPT_STAGE_PREFIX, atomic_write_file, canonical_path,
-    clear_directory, create_unique_directory, exact_path_key, hex, is_spelled_otherwise,
-    make_folder, normalized_child_stem_key, path_extension_is, service_settings_path, sha256_hex,
-    sweep_abandoned, unless_gone, validate_filesystem_instance_name,
+    change_kept, clear_directory, create_unique_directory, exact_path_key, hex,
+    is_spelled_otherwise, make_folder, normalized_child_stem_key, path_extension_is,
+    service_settings_path, sha256_hex, sweep_abandoned, unless_gone,
+    validate_filesystem_instance_name,
 };
 use crate::system::listing::{Listing, held_once, is_folder, is_private, link_refusal, list_again};
 use crate::system::text::few;
@@ -1408,7 +1409,7 @@ pub(crate) fn rewrite_staged_stores(
             kept.left_files = None;
         }
         let store = service_settings_path(&stage.root.join(&service));
-        fs::write(&store, &bytes)?;
+        change_kept(&store, |store| fs::write(store, &bytes))?;
         note_own(&store, &bytes);
     }
     Ok(())
@@ -1673,16 +1674,20 @@ impl CachedProjection {
                 && !self.lends
                 && !is_spelled_otherwise(&self.copy.0, &staged);
             match staged.is_dir() {
-                true => fs::remove_dir_all(&staged)?,
+                true => change_kept(&staged, |staged| fs::remove_dir_all(staged))?,
                 // A script is written over where it stands.
                 false if stays => {}
-                false => _ = unless_gone(fs::remove_file(&staged))?,
+                false => {
+                    change_kept(&staged, |staged| unless_gone(fs::remove_file(staged)))?;
+                }
             }
         }
         for (source, relative) in moved {
             let staged = self.copy.0.join(relative);
             match source {
-                Some(folder) if folder.is_dir() => fs::create_dir_all(staged)?,
+                Some(folder) if folder.is_dir() => {
+                    change_kept(&staged, |staged| fs::create_dir_all(staged))?;
+                }
                 Some(file) if file.is_file() => {
                     make_folder(staged.parent().unwrap_or(&self.copy.0))?;
                     match self.lends && is_script_file(&staged) {
@@ -1746,7 +1751,7 @@ impl CachedProjection {
                     // What a failed command began is not there for the next one.
                     let begun = self.copy.0.join(&service);
                     lent::take_back_below(&begun);
-                    unless_gone(fs::remove_dir_all(begun))?;
+                    change_kept(&begun, |begun| unless_gone(fs::remove_dir_all(begun)))?;
                 }
                 services.push((service, standing.unwrap_or_default()));
             }
@@ -1873,13 +1878,13 @@ fn scripts_left<'a>(
         let is_folder = entry.file_type().is_dir();
         if is_folder && changed.contains(entry.path()) {
             entries.skip_current_dir();
-            fs::remove_dir_all(entry.path())?;
+            change_kept(entry.path(), |folder| fs::remove_dir_all(folder))?;
         } else if !is_folder {
             if path_extension_is(entry.path(), &["lua", "luau"]) && !changed.contains(entry.path())
             {
                 left.insert(entry.into_path());
             } else {
-                fs::remove_file(entry.path())?;
+                change_kept(entry.path(), |file| fs::remove_file(file))?;
             }
         }
     }
@@ -2296,7 +2301,7 @@ fn stage_script_without_text(
     if let Some(parent) = script.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(&script, "")?;
+    change_kept(&script, |script| fs::write(script, ""))?;
     note_made(stage, &script);
     note_script_alone(&path, &script);
     note_stage(|record| {
@@ -2487,7 +2492,7 @@ fn stage_module_data(
         if let Some(parent) = output.parent() {
             make_folder(parent)?;
         }
-        fs::write(output, &text)?;
+        change_kept(output, |output| fs::write(output, &text))?;
         note_made(stage, output);
         lent::take_back(output);
         Ok(())
@@ -3031,7 +3036,7 @@ fn merge_settings_document_at_target(
         let (bytes, hash) = SettingsBytecode::read_file_bytes(source)?;
         note_stage(|record| record.stores.insert(source.to_path_buf(), hash));
         make_folder(&stage.join(&target[0]))?;
-        fs::write(&staged, &bytes)?;
+        change_kept(&staged, |staged| fs::write(staged, &bytes))?;
         note_own(&staged, &bytes);
         return Ok(());
     }
@@ -4292,7 +4297,7 @@ fn stage_source_directory(
     if !owns_source {
         crate::project::storage::copy_stores_to_stage(source, &destination)?;
     }
-    fs::create_dir_all(&destination)?;
+    change_kept(&destination, |folder| fs::create_dir_all(folder))?;
     if !source.is_dir() {
         return merge_source_store(stage, source, target, None);
     }
@@ -4376,7 +4381,7 @@ fn leave_one_init_file(copied: &mut Vec<(&PathBuf, PathBuf)>, left: &[PathBuf]) 
     copied.retain(|(_, staged)| !others.contains(staged));
     for staged in left.iter().filter(|staged| others.contains(*staged)) {
         lent::take_back(staged);
-        unless_gone(fs::remove_file(staged))?;
+        change_kept(staged, |staged| unless_gone(fs::remove_file(staged)))?;
     }
     Ok(())
 }
@@ -4848,7 +4853,7 @@ impl SharedPlaces {
         (counts, projects): (HashMap<PathBuf, usize>, HashMap<PathBuf, bool>),
     ) -> Result<Self> {
         let folder = stage.join(service);
-        fs::create_dir_all(&folder)?;
+        change_kept(&folder, |folder| fs::create_dir_all(folder))?;
         if projects.values().any(|is_last| *is_last) {
             stage_rows(&folder, service, below)?;
             for (place, _) in projects.iter().filter(|(_, is_last)| **is_last) {

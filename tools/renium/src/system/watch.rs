@@ -645,7 +645,12 @@ mod tests {
         assert!(watcher.take_overflowed());
         told_until(&watcher, 300);
         let folder = watcher.marks.0.clone();
-        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+        // A file goes right after its mark was told.
+        let limit = Instant::now() + Duration::from_secs(10);
+        while std::fs::read_dir(&folder).unwrap().count() > 0 {
+            assert!(Instant::now() < limit);
+            std::thread::sleep(Duration::from_millis(5));
+        }
         drop(watcher);
         assert!(!folder.exists());
     }

@@ -64,8 +64,8 @@ use crate::studio::native::editor::{EditorBinaryExportFinishGuard, editor_binary
 use crate::system::LockRecover;
 use crate::system::contents::{self, FileBytes};
 use crate::system::files::{
-    EXPORT_STAGE_PREFIX, OnDrop, copy_root, create_unique_directory, exact_path_key, exchange,
-    is_service_settings_file_name, read_file_if_present, resolve_existing_project_root,
+    EXPORT_STAGE_PREFIX, OnDrop, change_kept, copy_root, create_unique_directory, exact_path_key,
+    exchange, is_service_settings_file_name, read_file_if_present, resolve_existing_project_root,
     retry_denied, sanitize_name, sha256_hex, unless_gone, write_bytes_if_changed, written_place,
 };
 use crate::system::listing::{Kind, Listing, list_again, standing_at};
@@ -819,7 +819,7 @@ impl ExportProjectStage {
             match is_folder {
                 _ if is_own(path) || stays(path, *is_folder) => {}
                 true => remove_empty(&at)?,
-                false => fs::remove_file(&at)?,
+                false => change_kept(&at, |at| fs::remove_file(at))?,
             }
         }
         Ok(())
@@ -3196,9 +3196,9 @@ fn bring_up_to_date(
         let at = staged_root.join(path);
         match (stamp, wanted.get(path)) {
             (None, Some(None)) => {}
-            (None, _) => fs::remove_dir(&at)?,
+            (None, _) => change_kept(&at, |at| fs::remove_dir(at))?,
             // One that is a file still is written over.
-            (Some(_), None | Some(None)) => fs::remove_file(&at)?,
+            (Some(_), None | Some(None)) => change_kept(&at, |at| fs::remove_file(at))?,
             _ => {}
         }
     }
@@ -3206,7 +3206,7 @@ fn bring_up_to_date(
         .filter(|(path, stamp)| !is_own(path) && held.get(*path) != Some(stamp))
         .collect::<Vec<_>>();
     for (path, _) in lacks.iter().filter(|(_, stamp)| stamp.is_none()) {
-        fs::create_dir(staged_root.join(path))?;
+        change_kept(&staged_root.join(path), |at| fs::create_dir(at))?;
     }
     let files = lacks.into_iter().filter(|(_, stamp)| stamp.is_some());
     let files = files.collect::<Vec<_>>().into_par_iter();
@@ -3231,7 +3231,7 @@ fn clear_notes(staged_root: &Path) -> Result<()> {
             .iter()
             .any(|own| name == *own)
         {
-            remove_path(&note.path())?;
+            change_kept(&note.path(), remove_path)?;
         }
     }
     Ok(())
@@ -3239,10 +3239,10 @@ fn clear_notes(staged_root: &Path) -> Result<()> {
 
 /// Removes a folder that the project has not, unless something in it stays.
 fn remove_empty(folder: &Path) -> Result<()> {
-    match fs::remove_dir(folder) {
-        Err(error) if error.kind() != std::io::ErrorKind::DirectoryNotEmpty => Err(error.into()),
+    change_kept(folder, |folder| match fs::remove_dir(folder) {
+        Err(error) if error.kind() != std::io::ErrorKind::DirectoryNotEmpty => Err(error),
         _ => Ok(()),
-    }
+    })
 }
 
 /// `bring_up_to_date`, or an empty stage where that cannot be.
@@ -3253,8 +3253,8 @@ fn stands_again(
 ) -> Result<bool> {
     let is_current = bring_up_to_date((project_root, staged_root), paths, tree_file)?;
     if !is_current {
-        fs::remove_dir_all(staged_root)?;
-        fs::create_dir_all(staged_root)?;
+        change_kept(staged_root, |at| fs::remove_dir_all(at))?;
+        change_kept(staged_root, |at| fs::create_dir_all(at))?;
     }
     Ok(is_current)
 }
@@ -7218,6 +7218,10 @@ mod publication_tests {
     /// The stage that a push left is for the next one what a new stage is.
     #[test]
     fn a_push_finds_the_stage_of_the_last_one_as_the_project_is_now() {
+        let name = "snapshot::export::publication_tests::a_push_finds_the_stage_of_the_last_one_as_the_project_is_now";
+        if !crate::tests::support::runs_in_its_own_process(name) {
+            return;
+        }
         let container = crate::tests::support::temp_dir("sent-stage");
         let root = container.join("project");
         let write = |path: &str, text: &str| {
@@ -7304,6 +7308,11 @@ mod publication_tests {
     /// project that maps nothing goes.
     #[test]
     fn a_pull_goes_on_in_the_stage_of_the_last_one() -> Result<()> {
+        let name =
+            "snapshot::export::publication_tests::a_pull_goes_on_in_the_stage_of_the_last_one";
+        if !crate::tests::support::runs_in_its_own_process(name) {
+            return Ok(());
+        }
         let container = crate::tests::support::temp_dir("pulled-stage");
         let services = ["ReplicatedStorage".to_string()];
         let pull = |root: &Path| {
@@ -7332,17 +7341,17 @@ mod publication_tests {
         let first = pull(&root)?;
         let place = first.container.clone();
         let staged = first.project_root.join("shared");
-        fs::write(staged.join("A.luau"), "return 'Studio'")?;
-        fs::write(staged.join("New.luau"), "return 'new'")?;
-        fs::remove_file(staged.join("B.luau"))?;
+        fs::write(staged.join("A.luau"), "return 'Studio'").context("A in the stage")?;
+        fs::write(staged.join("New.luau"), "return 'new'").context("New in the stage")?;
+        fs::remove_file(staged.join("B.luau")).context("B in the stage")?;
         let published = first.publish(&root, false)?;
         let replaced = published.previous.as_ref().unwrap().root();
-        let replaced = fs::read_to_string(replaced.join("shared/A.luau"))?;
+        let replaced = fs::read_to_string(replaced.join("shared/A.luau")).context("A aside")?;
         assert_eq!(replaced, "return 'A'");
         drop(published);
         assert!(!place.join("previous").exists());
 
-        fs::write(root.join("shared/C.luau"), "return 'an edit'")?;
+        fs::write(root.join("shared/C.luau"), "return 'an edit'").context("C in the project")?;
         let (next, beside) = (pull(&root)?, pull(&root)?);
         assert_eq!(next.container, place);
         assert_ne!(beside.container, place);
@@ -7367,10 +7376,57 @@ mod publication_tests {
         Ok(())
     }
 
+    /// As a virus scan holds it, which reads what the last pull wrote.
+    #[cfg(windows)]
+    #[test]
+    fn a_pull_waits_for_a_file_of_the_last_stage_that_is_held() -> Result<()> {
+        let name = "snapshot::export::publication_tests::a_pull_waits_for_a_file_of_the_last_stage_that_is_held";
+        if !crate::tests::support::runs_in_its_own_process(name) {
+            return Ok(());
+        }
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARE_READ: u32 = 1;
+        let root = crate::tests::support::temp_dir("held-in-stage");
+        let services = ["ReplicatedStorage".to_string()];
+        let pull = || {
+            let src = Path::new("src");
+            ExportProjectStage::create_with_background_copy(&root, src, &services)
+        };
+        let mapped = r#"{"name":"P","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"shared"}}}"#;
+        fs::create_dir_all(root.join("shared"))?;
+        fs::write(root.join("default.project.json"), mapped)?;
+        for name in ["A", "B"] {
+            fs::write(root.join(format!("shared/{name}.luau")), "return 1")?;
+        }
+        let first = pull()?;
+        let held = first.project_root.join("shared/B.luau");
+        let place = first.container.clone();
+        drop(first);
+        fs::remove_file(root.join("shared/B.luau"))?;
+        let mut options = fs::File::options();
+        let scan = options.read(true).share_mode(SHARE_READ).open(&held)?;
+        let scan = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(scan);
+        });
+        let next = pull()?;
+        scan.join().unwrap();
+        assert_eq!(next.container, place);
+        assert!(!held.exists() && next.project_root.join("shared/A.luau").exists());
+        drop(next);
+        drop_sent_stages();
+        crate::system::files::wait_for_discards();
+        Ok(())
+    }
+
     /// The stage that a comparison left holds for the next one what a new stage
     /// does: the project as that one read it.
     #[test]
     fn a_comparison_goes_on_in_the_stage_of_the_last_one() {
+        let name = "snapshot::export::publication_tests::a_comparison_goes_on_in_the_stage_of_the_last_one";
+        if !crate::tests::support::runs_in_its_own_process(name) {
+            return;
+        }
         let container = crate::tests::support::temp_dir("held-stage");
         let root = container.join("project");
         let write = |root: &Path, path: &str, text: &str| {

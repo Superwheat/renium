@@ -980,6 +980,13 @@ pub(crate) fn retry_denied<T>(act: impl FnMut() -> io::Result<T>) -> io::Result<
     retry_while_denied(20, act)
 }
 
+/// Has `change` change what a kept copy of project files has `at` a path, and
+/// names that where it fails. A virus scan may still hold what was written there
+/// last.
+pub(crate) fn change_kept<T>(at: &Path, change: impl Fn(&Path) -> io::Result<T>) -> Result<T> {
+    retry_denied(|| change(at)).with_context(|| format!("Failed to change {}", at.display()))
+}
+
 /// Whether Windows denies it, as it does while a file is held open: with
 /// "Access is denied" or, where the one that reads it shares it with nobody
 /// who moves it, with a sharing violation.

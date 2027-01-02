@@ -111,6 +111,7 @@
 - **Pull in a Rojo project with `syncbackRules`, or one with `filters`:** the next pull goes on with the copy of the project that the last one worked in. On Windows each copied every script three times, about 5 seconds with 3,000 of them.
 - **References whose target came back under another name:** a push told of one that Studio could not take, as its target was missing there. Once Live Sync wrote the target's service again, the next pull emptied that reference in the files. It stays now, and the next push gives it to Studio.
 - **`rbx lst --wait` on a Mac right after a file was saved:** it waits until macOS has told of that file. Before, it could say everything was in Studio while the file was not yet, and `rbx l` could run without it.
+- **Pulls and pushes on Windows while a virus scan reads what the last one wrote:** they wait for it for up to a second. Before, one could end with "Access is denied" and name no file.
 - **Files saved while `rbx ad watch` or the first build of `rbx build --watch` runs:** they are built right after it. Such an edit was missed until the next one.
 - **Ctrl+C on `rbx build --watch` in a roblox-ts project:** the compiler it started ends too. It stayed running and went on writing `out` until its next message.
 - **`rbx lkm` for a target that still stands at its old path:** the next `rbx lk` moves the script there. It went back to the old path, and the command did nothing. The copy of a package goes elsewhere with `rbx mv`, which `lkm` now says, and where none stands any more `lk` writes one at the new path.

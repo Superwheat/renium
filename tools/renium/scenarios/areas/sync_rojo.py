@@ -86,7 +86,7 @@ class Project:
     def in_files(self, what: str, holds, seconds: float = 20):
         """Waits until `holds` is true of the files."""
         deadline = time.monotonic() + seconds
-        while not holds():
+        while not _found(holds):
             if time.monotonic() > deadline:
                 status = self.rbx("lst", ok=None, timeout=60)
                 raise AssertionError(f"{what}: {sorted(self.texts())}; {status.stdout[:600]}")
@@ -661,16 +661,16 @@ def small_edits_in_a_big_place_stay_quick(ctx: Context, project: Project):
         ctx.rbx("l", "for _, name in { 'RowHeap', 'RojoParts' } do local made = workspace:FindFirstChild(name) if made then made:Destroy() end end", ok=None, timeout=120)
 
 
+def _found(holds) -> bool:
+    try:
+        return holds()
+    except PermissionError:  # Windows, at the moment in which the file is replaced
+        return False
+
+
 def _until(ctx: Context, what: str, holds, seconds: float = 60, pause: float = 0.1):
     deadline = time.monotonic() + seconds
-
-    def found() -> bool:
-        try:
-            return holds()
-        except PermissionError:  # Windows, at the moment in which the file is replaced
-            return False
-
-    while not found():
+    while not _found(holds):
         if time.monotonic() > deadline:
             raise AssertionError(f"{what}: {ctx.rbx('lst', ok=None, timeout=60).stdout[:600]}")
         time.sleep(pause)
