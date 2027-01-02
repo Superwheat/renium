@@ -231,7 +231,12 @@ do
 	local test = world(true, 1)
 	local pace = test.Pace.create()
 	test.run(0.5)
+	local told = {}
+	pace.onReal(function(isReal)
+		table.insert(told, isReal)
+	end)
 	local stop = pace.keepReal()
+	pace.keepReal()()
 	test.command(pace, 1)
 	assert(test.run(1) > 0.98, "a measurement gets its real time")
 	stop()
@@ -242,6 +247,9 @@ do
 	test.command(pace, 3)
 	local took = test.run(3)
 	assert(took > 0.98 and took < 1.4, `real time ends by itself: {took}`)
+
+	equal(#told, 4, "one that begins beside another is no news")
+	assert(told[1] and not told[2] and told[3] and not told[4], "whether somebody measures")
 
 	test.queue = 5
 	test.command(pace, 2)

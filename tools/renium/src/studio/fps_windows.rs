@@ -52,7 +52,7 @@ impl FpsBackend for Backend {
     }
 
     fn step(&mut self, action: Action) -> Result<Status> {
-        let allow_load_new = action == Action::Unlock;
+        let allow_load_new = action.holds();
         if self.controller.is_none()
             && (allow_load_new || fps_helper_loaded(self.pid).unwrap_or(false))
         {

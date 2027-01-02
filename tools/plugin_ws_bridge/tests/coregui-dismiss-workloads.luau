@@ -1741,8 +1741,8 @@ do
 	reset()
 	local levels = { { Value = 0 }, { Value = 1 }, { Value = 2 } }
 	local rendering = { EditQualityLevel = levels[1], QualityLevel = levels[2] }
-	local RenderQuality = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRenderQuality.module.luau"))()
-	local graphics = RenderQuality.create(function() return rendering end, function() return { SavedQualityLevel = levels[1] } end, levels, nil, { read = function() return nil end })
+	local RenderQuality = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRenderQuality.module.luau"), { environment = { task = { spawn = function(run) coroutine.wrap(run)() end, wait = coroutine.yield } } })()
+	local graphics = RenderQuality.create(function() return rendering end, function() return { SavedQualityLevel = levels[1] } end, levels, nil, { read = function() return nil end, write = function() end, inTest = function() return false end })
 	local change = graphics.handle({ action = "set", values = { edit = 2, play = 2 } })
 	rendering.QualityLevel = levels[1]
 	local restored = graphics.handle({ action = "restore", guard = change })

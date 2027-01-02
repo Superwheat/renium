@@ -187,7 +187,7 @@ local function recorded(before, act, seconds: number?, fresh: boolean?): (string
 		return target.Name
 	end
 	if news then
-		Sounds.watch(pathOf, news)
+		Sounds.watch(pathOf, news, news.onReal or function() end)
 		act(world)
 		return "", ""
 	end
@@ -385,6 +385,45 @@ do -- a whole game, asked now and then
 	end)
 	news = nil
 	same(table.concat(told, "\n"), "sound 3: cut off at volume 1 in its loop; fade it out first")
+end
+
+do -- somebody measures: nothing of a sound is looked at until that is over
+	local told, asked, measures = {}, nil, nil
+	news = {
+		beforeAnswers = function(look)
+			asked = look
+		end,
+		add = function(_, item)
+			table.insert(told, item.message)
+		end,
+		onReal = function(callback)
+			measures = callback
+		end,
+	}
+	recorded(function()
+		return { sound("1", { Looped = true }), sound("2", { Looped = true }), sound("3", { Looped = true }) }
+	end, function(world)
+		local function cut(target)
+			play(target)
+			pass(1)
+			halt(target)
+			pass(0.5)
+		end
+		cut(world[1])
+		measures(true)
+		assert(#signals.beat == 0 and #signals.added == 0 and #world[2]:list("Playing") == 0, "sounds are looked at in a measurement")
+		cut(world[2])
+		measures(false)
+		measures(true)
+		pass(4)
+		assert(#signals.beat == 0, "the next measurement began meanwhile")
+		measures(false)
+		pass(4)
+		cut(world[3])
+		asked()
+	end)
+	news = nil
+	same(table.concat(told, "\n"), "1: cut off at volume 1 in its loop; fade it out first\n3: cut off at volume 1 in its loop; fade it out first")
 end
 
 do -- a button that clicks when it is pressed and when it is let go
