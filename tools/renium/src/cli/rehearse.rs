@@ -621,6 +621,16 @@ mod tests {
                 ],
                 "--until Server return (Round.isOn()\n)|--client-result Client return (Shop.items()\n)",
             ),
+            (
+                vec![
+                    "test",
+                    "--setup",
+                    "Round.open()",
+                    "--teardown",
+                    "Round.close()",
+                ],
+                "setup Server return (Round.open()\n)|teardown Server return (Round.close()\n)",
+            ),
             (vec!["sc", "a.png"], ""),
         ] {
             let args = words

@@ -693,3 +693,53 @@ fn an_answer_to_a_question_of_studio_needs_no_turn_and_work_in_a_panel_does() {
         assert!(!is_an_answer(&works), "{works}");
     }
 }
+
+#[test]
+fn a_test_goes_on_where_only_the_edit_window_takes_it_for_ended() {
+    let runs = Arc::new(Mutex::new(true));
+    let server_runs = Arc::clone(&runs);
+    let (bridge, _windows) = running_test(move |runtime, _, _| match runtime {
+        "edit" => json!({
+            "ok": true, "running": false, "endedLaunchNonce": "launch-edit",
+            "lastTest": { "mode": "multi", "players": 1 },
+        }),
+        "server" => json!({ "ok": true, "running": *server_runs.lock().unwrap() }),
+        _ => json!({ "ok": true, "running": true }),
+    });
+    assert!(test_goes_on(&bridge, "edit"));
+    let status = PlayState::read(&bridge, "edit", None).unwrap().status;
+    assert_eq!(
+        (&status["mode"], &status["players"], &status["launchNonce"]),
+        (&json!("multi"), &json!(1), &json!("launch-edit"))
+    );
+    *runs.lock().unwrap() = false;
+    assert!(!test_goes_on(&bridge, "edit"));
+    assert!(!test_goes_on(&bridge, "gone"));
+}
+
+#[test]
+fn a_wait_on_a_server_that_answers_nothing_ends_with_its_time() {
+    let (bridge, _windows) = running_test(|runtime, _, _| {
+        if runtime == "server" {
+            thread::sleep(Duration::from_secs(60));
+        }
+        json!({ "ok": true, "running": true })
+    });
+    let words = [
+        "wait",
+        "workspace.Round.Value",
+        "--server",
+        "--timeout",
+        "1",
+    ];
+    let args = WaitUntilArgs::try_parse_from(words).unwrap();
+    let began = Instant::now();
+    let told = wait_until_result(&args, &bridge).unwrap();
+    assert!(began.elapsed() < Duration::from_secs(30));
+    assert_eq!(
+        (&told["ok"], &told["timedOut"], &told["condition"]),
+        (&json!(false), &json!(true), &json!("workspace.Round.Value"))
+    );
+    let error = told["error"].as_str().unwrap();
+    assert!(error.starts_with("Timed out after 1s: "), "{told}");
+}
