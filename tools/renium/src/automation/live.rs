@@ -6222,9 +6222,7 @@ mod tests {
             key: "place".into(),
             session_id: 1,
         };
-        stopping.status.lock_recover().terrain_observation = Some("retrying".into());
         stopping.finish();
-        assert!(stopping.snapshot()["terrainObservation"].is_null());
         // A push that ends after the session is done all the same.
         let pushed = Rebase::Captured(CapturedState {
             full: false,
@@ -6247,6 +6245,15 @@ mod tests {
         bridge.retire_runtime("closed");
         live.stop_ended(&root, &bridge);
         assert!(live.control(7).is_none());
+    }
+
+    #[test]
+    fn a_session_that_ended_does_not_try_the_terrain_again() {
+        let session = Control::new("root".into(), true, false, PairMode::Reconcile, false);
+        session.status.lock_recover().terrain_observation = Some("retrying".into());
+        assert_eq!(session.snapshot()["terrainObservation"], "retrying");
+        session.finish();
+        assert!(session.snapshot()["terrainObservation"].is_null());
     }
 
     /// A pull beside Live Sync that finds nothing new names the files the

@@ -7892,7 +7892,7 @@ mod source_change_tests {
     #[test]
     fn what_studio_packs_is_read_back_whole() {
         let held = b"many parts ".repeat(50);
-        let packed = base64::encode(&zstd::bulk::compress(&held, 3).unwrap());
+        let packed = base64::encode(zstd::bulk::compress(&held, 3).unwrap());
         let plain = base64::encode(&held);
         for value in [
             json!(plain),
