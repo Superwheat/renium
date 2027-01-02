@@ -305,7 +305,7 @@ pub fn input_shield(window: &StudioWindow) -> Result<InputShield> {
     platform::input_shield(window.handle()?).map(|guard| InputShield { _guard: guard })
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 pub fn window_for_pid(pid: u32, viewport: Option<(i32, i32)>) -> Result<StudioWindow> {
     platform::window_for_pid(pid, viewport)
 }
@@ -3858,34 +3858,6 @@ mod platform {
                     None
                 }
             })
-    }
-
-    pub fn window_for_pid(pid: u32, viewport: Option<(i32, i32)>) -> Result<StudioWindow> {
-        let pid = i32::try_from(pid).map_err(|_| anyhow::anyhow!("Studio PID is out of range"))?;
-        let mut records = studio_window_records(false)?
-            .into_iter()
-            .filter(|record| {
-                record.pid == pid
-                    && record.rect.size.width >= 320.0
-                    && record.rect.size.height >= 240.0
-            })
-            .collect::<Vec<_>>();
-        if records.is_empty() {
-            bail!("No visible Roblox Studio window belongs to PID {pid}");
-        }
-        records.sort_by(|left, right| {
-            let score = |record: &WindowRecord| match viewport {
-                Some((width, height)) => {
-                    (record.rect.size.width - width as f64).abs()
-                        + (record.rect.size.height - height as f64).abs()
-                }
-                None => -(record.rect.size.width * record.rect.size.height),
-            };
-            score(left).total_cmp(&score(right))
-        });
-        let record = records.remove(0);
-        let label = format!("pid {}: {}", record.pid, record.owner);
-        Ok((label, handle(record.pid as u32, 0)).into())
     }
 
     fn handle(pid: u32, view: i64) -> WindowHandle {

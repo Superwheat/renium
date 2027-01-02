@@ -257,6 +257,7 @@ local function editor()
 			return true
 		end
 		function shown.CloseAsync()
+			if refuses.throw then error(refuses.throw, 0) end
 			if refuses.close then return false, refuses.close end
 			table.remove(tabs, assert(table.find(tabs, shown)))
 			return true
@@ -361,9 +362,19 @@ do
 	studio.refuses.silent, studio.refuses.close = nil, "busy"
 	fails("Could not close replaced script document: busy", made.apply, entries, nil, nil, { [folder] = next })
 	studio.refuses.close = nil
+	studio.refuses.throw = "Studio is closing"
+	fails("Could not close replaced script document: Studio is closing", made.apply, entries, nil, nil, { [folder] = next })
+	studio.refuses.throw = nil
 	made.close(folder)
 	assert(not made.isOpen(folder) and made.isOpen(next))
 	made.close(folder)
+	-- A tab that its user closed while the push ran is closed.
+	local gone, new = studio.script("Gone", "y"), studio.script("Gone", "y")
+	studio.open(gone)
+	entries = made.capture({ "Workspace" }, { ["Workspace/Gone"] = true })
+	table.remove(studio.tabs, table.find(studio.tabs, entries[1].document))
+	made.apply(entries, nil, nil, { [gone] = new })
+	assert(studio.of(new) and not studio.of(gone), "the new script has the tab")
 	local read, source = made.readSource(studio.script("Plain", "print(5)"))
 	assert(read and source == "print(5)", "a script is read without the editor's help")
 end

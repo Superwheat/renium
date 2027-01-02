@@ -442,19 +442,68 @@ impl Drop for EchoOff {
     }
 }
 
-// The key store is a macOS keychain item there, so the file-store tests run elsewhere.
-#[cfg(all(test, not(target_os = "macos")))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn scratch_store() -> (PathBuf, PathBuf) {
-        let dir = crate::tests::support::temp_dir("keys");
-        (dir.clone(), dir.join("api-keys.json"))
+    /// A store for `test`. On a Mac it has to run in a home with a keychain of
+    /// its own: without one macOS asks the person at the screen.
+    fn scratch_store(test: &str) -> Option<PathBuf> {
+        if cfg!(target_os = "macos") {
+            let test = format!("cloud::keys::tests::{test}");
+            if !crate::tests::support::runs_for_a_new_user(&test) {
+                return None;
+            }
+            let home = crate::system::files::home_directory().unwrap();
+            let chains = home.join("Library/Keychains");
+            fs::create_dir_all(&chains).unwrap();
+            let made = std::process::Command::new("security")
+                .args(["create-keychain", "-p", "scratch"])
+                .arg(chains.join("login.keychain-db"))
+                .status();
+            assert!(made.unwrap().success());
+            return Some(home.join("keys/api-keys.json"));
+        }
+        Some(crate::tests::support::temp_dir("keys").join("api-keys.json"))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_console_shows_nothing_of_a_key_that_is_pasted() {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::System::Console::{
+            ENABLE_ECHO_INPUT, GetConsoleMode, STD_INPUT_HANDLE, SetStdHandle,
+        };
+        let test = "cloud::keys::tests::the_console_shows_nothing_of_a_key_that_is_pasted";
+        if !crate::tests::support::runs_in_its_own_process(test) {
+            return;
+        }
+        let console = fs::File::options().read(true).write(true).open("CONIN$");
+        let console = console.unwrap();
+        // SAFETY: the console stays open to the end of the test.
+        unsafe { SetStdHandle(STD_INPUT_HANDLE, console.as_raw_handle()) };
+        let shows = || {
+            let mut mode = 0;
+            // SAFETY: as above.
+            assert_ne!(
+                unsafe { GetConsoleMode(console.as_raw_handle(), &mut mode) },
+                0
+            );
+            mode & ENABLE_ECHO_INPUT != 0
+        };
+        assert!(shows());
+        let hidden = EchoOff::new();
+        assert!(hidden.is_some() && !shows());
+        drop(hidden);
+        assert!(shows());
     }
 
     #[test]
     fn keys_round_trip_without_the_secret_in_the_listing() -> Result<()> {
-        let (dir, path) = scratch_store();
+        let test = "keys_round_trip_without_the_secret_in_the_listing";
+        let Some(path) = scratch_store(test) else {
+            return Ok(());
+        };
         let key = |name: &str, secret: &str| Some((name.to_string(), secret.to_string()));
         assert!(secret_in(&path, None)?.is_none());
         let added = add_in(&path, "studio", "rbx-secret-1")?;
@@ -469,7 +518,7 @@ mod tests {
         assert!(!serde_json::to_string(&listing)?.contains("rbx-secret"));
         assert_eq!(listing["keys"].as_array().map(Vec::len), Some(2));
         let raw = fs::read_to_string(&path)?;
-        if cfg!(windows) {
+        if cfg!(not(target_os = "linux")) {
             assert!(!raw.contains("rbx-secret"));
         }
         set_default_in(&path, "backup")?;
@@ -479,13 +528,15 @@ mod tests {
         assert!(secret_in(&path, Some("backup")).is_err());
         assert!(add_in(&path, "bad name", "x").is_err());
         assert!(add_in(&path, "ok", " ").is_err());
-        fs::remove_dir_all(dir)?;
         Ok(())
     }
 
     #[test]
     fn keys_strip_leading_utf8_bom_and_reject_non_ascii_header_bytes() -> Result<()> {
-        let (dir, path) = scratch_store();
+        let test = "keys_strip_leading_utf8_bom_and_reject_non_ascii_header_bytes";
+        let Some(path) = scratch_store(test) else {
+            return Ok(());
+        };
         add_in(&path, "bom", "\u{feff}rbx-secret-bom\r\n")?;
         assert_eq!(
             secret_in(&path, Some("bom"))?,
@@ -494,7 +545,6 @@ mod tests {
         let invalid = add_in(&path, "nonascii", "rbx-secret-\u{00e9}")
             .expect_err("non-ASCII secret should be rejected");
         assert!(!format!("{invalid:#}").contains("rbx-secret"));
-        fs::remove_dir_all(dir)?;
         Ok(())
     }
 }

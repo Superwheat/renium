@@ -156,6 +156,7 @@ assert(
 	table.concat(steps, ", ") == "long run, pause, changes, pause, pause, connection",
 	"The start does not pause between its heavy steps: " .. table.concat(steps, ", ")
 )
+assert(connected.handleMethod("sendVirtualInput", {}) == anything, "keys and clicks go nowhere")
 assert(require("../BridgeStudioApiSchema.module").AnimationPlayer[2][1] == "TimePosition", "A pull leaves out what Studio 0.751 added")
 
 -- A view that ends may still draw, so the graphics level it was lent is given back first.

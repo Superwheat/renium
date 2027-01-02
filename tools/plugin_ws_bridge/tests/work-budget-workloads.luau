@@ -53,6 +53,11 @@ now += 0.033
 assert(fixed())
 now += 0.031
 assert(not fixed(), "A caller's own slice stays as given")
+-- The slice is over at its very end, not only after it.
+now = 64
+fixed = parallel.newWorkBudget(0.25)
+now = 64.25
+assert(fixed(), "a slice goes on past its end")
 -- A request's budget: fast frames leave the 0.25 s floor, a slow frame sets
 -- the next slice, and a 3 s autosave stall still ends the next one at 0.5 s.
 for _, case in ipairs({ { 0.016, 0.25 }, { 0.4, 0.4 }, { 3, 0.5 } }) do

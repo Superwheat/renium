@@ -9,11 +9,13 @@ use serde_json::{Value, json};
 
 use super::{Action, Reply, Status, open_lock};
 use crate::app::timing::current_millis;
+use crate::daemon::is_process_alive;
 use crate::system::files::atomic_write_file;
 
 const RETRY_INTERVAL: Duration = Duration::from_secs(3);
 const SLOW_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 const QUICK_ATTEMPTS: u32 = 2;
+const CLOSING: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 struct Setting {
@@ -303,6 +305,37 @@ fn step_global_tick<R, A>(
     }
 }
 
+/// One step of the worker. A Studio that is just closing refuses a setting and
+/// needs none, so one that refused it is given a moment to be gone.
+fn step<A>(
+    setting: &Setting,
+    live: &BTreeMap<u32, String>,
+    processes: &mut BTreeMap<u32, Process>,
+    attempted: &mut HashMap<u32, AttemptState>,
+    apply: A,
+) where
+    A: Fn(u32, Action) -> Result<Status> + Sync,
+{
+    let now = Instant::now();
+    step_global_tick(
+        setting,
+        live,
+        processes,
+        attempted,
+        now,
+        refresh,
+        |pid, mode| {
+            let applied = apply(pid, mode);
+            let asked = Instant::now();
+            while applied.is_err() && is_process_alive(pid) && asked.elapsed() < CLOSING {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            applied
+        },
+    );
+    processes.retain(|pid, process| process.status.error.is_none() || is_process_alive(*pid));
+}
+
 pub(crate) fn run_worker() -> Result<()> {
     let dir = directory()?;
     fs::create_dir_all(&dir)?;
@@ -330,13 +363,11 @@ pub(crate) fn run_worker() -> Result<()> {
                     .map(|identity| (pid, identity))
             })
             .collect();
-        step_global_tick(
+        step(
             &setting,
             &live,
             &mut processes,
             &mut attempted,
-            Instant::now(),
-            refresh,
             |pid, mode| {
                 let value = super::command(pid, mode)?;
                 Ok(serde_json::from_value(value)?)
@@ -371,6 +402,37 @@ pub(crate) fn run_worker() -> Result<()> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn a_studio_that_is_closing_is_no_error() {
+        let [mut closing, mut open] = [(); 2].map(|()| crate::tests::support::sleeper());
+        let live = [&closing, &open].map(|studio| (studio.id(), "ident".to_string()));
+        let mut processes = BTreeMap::new();
+        let unlock = Setting {
+            revision: "\"unlock\"".into(),
+            mode: Action::Unlock,
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                closing.kill().unwrap();
+                closing.wait().unwrap();
+            });
+            let refused = |_, _| bail!("Access is denied");
+            step(
+                &unlock,
+                &BTreeMap::from(live),
+                &mut processes,
+                &mut HashMap::new(),
+                refused,
+            );
+        });
+        let told = processes.values().map(|studio| &studio.status.error);
+        assert_eq!(told.collect::<Vec<_>>(), [&Some("Access is denied".into())]);
+        assert!(processes.contains_key(&open.id()));
+        open.kill().unwrap();
+        open.wait().unwrap();
+    }
 
     #[test]
     fn global_fps_modes_adopt_new_processes_and_respect_local_overrides_via_refresh() {

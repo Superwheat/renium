@@ -184,6 +184,23 @@ fn open_with(opener: &str, file: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_opens_a_file_with_its_program_or_says_that_none_does() {
+        let folder = crate::tests::support::temp_dir("opened file");
+        std::fs::create_dir_all(&folder).unwrap();
+        let script = folder.join("it opens.cmd");
+        std::fs::write(&script, "@echo opened> \"%~dp0seen.txt\"\r\n").unwrap();
+        open_file(&script).unwrap();
+        let opened = Instant::now();
+        while !folder.join("seen.txt").exists() {
+            assert!(opened.elapsed().as_secs() < 30, "nothing opened it");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let none = open_file(&folder.join("gone.cmd")).unwrap_err();
+        assert!(none.to_string().contains("opens no program"), "{none}");
+    }
+
     #[test]
     fn a_script_studio_wants_opened_is_found_by_its_place() {
         let map: SourcemapNode = serde_json::from_value(json!({

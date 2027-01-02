@@ -56,6 +56,9 @@ do
 	local none, err = find("none", { Value = 8 }, { Team = "green" })
 	assert(none == nil and err:find("Could not uniquely identify ReplicatedStorage.Coin", 1, true), err)
 	assert(err:find("Value=1 vs 8", 1, true) and err:find("@Team=red vs green", 1, true), err)
+	none, err = find("none", { Value = 8, Archivable = true }, { Team = "green" })
+	assert(none == nil and not err:find("Archivable", 1, true), `a value that all have tells nothing: {err}`)
+	assert(err:find("#3 ", 1, true) and err:find("and more", 1, true) and not err:find("#4 ", 1, true), `three of them are told: {err}`)
 	local stats = made.api.applyChanges({ transactionId = "t", propertyChanges = { row("ReplicatedStorage/Coin", "IntValue", { settingsId = "second", properties = { Value = 20 } }) } })
 	equal(stats.error, nil, "a value of it")
 	equal(`{coins[1].Value} {coins[2].Value}`, "1 20", "the one that was found gets the value")
@@ -70,6 +73,12 @@ do
 	} })
 	equal(stats.error, nil, "the one in the middle")
 	equal(made.api.storedInstance("ReplicatedStorage", "exact"), exact, "the one in the middle")
+
+	-- One that goes into something Studio does not have stays where it is.
+	stats = made.api.applyChanges({ transactionId = "t", instanceChanges = { { service = "ReplicatedStorage", pathSegments = { "ReplicatedStorage" }, mode = "upsertInstances",
+		instances = { row("ReplicatedStorage/Nowhere/Coin", "IntValue", { previousPathSegments = { "ReplicatedStorage", "Coin" }, previousPathOrdinals = { 1, 1 } }) } } } })
+	assert(stats.ok == false and stats.error:find("Cannot place instance; parent path was not found", 1, true), stats.error)
+	equal(coins[1].Parent, storage, "where it stands")
 
 	-- A range that comes as two plain numbers is one because Studio has one there.
 	local dust = put(made, "Dust", "ParticleEmitter", storage, { Lifetime = roblox.NumberRange.new(5) })
@@ -273,6 +282,17 @@ do
 	equal(asked, 3, "a package is asked about once")
 	equal(table.concat(look(row("Workspace/A/Inner", "Part"), row("Workspace/A/Gone", "Part"), row("Workspace/A/Inner", "Folder")).missing, " "), "2 3", "what Studio does not have")
 	refuses("invalid service", "a service there is not", look, row("Nowhere/A", "Part"))
+	-- Nobody can say whose a group's package is where Roblox does not tell the
+	-- groups, and a group without a number is none.
+	for index, groups in { false, { {}, { Id = 8 } } } do
+		services.GroupService.GetGroupsAsync = function() return groups or nil end
+		made = editor({ "Workspace" }, services)
+		local root = put(made, "B", "Model", made.place.game.Workspace)
+		put(made, "Inner", "Part", root)
+		put(made, "PackageLink", "PackageLink", root, { PackageId = "rbxassetid://8", VersionNumber = 3 })
+		local package = made.api.getMutationPackages({ targets = { row("Workspace/B/Inner", "Part") } }).packages[1]
+		equal(`{package.creator.type} {package.owned}`, if index == 1 then "Group nil" else "Group true", "a group's package")
+	end
 end
 
 -- A chunk of Renium's own tells the change tracking of what it does, unless it
@@ -319,4 +339,97 @@ do
 	equal(table.concat(copies, ", "), "1 Model 0 true, 2 Part 0 true", "the copies")
 	equal(model.Archivable, false, "the instance itself")
 	refuses("is gone or stands elsewhere", "another one at its place", made.api.serializedCopies, { place("ReplicatedStorage/Gate", part) })
+end
+
+-- What Studio is asked to write for a pull: services in the order of their
+-- names, one pull at a time, and none that nobody read for long.
+do
+	local names = { "Workspace", "Teams", "StarterPack", "ServerStorage", "ReplicatedStorage", "Lighting", "Chat" }
+	local made = editor(names)
+	made.ctx.attributeObservation = function() return nil end
+	made.ctx.prepareNativeState = function() return { instances = {}, classNames = {}, nonArchivableInstances = {} } end
+	made.ctx.readRootProperties = function() return nil end
+	local function export(id, more)
+		local params = { exportId = id, partitioned = true, nativeCapture = true }
+		for name, value in more or {} do params[name] = value end
+		return made.api.beginBinaryExport(params)
+	end
+	local told = {}
+	for _, group in export("first").groups do table.insert(told, group.service) end
+	table.sort(names)
+	equal(table.concat(told, " "), table.concat(names, " "), "the services")
+	assert(made.api.getBinaryExportState("first", "Teams"))
+	export("second")
+	refuses("session was not found", "the pull before", made.api.getBinaryExportState, "first", "Teams")
+	made.place.clock += 121
+	refuses("requires a partitioned export", "one that cannot be", export, "third", { partitioned = false })
+	refuses("session was not found", "one that nobody read for long", made.api.getBinaryExportState, "second", "Teams")
+end
+
+-- The bytes of an import, as they come: each piece once, all of them, and none
+-- of an import that is not there.
+do
+	local made = editor({ "Workspace" })
+	begin(made, "Workspace", { nativeImport = true, nativeImportServices = { "Workspace" } })
+	local PIECE = 2097152
+	local function import(id, more)
+		local params = { importId = id, transactionId = "t", totalBytes = PIECE + 3, totalChunks = 2, instanceCount = 0, externalReferencesPostApplied = true,
+			groups = { { service = "Workspace", targetPath = { "Workspace" }, payloadRootName = "Workspace", rootPaths = {}, count = 0 } } }
+		for name, value in more or {} do params[name] = value end
+		return made.api.beginBinaryImport(params)
+	end
+	for _, size in { 0, 1.5, "many" } do refuses("Invalid native import size", `{size} bytes`, import, "a", { totalBytes = size }) end
+	refuses("Invalid native import size", "one without a name", import, "")
+	for _, count in { 0, 1, 3, "some" } do refuses("Invalid native import chunk count", `{count} pieces`, import, "a", { totalChunks = count }) end
+	local function piece(index, text, id) return made.api.appendBinaryImport({ importId = id or "a", index = index, data = text }) end
+	local function finish(id) return made.api.finishBinaryImport({ importId = id or "a" }) end
+	refuses("session was not found", "a piece of nothing", piece, 1, "abc")
+	refuses("session was not found", "the end of nothing", finish)
+	equal(import("a").importId, "a", "an import")
+	for _, index in { 0, 3, 1.5, "first" } do refuses("Invalid native import chunk index", `piece {index}`, piece, index, "abc") end
+	refuses("wrong decoded size", "a piece that is too short", piece, 1, "abc")
+	equal(piece(2, "abc").receivedBytes, 3, "the second piece")
+	equal(piece(2, "abc").duplicate, true, "the same piece once more")
+	refuses("is incomplete", "its end before the first piece", finish)
+	equal(piece(1, string.rep("a", PIECE)).receivedBytes, PIECE, "the first piece")
+	made.place.environment.game:GetService("SerializationService").DeserializeInstancesAsync = function(_, bytes)
+		error(`{buffer.len(bytes)} bytes that end with {buffer.readstring(bytes, PIECE, 3)}`, 0)
+	end
+	refuses(`{PIECE + 3} bytes that end with abc`, "what Studio gets", finish)
+	import("late")
+	made.place.clock += 121
+	refuses("session was not found", "one that nobody went on with", finish, "late")
+end
+
+-- An index of Studio's identities is made for one request and gone with it.
+do
+	local made = editor({ "ReplicatedStorage" })
+	local storage = made.place.game.ReplicatedStorage
+	local first, second = put(made, "Coin", "Folder", storage), put(made, "Coin", "Folder", storage)
+	begin(made, "ReplicatedStorage", { hasInstanceChanges = true })
+	local id = `debug:{second:GetDebugId(32)}`
+	local stale = { ReplicatedStorage = { [id] = first } }
+	for _, before in { stale, false } do
+		made.ctx.capturedIdentityLookups = before or nil
+		local name = if before then "Gold" else "Silver"
+		local stats = made.api.applyChanges({ transactionId = "t", instanceChanges = { { service = "ReplicatedStorage", pathSegments = { "ReplicatedStorage" }, mode = "upsertInstances", instances = {
+			row(`ReplicatedStorage/{name}`, "Folder", { previousPathSegments = { "ReplicatedStorage", "Coin" }, previousPathOrdinals = { 1, 1 }, previousSettingsId = id }),
+		} } } })
+		equal(stats.error, nil, "what went wrong")
+		equal(`{first.Name} {second.Name}`, if before then "Coin Gold" else "Coin Silver", "the one of that identity")
+		equal(made.ctx.capturedIdentityLookups, before or nil, "what is left of the index")
+	end
+end
+
+-- A connection that ends takes a push in pieces with it.
+do
+	local made = editor({ "ReplicatedStorage" })
+	local function first(id)
+		begin(made, "ReplicatedStorage", { transactionId = id, hasInstanceChanges = true })
+		return made.api.applyChanges({ transactionId = id, instanceChanges = { { service = "ReplicatedStorage", pathSegments = { "ReplicatedStorage" },
+			mode = "beginReconcileService", reconcileSession = "s", instances = {}, preserveInstances = {} } } })
+	end
+	equal(first("one").ok, true, "the first piece")
+	made.api.cleanup()
+	equal(first("two").ok, true, "the first piece of the next connection")
 end

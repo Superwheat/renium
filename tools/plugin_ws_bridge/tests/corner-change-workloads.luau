@@ -1631,6 +1631,65 @@ do
 	tracker.stop()
 	remove(root)
 end
+
+-- What Renium writes is expected under the names it changes and no other, and a
+-- write that changed nothing is no edit when Studio tells of it all the same.
+do
+	local holder = instance("Folder", "Expected", storage)
+	local light, part, folder = instance("Lighting", "Light", holder), instance("Part", "Part", holder), instance("Folder", "Folder", holder)
+	light.ClockTime, light.TimeOfDay, light.Brightness, part.CFrame = 14, "14:00:00", 1, roblox.CFrame.new(1, 2, 3)
+	folder.ClockTime, folder.TimeOfDay = 1, "one"
+	local drag, beam, relay = instance("DragDetector", "Drag", holder), instance("Beam", "Beam", holder), instance("Attachment", "Attachment", holder)
+	drag.Axis, drag.Orientation, drag.Responsiveness, beam.Axis, relay.WorldAxis, relay.CFrame = "x", "0", 10, "x", "x", "here"
+	local tracker = trackerModule.create(trackerConfig, { ReplicatedStorage = true })
+	tracker.configurePropertyCandidates({ Attachment = { "CFrame" } })
+	tracker.getState({ reset = true })
+	tracker.beginSuppress()
+	tracker.beginChangeJournal("expected", { "ReplicatedStorage" })
+	local function told(target, name)
+		if name then testGame.ItemChanged:Fire(target, name) end
+		local names = {}
+		for _, record in tracker.drainChangeJournal("expected") do
+			assert(record.instance == target)
+			for property in record.properties do table.insert(names, property) end
+		end
+		table.sort(names)
+		return table.concat(names, " ")
+	end
+	for _, name in { "ClockTime", "TimeOfDay" } do
+		local written = tracker.expectPropertyEvent(light, name, light[name])
+		tracker.cancelExpectedEvent(written)
+		assert(told(light, "ClockTime") == "" and told(light, "TimeOfDay") == "", `a write of {name} that changed nothing`)
+		tracker.reviewState.propertyFingerprintByInstance[light] = nil
+	end
+	tracker.cancelExpectedEvent(tracker.expectPropertyEvent(part, "CFrame", part.CFrame))
+	assert(told(part, "CFrame") == "", "a write of a place that changed nothing")
+	told(light, "TimeOfDay")
+	local brightness = tracker.expectPropertyEvent(light, "Brightness", 2)
+	light.TimeOfDay, light.ClockTime = "15:00:00", 15
+	assert(told(light, "TimeOfDay") == "TimeOfDay", "an edit of the time beside a write of something else")
+	tracker.cancelExpectedEvent(brightness)
+	told(folder, "TimeOfDay")
+	local clock = tracker.expectPropertyEvent(folder, "ClockTime", 2)
+	folder.TimeOfDay = "two"
+	assert(told(folder, "TimeOfDay") == "TimeOfDay", "only Lighting keeps one value under both names")
+	tracker.cancelExpectedEvent(clock)
+
+	-- A view of a turn is the turn it shows, also where nothing lists it, and
+	-- what is no view keeps its name.
+	for _, name in { "Axis", "Responsiveness" } do told(drag, name) end
+	told(beam, "Axis")
+	drag.Axis, drag.Orientation, drag.Responsiveness, beam.Axis = "y", "90", 5, "y"
+	assert(told(drag, "Axis") == "Orientation" and told(drag, "Responsiveness") == "Responsiveness", "what a DragDetector tells")
+	assert(told(beam, "Axis") == "Axis", "an axis that shows no turn")
+	relay.WorldAxis, relay.CFrame = "y", "there"
+	tracker.samplePropertyChange(relay, "WorldAxis")
+	assert(told(relay) == "CFrame", "an axis that is looked at after a write")
+	tracker.finishChangeJournal("expected")
+	tracker.endSuppress(0)
+	tracker.stop()
+	remove(holder)
+end
 print("Canonical priming: 100 first-event/alias edits, single reads, ignored fields, nil/false and unavailable canonical getter passed")
 
 do
@@ -2500,6 +2559,10 @@ do
 	assert(not advances(removed, { "Carried" }), "the tag an instance left with was taken for an edit")
 	assert(advances(storage.DescendantAdded, {}, plain) and advances(added, { "Carried" }, plain),
 		"the first tag of an instance that came without one was missed")
+	assert(not advances(added, { "Carried" }, plain) and advances(removed, {}, plain), "a tag taken away again was missed")
+	-- Where only scripts are synced, the tag of a folder without one is no edit.
+	observer.setOptions({ onlyCodeMode = true })
+	assert(not advances(added, { "Carried" }, plain), "the tag of what is not synced was taken for an edit")
 	observer.stop()
 	for _, child in { carrier, plain } do table.remove(storage.children, table.find(storage.children, child)) end
 	table.clear(collection)
@@ -3604,7 +3667,7 @@ do
 	testGame.ItemChanged = savedItemChanged
 end
 -- However many parts of an assembly changed, Studio is asked once for all of it.
-for _, size in { 200, 300 } do
+for _, size in { 200, 256, 300 } do
 	local parts, asked = {}, 0
 	for index = 1, size do
 		local part = instance("Part", `Joined{index}`)
@@ -3617,9 +3680,12 @@ for _, size in { 200, 300 } do
 	local followed = { parts = 0, named = {} }
 	for _, part in parts do
 		local all = dependencies.BridgeFollowers.name(followed, part, { CFrame = true }, 256)
-		assert(all == (size == 200), `{size} joined parts are {if all then "" else "not "}named`)
+		assert(all == (size <= 256), `{size} joined parts are {if all then "" else "not "}named`)
 	end
 	assert(asked == 1, `{size} joined parts were listed {asked} times`)
+	if size == 256 then
+		assert(not dependencies.BridgeFollowers.name(followed, instance("Part", "Alone"), { CFrame = true }, 256), "one part more than the limit is named")
+	end
 end
 -- Studio says nothing of a Position written to a part that a Weld holds.
 do

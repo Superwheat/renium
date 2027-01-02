@@ -427,6 +427,19 @@ pub(crate) fn read_given_text(stdin: &mut (impl Read + ?Sized)) -> io::Result<St
     Ok(text)
 }
 
+#[cfg(windows)]
+#[test]
+fn text_has_the_bytes_that_the_code_page_gives_it_or_none() {
+    use windows_sys::Win32::Globalization::{CP_UTF8, GetACP};
+    let bytes = match unsafe { GetACP() } {
+        1252 => Some(vec![0xc3, 0xb1]),
+        CP_UTF8 => None,
+        _ => return,
+    };
+    assert_eq!(code_page_bytes("\u{c3}\u{b1}"), bytes);
+    assert_eq!(code_page_bytes("\u{4e2d}"), None);
+}
+
 #[test]
 fn piped_text_arrives_as_the_file_holds_it() {
     let latin = |text: &str| {

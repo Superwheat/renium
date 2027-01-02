@@ -12,7 +12,8 @@ for _, mode in { "idle", "commit", "rollback", "lease", "cleanup" } do
 	h.r.state.rollbackSession = function() attempts += 1; error("original parent missing", 0) end
 	if mode == "commit" then
 		s.cancelRequested = true -- real commit rejects before history; rollback still fails
-		assert(not pcall(h.api.withRequestLease, "owner", false, h.api.commitTransaction, {transactionId = "timing"}))
+		local ok, problem = pcall(h.api.withRequestLease, "owner", false, h.api.commitTransaction, {transactionId = "timing"})
+		assert(not ok and string.find(problem, "Editor rollback also failed: original parent missing", 1, true), problem)
 	elseif mode == "rollback" then
 		assert(not pcall(h.api.withRequestLease, "owner", false, h.api.rollbackTransaction, {transactionId = "timing"}))
 	elseif mode == "lease" then
@@ -257,6 +258,54 @@ for _, failure in { "failHistory", "failJournal", "failInvalidate", "failExpecta
 	h.advance(360)
 	assert(s.historyRecording == nil and not s.journalActive and not s.expectationPending)
 	assert(#h.expectations == 1)
+end
+
+-- Studio can take out again in the next frames what a rollback put back. It is
+-- put back once more, until all of it stands for two frames, and where that does
+-- not last the rollback says so.
+for _, case in {
+	{ frames = 2, label = "nothing moves" },
+	{ out = { 1 }, frames = 3, label = "one frame late" },
+	{ out = { 1, 2 }, frames = 4, label = "two frames late" },
+	{ out = { 1, 3 }, problem = "roots remained detached", label = "again and again" },
+	{ out = { 1, 2, 3, 4 }, locked = true, problem = "injected parent rejection", label = "for good" },
+} do
+	for _, kind in { "outgoing", "retainedLiveRoots" } do
+		local h = harness(); local s = h.begin("frames")
+		local target = outsideNode(h, "Target", h.realGame:GetService("Workspace"), "Folder")
+		local root = outsideNode(h, "Root", target, "Folder")
+		local group = { target = target, outgoing = {} }
+		group[kind] = { root }
+		s.mutated, s.nativeUndo = true, { prepared = { group }, replacements = {}, explicitRollback = true }
+		h.r.state.rollback = function() return {} end
+		local frames = 0
+		h.onFrame = function()
+			frames += 1
+			if case.out and table.find(case.out, frames) then
+				root.setFailure(false)
+				root.Parent = nil
+				root.setFailure(case.locked)
+			end
+		end
+		local ok, problem = pcall(h.r.state.rollbackSession, s, h.ctx)
+		if case.problem then
+			assert(not ok and string.find(problem, "did not stabilize", 1, true) and string.find(problem, case.problem, 1, true), `{kind}, {case.label}: {problem}`)
+		else
+			assert(ok and root.Parent == target and frames == case.frames, `{kind}, {case.label}: {frames} frames, {problem}`)
+		end
+	end
+end
+
+-- A root that the import kept in place has to stand there after a rollback.
+do
+	local h = harness()
+	local target = outsideNode(h, "Target", h.realGame:GetService("Workspace"), "Folder")
+	local root = outsideNode(h, "Kept", target, "Folder")
+	local function roll() return h.r.overlay.rollbackNative({ prepared = { { incoming = {}, outgoing = {}, target = target, retainedLiveRoots = { root } } }, replacements = {}, referenceOverlay = {} }, h.ctx) end
+	assert(#roll() == 0)
+	root.Parent = nil
+	local ok, problem = pcall(roll)
+	assert(not ok and string.find(problem, "Retained package root Kept was lost during rollback", 1, true), problem)
 end
 
 -- The next request settles a transaction that is due to expire or whose

@@ -48,6 +48,13 @@ local codec = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeValueCodec.mod
 	environment = { game = { GetService = function() return {} end } },
 })()
 local equality = require("../BridgeValueEquality.module")
+for axis = 1, 3 do
+	local moved = { 1, 2, 3 }
+	moved[axis] += 0.00005
+	assert(equality.valuesEqual(roblox.CFrame.new(1, 2, 3), roblox.CFrame.new(table.unpack(moved))), `a position comes back a hair off on axis {axis}`)
+	moved[axis] += 0.001
+	assert(not equality.valuesEqual(roblox.CFrame.new(1, 2, 3), roblox.CFrame.new(table.unpack(moved))), `a move on axis {axis}`)
+end
 local source = fs.readFile("tools/plugin_ws_bridge/BridgeEditorSync.module.luau")
 local loopStart = assert(source:find("local postCommitPropertyChanges = session.postCommitPropertyChanges", 1, true))
 local start = assert(source:find('local okRead, current = readProperty(instance, "WorldPivot")', loopStart, true))

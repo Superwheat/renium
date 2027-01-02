@@ -49,6 +49,48 @@ do
 	equal(next(kept), nil, "it is cleared")
 end
 
+-- Which of Studio's sides the plugin runs on, and a name of its own for each start.
+do
+	local code = slice("\tlocal Config = {}\n", "\tConfig.editorReviewUploads = {}") .. "return Config"
+	local function started(edit, client, id)
+		return luau.load(code, { environment = {
+			RunService = { IsEdit = function() return edit end, IsClient = function() return client end },
+			HttpService = { GenerateGUID = function() return id end },
+		} })()
+	end
+	for _, case in { { true, true, "edit" }, { true, false, "edit" }, { false, true, "play-client" }, { false, false, "play-server" } } do
+		local config = started(case[1], case[2], "name")
+		equal(config.bridgeRole, case[3], "the side")
+		equal(config.startedInPlayMode, not case[1], "whether it is a test")
+		equal(config.isPlayModeActiveForBridge(), not case[1], "whether it is a test now")
+		equal(config.bridgeRuntimeId, "name", "its name")
+	end
+	for _, id in { "", false } do
+		local ok, problem = pcall(started, true, true, id)
+		assert(not ok and string.find(tostring(problem), "could not create a bridge runtime identity", 1, true), problem)
+	end
+end
+
+-- What a pull saves of a service itself: each value that can be read and saved.
+do
+	local held = { ClassName = "Lighting", Brightness = 2, Ambient = "red", Handle = "handle", CurrentCamera = "camera" }
+	local read = luau.load("local Config = {}\n" .. slice("\tfunction Config.readEditorBinaryRootProperties(", "\tlocal function enumDatabaseName(") .. "return Config.readEditorBinaryRootProperties", { environment = {
+		game = { GetService = function() return held end },
+		getClassPropertySchema = function() return { { "Brightness" }, { "Ambient" }, { "Handle" }, { "Secret" }, { "CollisionGroupData" } } end,
+		tryRead = function(service, name) return service[name] ~= nil, service[name] or "no right to read" end,
+		serializeValue = function(value) return if value == "handle" then nil else `<{value}>` end,
+		CollisionGroupsModule = { read = function() return "groups" end, encode = function(groups) return `encoded {groups}` end },
+	} })()
+	local function told(service)
+		local rows = {}
+		for name, value in read(service, {}) do table.insert(rows, `{name}={value}`) end
+		table.sort(rows)
+		return table.concat(rows, " ")
+	end
+	equal(told("Lighting"), "Ambient=<red> Brightness=<2>", "the values of a service")
+	equal(told("Workspace"), "Ambient=<red> Brightness=<2> CollisionGroupData=encoded groups CurrentCamera=<camera>", "those of the world")
+end
+
 -- No pull takes players, the lock of a shared place and what Studio never saves.
 do
 	local function thing(className, name, parent)

@@ -1170,6 +1170,29 @@ pub(super) fn path(context: &BoundContext, path: PathBuf) -> PathBuf {
 mod tests {
     use super::*;
 
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_studio_that_shows_no_window_is_asked_four_times_while_it_runs() {
+        let mut studio = crate::tests::support::sleeper();
+        let pid = studio.id();
+        let answers = std::cell::Cell::new(0);
+        let look = || {
+            let check = || {
+                answers.set(answers.get() + 1);
+                Ok(())
+            };
+            let shown = look_with_retries(pid, "edit", check);
+            shown.err().unwrap().to_string()
+        };
+        let unread = format!("Could not read Studio {pid}'s window name");
+        assert_eq!((look(), answers.take()), (unread.clone(), 3));
+        let hangs = look_with_retries(pid, "edit", || anyhow::bail!("It hangs"));
+        assert_eq!(hangs.err().unwrap().to_string(), "It hangs");
+        studio.kill().unwrap();
+        studio.wait().unwrap();
+        assert_eq!((look(), answers.take()), (unread, 0));
+    }
+
     /// Live Sync sends such a value by itself. Another identity would end it,
     /// and the next start compares the whole place.
     #[test]

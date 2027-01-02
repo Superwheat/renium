@@ -41,7 +41,7 @@ local function new(className, values, set)
 	held.IsA = function(_, name) return name == className or table.find(ANCESTORS[className] or {}, name) ~= nil end
 	held.GetFullName = function() return `Workspace.{held.Name}` end
 	held.GetDescendants = function() return values.below or {} end
-	held.GetJoints = function() return values.joints or {} end
+	held.GetJoints = function() return if type(values.joints) == "function" then values.joints() else values.joints or {} end
 	held.GetConnectedParts = function() return { instance } end
 	return instance
 end
@@ -163,6 +163,21 @@ do
 	local free = new("Part", { CFrame = CFrame.new(0, 1, 0), Anchored = false }, function(_, _, held) return held.CFrame end)
 	local _, plain = told(made, free, "CFrame", CFrame.new(0, 9, 0))
 	assert(plain:find("did not retain CFrame (wanted", 1, true) and plain:find("anchored false", 1, true), plain)
+	-- Anything else is no reason: another kind of joint, one that is no part, a
+	-- part whose joints Studio does not tell, and one that moved all the same.
+	for label, case in {
+		["a constraint"] = { "Part", { new("RigidConstraint", { Name = "Rod" }) } },
+		["a model"] = { "Model", { weld } },
+		["joints nobody tells"] = { "Part", function() error("the part is gone") end },
+		["no list of joints"] = { "Part", function() return nil end },
+	} do
+		local held = new(case[1], { CFrame = CFrame.new(0, 1, 0), Anchored = false, joints = case[2] }, function(_, _, held) return held.CFrame end)
+		local ok, other = told(made, held, "CFrame", CFrame.new(0, 9, 0))
+		assert(not ok and other:find("did not retain CFrame (wanted", 1, true), `{label}: {other}`)
+	end
+	local moved = new("Part", { CFrame = CFrame.new(0, 1, 0), Anchored = false, joints = { weld } }, function() return CFrame.new(0, 5, 0) end)
+	_, plain = told(made, moved, "CFrame", CFrame.new(0, 9, 0))
+	assert(plain:find("did not retain CFrame (wanted", 1, true), plain)
 end
 
 -- A scroll position is whatever the canvas leaves of it.
@@ -399,4 +414,10 @@ do
 	equal(look({ deletedAttributes = { "Old" } }), "0 [Workspace.Wall.Old (attribute not removed)] []", "an attribute too many")
 	equal(look({ resetProperties = { "Locked", "Wings" } }), "0 [Workspace.Wall.Locked] [Wings]", "a value that was not reset")
 	equal(look({ properties = { Hidden = 1 } }, { Hidden = true }), "0 [] [Hidden]", "one that plugins cannot read")
+	-- A label that scales its text wraps it, whatever it was told.
+	for _, scaled in { true, false } do
+		part = new("TextLabel", { Name = "Wall", TextScaled = scaled, TextWrapped = scaled, Text = "a" })
+		equal(look({ properties = { TextWrapped = not scaled } }), if scaled then "1 [] []" else "0 [Workspace.Wall.TextWrapped] []", `wrapping where TextScaled is {scaled}`)
+		equal(look({ properties = { Text = "b" } }), "0 [Workspace.Wall.Text] []", "its text all the same")
+	end
 end

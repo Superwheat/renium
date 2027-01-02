@@ -235,12 +235,11 @@ static int plays(const Arguments& server)
     for (int number = 0; number < kPlayers; ++number)
     {
         const auto left = players;
-        Arguments launched{"-task", "StartClient", "-token", value(server, "-token")};
+        Arguments launched{"-task", "StartClient", "-token", value(server, "-token"), "-port", port, "-rbxTransportPort", transport};
         if (std::find(server.begin(), server.end(), kOfScript) != server.end())
             launched.push_back(kOfScript);
-        for (const auto& argument : Arguments{"-port", port, "-rbxTransportPort", transport,
-                 "-emulator", "{\"a b\":" + value(server, "-emulated") + "}", "-parentPid", std::to_string(self()), kSession, "server",
-                 kInstance, "StudioPlayer_" + std::to_string(number)})
+        for (const auto& argument : Arguments{"-emulator", "{\"a b\":" + value(server, "-emulated") + "}",
+                 "-parentPid", std::to_string(self()), kSession, "server", kInstance, "StudioPlayer_" + std::to_string(number)})
             launched.push_back(argument);
         const auto player = run(launched);
         if (!runs(player))

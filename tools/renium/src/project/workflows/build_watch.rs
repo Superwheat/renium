@@ -1215,6 +1215,40 @@ pub(super) fn watch_build(
 mod tests {
     use super::*;
 
+    #[test]
+    fn what_a_watched_compiler_started_ends_with_it() {
+        let words = match cfg!(windows) {
+            true => ["cmd", "/c", "ping -n 60 127.0.0.1"],
+            false => ["sh", "-c", "sleep 60 & echo $!; wait"],
+        };
+        let mut command = Command::new(words[0]);
+        command.args(&words[1..]).stdin(Stdio::null());
+        command.stdout(Stdio::piped()).stderr(Stdio::null());
+        configure_watched_process(&mut command);
+        let began = Instant::now();
+        let mut compiler = command.spawn().unwrap();
+        #[cfg(windows)]
+        let below = loop {
+            let running = crate::system::processes::running().unwrap();
+            let mut below = (running.into_iter())
+                .filter(|one| one.parent == compiler.id() && !one.name.contains("conhost"));
+            if let Some(below) = below.next() {
+                break below.pid;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        #[cfg(unix)]
+        let below = {
+            let told = BufReader::new(compiler.stdout.take().unwrap());
+            told.lines().next().unwrap().unwrap().parse().unwrap()
+        };
+        terminate_watched_process(&mut compiler);
+        while crate::daemon::is_process_alive(below) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(began.elapsed() < Duration::from_secs(30));
+    }
+
     fn write(root: &Path, files: &[(&str, &str)]) {
         for (path, text) in files {
             let path = root.join(path);

@@ -119,8 +119,20 @@ pub(super) fn probe_operation(
     }
 }
 
+/// What Studio runs as when it is started by `executable`: once Renium is set up,
+/// that is a launcher, and the engine lies beside it.
+fn engine_behind(executable: &Path) -> PathBuf {
+    let engine = executable.with_extension("bin");
+    if engine.is_file() {
+        engine
+    } else {
+        executable.to_owned()
+    }
+}
+
 /// The same lookups in an executable that is not running.
 pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serde_json::Value> {
+    let path = &*engine_behind(path);
     match operation {
         NativeOperation::AudioGate => {
             Err(Unjudged::RunningOnly("whether its sound can be muted").into())
@@ -804,13 +816,14 @@ fn studio_bundle_version(studio: &Path) -> Result<u64> {
 }
 
 fn installed_studio_paths() -> Result<[PathBuf; 2]> {
-    let home = std::env::var("HOME").context("HOME is not set")?;
-    Ok([
-        PathBuf::from("/Applications/RobloxStudio.app"),
-        PathBuf::from(&home)
-            .join("Applications")
-            .join("RobloxStudio.app"),
-    ])
+    let home = PathBuf::from(std::env::var("HOME").context("HOME is not set")?);
+    // No test comes near the Studio of the person whose Mac runs it.
+    let shared = if cfg!(test) {
+        home.join("shared")
+    } else {
+        PathBuf::from("/")
+    };
+    Ok([shared, home].map(|folder| folder.join("Applications/RobloxStudio.app")))
 }
 
 fn studio_engine_executable(studio: &Path) -> PathBuf {
@@ -1778,23 +1791,136 @@ mod patch_tests {
         assert!(!told(libc::EACCES).contains("App Management"));
     }
 
-    #[test]
-    fn a_patch_of_another_home_is_no_leftover_of_an_update() -> Result<()> {
-        let root = crate::tests::support::temp_dir("studio-patch");
-        let studio = root.join("RobloxStudio.app");
+    /// An app that macOS takes for Roblox Studio.
+    fn make_studio(studio: &Path, version: u32) -> Result<()> {
         for folder in ["MacOS", "Resources"] {
             fs::create_dir_all(studio.join("Contents").join(folder))?;
         }
         fs::write(
             studio.join("Contents/Info.plist"),
-            r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>com.Roblox.RobloxStudio</string>
 <key>CFBundleExecutable</key><string>RobloxStudio</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>2</string></dict></plist>"#,
+<key>CFBundleVersion</key><string>{version}</string></dict></plist>"#
+            ),
+        )?;
+        fs::copy("/usr/bin/true", studio_launcher(studio))?;
+        Ok(())
+    }
+
+    fn sign_with(studio: &Path, entitlements: &str) -> Result<()> {
+        let file = studio.with_extension("plist");
+        let head = r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>"#;
+        fs::write(&file, format!("{head}{entitlements}</dict></plist>"))?;
+        sign_studio_app(studio, &file)
+    }
+
+    #[test]
+    fn studio_gets_the_helper_and_its_own_files_back() -> Result<()> {
+        use std::os::unix::process::CommandExt;
+
+        if !crate::tests::support::runs_for_a_new_user(
+            "studio::native::serializer::macos::patch_tests::studio_gets_the_helper_and_its_own_files_back",
+        ) {
+            return Ok(());
+        }
+        let [older, studio] = installed_studio_paths()?;
+        make_studio(&older, 7_470_000)?;
+        make_studio(&studio, 7_480_000)?;
+        let dyld = "com.apple.security.cs.allow-dyld-environment-variables";
+        let camera = "com.apple.security.device.camera";
+        sign_with(
+            &studio,
+            &format!("<key>{dyld}</key><false/><key>{camera}</key><true/>"),
         )?;
         let (launcher, engine) = (studio_launcher(&studio), studio_patched_engine(&studio));
-        fs::copy("/usr/bin/true", &launcher)?;
+        let original = file_sha256_hex(&launcher)?;
+        let is_original = || -> Result<()> {
+            assert_eq!(file_sha256_hex(&launcher)?, original);
+            assert!(studio_patch_status()?.is_empty() && !engine.exists());
+            verify_unmodified_studio(&studio)
+        };
+        let is_patched = || -> Result<()> {
+            assert_eq!(
+                studio_patch_status()?,
+                [serde_json::json!({
+                    "studio": studio, "state": "complete", "rollbackAvailable": true,
+                })]
+            );
+            verify_unmodified_studio(&studio)
+        };
+        let legacy = legacy_managed_studio_path()?;
+        let unfinished = legacy.with_file_name(".Renium Studio.transaction-1");
+        for file in [
+            legacy.join("Contents/MacOS/ReniumStudio"),
+            legacy.join("Contents/Resources/ReniumStudio.version"),
+            unfinished.join("part"),
+        ] {
+            fs::create_dir_all(file.parent().unwrap())?;
+            fs::write(file, "")?;
+        }
+
+        assert_eq!(setup_studio_patch(true)?, studio);
+        is_original()?;
+        assert_eq!(engine_behind(&launcher), launcher);
+        let mut open = Command::new("/bin/sleep")
+            .arg0(&launcher)
+            .arg("60")
+            .spawn()?;
+        let refused = setup_studio_patch(false);
+        open.kill()?;
+        open.wait()?;
+        let refused = format!("{:#}", refused.unwrap_err());
+        assert!(refused.contains("Close Roblox Studio"), "{refused}");
+        is_original()?;
+
+        assert_eq!(setup_studio_patch(false)?, studio);
+        is_patched()?;
+        assert_eq!(engine_behind(&launcher), engine);
+        assert!(!legacy.exists() && !unfinished.exists());
+        assert!(studio_external_helper()?.is_file());
+        let allowed = extracted_entitlements(&engine)?.replace(char::is_whitespace, "");
+        for key in [
+            dyld,
+            camera,
+            "com.apple.security.cs.disable-library-validation",
+            "com.apple.security.cs.allow-unsigned-executable-memory",
+            "com.apple.security.cs.disable-executable-page-protection",
+        ] {
+            let allows = format!("<key>{key}</key><true/>");
+            assert!(allowed.contains(&allows), "{key}: {allowed}");
+        }
+        let installed = fs::metadata(&launcher)?.modified()?;
+        setup_studio_patch(false)?;
+        assert_eq!(fs::metadata(&launcher)?.modified()?, installed);
+
+        // An installation that was cut off is taken back.
+        let state = read_patch_state()?.context("no state")?;
+        write_patch_state(&studio_patch_journal()?, &state)?;
+        fs::write(&launcher, "half")?;
+        recover_studio_patch_install()?;
+        is_original()?;
+        assert!(!studio_patch_journal()?.exists());
+
+        setup_studio_patch(false)?;
+        let removal = begin_studio_patch_removal()?;
+        is_original()?;
+        removal.rollback()?;
+        is_patched()?;
+        begin_studio_patch_removal()?.commit()?;
+        is_original()?;
+        assert!(!studio_patch_root()?.exists() && !studio_native_root()?.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_patch_of_another_home_is_no_leftover_of_an_update() -> Result<()> {
+        let root = crate::tests::support::temp_dir("studio-patch");
+        let studio = root.join("RobloxStudio.app");
+        make_studio(&studio, 2)?;
+        let (launcher, engine) = (studio_launcher(&studio), studio_patched_engine(&studio));
         let state = |bundle_version, original_sha256| StudioPatchState {
             format: PATCH_FORMAT,
             studio: studio.clone(),
@@ -1824,12 +1950,7 @@ mod patch_tests {
                 .arg(&engine),
             "test signing",
         )?;
-        let entitlements = root.join("entitlements.plist");
-        fs::write(
-            &entitlements,
-            r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict/></plist>"#,
-        )?;
-        sign_studio_app(&studio, &entitlements)?;
+        sign_with(&studio, "")?;
         let signed = Command::new("codesign")
             .args(["--display", "-r-"])
             .arg(&studio)

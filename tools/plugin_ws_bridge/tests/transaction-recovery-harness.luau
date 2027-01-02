@@ -115,7 +115,7 @@ local function harness(mutate, trackJournalOwnership, enumOverride)
 	local fakeGame = { GetService = function(_, name)
 		if name == "ScriptEditorService" then return h.scriptEditor end
 		if name == "Workspace" and h.workspace then return h.workspace end
-		if name == "RunService" then return { Heartbeat = { Wait = function() end } } end
+		if name == "RunService" then return { Heartbeat = { Wait = function() if h.onFrame then h.onFrame() end end } } end
 		if name == "CollectionService" then return {
 			GetTags = function(_, instance) return table.clone(instance.tags or {}) end,
 			HasTag = function(_, instance, tag) return table.find(instance.tags or {}, tag) ~= nil end,
@@ -283,6 +283,7 @@ local function outsideNode(h, name, parent, className)
 		end
 		return descendants
 	end
+	function node.setFailure(fails) values.failParent = fails end
 	function node:IsA(class) return self.ClassName == class end
 	function node:FindFirstChild(name)
 		for _, child in ipairs(self:GetChildren()) do

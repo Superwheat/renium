@@ -107,9 +107,10 @@ static void set(Arguments& arguments, std::string_view name, std::string value)
 
 static void follow(Arguments& player, const Arguments& server, const char* flag)
 {
-    std::erase(player, flag);
-    if (std::find(server.begin(), server.end(), flag) != server.end())
-        player.insert(std::find(player.begin(), player.end(), "-port"), flag);
+    if (std::find(server.begin(), server.end(), flag) == server.end())
+        std::erase(player, flag);
+    else if (std::find(player.begin(), player.end(), flag) == player.end())
+        player.emplace_back(flag);
 }
 
 // The place that a Studio saved last for a test, or none if that is long ago.
@@ -322,11 +323,12 @@ static std::vector<Arguments> early(const Arguments& server)
 }
 
 // Whether that player runs just as the one Studio launches would. Studio only
-// reports the session id of its server, which that learns late.
+// reports the session id of its server, which that learns late, and its order
+// of the arguments is another one on every system.
 static bool same(const Arguments& player, Arguments asked)
 {
     set(asked, kSession, value(player, kSession));
-    const bool same = std::equal(asked.begin() + 1, asked.end(), player.begin() + 1, player.end());
+    const bool same = std::is_permutation(asked.begin() + 1, asked.end(), player.begin() + 1, player.end());
     if (!same)
         remember(proven ? asked : Arguments{program}, !proven);
     else if (!proven)

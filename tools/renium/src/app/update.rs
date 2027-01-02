@@ -3254,6 +3254,88 @@ mod result_tests {
         assert_eq!(runs, [true, true, false, false]);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_update_renews_the_commands_of_people_and_agents_too() {
+        if !crate::tests::support::runs_for_a_new_user(
+            "app::update::result_tests::a_windows_update_renews_the_commands_of_people_and_agents_too",
+        ) {
+            return;
+        }
+        let root = installer_core_root().unwrap();
+        let commands = home_directory().unwrap().join(".renium/bin");
+        let core = crate::tests::support::temp_dir("core");
+        let launcher = "#!/bin/sh\nexec \"$RENIUM_CLI\" \"$@\"";
+        let write = |folder: &Path, files: &[(&str, &str)]| {
+            for (name, text) in files {
+                let file = folder.join(name);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, text).unwrap();
+            }
+        };
+        let brought = [
+            ("renium.exe", "new"),
+            ("rbx.cmd", "new"),
+            ("renium-agents.md", "new"),
+            ("renium-guides/sync.md", "new"),
+        ];
+        write(&core, &[("rbx", launcher)]);
+        write(&core, &brought);
+        write(&root, &[("renium.exe", "old"), ("rbx", launcher)]);
+        write(
+            &commands,
+            &[
+                ("rbx", launcher),
+                ("rbx.exe", "old"),
+                ("rbx-run.ps1", "old"),
+                ("renium.exe", "old"),
+                ("renium-guides/sync.md", "old"),
+                ("renium-guides/gone.md", "old"),
+                ("own.cmd", "of the user"),
+            ],
+        );
+        let plan = serde_json::from_value(json!({
+            "version": "0.8.2", "target": root.join("renium.exe"), "stage": core,
+            "coreStage": core, "extensionInstalls": [], "components": [],
+        }));
+        let mut swap = prepare_swap(&plan.unwrap()).unwrap();
+        swap.put().unwrap();
+        drop(swap);
+        let files = |folder: &Path| {
+            let found = walkdir::WalkDir::new(folder).into_iter().flatten();
+            let found = found.filter(|entry| entry.file_type().is_file());
+            let mut found = found
+                .map(|entry| {
+                    let name = entry.path().strip_prefix(folder).unwrap();
+                    let name = name.to_str().unwrap().replace('\\', "/");
+                    format!("{name}: {}", fs::read_to_string(entry.path()).unwrap())
+                })
+                .collect::<Vec<_>>();
+            found.sort();
+            found
+        };
+        assert_eq!(
+            files(&root),
+            [
+                "rbx.cmd: new",
+                "rbx.exe: new",
+                "renium-agents.md: new",
+                "renium-guides/sync.md: new",
+                "renium.exe: new",
+            ]
+        );
+        assert_eq!(
+            files(&commands),
+            [
+                "own.cmd: of the user",
+                "rbx.cmd: new",
+                "rbx.exe: new",
+                "renium-agents.md: new",
+                "renium-guides/sync.md: new",
+            ]
+        );
+    }
+
     #[test]
     fn the_plan_of_renium_0_7_9_is_read() {
         let backup = json!({ "target": "p", "backup": "b", "existed": true, "directory": false, "sha256": "0" });
@@ -3539,6 +3621,69 @@ mod extension_tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_update_has_its_own_program_set_studio_up() -> Result<()> {
+        if !crate::tests::support::runs_for_a_new_user(
+            "app::update::extension_tests::a_mac_update_has_its_own_program_set_studio_up",
+        ) {
+            return Ok(());
+        }
+        let folder = crate::tests::support::program_dir("mac-update");
+        let [program, asked, source, target] =
+            ["renium", "asked", "new.rbxm", "Plugins/Renium.rbxm"].map(|name| folder.join(name));
+        let setup = |code: u32| -> Result<()> {
+            let asked = asked.display();
+            let script = format!(
+                "#!/bin/sh\necho \"$RENIUM_LIFECYCLE_LOCK_TOKEN $@\" > '{asked}'\ncp \"$4\" \"${{6:-{0}}}/Renium.rbxm\"\nexit {code}\n",
+                target.parent().unwrap().display()
+            );
+            fs::write(&program, script)?;
+            Ok(fs::set_permissions(
+                &program,
+                fs::Permissions::from_mode(0o755),
+            )?)
+        };
+        fs::create_dir(target.parent().unwrap())?;
+        fs::write(&source, "new")?;
+        fs::write(&target, "old")?;
+        let mut plan = UpdatePlan {
+            version: crate::app::build::VERSION.to_string(),
+            target: program.clone(),
+            stage: PathBuf::new(),
+            core_stage: None,
+            managed_studio_core_stage: None,
+            plugin: Some(DeferredFileInstall {
+                source: source.clone(),
+                target: target.clone(),
+            }),
+            extension_installs: Vec::new(),
+            components: Vec::new(),
+            studio_reopen_targets: Vec::new(),
+            unattended: false,
+        };
+        let lock = take_lifecycle_lock()?;
+        let wanted = format!("{} setup --repair --file {}", lock.token, source.display());
+
+        setup(3)?;
+        let failed = format!("{:#}", set_up_updated_studio(&plan, &lock).unwrap_err());
+        assert!(failed.contains("setup exited with"), "{failed}");
+        assert_eq!(fs::read_to_string(&target)?, "old");
+
+        setup(0)?;
+        set_up_updated_studio(&plan, &lock)?;
+        assert_eq!(fs::read_to_string(&target)?, "new");
+        let plugins = target.parent().unwrap().display();
+        assert_eq!(
+            fs::read_to_string(&asked)?,
+            format!("{wanted} --dir {plugins}\n")
+        );
+        plan.version = "0.7.6".to_string();
+        set_up_updated_studio(&plan, &lock)?;
+        assert_eq!(fs::read_to_string(&asked)?, format!("{wanted}\n"));
+        Ok(())
+    }
 
     #[test]
     fn an_editor_that_takes_no_extension_is_named_with_the_way_to_try_again() {

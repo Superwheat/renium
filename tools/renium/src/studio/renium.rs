@@ -408,14 +408,22 @@ fn what_a_double_click_opens_is_asked_of_the_desktop() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn the_program_is_told_the_place_and_waited_for_until_its_window_shows_it() {
-    use std::os::unix::fs::PermissionsExt as _;
     const NAME: &str =
         "studio::renium::the_program_is_told_the_place_and_waited_for_until_its_window_shows_it";
     if !crate::tests::support::runs_for_a_new_user(NAME) {
         return;
+    }
+    let folder = windows_folder();
+    // This program stands in for Renium Studio too.
+    match env::args().next_back().as_deref() {
+        Some("ends") => std::process::exit(3),
+        Some("shows") => {
+            fs::rename(folder.join("window"), folder.join("1.json")).unwrap();
+            return thread::sleep(Duration::from_secs(2));
+        }
+        _ => {}
     }
     let target = |file: Option<&str>, place_id| StudioReopenTarget {
         file: file.map(PathBuf::from),
@@ -429,26 +437,12 @@ fn the_program_is_told_the_place_and_waited_for_until_its_window_shows_it() {
     assert_eq!(named_to_it(&cloud).unwrap(), ("--cloud", "10:5".to_owned()));
     assert!(named_to_it(&target(None, None)).is_err());
 
-    let (folder, bin) = (
-        windows_folder(),
-        crate::tests::support::program_dir("shell"),
-    );
-    let program = bin.join("renium-studio");
-    let does = |what: &str| {
-        fs::write(&program, format!("#!/bin/sh\n{what}\n")).unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
-    };
-    let opened = || started(&program, &["--cloud", "10:5"], &cloud);
-    does("exit 3");
-    let error = opened().unwrap_err().to_string();
+    let program = env::current_exe().unwrap();
+    let opened = |does| started(&program, &["--exact", NAME, does], &cloud);
+    let error = opened("ends").unwrap_err().to_string();
     assert!(error.contains("ended before the place was open"), "{error}");
-    let window = bin.join("window.json");
-    fs::write(&window, window_that_shows(5, 44).to_string()).unwrap();
-    let (window, folder) = (window.display(), folder.display());
-    does(&format!(
-        "[ \"$*\" = \"--cloud 10:5\" ] && mv '{window}' '{folder}/1.json' && exec sleep 2"
-    ));
-    assert_eq!(opened().unwrap(), 44);
+    fs::write(folder.join("window"), window_that_shows(5, 44).to_string()).unwrap();
+    assert_eq!(opened("shows").unwrap(), 44);
 }
 
 #[test]

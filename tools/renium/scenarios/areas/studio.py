@@ -18,19 +18,34 @@ from run import HEADLESS, Context, Scenario
 OWN = Path.home() / ".renium-scenarios.json"
 
 
+def _installed_studio() -> Path | None:
+    """The program that starts the Studio installed here, as its user knows it."""
+    if os.name == "nt":
+        versions = Path(os.environ["LOCALAPPDATA"], "Roblox", "Versions").glob("*/RobloxStudioBeta.exe")
+        return max(versions, key=lambda program: program.stat().st_mtime, default=None)
+    program = Path("/Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio")
+    return program if program.is_file() else None
+
+
 def every_native_operation_is_found(ctx: Context):
-    """PLUG-101: in the Studio that is installed Renium finds every native operation this system has. Where the
-    version of one of them is new, the search still goes on for a moment after the start."""
+    """PLUG-101: in the Studio that is installed Renium finds every native operation this system has, in the open one
+    and, where it lies on this system itself, in its files. Where the version of one of them is new, the search still
+    goes on for a moment after the start."""
     opened = ctx.open_studio()
-    deadline = time.monotonic() + 60
-    while True:
-        probe = ctx.rbx("native-probe", "--pid", str(opened.get("pid")), ok=None, timeout=120)
-        found = probe.get("operations") or []
-        lacks = [f"{one.get('operation')}: {one.get('reason')}" for one in found if one.get("verdict") in ("degraded", "unprobed")]
-        if not lacks or time.monotonic() > deadline:
-            break
-        time.sleep(2)
-    ctx.expect(len(found) > 10 and probe.get("ok") is True and not lacks, f"{len(found)} operations; {lacks}; {probe.error}")
+    studios = [("--pid", str(opened.get("pid")))]
+    if program := _installed_studio():
+        studios.append(("--studio", str(program)))
+    for studio in studios:
+        deadline = time.monotonic() + 60
+        while True:
+            probe = ctx.rbx("native-probe", *studio, ok=None, timeout=120)
+            found = probe.get("operations") or []
+            lacks = [f"{one.get('operation')}: {one.get('reason')}" for one in found if one.get("verdict") in ("degraded", "unprobed")]
+            if not lacks or time.monotonic() > deadline:
+                break
+            time.sleep(2)
+        ctx.expect(len(found) > 10 and probe.get("ok") is True and not lacks, f"{studio}: {len(found)} operations; {lacks}; {probe.error}")
+    ctx.expect(len(studios) == 1 or (probe.get("build") or 0) > 700, f"its build: {probe.get('build')}")
 
 
 def one_studio_for_many_opens(ctx: Context):

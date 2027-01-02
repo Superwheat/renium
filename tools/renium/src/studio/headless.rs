@@ -1575,6 +1575,23 @@ mod program_tests {
     }
 }
 
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn a_killed_program_left_its_copies_in_a_home_of_its_own() {
+    let home = crate::tests::support::temp_dir("headless-killed");
+    let door = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = door.local_addr().unwrap().port();
+    drop(door);
+    let session = Session(home.join("1-1.json"));
+    let written = home.join("native");
+    let ready = json!({ "port": port, "token": "secret", "pid": 1, "native_dir": written });
+    fs::write(&session.0, ready.to_string()).unwrap();
+    session.forget_dead();
+    let ended: Value = serde_json::from_slice(&fs::read(&session.0).unwrap()).unwrap();
+    let copies = home.join("Library/Application Support/Roblox/RobloxStudio/AutoSaves");
+    assert_eq!(ended, json!({ "error": KILLED, "recovery": copies }));
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::collections::HashSet;

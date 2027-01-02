@@ -133,7 +133,7 @@ use crate::studio::native::snapshot::{
     NativeSnapshot, NativeSnapshotRoots, finalize_native_snapshot, temporary_output_path,
 };
 use crate::system::LockRecover;
-use crate::system::files::{atomic_write_file, fnv1a};
+use crate::system::files::{Prepared, atomic_write_file_if, fnv1a};
 
 const HELPER_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/renium-studio-helper.dll"));
 const PARAM_SIZE: usize = 6032;
@@ -1654,16 +1654,24 @@ fn helper_path(name: &str, hash: u64) -> PathBuf {
 }
 
 fn install_helper(path: &Path, bytes: &[u8]) -> Result<()> {
-    // Windows replaces no file that Studio has loaded, so only one writes it.
-    static WRITING: Mutex<()> = Mutex::new(());
-    let _writing = WRITING.lock_recover();
-    if fs::read(path).ok().as_deref() == Some(bytes) {
+    let stands = |at: &Path| fs::read(at).ok().as_deref() == Some(bytes);
+    if stands(path) {
         return Ok(());
     }
-    (path.parent().context("A helper needs a folder"))
+    // Windows replaces no file that Studio has loaded: where several programs
+    // need it at once, the first to put it there did so for all of them.
+    let missing = |at: &Path| {
+        anyhow::ensure!(!stands(at), "Another Renium installed it");
+        Ok(())
+    };
+    let installed = (path.parent().context("A helper needs a folder"))
         .and_then(|directory| Ok(fs::create_dir_all(directory)?))
-        .and_then(|()| atomic_write_file(path, bytes))
-        .with_context(|| format!("Could not install Studio helper {}", path.display()))
+        .and_then(|()| Prepared::new(path, bytes, true))
+        .and_then(|helper| atomic_write_file_if(&helper, path, bytes, missing));
+    if installed.is_err() && stands(path) {
+        return Ok(());
+    }
+    installed.with_context(|| format!("Could not install Studio helper {}", path.display()))
 }
 
 fn helper_file(name: &str, bytes: &[u8]) -> Result<PathBuf> {

@@ -582,3 +582,66 @@ do
 	assert(#sockets == before + 1 and context.config.bridgeConnectRequested)
 	assert(context.config.bridgeConnectionStatus == "Connecting...")
 end
+
+-- A switch that turns connecting by itself on connects at once, once, and no
+-- other setting does.
+do
+	settings.autoConnect, settings.autoReconnect = false, true
+	local studio = { bridgeConnectSession = 0, bridgeConnectRequested = false }
+	context.config = studio
+	Connection.create(context)
+	local before = #sockets
+	studio.setBridgeSetting("changesThreshold", "9")
+	studio.setBridgeSetting("autoConnect", false)
+	assert(#sockets == before and not studio.bridgeConnectRequested, "a setting that connects nothing")
+	assert(studio.setBridgeSetting("autoConnect", true) == true)
+	assert(#sockets == before + 1 and studio.bridgeConnectRequested, "connecting by itself waits for a button")
+	studio.setBridgeSetting("autoConnect", true)
+	assert(#sockets == before + 1 and studio.bridgeConnectSession == 1, "set once more it connects anew")
+	studio.disconnectAll()
+	settings.autoConnect = false
+end
+
+-- Several lines to one Renium: the others open once the first did, and wait for
+-- it again when it is gone.
+do
+	local loadPorts = context.settingsModule.loadPorts
+	context.settingsModule.loadPorts = function() return { 8781, 8782, 8783 } end
+	local studio = { bridgeConnectSession = 0, bridgeConnectRequested = false }
+	context.config = studio
+	Connection.create(context)
+	local channels, before = studio.bridgeChannels, #sockets
+	studio.connectAll()
+	assert(#sockets == before + 1 and channels[1].client and not channels[2].client, "the first line comes before the others")
+	sockets[#sockets].Opened:Fire()
+	assert(#sockets == before + 3 and channels[2].client and channels[3].client, "the others follow it")
+	channels[3].client.Closed:Fire()
+	assert(channels[3].client == nil)
+	table.clear(timers)
+	channels[2].client.Opened:Fire()
+	assert(#sockets == before + 3 and channels[3].client == nil, "only the first line brings the others")
+	channels[1].client.Closed:Fire()
+	table.clear(timers)
+	channels[2].client.Closed:Fire()
+	for _, timer in timers do assert(timer.seconds >= 30, "the second line tries again without the first") end
+
+	-- What went wrong is told as long as somebody wants the connection.
+	settings.autoReconnect = false
+	local told = {}
+	context.updateStatusText = function() table.insert(told, studio.bridgeConnectionStatus) end
+	studio.connectAll()
+	sockets[#sockets].Error:Fire(0, "nothing listens")
+	assert(table.find(told, "Connection failed on channel 1: nothing listens"), table.concat(told, ", "))
+	settings.autoReconnect = true
+	studio.connectAll()
+	studio.bridgeConnectRequested, studio.bridgeConnectionStatus = false, "Disconnected"
+	sockets[#sockets].Error:Fire(0, "nothing listens")
+	assert(studio.bridgeConnectionStatus == "Disconnected", "nobody asked for a connection")
+	context.updateStatusText = noop
+
+	context.plugin.Unloading:Fire()
+	local opened, session = #sockets, studio.bridgeConnectSession
+	studio.connectAll()
+	assert(#sockets == opened and studio.bridgeConnectSession == session and not studio.bridgeConnectRequested, "a plugin that is gone connects")
+	context.settingsModule.loadPorts = loadPorts
+end

@@ -5352,13 +5352,14 @@ fn copy_symbolic_link(source: &Path, destination: &Path) -> Result<()> {
 
 #[cfg(windows)]
 fn copy_symbolic_link(source: &Path, destination: &Path) -> Result<()> {
+    use std::os::windows::fs::{FileTypeExt, symlink_dir, symlink_file};
     let target = fs::read_link(source)?;
-    if fs::metadata(source)?.is_dir() {
-        std::os::windows::fs::symlink_dir(target, destination)
-    } else {
-        std::os::windows::fs::symlink_file(target, destination)
-    }
-    .with_context(|| format!("Failed to stage symbolic link {}", source.display()))
+    // Windows notes what a link leads to, which itself may be gone.
+    let made = match fs::symlink_metadata(source)?.file_type().is_symlink_dir() {
+        true => symlink_dir(target, destination),
+        false => symlink_file(target, destination),
+    };
+    made.with_context(|| format!("Failed to stage symbolic link {}", source.display()))
 }
 
 fn export_snapshots_prelude(args: &PullArgs) -> Result<ExportPrelude> {
@@ -6771,22 +6772,34 @@ mod publication_tests {
     }
 
     /// The copy of a folder that a pull works in.
-    #[cfg(unix)]
     #[test]
     fn a_link_is_copied_as_a_link() {
+        #[cfg(unix)]
+        use std::os::unix::fs::{symlink as link_folder, symlink as link_file};
+        #[cfg(windows)]
+        use std::os::windows::fs::{symlink_dir as link_folder, symlink_file as link_file};
         let root = crate::tests::support::temp_dir("copied-links");
         fs::create_dir_all(root.join("from/in")).unwrap();
         fs::write(root.join("from/in/A.luau"), "a").unwrap();
-        std::os::unix::fs::symlink("in/A.luau", root.join("from/B.luau")).unwrap();
-        std::os::unix::fs::symlink("gone", root.join("from/C")).unwrap();
+        let inner = Path::new("in").join("A.luau");
+        let linked = link_file(&inner, root.join("from/B.luau"));
+        // Windows lets only some accounts make links.
+        if cfg!(windows) && linked.is_err() {
+            return;
+        }
+        linked.unwrap();
+        link_folder("gone", root.join("from/C")).unwrap();
+        link_folder("in", root.join("from/D")).unwrap();
         for (from, to) in [("from", "to"), ("from/B.luau", "alone/B.luau")] {
             copy_isolated_path(&root.join(from), &root.join(to)).unwrap();
         }
         let leads = |path: &str| fs::read_link(root.join(path)).unwrap();
         for copy in ["to/B.luau", "alone/B.luau"] {
-            assert_eq!(leads(copy), Path::new("in/A.luau"));
+            assert_eq!(leads(copy), inner);
         }
         assert_eq!(leads("to/C"), Path::new("gone"));
+        assert_eq!(leads("to/D"), Path::new("in"));
+        assert_eq!(fs::read_to_string(root.join("to/D/A.luau")).unwrap(), "a");
         assert_eq!(fs::read_to_string(root.join("to/in/A.luau")).unwrap(), "a");
     }
 

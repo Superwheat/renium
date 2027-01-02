@@ -2,6 +2,7 @@
 //! GetFastFlag can confirm that the flag is the right one. The work runs in the
 //! background; transient failures retry, and the watcher stays available.
 use super::*;
+use crate::system::files::atomic_write_file;
 
 const NAME: &str = "RemovePackageModificationPopupDialog";
 

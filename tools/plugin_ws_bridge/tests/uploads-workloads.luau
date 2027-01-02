@@ -94,6 +94,21 @@ do
 	open("5")
 	pass(200)
 	assert(next(config.editorReviewUploads) == nil and #delayed == 0, "and ends as well")
+	-- One watch for each upload, however many pieces it has, and its own: that
+	-- of an upload which ended does not end a later one of its name.
+	open("6")
+	for index = 1, 2 do append({ uploadId = "6", index = index, rows = if index == 1 then { 1, 2 } else { 3 } }) end
+	assert(#delayed == 1, "one watch for an upload")
+	finish({ uploadId = "6" })
+	pass(1)
+	open("6")
+	local first, second = delayed[1], delayed[2]
+	now += 200
+	first.callback()
+	assert(config.editorReviewUploads["6"], "the watch of an earlier upload ended this one")
+	second.callback()
+	assert(config.editorReviewUploads["6"] == nil, "nobody went on with it")
+	table.clear(delayed)
 end
 
 do

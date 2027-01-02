@@ -714,6 +714,28 @@ mod platform {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_process_works_in_the_background_while_another_is_measured() {
+        let mut other = crate::tests::support::sleeper();
+        let pid = other.id();
+        // `getpriority` tells of no other process whether it stands back.
+        let priority = || {
+            let told = std::process::Command::new("ps")
+                .args(["-o", "pri=", "-p", &pid.to_string()])
+                .output();
+            let told = String::from_utf8(told.unwrap().stdout).unwrap();
+            told.trim().parse::<i32>().unwrap()
+        };
+        let usual = priority();
+        platform::give_way(pid, &[], Some(&[]));
+        assert!(priority() < usual);
+        platform::give_way(pid, &[], None);
+        assert_eq!(priority(), usual);
+        other.kill().unwrap();
+        other.wait().unwrap();
+    }
+
     fn group(bytes: u64, from: usize, count: usize) -> Group {
         Group {
             bytes,

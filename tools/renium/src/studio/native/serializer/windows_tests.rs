@@ -19,6 +19,10 @@ fn a_helper_that_several_need_at_once_is_written_once() {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_SHARE_READ: u32 = 1;
     let path = crate::tests::support::temp_dir("helper-at-once").join("helper.dll");
+    let cut_off = path.with_file_name("cut-off.dll");
+    fs::write(&cut_off, [7; 96]).unwrap();
+    install_helper(&cut_off, &[7; 4096]).unwrap();
+    assert_eq!(fs::read(&cut_off).unwrap(), [7; 4096]);
     let start = std::sync::Barrier::new(8);
     let install = || {
         start.wait();

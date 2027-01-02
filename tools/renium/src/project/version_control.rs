@@ -139,9 +139,13 @@ pub(super) fn append_missing_lines<'a>(
 
 pub(crate) fn ensure_renium_local_state_ignored(project_root: &Path) -> Result<()> {
     const LIMIT: Duration = Duration::from_millis(200);
+    // On a busy computer the first can already take that long.
+    const TRIES: u32 = 20;
     let renium_dir = project_root.join(".renium");
     let started = Instant::now();
+    let mut tries = 0;
     loop {
+        tries += 1;
         let written = fs::create_dir_all(&renium_dir)
             .with_context(|| format!("Failed to create {}", renium_dir.display()))
             .and_then(|()| {
@@ -149,7 +153,7 @@ pub(crate) fn ensure_renium_local_state_ignored(project_root: &Path) -> Result<(
                 append_missing_lines(&renium_dir.join(".gitignore"), None, lines)
             });
         // Who discards the last staged copy removes the folder while it is empty.
-        if written.is_ok() || started.elapsed() > LIMIT {
+        if written.is_ok() || tries >= TRIES && started.elapsed() > LIMIT {
             return written.map(drop);
         }
         std::thread::sleep(Duration::from_millis(1));

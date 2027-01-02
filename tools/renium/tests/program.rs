@@ -1456,6 +1456,31 @@ fn the_editor_opens_searches_and_follows_the_tree() {
     assert!(left.program.wait().unwrap().success());
 }
 
+/// The Explorer of the editor follows the pointer with it during a drag.
+#[cfg(windows)]
+#[test]
+fn the_pointer_is_told_over_and_over() {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    // A desktop that nobody sees has none.
+    if unsafe { GetCursorPos(&mut POINT { x: 0, y: 0 }) } == 0 {
+        return;
+    }
+    let scratch = Scratch::new("pointer");
+    scratch.checked_for_updates();
+    let mut told = scratch.command(&["cursor-poll", "--interval-ms", "5"]);
+    let mut told = told.stdout(Stdio::piped()).spawn().unwrap();
+    let lines = std::io::BufReader::new(told.stdout.take().unwrap()).lines();
+    let numbers = |line: std::io::Result<String>| {
+        let numbers = line.unwrap();
+        let numbers = numbers.split(',').map(|number| number.parse::<i32>());
+        numbers.map(Result::unwrap).count()
+    };
+    assert_eq!(lines.take(3).map(numbers).collect::<Vec<_>>(), [7, 7, 7]);
+    told.kill().unwrap();
+    told.wait().unwrap();
+}
+
 /// `rbx ck -- COMMAND`: the script runs, what reads files reads them, and
 /// everything else of Renium in it is only checked.
 #[test]
@@ -1468,7 +1493,12 @@ fn a_rehearsed_script_changes_nothing_and_names_what_is_wrong() {
         "rbx l \"return 5 + 5\" -o seen.txt",
     ];
     fs::write(game.join("go.bat"), lines.join("\n")).unwrap();
-    let wrong = "rbx l \"return (\"\nrbx l \"return Nobody\"\nrbx ba --nmae A";
+    let mut wrong = "rbx l \"return (\"\nrbx l \"return Nobody\"\nrbx ba --nmae A".to_owned();
+    let mut reasons = vec!["syntax error", "Nobody is nil", "did you mean --name?"];
+    if cfg!(windows) {
+        wrong += "\nrbx l \"return \"a b\" .. x\"";
+        reasons.push("removed the double quotes");
+    }
     fs::write(game.join("bad.bat"), wrong).unwrap();
     let rehearse = |script: &str| {
         let shell: &[&str] = if cfg!(windows) {
@@ -1496,12 +1526,9 @@ fn a_rehearsed_script_changes_nothing_and_names_what_is_wrong() {
     let answer = last(&told);
     assert_eq!(
         (&answer["ok"], &answer["commands"]),
-        (&false.into(), &3.into())
+        (&false.into(), &reasons.len().into())
     );
-    for (place, why) in ["syntax error", "Nobody is nil", "did you mean --name?"]
-        .iter()
-        .enumerate()
-    {
+    for (place, why) in reasons.iter().enumerate() {
         let told = answer["wrong"][place].as_str().unwrap();
         assert!(told.contains(why), "{told}");
     }

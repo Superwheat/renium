@@ -3079,10 +3079,6 @@ local function syncDesiredEntry(
 		instance = created
 		stats.instanceCreated += 1
 	else
-		local parent = resolveEntryParent(entry, resolvedEntries, ctx)
-		if parent == nil then
-			error("Cannot place instance; parent path was not found: " .. tostring(entry.key))
-		end
 		syncEntryPlacement(entry, instance, stats, resolvedEntries, ctx)
 		if instance.ClassName ~= entry.className then
 			local oldInstance = instance
