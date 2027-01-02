@@ -278,7 +278,7 @@ def mapped_folder_lost_in_studio(ctx: Context, project: Project):
 
 
 def clamped_value_stays_in_the_file(ctx: Context, project: Project):
-    """SYNC-506: a value Studio clamps stays as the files have it, through a second push, a pull and Live Sync, and each push that sends it names it, also for an instance that is new."""
+    """SYNC-506: a value Studio clamps stays as the files have it, through a second push, a pull and Live Sync, and each push that sends it names it, also for an instance that is new. What has one goes where the files remove or rename it."""
     sized = lambda size: lambda tree: tree["Workspace"]["RojoPad"]["$properties"].update(Size=[size, 1, 6])
 
     def pushed(what: str, name: str):
@@ -290,8 +290,9 @@ def clamped_value_stays_in_the_file(ctx: Context, project: Project):
     pushed("the push of the new part", "RojoPad")
     pushed("a second push", "RojoPad")
     project.in_studio("the clamped size", f"{PAD}.Size.X", 2048)
-    wide = '{"ClassName": "Folder", "Children": [%s]}\n' % ", ".join(
-        f'{{"Name": "P{n}", "ClassName": "Part", "Properties": {{"Size": [{size}, 1, 1]}}}}' for n, size in enumerate([4, 5, 7000, 6]))
+    parts = lambda sizes: '{"ClassName": "Folder", "Children": [%s]}\n' % ", ".join(
+        f'{{"Name": "{name}", "ClassName": "Part", "Properties": {{"Size": [{size}, 1, 1]}}}}' for name, size in sizes.items())
+    wide = parts({"P0": 4, "P1": 5, "P2": 7000, "P3": 6})
     project.write("src/kit/Wide.model.json", wide)
     pushed("the push of a model file with one such part", "Wide.P2")
     project.tree(sized(5001))
@@ -303,6 +304,14 @@ def clamped_value_stays_in_the_file(ctx: Context, project: Project):
     project.in_studio("an edit under Live Sync", f"{KIT}.Tool.Source", "return 'beside it'\n")
     project.settled()
     ctx.expect(project.read("default.project.json") == wrote and project.read("src/kit/Wide.model.json") == wide, "the files keep their values")
+    names = f"(function() local names = {{}} for _, part in {KIT}.Wide:GetChildren() do table.insert(names, part.Name) end table.sort(names) return table.concat(names, ' ') end)()"
+    project.write("src/kit/Wide.model.json", parts({"P0": 4, "P1": 5, "Q2": 7000, "P3": 6}))
+    project.in_studio("the renamed part under Live Sync", names, "P0 P1 P3 Q2")
+    project.settled()
+    project.rbx("lof", timeout=120)
+    project.write("src/kit/Wide.model.json", parts({"P0": 4, "P1": 5, "P3": 6}))
+    project.rbx("ps", "--yes", timeout=120)
+    project.in_studio("the parts without the removed one", names, "P0 P1 P3")
 
 
 def _keep_steps(ctx: Context):

@@ -559,7 +559,9 @@ function Select-ReniumEditor {
     Write-Host "0. Exit"
     while ($true) {
         $choice = Read-Host "Choose an option"
-        if ($choice -eq "0") {
+        # Nobody answers any more where what was piped into it has ended.
+        $isOver = [Console]::IsInputRedirected -and [string]::IsNullOrEmpty($choice)
+        if ($choice -eq "0" -or $isOver) {
             Write-Host "Installation cancelled."
             exit 3
         }
