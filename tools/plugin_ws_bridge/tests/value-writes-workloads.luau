@@ -91,6 +91,7 @@ local function studio()
 		BridgeMaterialService = { writeOverride = function() return false, nil end },
 		RbxDomModule = { writeProperty = function() return false end },
 		BridgeFollowers = followers,
+		BridgeEditorSync = { _quietValues = { isPacked = function() return false end } },
 		readProperty = read,
 		valuesEqual = function(a, b) return a == b end,
 		exactValuesEqual = function(a, b) return a == b end,
