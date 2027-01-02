@@ -501,7 +501,6 @@ fn digested_state(native: bool) -> ServiceState {
     for (index, row) in state.instances.iter_mut().enumerate() {
         row.path = format!("Workspace/{index}");
         row.path_segments = vec!["Workspace".into(), index.to_string()];
-        row.source_key = Some(format!("source{index}"));
         row.parent_path = Some("Workspace".into());
         row.debug_id = Some(format!("0_{}", index + 1));
         row.parent_debug_id = Some("0_1".into());
@@ -531,8 +530,6 @@ fn a_captured_digest_follows_every_field_of_the_state() {
                 .properties
                 .insert("Reflectance".into(), json!(0.25));
         },
-        |state| state.instances[3].source_key = None,
-        |state| state.instances[3].source_key = Some("other".into()),
         |state| state.instances[3].parent_path = None,
         |state| {
             state.instances[3]

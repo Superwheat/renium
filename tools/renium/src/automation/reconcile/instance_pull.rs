@@ -1269,7 +1269,7 @@ impl StudioMoved {
         if let Some(loaded) = config::try_load_project(None, Some(root))? {
             let own = config::OwnFiles::of(&loaded)?;
             let touched = self.touched.iter_mut();
-            let mapped = touched.filter(|(service, _)| !own.hold(service));
+            let mapped = touched.filter(|(service, _)| !own.take(service));
             for (service, touched) in mapped {
                 if touched.is_some()
                     && let Some(places) = own.places_in(&loaded, service)?

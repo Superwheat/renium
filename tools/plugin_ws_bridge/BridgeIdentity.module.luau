@@ -338,13 +338,6 @@ function BridgeIdentity.serializeRefValue(state, instance)
 		end
 		if type(cachedDebugId) == "string" and #cachedDebugId > 0 then
 			out.debugId = cachedDebugId
-			local exported = state.exportedInstances and state.exportedInstances[instance]
-			if not exported and state.isExportedInstance then
-				exported = state.isExportedInstance(instance, pathSegments[1])
-			end
-			if #pathSegments > 1 and exported then
-				out.settingsId = "debug:" .. cachedDebugId
-			end
 		end
 		return out
 	end
@@ -366,20 +359,6 @@ function BridgeIdentity.serializeRefValue(state, instance)
 	return out
 end
 
-function BridgeIdentity.getCachedInstancePath(state, instance)
-	local cached = state.pathByInstance[instance]
-	if cached then
-		return cached
-	end
-	local parent = instance.Parent
-	local path = if parent == nil
-		then instance.Name
-		elseif parent == game then BridgeIdentity.rootSegment(instance)
-		else BridgeIdentity.getCachedInstancePath(state, parent) .. "." .. instance.Name
-	state.pathByInstance[instance] = path
-	return path
-end
-
 function BridgeIdentity.getCachedDebugId(state, instance)
 	local cached = state.debugIdByInstance[instance]
 	if cached ~= nil then
@@ -389,10 +368,7 @@ function BridgeIdentity.getCachedDebugId(state, instance)
 		return cached
 	end
 
-	local index = state.instanceIdByInstance[instance]
-	local debugId = if type(index) == "number" and state.nativeDebugIds
-		then state.nativeDebugIds[index]
-		else BridgeIdentity.getDebugId(instance)
+	local debugId = BridgeIdentity.getDebugId(instance)
 	if debugId then
 		state.debugIdByInstance[instance] = debugId
 		return debugId
@@ -421,13 +397,6 @@ function BridgeIdentity.getCachedInstanceId(state, instance)
 end
 
 function BridgeIdentity.getCachedInstanceIndex(state, instance)
-	local indexByInstance = state.instanceIndexByInstance
-	if indexByInstance ~= nil then
-		local cached = indexByInstance[instance]
-		if cached ~= nil then
-			return cached
-		end
-	end
 	local cachedId = state.instanceIdByInstance[instance]
 	if type(cachedId) == "number" then
 		return cachedId
@@ -446,29 +415,6 @@ function BridgeIdentity.parseInstanceIndexId(value)
 		return tonumber(value, 16)
 	end
 	return nil
-end
-
-function BridgeIdentity.compactClassValue(state, className)
-	local classId = state.classIdByName[className]
-	if classId ~= nil then
-		return classId
-	end
-	return className
-end
-
-function BridgeIdentity.getCachedScriptSourceKey(state, instance)
-	local cached = state.scriptKeyByInstance[instance]
-	if cached ~= nil then
-		return cached
-	end
-
-	local instanceId = BridgeIdentity.getCachedInstanceId(state, instance)
-	local key = if instanceId ~= nil and #instanceId > 0
-		then "id:" .. instanceId
-		else "path:" .. BridgeIdentity.getCachedInstancePath(state, instance)
-
-	state.scriptKeyByInstance[instance] = key
-	return key
 end
 
 return BridgeIdentity

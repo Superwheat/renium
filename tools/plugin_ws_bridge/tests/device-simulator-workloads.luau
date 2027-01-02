@@ -339,7 +339,9 @@ local function dataModel(role)
 				GetService = function(_, name)
 					return assert(services[name], name)
 				end,
-				FindService = function() end,
+				FindService = function(_, name)
+					return if name == "PlayerEmulatorService" then { PlayerEmulationEnabled = true, EmulatedCountryCode = "DE" } else nil
+				end,
 			},
 			workspace = {
 				CurrentCamera = setmetatable({}, {
@@ -977,7 +979,8 @@ same(table.concat(grouped.devices.Console, ","), "Xbox One,Generic Handheld 720"
 same(device(edit, { action = "list", details = true }).devices[3].nativeWidth, 667, "details")
 
 local emulator = device(edit, { action = "status" }).playerEmulator
-assert(emulator.prerollWritable == false and emulator.next)
+assert(emulator.prerollWritable == false and emulator.prerollReadable == false and emulator.next)
+assert(emulator.settings.PlayerEmulationEnabled and emulator.settings.EmulatedCountryCode == "DE", "what Studio's Player Emulator is set to")
 
 edit.fault.freeze = "SetDeviceAsync"
 device(edit, { action = "set", device = "iPhone 16 Pro" })

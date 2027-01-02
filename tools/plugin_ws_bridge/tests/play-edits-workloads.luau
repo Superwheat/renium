@@ -32,7 +32,17 @@ function Element:FindFirstChild(name)
 	return nil
 end
 function Element:IsA(class)
-	return class == "GuiObject" and self.Visible ~= nil
+	return class == "GuiObject" and self.Visible ~= nil or class == "LuaSourceContainer" and self.Source ~= nil
+end
+function Element:FindFirstChildWhichIsA(class)
+	for _, below in self:GetDescendants() do
+		if below:IsA(class) then return below end
+	end
+	return nil
+end
+function Element:IsDescendantOf() return true end
+function Element:GetAttribute(name)
+	return self.attributes[name]
 end
 function Element:add(child)
 	child.Parent = self
@@ -91,7 +101,14 @@ local PlayEdits = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgePlayEdits.
 	debugName = "BridgePlayEdits",
 	environment = { game = { GetService = function(_, name) return services[name] end, FindService = function(_, name) return services[name] end }, typeof = typeof },
 })()
+local stored = {}
 local api = PlayEdits.create({
+	storedInstance = function(service, id)
+		assert(service == "StarterGui")
+		return stored[id]
+	end,
+	serializeValue = function(value) return { sent = value } end,
+	pack = function(instance) return `{instance.Name} packed` end,
 	pathOf = Identity.getRefPathParts,
 	childOf = Identity.resolveOrdinalChild,
 	decodeValue = function(raw) return true, raw end,
@@ -151,4 +168,24 @@ local function others(...)
 end
 assert(others("Main", "Twice", "Gone", "Shop.Gone") == "", "a script that is right or gone is no other one")
 assert(others("Main", "Shop.Prices") == "ServerScriptService.Shop.Prices")
+-- What the edit itself says of them: what only a start shows is named.
+do
+	local made = trade()
+	build("StarterGui", "StarterGui", {}, made)
+	stored = { window = made:FindFirstChild("Window"), made = made, label = made:FindFirstChild("Window"):FindFirstChild("Title") }
+	stored.window.attributes = { Shade = "dark" }
+	local edited = api.editedInterface({
+		edited = { { ids = { "window", "gone" }, names = { "Size", "@Shade", "Parent", "NoSuchName" } }, { ids = { "label" }, names = { "TextSize", "Name" } } },
+		added = {},
+	})
+	assert(#edited.edits == 2 and table.concat(edited.edits[1].segments, ".") == "StarterGui.Trade.Window", table.concat(edited.edits[1].segments, "."))
+	assert(edited.edits[1].values.Size.sent == NARROW and edited.edits[1].values["@Shade"].sent == "dark" and edited.edits[2].values.TextSize.sent == 18)
+	assert(table.concat(edited.later, " ") == "Trade.Window.Parent Trade.Window.NoSuchName Trade.Window.Title.Name", table.concat(edited.later, " "))
+	stored.coded = build("Frame", "Coded", {}, luaScript("Code", "return 1"))
+	made:add(stored.coded)
+	edited = api.editedInterface({ edited = {}, added = { "window", "label", "coded", "gone", "gone too" } })
+	assert(#edited.added == 1 and edited.added[1].model == "Window packed", "what stands in another new one comes with it")
+	table.sort(edited.later)
+	assert(table.concat(edited.later, " | ") == "Trade.Coded | what the edit removed gone", table.concat(edited.later, " | "))
+end
 print("Edits of the interface reach a running Play: the element, the clones of a template, nothing a script holds")

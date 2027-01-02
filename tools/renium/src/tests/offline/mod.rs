@@ -15,9 +15,11 @@ use crate::settings::EXTERNAL_SOURCE_MARKER;
 use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
 use crate::tests::support::{settings_document, settings_instance, temp_dir};
 
+mod announced;
 mod answers;
 mod edits;
 mod files;
+mod links;
 mod options;
 mod project;
 mod project_options;

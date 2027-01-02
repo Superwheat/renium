@@ -277,7 +277,7 @@ return {
 		},
 	},
 	StyleRule = {
-		PropertiesSerialize = {
+		Properties = {
 			read = function(instance: StyleRule)
 				return true, instance:GetProperties()
 			end,

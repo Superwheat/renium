@@ -17,17 +17,14 @@ local Identity = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeIdentity.mo
 })()
 local environment = {
 	game = game, IdentityModule = Identity, ALLOWED_SERVICES = { ServerStorage = true },
-	ParallelModule = { newWorkBudget = function() return function() end end },
+	ParallelModule = { newWorkBudget = function() return function() end end, newRequestBudget = function() return function() end end },
 	Config = {
 		LUA_SOURCE_CLASS = {},
 		studioChanges = { serviceGeneration = function() return 0 end, hasNonArchivable = function() return false end },
-		writeNativeOverlayDebugId = function(instance, data, index) data[index] = instance:GetDebugId() end,
 	},
 	excludedExportRoots = function() return {} end,
 	isNeverSerialized = function() return false end,
 	refreshMatchedSettingsIds = function() end,
-	getServicePropertySchema = function() return {} end,
-	getServiceEnumValueNamesByType = function() return {} end,
 	stateByService = {},
 }
 local function extract(first, last, result)
@@ -38,22 +35,14 @@ local function extract(first, last, result)
 	})()
 end
 -- Run the shipped functions; only unrelated export dependencies are stubbed.
-local prepare = extract("prepareService = function(", "\n\tfunction Config.getBridgeInfo", "prepareService")
-local encodeRef = extract("function encodeComparableRefValue(", "\n\tencodeSchemaComparableValue =", "encodeComparableRefValue")
-local buildRow = extract("function buildCompactV5Row(", "\n\tfunction Config.buildCompactV5Exporter", "buildCompactV5Row")
+local prepare = extract("prepareService = function(", "\n\tfunction Config.placeFacts", "prepareService")
+local encodeRef = extract("function encodeComparableRefValue(", "\n\tConfig.encodeValueV5ByTypeId =", "encodeComparableRefValue")
 for _, native in { false, true } do
-	local _, state = prepare("ServerStorage", native)
+	local state = prepare("ServerStorage", native)
 	assert(state.instances[1] == service and state.instances[2] == child)
-	assert(Identity.getCachedInstancePath(state, child) == "ServerStorage.Pushed", "Export path seed must use the service class")
 	local segments, ordinals = Identity.getCachedRefPathParts(state, child)
 	assert(#segments == 2 and segments[1] == "ServerStorage" and segments[2] == "Pushed", "Export reference seed must use the service class")
 	assert(#ordinals == 2 and ordinals[1] == 1 and ordinals[2] == 1)
-	local strings = {}
-	local row = buildRow(state, service, 1, 0, nil, nil, nil, nil, false, strings, {}, function(list, _, text)
-		table.insert(list, text)
-		return #list
-	end)
-	assert(strings[row[1]] == "ServerStorage", "The full export row must name its root by service class")
 	if native then
 		local ref = Identity.serializeRefValue(state, child)
 		assert(ref.pathSegments[1] == "ServerStorage" and ref.pathSegments[2] == "Pushed")
@@ -64,4 +53,4 @@ for _, native in { false, true } do
 	end
 	assert(service.Name == "Vault", "Exporting must not rename the live service")
 end
-print("Renamed service export: ordinary and native state keep canonical root paths and names")
+print("Renamed service export: ordinary and native state keep canonical root paths")

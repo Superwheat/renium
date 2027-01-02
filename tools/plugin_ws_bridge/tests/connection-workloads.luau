@@ -76,7 +76,7 @@ local config = { bridgeConnectSession = 0, bridgeConnectRequested = false }
 local sockets = {}
 local failSend = false
 local failMethod = false
-local lastResponse
+local lastResponse, lastRefusal
 local settings = { autoConnect = false, autoReconnect = true, logLevel = "off" }
 local pluginSettings = {}
 local liveSyncReleases = 0
@@ -112,7 +112,10 @@ local context = {
 		end,
 	},
 	transportModule = {
-		sendEnvelope = function() return not failSend, "test send failure" end,
+		sendEnvelope = function(_, envelope)
+			lastRefusal = envelope
+			return not failSend, "test send failure"
+		end,
 		sendSuccessResponse = function(_, _, _, method, result)
 			lastResponse = { method = method, result = result }
 			return not failSend, "test send failure"
@@ -410,6 +413,14 @@ sessionOwned = false
 request(304, "performance", "lost-owner")
 assert(captures == 1, "profiling must keep its Studio session ownership check")
 sessionOwned = true
+-- One that waits behind another is answered when its lease ends, and never runs.
+request(305, "commitEditorTransaction", "withdrawn")
+local withdrawn = config.cancelBridgeRequestLease("withdrawn")
+assert(withdrawn.queued == 1 and not withdrawn.active)
+assert(lastRefusal.id == 305 and lastRefusal.ok == false and lastRefusal.error == "Renium request lease was cancelled")
+lastRefusal = nil
+request(305, "commitEditorTransaction", "withdrawn")
+assert(lastRefusal.id == 305 and lastRefusal.ok == false, "asked again it is the same answer")
 scheduler.spawn(suspendedCommit)
 assert(commits == 2, "the next mutation must resume only after the first completes")
 
@@ -450,12 +461,8 @@ local Status = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeStatus.module
 })()
 local state = {
 	channels = { { open = true, ready = false } },
-	editorSyncStats = setmetatable({ lastAtUnix = 100, lastOk = true }, {
-		__index = function(_, key) return if key == "liveSync" then nil else 0 end,
-	}),
+	editorSyncStats = { lastAtUnix = 100, lastOk = true },
 	connectionStatus = "Registering Studio...", connectRequested = true, pendingEditCount = 42,
-	pendingReviewCount = 0, host = "127.0.0.1", ports = { 8781 },
-	bridgeVersion = "test", bridgeBuildUnix = 0, target = "Edit", runtimeId = "test", codecVersion = 1,
 }
 assert(Status.view(state).mode == "connecting")
 state.channels[1].ready = true

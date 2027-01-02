@@ -374,8 +374,6 @@ do
 	now += 1.5
 	beatCb()
 	assert(#emitted == count, "a stall with nothing of Renium open stays out of the log")
-	local report = wd.getReport()
-	assert(report.incidentCount == #emitted and #report.activeSpans == 0)
 	stopBeat()
 	assert(disconnected)
 end

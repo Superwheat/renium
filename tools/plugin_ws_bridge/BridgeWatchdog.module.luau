@@ -6,7 +6,6 @@ local DEFAULT_SLOW_SLICE_WARN_SECONDS = 0.50
 local DEFAULT_HEARTBEAT_STALL_SECONDS = 1.0
 local DEFAULT_CIRCUIT_ERROR_LIMIT = 5
 local DEFAULT_CIRCUIT_COOLDOWN_SECONDS = 15.0
-local MAX_INCIDENTS = 64
 local MAX_AUTO_YIELD_LOCATIONS = 5
 local CHECK_SECONDS = 0.001
 local MAX_STRIDE = 64
@@ -526,7 +525,6 @@ function BridgeWatchdog.new(options: {
 	local onIncident = opts.onIncident
 
 	local incidentSeq = 0
-	local incidents: { any } = {}
 	local activeSpans: { any } = {}
 	local spanSeq = 0
 	local lastFrameSpan: any = nil
@@ -550,47 +548,30 @@ function BridgeWatchdog.new(options: {
 				snapshot[i] = {
 					kind = span.kind,
 					name = span.name,
-					phase = span.phase,
 					waits = span.waits,
 					elapsedMs = math.floor((clock() - span.startedAt) * 1000 + 0.5),
 				}
 			end
 			entry.activeSpans = snapshot
 		end
-		incidents[#incidents + 1] = entry
-		if #incidents > MAX_INCIDENTS then
-			table.remove(incidents, 1)
-		end
-
 		if type(onIncident) == "function" then
 			pcall(onIncident, entry)
 		end
 		return entry
 	end
 
-	function watchdog.pushSpan(kind: string, name: string, detail: any?): number
+	function watchdog.pushSpan(kind: string, name: string): number
 		spanSeq += 1
 		local span = {
 			token = spanSeq,
 			kind = kind,
 			name = name,
-			phase = if type(detail) == "string" then detail else nil,
-			detail = detail,
 			startedAt = clock(),
 			thread = coroutine.running(),
 		}
 		activeSpans[#activeSpans + 1] = span
 		lastFrameSpan = span
 		return spanSeq
-	end
-
-	function watchdog.setPhase(token: number, phase: string)
-		for i = #activeSpans, 1, -1 do
-			if activeSpans[i].token == token then
-				activeSpans[i].phase = phase
-				return
-			end
-		end
 	end
 
 	function watchdog.popSpan(token: number)
@@ -622,64 +603,12 @@ function BridgeWatchdog.new(options: {
 		return nil
 	end
 
-	function watchdog.observeSlice(source: string, phase: string?, elapsedSeconds: number, details: any?)
-		if elapsedSeconds < slowSliceWarnSeconds then
-			return
-		end
-		watchdog.recordIncident({
-			kind = "slow_slice",
-			source = source,
-			phase = phase,
-			elapsedMs = math.floor(elapsedSeconds * 1000 + 0.5),
-			maxSliceMs = math.floor(elapsedSeconds * 1000 + 0.5),
-			details = details,
-		})
-	end
-
-	function watchdog.runSandboxed(kind: string, name: string, fn: (...any) -> ...any, ...: any): (boolean, ...any)
-		local token = watchdog.pushSpan(kind, name)
-		local started = clock()
-		local results = table.pack(xpcall(fn, function(err)
-			return {
-				message = tostring(err),
-				traceback = debug.traceback(tostring(err), 2),
-			}
-		end, ...))
-		local elapsed = clock() - started
-		watchdog.popSpan(token)
-		if not results[1] then
-			local errInfo = results[2]
-			local message = if type(errInfo) == "table" then errInfo.message else tostring(errInfo)
-			local trace = if type(errInfo) == "table" then errInfo.traceback else debug.traceback(message, 2)
-			watchdog.recordIncident({
-				kind = "callback_error",
-				source = `{kind}:{name}`,
-				elapsedMs = math.floor(elapsed * 1000 + 0.5),
-				error = message,
-				traceback = trace,
-			})
-			return false, message
-		end
-		if elapsed >= slowSliceWarnSeconds then
-			watchdog.recordIncident({
-				kind = "slow_slice",
-				source = `{kind}:{name}`,
-				elapsedMs = math.floor(elapsed * 1000 + 0.5),
-				maxSliceMs = math.floor(elapsed * 1000 + 0.5),
-			})
-		end
-		return true, table.unpack(results, 2, results.n)
-	end
-
 	function watchdog.wrapCallback(
 		name: string,
 		fn: (...any) -> ...any,
-		callbackOptions: { circuitBreaker: boolean?, warnThresholdSeconds: number? }?
+		callbackOptions: { circuitBreaker: boolean? }?
 	): (...any) -> ()
 		local useCircuit = callbackOptions ~= nil and callbackOptions.circuitBreaker == true
-		local warnThreshold = if callbackOptions and callbackOptions.warnThresholdSeconds
-			then callbackOptions.warnThresholdSeconds
-			else slowSliceWarnSeconds
 		return function(...: any)
 			local state = if useCircuit then circuitByName[name] else nil
 			if state ~= nil and state.openUntil > clock() then
@@ -731,7 +660,7 @@ function BridgeWatchdog.new(options: {
 			if state ~= nil then
 				state.errors = 0
 			end
-			if elapsed >= warnThreshold then
+			if elapsed >= slowSliceWarnSeconds then
 				watchdog.recordIncident({
 					kind = "slow_slice",
 					source = name,
@@ -757,7 +686,6 @@ function BridgeWatchdog.new(options: {
 					watchdog.recordIncident({
 						kind = "heartbeat_stall",
 						source = if culprit then `{culprit.kind}:{culprit.name}` else "none",
-						phase = if culprit then culprit.phase else nil,
 						elapsedMs = math.floor(gap * 1000 + 0.5),
 						maxSliceMs = math.floor(gap * 1000 + 0.5),
 					})
@@ -771,34 +699,6 @@ function BridgeWatchdog.new(options: {
 				heartbeatConnection = nil
 			end
 		end
-	end
-
-	function watchdog.getReport()
-		local active = table.create(#activeSpans)
-		local now = clock()
-		for i, span in ipairs(activeSpans) do
-			active[i] = {
-				kind = span.kind,
-				name = span.name,
-				phase = span.phase,
-				elapsedMs = math.floor((now - span.startedAt) * 1000 + 0.5),
-			}
-		end
-		local tripped = {}
-		for name, state in pairs(circuitByName) do
-			if state.openUntil > now or state.trippedCount > 0 then
-				tripped[name] = {
-					open = state.openUntil > now,
-					trippedCount = state.trippedCount,
-				}
-			end
-		end
-		return {
-			incidentCount = incidentSeq,
-			activeSpans = active,
-			recentIncidents = table.clone(incidents),
-			circuits = tripped,
-		}
 	end
 
 	return watchdog
