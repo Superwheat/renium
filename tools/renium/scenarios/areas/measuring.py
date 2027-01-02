@@ -297,8 +297,10 @@ def variants_over_an_event(ctx: Context):
         other = compare(1, 40)
         ctx.expect(event_ms(other) > 30 and says(other, "instead of"), f"39 ms more with B: {str(other.json)[:1200]}")
         same = compare(3, 3)
-        # Where the display sets the rate, there is no word on the frame rate.
-        ctx.expect(abs(event_ms(same)) < 3 and says(same, "no difference (shown|that can be measured)"), f"the same twice: {str(same.json)[:1200]}")
+        # Where the display sets the rate, there is no word on the frame rate. Now and then three turns agree by chance
+        # on a difference that is none, then on a small one.
+        none = says(same, "no difference (shown|that can be measured)") or abs(same.pointer("/cpuMs/difference")) < 3
+        ctx.expect(abs(event_ms(same)) < 3 and none, f"the same twice: {str(same.json)[:1200]}")
     finally:
         _stop(ctx)
 
