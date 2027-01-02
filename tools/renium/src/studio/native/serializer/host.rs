@@ -38,7 +38,7 @@ use crate::app::profile;
 use crate::daemon::memory;
 use crate::editor::types::{EditorNativeBatch, EditorNativePlan, EditorNativeReplacement};
 use crate::project::workflows::windows_launch;
-use crate::studio::input::Place;
+use crate::studio::input::{Frame, Place};
 use crate::studio::native::field_batch::{NativeField, NativePropertyPath};
 use crate::studio::native::test_copy::Swap;
 use crate::studio::{audio, film, fps, hang_box, sound};

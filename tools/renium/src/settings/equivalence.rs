@@ -1877,7 +1877,9 @@ fn compact_kept_camera<'a>(
         .iter()
         .find(|(cam_idx, _)| *cam_idx == index)
         .map(|(_, cam)| cam);
+    // Under other ids than before, the same reference is to another instance.
     if let Some(obs_cam) = obs_cam
+        && (obs_camera_id.is_none() || !refers_to_instances(saved))
         && obs_cam.properties == saved.properties
         && obs_cam.attributes == saved.attributes
     {
@@ -3379,6 +3381,12 @@ fn align_settings_documents(
         drop_settings_documents(reference, observed);
         return Ok(SettingsAlignment::Equivalent);
     }
+    let viewport_camera = viewport_camera.map(|camera| camera.naming_by_ids(&reference));
+    let keep_camera = |observed: &mut SettingsBytecode| {
+        viewport_camera
+            .as_ref()
+            .is_some_and(|camera| keep_reference_viewport_camera(camera, observed))
+    };
     let already_aligned =
         topology_matches && identities_already_aligned(&reference, &observed, Placed::default());
     phases.end("identity check");
@@ -3422,8 +3430,10 @@ fn align_settings_documents(
     match align_settings_ids_for_contiguous_structural_change(&mut reference, &mut observed) {
         ContiguousStructuralAlignment::Aligned { ids_kept } => {
             phases.end("structural matching");
-            keep_camera(&mut observed);
-            let aligned = encode_settings_bytecode_over(&observed, true, previous)?;
+            // The camera names what it refers to by id, all others by place.
+            let by_place = !keep_camera(&mut observed)
+                || !(viewport_camera.as_ref()).is_some_and(ReferenceViewportCamera::has_references);
+            let aligned = encode_settings_bytecode_over(&observed, by_place, previous)?;
             if let Some(stored_as_observed) = stored_as_observed {
                 stored_as_observed.store(ids_kept, Ordering::Relaxed);
             }
@@ -8902,7 +8912,7 @@ pub(crate) fn settings_documents_equivalent(
 }
 
 // Push protects the user's viewport; a pull must persist its observed values.
-fn settings_documents_match(
+pub(crate) fn settings_documents_match(
     left: &SettingsBytecode,
     right: &SettingsBytecode,
     preserve_viewport: bool,
@@ -9033,6 +9043,32 @@ pub(crate) struct ReferenceViewportCamera {
     root_names_camera: bool,
     current: Option<String>,
     cameras: Vec<SettingsBytecodeInstance>,
+}
+
+impl ReferenceViewportCamera {
+    /// Names what the cameras of `reference` refer to by its id, which it
+    /// keeps where the alignment gives it another place.
+    pub(crate) fn naming_by_ids(mut self, reference: &SettingsBytecode) -> Self {
+        if self.has_references() {
+            let ids = (reference.instances.iter())
+                .map(|instance| instance.settings_id.clone())
+                .collect::<Vec<_>>();
+            for camera in &mut self.cameras {
+                stabilize_record_references(&mut camera.properties, &ids);
+                stabilize_record_references(&mut camera.attributes, &ids);
+            }
+        }
+        self
+    }
+
+    fn has_references(&self) -> bool {
+        self.cameras.iter().any(refers_to_instances)
+    }
+}
+
+fn refers_to_instances(instance: &SettingsBytecodeInstance) -> bool {
+    let mut values = (instance.properties.values()).chain(instance.attributes.values());
+    values.any(reconciliation_value_contains_reference)
 }
 
 pub(crate) fn reference_viewport_camera(
@@ -11177,6 +11213,52 @@ mod tests {
 
     use super::*;
     use crate::settings::bytecode::SETTINGS_BINARY_VERSION;
+
+    /// Stores written from old exports hold values the way the bridge wraps
+    /// them.
+    #[test]
+    fn a_value_as_the_bridge_wraps_it_is_the_one_a_store_holds() {
+        let color = |r: f64| json!({"_type": "Color3", "r": r, "g": 0.5, "b": 1.0});
+        let colors = |r: f64| {
+            json!({"_type": "ColorSequence", "keypoints": [
+                {"time": 0.0, "value": color(r)}, {"time": 1.0, "value": color(0.25)},
+            ]})
+        };
+        let numbers = json!({"_type": "NumberSequence", "keypoints": [
+            {"time": 0.0, "value": 1.0, "envelope": 0.0},
+        ]});
+        let wrapped_colors = json!({"ColorSequence": {"keypoints": [
+            {"time": 0.0, "color": [0.75, 0.5, 1.0]},
+            {"time": 1.0, "color": {"R": 0.25, "G": 0.5, "B": 1.0}},
+        ]}});
+        for (wrapped, stored, is_same) in [
+            (wrapped_colors.clone(), colors(0.75), true),
+            (wrapped_colors, colors(0.5), false),
+            (
+                json!({"NumberSequence": {"Keypoints": [{"Time": 0.0, "Value": 1.0, "Envelope": 0.0}]}}),
+                numbers.clone(),
+                true,
+            ),
+            (
+                json!({"NumberSequence": {"Keypoints": [{"Time": 0.0, "Value": 1.0, "Envelope": 0.5}]}}),
+                numbers,
+                false,
+            ),
+            (
+                json!({"BrickColor": 21}),
+                json!({"_type": "BrickColor", "number": 21}),
+                true,
+            ),
+        ] {
+            for (left, right) in [(&wrapped, &stored), (&stored, &wrapped)] {
+                assert_eq!(
+                    reconciliation_values_equal(left, right, false),
+                    is_same,
+                    "{left} and {right}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn ids_are_aligned_beside_a_run_one_copy_alone_holds() {

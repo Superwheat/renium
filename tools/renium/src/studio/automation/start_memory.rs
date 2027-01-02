@@ -84,6 +84,7 @@ pub(super) struct LastStart {
     teardown: Option<String>,
     at: Option<String>,
     net: Option<Preset>,
+    pf: Option<f64>,
     device: Option<String>,
     orientation: Option<String>,
     scaling_mode: Option<String>,
@@ -109,6 +110,7 @@ impl LastStart {
             teardown: args.fixture.teardown.clone(),
             at: args.at.clone(),
             net: args.net,
+            pf: args.pf,
             device: args.device.clone(),
             orientation: args.orientation.clone(),
             scaling_mode: args.scaling_mode.clone(),
@@ -202,6 +204,10 @@ impl LastStart {
             args.net = self.net;
             name("net", self.net.map(|net| net.name().to_string()));
         }
+        if args.pf.is_none() {
+            args.pf = self.pf;
+            name("pf", self.pf.map(|times| format!("{times}x")));
+        }
         (!named.is_empty()).then(|| format!("{} (--plain starts without)", named.join(" ")))
     }
 
@@ -239,6 +245,8 @@ mod tests {
             "Workspace.Shop",
             "--net",
             "high",
+            "--pf",
+            "galaxy-a14",
             "--device",
             "iPhone 7",
         ]);
@@ -253,8 +261,9 @@ mod tests {
         assert_eq!(plain.net, Some(Preset::High));
         assert_eq!(
             said,
-            "--until workspace.Ready --setup shared.x = 1 --at Workspace.Shop --net high (--plain starts without)"
+            "--until workspace.Ready --setup shared.x = 1 --at Workspace.Shop --net high --pf 8.3x (--plain starts without)"
         );
+        assert_eq!(plain.pf, Some(8.3));
         let mut parameters = serde_json::json!({});
         LastStart::read(&root).give_device(&mut parameters);
         assert_eq!(parameters["device"], "iPhone 7");

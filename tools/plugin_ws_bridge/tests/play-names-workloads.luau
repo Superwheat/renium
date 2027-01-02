@@ -971,7 +971,6 @@ for _, line in {
 	"Raiders: 1 of 8 stood inside something solid, Raider #1; at ",
 	"(Workspace.Tower)",
 	"Raiders: 1 of 8 stopped for a moment again and again on the way, Raider #4; at ",
-	",90 (Workspace.Ground)",
 	"Raiders: 1 of 8 floated above the floor, Raider #5 by 6 studs; at 150,9,90 (Workspace.Ground)",
 	"stood within 1 stud of another on average, 2 of ",
 	"unchanged: squad size 5",
@@ -980,9 +979,21 @@ for _, line in {
 } do
 	has(log, line, "how the units moved")
 end
+has(string.match(log, "again and again on the way[^\n]*"), "(Workspace.Ground)", "what the units stood on")
 for _, part in { "children", "changed place" } do
 	assert(not string.find(log, part, 1, true), `a unit that comes back from a pool or falls did not jump: {log}`)
 end
+raiders = new("Folder", world.Workspace, { Name = "Shakers" })
+during(function()
+	rec(raiders)
+	local shakes = raider(Vector3.new(0, 3, 40))
+	onFrame = function()
+		shakes.Position += Vector3.new(if clock % 0.2 < 0.1 then 16 * FRAME else -16 * FRAME, 0, 0)
+	end
+	task.wait(4)
+	onFrame = nil
+end)
+has(table.concat(rec(), "\n"), "Shakers: turned back and forth; at 0.5,3,40 (Workspace.Ground)", "a unit that shakes")
 studio("client")
 player = join("Ann", 7)
 world.Players.LocalPlayer = player

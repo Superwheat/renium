@@ -249,5 +249,46 @@ int main() {
         CHECK(g_fake_vtable[1] == reinterpret_cast<void*>(&FakeShouldSkipRender));
     }
 
+    // 6. A cap has each view begin so many frames a second, whatever it takes to
+    // draw one, until the unlock that holds it ends.
+    {
+        using Clock = renium_fps::Pace::Clock;
+        using std::chrono::milliseconds;
+        renium_fps::Pace pace;
+        const Clock::time_point start{milliseconds(1000)};
+        int one = 0, two = 0;
+        const auto waits = [&](const int& view, int at) {
+            return std::chrono::duration_cast<milliseconds>(pace.Waits(&view, start + milliseconds(at), 50)).count();
+        };
+        CHECK(waits(one, 0) == 0);
+        CHECK(waits(one, 5) == 15);
+        CHECK(waits(two, 20) == 0);
+        CHECK(waits(one, 45) == 0);
+        CHECK(waits(one, 50) == 10);
+        CHECK(waits(one, 300) == 0);
+        CHECK(waits(one, 301) == 19);
+
+        auto capped = MakeParams(renium_fps::kActionUnlock);
+        capped.most = 100;
+        CHECK(ReniumFpsStep(&capped) == 0 && capped.status == 1 && capped.most == 100);
+        rss.throttle_count = 0;
+        auto fn = reinterpret_cast<ShouldSkipRenderFn>(rss.vtable[1]);
+        const auto draws = [&] {
+            const auto began = Clock::now();
+            for (int i = 0; i < 21; ++i) fn(&rss, nullptr, nullptr, nullptr);
+            return std::chrono::duration<double, std::milli>(Clock::now() - began).count();
+        };
+        CHECK(draws() > 195);
+        GetState().deadline.store(0, std::memory_order_release);
+        CHECK(draws() < 100);
+        auto status = MakeParams(renium_fps::kActionStatus);
+        CHECK(ReniumFpsStep(&status) == 0 && status.most == 0);
+        auto uncapped = MakeParams(renium_fps::kActionUnlock);
+        CHECK(ReniumFpsStep(&uncapped) == 0 && uncapped.most == 0);
+        CHECK(draws() < 100);
+        auto restore = MakeParams(renium_fps::kActionDefault);
+        CHECK(ReniumFpsStep(&restore) == 0 && restore.hook_installed == 0);
+    }
+
     return 0;
 }

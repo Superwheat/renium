@@ -11,6 +11,7 @@ use base64_fast::Engine as _;
 use base64_fast::engine::general_purpose::STANDARD;
 
 use super::*;
+use crate::studio::renium::Kind;
 use crate::system::LockRecover;
 
 const START_LIMIT: Duration = Duration::from_secs(20);
@@ -71,6 +72,10 @@ fn command(pid: u32) -> Result<Command> {
     if let Some(program) = TEST_PROGRAMS.lock_recover().get(&pid) {
         return Ok(program());
     }
+    ensure!(
+        Kind::of(pid) != Kind::Headless,
+        "Studio's own MCP program works only with a Studio that has a window, and this one runs without. `rbx sx --save` closes it and keeps its changes, then `rbx so PLACE --headless=false` opens the place in a window"
+    );
     let program = program(pid)?;
     #[cfg(target_os = "linux")]
     let command = {

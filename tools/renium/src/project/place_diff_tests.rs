@@ -1117,3 +1117,32 @@ Workspace.Map.Castle.Door (Part): Transparency .5 -> .25
 Everything else is the same"
     );
 }
+
+/// Numbers that round to the same text are told with all their digits.
+#[test]
+fn differences_in_words_name_the_tags_and_the_number_that_changed() {
+    let services = ["Workspace".to_string()].into();
+    let mut args = args(&["--against", "Mine.rbxl"]);
+    args.words = true;
+    let sides = crate::project::place_diff_words::Sides {
+        before: "Live.rbxl",
+        after: "Mine.rbxl",
+    };
+    let place = |tags: [&str; 2], height: f32| {
+        let tags = rbx_dom_weak::types::Tags::from(tags.map(String::from).to_vec());
+        let lamp = InstanceBuilder::new("Part")
+            .with_name("Lamp")
+            .with_property("Tags", tags)
+            .with_property("Size", Vector3::new(4.0, height, 1.0));
+        let workspace = InstanceBuilder::new("Workspace").with_child(lamp);
+        WeakDom::new(InstanceBuilder::new("DataModel").with_child(workspace))
+    };
+    let (before, after) = (
+        place(["Lit", "Old"], 12.34561),
+        place(["Lit", "New"], 12.34562),
+    );
+    let result = compare(before, after, &services, &args).unwrap();
+    let text = crate::project::place_diff_words::text(&result, &sides, None);
+    assert!(text.contains("Size.y 12.34561 -> 12.34562"), "{text}");
+    assert!(text.contains("tags -#Old +#New"), "{text}");
+}

@@ -532,7 +532,7 @@ fn host(lua: &Lua, place: &Rc<RefCell<Place>>, warms: bool) -> mlua::Result<Tabl
     host.set(
         "compile",
         lua.create_function(
-            move |lua, (name, source, env): (String, mlua::String, Table)| {
+            move |lua, (name, source, env): (String, mlua::LuaString, Table)| {
                 let source = source.as_bytes();
                 let is_hot = !warms && unit_engine::is_native(&source);
                 unit_engine::load(lua, &name, &source, &env, is_hot)

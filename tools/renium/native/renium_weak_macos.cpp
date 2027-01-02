@@ -111,7 +111,7 @@ void Others::Sleep(double seconds) {
 
 const char* ReniumWeak(unsigned ask, unsigned port, double value, std::uint64_t (&answer)[2]) {
     if (ask >= static_cast<unsigned>(Ask::Count) || port > 65535 || !(value >= 0)) return "invalid request for a weak player";
-    if (ask != static_cast<unsigned>(Ask::Slow) && !Install()) return "Studio sends its packets in another way";
+    if ((ask != static_cast<unsigned>(Ask::Slow) || port) && !Install()) return "Studio sends its packets in another way";
     Do(static_cast<Ask>(ask), static_cast<std::uint16_t>(port), value, answer);
     return nullptr;
 }

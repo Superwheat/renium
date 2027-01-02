@@ -415,6 +415,8 @@ fn note_session(open: &mut Open, args: &[String], text: &str) -> Started {
         let device = answer["device"]["device"]["name"].as_str();
         take(&["--device"], device.map(str::to_owned));
         take(&["--net"], answer["net"].as_str().map(str::to_owned));
+        let times = answer["slower"].as_f64();
+        take(&["--pf"], times.map(|times| format!("{times}x")));
         let running = answer["alreadyRunning"] == true;
         started.joined = running || separate && option_value(args, &["--saves"]) != "fresh";
         let session = || Session {
@@ -1831,6 +1833,39 @@ mod tests {
             .iter()
             .map(|(_, text)| text.as_str())
             .collect()
+    }
+
+    #[test]
+    fn a_failed_check_names_the_scripts_written_since_it_passed() {
+        let root = crate::tests::support::project_dir("check-passed");
+        let scripts = root.join("src/ServerScriptService");
+        std::fs::create_dir_all(&scripts).unwrap();
+        let write = |name: &str, at: SystemTime| {
+            let file = scripts.join(name);
+            std::fs::write(&file, "return 1").unwrap();
+            let file = std::fs::File::options().write(true).open(file).unwrap();
+            file.set_modified(at).unwrap();
+        };
+        let steps = [line("play -s", None)];
+        let told = || changed_since_pass(&root, &steps, "buying");
+        write(
+            "Shop.server.luau",
+            SystemTime::now() - Duration::from_secs(60),
+        );
+        assert_eq!(told(), "", "it never passed here");
+        note_pass(&root, &steps, "buying");
+        assert_eq!(
+            told(),
+            "\nChanged since it last passed 0 min ago: no script"
+        );
+        write(
+            "Main.server.luau",
+            SystemTime::now() + Duration::from_secs(30),
+        );
+        assert_eq!(
+            told(),
+            "\nChanged since it last passed 0 min ago: src/ServerScriptService/Main.server.luau"
+        );
     }
 
     #[test]

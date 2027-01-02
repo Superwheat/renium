@@ -17,7 +17,7 @@ impl FpsControl {
 
     /// An unlock lasts for some seconds, so that of a process that died ends.
     pub(crate) fn step(&mut self, action: Action) -> Result<Status> {
-        if action == Action::Unlock && self.found.is_none() {
+        if action.holds() && self.found.is_none() {
             let image = image::Image::open(&process_executable_path(self.pid)?)?;
             let throttle = lookup::throttle(&image)?;
             let numbers = [throttle.slot, throttle.method].map(|at| at - image.base);
@@ -27,15 +27,24 @@ impl FpsControl {
             self.found = Some((numbers, image.uuid, fields.concat()));
         }
         let (numbers, uuid, fields) = match (&self.found, action) {
-            (Some((numbers, uuid, fields)), Action::Unlock) => (*numbers, *uuid, &fields[..]),
+            (Some((numbers, uuid, fields)), action) if action.holds() => {
+                let mut fields = fields.clone();
+                // A Studio from before an update knows no cap.
+                if action.most() > 0 {
+                    fields.extend(action.most().to_le_bytes());
+                }
+                (*numbers, *uuid, fields)
+            }
             _ => Default::default(),
         };
-        let action = match action {
-            Action::Status => 0,
-            Action::Default => 1,
-            Action::Unlock => 2,
-        };
-        let [state, frames] = ask_helper(self.pid, FPS_REQUEST, action, numbers, &uuid, fields)?;
+        let [state, frames] = ask_helper(
+            self.pid,
+            FPS_REQUEST,
+            action.code(),
+            numbers,
+            &uuid,
+            &fields,
+        )?;
         Ok(Status {
             unlocked: state & 1 != 0,
             hook_installed: state & 2 != 0,

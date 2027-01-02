@@ -222,7 +222,6 @@ pub(crate) fn normalize_resets(changes: &mut super::types::EditorChangeSet) -> R
             {
                 let value = super::review::normalize_editor_bridge_value(
                     &value,
-                    None,
                     &[],
                     &super::review::EditorReferenceIds::default(),
                 );

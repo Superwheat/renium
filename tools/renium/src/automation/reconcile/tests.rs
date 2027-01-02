@@ -4139,12 +4139,20 @@ fn the_worker_refuses_a_vanished_store_and_names_an_undecodable_one() {
 /// One service with these `(identity, name, class)` instances under its
 /// root, and these script files.
 fn scripts_snapshot(instances: &[(&str, &str, &str)], files: &[(&str, &str)]) -> ProjectSnapshot {
+    service_snapshot("ReplicatedStorage", instances, files)
+}
+
+fn service_snapshot(
+    service: &str,
+    instances: &[(&str, &str, &str)],
+    files: &[(&str, &str)],
+) -> ProjectSnapshot {
     let mut document = SettingsBytecode {
         version: SETTINGS_BINARY_VERSION,
         instances: vec![SettingsBytecodeInstance::new(
             "root".into(),
-            "ReplicatedStorage".into(),
-            "ReplicatedStorage".into(),
+            service.into(),
+            service.into(),
             None,
         )],
     };
@@ -4157,13 +4165,14 @@ fn scripts_snapshot(instances: &[(&str, &str, &str)], files: &[(&str, &str)]) ->
         ));
     }
     let mut snapshot = ProjectSnapshot::default();
+    let folder = Path::new("src").join(service);
     snapshot.entries.insert(
-        PathBuf::from("src/ReplicatedStorage/__roblox_sync_settings.renium"),
+        folder.join("__roblox_sync_settings.renium"),
         SnapshotEntry::file(encode_settings_bytecode(&document).unwrap()),
     );
     for (name, source) in files {
         snapshot.entries.insert(
-            PathBuf::from("src/ReplicatedStorage").join(name),
+            folder.join(name),
             SnapshotEntry::file(source.as_bytes().to_vec()),
         );
     }
@@ -4178,6 +4187,35 @@ fn script_text(snapshot: &ProjectSnapshot, name: &str) -> Option<String> {
         Some(SnapshotEntry::File(bytes)) => Some(String::from_utf8_lossy(bytes).into_owned()),
         _ => None,
     }
+}
+
+/// The stores of older projects count their ids each for itself, and the last
+/// sync may lack one of them.
+#[test]
+fn a_folder_is_no_script_of_another_store_with_its_id() -> Result<()> {
+    let main = ("1", "Main", "Script");
+    let text = ("Main.server.luau", "print()");
+    let shared = ("1", "Shared", "Folder");
+    let synced = service_snapshot("ServerScriptService", &[main], &[text]);
+    let scripts = [main, ("new", "Live", "Script")];
+    let texts = [text, ("Live.server.luau", "")];
+    let mut files = service_snapshot("ServerScriptService", &scripts, &texts);
+    (files.entries).extend(scripts_snapshot(&[shared], &[]).entries);
+    let shop = [shared, ("2", "Shop", "ModuleScript")];
+    let mut studio = synced.clone();
+    (studio.entries).extend(scripts_snapshot(&shop, &[("Shop.luau", "return 1")]).entries);
+    let (merged, conflicts) =
+        merge_snapshots(Some(&synced), &files, &studio, ConflictPreference::None)?;
+    assert!(conflicts.is_empty(), "{conflicts:?}");
+    let store = Path::new("src/ReplicatedStorage/__roblox_sync_settings.renium");
+    let held = settings_document(merged.entries.get(store))?;
+    let held = held
+        .instances
+        .iter()
+        .map(|row| (&*row.name, &*row.class_name));
+    let wanted = [("Shared", "Folder"), ("Shop", "ModuleScript")];
+    assert_eq!(held.skip(1).collect::<Vec<_>>(), wanted);
+    Ok(())
 }
 
 /// The store of a Rojo project that maps folders keeps the row of a script
