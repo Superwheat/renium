@@ -1424,7 +1424,9 @@ fn the_editor_opens_searches_and_follows_the_tree() {
     assert_eq!(tree.told("{")["code"], "bad_json");
     assert_eq!(tree.ask("none", json("{}"))["code"], "unknown_request");
     assert_eq!(tree.ask("exp", json("{}"))["code"], "bad_request");
-    drop(tree.program.stdin.take());
+    let mut open = tree.program.stdin.take().unwrap();
+    writeln!(open, r#"{{"t":"quit","id":8}}"#).unwrap();
+    assert!(tree.answers.next().is_none(), "it goes on");
     assert!(tree.program.wait().unwrap().success());
 
     // Its editor is gone, though the way to it is still open.

@@ -3048,6 +3048,7 @@ pub(crate) fn explorer_daemon(args: ExplorerDaemonArgs) -> Result<()> {
                     "rowIndex": row_index,
                 })
             }
+            "quit" => break,
             other => explorer_error(
                 request_id,
                 "unknown_request",
