@@ -3389,6 +3389,30 @@ fn a_script_edited_after_its_save_is_missed_when_the_place_opens_again() -> Resu
         "{:?}",
         lost.paths
     );
+    for opened_it in [false, true] {
+        let state = crate::automation::State::default();
+        if opened_it {
+            // The command that opened the place tells what it could not send.
+            let sent = crate::automation::runtime::push_lost_work(
+                day.context,
+                &state,
+                day.bridge,
+                0.1,
+                false,
+            );
+            let sent = sent.unwrap_or_else(|failure| panic!("{}", failure.0.m));
+            assert_eq!(
+                (&sent["ok"], &sent["note"]),
+                (&json!(false), &json!(lost.told()))
+            );
+        }
+        let notices = crate::daemon::fixture_request_notices(Default::default());
+        for _ in 0..2 {
+            crate::automation::runtime::tell_lost_work(day.context, &state, day.bridge)?;
+        }
+        let told = notices().into_iter().filter(|line| *line == lost.told());
+        assert_eq!(told.count(), usize::from(!opened_it));
+    }
     Ok(())
 }
 
@@ -4362,6 +4386,76 @@ fn what_both_sides_moved_into_one_another_by_another_service_is_asked_about() ->
             }
         }
     }
+    Ok(())
+}
+
+/// The files and Studio each moved something into the same folder of another
+/// service, which the files moved into what Studio put there.
+#[test]
+fn what_both_sides_moved_to_one_place_is_settled_by_the_decisions() -> Result<()> {
+    let below = [
+        ("home", "Home", "Folder", "root"),
+        ("door", "Door", "Folder", "home"),
+        ("lamp", "Lamp", "Folder", "home"),
+        ("hall", "Hall", "Folder", "root2"),
+        ("junk", "Junk", "Folder", "root2"),
+    ];
+    let services = ["ReplicatedStorage", "ServerStorage"];
+    for both_moved_lamp in [false, true] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(&fixture, &below)?;
+        day.move_row("door", services, "hall")?;
+        if both_moved_lamp {
+            day.move_row("lamp", [services[0]; 2], "root")?;
+            studio_moves(&day, &[["lamp", "junk"]]);
+        }
+        day.move_row("hall", [services[1], services[0]], "home")?;
+        studio_moves(&day, &[["home", "hall"]]);
+        let [edited, _] = day.stand()?;
+        let answer = day.run("ps")?;
+        assert!(answer.contains("cannot be chosen"), "{answer}");
+        day.start_deciding(ConflictSide::Editor)?;
+        assert_eq!(day.stand()?, [edited.clone(), edited], "{both_moved_lamp}");
+    }
+    Ok(())
+}
+
+/// The decisions for the files' moves would put a folder into itself by what
+/// Studio moved, which is told, and the other decision goes through.
+#[test]
+fn decisions_that_cannot_be_applied_together_are_told_as_such() -> Result<()> {
+    let below = [
+        ("home", "Home", "ModuleScript", "root"),
+        ("hall", "Hall", "ModuleScript", "root2"),
+        ("yard", "Yard", "Folder", "root2"),
+        ("room", "Room", "Folder", "home"),
+        ("door", "Door", "Folder", "root"),
+        ("lamp", "Lamp", "Folder", "door"),
+    ];
+    let services = ["ReplicatedStorage", "ServerStorage"];
+    let fixture = day_fixture()?;
+    let mut day = day_of(&fixture, &below)?;
+    day.move_row("door", [services[0]; 2], "room")?;
+    day.move_row("home", services, "hall")?;
+    day.move_row("hall", [services[1]; 2], "yard")?;
+    studio_moves(&day, &[["yard", "lamp"], ["hall", "room"]]);
+    day.run("ps")?;
+    let before = day.stand()?;
+    let refused = day.start_deciding(ConflictSide::Editor).unwrap_err();
+    let refused = refused.to_string();
+    assert!(refused.contains("cannot be applied together"), "{refused}");
+    assert!(!refused.contains("changed since"), "{refused}");
+    assert_eq!(day.stand()?, before);
+    let mut configuration = writing_pair();
+    let asked = day.start(writing_pair())?;
+    let side = |conflict: &Conflict| conflict.only.unwrap_or(ConflictSide::Studio);
+    let sides = (asked.conflicts.iter()).map(|conflict| (conflict.id.clone(), side(conflict)));
+    configuration.decisions = sides.collect();
+    day.arm();
+    assert_eq!(day.start(configuration)?.error, None);
+    let [files, studio] = day.stand()?;
+    assert_eq!(files, studio);
+    assert_eq!(files.len(), below.len(), "{files:?}");
     Ok(())
 }
 

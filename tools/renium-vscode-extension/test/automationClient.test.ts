@@ -38,6 +38,7 @@ test("an edit waits for Studio only while Renium has just started", async () => 
   const seen: string[] = [];
   client.send = async (_config: unknown, label: string) => {
     seen.push(label);
+    assert.ok(seen.length < 9, "must not ask without a pause");
     return { code: 0, result: label === "bind" ? { id: 1 } : { clients: [] } };
   };
   await assert.rejects(client.ensureContext({ projectRoot: process.cwd(), bridgeWaitSeconds: 8 }, true, 0), NoStudioError);

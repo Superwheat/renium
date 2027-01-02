@@ -3,6 +3,7 @@ import { test } from "node:test";
 import fs from "node:fs";
 import path from "node:path";
 import Module from "node:module";
+import { ROBLOX_CLASS_NAMES } from "../src/robloxClasses";
 
 test("defaults come from the bundled database, read once until it is replaced", () => {
   let revision = 1;
@@ -52,5 +53,13 @@ test("A script's switch is one row named Enabled, however its store spells it", 
   for (const [stored, on] of [[{ Disabled: true }, false], [{ Disabled: false }, true], [{ Enabled: false }, false]] as const) {
     const rows = properties.propertyRowsForNode({ className: "Script", properties: stored } as never);
     assert.deepEqual(rows.filter(row => /^(Enabled|Disabled)$/.test(row.name)).map(row => [row.name, row.value]), [["Enabled", on]], JSON.stringify(stored));
+  }
+});
+
+test("The Explorer offers the classes of Studio 0.751, and Properties shows theirs", () => {
+  const { classes } = JSON.parse(fs.readFileSync(path.resolve(__dirname, "../../resources/roblox-properties.generated.json"), "utf8"));
+  for (const [name, property] of [["AnimationPlayer", "TimePosition"], ["CustomFaceControls", "JawDrop"]]) {
+    assert.ok(ROBLOX_CLASS_NAMES.includes(name as never), name);
+    assert.ok(classes[name]?.[property], `${name}.${property}`);
   }
 });

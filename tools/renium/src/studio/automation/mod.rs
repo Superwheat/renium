@@ -11380,6 +11380,14 @@ mod compact_result_tests {
         assert_eq!(written(json!([])), "ok");
         assert_eq!(exact_values(Some(json!([[1]]))), json!([1]));
         assert_eq!(exact_values(Some(json!([1, 2]))), json!([1, 2]));
+        let told = ["one", "one\ntwo"].map(|body| written_line(body, Path::new("out.txt")));
+        assert_eq!(
+            told,
+            [
+                "1 line (3 characters) written to out.txt",
+                "2 lines (7 characters) written to out.txt"
+            ]
+        );
     }
 
     #[test]

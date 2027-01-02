@@ -3673,7 +3673,7 @@ fn automation_dispatch_with_retry(
 /// Sends a place that just opened the files it had taken and was not saved
 /// with, or `only_as_synced` those nobody changed since. The answer's note
 /// names them, or what a push that did not go through left missing.
-fn push_lost_work(
+pub(super) fn push_lost_work(
     context: &automation::BoundContext,
     state: &automation::State,
     bridge: &BridgeServer,
@@ -5228,16 +5228,22 @@ fn restore_studio_for_request(
     if let Some(outdated) = studio.and_then(crate::studio::diagnosis::outdated_studio) {
         crate::daemon::emit_request_notice(&outdated);
     }
-    if !state
-        .live_sync()
-        .enabled(&context, bridge)
-        .map_err(automation_failure)?
-    {
-        let lost =
-            automation::reconcile::lost_work(&context, bridge).map_err(automation_failure)?;
-        if !lost.paths.is_empty() && state.first_told_lost(&context) {
-            crate::daemon::emit_request_notice(&lost.told());
-        }
+    tell_lost_work(&context, state, bridge).map_err(automation_failure)
+}
+
+/// Says what the place of a Studio lost, where Live Sync does not send it again
+/// and nothing said it before.
+pub(super) fn tell_lost_work(
+    context: &automation::BoundContext,
+    state: &automation::State,
+    bridge: &BridgeServer,
+) -> Result<()> {
+    if state.live_sync().enabled(context, bridge)? {
+        return Ok(());
+    }
+    let lost = automation::reconcile::lost_work(context, bridge)?;
+    if !lost.paths.is_empty() && state.first_told_lost(context) {
+        crate::daemon::emit_request_notice(&lost.told());
     }
     Ok(())
 }
@@ -8045,6 +8051,38 @@ mod tests {
     }
 
     #[test]
+    fn a_place_that_two_commands_ask_for_together_opens_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static LAUNCHES: AtomicUsize = AtomicUsize::new(0);
+        if !crate::tests::support::runs_for_a_new_user(
+            "automation::runtime::tests::a_place_that_two_commands_ask_for_together_opens_once",
+        ) {
+            return;
+        }
+        let root = reopen_project("opened-together", None);
+        let (bridge, state) = (
+            crate::studio::bridge::routing_tests::fixture(),
+            automation::State::default(),
+        );
+        let context = bind_as_command(&state, &bridge, &root, op::STUDIO_OPEN, &json!({}));
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    TEST_LAUNCH.set(Some(|target, _| {
+                        LAUNCHES.fetch_add(1, Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_millis(300));
+                        json!({ "ok": true, "pid": std::process::id(), "target": target })
+                    }));
+                    let place = published(10, 5);
+                    reuse_or_launch(&context, place, &state, &bridge, true, Kind::Headless)
+                        .unwrap();
+                });
+            }
+        });
+        assert_eq!(LAUNCHES.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn a_project_goes_on_with_its_open_place_under_another_name() {
         use crate::automation::reconcile::synced_files;
         use crate::studio::bridge::routing_tests::{connect, edit_info, fixture, name_places};
@@ -9106,6 +9144,17 @@ mod tests {
             line::serve(studio, &ask)
         });
         assert!(begun.is_ok_and(|begun| begun["yours"] == true));
+        let status = automation_dispatch_managed(
+            op::STUDIO_STATUS,
+            &context,
+            &json!({}),
+            &studios.state,
+            &studios.bridge,
+            0.1,
+            true,
+        );
+        let status = status.unwrap_or_else(|failure| panic!("{}", failure.0.m));
+        assert!(status["turn"].as_str().unwrap().contains("lamps"));
         let review = |operation, parameters| json!({ "reviewId": studios.state.prepare_review(&context, operation, parameters) });
         let enters = |turn: &str, context: &automation::BoundContext, op: u16, p: &Value| {
             let request = json!({ "v": 1, "id": 1, "op": op, "cx": context.id, "p": p });
