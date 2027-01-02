@@ -1839,6 +1839,22 @@ fn stream_frames(
     captured
 }
 
+#[test]
+fn a_recording_goes_into_an_mp4_only() {
+    let told = |name: &str| {
+        validate_recording_output_path(Path::new(name)).map_err(|error| error.to_string())
+    };
+    assert!(told("a.mp4").is_ok() && told("clips/a.MP4").is_ok());
+    assert!(
+        told("a.PNG")
+            .unwrap_err()
+            .ends_with("use `rbx sc` for screenshots)")
+    );
+    for other in ["a", "a.mov"] {
+        assert!(told(other).unwrap_err().ends_with("expected a .mp4 path"));
+    }
+}
+
 fn validate_recording_output_path(output: &Path) -> Result<()> {
     let ext = output.extension().and_then(|value| value.to_str());
     if ext.is_some_and(|value| value.eq_ignore_ascii_case("mp4")) {

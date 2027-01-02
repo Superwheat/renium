@@ -240,7 +240,7 @@ fn merge_moves_across(
     let Some(moved) = MovedAcross::find(
         &turned,
         known_differences,
-        circles.map(|_| ConflictSide::Editor),
+        (ConflictSide::Studio, circles.is_some()),
     )?
     else {
         return merge_files_across(sides, circles, decisions, known_differences);
@@ -270,8 +270,8 @@ fn merge_files_across(
     decisions: ConflictDecisions,
     known_differences: Option<&HashSet<PathBuf>>,
 ) -> Result<(ProjectSnapshot, Vec<Conflict>, MergeChanges)> {
-    let other = circles.map(|_| ConflictSide::Studio);
-    let moved = MovedAcross::find(sides, known_differences, other)?;
+    let by = (ConflictSide::Editor, circles.is_some());
+    let moved = MovedAcross::find(sides, known_differences, by)?;
     let of_files = moved.iter().flat_map(|moved| &moved.circles);
     let all = (circles.unwrap_or_default().iter().chain(of_files)).cloned();
     let all = all.collect::<Vec<_>>();

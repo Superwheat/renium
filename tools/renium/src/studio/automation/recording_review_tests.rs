@@ -263,6 +263,24 @@ fn recording_review_reads_a_stream_whose_pictures_arrive_one_sample_late() {
     assert_eq!(review(&video, None, None, None).unwrap()["totalFrames"], 12);
 }
 
+/// The encoder of a Mac stores the pictures 1 2 3 4 5 as 1 5 3 2 4.
+#[test]
+fn a_film_of_a_mac_gives_the_picture_that_was_asked_for() {
+    let fixture = Fixture::new();
+    let video = fixture.0.join("layered.mp4");
+    fs::write(&video, include_bytes!("fixtures/layered-pictures.mp4")).unwrap();
+    // A white bar goes to the right, about 43 pixels with each picture.
+    let bar = [414, 455, 498, 541, 583, 624, 667, 710, 754, 794, 837];
+    for (frame, at) in (1..).zip(bar) {
+        let result = review(&video, None, Some(frame), None).unwrap();
+        let (info, pixels) = png_pixels(Path::new(result["path"].as_str().unwrap()));
+        let row = &pixels[info.height as usize / 2 * info.width as usize * 3..];
+        let lit = (0..info.width as usize).find(|x| row[x * 3] > 126).unwrap();
+        let lit = lit * 1280 / info.width as usize;
+        assert!(lit.abs_diff(at) < 8, "frame {frame}: {lit}, not {at}");
+    }
+}
+
 #[test]
 fn recording_review_seeks_only_to_keyframes_that_restart_the_stream() {
     let fixture = Fixture::new();

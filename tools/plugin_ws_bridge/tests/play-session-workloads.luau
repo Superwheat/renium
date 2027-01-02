@@ -96,8 +96,6 @@ local function studio(role)
 			game = {
 				Name = "Place",
 				GetService = function(_, name) return services[name] or anyService end,
-				GetAttribute = function() return nil end,
-				SetAttribute = function() end,
 				BindToClose = function(_, handler) self.close = handler end,
 			},
 			workspace = {},

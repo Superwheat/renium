@@ -56,27 +56,26 @@ impl LostFiles {
         if !any {
             return Ok(None);
         }
-        let mut scripts = HashMap::new();
-        let mut known = HashSet::new();
-        for (service, (path, _)) in &changed {
+        let mut known = BTreeMap::new();
+        let mut stays = HashSet::new();
+        for (service, (path, store)) in &changed {
             for instance in scripts_document(held(path))?.instances {
-                let id = instance.settings_id.clone();
-                if is_lua_source_class(&instance.class_name) {
-                    scripts.insert((service, id.clone()), instance);
-                }
-                known.insert((service, id));
+                let here = (service, instance.settings_id.clone());
+                let script = Some(instance).filter(|row| is_lua_source_class(&row.class_name));
+                known.insert(here, script);
             }
+            let ids = of_class(store, |_| true)?;
+            stays.extend(ids.into_iter().map(|id| (service, id)));
         }
+        // Two stores may have an id in common.
+        let moved = (known.iter().filter(|(here, _)| !stays.contains(*here)))
+            .filter_map(|((_, id), script)| Some((id, script.as_ref()?)))
+            .collect::<HashMap<_, _>>();
         let mut found = None;
         for (service, (path, bytes)) in &changed {
-            let was = |id: &String| {
-                let here = (service, id.clone());
-                if known.contains(&here) {
-                    return scripts.get(&here);
-                }
-                changed
-                    .keys()
-                    .find_map(|other| scripts.get(&(other, id.clone())))
+            let was = |id: &String| match known.get(&(service, id.clone())) {
+                Some(script) => script.as_ref(),
+                None => moved.get(id).copied(),
             };
             let structure = SettingsBytecode::decode_structure(bytes)?;
             let folders = (structure.instances.iter().enumerate())

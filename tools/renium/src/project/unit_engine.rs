@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
+use mlua::chunk::Compiler;
 use mlua::ffi;
-use mlua::{Compiler, Function, Lua, Table};
+use mlua::{Function, Lua, Table};
 
 /// The globals whose members change while a script runs. All others are looked
 /// up once, when it is loaded.
@@ -276,6 +277,7 @@ struct Call {
     base: *mut c_void,
     function: *mut *const Closure,
     top: *mut c_void,
+    code: *const c_void,
     next: *const c_uint,
     results: c_int,
     flags: c_uint,
@@ -395,6 +397,63 @@ impl Drop for Watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SUM: &[u8] = b"local function sum(seconds)
+    local clock, n, turns = os.clock, 0, 0
+    local over = clock() + seconds
+    repeat
+        for i = 1, 1000 do n = (n * 7 + i) % 1009 end
+        turns += 1
+    until clock() > over
+    return n, turns
+end
+return sum";
+
+    fn sum(lua: &Lua, is_hot: bool) -> Function {
+        let top = load(lua, "sum", SUM, &lua.globals(), is_hot).unwrap();
+        top.call(()).unwrap()
+    }
+
+    fn is_machine_code(lua: &Lua, function: &Function) -> bool {
+        let mut is_machine_code = false;
+        unsafe {
+            lua.exec_raw::<()>(function, |state| {
+                let closure = ffi::lua_topointer(state, -1).cast::<Closure>();
+                let code = &*(*closure).code;
+                is_machine_code = code.entry != code.first;
+                ffi::lua_settop(state, 0);
+            })
+        }
+        .unwrap();
+        is_machine_code
+    }
+
+    #[test]
+    fn what_runs_long_becomes_machine_code_while_it_runs() {
+        // Luau makes none on Windows for ARM.
+        let is_supported = unsafe { ffi::luau_codegen_supported() } == 1;
+        for (seconds, warms, is_hot, expected) in [
+            (0.1, true, false, true),
+            (0.0, true, false, false),
+            (0.1, false, false, false),
+            (0.0, false, true, true),
+        ] {
+            let lua = Lua::new();
+            lua.enable_jit(false);
+            let sum = sum(&lua, is_hot);
+            {
+                let _watch = Watch::over(&lua, Duration::from_secs(60), warms).unwrap();
+                let (n, turns) = sum.call::<(f64, u32)>(seconds).unwrap();
+                let expected = (0..turns)
+                    .flat_map(|_| 1..=1000)
+                    .fold(0, |n, i| (n * 7 + i) % 1009);
+                assert_eq!(n, f64::from(expected), "the same value after {turns} turns");
+            }
+            let found = is_machine_code(&lua, &sum);
+            let expected = expected && is_supported;
+            assert_eq!(found, expected, "{seconds} s, warms {warms}, hot {is_hot}");
+        }
+    }
 
     #[test]
     fn a_busy_computer_does_not_end_a_run() {

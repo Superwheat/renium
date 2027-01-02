@@ -6,11 +6,15 @@ import json
 import os
 import subprocess
 import time
+from pathlib import Path
 
-from areas.lifecycle import _adapter
-from run import RBX, Context, Scenario
+from areas.lifecycle import _adapter, _env, _run
+from run import RBX, Context, Scenario, ScenarioSkip
 
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+# A release 99.0.0 of every component for every system, signed with a key that signs nothing else.
+RELEASE_KEY = "6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw="
+RELEASE_SIGNATURE = "xvgRrGoH1fpxUkIWbkBXibwc3rxJsA5xjbSpgWgeq4z5t30k2yZDcZjjs3x/HuFYrBOB29VpEWCm6Vnc9r50CA=="
 
 
 def a_test_goes_on_as_its_setup_began_it(ctx: Context):
@@ -19,7 +23,7 @@ def a_test_goes_on_as_its_setup_began_it(ctx: Context):
     ctx.open_studio()
     ctx.luau(
         "local shop, window, buy = Instance.new('ScreenGui'), Instance.new('Frame'), Instance.new('TextButton') "
-        "shop.Name = 'Shop' window.Name = 'Window' window.Size = UDim2.fromScale(0.5, 0.5) buy.Name = 'Buy' buy.Size = UDim2.fromScale(1, 1) "
+        "shop.Name = 'Shop' window.Name = 'Window' window.Size, window.Position = UDim2.fromScale(0.5, 0.5), UDim2.fromScale(0.5, 0.5) buy.Name = 'Buy' buy.Size = UDim2.fromScale(1, 1) "
         "buy.Parent = window window.Parent = shop shop.Parent = game.StarterGui"
     )
     setup = """
@@ -98,9 +102,30 @@ def checks_and_watchers_go_as_told(ctx: Context):
             watcher.wait()
 
 
+def an_update_asks_about_an_open_place(ctx: Context):
+    """TOOL-105: a new plugin does not close a Studio whose place is only a file: the update stops before its
+    download and names the choices."""
+    place = ctx.rbx("setup", "--status", ok=None, timeout=60).get("installedAt")
+    if not place:
+        raise ScenarioSkip("ordinary Studio, whose plugin this is about, has not run here")
+    plugin = Path(place)
+    ctx.open_studio()
+    ctx.luau("workspace:SetAttribute('Unsaved', 7)")
+    artifact = {"url": "https://example.invalid/a", "sha256": "00"}
+    systems = [f"{system}-{kind}" for system in ("linux", "macos", "windows") for kind in ("aarch64", "x86_64")]
+    components = {system: {part: artifact for part in ("cli", "plugin", "extension")} for system in systems}
+    ctx.write("release.json", json.dumps({"payload": {"schemaVersion": 1, "version": "99.0.0", "components": components}, "signature": RELEASE_SIGNATURE}))
+    before = plugin.is_file() and plugin.read_bytes()
+    refused = _run(ctx, "upd", "apply", "--component", "plugin", "--manifest", "release.json", env=_env(ctx, RENIUM_UPDATE_PUBLIC_KEY=RELEASE_KEY), ok=False, timeout=60)
+    ctx.expect("--local-places save-and-close, leave-open or terminate" in refused.error, f"what the update says: {refused.error[:600]}")
+    ctx.expect(ctx.luau("return workspace:GetAttribute('Unsaved')") == 7, "Studio is still open with what was not saved")
+    ctx.expect((plugin.is_file() and plugin.read_bytes()) == before, f"the plugin at {plugin} is as it was")
+
+
 SCENARIOS = [
     Scenario("TOOL-101", "a test goes on as its setup began it", "small", a_test_goes_on_as_its_setup_began_it),
     Scenario("TOOL-102", "a command whose Studio ends says so", "small", a_command_whose_studio_ends_says_so),
     Scenario("TOOL-104", "a turn in a Studio of its own", "small", a_turn_in_a_studio_of_its_own),
     Scenario("TOOL-103", "checks and watchers go as told", "small", checks_and_watchers_go_as_told, needs_studio=False),
+    Scenario("TOOL-105", "an update asks about an open place", "small", an_update_asks_about_an_open_place),
 ]

@@ -604,23 +604,56 @@ pub(crate) fn runs_for_a_new_user(test: &str) -> bool {
     runs_alone_with(test, &user)
 }
 
+/// What `test` prints in a process of its own with `environment` and the
+/// place of `folder` in `TEST_FOLDER_ENV`; None in that process.
+pub(crate) fn said_alone(
+    test: &str,
+    folder: &Path,
+    environment: &[(&str, &str)],
+) -> Option<(String, String)> {
+    let mut environment = environment.to_vec();
+    let folder = folder.to_str().unwrap();
+    environment.push((TEST_FOLDER_ENV, folder));
+    let ran = run_alone(test, &["--nocapture"], &environment)?;
+    let said = [ran.stdout, ran.stderr].map(|said| String::from_utf8_lossy(&said).into_owned());
+    assert!(
+        ran.status.success(),
+        "{test} by itself: {}{}",
+        said[0],
+        said[1]
+    );
+    Some(said.into())
+}
+
+pub(crate) const TEST_FOLDER_ENV: &str = "RENIUM_TEST_FOLDER";
 pub(crate) const KEY_ENV: &str = "RENIUM_TEST_KEY";
 
 pub(crate) fn signing_key() -> ed25519_dalek::SigningKey {
     ed25519_dalek::SigningKey::from_bytes(&[7; 32])
 }
 
-fn runs_alone_with(test: &str, environment: &[(&str, &str)]) -> bool {
+fn run_alone(
+    test: &str,
+    arguments: &[&str],
+    environment: &[(&str, &str)],
+) -> Option<std::process::Output> {
     const MARK: &str = "RENIUM_TEST_ALONE";
     if std::env::var_os(MARK).is_some() {
-        return true;
+        return None;
     }
     let ran = crate::system::tools::hidden_command(std::env::current_exe().unwrap())
         .args(["--exact", test])
+        .args(arguments)
         .envs(environment.iter().copied())
         .env(MARK, "1")
-        .output()
-        .unwrap();
+        .output();
+    Some(ran.unwrap())
+}
+
+fn runs_alone_with(test: &str, environment: &[(&str, &str)]) -> bool {
+    let Some(ran) = run_alone(test, &[], environment) else {
+        return true;
+    };
     let said = String::from_utf8_lossy(&ran.stdout) + String::from_utf8_lossy(&ran.stderr);
     assert!(said.contains(" 1 passed;"), "{test} by itself: {said}");
     false

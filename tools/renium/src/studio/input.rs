@@ -146,6 +146,8 @@ mod windows_shield;
 
 #[path = "input/view.rs"]
 mod view;
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) use view::Frame;
 pub(crate) use view::{COVERED, Capture, Pixels, Place};
 
 #[cfg(windows)]

@@ -1334,6 +1334,7 @@ Players.LocalPlayer = Players.children[1]
 Players.LocalPlayer.PlayerGui = gui
 local hud = new("ScreenGui", gui, { Name = "Hud", Enabled = true, DisplayOrder = 0, ZIndexBehavior = Enum.ZIndexBehavior.Sibling })
 local closed = new("ScreenGui", gui, { Name = "Closed", Enabled = false })
+local topBar = new("ScreenGui", new("Folder", CoreGui), { Name = "TopBarApp", Enabled = true })
 local rival = Run.RenderStepped:Connect(function()
 	eye.CFrame = CFrame.new(0, 50, 0)
 end)
@@ -1343,7 +1344,7 @@ assert(lent.ok and lent.held, lent.error or "The game's camera script does not w
 assert(lent.ahead, "A film knows the time of the server")
 beatsPerFrame = 1
 assert(eye.CFrame == CFrame.new(0, 50, 0) and eye.CameraType == Enum.CameraType.Custom, "Between frames the game has its own camera")
-assert(not hud.Enabled and not closed.Enabled)
+assert(not hud.Enabled and not closed.Enabled and not topBar.Enabled)
 local drawn = frame()
 assert((drawn.Position - Vector3.new(lent.from[1], lent.from[2], lent.from[3])).Magnitude < 0.01)
 Workspace:FindFirstChild("Good").children[1].CFrame += Vector3.new(10, 0, 0)
@@ -1355,16 +1356,28 @@ assert(view.release("lease") == 0, "A recording keeps its view when its request 
 assert(watchedViews == 1, "A recording runs in real time")
 delayed[#delayed]()
 assert(watchedViews == 0, "Only as long as it lasts")
-assert(frame() == CFrame.new(0, 50, 0) and hud.Enabled and not closed.Enabled, "Put back after its time")
+assert(frame() == CFrame.new(0, 50, 0) and hud.Enabled and not closed.Enabled and topBar.Enabled, "Put back after its time")
 assert(not watched, "Nothing is watched after its time")
 local told = view.cameraCapture({ action = "restore", token = lent.token, startedUnixMs = 5500 }, nil, nil)
 assert(told.ok and told.lines[1].t == "Workspace.Good slides" and told.motion.from == 0.5 and told.sounds[1] == 0.5, "What was seen is told after its time")
 assert(not view.cameraCapture({ action = "restore", token = lent.token }, nil, nil).ok, "And once")
-local tight = view.cameraCapture({ action = "prepare", lookAt = { -200, 5, -20 }, position = { -200, 5, 2 } }, nil, "lease")
-assert(string.find(tight.note, "the camera: Workspace.Board is right in front of it", 1, true), "The view counts, not the player's own camera")
+do
+	local tight = view.cameraCapture({ action = "prepare", lookAt = { -200, 5, -20 }, position = { -200, 5, 2 } }, nil, "lease")
+	assert(string.find(tight.note, "the camera: Workspace.Board is right in front of it", 1, true), "The view counts, not the player's own camera")
+end
 assert(view.release("lease") == 1)
 rival:Disconnect()
 assert(next(bound) == nil and Run.RenderStepped.count() == 0, "Nothing stays connected")
+
+-- What a character plays is shown on a copy without the name over its head.
+do
+	local figure
+	local strip = load("BridgeMotion").create({ pathOf = pathOf, find = looks.find, move = function(copy)
+		figure = copy
+	end }).strip
+	assert(not pcall(strip, Workspace:FindFirstChild("Good"), { "Workspace.Nowhere" }, Workspace, CFrame.new(), 0, 1))
+	assert(figure:FindFirstChildOfClass("Humanoid").DisplayDistanceType == Enum.HumanoidDisplayDistanceType.None, "A film shows a name tag")
+end
 
 -- A screen, read from its instances.
 local UDim, UDim2 = roblox.UDim, roblox.UDim2

@@ -56,20 +56,28 @@ inline std::uint8_t* FilmPicture(FilmHeader* header, std::size_t slot) {
 // far apart in the game, not only in the file.
 class FilmPace {
 public:
-    // For `a_second` ticks and a film of `fps`. A game slower than this moves in
-    // another way, so it draws several pictures for each of a slower film.
+    // For `a_second` ticks and a film of `fps`. The game answers its player as
+    // usual, so it draws several pictures for each of a slower film, and fewer
+    // where the computer is not ready in time for them.
     FilmPace(double a_second, double fps)
-        : apart_(static_cast<std::int64_t>(a_second / (fps * std::ceil(kSlowest / fps)))) {}
+        : apart_(Apart(a_second, fps, 60)), slower_(Apart(a_second, fps, 30)) {}
 
     // When the picture goes out that is ready `now`.
     std::int64_t Due(std::int64_t now) {
+        if (next_) late_ = std::max(0, late_ + (now > next_ ? 4 : -1));
+        if (late_ > kOften) apart_ = slower_;
         if (now >= next_ + apart_) next_ = now;
         return std::max(now, std::exchange(next_, next_ + apart_));
     }
 
 private:
-    static constexpr double kSlowest = 30;
-    std::int64_t apart_, next_ = 0;
+    // Reached once more than every fifth picture is late for a while.
+    static constexpr int kOften = 20;
+    static std::int64_t Apart(double a_second, double fps, double least) {
+        return static_cast<std::int64_t>(a_second / (fps * std::ceil(least / fps)));
+    }
+    std::int64_t apart_, slower_, next_ = 0;
+    int late_ = 0;
 };
 
 struct FilmRequest {

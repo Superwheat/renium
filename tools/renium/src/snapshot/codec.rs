@@ -11,7 +11,7 @@ use crate::roblox::schema::{
     TYPE_ID_UDIM, TYPE_ID_UDIM2, TYPE_ID_VECTOR2, TYPE_ID_VECTOR3,
 };
 use crate::snapshot::types::NativeOverlayItem;
-use crate::studio::bridge::SourceBatchMap;
+use crate::studio::bridge::SourcesByIndex;
 use crate::studio::native::editor::decode_bridge_buffer;
 
 pub(crate) fn decode_native_overlay_debug_ids(
@@ -118,10 +118,6 @@ fn compact_class_index_from_value(value: Value, class_names: &[String]) -> Resul
         }
         _ => bail!("Compact class entry must be a string or class id"),
     }
-}
-
-fn parse_hex_instance_index(text: &str) -> Option<usize> {
-    usize::from_str_radix(text, 16).ok()
 }
 
 fn decode_compact_v5_string(raw: Value, strings: &[String], label: &str) -> Result<String> {
@@ -678,36 +674,29 @@ pub(crate) fn parse_native_overlay_class_groups(
     Ok(out)
 }
 
-pub(crate) fn parse_source_range_batch(raw: Value) -> Result<SourceBatchMap> {
+pub(crate) fn parse_source_range_batch(raw: &Value) -> Result<SourcesByIndex> {
     let items = raw
         .get("items")
         .and_then(Value::as_array)
         .with_context(|| "Source range payload items must be an array")?;
     if items.len() % 2 != 0 {
-        bail!("Source range payload items must contain key/source pairs");
+        bail!("Source range payload items must contain index/source pairs");
     }
 
-    let mut out = SourceBatchMap::default();
-    for pair in items.as_chunks::<2>().0 {
-        let source = pair[1]
-            .as_str()
-            .with_context(|| "Source range value must be a string")?;
-        if let Some(index) = pair[0].as_u64() {
-            out.by_index.insert(index as usize, source.to_string());
-            continue;
-        }
-
-        let key = pair[0]
-            .as_str()
-            .with_context(|| "Source range key must be a string or non-negative integer")?;
-        if let Some(index_text) = key.strip_prefix("id:")
-            && let Some(index) = parse_hex_instance_index(index_text)
-        {
-            out.by_index.insert(index, source.to_string());
-        }
-        out.by_key.insert(key.to_string(), source.to_string());
-    }
-    Ok(out)
+    items
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[index, source]| {
+            let index = index
+                .as_u64()
+                .context("Source range index must be a non-negative integer")?;
+            let source = source
+                .as_str()
+                .context("Source range value must be a string")?;
+            Ok((index as usize, source.to_string()))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -745,5 +734,202 @@ mod tests {
                 (3, "editor:moved".to_string())
             ]
         );
+    }
+
+    #[test]
+    fn rows_of_studio_keep_every_kind_of_value_and_their_instance() {
+        let strings = [
+            "Mood",
+            "Enum.Material",
+            "Neon",
+            "Goal",
+            "0_77",
+            "Workspace",
+            "rbxasset://f.json",
+            "Bold",
+            "Normal",
+        ]
+        .map(String::from);
+        let entry = |name: String, type_id, enum_type: Option<&str>| PropertySchemaEntry {
+            name,
+            type_id,
+            enum_type: enum_type.map(String::from),
+        };
+        let mut lamp = (0..40)
+            .map(|at| entry(format!("P{at}"), TYPE_ID_NUMBER, None))
+            .collect::<Vec<_>>();
+        lamp[30].name = "Last".into();
+        lamp[31] = entry("Material".into(), TYPE_ID_ENUM_ITEM, Some("Enum.Material"));
+        lamp[39] = entry("FontFace".into(), TYPE_ID_FONT, None);
+        let kinds = [
+            ("On", TYPE_ID_BOOL),
+            ("Words", TYPE_ID_STRING),
+            ("Size2", TYPE_ID_VECTOR2),
+            ("Edge", TYPE_ID_UDIM),
+            ("Paint", TYPE_ID_BRICK_COLOR),
+            ("Fade", TYPE_ID_NUMBER_SEQUENCE),
+            ("Glow", TYPE_ID_COLOR_SEQUENCE),
+            ("Span", TYPE_ID_NUMBER_RANGE),
+            ("Body", TYPE_ID_PHYSICAL_PROPERTIES),
+            ("Plain", TYPE_ID_PHYSICAL_PROPERTIES),
+            ("Near", TYPE_ID_REF),
+            ("Far", TYPE_ID_REF),
+            ("Sides", TYPE_ID_RECT),
+        ]
+        .map(|(name, type_id)| entry(name.into(), type_id, None));
+        let schema = PropertySchemaMap::from([
+            ("Lamp".to_string(), lamp),
+            ("Sign".to_string(), kinds.to_vec()),
+        ]);
+        let enums = EnumValueNameMap::from([(
+            "Enum.Material".to_string(),
+            std::collections::HashMap::from([(288, "Neon".to_string())]),
+        )]);
+        let classes = ["Folder", "Lamp", "Sign"].map(String::from);
+        let read = |groups: Value| {
+            parse_native_overlay_class_groups(groups, &strings, 11, 4, &schema, &enums, &classes)
+                .map(|items| {
+                    items
+                        .into_iter()
+                        .map(|item| {
+                            let class = classes[item.class_index].clone();
+                            json!([item.instance_index, class, item.attributes, item.properties])
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .map_err(|error| error.to_string())
+        };
+        let sign = json!([
+            true,
+            "as it is",
+            [1, 2],
+            [0.5, 8],
+            24,
+            [0, 1, 0, 1, 0.5, 0.1],
+            [0, 1, 0, 0, 1, 0, 0, 1],
+            [2, 3],
+            [0.7, 0.3, 0.5, 1, 1],
+            false,
+            12,
+            [0, 5, [1, 2], 6, "Lamp"],
+            [1, 2, 3, 4]
+        ]);
+        assert_eq!(
+            read(json!([
+                [
+                    1,
+                    [
+                        [
+                            4,
+                            [1, 10, [2, 3], 4, 2, 5],
+                            [1 | (1 << 30), 1 | (1 << 8)],
+                            [7, 8, 288, [7, 8, 9]]
+                        ],
+                        [1, false]
+                    ]
+                ],
+                ["Sign", [[2, false, (1 << 13) - 1, sign]]]
+            ]))
+            .unwrap(),
+            [
+                json!([14, "Lamp",
+                    {"Mood": {"_type": "EnumItem", "enumType": "Enum.Material", "name": "Neon"}, "Goal": 5},
+                    {"P0": 7, "Last": 8,
+                     "Material": {"_type": "EnumItem", "enumType": "Enum.Material", "name": "Neon"},
+                     "FontFace": {"_type": "Font", "family": "rbxasset://f.json", "weight": "Bold", "style": "Normal"}}
+                ]),
+                json!([11, "Lamp", {}, {}]),
+                json!([12, "Sign", {}, {
+                    "On": true,
+                    "Words": "as it is",
+                    "Size2": {"_type": "Vector2", "x": 1, "y": 2},
+                    "Edge": {"_type": "UDim", "scale": 0.5, "offset": 8},
+                    "Paint": {"_type": "BrickColor", "number": 24},
+                    "Fade": {"_type": "NumberSequence", "keypoints": [
+                        {"time": 0, "value": 1, "envelope": 0}, {"time": 1, "value": 0.5, "envelope": 0.1}]},
+                    "Glow": {"_type": "ColorSequence", "keypoints": [
+                        {"time": 0, "value": {"r": 1, "g": 0, "b": 0}}, {"time": 1, "value": {"r": 0, "g": 0, "b": 1}}]},
+                    "Span": {"_type": "NumberRange", "min": 2, "max": 3},
+                    "Body": {"_type": "PhysicalProperties", "customPhysics": true, "density": 0.7, "friction": 0.3,
+                        "elasticity": 0.5, "frictionWeight": 1, "elasticityWeight": 1, "acousticAbsorption": 1.0},
+                    "Plain": {"_type": "PhysicalProperties", "customPhysics": false},
+                    "Near": {"_type": "Ref", "instanceIndex": 12},
+                    "Far": {"_type": "Ref", "debugId": "0_77", "pathOrdinals": [1, 2], "pathSegments": ["Workspace", "Lamp"]},
+                    "Sides": {"_type": "Rect", "minX": 1, "minY": 2, "maxX": 3, "maxY": 4}
+                }]),
+            ]
+        );
+        for (groups, error) in [
+            (json!([[1, [[5, false]]]]), "offset is out of range"),
+            (
+                json!([[1, [[2, false], [2, false]]]]),
+                "offset 2 is duplicated",
+            ),
+            (json!([[1, []], ["Lamp", []]]), "class group is duplicated"),
+            (json!([[3, []]]), "Unknown compact class id 3"),
+            (
+                json!([["Lantern", []]]),
+                "Unknown compact class name Lantern",
+            ),
+            (json!([[1, [[1, false, 3, [7]]]]]), "counts do not match"),
+            (
+                json!([[1, [[1, false, 1, [7, 8]]]]]),
+                "more items than the property mask",
+            ),
+            (
+                json!([[2, [[1, false, 1 << 13, [7]]]]]),
+                "Unknown compact-v5 property id 13 for class Sign",
+            ),
+            (
+                json!([[1, [[1, false, [0, 1], [5]]]]]),
+                "Unknown compact-v5 enum value 5",
+            ),
+            (
+                json!([[1, [[1, [10, 2, 5]]]]]),
+                "Unknown attribute name string id 10",
+            ),
+            (
+                json!([[2, [[1, false, 32, [[0, 1]]]]]]),
+                "groups of 3 numbers",
+            ),
+        ] {
+            let told = read(groups).unwrap_err();
+            assert!(told.contains(error), "{told}");
+        }
+    }
+
+    #[test]
+    fn ids_of_studio_belong_to_the_row_they_stand_in() {
+        let read = |text: &str, count| {
+            let encoded = base64::encode(text);
+            let buffer = json!({"m": null, "t": "buffer", "base64": encoded});
+            decode_native_overlay_debug_ids(&buffer, "nul-text-v1", text.len(), count)
+        };
+        assert_eq!(
+            read("0_1\x000_22\x000_3", 3).unwrap(),
+            ["0_1", "0_22", "0_3"].map(|id| Some(id.to_string()))
+        );
+        assert!(read("", 0).unwrap().is_empty());
+        for (text, count) in [
+            ("0_1\x000_22", 3),
+            ("0_1\x000_22", 1),
+            ("0_1\0\x000_3", 3),
+            ("0_1", 0),
+        ] {
+            assert!(read(text, count).is_err(), "{text:?} as {count}");
+        }
+        assert!(decode_native_overlay_debug_ids(&Value::Null, "other", 0, 0).is_err());
+    }
+
+    #[test]
+    fn script_texts_belong_to_the_script_they_came_with() {
+        let texts = parse_source_range_batch(&json!({"items": [3, "print(3)", 12, ""]})).unwrap();
+        assert_eq!(
+            texts,
+            SourcesByIndex::from([(3, "print(3)".to_string()), (12, String::new())])
+        );
+        for items in [json!([3]), json!(["id:3", "x"]), json!([3, 4]), json!(null)] {
+            assert!(parse_source_range_batch(&json!({"items": items})).is_err());
+        }
     }
 }

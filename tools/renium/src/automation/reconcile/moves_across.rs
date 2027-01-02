@@ -68,6 +68,8 @@ pub(super) struct MovedAcross {
     pub(super) differences: Option<HashSet<PathBuf>>,
     /// What both sides moved into one another: it goes back.
     pub(super) circles: Vec<Conflict>,
+    /// Whose moves these are.
+    by: ConflictSide,
     away: Vec<Away>,
     /// The script files the files have for them.
     scripts: Vec<PathBuf>,
@@ -510,10 +512,10 @@ pub(super) fn has_one_twice(project: &ProjectSnapshot) -> Result<bool> {
     Ok(false)
 }
 
-/// What is told of an instance that one side moved to another service, below
-/// what the `other` side put into it. It stays where that has it.
+/// What is told of an instance that the side `by` moved to another service,
+/// below what the other side put into it. It stays where that has it.
 fn circle_of(
-    (path, other): (&Path, ConflictSide),
+    (path, by): (&Path, ConflictSide),
     (last, now, both): (&SettingsBytecode, &SettingsBytecode, &BothStores),
     id: &str,
 ) -> Result<Conflict> {
@@ -523,19 +525,20 @@ fn circle_of(
     let to = place(now).context("A moved instance has a row")?;
     let there = both.other.values().find_map(|store| place(store));
     let there = there.unwrap_or_else(|| was.clone());
-    let (side, others, not) = match other {
-        ConflictSide::Studio => ("the files", "Studio", "editor"),
-        ConflictSide::Editor => ("Studio", "the files", "studio"),
+    let (side, others, other) = match by {
+        ConflictSide::Editor => ("the files", "Studio", ConflictSide::Studio),
+        ConflictSide::Studio => ("Studio", "the files", ConflictSide::Editor),
     };
     let detail = format!(
         "{was}: {side} moved it to {to}, which {others} moved into it; deciding {} puts it at \
-         {there}, and {not} cannot be chosen",
-        other.name()
+         {there}, and {} cannot be chosen",
+        other.name(),
+        by.name()
     );
     let [was, to, there] = [was, to, there].map(Value::String);
-    let (files, studio) = match other {
-        ConflictSide::Studio => (&to, &there),
-        ConflictSide::Editor => (&there, &to),
+    let (files, studio) = match by {
+        ConflictSide::Editor => (&to, &there),
+        ConflictSide::Studio => (&there, &to),
     };
     Ok(Conflict::new(ConflictKind::Parent, path, detail)
         .instance(id, was.as_str().unwrap_or_default().to_string())
@@ -667,7 +670,7 @@ impl MovedAcross {
     pub(super) fn find(
         sides: &SnapshotSides<'_>,
         differences: Option<&HashSet<PathBuf>>,
-        circles: Option<ConflictSide>,
+        (by, are_circles_found): (ConflictSide, bool),
     ) -> Result<Option<Self>> {
         let Some(baseline) = sides.baseline else {
             return Ok(None);
@@ -696,6 +699,7 @@ impl MovedAcross {
             files: ProjectSnapshot::default(),
             differences: differences.cloned(),
             circles: Vec::new(),
+            by,
             away: Vec::new(),
             scripts: Vec::new(),
         };
@@ -712,14 +716,14 @@ impl MovedAcross {
                 bench = Some(Bench::new(sides.editor)?);
             }
             let bench = bench.as_ref().expect("it is made above");
-            if circles.is_some() && both_stores.get().is_none() {
+            if are_circles_found && both_stores.get().is_none() {
                 let _ = both_stores.set(BothStores::read(sides, &last)?);
             }
             let circled = both_stores.get().and_then(Option::as_ref);
             let circled = circled.filter(|both| both.are_circled(&now, &parent, &taken));
-            if let (Some(both), Some(other)) = (circled, circles) {
+            if let Some(both) = circled {
                 let path = changed[&from];
-                let circle = circle_of((path, other), (&last[&from], &now[&to], both), &taken[0])?;
+                let circle = circle_of((path, by), (&last[&from], &now[&to], both), &taken[0])?;
                 found.circles.push(circle);
             }
             let is_circled = circled.is_some();
@@ -754,7 +758,9 @@ impl MovedAcross {
         (now, to): (&SettingsBytecode, &str),
         (parent, taken, is_circled): (String, Vec<String>, bool),
     ) -> Result<()> {
-        let folder = format!("moved{}", short_hash(&format!("{from}\0{to}\0{parent}")));
+        // Both sides can have moved something from there to there.
+        let folder = format!("{:?}\0{from}\0{to}\0{parent}", self.by);
+        let folder = format!("moved{}", short_hash(&folder));
         let mark = format!("{folder}to");
         let mut ops = vec![
             json!({ "op": "add", "service": to, "parent": parent, "name": mark, "class": "Folder", "id": mark }),
