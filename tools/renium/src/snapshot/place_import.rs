@@ -286,6 +286,7 @@ fn stage_services(
         direct_import_dispatcher,
         mut export_services,
     } = prepare_export_execution(src_dir, project_root, (None, None), services, started)?;
+    project_stage.leave_nothing();
     if let Some((guard, stops)) = guard {
         project_stage.guard_local_work(guard, stops);
     }

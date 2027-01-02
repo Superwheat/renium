@@ -1007,9 +1007,10 @@ pub(super) fn watch_build(
     if typescript.process.is_some() {
         initial_args.typescript = ToolPolicy::Never;
     }
-    build_once(loaded, &initial_args, output, true, None)?;
+    // Watched before the build reads them, so that an edit during it is built.
     let mut watcher = FileWatcher::new(4_096)?;
     watcher.set_inputs(&inputs.files, &inputs.directories)?;
+    build_once(loaded, &initial_args, output, true, None)?;
     loop {
         let mut rescan_required = false;
         let mut typescript_cycle_completed = false;

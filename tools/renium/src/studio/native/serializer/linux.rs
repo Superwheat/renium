@@ -1261,7 +1261,10 @@ mod tests {
         let folder = root.join(format!("server-{:x}-{:x}", of.dev(), of.ino()));
         fs::create_dir(&folder).unwrap();
         let shell = crate::tests::support::program_dir("wine-stands").join("wine64-preloader");
-        fs::copy("/bin/sh", &shell).unwrap();
+        // Copied by a process of its own: a program another test starts meanwhile would hold the
+        // file open for writing, and the system runs none that is.
+        let copied = Command::new("cp").arg("/bin/sh").arg(&shell).status();
+        assert!(copied.unwrap().success());
         let wait = |folder: &Path| -> Child {
             let mut waits = Command::new(&shell);
             waits.args(["-c", "read line"]).current_dir(folder);
