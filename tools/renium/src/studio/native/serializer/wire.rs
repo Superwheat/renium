@@ -220,10 +220,8 @@ macro_rules! calls {
             scripts_tried() -> () = super::scripts_tried;
             skip_waits(test: &str) -> () = super::skip_waits;
             weaken(ask: super::Weaken) -> [u64; 2] = super::weaken;
-            history_diagnostic(title: &str) -> Value = super::history_diagnostic;
             register_history(title: &str, token: &str) -> () = register_history;
             observe_terrain(title: &str, relay_path: &[String], catch_up: bool) -> () = super::observe_terrain;
-            platform_package_status(title: &str, target: &PackageTarget) -> PackageActionResult = super::platform_package_status;
             platform_package_action(title: &str, target: &PackageTarget, action: PackageAction, timeout: Duration) -> PackageActionResult = super::platform_package_action;
             evidence() -> Value = evidence;
             hang_box(stop: bool) -> bool = hang_box;

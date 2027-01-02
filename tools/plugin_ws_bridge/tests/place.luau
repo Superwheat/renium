@@ -181,6 +181,18 @@ function module.new(services: { string }, given: { [string]: any }?)
 		add(self)
 		return all
 	end
+	function methods.QueryDescendants(self, selector)
+		local found = {}
+		for _, instance in self:GetDescendants() do
+			for _, className in string.split(selector, ", ") do
+				if instance:IsA(className) then
+					table.insert(found, instance)
+					break
+				end
+			end
+		end
+		return found
+	end
 	function methods.FindFirstChild(self, name, recursive)
 		for _, child in if recursive then self:GetDescendants() else self.state.children do
 			if child.Name == name then return child end
@@ -473,7 +485,7 @@ function module.editor(services: { string }, given: { [string]: any }?, tracked:
 			shouldIgnoreInstance = function() return false end, invalidateRuntimeExportCache = function() end, invalidateTerrainExport = function() end,
 			exportProofGeneration = function() return 0 end, includeExportInstance = function() return true end, neverSerializedClasses = {},
 			exportInclusionUnder = function() return function() return true end end,
-			collisionGroups = { haveChanged = function() return false end },
+			collisionGroups = { haveChanged = function() return false end }, quietValues = place.load("BridgeQuietValues"),
 			terrainProof = { colors = function() return "" end, forget = function() end, wantsObserver = function() return false end, observe = function() end },
 		}, allowed)
 		made.tracker = tracker

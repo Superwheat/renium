@@ -374,64 +374,6 @@ pub(crate) fn studio_drawn(pid: u32, widgets: &[String]) -> Result<Vec<DrawnPane
     platform_studio_drawn(pid, widgets)
 }
 
-/// Hidden diagnostic: runs one package action against a Studio process from
-/// this CLI process, without the daemon, naming the step that failed.
-pub(crate) fn native_package_command(args: crate::cli::NativePackageArgs) -> anyhow::Result<()> {
-    if args.action == "history-register" {
-        let title = target_name(args.pid, "")?;
-        let result = register_history_if_available(args.pid, &title, "renium-diagnostic", false);
-        println!(
-            "{}",
-            match result {
-                Ok(hooked) => serde_json::json!({ "ok": true, "hooked": hooked }),
-                Err(error) => serde_json::json!({ "ok": false, "error": format!("{error:#}") }),
-            }
-        );
-        return Ok(());
-    }
-    if args.action == "history" {
-        let title = target_name(args.pid, "")?;
-        match history_diagnostic(args.pid, &title) {
-            Ok(result) => println!("{result}"),
-            Err(error) => println!(
-                "{}",
-                serde_json::json!({ "ok": false, "error": format!("{error:#}") })
-            ),
-        }
-        return Ok(());
-    }
-    let action = match args.action.as_str() {
-        "status" | "desync" => PackageAction::Desync,
-        "restore" => PackageAction::Restore,
-        other => anyhow::bail!("unknown package action {other}"),
-    };
-    let title = target_name(args.pid, "")?;
-    let target = PackageTarget {
-        path_segments: args.path.split('.').map(str::to_owned).collect(),
-        path_ordinals: Vec::new(),
-        expected_version: args.version,
-    };
-    let result = if args.action == "status" {
-        platform_package_status(args.pid, &title, &target)
-    } else {
-        run_package_action(
-            args.pid,
-            &title,
-            &target,
-            action,
-            Duration::from_secs_f64(args.timeout_seconds),
-        )
-    };
-    match result {
-        Ok(result) => println!("{}", serde_json::to_string(&result)?),
-        Err(error) => println!(
-            "{}",
-            serde_json::json!({ "ok": false, "error": format!("{error:#}") })
-        ),
-    }
-    Ok(())
-}
-
 pub(crate) fn run_package_action(
     pid: u32,
     studio_title: &str,

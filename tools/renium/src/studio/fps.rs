@@ -772,6 +772,47 @@ mod tests {
     }
 
     #[test]
+    fn a_window_counts_as_unlocked_only_while_its_worker_lives() {
+        let dir = crate::tests::support::temp_dir("fps-unlocked");
+        let says = |unlocked| {
+            let status = Status {
+                unlocked,
+                ..Status::default()
+            };
+            let reply = Reply {
+                request: "r1".into(),
+                status,
+            };
+            atomic_write_file(
+                &dir.join("status.json"),
+                &serde_json::to_vec(&reply).unwrap(),
+            )
+            .unwrap();
+        };
+        assert!(!unlocked_in(&dir), "nobody asked yet");
+        says(true);
+        let worker = open_lock(&dir.join("worker.lock")).unwrap();
+        assert!(!unlocked_in(&dir), "what an ended worker left behind");
+        worker.try_lock().unwrap();
+        assert!(unlocked_in(&dir));
+        says(false);
+        assert!(!unlocked_in(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_other_program_is_taken_for_studio() {
+        let own = std::process::id();
+        let args = WorkerArgs {
+            pid: own,
+            identity: identity(own).unwrap(),
+        };
+        let told = run_worker(args).unwrap_err().to_string();
+        assert!(told.ends_with("is not Roblox Studio"), "{told}");
+        assert!(global::is_permanent_apply_error(&told));
+    }
+
+    #[test]
     fn a_counter_that_went_on_is_no_news() {
         let dir = crate::tests::support::temp_dir("fps-worker-news");
         let mut backend = FakeBackend::new();
