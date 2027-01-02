@@ -146,7 +146,7 @@ fn write_number(text: &mut String, number: f64) {
     };
 }
 
-fn write_text(text: &mut String, held: &mlua::String) {
+fn write_text(text: &mut String, held: &mlua::LuaString) {
     let held = held.to_string_lossy();
     text.push_str(&serde_json::Value::String(held).to_string());
 }
@@ -434,18 +434,18 @@ fn add_plain(lua: &Lua, host: &Table) -> mlua::Result<()> {
     )?;
     host.set(
         "hash",
-        lua.create_function(|lua, (name, bytes): (String, mlua::String)| {
+        lua.create_function(|lua, (name, bytes): (String, mlua::LuaString)| {
             let hash = hash(&name, &bytes.as_bytes());
             hash.map(|hash| lua.create_string(hash)).transpose()
         })?,
     )?;
     host.set(
         "base64",
-        lua.create_function(|_, bytes: mlua::String| Ok(STANDARD.encode(bytes.as_bytes())))?,
+        lua.create_function(|_, bytes: mlua::LuaString| Ok(STANDARD.encode(bytes.as_bytes())))?,
     )?;
     host.set(
         "unbase64",
-        lua.create_function(|lua, text: mlua::String| {
+        lua.create_function(|lua, text: mlua::LuaString| {
             // Studio does not mind the bits the last character has left over.
             let config = GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true);
             let engine = GeneralPurpose::new(&base64_fast::alphabet::STANDARD, config);
@@ -455,13 +455,13 @@ fn add_plain(lua: &Lua, host: &Table) -> mlua::Result<()> {
     )?;
     host.set(
         "compress",
-        lua.create_function(|lua, (bytes, level): (mlua::String, i32)| {
+        lua.create_function(|lua, (bytes, level): (mlua::LuaString, i32)| {
             lua.create_string(zstd::encode_all(&*bytes.as_bytes(), level)?)
         })?,
     )?;
     host.set(
         "decompress",
-        lua.create_function(|lua, bytes: mlua::String| {
+        lua.create_function(|lua, bytes: mlua::LuaString| {
             let bytes = zstd::decode_all(&*bytes.as_bytes()).ok();
             bytes.map(|bytes| lua.create_string(bytes)).transpose()
         })?,

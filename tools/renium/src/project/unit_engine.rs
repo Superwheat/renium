@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
+use mlua::chunk::Compiler;
 use mlua::ffi;
-use mlua::{Compiler, Function, Lua, Table};
+use mlua::{Function, Lua, Table};
 
 /// The globals whose members change while a script runs. All others are looked
 /// up once, when it is loaded.
@@ -276,6 +277,7 @@ struct Call {
     base: *mut c_void,
     function: *mut *const Closure,
     top: *mut c_void,
+    code: *const c_void,
     next: *const c_uint,
     results: c_int,
     flags: c_uint,

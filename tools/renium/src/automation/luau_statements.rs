@@ -31,7 +31,7 @@ enum After {
     Needs,
     /// A `>`, which ends a type or compares two values.
     Angle,
-    /// A word such as `type`, which is a name or belongs to what follows.
+    /// A word such as `type` or `const`, which is a name or belongs to what follows.
     Word,
 }
 
@@ -290,7 +290,7 @@ impl Scanner<'_> {
                 if starts {
                     self.begin();
                 }
-                let goes_on = attribute || word == b"type" || word == b"export";
+                let goes_on = attribute || matches!(word, b"type" | b"export" | b"const");
                 if goes_on {
                     After::Word
                 } else {

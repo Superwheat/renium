@@ -59,7 +59,7 @@ use crate::snapshot::types::{
 };
 use crate::studio::bridge::{
     BridgeChunk, BridgeServer, ChunkFetchMetrics, DEFAULT_EXPORT_CHUNK_SIZE,
-    MAX_BRIDGE_CHUNK_BYTES, SourceBatchMap, for_request, while_asking,
+    MAX_BRIDGE_CHUNK_BYTES, SourcesByIndex, for_request, while_asking,
 };
 use crate::system::files::sanitize_name;
 use crate::system::files::{OnDrop, fnv1a_hex};
@@ -2297,14 +2297,14 @@ mod native_identity_tests {
 
     #[test]
     fn script_sources_follow_identity_remapping() {
-        let mut sources = SourceBatchMap::default();
-        sources.by_index.insert(2, "first".to_string());
-        sources.by_index.insert(3, "second".to_string());
+        let mut sources = SourcesByIndex::default();
+        sources.insert(2, "first".to_string());
+        sources.insert(3, "second".to_string());
 
         remap_script_source_indices(&mut sources, &[0, 2, 1]).unwrap();
 
-        assert_eq!(sources.by_index.get(&2).map(String::as_str), Some("second"));
-        assert_eq!(sources.by_index.get(&3).map(String::as_str), Some("first"));
+        assert_eq!(sources.get(&2).map(String::as_str), Some("second"));
+        assert_eq!(sources.get(&3).map(String::as_str), Some("first"));
     }
 
     #[test]
@@ -3157,11 +3157,11 @@ fn remap_native_overlay_items(
 }
 
 fn remap_script_source_indices(
-    source_map: &mut SourceBatchMap,
+    source_map: &mut SourcesByIndex,
     native_index_by_overlay_index: &[usize],
 ) -> Result<()> {
-    let by_overlay_index = std::mem::take(&mut source_map.by_index);
-    source_map.by_index.reserve(by_overlay_index.len());
+    let by_overlay_index = std::mem::take(source_map);
+    source_map.reserve(by_overlay_index.len());
     for (overlay_index, source) in by_overlay_index {
         let native_index = overlay_index
             .checked_sub(1)
@@ -3169,7 +3169,7 @@ fn remap_script_source_indices(
             .copied()
             .context("Script source instance index is out of range")?
             + 1;
-        if source_map.by_index.insert(native_index, source).is_some() {
+        if source_map.insert(native_index, source).is_some() {
             bail!("Script source identity map contains a duplicate index");
         }
     }

@@ -1279,6 +1279,38 @@ mod tests {
         assert!(client_selector(&json!({"gameId":0, "placeId":0})).is_none());
     }
 
+    /// Several places without one chosen is another refusal than no project,
+    /// and only a command that makes projects gets along without one.
+    #[test]
+    fn a_folder_without_a_chosen_project_says_what_is_missing() {
+        let root = crate::tests::support::temp_dir("bind-without-project");
+        let bound = |asked: Value| {
+            let mut asked = asked;
+            asked["root"] = json!(root);
+            bind_offline(&State::default(), &asked).map_err(|failure| failure.0.c)
+        };
+        let made = bound(json!({"bootstrap": true})).unwrap();
+        assert_eq!(made["initialized"], json!(false), "{made}");
+        assert!(!root.join(config::PROJECT_FILE_NAME).exists());
+
+        for place in ["arena", "lobby"] {
+            fs::create_dir(root.join(place)).unwrap();
+        }
+        let places = json!({"arena": {"root": "arena"}, "lobby": {"root": "lobby"}});
+        let manifest = root.join(crate::project::experience::EXPERIENCE_FILE);
+        fs::write(&manifest, json!({ "places": places }).to_string()).unwrap();
+        assert_eq!(bound(json!({})).unwrap_err(), "ambiguous_place");
+        assert_eq!(bound(json!({"place": "shop"})).unwrap_err(), "no_project");
+        let all = bound(json!({"experienceOnly": true})).unwrap();
+        assert!(
+            all["project"]
+                .as_str()
+                .unwrap()
+                .ends_with("renium.experience.json"),
+            "{all}"
+        );
+    }
+
     /// On a Mac Studio names its document below `/System/Volumes/Data`.
     #[cfg(unix)]
     #[test]
