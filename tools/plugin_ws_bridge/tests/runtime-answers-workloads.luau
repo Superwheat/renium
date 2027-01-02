@@ -723,3 +723,71 @@ do
 	assert(part.Parent == home and part.Size == 12 and told() == "", "in a test nothing is an edit")
 	equal(`{contexts.runtime.watchDrawing()} {view.keepReal} {view.level()} {view.enlarge({}, { 1, 2 }).quality}`, "drawn real 4 lent 4", "what a player sees")
 end
+
+-- A model goes to the program in pieces, a whole place without what every
+-- place has; a publish ends with the session that asked for it.
+do
+	local packed, made, published, looked = nil, nil, nil, 0
+	local serialization = {
+		SerializeInstancesAsync = function(_, roots)
+			local names = {}
+			for _, one in roots do table.insert(names, one.Name) end
+			packed = (packed or 0) + 1
+			return buffer.fromstring(table.concat(names, " "))
+		end,
+		DeserializeInstancesAsync = function(_, bytes) return { `made of {buffer.tostring(bytes)}` } end,
+	}
+	local game = { GetService = function() return serialization end }
+	local function child(name, class, unsaved) return { Name = name, Archivable = not unsaved, Parent = game, IsA = function(_, asked) return asked == class end } end
+	local service = child("Workspace", "Workspace")
+	service.GetChildren = function() return { child("Shop", "Model"), child("Terrain", "Terrain"), child("Camera", "Camera"), child("Own", "Part", true), child("Base", "Part") } end
+	local config = { bridgeMethodHandlers = {}, bridgeRuntimeId = "here", serializeEditorValue = function(value) return `value {value}` end, creatorApi = {}, moveQuietly = {},
+		studioChanges = { quiet = { look = function() looked += 1 end } },
+		looks = { find = function(path, whole)
+			assert(whole)
+			if path == "Workspace" then return service elseif path == "Workspace.Shop" then return { Name = "Shop", Parent = service } end
+			return nil, `no {path}`
+		end } }
+	local function coded(mark) return function(_, bytes) return buffer.fromstring(mark .. buffer.tostring(bytes)) end end
+	luau.load(slice("\tlocal playEdits = whenNeeded(", "\tConfig.bridgeMethodHandlers.recordSyncCompletion = ")
+		.. slice("\tConfig.bridgeMethodHandlers.beginEditorBinaryExport = ", "\tConfig.bridgeMethodHandlers.awaitEditorBinaryExport = "), { environment = {
+		Config = config, game = game, IdentityModule = {}, ValueEqualityModule = {}, leases = {}, RuntimeApi = {}, sessionLock = { validate = function(generation) return generation == 3 end },
+		whenNeeded = function(_, context) made = context return {} end, editorSync = { storedInstance = function(service, id) return `{service} {id}` end, beginBinaryExport = function(params) return `{params} after {looked}` end },
+		requireChildModule = function(name)
+			return if name == "BridgePublish" then { run = function(params, context) published = context return params end } else { decodeValue = function(raw, as) return `{raw} as {as}` end }
+		end,
+		EncodingService = { Base64Encode = coded("+"), Base64Decode = coded("-") },
+		ChunkingModule = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeChunking.module.luau"), { environment = { game = game, os = os } })(),
+	} })()
+	equal(`{made.storedInstance("Workspace", 7)}, {made.serializeValue(3)}, {made.decodeValue("raw", "Color3")}, {made.pack({ Name = "Shop" })}, {made.unpack("Shop")}`,
+		"Workspace 7, value 3, raw as Color3, +Shop, made of -Shop", "what edits of a test go by")
+	local handlers = config.bridgeMethodHandlers
+	packed = nil
+	local first = handlers.packModel({ path = "Workspace", chunkStart = 1, maxLen = 6 })
+	local second = handlers.packModel({ path = "Workspace", chunkStart = first.nextStart, maxLen = 60 })
+	equal(`{first.chunk}{second.chunk} {packed} {config.packedModel}`, "+Shop Base 1 nil", "a whole service, read once")
+	equal(handlers.packModel({ path = "Workspace.Shop", chunkStart = 1, maxLen = 60 }).chunk, "+Shop", "one instance")
+	local ok, problem = pcall(handlers.packModel, { path = "Workspace.Gone", chunkStart = 1, maxLen = 60 })
+	equal(`{ok} {problem}`, "false no Workspace.Gone", "what is not there")
+	equal(handlers.publishPlace("place", 3), "place", "a publish")
+	published.assertSessionOwnership()
+	handlers.publishPlace("place", 4)
+	assert(not pcall(published.assertSessionOwnership), "a session that has ended publishes nothing")
+	equal(handlers.beginEditorBinaryExport("asked"), "asked after 1", "values Studio changed without a word are looked for first")
+end
+
+-- The names of an enum's values come from the list of the types, and from
+-- Studio for an enum that is newer than that list.
+do
+	local asked = 0
+	local names = luau.load(slice("\tlocal function enumDatabaseName(", "\tConfig.getEditorBinaryEnumValueNames = ") .. "return getEnumValueNames", { environment = {
+		ENUM_VALUE_NAMES_BY_TYPE_CACHE = {}, RbxDomDatabase = { Enums = { Material = { items = { Plastic = 256, Wood = 512 } } } },
+		Enum = { Newer = { GetEnumItems = function()
+			asked += 1
+			return { { Value = 3, Name = "Third" } }
+		end } },
+	} })()
+	equal(`{names("Enum.Material")["512"]} {names("Material")["256"]}`, "Wood Plastic", "one that is known")
+	equal(`{names("Enum.Newer")["3"]} {names("Enum.Newer")["3"]} {asked}`, "Third Third 1", "one that Studio has alone, asked for once")
+	equal(`{names("Enum.Nothing")} {names("Enum.Nothing")}`, "false false", "one that nobody knows")
+end
