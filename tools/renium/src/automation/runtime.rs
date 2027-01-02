@@ -2814,7 +2814,7 @@ fn studio_status_result(
     });
     let mut changed_at = None;
     if let Some(state) = studio_state {
-        for key in ["teamCreate", "placeVersion"] {
+        for key in ["teamCreate", "placeVersion", "graphics"] {
             if let Some(value) = state.get(key).filter(|value| !value.is_null()) {
                 result[key] = value.clone();
             }
@@ -3309,9 +3309,13 @@ fn automation_dispatch_operation(
                 BridgeTarget::Edit
             };
             let pid = bridge.studio_pid_for_selector(target, player)?;
-            let action = serde_json::from_value(
+            let action: crate::studio::fps::Action = serde_json::from_value(
                 parameters.get("action").cloned().unwrap_or(json!("status")),
             )?;
+            if target != BridgeTarget::Edit && action.most() > 0 {
+                let runtime = bridge.runtime_pin_for_selector(target, player)?.runtime_id;
+                return crate::studio::fps::cap_in_test(bridge, runtime, pid, action);
+            }
             crate::studio::fps::command(pid, action)
         }
         op::PULL => {
@@ -3673,7 +3677,7 @@ fn automation_dispatch_with_retry(
 /// Sends a place that just opened the files it had taken and was not saved
 /// with, or `only_as_synced` those nobody changed since. The answer's note
 /// names them, or what a push that did not go through left missing.
-fn push_lost_work(
+pub(super) fn push_lost_work(
     context: &automation::BoundContext,
     state: &automation::State,
     bridge: &BridgeServer,
@@ -5228,16 +5232,22 @@ fn restore_studio_for_request(
     if let Some(outdated) = studio.and_then(crate::studio::diagnosis::outdated_studio) {
         crate::daemon::emit_request_notice(&outdated);
     }
-    if !state
-        .live_sync()
-        .enabled(&context, bridge)
-        .map_err(automation_failure)?
-    {
-        let lost =
-            automation::reconcile::lost_work(&context, bridge).map_err(automation_failure)?;
-        if !lost.paths.is_empty() && state.first_told_lost(&context) {
-            crate::daemon::emit_request_notice(&lost.told());
-        }
+    tell_lost_work(&context, state, bridge).map_err(automation_failure)
+}
+
+/// Says what the place of a Studio lost, where Live Sync does not send it again
+/// and nothing said it before.
+pub(super) fn tell_lost_work(
+    context: &automation::BoundContext,
+    state: &automation::State,
+    bridge: &BridgeServer,
+) -> Result<()> {
+    if state.live_sync().enabled(context, bridge)? {
+        return Ok(());
+    }
+    let lost = automation::reconcile::lost_work(context, bridge)?;
+    if !lost.paths.is_empty() && state.first_told_lost(context) {
+        crate::daemon::emit_request_notice(&lost.told());
     }
     Ok(())
 }
@@ -8045,6 +8055,38 @@ mod tests {
     }
 
     #[test]
+    fn a_place_that_two_commands_ask_for_together_opens_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static LAUNCHES: AtomicUsize = AtomicUsize::new(0);
+        if !crate::tests::support::runs_for_a_new_user(
+            "automation::runtime::tests::a_place_that_two_commands_ask_for_together_opens_once",
+        ) {
+            return;
+        }
+        let root = reopen_project("opened-together", None);
+        let (bridge, state) = (
+            crate::studio::bridge::routing_tests::fixture(),
+            automation::State::default(),
+        );
+        let context = bind_as_command(&state, &bridge, &root, op::STUDIO_OPEN, &json!({}));
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    TEST_LAUNCH.set(Some(|target, _| {
+                        LAUNCHES.fetch_add(1, Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_millis(300));
+                        json!({ "ok": true, "pid": std::process::id(), "target": target })
+                    }));
+                    let place = published(10, 5);
+                    reuse_or_launch(&context, place, &state, &bridge, true, Kind::Headless)
+                        .unwrap();
+                });
+            }
+        });
+        assert_eq!(LAUNCHES.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn a_project_goes_on_with_its_open_place_under_another_name() {
         use crate::automation::reconcile::synced_files;
         use crate::studio::bridge::routing_tests::{connect, edit_info, fixture, name_places};
@@ -8078,6 +8120,34 @@ mod tests {
             automation::studio_target_for_root(&root),
             Some(published(10, 7))
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_studio_that_kept_its_older_plugin_over_an_update_says_so() {
+        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
+        let root = reopen_project("older-plugin", None);
+        let (bridge, state) = (Arc::new(fixture()), automation::State::default());
+        let mut info = edit_info("old", 5);
+        info.bridge_version = "0.6.4".into();
+        let _old = connect(&bridge, 0, info);
+        let context = bind_as_command(&state, &bridge, &root, op::INPUT, &json!({}));
+        assert_eq!(context.runtime_id.as_deref(), Some("old"));
+        let request = json!({ "v": 1, "id": 1, "op": op::INPUT, "cx": context.id, "p": {} });
+        let request = serde_json::from_value(request).unwrap();
+        let told = || {
+            let notices = crate::daemon::fixture_request_notices(Default::default());
+            let restored = restore_studio_for_request(&request, &state, &bridge, 0.1);
+            assert!(restored.is_ok());
+            notices()
+        };
+        let first = told();
+        let hint = "This Studio still runs the plugin of Renium 0.6.4: ";
+        assert!(first[0].starts_with(hint), "{first:?}");
+        assert!(first[0].ends_with("restart Studio with `rbx sx --save` and `rbx ro`"));
+        assert_eq!(told(), [""; 0]);
+        let status = studio_status_result(&context, &json!({}), None, &bridge, 0.1);
+        assert_eq!(status["clients"][0]["outdated"], first[0]);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -8558,7 +8628,7 @@ mod tests {
                 let launch = crate::studio::automation::TestLaunch {
                     nonce: "gate-launch".into(),
                     edit_runtime_id: "gate-a".into(),
-                    net: None,
+                    every: Default::default(),
                     first: true,
                     lent: false,
                 };
@@ -9106,6 +9176,17 @@ mod tests {
             line::serve(studio, &ask)
         });
         assert!(begun.is_ok_and(|begun| begun["yours"] == true));
+        let status = automation_dispatch_managed(
+            op::STUDIO_STATUS,
+            &context,
+            &json!({}),
+            &studios.state,
+            &studios.bridge,
+            0.1,
+            true,
+        );
+        let status = status.unwrap_or_else(|failure| panic!("{}", failure.0.m));
+        assert!(status["turn"].as_str().unwrap().contains("lamps"));
         let review = |operation, parameters| json!({ "reviewId": studios.state.prepare_review(&context, operation, parameters) });
         let enters = |turn: &str, context: &automation::BoundContext, op: u16, p: &Value| {
             let request = json!({ "v": 1, "id": 1, "op": op, "cx": context.id, "p": p });

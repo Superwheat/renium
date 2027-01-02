@@ -857,6 +857,58 @@ fn receive_editor_binary_export_batch_payload(
     Ok(bytes)
 }
 
+/// Takes the export of each of the first `remaining` services out of `bytes`:
+/// their number, the length of each and then the exports. Returns how many they
+/// are, and their length together.
+fn take_export_batch(
+    bytes: Vec<u8>,
+    remaining: &[String],
+    parts: &mut HashMap<String, NativeBinaryBatchPart>,
+) -> Result<(usize, usize)> {
+    if bytes.len() < 4 {
+        bail!("Studio native export batch omitted its header");
+    }
+    let batch_count =
+        u32::from_le_bytes(bytes[0..4].try_into().expect("four-byte batch count")) as usize;
+    if batch_count == 0 || batch_count > remaining.len() {
+        bail!("Studio native export batch returned an invalid service count");
+    }
+    let header_bytes = 4 + batch_count * 4;
+    if header_bytes > bytes.len() {
+        bail!("Studio native export batch has a truncated header");
+    }
+    let bytes = Arc::<[u8]>::from(bytes);
+    let mut byte_offset = header_bytes;
+    for (index, service) in remaining.iter().take(batch_count).enumerate() {
+        let length_offset = 4 + index * 4;
+        let length = u32::from_le_bytes(
+            bytes[length_offset..length_offset + 4]
+                .try_into()
+                .expect("four-byte batch length"),
+        ) as usize;
+        if length == 0 {
+            bail!("Studio native export batch contains an empty service payload");
+        }
+        let end = byte_offset
+            .checked_add(length)
+            .filter(|end| *end <= bytes.len())
+            .context("Studio native export batch contains an invalid service length")?;
+        let part = NativeBinaryBatchPart {
+            bytes: Arc::clone(&bytes),
+            start: byte_offset,
+            end,
+        };
+        if parts.insert(service.clone(), part).is_some() {
+            bail!("Studio native export batch duplicated a service");
+        }
+        byte_offset = end;
+    }
+    if byte_offset != bytes.len() {
+        bail!("Studio native export batch contains trailing data");
+    }
+    Ok((batch_count, byte_offset - header_bytes))
+}
+
 fn receive_editor_binary_export_batches(
     bridge: &BridgeServer,
     export_id: &str,
@@ -875,54 +927,9 @@ fn receive_editor_binary_export_batches(
             remaining,
             serialization_complete,
         )?;
-        if bytes.len() < 4 {
-            bail!("Studio native export batch omitted its header");
-        }
-        let batch_count =
-            u32::from_le_bytes(bytes[0..4].try_into().expect("four-byte batch count")) as usize;
-        if batch_count == 0 || batch_count > remaining.len() {
-            bail!("Studio native export batch returned an invalid service count");
-        }
-        let header_bytes = 4 + batch_count * 4;
-        if header_bytes > bytes.len() {
-            bail!("Studio native export batch has a truncated header");
-        }
-        let bytes = Arc::<[u8]>::from(bytes);
-        let mut byte_offset = header_bytes;
-        for (index, service) in remaining.iter().take(batch_count).enumerate() {
-            let length_offset = 4 + index * 4;
-            let length = u32::from_le_bytes(
-                bytes[length_offset..length_offset + 4]
-                    .try_into()
-                    .expect("four-byte batch length"),
-            ) as usize;
-            if length == 0 {
-                bail!("Studio native export batch contains an empty service payload");
-            }
-            let end = byte_offset
-                .checked_add(length)
-                .filter(|end| *end <= bytes.len())
-                .context("Studio native export batch contains an invalid service length")?;
-            if parts
-                .insert(
-                    service.clone(),
-                    NativeBinaryBatchPart {
-                        bytes: Arc::clone(&bytes),
-                        start: byte_offset,
-                        end,
-                    },
-                )
-                .is_some()
-            {
-                bail!("Studio native export batch duplicated a service");
-            }
-            payload_bytes += length;
-            byte_offset = end;
-        }
-        if byte_offset != bytes.len() {
-            bail!("Studio native export batch contains trailing data");
-        }
-        service_offset += batch_count;
+        let (services, length) = take_export_batch(bytes, remaining, &mut parts)?;
+        payload_bytes += length;
+        service_offset += services;
     }
     if verbose_timing_logs() {
         println!(
@@ -7912,6 +7919,60 @@ mod source_change_tests {
         let refused = json!({ "ok": false, "error": "locked" });
         let error = push(refused).0.unwrap_err().to_string();
         assert!(error.ends_with("push batch: locked"), "{error}");
+    }
+
+    #[test]
+    fn exports_of_several_services_are_taken_apart_or_refused() {
+        let services = ["Workspace", "Lighting", "Teams"].map(str::to_string);
+        let taken = |count: u32, lengths: &[u32], payload: &[u8]| {
+            let header = [count].into_iter().chain(lengths.iter().copied());
+            let mut bytes = Vec::from_iter(header.flat_map(u32::to_le_bytes));
+            bytes.extend(payload);
+            let mut parts = HashMap::new();
+            let told = take_export_batch(bytes, &services, &mut parts);
+            let of = |name: &String| {
+                let part = parts.get(name)?;
+                Some(part.bytes[part.start..part.end].to_vec())
+            };
+            (
+                told.map_err(|error| error.to_string()),
+                services.each_ref().map(of),
+            )
+        };
+        let (told, [workspace, lighting, teams]) = taken(2, &[3, 2], b"abcde");
+        assert_eq!(told, Ok((2, 5)));
+        assert_eq!(
+            [workspace, lighting, teams],
+            [Some(b"abc".to_vec()), Some(b"de".to_vec()), None]
+        );
+        for (count, lengths, payload, why) in [
+            (0, &[][..], &b""[..], "an invalid service count"),
+            (4, &[1, 1, 1, 1], b"abcd", "an invalid service count"),
+            (3, &[1], b"", "a truncated header"),
+            (2, &[3, 0], b"abc", "an empty service payload"),
+            (2, &[3, 3], b"abcde", "an invalid service length"),
+            (2, &[3, 1], b"abcde", "trailing data"),
+        ] {
+            let told = taken(count, lengths, payload).0.unwrap_err();
+            assert!(told.ends_with(why), "{told}");
+        }
+        let mut parts = HashMap::new();
+        let mut take =
+            || take_export_batch([1, 0, 0, 0, 1, 0, 0, 0, 7].into(), &services, &mut parts);
+        assert!(take().is_ok());
+        assert!(
+            take()
+                .unwrap_err()
+                .to_string()
+                .ends_with("duplicated a service")
+        );
+        let short = take_export_batch(vec![1, 0], &services, &mut HashMap::new());
+        assert!(
+            short
+                .unwrap_err()
+                .to_string()
+                .ends_with("omitted its header")
+        );
     }
 
     #[test]

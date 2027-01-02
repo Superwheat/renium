@@ -135,3 +135,12 @@ test("An instance copied or moved into another service shows before it is pushed
   assert.deepEqual(ran, ["clone Workspace -i a --to-service Lighting", "mv Workspace -i a --to-service Lighting"]);
   assert.deepEqual(steps, ["show copied", "push", "show moved", "push"]);
 });
+
+test("An instance can be worked on while its service is read again, as right after a rename", async () => {
+  const model = new FileExplorerModel();
+  const door = (settingsFile: string) => ({ kind: "instance", treeId: "Workspace:a", service: "Workspace", settingsId: "a", settingsFile, loaded: true, detailsLoaded: true, children: [] }) as never;
+  const here = door(path.join("test", "src", "Workspace.renium"));
+  assert.equal(await model.ensureLoaded(here), here);
+  assert.equal(await model.loadDetails(here), here);
+  await assert.rejects(model.ensureLoaded(door(path.join("other", "src", "Workspace.renium"))), /no longer belongs/);
+});

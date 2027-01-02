@@ -41,6 +41,9 @@ struct Hold {
     /// The process that holds it, and how many measurements want that.
     by: u32,
     users: usize,
+    /// Whether it is held also while nobody measures it.
+    #[serde(default)]
+    stays: bool,
     before: Vec<usize>,
     group: Vec<usize>,
 }
@@ -66,10 +69,30 @@ fn notes() -> Result<PathBuf> {
 /// somebody has chosen the processors of this program already.
 pub(crate) fn hold(pid: u32) -> Option<Held> {
     let mut holds = HOLDS.lock_recover();
+    let processors = take(&mut holds, pid, |hold| hold.users += 1)?;
+    Some(Held { pid, processors })
+}
+
+/// Keeps a slowed player where a measured one is held, for as long as it is slow:
+/// on another group, or on a sleeping one, the same slowness would be another.
+pub(crate) fn stay(pid: u32, stays: bool) {
+    let mut holds = HOLDS.lock_recover();
+    if stays || holds.contains_key(&pid) {
+        take(&mut holds, pid, |hold| hold.stays = stays);
+        end(&mut holds, pid);
+    }
+}
+
+/// Changes who wants a program held, and holds it when nobody did yet.
+fn take(
+    holds: &mut BTreeMap<u32, Hold>,
+    pid: u32,
+    change: impl FnOnce(&mut Hold),
+) -> Option<Vec<usize>> {
     if let Some(hold) = holds.get_mut(&pid) {
-        hold.users += 1;
-        let processors = hold.group.clone();
-        return Some(Held { pid, processors });
+        change(hold);
+        let _ = hold.note(pid);
+        return Some(hold.group.clone());
     }
     // A chunk that goes on timing outlives a Studio that is closed meanwhile.
     holds.retain(|pid, hold| {
@@ -78,17 +101,21 @@ pub(crate) fn hold(pid: u32) -> Option<Held> {
             false
         }
     });
-    let groups = GROUPS.get_or_init(platform::groups).clone();
-    let before = platform::allowed(pid).unwrap_or_default();
-    let used = holds.values().map(|hold| &hold.group[..]);
-    let group = choose(groups, &before, used, &platform::asleep());
     let mut hold = Hold {
         identity: update::process_start_identity(pid)?,
         by: std::process::id(),
-        users: 1,
-        before,
-        group: group.unwrap_or_default(),
+        users: 0,
+        stays: false,
+        before: platform::allowed(pid).unwrap_or_default(),
+        group: Vec::new(),
     };
+    change(&mut hold);
+    let groups = GROUPS.get_or_init(platform::groups).clone();
+    let used = holds
+        .values()
+        .filter(|other| other.users > 0 && !hold.stays);
+    let used = used.map(|hold| &hold.group[..]);
+    hold.group = choose(groups, &hold.before, used, &platform::asleep()).unwrap_or_default();
     hold.note(pid).ok()?;
     if !hold.group.is_empty() && !platform::keep_on(pid, &hold.before, &hold.group) {
         hold.group.clear();
@@ -96,7 +123,18 @@ pub(crate) fn hold(pid: u32) -> Option<Held> {
     }
     let processors = hold.group.clone();
     holds.insert(pid, hold);
-    Some(Held { pid, processors })
+    Some(processors)
+}
+
+/// Lets go of a program that nobody wants held any more.
+fn end(holds: &mut BTreeMap<u32, Hold>, pid: u32) {
+    let unwanted = |hold: &Hold| hold.users == 0 && !hold.stays;
+    if holds.get(&pid).is_some_and(unwanted)
+        && let Some(hold) = holds.remove(&pid)
+    {
+        hold.let_go(pid);
+        forget(pid);
+    }
 }
 
 /// The processors of everything that is measured now.
@@ -104,7 +142,8 @@ fn measured() -> Option<Vec<usize>> {
     let notes = fs::read_dir(notes().ok()?).ok()?.flatten();
     let holds = notes.filter_map(|note| {
         let (pid, hold) = read(&note.path())?;
-        (crate::daemon::is_process_alive(hold.by) && hold.lives(pid)).then_some(hold.group)
+        let is_measured = hold.users > 0 && crate::daemon::is_process_alive(hold.by);
+        (is_measured && hold.lives(pid)).then_some(hold.group)
     });
     holds.reduce(|all, group| [all, group].concat())
 }
@@ -243,15 +282,9 @@ impl Held {
 impl Drop for Held {
     fn drop(&mut self) {
         let mut holds = HOLDS.lock_recover();
-        let Some(hold) = holds.get_mut(&self.pid) else {
-            return;
-        };
-        hold.users -= 1;
-        if hold.users == 0
-            && let Some(hold) = holds.remove(&self.pid)
-        {
-            hold.let_go(self.pid);
-            forget(self.pid);
+        if holds.contains_key(&self.pid) {
+            take(&mut holds, self.pid, |hold| hold.users -= 1);
+            end(&mut holds, self.pid);
         }
     }
 }
@@ -785,6 +818,7 @@ mod tests {
                 identity: update::process_start_identity(pid).unwrap(),
                 by,
                 users,
+                stays: false,
                 before: all.clone(),
                 group: group.to_vec(),
             };
@@ -806,6 +840,16 @@ mod tests {
         assert_eq!(now(), group, "another measurement goes on");
         drop(two);
         assert_eq!(now(), all);
+
+        HOLDS.lock_recover().insert(pid, held(0, 0));
+        stay(pid, true);
+        assert_eq!(measured(), None, "a slow player that nobody measures");
+        drop(hold(pid).unwrap());
+        assert_eq!(now(), group, "it is still slow");
+        let beside = hold(other.0.id()).unwrap();
+        stay(pid, false);
+        assert_eq!(now(), all);
+        drop(beside);
 
         held(std::process::id(), 1);
         release_left().unwrap();

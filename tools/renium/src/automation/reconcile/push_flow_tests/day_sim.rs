@@ -3389,6 +3389,30 @@ fn a_script_edited_after_its_save_is_missed_when_the_place_opens_again() -> Resu
         "{:?}",
         lost.paths
     );
+    for opened_it in [false, true] {
+        let state = crate::automation::State::default();
+        if opened_it {
+            // The command that opened the place tells what it could not send.
+            let sent = crate::automation::runtime::push_lost_work(
+                day.context,
+                &state,
+                day.bridge,
+                0.1,
+                false,
+            );
+            let sent = sent.unwrap_or_else(|failure| panic!("{}", failure.0.m));
+            assert_eq!(
+                (&sent["ok"], &sent["note"]),
+                (&json!(false), &json!(lost.told()))
+            );
+        }
+        let notices = crate::daemon::fixture_request_notices(Default::default());
+        for _ in 0..2 {
+            crate::automation::runtime::tell_lost_work(day.context, &state, day.bridge)?;
+        }
+        let told = notices().into_iter().filter(|line| *line == lost.told());
+        assert_eq!(told.count(), usize::from(!opened_it));
+    }
     Ok(())
 }
 
@@ -4365,6 +4389,76 @@ fn what_both_sides_moved_into_one_another_by_another_service_is_asked_about() ->
     Ok(())
 }
 
+/// The files and Studio each moved something into the same folder of another
+/// service, which the files moved into what Studio put there.
+#[test]
+fn what_both_sides_moved_to_one_place_is_settled_by_the_decisions() -> Result<()> {
+    let below = [
+        ("home", "Home", "Folder", "root"),
+        ("door", "Door", "Folder", "home"),
+        ("lamp", "Lamp", "Folder", "home"),
+        ("hall", "Hall", "Folder", "root2"),
+        ("junk", "Junk", "Folder", "root2"),
+    ];
+    let services = ["ReplicatedStorage", "ServerStorage"];
+    for both_moved_lamp in [false, true] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(&fixture, &below)?;
+        day.move_row("door", services, "hall")?;
+        if both_moved_lamp {
+            day.move_row("lamp", [services[0]; 2], "root")?;
+            studio_moves(&day, &[["lamp", "junk"]]);
+        }
+        day.move_row("hall", [services[1], services[0]], "home")?;
+        studio_moves(&day, &[["home", "hall"]]);
+        let [edited, _] = day.stand()?;
+        let answer = day.run("ps")?;
+        assert!(answer.contains("cannot be chosen"), "{answer}");
+        day.start_deciding(ConflictSide::Editor)?;
+        assert_eq!(day.stand()?, [edited.clone(), edited], "{both_moved_lamp}");
+    }
+    Ok(())
+}
+
+/// The decisions for the files' moves would put a folder into itself by what
+/// Studio moved, which is told, and the other decision goes through.
+#[test]
+fn decisions_that_cannot_be_applied_together_are_told_as_such() -> Result<()> {
+    let below = [
+        ("home", "Home", "ModuleScript", "root"),
+        ("hall", "Hall", "ModuleScript", "root2"),
+        ("yard", "Yard", "Folder", "root2"),
+        ("room", "Room", "Folder", "home"),
+        ("door", "Door", "Folder", "root"),
+        ("lamp", "Lamp", "Folder", "door"),
+    ];
+    let services = ["ReplicatedStorage", "ServerStorage"];
+    let fixture = day_fixture()?;
+    let mut day = day_of(&fixture, &below)?;
+    day.move_row("door", [services[0]; 2], "room")?;
+    day.move_row("home", services, "hall")?;
+    day.move_row("hall", [services[1]; 2], "yard")?;
+    studio_moves(&day, &[["yard", "lamp"], ["hall", "room"]]);
+    day.run("ps")?;
+    let before = day.stand()?;
+    let refused = day.start_deciding(ConflictSide::Editor).unwrap_err();
+    let refused = refused.to_string();
+    assert!(refused.contains("cannot be applied together"), "{refused}");
+    assert!(!refused.contains("changed since"), "{refused}");
+    assert_eq!(day.stand()?, before);
+    let mut configuration = writing_pair();
+    let asked = day.start(writing_pair())?;
+    let side = |conflict: &Conflict| conflict.only.unwrap_or(ConflictSide::Studio);
+    let sides = (asked.conflicts.iter()).map(|conflict| (conflict.id.clone(), side(conflict)));
+    configuration.decisions = sides.collect();
+    day.arm();
+    assert_eq!(day.start(configuration)?.error, None);
+    let [files, studio] = day.stand()?;
+    assert_eq!(files, studio);
+    assert_eq!(files.len(), below.len(), "{files:?}");
+    Ok(())
+}
+
 #[test]
 fn what_studio_put_into_a_script_goes_with_it_to_another_service() -> Result<()> {
     let mut checks = Cases::default();
@@ -4581,10 +4675,13 @@ fn a_reference_stays_where_its_target_has_another_name_in_a_service_that_is_not_
 {
     let named = "ps instances/ServerStorage.renium src/ServerStorage";
     let mut checks = Cases::default();
-    for (command, by_id, swapped) in ["ps -s ServerStorage", named]
+    for (command, by_id, swapped, is_new) in ["ps -s ServerStorage", named]
         .into_iter()
         .flat_map(|command| [false, true].map(|by_id| (command, by_id)))
         .flat_map(|(command, by_id)| [false, true].map(|swapped| (command, by_id, swapped)))
+        .flat_map(|(command, by_id, swapped)| {
+            [false, true].map(|is_new| (command, by_id, swapped, is_new))
+        })
     {
         checks.add(move |_| {
             let fixture = day_fixture()?;
@@ -4598,7 +4695,8 @@ fn a_reference_stays_where_its_target_has_another_name_in_a_service_that_is_not_
                     ("early", "Early", "ObjectValue", "root2"),
                 ],
             )?;
-            (day.studio.borrow_mut().nodes.get_mut("early").unwrap()).value = Some("kit".into());
+            (day.studio.borrow_mut().nodes.get_mut("early").unwrap()).value =
+                (!is_new).then(|| "kit".into());
             day.run("pl")?;
             let rename = |path: &str, name: &str| {
                 day.edit_row(json!({
@@ -4613,7 +4711,12 @@ fn a_reference_stays_where_its_target_has_another_name_in_a_service_that_is_not_
             let file = day.root.join(&day.scopes["ServerStorage"][0]);
             let mut store = SettingsBytecode::read_file(&file)?;
             let early = store.instances.iter_mut().find(|row| row.name == "Early");
-            let value = early.unwrap().properties.get_mut("Value").unwrap();
+            let path = json!({
+                "_type": "Ref", "pathSegments": ["ReplicatedStorage", "Tool", "Kit"],
+                "pathOrdinals": [1, 1, 1],
+            });
+            let value = &mut early.unwrap().properties;
+            let value = value.entry("Value").or_insert(path);
             value["pathSegments"][1] = json!(name);
             value.as_object_mut().unwrap().remove("debugId");
             if by_id {
@@ -4623,7 +4726,7 @@ fn a_reference_stays_where_its_target_has_another_name_in_a_service_that_is_not_
             for command in [command, "ps"] {
                 let answer = day.run(command)?;
                 let value = day.studio.borrow().nodes["early"].value.clone();
-                let what = format!("{command}, {by_id}, {swapped}: {answer}");
+                let what = format!("{command}, {by_id}, {swapped}, {is_new}: {answer}");
                 assert_eq!(value.as_deref(), Some("kit"), "{what}");
             }
             assert_eq!(day.studio.borrow().nodes["tool"].name, name);

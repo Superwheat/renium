@@ -5,7 +5,7 @@ use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use clap::{Args, ValueEnum};
+use clap::Args;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -29,18 +29,64 @@ pub(crate) mod platform;
 #[path = "fps_unix.rs"]
 mod platform;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Action {
     #[default]
     Status,
     Unlock,
     Default,
+    /// No more frames a second than this.
+    Cap(u32),
+}
+
+const CAPS: std::ops::RangeInclusive<u32> = 5..=500;
+
+impl Action {
+    /// Whether Renium has to hold it, in every window however it is covered.
+    pub(crate) fn holds(self) -> bool {
+        matches!(self, Self::Unlock | Self::Cap(_))
+    }
+
+    /// As the helpers in Studio know it, beside `most`.
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn code(self) -> u32 {
+        match self {
+            Self::Status => 0,
+            Self::Default => 1,
+            Self::Unlock | Self::Cap(_) => 2,
+        }
+    }
+
+    /// The frames a second that it allows, 0 for all.
+    pub(crate) fn most(self) -> u32 {
+        match self {
+            Self::Cap(most) => most,
+            _ => 0,
+        }
+    }
+}
+
+fn parse_action(text: &str) -> std::result::Result<Action, String> {
+    match text {
+        "status" => Ok(Action::Status),
+        "unlock" => Ok(Action::Unlock),
+        "default" => Ok(Action::Default),
+        _ => (text.parse().ok().filter(|most| CAPS.contains(most)))
+            .map(Action::Cap)
+            .ok_or_else(|| {
+                "use status, unlock, default, or the frames a second to hold it at, 5 to 500: `rbx fps 30 -p 1`".into()
+            }),
+    }
 }
 
 #[derive(Args)]
 pub(crate) struct FpsArgs {
-    #[arg(value_enum, default_value = "status")]
+    #[arg(
+        default_value = "status",
+        value_parser = parse_action,
+        help = "status, unlock, default, or a number: no more frames a second than that, as on a slower display or device"
+    )]
     pub(crate) action: Action,
     #[arg(
         long,
@@ -84,6 +130,9 @@ pub(crate) struct Status {
     pub(super) unlocked: bool,
     pub(super) focused: bool,
     pub(super) hook_installed: bool,
+    /// The frames a second that it is held at.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub(super) cap: u32,
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub(super) throttle_count: i32,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
@@ -95,6 +144,10 @@ pub(crate) struct Status {
 }
 
 fn is_zero_i32(value: &i32) -> bool {
+    *value == 0
+}
+
+fn is_zero_u32(value: &u32) -> bool {
     *value == 0
 }
 
@@ -120,6 +173,10 @@ pub(crate) trait FpsBackend {
 }
 
 pub(crate) fn run(args: FpsArgs, project: Option<&std::path::Path>) -> Result<()> {
+    anyhow::ensure!(
+        !args.global || args.action.most() == 0,
+        "--global takes status, unlock and default; a number holds one window: `rbx fps 30 -p 1`"
+    );
     let value = if args.global {
         global::command(args.action)?
     } else if let Some(pid) = args.pid {
@@ -291,6 +348,11 @@ pub(crate) fn command(pid: u32, action: Action) -> Result<Value> {
         bail!("Studio FPS helpers are disabled by RENIUM_NO_FPS_HELPERS");
     }
     if Kind::of(pid) == Kind::Headless {
+        anyhow::ensure!(
+            action.most() == 0,
+            "{NEVER_HELD}, so it cannot be held at {}",
+            action.most()
+        );
         return Ok(json!({ "unlocked": true, "note": NEVER_HELD, "pid": pid }));
     }
     let identity = validate_studio(pid)?;
@@ -354,11 +416,35 @@ pub(crate) fn command(pid: u32, action: Action) -> Result<Value> {
     }
 }
 
+/// Holds a player of a test at a frame rate for as long as the test runs: in an
+/// ordinary Play it is in the process of the user's own Studio, which goes on.
+pub(crate) fn cap_in_test(
+    bridge: &crate::studio::bridge::BridgeServer,
+    runtime_id: String,
+    pid: u32,
+    action: Action,
+) -> Result<Value> {
+    let before = command(pid, Action::Status)?;
+    let result = command(pid, action)?;
+    if before["mode"] != "cap" {
+        bridge.when_gone(runtime_id, move || {
+            let before = match before["mode"] == "unlock" {
+                true => Action::Unlock,
+                false => Action::Default,
+            };
+            if command(pid, Action::Status).is_ok_and(|now| now["mode"] == "cap") {
+                let _ = command(pid, before);
+            }
+        });
+    }
+    Ok(result)
+}
+
 /// A mode that stays needs a process that outlives this one. For the rest this
 /// one has its helper in Studio's Wine already, which gives Studio its own
 /// frame rate back however this one ends.
 fn start_worker(pid: u32, identity: &str, action: Action) -> Result<()> {
-    if cfg!(target_os = "linux") && action != Action::Unlock {
+    if cfg!(target_os = "linux") && !action.holds() {
         let args = WorkerArgs {
             pid,
             identity: identity.to_string(),
@@ -398,7 +484,7 @@ impl WorkerState {
         still_same_process: bool,
     ) -> Result<bool> {
         if !backend.is_running() || !still_same_process {
-            if self.mode == Action::Unlock {
+            if self.mode.holds() {
                 let _ = backend.step(Action::Default);
             }
             return Ok(true);
@@ -406,7 +492,7 @@ impl WorkerState {
         let request: Request = serde_json::from_slice(&fs::read(dir.join("request.json"))?)?;
         let mut action = self.mode;
         if request.id != self.last_request {
-            if self.passing && request.action == Action::Unlock {
+            if self.passing && request.action.holds() {
                 return Ok(true);
             }
             self.last_request = request.id;
@@ -415,13 +501,16 @@ impl WorkerState {
                 self.mode = action;
             }
         }
-        if lifted(dir)? {
-            action = Action::Unlock;
+        if lifted(dir)? && !action.holds() {
+            action = match self.mode {
+                Action::Cap(_) => self.mode,
+                _ => Action::Unlock,
+            };
         }
         let mut status = match backend.step(action) {
             Ok(status) => status,
             Err(error) => {
-                if action == Action::Unlock {
+                if action.holds() {
                     self.mode = Action::Default;
                 }
                 Status {
@@ -432,10 +521,14 @@ impl WorkerState {
         };
         status.mode = match self.mode {
             Action::Unlock => "unlock",
+            Action::Cap(_) => "cap",
             _ => "default",
         }
         .to_string();
-        let idle = self.mode != Action::Unlock && !status.unlocked;
+        if status.unlocked {
+            status.cap = self.mode.most();
+        }
+        let idle = !self.mode.holds() && !status.unlocked;
         let mut reply = Reply {
             request: self.last_request.clone(),
             status,
@@ -535,6 +628,19 @@ mod tests {
         assert_eq!(next(), "runner stays ends");
     }
 
+    #[test]
+    fn a_number_is_a_cap() {
+        assert_eq!(parse_action("unlock"), Ok(Action::Unlock));
+        assert_eq!(parse_action("144"), Ok(Action::Cap(144)));
+        for text in ["0", "4", "501", "fast", "-30"] {
+            assert!(parse_action(text).unwrap_err().contains("5 to 500"));
+        }
+        for action in [Action::Default, Action::Cap(30)] {
+            let sent = serde_json::to_vec(&action).unwrap();
+            assert_eq!(serde_json::from_slice::<Action>(&sent).unwrap(), action);
+        }
+    }
+
     struct FakeBackend {
         running: bool,
         unlocked: bool,
@@ -566,7 +672,7 @@ mod tests {
                 bail!("{error}");
             }
             match action {
-                Action::Unlock => {
+                Action::Unlock | Action::Cap(_) => {
                     self.unlocked = true;
                     self.hook_installed = true;
                 }
@@ -723,6 +829,21 @@ mod tests {
         let mut passing = WorkerState::new(true);
         assert!(passing.step_once(&dir, &mut backend, true).unwrap());
         assert!(!backend.unlocked);
+
+        write_req(&dir, "r12", Action::Cap(30));
+        let mut worker = WorkerState::new(false);
+        let mut capped = || {
+            assert!(!worker.step_once(&dir, &mut backend, true).unwrap());
+            let status = read_reply(&dir).status;
+            assert_eq!((&status.mode[..], status.cap), ("cap", 30));
+            *backend.calls.last().unwrap()
+        };
+        assert_eq!(capped(), Action::Cap(30));
+        let fourth = hold();
+        assert_eq!(capped(), Action::Cap(30), "what is measured stays at it");
+        write_req(&dir, "r13", Action::Status);
+        assert_eq!(capped(), Action::Cap(30));
+        drop(fourth);
 
         let _ = fs::remove_dir_all(&dir);
     }

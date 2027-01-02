@@ -333,13 +333,22 @@ pub(super) fn compare(paths: &[PathBuf], budget: f64) -> Result<Value> {
 
 /// Compares the variants that took turns while one capture ran: with names, each
 /// with the first, else A and B.
-pub(super) fn compare_variants(path: &Path, names: &[&str], budget: f64) -> Result<Value> {
-    let (bytes, mut measured) = read_capture(path)?;
-    let whose = Whose::of(&measured);
-    let frames = study::frames(&bytes, first(&measured), whose, true)?;
-    if whose == Whose::Process {
-        add_platform(&mut measured, &frames.platform);
+pub(super) fn compare_variants(paths: &[PathBuf], names: &[&str], budget: f64) -> Result<Value> {
+    let mut frames = study::Study::new();
+    let (mut conditions, mut full) = (Vec::new(), false);
+    for path in paths {
+        let (bytes, mut measured) = read_capture(path)?;
+        let whose = Whose::of(&measured);
+        frames
+            .add_turns(&bytes, first(&measured), whose)
+            .with_context(|| path.display().to_string())?;
+        if whose == Whose::Process {
+            add_platform(&mut measured, &std::mem::take(&mut frames.platform));
+        }
+        full |= bytes.len() >= FULL_CAPTURE_BYTES;
+        conditions.push((path.display().to_string(), measured));
     }
+    let measured = conditions[0].1.clone();
     let variants = names.len().max(2);
     let rounds = frames.rounds(variants);
     if rounds.len() < 2 {
@@ -374,10 +383,11 @@ pub(super) fn compare_variants(path: &Path, names: &[&str], budget: f64) -> Resu
         });
         json!({"answer": answer, "variants": Vec::from_iter(lines), "turns": count})
     };
-    if bytes.len() >= FULL_CAPTURE_BYTES {
-        result["note"] = json!(format!(
-            "The recording was full before the end: {count} rounds are in it"
-        ));
+    if full {
+        result["note"] = json!(match paths {
+            [_] => format!("The recording was full before the end: {count} rounds are in it"),
+            _ => "A recording was full before the end of its run, so the end of the event is not compared: measure less of each, `--every 3`".into(),
+        });
     }
     for key in [
         "viewport",
@@ -391,11 +401,17 @@ pub(super) fn compare_variants(path: &Path, names: &[&str], budget: f64) -> Resu
             result[key] = measured[key].clone();
         }
     }
-    if whose == Whose::Undrawn {
+    if Whose::of(&measured) == Whose::Undrawn {
         result["unavailable"] = measured["unavailable"].clone();
     }
-    withhold_answer(&mut result, &[("this recording".to_owned(), measured)]);
-    result["capture"] = json!(path);
+    match paths {
+        [path] => {
+            conditions[0].0 = "this recording".into();
+            result["capture"] = json!(path);
+        }
+        _ => result["captures"] = json!(paths),
+    }
+    withhold_answer(&mut result, &conditions);
     Ok(result)
 }
 
@@ -682,6 +698,35 @@ mod tests {
         })();
         fs::remove_dir_all(dir)?;
         checks
+    }
+
+    #[test]
+    fn recordings_are_compared_in_turns_or_told_what_they_lack() {
+        for count in [0, 1, 3] {
+            let told = compare(&vec![PathBuf::from("a.gprx"); count], 16.7).unwrap_err();
+            assert!(told.to_string().contains("in turns"), "{told}");
+        }
+        let folder = crate::tests::support::temp_dir("compared");
+        let page = folder.join("phone.html");
+        fs::write(&page, include_bytes!("fixtures/microprofiler.x.html")).unwrap();
+        let told =
+            compare_variants(std::slice::from_ref(&page), &["a", "b", "c"], 16.7).unwrap_err();
+        assert!(
+            (told.to_string()).ends_with("of the two rounds of 3 variants that a comparison needs: give more --seconds, or fewer variants at once"),
+            "{told}"
+        );
+        let question = Question {
+            top: 3,
+            scope: Some("no such scope"),
+            ..Question::default()
+        };
+        let gone = PathBuf::from("gone.gprx");
+        let told = overview(&[page.clone(), gone], question).unwrap();
+        let lines = told["captures"].as_array().unwrap();
+        let line = lines[0].as_str().unwrap();
+        assert!(line.starts_with(&format!("{}: ", page.display())), "{line}");
+        assert!(line.ends_with("; no such scope"), "{line}");
+        assert!(lines[1].as_str().unwrap().contains("Cannot open gone.gprx"));
     }
 
     #[test]

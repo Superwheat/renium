@@ -873,7 +873,8 @@ fn settings_delta_verification(
     let viewport = policy
         .settle
         .then(|| crate::settings::equivalence::reference_viewport_camera(&desired))
-        .flatten();
+        .flatten()
+        .map(|camera| camera.naming_by_ids(&desired));
     let externally_managed = if policy.settle {
         reference_externally_managed_properties(&desired)
     } else {
@@ -1290,8 +1291,7 @@ fn mask_pending_fields(
             given |= actual.properties.remove(name).is_some();
             continue;
         };
-        let normalized =
-            crate::editor::review::normalize_editor_bridge_value(saved, None, paths, ids);
+        let normalized = crate::editor::review::normalize_editor_bridge_value(saved, paths, ids);
         if reconciliation_property_values_equal(
             &row.class_name,
             name,

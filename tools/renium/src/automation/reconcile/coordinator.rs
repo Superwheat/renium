@@ -5013,10 +5013,11 @@ fn compare_sides(
 
 /// Why decisions were refused. A decision for a listed conflict whose
 /// values changed since names it, with the id and record it has now; one
-/// for a listed conflict nothing matches any more says so.
+/// for a listed conflict nothing matches any more says so. Those still open as
+/// they were listed could not be applied together.
 fn refusal_message(refusal: &RefusedDecisions, listed: &[Conflict], open: &[Conflict]) -> String {
     let mut parts = refusal.reasons.clone();
-    let mut unknown = Vec::new();
+    let (mut unknown, mut apart) = (Vec::new(), Vec::new());
     for id in &refusal.unknown {
         let Some(before) = listed.iter().find(|conflict| conflict.id == *id) else {
             unknown.push(id.as_str());
@@ -5034,12 +5035,22 @@ fn refusal_message(refusal: &RefusedDecisions, listed: &[Conflict], open: &[Conf
                     .count()
             });
         parts.push(match now {
+            Some(now) if now.id == *id => {
+                apart.push(format!("{id} {}", now.detail));
+                continue;
+            }
             Some(now) => format!(
                 "Conflict {id} changed since it was listed; it is {} now: {}",
                 now.id, now.detail
             ),
             None => format!("Conflict {id} is no longer open: {}", before.detail),
         });
+    }
+    if !apart.is_empty() {
+        parts.push(format!(
+            "These decisions cannot be applied together, decide another side for one of them: {}",
+            apart.join("; ")
+        ));
     }
     if !unknown.is_empty() {
         parts.push(unknown_decisions_message(&unknown));

@@ -510,26 +510,28 @@ function BridgePluginRuntime.start(context)
 	local networkSimulation = requireChildModule("BridgeNetworkSimulation").create(function()
 		return settings():GetService("NetworkSettings")
 	end)
-	local lentLevel = SETTINGS_PREFIX .. "lentLevel"
-	if RunService:IsEdit() and plugin:GetSetting(lentLevel) == true then
-		plugin:SetSetting(lentLevel, nil)
+	-- All of one Studio process has these settings in common and no other has: a
+	-- test with processes of its own, and another Studio, each have their own mark.
+	local renderSettings = settings():GetService("RenderSettings")
+	if RunService:IsEdit() and renderSettings:GetAttribute("ReniumLentLevel") == true then
+		renderSettings:SetAttribute("ReniumLentLevel", nil)
 	end
 	local RuntimeApi
 	local renderQuality = requireChildModule("BridgeRenderQuality").create(function()
-		return settings():GetService("RenderSettings")
+		return renderSettings
 	end, function()
 		return UserSettings():GetService("UserGameSettings")
 	end, Enum.QualityLevel:GetEnumItems(), if RunService:IsClient() and not RunService:IsEdit()
 		then { before = RunService.RenderStepped, after = RunService.PreAnimation }
 		else nil, {
 		read = function()
-			return plugin:GetSetting(lentLevel)
+			return renderSettings:GetAttribute("ReniumLentLevel")
 		end,
 		write = function(value)
-			plugin:SetSetting(lentLevel, value)
+			renderSettings:SetAttribute("ReniumLentLevel", value)
 		end,
 		inTest = function()
-			return RuntimeApi.isPlayModeRunning()
+			return RuntimeApi.isInTest()
 		end,
 	})
 	local BridgePerformance = requireChildModule("BridgePerformance")
@@ -896,13 +898,12 @@ function BridgePluginRuntime.start(context)
 	local CLASS_PROPERTY_SCHEMA_CACHE: { [string]: any } = {}
 	local configuredExportAllProperties = plugin:GetSetting(SETTINGS_PREFIX .. "exportAllProperties")
 	local EXPORT_ALL_PROPERTIES = configuredExportAllProperties == true
-	local BUNDLED_PROPERTY_SCHEMAS_BY_CLASS: { [string]: { { any } } } =
+	local PROPERTY_SCHEMAS_BY_CLASS: { [string]: { { any } } } =
 		PropertySchemaModule.buildSchemasFromRbxDom(RbxDomDatabase, COMPACT_TYPE_IDS, StudioApiSchemaModule)
-	local EXTERNAL_PROPERTY_SCHEMAS_BY_CLASS: { [string]: { { any } } } = BUNDLED_PROPERTY_SCHEMAS_BY_CLASS
-	local EXTERNAL_PROPERTY_CANDIDATES_BY_CLASS: { [string]: { string } } =
-		PropertySchemaModule.buildCandidatesFromSchemas(EXTERNAL_PROPERTY_SCHEMAS_BY_CLASS)
+	local PROPERTY_CANDIDATES_BY_CLASS: { [string]: { string } } =
+		PropertySchemaModule.buildCandidatesFromSchemas(PROPERTY_SCHEMAS_BY_CLASS)
 
-	Config.studioChanges.configurePropertyCandidates(EXTERNAL_PROPERTY_CANDIDATES_BY_CLASS)
+	Config.studioChanges.configurePropertyCandidates(PROPERTY_CANDIDATES_BY_CLASS)
 
 	local stateByService: { [string]: ServiceState }
 	local nativeStateByService: { [string]: ServiceState } = {}
@@ -1231,7 +1232,7 @@ function BridgePluginRuntime.start(context)
 	local nativeLastChangeByService: { [string]: string } = {}
 	local nativeServiceNames: { [Instance]: string } = {}
 	local hierarchyGeneration, hierarchyWatched = 0, false
-	local exportPropertyRelevant = PropertySchemaModule.makeExportPropertyFilter(RbxDomDatabase, EXTERNAL_PROPERTY_CANDIDATES_BY_CLASS)
+	local exportPropertyRelevant = PropertySchemaModule.makeExportPropertyFilter(RbxDomDatabase, PROPERTY_CANDIDATES_BY_CLASS)
 	for serviceName in pairs(ALLOWED_SERVICES) do
 		nativeStructureGenerationByService[serviceName] = 0
 		nativeContentGenerationByService[serviceName] = 0
@@ -1885,10 +1886,6 @@ function BridgePluginRuntime.start(context)
 
 	Config.serializeEditorValue = serializeValue
 
-	local function normalizePropertyName(name: string): string
-		return string.match(name, "^%s*(.-)%s*$")
-	end
-
 	propertyKey = function(name: string): string
 		return string.lower(name)
 	end
@@ -1986,7 +1983,7 @@ function BridgePluginRuntime.start(context)
 
 		local defaults = {}
 		local classCandidates = {}
-		local candidateSource = EXTERNAL_PROPERTY_CANDIDATES_BY_CLASS[className] or PROPERTY_CANDIDATES
+		local candidateSource = PROPERTY_CANDIDATES_BY_CLASS[className] or PROPERTY_CANDIDATES
 		for _, propertyName in ipairs(candidateSource) do
 			if not shouldSkipStructuralTransportProperty(className, propertyName) then
 				local got, value = tryRead(probe, propertyName)
@@ -2075,119 +2072,6 @@ function BridgePluginRuntime.start(context)
 		return cached
 	end
 
-	local function sanitizePropertySchemaEntry(className: string, rawEntry: any): { any }?
-		if type(rawEntry) == "string" then
-			local normalized = normalizePropertyName(rawEntry)
-			if normalized == "" then
-				error("Property candidate names must not be empty")
-			end
-			if shouldSkipStructuralTransportProperty(className, normalized) then
-				return nil
-			end
-			return { normalized, COMPACT_TYPE_IDS.String, false }
-		end
-		if type(rawEntry) ~= "table" then
-			error("Property candidate entries must be strings or arrays")
-		end
-
-		local rawName = rawEntry[1]
-		local rawTypeId = rawEntry[2]
-		if type(rawName) ~= "string" or rawName == "" then
-			error("Property candidate names must be non-empty strings")
-		end
-		if
-			type(rawTypeId) ~= "number"
-			or rawTypeId ~= rawTypeId
-			or rawTypeId % 1 ~= 0
-			or rawTypeId < COMPACT_TYPE_IDS.Bool
-			or rawTypeId > COMPACT_TYPE_IDS.Ray
-		then
-			error("Property candidate type IDs must be supported integers")
-		end
-
-		local normalized = normalizePropertyName(rawName)
-		if normalized == "" then
-			error("Property candidate names must not be empty")
-		end
-		if shouldSkipStructuralTransportProperty(className, normalized) then
-			return nil
-		end
-
-		local rawEnumType = rawEntry[3]
-		if rawEnumType ~= nil and rawEnumType ~= false and (type(rawEnumType) ~= "string" or rawEnumType == "") then
-			error("Property candidate enum types must be non-empty strings")
-		end
-		return { normalized, rawTypeId, if type(rawEnumType) == "string" then rawEnumType else false }
-	end
-
-	local function sanitizePropertySchema(className: string, entries: { any }): { any }
-		local numericEntryCount = 0
-		for key in pairs(entries) do
-			if type(key) ~= "number" or key < 1 or key % 1 ~= 0 then
-				error("Property candidate class entries must be dense arrays")
-			end
-			numericEntryCount += 1
-		end
-		if numericEntryCount == 0 or numericEntryCount ~= #entries then
-			error("Property candidate class entries must be non-empty dense arrays")
-		end
-
-		local sanitizedSchema = {}
-		local seen: { [string]: boolean } = {}
-		for _, rawEntry in ipairs(entries) do
-			local schemaEntry = sanitizePropertySchemaEntry(className, rawEntry)
-			if schemaEntry then
-				local key = propertyKey(schemaEntry[1])
-				if not seen[key] then
-					seen[key] = true
-					sanitizedSchema[#sanitizedSchema + 1] = schemaEntry
-				end
-			end
-		end
-		return sanitizedSchema
-	end
-
-	local function configurePropertyCandidates(payload: any): { [string]: any }
-		if type(payload) ~= "table" then
-			error("configurePropertyCandidates expects table payload")
-		end
-
-		local configuredSchemas = {}
-		local configuredClassCount = 0
-		local configuredPropertyCount = 0
-		for className, names in pairs(payload) do
-			if type(className) ~= "string" or className == "" or type(names) ~= "table" then
-				error("Property candidate classes must map non-empty class names to arrays")
-			end
-			local sanitizedSchema = sanitizePropertySchema(className, names)
-			if #sanitizedSchema > 0 then
-				configuredSchemas[className] = sanitizedSchema
-				configuredClassCount += 1
-				configuredPropertyCount += #sanitizedSchema
-			end
-		end
-		if configuredPropertyCount == 0 then
-			error("Property candidate payload contains no usable properties")
-		end
-
-		EXTERNAL_PROPERTY_SCHEMAS_BY_CLASS =
-			PropertySchemaModule.mergeSchemas(BUNDLED_PROPERTY_SCHEMAS_BY_CLASS, configuredSchemas)
-		EXTERNAL_PROPERTY_CANDIDATES_BY_CLASS =
-			PropertySchemaModule.buildCandidatesFromSchemas(EXTERNAL_PROPERTY_SCHEMAS_BY_CLASS)
-		exportPropertyRelevant = PropertySchemaModule.makeExportPropertyFilter(RbxDomDatabase, EXTERNAL_PROPERTY_CANDIDATES_BY_CLASS)
-		DEFAULT_PROPERTY_CACHE = {}
-		DEFAULT_TRANSPORT_PROPERTY_CACHE = {}
-		DEFAULT_TRANSPORT_FAST_COMPARE_CACHE = {}
-		CLASS_PROPERTY_CANDIDATES_CACHE = {}
-		CLASS_PROPERTY_SCHEMA_CACHE = {}
-		for serviceName in pairs(stateByService) do
-			stateByService[serviceName] = nil
-		end
-
-		Config.studioChanges.configurePropertyCandidates(EXTERNAL_PROPERTY_CANDIDATES_BY_CLASS)
-		return { ok = true, classCount = configuredClassCount, propertyCount = configuredPropertyCount }
-	end
-
 	local function configureExportOptions(payload: any): { [string]: any }
 		if type(payload) ~= "table" then
 			error("setExportOptions expects an object")
@@ -2218,7 +2102,7 @@ function BridgePluginRuntime.start(context)
 	getClassPropertySchema = function(className: string): { { any } }?
 		local cached = CLASS_PROPERTY_SCHEMA_CACHE[className]
 		if cached == nil then
-			local external = EXTERNAL_PROPERTY_SCHEMAS_BY_CLASS[className]
+			local external = PROPERTY_SCHEMAS_BY_CLASS[className]
 			if external ~= nil and #external > 0 then
 				local ok, probe = pcall(Instance.new, className)
 				if ok and probe ~= nil then
@@ -4680,9 +4564,6 @@ function BridgePluginRuntime.start(context)
 		return { ok = true, available = available }
 	end
 
-	Config.bridgeMethodHandlers.configurePropertyCandidates = function(p)
-		return configurePropertyCandidates(p.classes)
-	end
 
 	Config.bridgeMethodHandlers.setExportOptions = configureExportOptions
 
@@ -5257,7 +5138,7 @@ function BridgePluginRuntime.start(context)
 		local ownPlayer = requireChildModule("BridgePlayer").create(RuntimeApi.coveredBy, BridgePace.unixMillis)
 		ownPlayer.tellTo(RuntimeApi.news)
 		Config.looks.watchLight()
-		task.spawn(requireChildModule("BridgeSounds").watch, RuntimeApi.pathOf, RuntimeApi.news)
+		task.spawn(requireChildModule("BridgeSounds").watch, RuntimeApi.pathOf, RuntimeApi.news, pace.onReal)
 		local readScreen, followScreen = requireChildModule("BridgeScreen").create(RuntimeApi.gui, Config.followSounds, Config.units.followed)
 		Config.bridgeMethodHandlers.playerState = ownPlayer.playerState
 		Config.bridgeMethodHandlers.readScreen = readScreen
@@ -5488,7 +5369,6 @@ function BridgePluginRuntime.start(context)
 	end
 
 	Config.bridgeExclusiveMethods = {
-		configurePropertyCandidates = true,
 		setExportOptions = true,
 		applyEditorChanges = true,
 		beginEditorTransaction = true,
@@ -5534,7 +5414,6 @@ function BridgePluginRuntime.start(context)
 		getEditorBinaryOverlayChunk = true,
 	}
 	Config.bridgeReplayProtectedMethods = {
-		configurePropertyCandidates = true,
 		setExportOptions = true,
 		applyEditorChanges = true,
 		beginEditorTransaction = true,

@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use crate::editor::paths::{build_editor_instance_paths, build_editor_instance_paths_for_indices};
 use crate::editor::review::{
     EditorReferenceIds, OutsideReferencePaths, is_engine_managed_editor_property,
-    is_externally_managed_editor_property, normalize_editor_bridge_value, property_schema_entry,
+    is_externally_managed_editor_property, normalize_editor_bridge_value,
 };
 use crate::editor::sync::is_lua_source_class;
 use crate::editor::types::{
@@ -16,7 +16,6 @@ use crate::editor::types::{
     EditorInstancePath, EditorPropertyChange, EditorPropertyFilter, EditorSourceChange,
 };
 use crate::rbx::encode::rbx_logical_property_name;
-use crate::roblox::schema::PropertySchemaMap;
 use crate::settings::EXTERNAL_SOURCE_MARKER;
 use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
 use crate::settings::equivalence::is_reconciliation_protected_workspace_camera;
@@ -189,7 +188,7 @@ fn editor_match_records(
                 continue;
             }
             let normalized =
-                normalize_editor_bridge_value(value, None, &[], &EditorReferenceIds::default());
+                normalize_editor_bridge_value(value, &[], &EditorReferenceIds::default());
             let Ok(value_bytes) = serde_json::to_vec(&normalized) else {
                 continue;
             };
@@ -669,7 +668,6 @@ fn append_editor_property_changes_with_paths(
     changes: &mut EditorChangeSet,
     document: &SettingsBytecode,
     service: &str,
-    property_schema_by_class: &PropertySchemaMap,
     filter: &EditorPropertyFilter,
     database: &ReflectionDatabase<'_>,
     paths: EditorPropertyPaths<'_>,
@@ -757,13 +755,10 @@ fn append_editor_property_changes_with_paths(
             {
                 continue;
             }
-            let schema_entry =
-                property_schema_entry(property_schema_by_class, &instance.class_name, logical_name);
             properties.insert(
                 logical_name.to_string(),
                 normalize_editor_bridge_value(
                     value,
-                    schema_entry,
                     paths.paths_by_index,
                     paths.settings_ids_by_index,
                 ),
@@ -839,7 +834,6 @@ pub(crate) struct EditorTargetChangeOptions<'a, 'db> {
     pub(crate) upsert_instances: bool,
     pub(crate) properties: bool,
     pub(crate) property_scope: EditorPropertyScope<'a>,
-    pub(crate) property_schema_by_class: &'a PropertySchemaMap,
     pub(crate) database: &'db ReflectionDatabase<'db>,
     /// The project's other stores, for the paths of references into them.
     pub(crate) outside_references: Option<&'a OutsideReferencePaths<'a>>,
@@ -1099,7 +1093,6 @@ pub(crate) fn append_editor_target_changes(
                 changes,
                 document,
                 service,
-                options.property_schema_by_class,
                 filter,
                 options.database,
                 EditorPropertyPaths {
@@ -1152,7 +1145,6 @@ pub(crate) fn append_editor_target_changes(
             changes,
             document,
             service,
-            options.property_schema_by_class,
             filter,
             options.database,
             EditorPropertyPaths {
@@ -1194,7 +1186,6 @@ fn normalized_editor_attributes(
                 name.clone(),
                 normalize_editor_bridge_value(
                     canonical.as_ref().unwrap_or(value),
-                    None,
                     paths_by_index,
                     settings_ids_by_index,
                 ),
@@ -1208,7 +1199,6 @@ pub(crate) fn append_editor_property_changes(
     changes: &mut EditorChangeSet,
     document: &SettingsBytecode,
     service: &str,
-    property_schema_by_class: &PropertySchemaMap,
     filter: &EditorPropertyFilter,
     database: &ReflectionDatabase<'_>,
 ) {
@@ -1218,7 +1208,6 @@ pub(crate) fn append_editor_property_changes(
         changes,
         document,
         service,
-        property_schema_by_class,
         filter,
         database,
         EditorPropertyPaths {
@@ -1274,7 +1263,6 @@ mod native_property_tests {
                 &mut changes,
                 document,
                 service,
-                options.property_schema_by_class,
                 filter,
                 options.database,
                 EditorPropertyPaths {
@@ -1469,7 +1457,6 @@ mod native_property_tests {
         let document = target_first_fixture(64);
         let import = target_first_import(false);
         let additive = target_first_import(true);
-        let schema = PropertySchemaMap::new();
         // One root the import brings with what is in it, one it does not.
         let ids = ["id-3", "id-4", "id-8", "id-17"].map(String::from).into();
         let created = [false, true].map(|alone| CreatedRows { ids: &ids, alone });
@@ -1509,7 +1496,6 @@ mod native_property_tests {
                             upsert_instances,
                             properties,
                             property_scope: scope,
-                            property_schema_by_class: &schema,
                             database: rbx_reflection_database::get().unwrap(),
                             outside_references: None,
                             created,
@@ -1599,7 +1585,6 @@ mod native_property_tests {
                 upsert_instances: false,
                 properties: true,
                 property_scope: EditorPropertyScope::All,
-                property_schema_by_class: &HashMap::new(),
                 database: rbx_reflection_database::get().unwrap(),
                 outside_references: None,
                 created: None,
@@ -1677,7 +1662,6 @@ mod native_property_tests {
                     upsert_instances,
                     properties: true,
                     property_scope: scope,
-                    property_schema_by_class: &HashMap::new(),
                     database: rbx_reflection_database::get().unwrap(),
                     outside_references: None,
                     created: None,
