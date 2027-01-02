@@ -6589,6 +6589,8 @@ updateMouse()
 	end
 
 	local function executeStudioTest(token, mode, testArgs, firstPlayers)
+		-- Two players and more have windows of their own.
+		local isOver = if mode == "multi" then nil else runtimeContext.keepFront()
 		local function execute()
 			if mode == "run" then
 				return StudioTestService:ExecuteRunModeAsync(testArgs)
@@ -6609,6 +6611,9 @@ updateMouse()
 				break
 			end
 			ok, result = pcall(execute)
+		end
+		if isOver then
+			isOver()
 		end
 		playSession.executionPending = false
 		if playSession.token ~= token then

@@ -2701,6 +2701,11 @@ const BLOCK_HTTP_HELP: &str = "With --saves copy or fresh: start a game that can
 pub(super) struct StartStopPlayArgs {
     #[arg(long, hide = true, requires = "stop")]
     pub(crate) owned_launch: Option<String>,
+    #[arg(
+        long,
+        help = "End a Play that the user started in Studio, when they asked for that"
+    )]
+    pub(crate) users_play: bool,
     #[command(flatten)]
     pub(crate) fixture: FixtureArgs,
     #[command(flatten)]
@@ -3167,6 +3172,7 @@ impl TestPlayArgs {
         let restart = self.restart || self.push.is_some() && !self.bridge.waits_for_turn();
         StartStopPlayArgs {
             owned_launch: None,
+            users_play: false,
             fixture: self.fixture,
             bridge: self.bridge,
             start: true,

@@ -456,15 +456,30 @@ local function finishHistoryRecording(recording: any?, operation: any?)
 	ChangeHistoryService:FinishRecording(recording, finishOperation)
 end
 
+-- Gives back what a sync took out of the selection. What the user selected
+-- meanwhile stays, and a selection that lost nothing is left alone: setting it
+-- ends what they type in the Properties window and the drag they are in.
 local function restoreExplorerSelection(selected: { Instance }, replacements: { [Instance]: Instance }?)
-	local restored = {}
+	local restored, before = {}, {}
 	for _, instance in ipairs(selected) do
 		local candidate = if replacements ~= nil then replacements[instance] or instance else instance
 		if typeof(candidate) == "Instance" and (candidate.Parent ~= nil or candidate:IsDescendantOf(game)) then
 			restored[#restored + 1] = candidate
+			before[candidate] = true
 		end
+		before[instance] = true
 	end
-	Selection:Set(restored)
+	local now = Selection:Get()
+	local lost = #now < #restored
+	for index, instance in ipairs(now) do
+		if not before[instance] then
+			return
+		end
+		lost = lost or instance ~= restored[index]
+	end
+	if lost then
+		Selection:Set(restored)
+	end
 end
 
 local function cancelExpectedEvent(ctx: { [string]: any }?, token: any)

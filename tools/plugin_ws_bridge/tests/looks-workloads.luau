@@ -304,10 +304,10 @@ local function frame()
 		job()
 	end
 	table.clear(deferred)
-	local drawn = Workspace.CurrentCamera and Workspace.CurrentCamera.CFrame
+	local drawn = Workspace.CurrentCamera and table.clone(Workspace.CurrentCamera) or {}
 	Run.PreAnimation.fire()
 	Run.Heartbeat.fire()
-	return drawn
+	return drawn.CFrame, drawn.FieldOfView
 end
 local beats, beatsPerFrame = 0, 1
 function Run.Heartbeat.Wait()
@@ -1057,7 +1057,10 @@ local eye = camera()
 eye.Parent, Workspace.CurrentCamera = Workspace, eye
 local shot = view.cameraCapture({ action = "prepare", path = "Good", hideUi = true }, nil, "lease")
 assert(shot.ok and shot.held and shot.lookAt == "Workspace.Good" and shot.note == nil, shot.error or "The camera holds in Edit")
-assert(eye.CameraType == Enum.CameraType.Scriptable and not StarterGui.ShowDevelopmentGui)
+assert(not StarterGui.ShowDevelopmentGui)
+assert(eye.CFrame == CFrame.new(1, 2, 3) and eye.FieldOfView == 70 and eye.CameraType == Enum.CameraType.Custom, "Who works in Edit keeps their view")
+assert((frame().Position - Vector3.new(shot.from[1], shot.from[2], shot.from[3])).Magnitude < 0.01, "The frame shows what was asked for")
+assert(eye.CFrame == CFrame.new(1, 2, 3))
 local shown = view.cameraCapture({ action = "name", token = shot.token, points = { { 0.5, 0.5 }, { 0.5, 0.01 }, { 0.95, 0.5 } } })
 assert(table.concat(shown.names, " ") == "Workspace.Good.Torso the sky DataModel.StarterGui", table.concat(shown.names, " "))
 assert(view.cameraCapture({ action = "restore", token = shot.token }, nil, "other").ok == false)
@@ -1133,7 +1136,8 @@ for _, case in {
 	for _, from in { false, { -200, 5, -30 } } do
 		local asked = { action = "prepare", path = "Workspace.Pin", position = from or nil, fov = params.fov or 40, aspect = params.aspect, whole = params.whole }
 		local seen = view.cameraCapture(asked, nil, "lease")
-		assert(seen.ok and math.abs(seen.fov - degrees) < 0.05 and math.abs(eye.FieldOfView - lens) < 0.05, seen.error or `{seen.fov} degrees with a lens of {eye.FieldOfView}`)
+		local _, drawn = frame()
+		assert(seen.ok and math.abs(seen.fov - degrees) < 0.05 and math.abs(drawn - lens) < 0.05, seen.error or `{seen.fov} degrees with a lens of {drawn}`)
 		view.release()
 	end
 end
@@ -1155,7 +1159,7 @@ assert(nested.ok and nested.lookAt == "Workspace.Map.Crate" and nested.at[3] == 
 assert(view.release() == 1 and eye.FieldOfView == 70)
 for path, meant in { [false] = "0 6 60 to 0 6 40", ["Workspace.Map.Crate"] = "0 6 60 to 0 2 -40" } do
 	shot = view.cameraCapture({ action = "prepare", path = path or nil, stand = "spawn" }, nil, nil)
-	local at, look = shot.from, eye.CFrame.LookVector
+	local at, look = shot.from, frame().LookVector
 	local to = if path then Vector3.new(0, 2, -40) else Vector3.new(0, 6, 40)
 	assert(shot.ok and `{at[1]} {at[2]} {at[3]} to {to.X} {to.Y} {to.Z}` == meant, shot.error or `{at[1]} {at[2]} {at[3]}`)
 	assert(look:Dot((to - Vector3.new(0, 6, 60)).Unit) > 0.999, "The eyes of a player at the spawn")
@@ -1194,12 +1198,13 @@ view.release()
 local function sidesShown(first)
 	shot = view.cameraCapture({ action = "prepare", path = "ReplicatedStorage.Models", around = first }, nil, "lease")
 	assert(shot.ok, shot.error)
-	local from, copies = eye.CFrame, eye.children[1].children
+	local from, lens = frame()
+	local copies = eye.children[1].children
 	local columns, lines, sides = 4, #copies / 4, {}
 	for index, slot in copies do
 		local shown = slot:QueryDescendants("BasePart")[1]
 		local at = from:PointToObjectSpace(shown.Position)
-		local tall = -at.Z * math.tan(math.rad(eye.FieldOfView) / 2)
+		local tall = -at.Z * math.tan(math.rad(lens) / 2)
 		local wide = tall * eye.ViewportSize.X / eye.ViewportSize.Y
 		local column, line = (at.X / wide + 1) / 2 * columns, (1 - at.Y / tall) / 2 * lines
 		assert(math.abs(column - (index - 1) % columns - 0.5) < 0.01 and math.abs(line - (index - 1) // columns - 0.5) < 0.01, `Copy {index} is at {column}, {line}`)

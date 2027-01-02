@@ -179,14 +179,14 @@ fn end_with(pid: u32) -> Result<()> {
         if let Some(code) = process.code() {
             eprintln!("{}{code}", wire::ENDED);
         }
-        hang_box::close_left();
+        hang_box::close_left(pid);
         std::process::exit(0);
     });
     Ok(())
 }
 
 fn watch_auto_recovery_dialog(pid: u32) -> Result<()> {
-    crate::studio::input::watch_auto_recovery_dialog_for_pid(pid);
+    crate::studio::input::answer_start_of(pid);
     Ok(())
 }
 
@@ -600,14 +600,14 @@ impl Desk {
     }
 
     fn answer_film(&mut self, arguments: &[u8]) -> Answer {
-        let (id, (name, fps)) = wire::decode::<(u32, (String, Option<f64>))>(arguments)?;
+        let (id, (name, kind, fps)) = wire::decode::<(u32, (String, film::Kind, f64))>(arguments)?;
         let memory = film::Opened::new(&name)?;
-        let (hook, answer) = match fps {
-            Some(fps) => {
+        let (hook, answer) = match kind {
+            film::Kind::Film => {
                 let (hook, clock) = FilmHook::start(self.pid, &memory.name, fps)?;
                 (hook, said(&(clock.ticks, clock.a_second)))
             }
-            None => (FilmHook::whole(self.pid, &memory.name)?, said(&())),
+            _ => (FilmHook::single(self.pid, &memory.name, kind)?, said(&())),
         };
         self.kept.insert(id, Kept::Film(Box::new((hook, memory))));
         answer

@@ -549,6 +549,9 @@ function BridgePluginRuntime.start(context)
 		isSavedChange = Config.studioChanges.isSavedChange,
 		networkSimulation = networkSimulation,
 		renderQuality = renderQuality,
+		keepFront = function()
+			return requireChildModule("BridgeScriptDocuments").keepFront()
+		end,
 		watchDrawing = watchDrawing,
 		runtimeId = Config.bridgeRuntimeId,
 		bridgeRole = Config.bridgeRole,
@@ -610,6 +613,9 @@ function BridgePluginRuntime.start(context)
 		move = function(instance, parent)
 			Config.moveQuietly(instance, parent)
 		end,
+		unseen = function(change)
+			Config.unseen(change)
+		end,
 	})
 	local effects = whenNeeded("BridgeEffects")
 	Config.looks = whenNeeded("BridgeLooks", {
@@ -645,15 +651,30 @@ function BridgePluginRuntime.start(context)
 	if RunService:IsEdit() then
 		Config.looks.watch()
 	end
-	function Config.moveQuietly(instance, parent)
+	-- What Renium changes for a moment is no edit, neither for the files nor for
+	-- the user's undo or for Studio, which would ask to save it.
+	function Config.unseen(change)
 		if not RunService:IsEdit() then
-			instance.Parent = parent
-			return
+			return change()
 		end
+		requireChildModule("BridgeRun").withoutTrace(change)
+	end
+	local function quietly(expect, change)
 		BridgePluginRuntime.withSuppression(Config.studioChanges, function()
-			Config.studioChanges.expectParentChange(instance, parent)
-			instance.Parent = parent
+			expect()
+			Config.unseen(change)
 		end)
+	end
+	function Config.moveQuietly(instance, parent)
+		local function move()
+			instance.Parent = parent
+		end
+		if not RunService:IsEdit() then
+			return move()
+		end
+		quietly(function()
+			Config.studioChanges.expectParentChange(instance, parent)
+		end, move)
 	end
 	function Config.followSounds()
 		return requireChildModule("BridgeSounds").follow(RuntimeApi.pathOf)
@@ -715,14 +736,15 @@ function BridgePluginRuntime.start(context)
 			return device
 		end,
 		set = function(instance, property, value)
-			if not RunService:IsEdit() then
+			local function set()
 				instance[property] = value
-				return
 			end
-			BridgePluginRuntime.withSuppression(Config.studioChanges, function()
+			if not RunService:IsEdit() then
+				return set()
+			end
+			quietly(function()
 				Config.studioChanges.expectPropertyEvent(instance, property, value)
-				instance[property] = value
-			end)
+			end, set)
 		end,
 	})
 	Config.creatorApi = whenNeeded("BridgeCreatorApi", {
@@ -5326,6 +5348,9 @@ function BridgePluginRuntime.start(context)
 			or method == "cancelEditorReconcile"
 			or method == "cancelEditorPushReview"
 			or method == "finishEditorBinaryExport"
+		if Config.bridgeRole == "edit" and Config.methodsAfterDrag[method] and params.ownRead ~= true then
+			requireChildModule("BridgeRun").awaitDrag()
+		end
 		Config.studioChanges.noteCollisionGroups()
 		if params.serverChunks and Config.bridgeRole == "play-client" then
 			RuntimeApi.awaitServer(params.serverChunks)
@@ -5366,6 +5391,19 @@ function BridgePluginRuntime.start(context)
 		return answer
 	end
 
+	-- What changes the place, its history or what Studio shows.
+	Config.methodsAfterDrag = {
+		applyEditorChanges = true,
+		beginEditorTransaction = true,
+		commitEditorTransaction = true,
+		finishEditorBinaryImport = true,
+		executeLuau = true,
+		startStopPlay = true,
+		insertAsset = true,
+		generateModel = true,
+		placeMade = true,
+		multiEdit = true,
+	}
 	Config.bridgeExclusiveMethods = {
 		setExportOptions = true,
 		applyEditorChanges = true,

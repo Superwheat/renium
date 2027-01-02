@@ -8645,7 +8645,7 @@ mod tests {
                 crate::studio::automation::stop_play_session(
                     &self.bridge,
                     "gate-a",
-                    None,
+                    crate::studio::automation::Ends::Any,
                     &std::thread::sleep,
                 )
             })
