@@ -102,7 +102,9 @@ fn is_kept(source: &Path, root: &Path, home: Option<&Path>) -> bool {
     };
     let below = source.strip_prefix(drive).unwrap_or(source);
     let below = below.strip_prefix("private").unwrap_or(below);
-    !is_near(drive) && (below.as_os_str().is_empty() || begins_with(below, SYSTEM))
+    // A Mac keeps its system and its temporary folders in one.
+    let is_near = is_near(drive) && near != Some(&drive.join("private"));
+    !is_near && (below.as_os_str().is_empty() || begins_with(below, SYSTEM))
 }
 
 /// When this computer got the first version that asks for trust.
@@ -247,6 +249,7 @@ mod tests {
             ("home", "home/me/game"),
             ("", "srv/game"),
             (system, "srv/game"),
+            (&format!("private/{system}"), "private/tmp/game"),
         ] {
             assert!(is_kept(source, root), "{source} of {root}");
         }
