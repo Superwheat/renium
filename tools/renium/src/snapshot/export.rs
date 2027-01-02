@@ -7344,7 +7344,6 @@ mod publication_tests {
         drop((next, beside));
         drop_sent_stages();
         crate::system::files::wait_for_discards();
-        fs::remove_dir_all(container)?;
         Ok(())
     }
 
@@ -7422,7 +7421,6 @@ mod publication_tests {
         drop_sent_stages();
         crate::system::files::wait_for_discards();
         assert!(!place.exists());
-        fs::remove_dir_all(container).unwrap();
     }
 
     impl Fixture {

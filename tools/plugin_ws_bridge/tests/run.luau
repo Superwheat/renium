@@ -100,6 +100,7 @@ require("./imported-subtree-identity-workloads")
 require("./push-read-back-workloads")
 require("./separate-saves-workloads")
 require("./plugins-workloads")
+require("./runtime-answers-workloads")
 require("./settings-rollback-workloads")
 
 local function equal(actual, expected, label)

@@ -794,6 +794,57 @@ mod tests {
     }
 
     #[test]
+    fn a_script_the_server_does_not_run_is_found() {
+        use crate::studio::automation::play_state_tests::answering;
+        use crate::studio::bridge::routing_tests::{fixture, play_info};
+        let swap = |name: &str, source: Option<&str>| Swap {
+            path: vec!["ServerScriptService".into(), name.into()],
+            class: "Script".into(),
+            run_context: None,
+            holds: false,
+            length: Some(1),
+            source: source.map(str::to_owned),
+            patches: Vec::new(),
+        };
+        let trial = |swaps: Vec<Swap>| Trial {
+            swaps,
+            asked: String::new(),
+            said: String::new(),
+            varies: Vec::new(),
+            files: BTreeMap::new(),
+        };
+        let bridge = fixture();
+        let server = play_info(
+            "server",
+            "edit",
+            crate::studio::bridge::BRIDGE_ROLE_PLAY_SERVER,
+            "",
+            20,
+        );
+        let _server = answering(4_240_000_001, &bridge, server, |method, params| {
+            assert_eq!(method, "otherScripts");
+            let scripts = params["scripts"].as_array().unwrap().iter();
+            let others = scripts.filter(|script| script["source"] != "return 1");
+            let others = others.map(|script| script["path"][1].clone());
+            json!({ "ok": true, "others": others.collect::<Vec<_>>() })
+        });
+        let scripts = vec![
+            swap("Main", Some("return 1")),
+            swap("Round", Some("return 2")),
+            swap("Old", None),
+        ];
+        assert_eq!(trial(scripts).missed(&bridge, "server"), ["Round"]);
+        assert!(
+            trial(vec![swap("Old", None)])
+                .missed(&bridge, "nobody")
+                .is_empty()
+        );
+        // A test that may well be right goes on where the server does not answer.
+        let scripts = vec![swap("Round", Some("return 2"))];
+        assert!(trial(scripts).missed(&bridge, "nobody").is_empty());
+    }
+
+    #[test]
     fn one_script_is_named_with_its_file() {
         let root = project();
         write(

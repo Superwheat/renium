@@ -621,6 +621,13 @@ assert(onPad.on == pad and onPad.at == Vector3.new(20, 5, 0), `stands on the top
 assert(body.AssemblyLinearVelocity == Vector3.zero and onPad.touched == false, "no speed is left")
 equal(stood(Vector3.new(5, 0, 5)).at, Vector3.new(5, 3, 5), "a position on the floor")
 equal(stood(Vector3.new(5, 3, 5)).at, Vector3.new(5, 3, 5), "a position of the root")
+-- The client of somebody who has just sat down overrules Sit, and a character that stays welded takes its seat along.
+local chair = part(world.Workspace, "Chair", Vector3.new(-20, 1, 0), Vector3.new(2, 1, 2))
+local weld = new("Weld", chair, { Name = "SeatWeld", Destroy = function() humanoid.SeatPart = nil end })
+humanoid.SeatPart = chair
+equal(stood(pad).on, pad, "out of a seat")
+assert(humanoid.SeatPart == nil, "still seated")
+weld.Parent, chair.Parent = nil, nil
 local inAir = stood(Vector3.new(5, 80, 5))
 assert(inAir.on == "nothing" and inAir.falling == nil, "a character that rests in the air does not fall")
 onFrame = function()

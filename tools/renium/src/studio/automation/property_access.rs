@@ -850,6 +850,86 @@ mod tests {
     }
 
     #[test]
+    fn access_is_given_to_the_edit_window_that_asks_for_it() {
+        use crate::studio::automation::play_state_tests::answering;
+        use crate::studio::bridge::routing_tests::{edit_info, fixture, play_info};
+        let bridge = fixture();
+        let enums = json!({ "HttpContentType": [0, 1] });
+        let engine = enums.clone();
+        let _windows = [
+            edit_info("edit", 20),
+            play_info(
+                "client",
+                "edit",
+                crate::studio::bridge::BRIDGE_ROLE_PLAY_CLIENT,
+                "Ann",
+                20,
+            ),
+        ]
+        .map(|info| {
+            let engine = engine.clone();
+            answering(std::process::id(), &bridge, info, move |_, params| {
+                let code = params["code"].as_str().unwrap_or_default();
+                let asked = code.contains("HttpContentType");
+                json!({ "ok": true, "results": [if asked { engine.clone() } else { Value::Null }] })
+            })
+        });
+        let state = crate::automation::State::default();
+        let context = crate::automation::tests::context_in("/shop", "/shop", "one");
+        let ask = |asked: Value| {
+            result(&asked, &context, &state, &bridge, 1.0).map_err(|error| error.to_string())
+        };
+        let mode = |mode: Value, risk: bool| {
+            let told = ask(json!({ "action": "mode", "mode": mode, "acceptRisk": risk }))?;
+            Ok::<_, String>((told["mode"].clone(), told["warning"].is_string()))
+        };
+        assert_eq!(mode(Value::Null, false), Ok((json!("ask"), false)));
+        assert!(
+            mode(json!("read-write"), false)
+                .unwrap_err()
+                .contains("acknowledgement")
+        );
+        assert!(
+            mode(Value::Null, true)
+                .unwrap_err()
+                .contains("only to read-write")
+        );
+        assert_eq!(
+            mode(json!("read-write"), true),
+            Ok((json!("read-write"), true))
+        );
+        assert_eq!(mode(Value::Null, false), Ok((json!("read-write"), true)));
+        assert_eq!(
+            mode(json!("read-only"), false),
+            Ok((json!("read-only"), false))
+        );
+
+        let read = |target: &str, property: &str, player: Value| {
+            ask(
+                json!({ "action": "read", "target": target, "property": property, "player": player }),
+            )
+        };
+        let refused = read("Workspace", "Name", json!("Ann")).unwrap_err();
+        assert!(refused.contains("require Edit mode"), "{refused}");
+        let refused = read("Workspace", "Name", json!("0")).unwrap_err();
+        assert!(refused.contains("name or positive index"), "{refused}");
+        let refused = read("Workspace", "", Value::Null).unwrap_err();
+        assert!(refused.starts_with("Property name must"), "{refused}");
+        let many = json!(vec!["Workspace"; 64]);
+        let refused = ask(
+            json!({ "action": "read", "target": "Workspace", "property": "Name", "more": many }),
+        );
+        assert_eq!(refused.unwrap_err(), "Read up to 64 instances per call");
+
+        let scope = Scope {
+            project: String::new(),
+            pid: std::process::id(),
+            runtime: "edit".into(),
+        };
+        assert_eq!(http_enum_items(&bridge, &scope).unwrap(), enums);
+    }
+
+    #[test]
     fn an_enum_stored_by_its_number_is_written_as_its_item() {
         let class = "StarterPlayer";
         let property = "UseImprovedCharacterEvents";

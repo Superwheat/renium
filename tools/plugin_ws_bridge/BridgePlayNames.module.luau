@@ -218,8 +218,15 @@ end
 function steps.stand(who, where)
 	who = person(nil, who)
 	local model, humanoid, root = living(who)
-	if humanoid.SeatPart then
-		humanoid.Sit = false
+	local seat = humanoid.SeatPart
+	if seat then
+		-- The client of somebody who has just sat down keeps them seated.
+		local weld = if onServer then seat:FindFirstChild("SeatWeld") else nil
+		if weld then
+			weld:Destroy()
+		else
+			humanoid.Sit = false
+		end
 		steps.till(function()
 			return humanoid.SeatPart == nil
 		end, 1)
