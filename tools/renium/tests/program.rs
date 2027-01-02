@@ -669,6 +669,36 @@ fn options_about_files_and_times_are_followed() {
     assert!(game.join("places/race/renium.project.jsonc").is_file());
 }
 
+#[test]
+fn a_tree_says_how_far_down_the_field_it_was_asked_for_lies() {
+    let (scratch, game) = project("tree-field");
+    for (parent, name, class) in [
+        ("Workspace.Door", "Lock", "Part"),
+        ("Workspace.Door.Lock", "Glow", "PointLight"),
+    ] {
+        let add = ["ba", parent, "-n", name, "-c", class];
+        run(&scratch, &game, &add).success();
+    }
+    let told = |depth: &str| {
+        let words = ["tr", "Workspace", "--depth", depth, "-F", "Shadows"];
+        let told = run(&scratch, &game, &words);
+        told.success();
+        told.err
+    };
+    let lacks = "No instance shown has Shadows; the first with it is at --depth 3";
+    assert!(told("1").contains(lacks), "{}", told("1"));
+    assert!(!told("3").contains("No instance shown"), "{}", told("3"));
+    let linked = run(&scratch, &game, &["upl", "Workspace.Door"]);
+    assert!(
+        !linked.ok
+            && linked
+                .err
+                .contains("Workspace.Door has no direct PackageLink child"),
+        "{}",
+        linked.err
+    );
+}
+
 /// The manifest of a release with these components, signed.
 fn signed_release(key: &ed25519_dalek::SigningKey, version: &str, components: &str) -> String {
     use ed25519_dalek::Signer;
@@ -756,11 +786,11 @@ fn an_update_replaces_the_installed_renium_or_leaves_it_as_it_was() {
             format!(r#"{{"{platform}":{{"cli":{core},"plugin":null,"extension":{extension}}}}}"#);
         fs::write(game.join(name), signed_release(&key, "99.0.0", &components)).unwrap();
     };
-    let update = |manifest: &str, more: &[&str]| {
+    let update_of = |program: &Path, manifest: &str, more: &[&str]| {
         let args = ["upd", "apply", "--component", "cli", "--manifest", manifest];
         let path = std::env::var("PATH").unwrap();
         let mut command = scratch.command(&[&args, more].concat());
-        let mut installed = std::process::Command::new(root.join("renium"));
+        let mut installed = std::process::Command::new(program);
         installed.args(command.get_args()).current_dir(&game);
         for (name, value) in command.get_envs() {
             match value {
@@ -781,6 +811,8 @@ fn an_update_replaces_the_installed_renium_or_leaves_it_as_it_was() {
             String::from_utf8_lossy(&said).into_owned(),
         )
     };
+
+    let update = |manifest: &str, more: &[&str]| update_of(&root.join("renium"), manifest, more);
 
     let good = artifact("core.zip", &core("99.0.0"));
     release("good.json", &good);
@@ -847,6 +879,43 @@ fn an_update_replaces_the_installed_renium_or_leaves_it_as_it_was() {
         0,
         "the download stays"
     );
+
+    // A copy that somebody put into a folder of their own.
+    let own = home.join("tools");
+    script(&own.join("rbx"), "RENIUM_CLI=1 exec renium\n");
+    script(&own.join("rbx.cmd"), "# of somebody else\n");
+    fs::copy(scratch::renium(), own.join("renium")).unwrap();
+    fs::remove_file(home.join("asked")).unwrap();
+    let extension = ["--component", "extension"];
+    let (ok, said) = update_of(&own.join("renium"), "good.json", &extension);
+    assert!(
+        !ok && said.contains("No installed Renium editor extension"),
+        "{said}"
+    );
+    let installed = home.join(".vscode/extensions/local.renium-0.0.1");
+    fs::create_dir_all(installed.join("bin")).unwrap();
+    let (ok, said) = update_of(&own.join("renium"), "good.json", &extension);
+    assert!(
+        ok && said.contains("Updated 2 component(s) to 99.0.0"),
+        "{said}"
+    );
+    let now = |file: &str| fs::read_to_string(own.join(file)).unwrap();
+    assert_eq!(now("renium"), "#!/bin/sh\necho renium 99.0.0\n");
+    assert_eq!(now("rbx"), "#!/bin/sh\n# new\n");
+    assert_eq!(now("rbx.cmd"), "#!/bin/sh\n# of somebody else\n");
+    assert_eq!(now("renium-guides/new.md"), "after");
+    let asked = fs::read_to_string(home.join("asked")).unwrap();
+    assert!(
+        asked.contains(".vscode/extensions --install-ext"),
+        "{asked}"
+    );
+
+    // The one inside an extension leaves it to the one installed for the user.
+    fs::copy(scratch::renium(), installed.join("bin/renium")).unwrap();
+    script(&root.join("renium"), "echo \"to the user's: $@\"\n");
+    let (ok, said) = update_of(&installed.join("bin/renium"), "good.json", &["--force"]);
+    let passed_on = "to the user's: update apply --manifest good.json --component cli --force --local-places ask";
+    assert!(ok && said.contains(passed_on), "{said}");
 }
 
 /// An edit that asks for what is there already leaves every file alone.
@@ -1049,6 +1118,35 @@ fn an_update_says_what_it_would_install_from_a_signed_release_alone() {
     assert!(!back.ok && back.err.contains("--force"), "{}", back.err);
     let back = ["upd", "apply", "--dry-run", "--force", "--manifest", &older];
     assert_eq!(update(&public, &back).json()["version"], "0.0.1");
+
+    // A release can name the oldest version that is still supported.
+    let checked = |minimum: &str, key: &SigningKey| {
+        use ed25519_dalek::Signer;
+        let mut manifest: Value =
+            serde_json::from_slice(&fs::read(game.join(&newer)).unwrap()).unwrap();
+        let signed = key.sign(format!("renium-minimum-version:{minimum}").as_bytes());
+        manifest["minimumVersion"] = minimum.into();
+        manifest["minimumVersionSignature"] = base64::encode(signed.to_bytes()).into();
+        let record = scratch.state().join("update-check.json");
+        let mut checked: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        checked.as_object_mut().unwrap().remove("error");
+        checked["manifest"] = manifest;
+        fs::write(record, checked.to_string()).unwrap();
+        update(&public, &["f", "Workspace", "-n", "Door"])
+    };
+    let refused = checked("98.0.0", &key);
+    assert!(
+        !refused.ok
+            && refused
+                .err
+                .contains("the oldest supported version is 98.0.0"),
+        "{}",
+        refused.err
+    );
+    let check = ["upd", "check", "--json", "--manifest", &newer];
+    update(&public, &check).success();
+    checked("0.0.2", &key).success();
+    checked("98.0.0", &SigningKey::from_bytes(&[8; 32])).success();
 
     #[cfg(unix)]
     {
