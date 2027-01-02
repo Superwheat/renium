@@ -156,8 +156,8 @@ pub(crate) use studio_order::{
 use studio_order::{StudiosOrder, studios_order};
 pub(crate) use types::*;
 pub(crate) use unkept::{
-    Known as KnownUnkept, Unkept, UnkeptValues, note_not_taken, settle as settle_unkept,
-    unkept_note, unkept_path,
+    Known as KnownUnkept, Unkept, UnkeptValues, follow_unkept, note_not_taken,
+    settle as settle_unkept, unkept_note, unkept_path,
 };
 pub(crate) use unlike_rows::instances_at;
 pub(crate) use unlike_rows::under_ids_of;
