@@ -11364,6 +11364,49 @@ fn a_contested_attribute_of_what_the_files_moved_stays_so_when_an_older_save_ope
     Ok(())
 }
 
+/// A pull beside a change of Studio keeps a script that is new where the files
+/// had another one before, and a push makes it beside that one.
+#[test]
+fn a_new_script_where_a_renamed_one_was_stays_in_the_files() -> Result<()> {
+    for leaf in [true, false] {
+        let fixture = day_fixture()?;
+        let nodes = [
+            ("shop", "Shop", "ModuleScript", "root"),
+            ("part", "Part", "ModuleScript", "root"),
+            ("tool", "Tool", "ModuleScript", "shop"),
+        ];
+        let mut day = day_of(&fixture, &nodes[..if leaf { 2 } else { 3 }])?;
+        day.pull(&[])?;
+        let src = day.root.join("src/ReplicatedStorage");
+        let (from, to, file) = match leaf {
+            true => ("Shop.luau", "Store.luau", "Shop.luau"),
+            false => ("Shop", "Store", "Shop/init.luau"),
+        };
+        fs::rename(src.join(from), src.join(to))?;
+        day.run("pl")?;
+        let new = "return 'new'\n";
+        fs::create_dir_all(src.join(file).parent().unwrap())?;
+        fs::write(src.join(file), new)?;
+        let edited = "return 'Studio'\n";
+        (day.studio.borrow_mut().nodes.get_mut("part").unwrap()).source = Some(edited.into());
+        let answer = day.run("pl")?;
+        assert_eq!(
+            fs::read_to_string(src.join("Part.luau"))?,
+            edited,
+            "{answer}"
+        );
+        let kept = fs::read_to_string(src.join(file));
+        assert_eq!(kept.ok().as_deref(), Some(new), "{leaf}: {answer}");
+        day.run("ps")?;
+        let studio = day.studio.borrow();
+        assert_eq!(studio.nodes["shop"].name, "Store");
+        let made = (studio.nodes.values()).filter(|node| node.source.as_deref() == Some(new));
+        let made = made.map(|node| node.name.as_str()).collect::<Vec<_>>();
+        assert_eq!(made, ["Shop"], "{leaf}");
+    }
+    Ok(())
+}
+
 /// A pull of one service cannot say whether Studio moved to another what it no
 /// longer has there. What the files had removed too did not move.
 #[test]
@@ -11939,14 +11982,14 @@ fn a_script_put_under_what_the_other_side_removed_goes_back_where_it_was() -> Re
 
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    const FAILED: [u64; 63] = [
-        1930000392, 7400065, 1680000131, 1670000006, 1650000302, 95, 154, 186, 247, 318, 524, 587,
-        894, 1136, 1429, 1983, 2068, 2841, 30249, 32023, 5000292, 6000119, 6000228, 6000538,
-        6001484, 6001503, 996000210, 997100899, 1000000704, 1001000270, 1001000539, 1002000305,
-        1002000701, 1003002896, 1006005260, 6000108, 6000324, 6000364, 6000443, 6000589, 7200486,
-        7400162, 7400167, 7400332, 7800196, 7900406, 7900548, 8100485, 1006014513, 1203000072,
-        8310189, 8310333, 8310887, 8311958, 7310117, 7600209, 8311217, 8313425, 1540000549,
-        1800120330, 1800110002, 2400000732, 2500000124,
+    const FAILED: [u64; 64] = [
+        3400000310, 1930000392, 7400065, 1680000131, 1670000006, 1650000302, 95, 154, 186, 247,
+        318, 524, 587, 894, 1136, 1429, 1983, 2068, 2841, 30249, 32023, 5000292, 6000119, 6000228,
+        6000538, 6001484, 6001503, 996000210, 997100899, 1000000704, 1001000270, 1001000539,
+        1002000305, 1002000701, 1003002896, 1006005260, 6000108, 6000324, 6000364, 6000443,
+        6000589, 7200486, 7400162, 7400167, 7400332, 7800196, 7900406, 7900548, 8100485,
+        1006014513, 1203000072, 8310189, 8310333, 8310887, 8311958, 7310117, 7600209, 8311217,
+        8313425, 1540000549, 1800120330, 1800110002, 2400000732, 2500000124,
     ];
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, [false; 4], log).map_err(|error| told(&error))
@@ -12009,30 +12052,105 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 44] = [
-        3100001318, 1800160134, 1800120159, 2600000757, 2600001010, 1910000050, 1910000131,
-        1690000017, 1680000304, 1680000104, 1670000153, 1640000007, 1630000314, 1610000621,
-        1610000213, 1542000210, 1570000274, 1580000279, 1610000307, 1610000338, 1610000437,
-        1610000521, 8700000556, 8700001562, 8700002282, 8700003568, 8700003634, 8700004094,
-        8700004153, 8900000087, 8900000282, 8900000303, 8900000786, 8900000914, 1800050096,
-        1800030355, 1800080137, 1800060212, 1800100201, 1800130016, 2900000427, 3100000350,
-        3100000860, 366,
+    const FAILED: [u64; 45] = [
+        3400000428, 3100001318, 1800160134, 1800120159, 2600000757, 2600001010, 1910000050,
+        1910000131, 1690000017, 1680000304, 1680000104, 1670000153, 1640000007, 1630000314,
+        1610000621, 1610000213, 1542000210, 1570000274, 1580000279, 1610000307, 1610000338,
+        1610000437, 1610000521, 8700000556, 8700001562, 8700002282, 8700003568, 8700003634,
+        8700004094, 8700004153, 8900000087, 8900000282, 8900000303, 8900000786, 8900000914,
+        1800050096, 1800030355, 1800080137, 1800060212, 1800100201, 1800130016, 2900000427,
+        3100000350, 3100000860, 366,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))
     });
 }
 
+/// Its new path is none that nobody sent: the last sync knows it elsewhere.
+#[test]
+fn a_script_leaves_a_folder_that_the_files_renamed_once_studio_removed_it() -> Result<()> {
+    let fixture = day_fixture()?;
+    let below = [
+        ("box", "Box", "Folder", "root"),
+        ("old", "Old", "ModuleScript", "box"),
+        ("inner", "Inner", "Folder", "old"),
+        ("kid", "Kid", "ModuleScript", "inner"),
+        ("stays", "Stays", "ModuleScript", "box"),
+    ];
+    let mut day = day_of(&fixture, &below)?;
+    let here = day.root.join("src/ReplicatedStorage");
+    fs::rename(here.join("Box"), here.join("Crate"))?;
+    (day.studio.borrow_mut().nodes).retain(|id, _| !["old", "inner", "kid"].contains(&&**id));
+    let pulled = day.run_next("pl")?;
+    assert!(!pulled.contains("conflicts"), "{pulled}");
+    let scripts = [PathBuf::from("src/ReplicatedStorage/Crate/Stays.luau")];
+    assert_eq!(day.scripts()?, scripts, "{pulled}");
+    let [files, _] = day.stand()?;
+    let left = ["ReplicatedStorage/Crate", "ReplicatedStorage/Crate/Stays"];
+    assert_eq!(files, left.map(String::from).into(), "{pulled}");
+    Ok(())
+}
+
+/// The last sync had another one there, or had it in a store that Git took back.
+#[test]
+fn a_script_that_stood_there_merges_under_a_new_id_and_leaves_without_one() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(&fixture, &[("other", "Other", "Folder", "root")])?;
+    let store = day.root.join("instances/ReplicatedStorage.renium");
+    let before = fs::read(&store)?;
+    let text = (0..12).map(|n| format!("local a{n} = {n}\n"));
+    let text = text.collect::<String>();
+    let script = |source: &str| Node {
+        name: "Old".into(),
+        class: "ModuleScript".into(),
+        parent: Some("root".into()),
+        source: Some(source.into()),
+        value: None,
+        attributes: BTreeMap::new(),
+    };
+    (day.studio.borrow_mut().nodes).insert("old".into(), script(&text));
+    day.run("pl")?;
+    let file = day.root.join("src/ReplicatedStorage/Old.luau");
+    day.edit_row(json!({"op": "remove", "service": "ReplicatedStorage", "path": "old"}))?;
+    day.edit_row(json!({
+        "op": "upsert", "parent": "ReplicatedStorage", "name": "Old", "class": "ModuleScript",
+    }))?;
+    fs::write(&file, text.replace("a0 = 0", "a0 = 'files'"))?;
+    let edited = text.replace("a11 = 11", "a11 = 'studio'");
+    (day.studio.borrow_mut().nodes).insert("old".into(), script(&edited));
+    let pulled = day.run_next("pl")?;
+    assert!(!pulled.contains("conflicts"), "{pulled}");
+    let both = edited.replace("a0 = 0", "a0 = 'files'");
+    assert_eq!(fs::read_to_string(&file)?, both, "{pulled}");
+    day.run_next("ps")?;
+    fs::write(&store, &before)?;
+    day.studio.borrow_mut().nodes.remove("old");
+    let other = day.studio.borrow_mut().nodes.get_mut("other").map(|other| {
+        other.attributes.insert("K".into(), "v".into());
+    });
+    other.context("no folder")?;
+    let pulled = day.run_next("pl")?;
+    assert!(!pulled.contains("conflicts"), "{pulled}");
+    assert!(!file.exists(), "{pulled}");
+    Ok(())
+}
+
 /// The one that moved has a place in the store alone, the other one a file.
 #[test]
 fn a_script_that_studio_moves_onto_another_new_one_keeps_its_text() -> Result<()> {
-    for next in ["ps", "lon"] {
+    for (next, edited) in [
+        ("ps", "edited"),
+        ("lon", "edited"),
+        ("ps", "same"),
+        ("lon", "same"),
+    ] {
         let fixture = day_fixture()?;
         let below = [
             ("to", "To", "Folder", "root"),
             ("from", "From", "Folder", "root"),
             ("kit", "Kit", "Folder", "from"),
             ("old", "Old", "ModuleScript", "kit"),
+            ("same", "Same", "ModuleScript", "root"),
         ];
         let mut day = day_of(&fixture, &below)?;
         let source = day.root.join("src/ReplicatedStorage");
@@ -12046,23 +12164,25 @@ fn a_script_that_studio_moves_onto_another_new_one_keeps_its_text() -> Result<()
         for name in ["New.luau", "Old.luau"] {
             fs::copy(from.join(name), to.join(name))?;
         }
-        fs::write(from.join("New.luau"), "return 'edited'\n")?;
+        fs::write(from.join("New.luau"), format!("return '{edited}'\n"))?;
         (day.studio.borrow_mut().nodes.get_mut("kit"))
             .context("no kit")?
             .parent = Some("to".into());
-        let texts = |day: &Day| -> Result<BTreeSet<String>> {
+        // Each text, and how often that of two scripts stands there.
+        let held = |day: &Day| -> Result<(BTreeSet<String>, usize)> {
             let files = day.scripts()?.into_iter();
-            files
-                .map(|file| Ok(fs::read_to_string(day.root.join(file))?))
-                .collect()
+            let texts = files.map(|file| Ok(fs::read_to_string(day.root.join(file))?));
+            let texts = texts.collect::<Result<Vec<_>>>()?;
+            let same = texts.iter().filter(|text| text.contains("same")).count();
+            Ok((texts.into_iter().collect(), same))
         };
-        let all = ["edited", "first", "old"].map(|text| format!("return '{text}'\n"));
-        let all = BTreeSet::from(all);
+        let all = [edited, "first", "old", "same"].map(|text| format!("return '{text}'\n"));
+        let all = (BTreeSet::from(all), 1 + usize::from(edited == "same"));
         let pulled = day.run_next("pl")?;
-        assert_eq!(texts(&day)?, all, "{pulled}");
+        assert_eq!(held(&day)?, all, "{pulled}");
         assert!(pulled.contains("From/Kit/New.luau"), "{pulled}");
         let answer = day.run_next(next).map_err(|error| format!("{error:#}"));
-        assert_eq!(texts(&day)?, all, "{next}: {answer:?}");
+        assert_eq!(held(&day)?, all, "{next}: {answer:?}");
     }
     Ok(())
 }

@@ -685,6 +685,7 @@ fn follow_as_found(
     while !moves.is_empty() && stores.follow(&mut moves, &mut tried)? {}
     moves = stores.stayed(&files);
     while !moves.is_empty() && stores.follow(&mut moves, &mut tried)? {}
+    let gone = stores.without_taken_along(gone)?;
     let chosen = match reach {
         Reach::Some(chosen) => Some(chosen),
         _ => None,
@@ -2280,6 +2281,24 @@ impl Stores<'_> {
         )
     }
 
+    /// The scripts `gone` but for those that a folder took along to where they have
+    /// a file, which another one gone could seem to have become.
+    fn without_taken_along(&mut self, gone: Vec<Script>) -> Result<Vec<Script>> {
+        let mut left = Vec::new();
+        for script in gone {
+            let now = self.gone_to(&script.at);
+            let key = place_key(&now);
+            let stands = key != place_key(&script.at) && self.files.contains(&key) && {
+                let store = self.store(&now[0])?;
+                store.at(&now).is_some_and(|row| store.id(row) == script.id)
+            };
+            if !stands {
+                left.push(script);
+            }
+        }
+        Ok(left)
+    }
+
     /// Where the files' stores have each of the scripts `gone`: a removal beside
     /// one can have given its folder another name.
     fn rows_of<'a>(
@@ -2737,8 +2756,8 @@ impl Stores<'_> {
         Ok(())
     }
 
-    /// The names of the folders from `outer` down to `folder`, with the class of each that
-    /// is gone from the disk where a file in it gave that.
+    /// The names of the folders from `outer` down to `folder`, with the class that a file
+    /// in each gave it at the last sync.
     fn names_below(&self, outer: &Path, folder: &Path) -> Result<Place> {
         let mut at = outer.to_path_buf();
         let mut names = names_of(folder.strip_prefix(outer)?);
@@ -2749,7 +2768,6 @@ impl Stores<'_> {
                 continue;
             };
             if is_apart(&sidecar)
-                && !sidecar.exists()
                 && let Some(text) = self.synced.kept(path)
                 && let Some(class) = config::class_in_sidecar(&text)
             {
@@ -3794,6 +3812,31 @@ mod tests {
     }
 
     #[test]
+    fn two_files_of_one_script_become_one_only_where_nothing_is_lost() -> Result<()> {
+        for (synced, form, joined, left) in [
+            (None, "return 1", false, [true, true]),
+            (Some("return 1"), "return 2", true, [false, true]),
+        ] {
+            let root = project_dir("two-files-of-one-script");
+            let [new, held] = ["Two.luau", "Two/init.luau"]
+                .map(|name| Path::new("src/ReplicatedStorage").join(name));
+            for (path, text) in [(&new, "return 1"), (&held, form)] {
+                crate::system::files::atomic_write_file(&root.join(path), text.as_bytes())?;
+            }
+            let hashes = synced.map(|text: &str| (held.clone(), sha256_hex(text.as_bytes())));
+            let synced = SyncedFiles {
+                hashes: Arc::new(hashes.into_iter().collect()),
+                ..Default::default()
+            };
+            let files = [root.join(&new)];
+            assert_eq!(join_forms(&root, &synced, files.iter())?, joined);
+            assert_eq!([&new, &held].map(|path| root.join(path).exists()), left);
+            assert_eq!(fs::read_to_string(root.join(&held))?, form);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn only_a_file_that_no_push_can_send_is_told_apart() -> Result<()> {
         let root = project_dir("files-that-cannot-go");
         let folder = root.join("src/ReplicatedStorage");
@@ -4085,6 +4128,25 @@ mod tests {
         Ok(())
     }
 
+    /// The text of the file there can be that of a script gone from another place.
+    #[test]
+    fn a_script_that_went_along_with_its_folder_keeps_its_file() -> Result<()> {
+        let rows = [
+            ("Kit", "ModuleScript", 0),
+            ("New", "ModuleScript", 1),
+            ("Tool", "ModuleScript", 0),
+        ];
+        let files = [
+            ["Kit/init", "Case/init"],
+            ["Kit/New", "Case/New"],
+            ["Tool", "Case/New"],
+        ];
+        let held = after_moves(&rows, &files)?;
+        assert!(held.contains(&"Case: Kit".into()), "{held:?}");
+        assert!(held.contains(&"Case/New: New".into()), "{held:?}");
+        Ok(())
+    }
+
     #[test]
     fn a_script_moves_below_what_it_holds() -> Result<()> {
         let rows = [
@@ -4204,6 +4266,112 @@ mod tests {
             let document = SettingsBytecode::read_file(&store)?;
             let names = document.instances[1..].iter().map(|row| &*row.name);
             assert_eq!(names.collect::<Vec<_>>(), left);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn what_a_gone_folder_held_goes_only_where_its_files_made_it() -> Result<()> {
+        type Rows<'a> = &'a [(&'a str, &'a str, usize)];
+        let tool = ("Tool", "ModuleScript", 1);
+        let value = |name| (name, "StringValue", 1);
+        let data: Rows = &[
+            tool,
+            ("Data", "ModuleScript", 1),
+            ("Inner", "Folder", 3),
+            ("Deep", "StringValue", 4),
+        ];
+        let cases: [(Rows, &[&str], bool); 9] = [
+            (data, &["Tool.luau", "Data.json"], true),
+            (&[tool, value("Dat")], &["Tool.luau", "Data.json"], false),
+            (
+                &[tool, value("Extra")],
+                &["Tool.luau", "Sub/Extra.json"],
+                false,
+            ),
+            (&[tool, value("Own")], &["Tool.luau", "Own.luau"], false),
+            (
+                &[tool, value("Note")],
+                &["Tool.luau", "Note.meta.json"],
+                false,
+            ),
+            (&[value("Old")], &["Old.renium"], false),
+            (&[], &["Note.meta.json"], false),
+            (&[], &["Old.renium"], false),
+            (&[], &["init.meta.json"], true),
+        ];
+        for (rows, files, goes) in cases {
+            let root = project_dir("what-a-gone-folder-held");
+            let source = root.join("src");
+            let store = service_settings_path(&source.join("ReplicatedStorage"));
+            write_store(&store, &new_store_document(&store, "ReplicatedStorage")?)?;
+            let mut document = SettingsBytecode::read_file(&store)?;
+            for (name, class, parent) in [&[("Kit", "Folder", 0)], rows].concat() {
+                (document.instances).push(settings_instance(name, name, class, Some(parent)));
+            }
+            write_store(&store, &document)?;
+            let mut synced = SyncedFiles {
+                path: root.join("state.pull.rmp"),
+                ..Default::default()
+            };
+            let mut hashes = PathMap::new();
+            for file in files {
+                let path = Path::new("src/ReplicatedStorage/Kit").join(file);
+                let held = synced.keep(&path, br#"{ "className": "Model" }"#.to_vec())?;
+                hashes.insert(path, held);
+            }
+            synced.hashes = Arc::new(hashes);
+            follow_moves((&root, &source), &synced, None, Reach::Whole)?;
+            let left = SettingsBytecode::read_file(&store)?;
+            let left = left.instances.iter().any(|row| row.name == "Kit");
+            assert_eq!(left, !goes, "{files:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_folder_goes_from_the_one_of_two_alike_that_its_files_describe() -> Result<()> {
+        let classes = ["Model", "Configuration"];
+        for (own, other) in [[0, 1], [1, 0]].map(|[own, other]| (classes[own], classes[other])) {
+            let root = project_dir("gone-below-one-of-two");
+            let write = |path: &str, text: &str| {
+                crate::system::files::atomic_write_file(&root.join(path), text.as_bytes())
+            };
+            write(
+                "default.project.json",
+                r#"{ "name": "g", "tree": { "$className": "DataModel",
+    "ReplicatedStorage": { "Shared": { "$path": "src/shared" } } } }"#,
+            )?;
+            write(
+                "renium.project.jsonc",
+                r#"{ "schemaVersion": 1, "rojoProject": "default.project.json" }"#,
+            )?;
+            config::try_load_project(None, Some(&root))?;
+            let hold = "src/shared/Hold/init.meta.json";
+            let text = format!(r#"{{ "className": "{own}" }}"#);
+            write(hold, &text)?;
+            let store = service_settings_path(&root.join("src/shared"));
+            let mut document = new_store_document(&store, "")?;
+            for class in classes {
+                let row = document.instances.len();
+                (document.instances).push(settings_instance(class, "Hold", class, Some(0)));
+                let kit = format!("Kit of {class}");
+                (document.instances).push(settings_instance(kit, "Kit", "Folder", Some(row)));
+            }
+            write_store(&store, &document)?;
+            let mut synced = SyncedFiles {
+                path: root.join("state.pull.rmp"),
+                ..Default::default()
+            };
+            let held = synced.keep(Path::new(hold), text.into_bytes())?;
+            let gone = "src/shared/Hold/Kit/Shop.json".into();
+            let hashes = [(hold.into(), held), (gone, sha256_hex(b"[2]"))];
+            synced.hashes = Arc::new(hashes.into_iter().collect());
+            follow_moves((&root, &root.join("src")), &synced, None, Reach::Whole)?;
+            let left = SettingsBytecode::read_file(&store)?.instances;
+            let left = left.iter().filter(|row| row.name == "Kit");
+            let left = left.map(|row| &*row.settings_id).collect::<Vec<_>>();
+            assert_eq!(left, [format!("Kit of {other}")], "{own}");
         }
         Ok(())
     }

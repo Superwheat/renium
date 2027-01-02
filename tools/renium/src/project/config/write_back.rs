@@ -137,7 +137,9 @@ pub(crate) fn services_to_send(
         return composed_services(root, services, without);
     }
     let loaded = load_project(None, Some(root))?;
-    let stage = stage_pushed(&loaded, authored, Some(&services.iter().cloned().collect()))?;
+    let stage = stage_pushed(&loaded, authored, || {
+        Ok(Some(services.iter().cloned().collect()))
+    })?;
     if !stage.is_temporary() {
         return composed_services(root, services, without);
     }

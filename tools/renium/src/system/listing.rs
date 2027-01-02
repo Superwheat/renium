@@ -502,7 +502,9 @@ impl Listing {
         #[cfg(test)]
         LISTED.with_borrow_mut(|listed| listed.extend_from_slice(&folders));
         let read = Arc::new(Self::read(&folders));
-        if Self::saw(folders, &read.files, &read.links) {
+        // What stands in a copy changes while a command works with it.
+        let of_copy = |folder: &PathBuf| is_private(folder) || is_kept_stage(folder);
+        if !folders.iter().any(of_copy) && Self::saw(folders, &read.files, &read.links) {
             HELD.with_borrow_mut(|held| {
                 if let Some(held) = held.as_mut().filter(|held| !held.is_over) {
                     held.listings.push(Arc::clone(&read));
@@ -524,13 +526,11 @@ impl Listing {
             let Some(held) = held else {
                 return false;
             };
-            if (folders.iter()).any(|folder| is_private(folder) || is_kept_stage(folder)) {
-                return false;
-            }
             let files = files.into_iter();
             let files = files.filter(|file| config::is_nested_project_path(file));
             let mut files = files.cloned().collect::<Vec<_>>();
             files.sort_unstable();
+            files.dedup();
             let links = links.to_vec();
             held.projects.push(ListedProjects {
                 folders,

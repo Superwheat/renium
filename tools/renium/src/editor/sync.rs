@@ -4919,11 +4919,10 @@ fn collect_project_editor_changes_with_documents(
     let phase_started = Instant::now();
     // A planned push reads a copy of the project that no other push sees.
     let projection = match &args.link_project_root {
-        Some(authored) => {
-            let some = config::services_of_sources(&loaded, &changed_sources)?;
-            let some = some.filter(|_| !full_selection);
-            config::stage_pushed(&loaded, authored, some.as_ref())?
-        }
+        Some(authored) => config::stage_pushed(&loaded, authored, || match full_selection {
+            true => Ok(None),
+            false => config::services_of_sources(&loaded, &changed_sources),
+        })?,
         None => config::stage_project_cached(&loaded, &changed_sources)?,
     };
     log_editor_collection_timing("projection", phase_started);
@@ -12779,6 +12778,41 @@ pub(crate) mod sync_tests {
             }
             let _ = fs::remove_dir_all(&root);
         }
+        Ok(())
+    }
+
+    /// Which services a script is of depends on the projects in the mapped
+    /// folders, which the look at the files for the copy finds.
+    #[test]
+    fn a_push_of_a_script_lists_no_folder_of_its_stage() -> Result<()> {
+        use crate::cli::ProjectSourceArgs;
+        use crate::snapshot::export::ExportProjectStage;
+        let root = crate::tests::support::temp_dir("stage-not-listed");
+        fs::create_dir_all(root.join("src/shared/In"))?;
+        let script = Path::new("src/shared/A.luau");
+        fs::write(root.join(script), "return 1")?;
+        let tree = r#"{"name":"x","tree":{"$className":"DataModel","ReplicatedStorage":{"Shared":{"$path":"src/shared"}}}}"#;
+        fs::write(root.join("default.project.json"), tree)?;
+        let source = PathBuf::from("src");
+        let services = ["ReplicatedStorage".to_owned()];
+        let _request = crate::system::listing::ListedOnce::of_request();
+        let stage = ExportProjectStage::create_to_send(&root, &source, &services)?;
+        let mut args = PushEditorChangesArgs::new(
+            ProjectSourceArgs {
+                project_root: stage.project_root.clone(),
+                src_root: stage.project_root.join(&source),
+            },
+            BridgeConnectionArgs::local(0.1),
+        );
+        args.changed_paths = vec![script.to_path_buf()];
+        args.link_project_root = Some(root.clone());
+        crate::system::listing::LISTED.take();
+        let (changes, _) = collect_project_editor_changes_anew(&args)?;
+        assert_eq!(changes.source_changes.len(), 1);
+        let listed = crate::system::listing::LISTED.take();
+        let of_stage = (listed.iter()).filter(|at| at.starts_with(&stage.project_root));
+        assert_eq!(of_stage.count(), 0, "{listed:?}");
+        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 

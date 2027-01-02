@@ -587,10 +587,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_worker_ends_after_a_rest_and_with_the_program_it_runs() {
-        use std::os::unix::fs::PermissionsExt;
         let program = crate::tests::support::temp_dir("replaced-worker").join("renium");
-        std::fs::write(&program, "#!/bin/sh\ncat\n").unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A process of its own writes it: what other tests start meanwhile would
+        // hold a file that is written here, and nothing could run it.
+        let made = Command::new("sh")
+            .args([
+                "-c",
+                r#"printf '#!/bin/sh\ncat\n' > "$0" && chmod 755 "$0""#,
+            ])
+            .arg(&program)
+            .status();
+        assert!(made.unwrap().success());
         let rest = Duration::from_secs(60);
         let server = super::super::Server::with_workers(program.clone(), "/".into(), true).unwrap();
         for used in [Instant::now() - rest, Instant::now()] {

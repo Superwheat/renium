@@ -31,6 +31,19 @@ function BridgeScriptDocuments.isOpen(instance: Instance): boolean
 	return findScriptDocument(instance) ~= nil
 end
 
+-- The script that a test's end brings to the front again, and whether Studio told of it.
+local comesBack: Instance?, isBack = nil, false
+
+-- To be asked each time another script is in front: whether nobody opened this one.
+function BridgeScriptDocuments.cameBack(inFront: Instance?): boolean
+	if inFront == comesBack then
+		isBack = true
+	elseif inFront or isBack then
+		comesBack = nil
+	end
+	return inFront ~= nil and inFront == comesBack
+end
+
 -- After a test Studio puts its 3D view in front of the script somebody was in.
 -- To be called before the test, and the answer once it is over. Studio opens its
 -- command bar again about a second earlier, right after the 3D view came.
@@ -45,6 +58,7 @@ function BridgeScriptDocuments.keepFront(isNobodyPlaying: () -> boolean): () -> 
 		end
 		opened:Disconnect()
 		if front and StudioService.ActiveScript == nil and findScriptDocument(front) and isNobodyPlaying() then
+			comesBack, isBack = front, false
 			task.spawn(pcall, (ScriptEditorService :: any).OpenScriptDocumentAsync, ScriptEditorService, front)
 		end
 	end

@@ -89,6 +89,12 @@ pub(crate) fn take_for_test(edit: u32, wait: PollWait<'_>) -> Result<Option<File
     take(wait)
 }
 
+/// Whether a Studio with this command line is a player that was asked for, and
+/// no other one that opens meanwhile.
+fn is_player(line: &str) -> bool {
+    test_role_from_command_line(line) == Some(BRIDGE_ROLE_PLAY_CLIENT)
+}
+
 /// Starts more players of the test that `edit` runs: one after the other while
 /// a login may renew the sign-in, else all at once.
 pub(crate) fn start_players(
@@ -98,8 +104,6 @@ pub(crate) fn start_players(
     start: impl Fn(u32) -> Result<()>,
 ) -> Result<()> {
     const WINDOW: Duration = Duration::from_secs(10);
-    // Any other Studio that opens meanwhile is not the player that was asked for.
-    let is_player = |line: &str| test_role_from_command_line(line) == Some(BRIDGE_ROLE_PLAY_CLIENT);
     let running = || {
         let studios = vinegar::studios().into_iter();
         studios.filter_map(|(pid, line)| is_player(&line).then_some(pid))
@@ -162,7 +166,20 @@ mod tests {
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, UNIX_EPOCH};
 
-    use super::{LASTS, RENEWED_AT, START, start_players, take, take_for_test};
+    use super::{LASTS, RENEWED_AT, START, is_player, start_players, take, take_for_test};
+
+    #[test]
+    fn only_a_player_of_a_test_is_one_that_was_asked_for() {
+        for (arguments, expected) in [
+            ("-task StartClient -instanceId StudioPlayer_2", true),
+            ("-task StartServer -placeId 0", false),
+            ("Z:\\home\\me\\Game.rbxl", false),
+            ("", false),
+        ] {
+            let line = format!("RobloxStudioBeta.exe {arguments}");
+            assert_eq!(is_player(&line), expected, "{line}");
+        }
+    }
 
     #[test]
     fn the_library_a_studio_has_loaded_says_that_it_takes_its_own_turns() {

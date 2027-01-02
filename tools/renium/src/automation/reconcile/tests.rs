@@ -40,6 +40,43 @@ fn a_scope_set_holds_its_scopes_and_what_is_below_them() {
     }
 }
 
+/// A merge reads the rows alone that differ, also where the files got another
+/// instance; the whole stores only where an id names one of another class.
+#[test]
+fn a_merge_reads_the_whole_stores_only_where_an_id_went_to_another_class() -> Result<()> {
+    let store = |more: Option<(&str, &str)>| {
+        let mut document = twin_document();
+        let kept = twin_add(
+            &mut document,
+            0,
+            "Kept",
+            "Part",
+            json!({"Transparency": 0.5}),
+        );
+        document.instances[kept].settings_id = "editor-kept".into();
+        if let Some((id, class)) = more {
+            let new = twin_add(&mut document, 0, "New", class, json!({}));
+            document.instances[new].settings_id = id.into();
+            if id == "editor-kept" {
+                document.instances.remove(kept);
+            }
+        }
+        anyhow::Ok(encode_settings_bytecode(&document)?)
+    };
+    let base = store(None)?;
+    for (files, reads_rows) in [
+        (base.clone(), true),
+        (store(Some(("editor-new", "Folder")))?, true),
+        (store(Some(("editor-kept", "Folder")))?, false),
+    ] {
+        let sides = [&base, &files, &base].map(|side| SnapshotEntry::file(side.clone()));
+        let read = super::unlike_rows::unlike_rows(sides.each_ref().map(Some), None, None)?;
+        assert_eq!(read.is_some(), reads_rows);
+    }
+    assert!(super::unlike_rows::with_values_of(&base, &base)?.is_none());
+    Ok(())
+}
+
 fn twin_document() -> SettingsBytecode {
     SettingsBytecode {
         version: SETTINGS_BINARY_VERSION,
@@ -8206,6 +8243,91 @@ fn a_store_no_sync_had_comes_for_a_script_the_files_lost_and_for_no_other() -> R
         )?;
         let stores = given.map(|(_, stores)| stores);
         assert_eq!(stores, (!edited).then(|| vec![store.clone()]));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_store_that_a_pull_left_names_what_moved_in_another_by_its_new_place() -> Result<()> {
+    use crate::snapshot::export::{PublishEntryState, PublishedProjectChanges};
+    use crate::tests::support::{settings_document, settings_instance};
+    let moved = |name: &str| {
+        encode_settings_bytecode(&settings_document(vec![
+            settings_instance("root", "ReplicatedStorage", "ReplicatedStorage", None),
+            settings_instance("moved", name, "Folder", Some(0)),
+        ]))
+    };
+    let holder = |more: &[&str]| {
+        let mut holder = settings_instance("holder", "Holder", "ObjectValue", Some(0));
+        let place = json!({
+            "_type": "Ref", "settingsId": "moved",
+            "pathSegments": ["ReplicatedStorage", "Two"], "pathOrdinals": [1, 1],
+        });
+        holder.properties.insert("Value".into(), place);
+        let root = settings_instance("root", "ServerStorage", "ServerStorage", None);
+        let more = more.iter();
+        let more = more.map(|name| settings_instance(*name, *name, "Folder", Some(0)));
+        encode_settings_bytecode(&settings_document(
+            [root, holder].into_iter().chain(more).collect(),
+        ))
+    };
+    for (what, read, merged, edited, named) in [
+        ("left and edited", false, false, true, true),
+        ("left as it was", false, false, false, false),
+        ("merged", true, true, true, true),
+        ("taken and edited since", true, false, true, false),
+    ] {
+        let root = crate::tests::support::project_dir("stores-a-pull-left");
+        let [target, referrer] = ["ReplicatedStorage", "ServerStorage"]
+            .map(|service| service_settings_path(&Path::new("src").join(service)));
+        let mut files = SyncedFiles {
+            path: root.join("state.pull.rmp"),
+            ..Default::default()
+        };
+        let held = files.keep(&referrer, holder(&[])?)?;
+        let hashes = [
+            (target.clone(), files.keep(&target, moved("Two")?)?),
+            (referrer.clone(), held.clone()),
+        ];
+        files.hashes = Arc::new(hashes.into_iter().collect());
+        let now = moved("Three")?;
+        let on_disk = holder(if edited { &["Edited"] } else { &[] })?;
+        for (path, bytes) in [(&target, &now), (&referrer, &on_disk)] {
+            crate::system::files::atomic_write_file(&root.join(path), bytes)?;
+        }
+        let entry = |sha256: String| PublishEntryState::File { sha256, length: 1 };
+        let mut pulled = PublishedProjectChanges {
+            publish_paths: vec![target.clone()],
+            settled: [(
+                target.clone(),
+                entry(crate::system::files::sha256_hex(&now)),
+            )]
+            .into(),
+            ..Default::default()
+        };
+        if read {
+            pulled.publish_paths.push(referrer.clone());
+            pulled.settled.insert(referrer.clone(), entry(held.clone()));
+        }
+        if merged {
+            pulled.both.insert(referrer.clone(), Some(held));
+        }
+        let both = settled_by_pull(&files, &root, &pulled)?;
+        let Some(digest) = both.get(&referrer) else {
+            assert!(!named, "{what}");
+            continue;
+        };
+        let store = files
+            .kept_as(&referrer, digest.as_deref().unwrap())
+            .unwrap();
+        let store = crate::settings::bytecode::decode_settings_bytecode(&store)?;
+        let place = &store.instances[1].properties["Value"]["pathSegments"];
+        assert_eq!(
+            *place == json!(["ReplicatedStorage", "Three"]),
+            named,
+            "{what}"
+        );
+        assert_eq!(store.instances.len(), 2, "{what}");
     }
     Ok(())
 }

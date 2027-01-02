@@ -2366,6 +2366,16 @@ fn ignored_under(path: &Path, root: &Path) -> bool {
 }
 
 impl WatchProject {
+    /// Has this thread find the projects in the mapped folders by what stands
+    /// there as Live Sync knows it, which are the `synced` files and those of
+    /// `pending`, and list no folder for them.
+    fn tell_projects(&self, synced: &PathMap<FileStamp>, pending: &BTreeSet<PathBuf>) {
+        let links = synced.iter().filter(|(_, stamp)| stamp.link);
+        let links = links.map(|(path, _)| path.clone()).collect::<Vec<_>>();
+        let roots = self.roots.iter().cloned().collect();
+        Listing::saw(roots, synced.keys().chain(pending), &links);
+    }
+
     /// `stamp` of what the disk has under this very name.
     fn stamp(&self, path: &Path) -> Result<Option<FileStamp>> {
         let roots = self.roots.iter().filter(|root| path.starts_with(root));
@@ -4666,6 +4676,9 @@ impl LiveLoop {
         }
         // The look at what Studio has and the push list the folders once.
         let _listed = ListedOnce::begin();
+        if !self.rescan_pending {
+            self.project.tell_projects(&self.baseline, &self.pending);
+        }
         let conflicts = &self.studio_conflicts;
         let guard = if compares || paths.iter().any(|path| conflicts.contains(path)) {
             self.reconcile_concurrent_changes()?
@@ -5435,6 +5448,37 @@ mod tests {
         fs::create_dir_all(root.join("other"))?;
         let other = read(7, "other")?;
         assert!(other.changed_values(synced.as_ref(), &edited).is_empty());
+        Ok(())
+    }
+
+    /// A push of Live Sync finds them so, also one that is new and not synced.
+    #[test]
+    fn the_files_live_sync_knows_tell_what_projects_there_are() -> Result<()> {
+        let root = crate::tests::support::temp_dir("live-told-projects");
+        for folder in ["src/shared/In", "one", "two"] {
+            fs::create_dir_all(root.join(folder))?;
+        }
+        let tree = r#"{"name":"x","tree":{"$className":"DataModel","ReplicatedStorage":{"Shared":{"$path":"src/shared"}}}}"#;
+        fs::write(root.join("default.project.json"), tree)?;
+        let project_of = |name: &str| {
+            let file = root.join(format!("src/shared/In/{name}.project.json"));
+            let tree = format!(r#"{{"name":"{name}","tree":{{"$path":"../../../{name}"}}}}"#);
+            fs::write(&file, tree).map(|()| file)
+        };
+        project_of("one")?;
+        let project = read_watch_project(&crate::tests::support::bound_to(&root))?;
+        let synced = scan(&project)?;
+        let pending = BTreeSet::from([project_of("two")?]);
+        let loaded = config::load_project(None, Some(&root))?;
+        let _request = ListedOnce::of_request();
+        crate::system::listing::LISTED.take();
+        project.tell_projects(&synced, &pending);
+        let found = config::sources_elsewhere(&loaded)?;
+        assert_eq!(found, ["one", "two"].map(|name| root.join(name)));
+        let listed = crate::system::listing::LISTED.take();
+        let again = listed.iter().filter(|at| at.starts_with(root.join("src")));
+        assert_eq!(again.count(), 0, "{listed:?}");
+        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 

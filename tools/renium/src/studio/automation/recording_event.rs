@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use super::recording::{Stop, Timed, queue_depth};
 use super::{fixed_wait_seconds, screen_condition, wait_condition_body};
 use crate::automation::op;
+use crate::studio::bridge::for_request;
 use crate::studio::performance::now_ms;
 use crate::system::LockRecover;
 
@@ -59,7 +60,7 @@ impl Event {
             wait[key] = of[key].clone();
         }
         let event = Arc::clone(self);
-        thread::spawn(move || {
+        thread::spawn(for_request(move || {
             let answer = crate::daemon::try_scoped_daemon_control_request(op::WAIT, &root, wait);
             let news = match answer {
                 Ok(Some(answer)) if answer["ok"] != false => {
@@ -75,7 +76,7 @@ impl Event {
                 Err(error) => Err(format!("{error:#}")),
             };
             *event.news.lock_recover() = Some(news);
-        });
+        }));
     }
 
     /// Takes pictures until it happens, and leaves those from that moment on.
@@ -159,5 +160,27 @@ mod tests {
         let ended = event.come((picture(0), at(0)), &stop, || Ok(None));
         assert!(ended.err().unwrap().to_string().contains("before `Round"));
         assert!(Event::new("1 +".into()).is_err());
+    }
+
+    #[test]
+    fn it_waits_in_the_studio_of_the_film() {
+        crate::daemon::TEST_DAEMON.set(Some(|_, _| match crate::studio::target::place_filter() {
+            Some(place) => json!({ "ok": false, "error": place }),
+            None => json!({ "ok": false, "error": "the project's own place" }),
+        }));
+        let root = PathBuf::from("project");
+        let place = Some("Other.rbxl".to_string());
+        let _film = crate::app::context::select_automation_for_thread(None, root.clone(), place);
+        let event = Event::new("workspace.Name".into()).unwrap();
+        event.watch(root, json!({}), 1.0);
+        let picture = || {
+            (
+                Picture::new((2, 2, vec![0; 16]), false).unwrap(),
+                Instant::now(),
+            )
+        };
+        let asked = event.come(picture(), &Stop::new(), || Ok(None));
+        let asked = asked.err().unwrap().to_string();
+        assert_eq!(asked, "Nothing was recorded: Other.rbxl");
     }
 }

@@ -1197,7 +1197,7 @@ pub fn stage_project_cached(
     stage_kept(
         loaded,
         &kept_under(loaded),
-        (changed_sources, None),
+        (changed_sources, || Ok(None)),
         |_, _| Ok(()),
     )
 }
@@ -1205,11 +1205,12 @@ pub fn stage_project_cached(
 /// `stage_project` for a push of what the project at `authored` holds, which
 /// lies in a folder of its own for each. The copy is kept for the next one,
 /// which composes the services anew whose files say something else. Of
-/// `only` some services, the others may be missing.
+/// `only` some services, the others may be missing. The look at the files has
+/// told by then what projects are among them.
 pub(crate) fn stage_pushed(
     loaded: &LoadedProject,
     authored: &Path,
-    only: Option<&BTreeSet<String>>,
+    only: impl FnOnce() -> Result<Option<BTreeSet<String>>>,
 ) -> Result<ProjectionStage> {
     let _span = crate::app::profile::span("project stage");
     let key = pushed_under(loaded, authored);
@@ -1359,7 +1360,10 @@ pub(super) fn left_by_last_push(
 fn stage_kept(
     loaded: &LoadedProject,
     key: &Path,
-    (changed_sources, only): (&[PathBuf], Option<&BTreeSet<String>>),
+    (changed_sources, only): (
+        &[PathBuf],
+        impl FnOnce() -> Result<Option<BTreeSet<String>>>,
+    ),
     look_into: impl FnOnce(&mut ProjectionInputs, Option<&ProjectionInputs>) -> Result<()>,
 ) -> Result<ProjectionStage> {
     let (entry, project) = (projection_cache_entry(key), hash_of(loaded)?);
@@ -1383,7 +1387,7 @@ fn stage_kept(
     let present = staged_services(loaded)?;
     kept.services.retain(|service, _| present.contains(service));
     let copy = kept.copy.0.clone();
-    let wanted = only.map_or_else(|| present.clone(), |only| only & &present);
+    let wanted = only()?.map_or_else(|| present.clone(), |only| &only & &present);
     kept.compose(loaded, &wanted, |named| !present.contains(named), &copy)?;
     let stage = kept.stage(&entry, |_| true);
     *cache = Some(kept);

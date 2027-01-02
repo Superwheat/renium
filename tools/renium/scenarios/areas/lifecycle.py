@@ -516,7 +516,8 @@ def no_studio_answers(ctx: Context):
 
 
 def place_flag_selects_another_studio(ctx: Context):
-    """LIFE-020, LIFE-022: --place B.rbxl answers from B's Studio, and the flag beats RENIUM_PLACE."""
+    """LIFE-020, LIFE-022: --place B.rbxl answers from B's Studio, and the flag beats RENIUM_PLACE. Once B is closed,
+    a command without a place still goes to the project's own."""
     ctx.open_studio()
     other, file, env = _open_sibling(ctx, "b", "B.rbxl")
     try:
@@ -528,6 +529,8 @@ def place_flag_selects_another_studio(ctx: Context):
         ctx.expect("B" in str((flag.get("results") or [""])[0]), f"--place <B> with RENIUM_PLACE=<A>: {flag.json}")
     finally:
         _close_sibling(ctx, other, env)
+    after = _run(ctx, "l", "return game.Name", env=_env(ctx, unset=("RENIUM_PLACE",)), timeout=60)
+    ctx.expect("Scenario" in str((after.get("results") or [""])[0]), f"without a place after B closed: {after.json}")
 
 
 def two_places_need_a_pin(ctx: Context):

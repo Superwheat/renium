@@ -6832,7 +6832,7 @@ mod tests {
         for (file, is_staged) in [("A.luau", false), ("T.txt", true), ("B.luau", true)] {
             fs::write(folder.join(file), "return 1")?;
             assert_eq!(
-                stage_pushed(&loaded, &root, None)?.is_temporary(),
+                stage_pushed(&loaded, &root, || Ok(None))?.is_temporary(),
                 is_staged
             );
         }
@@ -6841,7 +6841,7 @@ mod tests {
             let file = folder.join(file);
             fs::create_dir_all(file.parent().unwrap())?;
             fs::write(file, "return 1")?;
-            assert!(!stage_pushed(&loaded, &root, None)?.is_temporary());
+            assert!(!stage_pushed(&loaded, &root, || Ok(None))?.is_temporary());
         }
         Ok(())
     }
@@ -6861,10 +6861,10 @@ mod tests {
             load_project(None, Some(&root))
         };
         let one = to_send("ReplicatedStorage")?;
-        let kept = stage_pushed(&one, &root, None)?.root().to_path_buf();
+        let kept = stage_pushed(&one, &root, || Ok(None))?.root().to_path_buf();
         let other = to_send("ServerStorage")?;
-        assert_ne!(stage_pushed(&other, &root, None)?.root(), kept);
-        assert_eq!(stage_pushed(&one, &root, None)?.root(), kept);
+        assert_ne!(stage_pushed(&other, &root, || Ok(None))?.root(), kept);
+        assert_eq!(stage_pushed(&one, &root, || Ok(None))?.root(), kept);
         Ok(())
     }
 

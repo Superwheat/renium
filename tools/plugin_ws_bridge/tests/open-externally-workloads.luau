@@ -27,6 +27,7 @@ local function studio()
 	end
 	local documents = {
 		isOpen = function(script) return table.find(made.open, script) ~= nil end,
+		cameBack = function(script) return script ~= nil and script == made.back end,
 		close = function(script)
 			table.remove(made.open, assert(table.find(made.open, script)))
 			made.closed[#made.closed + 1] = script.name
@@ -130,6 +131,14 @@ made.open = { third }
 made.closes(third)
 made.opens(third)
 assert(made.asked() == "Third", "opened anew it goes to the editor again")
+made.answer()
+
+made.back = second
+made.opens(second)
+assert(made.asked() == "", "a script that a test's end brings to the front stays in Studio")
+made.back = nil
+made.opens(second)
+assert(made.asked() == "Second", "and goes to the editor once somebody opens it")
 made.answer()
 
 made.opens(script("Far", "CoreGui"))

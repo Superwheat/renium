@@ -595,6 +595,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_rehearsal_writes_the_file_that_the_command_wrote_the_last_time() {
+        let test = "cli::rehearse::tests::a_rehearsal_writes_the_file_that_the_command_wrote_the_last_time";
+        if !crate::tests::support::runs_for_a_new_user(test) {
+            return;
+        }
+        let folder = crate::tests::support::temp_dir("rehearsed-file");
+        let manner = serde_json::to_vec(&Manner::default()).unwrap();
+        fs::write(folder.join("manner.json"), manner).unwrap();
+        let file = folder.join("list.json");
+        let words = ["rbx", "l", "return {1}", "-o", file.to_str().unwrap()].map(str::to_owned);
+        answers::begin(&words[1..]);
+        answers::says("1 line written");
+        answers::writes(&file, "[1]");
+        answers::keep();
+        let rehearse = || answer(&folder, words.iter().map(OsString::from).collect());
+
+        rehearse().unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "[1]\n");
+        give_back(&folder).unwrap();
+        assert!(!file.exists());
+
+        // One that is there already is what the script goes on with.
+        fs::write(&file, "[2]").unwrap();
+        rehearse().unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "[2]");
+    }
+
     #[cfg(unix)]
     #[test]
     fn an_endless_rehearsal_ends_the_scripts_below_it() {

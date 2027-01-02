@@ -2216,6 +2216,50 @@ fn live_sync_reads_nothing_back_after_a_new_folder_of_scripts() -> Result<()> {
     Ok(())
 }
 
+/// An instance is the one that has its id, also where a twin of it holds now
+/// what it held before.
+#[test]
+fn a_filter_keeps_out_each_of_two_twins_that_swapped_what_it_names() -> Result<()> {
+    use super::kept_out::LeftOut;
+    use crate::tests::support::{settings_document as document_of, settings_instance};
+    let mut fixture = Fixture::new()?;
+    fixture.context.experience.clone_from(&fixture.context.root);
+    let root = Path::new(&fixture.context.root);
+    let filter = json!({"tag": "Draft", "direction": "files-to-studio"});
+    let project = json!({"schemaVersion": 1, "filters": [filter]});
+    fs::write(root.join("renium.project.jsonc"), project.to_string())?;
+    let path = PathBuf::from("instances/ReplicatedStorage.renium");
+    let side = |twins: [Value; 2]| {
+        let service = "ReplicatedStorage";
+        let mut rows = vec![settings_instance(service, service, service, None)];
+        for (at, values) in twins.into_iter().enumerate() {
+            let mut row = settings_instance(format!("debug:0_{at}"), "Twin", "Part", Some(0));
+            row.properties = values.as_object().unwrap().clone();
+            rows.push(row);
+        }
+        let store = encode_settings_bytecode(&document_of(rows))?;
+        let entries = [(path.clone(), SnapshotEntry::file(store))];
+        anyhow::Ok(ProjectSnapshot {
+            entries: entries.into_iter().collect(),
+        })
+    };
+    let draft = json!({"Tags": ["Draft"], "Transparency": 0.25});
+    let last = side([draft.clone(), json!({"Transparency": 0.5})])?;
+    let files = side([json!({"Transparency": 0.75}), draft])?;
+    let differences = HashSet::from([path.clone()]);
+    let left = LeftOut::of(&fixture.context, [&last, &files], &differences)?;
+    let left = left.context("a filter keeps something out")?;
+    let rows = |side: &ProjectSnapshot| {
+        let rows = settings_document(side.entries.get(&path))?.instances;
+        let rows = rows
+            .into_iter()
+            .map(|row| (row.settings_id, row.properties));
+        anyhow::Ok(rows.collect::<BTreeMap<_, _>>())
+    };
+    assert_eq!(rows(&left.both)?, rows(&last)?);
+    Ok(())
+}
+
 #[test]
 fn what_filters_keep_out_of_a_push_stays_the_files_work() -> Result<()> {
     for replaces in [false, true] {

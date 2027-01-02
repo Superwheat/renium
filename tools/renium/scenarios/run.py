@@ -623,11 +623,12 @@ def order_within_shard(rows: list, seed: int) -> list:
     """Rows expected to run for minutes start first so their wait overlaps
     other work; globally exclusive rows run last, when few readers remain for
     their gate to wait on; everything else keeps a random order. A file
-    order.txt beside this one names rows in the order to repeat."""
+    order.txt beside this one names rows in the order to repeat, one that is
+    to run several times as often."""
     given = HERE / "order.txt"
     if given.is_file():
-        named = given.read_text(encoding="utf-8").strip().split(",")
-        return sorted((s for s in rows if s.id in named), key=lambda s: named.index(s.id))
+        known = {s.id: s for s in rows}
+        return [known[name] for name in given.read_text(encoding="utf-8").strip().split(",") if name in known]
     durations = load_durations()
     rows = list(rows)
     random.Random(seed).shuffle(rows)

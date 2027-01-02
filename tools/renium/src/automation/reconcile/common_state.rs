@@ -3790,7 +3790,9 @@ pub(crate) fn stores_with_removed(
     if edited.is_empty() {
         return Ok(found);
     }
-    for (path, [was, is]) in differing(studio, changed) {
+    let beside = |path: &&&PathBuf| edited.iter().any(|(other, _)| *other != ***path);
+    let changed = changed.iter().filter(beside).copied().collect::<Vec<_>>();
+    for (path, [was, is]) in differing(studio, &changed) {
         let (was, is) = (&was.rows()?.at, &is.rows()?.at);
         for (other, [stood, stands]) in edited.iter().filter(|(other, _)| *other != path) {
             let (stood, stands) = (&stood.rows()?.at, &stands.rows()?.at);
@@ -3856,14 +3858,14 @@ pub(super) fn with_moves_put_back(
 }
 
 /// The store that both sides hold `now`, with what the files removed from it
-/// since it `was` and Studio no longer has there, and the ids of these. Of the
-/// scripts the `files` may still name those that are `gone`. What was `seen` in
-/// another store did not stay unseen.
+/// since it `was` and Studio no longer has there, the ids of these, and whether
+/// a script is among them. Of the scripts the `files` may still name those that
+/// are `gone`. What was `seen` in another store did not stay unseen.
 pub(crate) fn with_removed_unseen(
     [was, files, now]: [FileBytes; 3],
     gone: &HashSet<String>,
     seen: &[FileBytes],
-) -> Result<Option<(FileBytes, HashSet<String>)>> {
+) -> Result<Option<(FileBytes, HashSet<String>, bool)>> {
     let [was, files, now] = [was, files, now].map(Store::of);
     let (stood, here, there) = (was.rows()?, files.rows()?, now.rows()?);
     let removed = stood.at.keys().filter(|id| {
@@ -3882,9 +3884,13 @@ pub(crate) fn with_removed_unseen(
         return Ok(None);
     }
     let mut values = was.values_of(&removed)?;
+    let holds_scripts = (values.values()).any(|row| is_lua_source_class(&row.class_name));
     let store = now.changed(&[], |store| {
-        for row in parents_first(&stood.document) {
-            let id = &row.settings_id;
+        let depth = |id: &String| std::iter::successors(Some(id), |id| stood.parent(id)).count();
+        let mut rows = stood.at_ids(&removed);
+        rows.sort_by_cached_key(|row| (depth(&stood.document.instances[*row].settings_id), *row));
+        for row in rows {
+            let id = &stood.document.instances[row].settings_id;
             let Some(instance) = values.remove(id) else {
                 continue;
             };
@@ -3895,7 +3901,7 @@ pub(crate) fn with_removed_unseen(
         }
         Ok(())
     })?;
-    Ok(Some((store.bytes.clone(), removed)))
+    Ok(Some((store.bytes.clone(), removed, holds_scripts)))
 }
 
 fn script_paths_in_store(store: &Store, path: &Path) -> Result<HashMap<String, PathBuf>> {
@@ -4069,8 +4075,26 @@ pub(crate) fn pulled_edits(
         }
     }
     let conflicts = changes.settled;
-    let kept = (project.entries.iter()).filter(|(path, _)| !changes.editor.contains(*path));
+    // No store of the files names a script that is new there, which can stand
+    // where another one was.
+    let named = changes.editor_script_paths.values().flatten();
+    let named = named.map(|(_, path)| path).collect::<HashSet<_>>();
+    let is_known = |path: &PathBuf| named.contains(path) || files.entries.contains_key(path);
+    let is_new = |path: &PathBuf| {
+        is_source_path(path)
+            && !is_known(path)
+            && !other_file_form(path).is_some_and(|other| is_known(&other))
+    };
+    let new = (changes.editor.iter()).filter(|path| is_new(path));
+    let new = new
+        .flat_map(|path| path.ancestors())
+        .collect::<HashSet<_>>();
+    let kept = project.entries.iter().filter(|(path, _)| {
+        !changes.editor.contains(*path)
+            || new.contains(path.as_path()) && !files.entries.contains_key(*path)
+    });
     let kept = kept.map(|(path, entry)| (path.clone(), entry.clone()));
+    let kept = kept.collect::<Vec<_>>();
     files.entries.extend(kept);
     // A folder that is new in Studio stands without the scripts that the files
     // removed: its instance would seem removed with them.
@@ -4411,6 +4435,170 @@ mod tests {
         )?;
         let left = names.map(|name| after.entries.contains_key(service.join(name)));
         assert_eq!(left, [false, false, false, true, true]);
+        Ok(())
+    }
+
+    /// Nor does one that still holds a file, or stands on the disk.
+    #[test]
+    fn only_empty_folders_that_are_gone_leave_with_their_instances() -> Result<()> {
+        let root = crate::tests::support::temp_dir("folders-gone-with-instances");
+        let _cleanup = crate::system::files::OnDrop::new(|| _ = fs::remove_dir_all(&root));
+        let service = PathBuf::from("src/Workspace");
+        fs::create_dir_all(root.join(&service).join("Stands"))?;
+        let rows = [("a", "Gone", 0), ("b", "Holds", 0), ("c", "Stands", 0)];
+        let sides = store_sides([&folders(&rows), &folders(&[])]);
+        let store = service.join("__roblox_sync_settings.renium");
+        let mut project = ProjectSnapshot::default();
+        for name in ["Gone", "Holds", "Holds/Below", "Stands"] {
+            let folder = (service.join(name), SnapshotEntry::Directory);
+            project.entries.extend([folder]);
+        }
+        let script = service.join("Holds/Below/Script.luau");
+        (project.entries).insert(script, SnapshotEntry::file(b"return 1"));
+        let gone = folders_gone_with_instances(&root, &project, &[(store, sides)].into())?;
+        assert_eq!(gone, [service.join("Gone")]);
+        Ok(())
+    }
+
+    /// What a pull of some services finds in another one of them did not stay
+    /// unseen, and what stood below it goes to what is left above.
+    #[test]
+    fn a_removal_stays_in_mind_unless_the_pull_saw_where_it_went() -> Result<()> {
+        let kept = ("kept", "Kept", 0);
+        let was = folders(&[("a", "A", 0), ("b", "B", 1), ("c", "C", 0), kept]);
+        let now = folders(&[kept]);
+        let places = |seen: &[&[(&str, &str, usize)]]| -> Result<Option<Vec<String>>> {
+            let seen = seen.iter().map(|rows| folders(rows).into());
+            let seen = seen.collect::<Vec<FileBytes>>();
+            let sides = [&was, &now, &now].map(|store| store.clone().into());
+            let Some((store, left, holds_scripts)) =
+                with_removed_unseen(sides, &HashSet::new(), &seen)?
+            else {
+                return Ok(None);
+            };
+            assert!(!holds_scripts);
+            let store = Store::of(store);
+            let rows = store.rows()?;
+            let mut places = (rows.at.keys())
+                .filter(|id| left.contains(*id))
+                .map(|id| rows.names(id).join("/"))
+                .collect::<Vec<_>>();
+            places.sort();
+            assert_eq!(
+                (left.len(), rows.at.len()),
+                (places.len(), places.len() + 2)
+            );
+            Ok(Some(places))
+        };
+        let all = ["Workspace/A", "Workspace/A/B", "Workspace/C"];
+        assert_eq!(places(&[])?, Some(all.map(String::from).to_vec()));
+        let left = ["Workspace/B", "Workspace/C"];
+        let seen: &[(&str, &str, usize)] = &[("a", "A", 0)];
+        assert_eq!(places(&[seen])?, Some(left.map(String::from).to_vec()));
+        let others: &[(&str, &str, usize)] = &[("b", "B", 0), ("c", "C", 0)];
+        assert_eq!(places(&[seen, others])?, None);
+        let sides = [&now, &now, &now].map(|store| store.clone().into());
+        assert!(with_removed_unseen(sides, &HashSet::new(), &[])?.is_none());
+        Ok(())
+    }
+
+    /// Files as the last sync has them do not name it otherwise either.
+    #[test]
+    fn only_a_store_that_changed_since_names_what_moved_by_its_new_place() -> Result<()> {
+        let root = crate::tests::support::temp_dir("refer-to-moved");
+        let _cleanup = crate::system::files::OnDrop::new(|| _ = fs::remove_dir_all(&root));
+        let target = |name: &str| {
+            let service = settings_instance("ss", "ServerStorage", "ServerStorage", None);
+            let target = settings_instance("target", name, "Folder", Some(0));
+            settings_document(vec![service, target])
+        };
+        let holder = |attribute: &str| -> Result<Vec<u8>> {
+            let service = settings_instance("rs", "ReplicatedStorage", "ReplicatedStorage", None);
+            let mut holder = settings_instance("holder", "Holder", "ObjectValue", Some(0));
+            let place = json!({
+                "_type": "Ref", "settingsId": "target", "pathSegments": ["ServerStorage", "Old"],
+            });
+            holder.properties.insert("Value".into(), place);
+            (holder.attributes).insert("Kind".into(), json!(attribute));
+            encode_settings_bytecode(&settings_document(vec![service, holder]))
+        };
+        let path = PathBuf::from("instances/ReplicatedStorage.renium");
+        let moved_store = PathBuf::from("instances/ServerStorage.renium");
+        let store = holder("synced")?;
+        let files = SyncedFiles {
+            path: root.join("state/synced.json"),
+            hashes: Arc::new(PathMap::from([(path.clone(), sha256_hex(&store))])),
+            ..Default::default()
+        };
+        files.keep(&path, store.clone())?;
+        fs::create_dir_all(root.join("instances"))?;
+        for (now, is_named_anew) in [(store.clone(), false), (holder("edited")?, true)] {
+            fs::write(root.join(&path), now)?;
+            let moved = [target("Old"), target("New")].map(Arc::new);
+            let mut settled = SettledFiles::new();
+            let moved = BTreeMap::from([(moved_store.clone(), moved)]);
+            refer_to_moved((&files, &root), moved, |_| true, &mut settled)?;
+            let digest = settled.get(&path).cloned().flatten();
+            assert_eq!(digest.is_some(), is_named_anew);
+            if let Some(digest) = digest {
+                let kept = files.kept_as(&path, &digest).context("no copy")?;
+                let kept = decode_settings_bytecode(&kept)?;
+                let place = &kept.instances[1].properties["Value"]["pathSegments"];
+                assert_eq!(*place, json!(["ServerStorage", "New"]));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_store_takes_the_id_of_studios_service_for_the_row_of_the_service() -> Result<()> {
+        let store = |ids: [&str; 2], service: usize| {
+            let mut rows = vec![settings_instance(ids[1], "Part", "Folder", Some(service))];
+            let root = settings_instance(ids[0], "Workspace", "Workspace", None);
+            rows.insert(service, root);
+            Ok::<_, anyhow::Error>(Store::of(encode_settings_bytecode(&settings_document(
+                rows,
+            ))?))
+        };
+        let studio = store(["studio", "part"], 0)?;
+        for service in [0, 1] {
+            let own = store(["made", "part"], service)?;
+            let taken = Arc::clone(&own).under_root_of(&studio)?;
+            let rows = &taken.rows()?.document.instances;
+            let ids = rows.iter().map(|row| (&*row.settings_id, &*row.name));
+            let ids = ids.collect::<BTreeMap<_, _>>();
+            assert_eq!(ids, [("part", "Part"), ("studio", "Workspace")].into());
+        }
+        // One that has it already is not written again.
+        let other = store(["studio", "other"], 0)?;
+        let same = Arc::clone(&studio).under_root_of(&other)?;
+        assert!(Arc::ptr_eq(&same, &studio));
+        Ok(())
+    }
+
+    /// Where both sides gave values alone, no instance is looked for elsewhere.
+    #[test]
+    fn values_alone_are_told_from_what_changes_the_instances() -> Result<()> {
+        let store = |values: [&str; 2], rows: usize| {
+            let root = settings_instance("root", "Workspace", "Workspace", None);
+            let mut part = settings_instance("part", "Part", "Folder", Some(0));
+            for (name, value) in ["Files", "Studio"].into_iter().zip(values) {
+                part.attributes.insert(name.into(), json!(value));
+            }
+            let more = settings_instance("more", "More", "Folder", Some(0));
+            let all = [root, part, more].into_iter().take(rows).collect();
+            encode_settings_bytecode(&settings_document(all))
+        };
+        let (was, now) = (store(["old", "old"], 2)?, store(["new", "old"], 2)?);
+        let after = values_beside_own_changes([&was, &now, &store(["old", "own"], 2)?])?;
+        let after = after.flatten().context("these are values alone")?;
+        let attributes = decode_settings_bytecode(&after)?.instances[1]
+            .attributes
+            .clone();
+        let wanted = json!({"Files": "new", "Studio": "own"});
+        assert_eq!(json!(attributes), wanted);
+        let more = values_beside_own_changes([&was, &now, &store(["old", "own"], 3)?])?;
+        assert!(more.is_none());
         Ok(())
     }
 

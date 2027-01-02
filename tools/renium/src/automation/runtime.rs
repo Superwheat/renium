@@ -1796,6 +1796,22 @@ fn check_close(
     Ok(())
 }
 
+/// Records for a project which place closed. One of another project, where
+/// its commands went with `--place`, does not become its own.
+fn remember_closed(
+    context: &automation::BoundContext,
+    state: &automation::State,
+    open: automation::OpenStudio,
+) {
+    let own_place = bound_context::own_place(state, context).ok().flatten();
+    let own = own_place.or_else(|| state.studio_target(context));
+    let is_own = own.is_none_or(|own| crate::studio::headless::same_place(&own, &open.target))
+        || (open.target.file.as_deref()).is_some_and(|file| owns_file(context, state, file));
+    if is_own {
+        state.remember_studio(context, open);
+    }
+}
+
 fn close_studio_by_pid(
     pid: u32,
     parameters: &Value,
@@ -1840,7 +1856,7 @@ fn close_studio_by_pid(
             pid: None,
         };
         for affected_context in &affected {
-            state.remember_studio(affected_context, open.clone());
+            remember_closed(affected_context, state, open.clone());
         }
         state.clear_studio_launch(studio.pid);
         let end = crate::app::profile::span("close Studio: end its process");
@@ -1919,7 +1935,7 @@ fn close_studio(
         studio: Kind::of(pid),
         pid: None,
     };
-    state.remember_studio(context, open);
+    remember_closed(context, state, open);
     state.clear_studio_launch(pid);
     let end = crate::app::profile::span("close Studio: end its process");
     crate::studio::automation::end_studio(pid)?;
@@ -8526,6 +8542,45 @@ mod tests {
             assert_eq!(ro(None)["target"], json!(before));
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_closed_place_of_another_project_does_not_become_the_projects_own() {
+        let file = |path: PathBuf| {
+            std::fs::write(&path, []).unwrap();
+            automation::StudioReopenTarget {
+                file: Some(path),
+                game_id: None,
+                place_id: None,
+            }
+        };
+        let others = crate::tests::support::temp_dir("closes-others");
+        for published_place in [false, true] {
+            let root = reopen_project("closes-another", None);
+            let own = match published_place {
+                true => published(10, 5),
+                false => file(root.join("name.rbxl")),
+            };
+            let state = automation::State::default();
+            let bridge = crate::studio::bridge::routing_tests::fixture();
+            let context = bind_as_command(&state, &bridge, &root, op::PUSH, &json!({}));
+            let closed = |target: &automation::StudioReopenTarget| {
+                let open = automation::OpenStudio {
+                    target: target.clone(),
+                    studio: Kind::Headless,
+                    pid: None,
+                };
+                remember_closed(&context, &state, open);
+                automation::studio_target_for_root(&root)
+            };
+            // Without a place of its own the project goes on with this one.
+            assert_eq!(closed(&own), Some(own.clone()));
+            for other in [file(others.join("other.rbxl")), published(10, 6)] {
+                assert_eq!(closed(&other), Some(own.clone()), "{other:?}");
+            }
+            let second = file(root.join("second.rbxl"));
+            assert_eq!(closed(&second), Some(second.clone()));
+        }
     }
 
     #[test]

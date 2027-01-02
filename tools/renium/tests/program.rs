@@ -1595,6 +1595,12 @@ fn a_rehearsed_script_changes_nothing_and_names_what_is_wrong() {
         "rbx l \"return 5 + 5\" -o seen.txt",
         &copy,
         "rbx l \"return 5 + 5\" -o made.txt",
+        "rbx l \"return 5 + 5\" -o taken.txt",
+        if cfg!(windows) {
+            "del taken.txt"
+        } else {
+            "rm taken.txt"
+        },
     ];
     fs::write(game.join("seen.txt"), "the real result\n").unwrap();
     fs::write(game.join("go.bat"), lines.join("\n")).unwrap();
@@ -1619,8 +1625,10 @@ fn a_rehearsed_script_changes_nothing_and_names_what_is_wrong() {
         let line = told.out.lines().last().unwrap();
         serde_json::from_str(line).unwrap_or_else(|_| panic!("{}{}", told.out, told.err))
     };
-    let told = last(&rehearse("go.bat"));
-    assert_eq!((&told["ok"], &told["commands"]), (&true.into(), &5.into()));
+    let told = rehearse("go.bat");
+    assert!(told.ok, "{}{}", told.out, told.err);
+    let told = last(&told);
+    assert_eq!((&told["ok"], &told["commands"]), (&true.into(), &6.into()));
     let wrote = |file: &str| fs::read_to_string(game.join(file)).unwrap();
     assert_eq!(wrote("tree.txt"), before.out);
     assert!(wrote("one.txt").contains(r#""rehearsed":true"#));

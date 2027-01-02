@@ -3116,7 +3116,7 @@ mod review_threshold_tests {
         fs::write(&metadata, r#"{"properties":{"RunContext":"Client"}}"#)?;
         let contexts = || -> Result<[Option<String>; 2]> {
             let loaded = config::load_project(None, Some(&root))?;
-            let stage = config::stage_pushed(&loaded, &root, None)?;
+            let stage = config::stage_pushed(&loaded, &root, || Ok(None))?;
             let of = |script: &str| {
                 let script = format!("ReplicatedStorage/Shared/{script}.server.luau");
                 let script = stage.root().join(script);

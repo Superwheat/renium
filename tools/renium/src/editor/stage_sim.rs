@@ -247,7 +247,7 @@ impl Project {
                 forget_projection(&self.root);
             }
             let of_some = sent_by(&collect_project_editor_changes(&args).map_err(text)?.0);
-            let kept = stage_pushed(&loaded, &self.root, None).map_err(text)?;
+            let kept = stage_pushed(&loaded, &self.root, || Ok(None)).map_err(text)?;
             let fresh = stage_project(&loaded).map_err(text)?;
             let files = [&kept, &fresh].map(|stage| staged_files(stage.root()));
             let [held, made] = files;

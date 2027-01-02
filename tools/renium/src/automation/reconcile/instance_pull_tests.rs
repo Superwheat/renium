@@ -2315,6 +2315,52 @@ fn each_touched_instance_goes_to_the_store_that_holds_it() {
     );
 }
 
+/// The store of a service that holds nothing any more goes, also where the
+/// files of its scripts are written anew with it.
+#[test]
+fn a_store_that_studio_emptied_goes_with_the_scripts_beside_it() -> Result<()> {
+    use super::instance_pull::stage_instance_stores;
+    use clap::Parser;
+    let root = temp_dir("store-that-goes");
+    let [script, store] = ["src/ServerStorage/F.luau", "instances/ServerStorage.renium"];
+    let project = r#"{"schemaVersion":1,"sourceRoot":"src"}"#;
+    let held = encoded(&settings_document(vec![
+        row("ss", "ServerStorage", "ServerStorage", None, json!({})),
+        row("f", "F", "ModuleScript", Some(0), json!({})),
+    ]));
+    for (path, bytes) in [
+        ("renium.project.jsonc", project.as_bytes()),
+        (script, b"return 0"),
+        (store, &held),
+    ] {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().context("a file has a folder")?)?;
+        fs::write(path, bytes)?;
+    }
+    for is_edited in [false, true] {
+        fs::write(root.join(store), &held)?;
+        let mut args = crate::cli::PullArgs::try_parse_from(["pull"])?;
+        (args.project_root, args.src_dir) = (root.clone(), "src".into());
+        let mut stage = ExportProjectStage::create(&root, &args.src_dir, &["Lighting".into()])?;
+        let files = capture_snapshot(&root, &[script, store].map(PathBuf::from))?;
+        let gone = TouchedStore {
+            service: "ServerStorage".into(),
+            path: store.into(),
+            now: None,
+            restructured: None,
+            refers_out: false,
+        };
+        let edited = is_edited.then(|| "ServerStorage".to_string());
+        let edited = edited.into_iter().collect::<BTreeSet<_>>();
+        stage_instance_stores(&args, &files, (&[gone], &edited), &mut stage)?;
+        stage.finish_projection(false)?;
+        stage.publish(&root, false)?;
+        assert!(!root.join(store).exists(), "{is_edited}");
+        assert_eq!(fs::read(root.join(script))?, b"return 0", "{is_edited}");
+    }
+    Ok(())
+}
+
 #[test]
 fn files_of_a_service_are_written_beside_one_the_project_maps() -> Result<()> {
     use super::instance_pull::stage_instance_stores;
@@ -2402,12 +2448,13 @@ fn a_change_a_filter_names_is_left_to_the_whole_service() {
     let of = |id: &str, name: &str, class: &str, parent| row(id, name, class, parent, json!({}));
     let held = || {
         edited(|place| {
-            let main = of("main", "Main", "Script", Some(2));
-            place.instances.push(main);
+            for (id, name) in [("aside", "Aside"), ("main", "Main")] {
+                place.instances.push(of(id, name, "Script", Some(2)));
+            }
             instance(place, "p2").attributes = json!({"Price": 1}).as_object().unwrap().clone();
         })
     };
-    let quick = |filter: Value, edit: &dyn Fn(&mut SettingsBytecode), is_script: bool| {
+    let quick = |filter: Value, edit: &dyn Fn(&mut SettingsBytecode), edited: Option<&Path>| {
         let root = temp_dir("pull-beside-a-filter");
         let project = json!({"schemaVersion": 1, "filters": [filter]});
         let project_file = root.join("renium.project.jsonc");
@@ -2429,15 +2476,15 @@ fn a_change_a_filter_names_is_left_to_the_whole_service() {
             ..Default::default()
         };
         let moved = moved.mapped_whole(&root).unwrap();
-        let (path, now) = match is_script {
-            true => (&script, b"return 2".to_vec()),
-            false => (&store, encoded(&now)),
+        let (path, now) = match edited {
+            Some(script) => (script, b"return 2".to_vec()),
+            None => (&*store, encoded(&now)),
         };
         let taken = taken_in_parts((&files, &Sent::default()), &moved, |_| {
             Ok(Ok(TouchedStores {
                 stores: vec![TouchedStore {
                     service: "Workspace".into(),
-                    path: path.clone(),
+                    path: path.to_path_buf(),
                     now: Some(now.clone().into()),
                     restructured: None,
                     refers_out: false,
@@ -2507,9 +2554,36 @@ fn a_change_a_filter_names_is_left_to_the_whole_service() {
         (json!({"class": "Script"}), &nothing, true, false),
         (json!({"property": "Source"}), &nothing, true, false),
         (json!({"class": "Part"}), &nothing, true, true),
+        // What the filter names is another value, another script or elsewhere.
+        (json!({"property": "Disabled"}), &nothing, true, true),
+        (json!({"attribute": "Source"}), &nothing, true, true),
+        (
+            json!({"property": "Source", "glob": "Workspace/Model/Aside"}),
+            &nothing,
+            true,
+            true,
+        ),
+        (
+            json!({"property": "Source", "glob": "Workspace/Model/Main"}),
+            &nothing,
+            true,
+            false,
+        ),
+        (
+            json!({"property": "Transparency", "glob": "Workspace/Other/**"}),
+            &seen,
+            false,
+            true,
+        ),
+        (json!({"glob": "Workspace/Model"}), &seen, false, false),
     ] {
-        assert_eq!(quick(filter.clone(), edit, is_script), is_quick, "{filter}");
+        let edited = is_script.then_some(&*script);
+        assert_eq!(quick(filter.clone(), edit, edited), is_quick, "{filter}");
     }
+    // The file of a script that got something below it.
+    let with_folder = Path::new("src/Workspace/Model/Main/init.server.luau");
+    let filter = json!({"property": "Source"});
+    assert!(!quick(filter, &nothing, Some(with_folder)));
 }
 
 /// Studio names what a push wrote by its place, which says nothing of one that

@@ -182,7 +182,42 @@ mod tests {
     use rbx_reflection::ClassDescriptor;
     use rbx_reflection_database::{Additions, add, bundled};
 
-    use super::{LOOK_EVERY, MemberKind, found_in, is_time_to_look, lists_of, newer};
+    use super::{
+        LOOK_EVERY, MemberKind, found_in, is_time_to_look, kept_file, lists_of, newer, read_newer,
+    };
+    use crate::settings::equivalence::capture_may_omit;
+
+    /// A store written before a service had a setting does not say that it is
+    /// off. Of any other class a value that is missing says so.
+    #[test]
+    fn a_store_from_before_lacks_what_a_newer_studio_added_to_a_service() {
+        let test = "roblox::classes::tests::a_store_from_before_lacks_what_a_newer_studio_added_to_a_service";
+        if !crate::tests::support::runs_for_a_new_user(test) {
+            return;
+        }
+        let class = |name: &str, above: &str, member: &str| {
+            format!(
+                r#"{{"Name": "{name}", "Superclass": "{above}", "Members": [
+                    {{"MemberType": "Property", "Name": "{member}",
+                        "Security": {{"Read": "None", "Write": "None"}},
+                        "Serialization": {{"CanSave": true, "CanLoad": true}},
+                        "ValueType": {{"Category": "Primitive", "Name": "int"}}}}]}}"#
+            )
+        };
+        let classes = [
+            class("Lighting", "Instance", "Haze"),
+            class("Part", "FormFactorPart", "Weight"),
+        ];
+        let published = format!(r#"{{"Classes": [{}], "Enums": []}}"#, classes.join(","));
+        let file = kept_file().unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, newer(published.as_bytes(), [99, 0, 0, 1]).unwrap()).unwrap();
+        read_newer();
+        rbx_reflection_database::reload();
+        assert!(capture_may_omit("Lighting", "Haze"));
+        assert!(!capture_may_omit("Lighting", "Weight"));
+        assert!(!capture_may_omit("Part", "Weight"));
+    }
 
     #[test]
     fn one_look_in_an_hour_serves_every_program_of_this_computer() {

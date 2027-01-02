@@ -232,6 +232,26 @@ do
 	isOver()
 	assert(#service.opened == 0, "a closed script stays closed")
 end
+do
+	local documents, service = studio()
+	local function told(name: string?): boolean
+		return documents.cameBack(name)
+	end
+	assert(not told("Shop") and not told(nil), "somebody opened it")
+	service.shows("Shop")
+	local isOver = documents.keepFront(function() return true end)
+	service.shows("view")
+	assert(not told(nil))
+	isOver()
+	assert(not told(nil), "Studio tells late that the view was in front")
+	assert(told("Shop") and told("Shop"), "nobody opened the script that came back")
+	assert(not told(nil) and not told("Shop"), "once the view was in front, somebody opens it")
+	service.shows("Shop")
+	isOver = documents.keepFront(function() return true end)
+	service.shows("view")
+	isOver()
+	assert(not told("Other") and not told("Shop"), "somebody was faster and opened both")
+end
 print("Script documents: the script in front before a test is in front after it")
 
 -- The tabs of Studio's script editor around a push that replaces, moves and removes scripts.

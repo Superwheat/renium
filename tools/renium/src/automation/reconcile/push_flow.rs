@@ -6149,7 +6149,7 @@ pub(crate) fn make_ready_to_send(context: &BoundContext, service: &str) -> Resul
     let services = [service.to_string()];
     let stage = ExportProjectStage::create_to_send(root, &source, &services)?;
     if let Some(loaded) = config::try_load_project(None, Some(&stage.project_root))? {
-        config::stage_pushed(&loaded, root, Some(&BTreeSet::from(services)))?;
+        config::stage_pushed(&loaded, root, || Ok(Some(BTreeSet::from(services))))?;
     }
     Ok(())
 }

@@ -1061,9 +1061,11 @@ function BridgePluginRuntime.start(context)
 		lifetimeConnections[#lifetimeConnections + 1] = StudioService:GetPropertyChangedSignal("ActiveScript"):Connect(function()
 			local opened = StudioService.ActiveScript
 			local liveSync = editorSyncStats.liveSync
+			local cameBack = requireChildModule("BridgeScriptDocuments").cameBack(opened)
 			-- Renium opens the scripts again that a sync of its own replaced.
 			if
-				closingScripts > 0
+				cameBack
+				or closingScripts > 0
 				or not Config.getBridgeSettings().openScriptsExternally
 				or type(liveSync) ~= "table"
 				or liveSync.running ~= true

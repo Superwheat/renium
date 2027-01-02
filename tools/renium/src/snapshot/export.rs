@@ -2303,8 +2303,12 @@ impl ExportProjectStage {
             if same_structure_frame(&was, &now) {
                 continue;
             }
-            let scripts =
-                crate::automation::reconcile::script_paths_in(was.to_vec(), project_root, &path)?;
+            let named =
+                || crate::automation::reconcile::script_paths_in(was.to_vec(), project_root, &path);
+            let mut scripts = match removed.is_empty() {
+                true => HashMap::new(),
+                false => named()?,
+            };
             let is_gone = |path: &Path| {
                 script_instance(path, naming).is_some_and(|name| removed.contains(&name))
             };
@@ -2316,11 +2320,14 @@ impl ExportProjectStage {
             });
             let seen = others.map(|(other, _)| staged_store(other));
             let seen = seen.collect::<std::io::Result<Vec<_>>>()?;
-            let left =
-                crate::automation::reconcile::with_removed_unseen([was, here, now], &gone, &seen)?;
-            let Some((store, left)) = left else {
+            let sides = [was.clone(), here, now];
+            let left = crate::automation::reconcile::with_removed_unseen(sides, &gone, &seen)?;
+            let Some((store, left, holds_scripts)) = left else {
                 continue;
             };
+            if removed.is_empty() && holds_scripts {
+                scripts = named()?;
+            }
             let digest = files.keep(&path, store)?;
             found.both.insert(path, Some(digest));
             let scripts = scripts.into_iter().filter(|(id, _)| left.contains(id));

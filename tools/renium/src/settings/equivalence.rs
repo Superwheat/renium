@@ -11725,11 +11725,31 @@ mod tests {
     // the observed copy numbers it `2`, the id ReplicatedStorage.Target has
     // in its own store and Holder refers to.
 
+    /// What a pull of a large store does, which never holds it whole.
+    fn planned(files: &[u8], studio: &[u8]) -> StreamingAlignmentPlan {
+        let [files, studio] = [files, studio].map(|side| BlockStore::open(side).unwrap().holding());
+        let (of_files, files_ids) = files.compact().unwrap();
+        let (of_studio, studio_ids) = studio.compact().unwrap();
+        let [files_rows, studio_rows] = [&of_files, &of_studio].map(|side| {
+            let rows = side.document.instances.iter();
+            rows.map(SettingsBytecodeInstance::bare).collect::<Vec<_>>()
+        });
+        plan_captured_store_streaming(
+            of_files,
+            of_studio,
+            &|rows| files.hydrate_rows(&files_rows, &files_ids, rows),
+            &|rows| studio.hydrate_rows(&studio_rows, &studio_ids, rows),
+            Instant::now(),
+        )
+        .unwrap()
+    }
+
     #[test]
     fn equivalent_store_is_rewritten_when_it_gains_values() {
-        let store = |class: &str, properties: Value| {
+        let store_of = |session: usize, class: &str, properties: Value| {
             let row = |name: &str, class: &str, parent| {
-                SettingsBytecodeInstance::new(name.into(), name.into(), class.into(), parent)
+                let id = format!("debug:{session}_{name}");
+                SettingsBytecodeInstance::new(id, name.into(), class.into(), parent)
             };
             let mut held = row("Held", class, Some(0));
             held.properties = properties.as_object().unwrap().clone();
@@ -11737,6 +11757,7 @@ mod tests {
             let version = SETTINGS_BINARY_VERSION;
             encode_settings_bytecode(&SettingsBytecode { version, instances }).unwrap()
         };
+        let store = |class: &str, properties: Value| store_of(0, class, properties);
         let order = json!({"SortOrder": {"_type":"EnumItem","name":"LayoutOrder"}});
         let typed =
             json!({"SortOrder": {"_type":"EnumItem","enumType":"SortOrder","name":"LayoutOrder"}});
@@ -11776,6 +11797,22 @@ mod tests {
                 }),
             ),
         ] {
+            // What both hold is nothing that Studio adds.
+            for both in [&files, &studio] {
+                let [files, observed] =
+                    [0, 1].map(|session| store_of(session, class, both.clone()));
+                assert_ne!(files, observed);
+                let aligned = align_settings_bytes_to_reference(&files, &observed).unwrap();
+                assert!(
+                    matches!(aligned, SettingsAlignment::Equivalent),
+                    "{class} {both}"
+                );
+                let planned = planned(&files, &observed);
+                assert!(
+                    matches!(planned, StreamingAlignmentPlan::Equivalent { .. }),
+                    "{class} {both}"
+                );
+            }
             let [files, observed] = [files, studio.clone()].map(|side| store(class, side));
             let align = |files: &[u8], studio: &[u8]| {
                 align_settings_bytes_to_reference(files, studio).unwrap()
@@ -11783,6 +11820,11 @@ mod tests {
             let SettingsAlignment::Changed(upgraded) = align(&files, &observed) else {
                 panic!("{class}: what Studio adds must rewrite the store");
             };
+            let planned = planned(&files, &observed);
+            assert!(
+                matches!(planned, StreamingAlignmentPlan::Changed { .. }),
+                "{class}"
+            );
             let decoded = decode_settings_bytecode(&upgraded).unwrap();
             assert_eq!(json!(decoded.instances[1].properties), studio);
             for studio in [&observed, &files] {
@@ -11791,6 +11833,140 @@ mod tests {
                     SettingsAlignment::Equivalent
                 ));
             }
+        }
+    }
+
+    #[test]
+    fn only_what_shares_its_name_or_stands_under_one_that_does_is_ambiguous() {
+        let of = |rows: &[(&str, Option<usize>)], placed: Placed| {
+            let rows = rows.iter().enumerate().map(|(at, (name, parent))| {
+                let id = format!("debug:0_{at}");
+                SettingsBytecodeInstance::new(id, (*name).into(), "Folder".into(), *parent)
+            });
+            let instances = rows.collect();
+            let version = SETTINGS_BINARY_VERSION;
+            below_namesakes(&SettingsBytecode { version, instances }, placed)
+        };
+        let everywhere = Placed::default();
+        let twins = [
+            ("Root", None),
+            ("Twin", Some(0)),
+            ("Below", Some(1)),
+            ("Twin", Some(0)),
+            ("Alone", Some(0)),
+        ];
+        let told = Some(vec![false, true, true, true, false]);
+        assert_eq!(of(&twins, everywhere), told);
+        // One of a run that the other copy lacks is nobody's namesake.
+        let run = Placed { start: 3, len: 1 };
+        assert_eq!(of(&twins, run), Some(vec![false; 5]));
+        // One ahead of its parent is told where nothing shares a name.
+        let ahead = [("Root", None), ("Below", Some(2)), ("Above", Some(0))];
+        assert_eq!(of(&ahead, everywhere), Some(vec![false; 3]));
+        let ahead = [
+            ("Root", None),
+            ("Below", Some(2)),
+            ("Twin", Some(0)),
+            ("Twin", Some(0)),
+        ];
+        assert_eq!(of(&ahead, everywhere), None);
+    }
+
+    /// Stores of every size keep the ids of instances at their places where
+    /// nothing but those of another name changed.
+    #[test]
+    fn twins_keep_their_ids_by_place_only_where_they_are_as_they_were() {
+        type Edit = fn(&mut Vec<SettingsBytecodeInstance>);
+        let store = |session: usize, edits: &[Edit]| {
+            let rows = [
+                ("Root", None),
+                ("Twin", Some(0)),
+                ("Twin", Some(0)),
+                ("Alone", Some(0)),
+                ("Aim", Some(0)),
+            ];
+            let rows = rows.into_iter().enumerate().map(|(at, (name, parent))| {
+                let id = format!("debug:{session}_{at}");
+                let mut row =
+                    SettingsBytecodeInstance::new(id, name.into(), "ObjectValue".into(), parent);
+                row.attributes.insert("Level".into(), json!(at));
+                row
+            });
+            let mut instances = rows.collect();
+            edits.iter().for_each(|edit| edit(&mut instances));
+            let version = SETTINGS_BINARY_VERSION;
+            SettingsBytecode { version, instances }
+        };
+        fn value(rows: &mut [SettingsBytecodeInstance], at: usize, name: &str, value: Value) {
+            rows[at].properties.insert(name.into(), value);
+        }
+        fn reference(to: usize) -> Value {
+            json!({"_type": "Ref", "instanceIndex": to + 1})
+        }
+        fn unique(number: usize) -> Value {
+            json!({"_type": "UniqueId", "value": format!("{number:032x}")})
+        }
+        let none: Edit = |_| {};
+        let alone: Edit = |rows| _ = rows[3].attributes.insert("Level".into(), json!(9));
+        let twin: Edit = |rows| _ = rows[1].attributes.insert("Level".into(), json!(9));
+        let aims: Edit = |rows| value(rows, 3, "Value", reference(1));
+        let aims_elsewhere: Edit = |rows| value(rows, 3, "Value", reference(2));
+        let no_twins: Edit = |rows| rows[2].name = "Other".into();
+        let first: Edit = |rows| (1..3).for_each(|at| value(rows, at, "UniqueId", unique(at)));
+        let swapped: Edit =
+            |rows| (1..3).for_each(|at| value(rows, at, "UniqueId", unique(3 - at)));
+        let pushed: Edit = |rows| rows[3].settings_id = "editor:3".into();
+        let pushed_elsewhere: Edit = |rows| rows[4].settings_id = "editor:3".into();
+        let ahead: Edit = |rows| rows[3].parent_index = Some(4);
+        for (files, studio, expected) in [
+            (&[none][..], &[none][..], true),
+            (&[none], &[alone], true),
+            (&[none], &[twin], false),
+            (&[aims], &[aims], true),
+            (&[aims], &[aims_elsewhere], false),
+            (&[aims, no_twins], &[aims_elsewhere, no_twins], true),
+            (&[first], &[first, alone], true),
+            (&[first], &[swapped], false),
+            (&[first, no_twins], &[swapped, no_twins], false),
+            (&[pushed], &[pushed], true),
+            (&[pushed], &[pushed_elsewhere], false),
+            (&[pushed, no_twins], &[pushed_elsewhere, no_twins], false),
+            (&[ahead], &[ahead], false),
+            (&[ahead, no_twins], &[ahead, no_twins], true),
+        ] {
+            let [files, studio] = [(0, files), (1, studio)].map(|(session, edits)| {
+                let mut store = store(session, edits);
+                let ids = settings_ids(&store).map(str::to_owned).collect::<Vec<_>>();
+                let rows = store.instances.iter_mut();
+                rows.for_each(|row| stabilize_instance_references(row, &ids));
+                store
+            });
+            let kept = positional_identity_preserved(&files, &studio, Placed::default());
+            assert_eq!(kept, expected, "{files:?} {studio:?}");
+            let [of_files, of_studio] = [&files, &studio].map(|side| {
+                let mut document = side.clone();
+                let rows = document.instances.iter_mut().map(compact_row);
+                let (unique_ids, meta) = rows.map(|(id, meta, _)| (id, meta)).unzip();
+                CompactDocument {
+                    document,
+                    unique_ids,
+                    meta,
+                    cameras: Vec::new(),
+                }
+            });
+            let [read_files, read_studio] = [&files, &studio].map(|side| {
+                |rows: &[usize]| {
+                    let rows = rows.iter().map(|&row| (row, side.instances[row].clone()));
+                    Ok(rows.collect())
+                }
+            });
+            let kept = compact_positional_identity_preserved(
+                &of_files,
+                &of_studio,
+                &read_files,
+                &read_studio,
+            );
+            assert_eq!(kept.unwrap(), expected, "large: {files:?} {studio:?}");
         }
     }
 
@@ -12585,6 +12761,105 @@ mod tests {
             }
             let near = &observed.instances[6].properties["Value"]["settingsId"];
             assert_eq!(near, "editor:5", "{light:?}");
+        }
+    }
+
+    /// Where nothing twins hold tells them, what stands below them does, and
+    /// then their order.
+    #[test]
+    fn twins_whose_values_all_changed_keep_their_ids_by_what_they_hold() {
+        let store = |session: &str, twins: &str| {
+            let mut instances = Vec::new();
+            let mut add = |id: String, name: String, class: &str, parent| {
+                let id = format!("{session}:{id}");
+                instances.push(SettingsBytecodeInstance::new(
+                    id,
+                    name,
+                    class.into(),
+                    parent,
+                ));
+                instances.len() - 1
+            };
+            add("root".into(), "Workspace".into(), "Workspace", None);
+            let mut children = Vec::new();
+            for (at, below) in twins.chars().enumerate() {
+                let twin = add(at.to_string(), "Twin".into(), "Folder", Some(0));
+                let child = add(format!("{at}-{below}"), below.into(), "Part", Some(twin));
+                children.push((child, below));
+            }
+            for (child, below) in children {
+                let child = &mut instances[child];
+                if below == 'H' {
+                    let id = json!({"_type": "UniqueId", "value": format!("{:032x}", 7)});
+                    child.properties.insert("UniqueId".into(), id);
+                }
+                let level = json!(format!("{session} {child:?}"));
+                child.attributes.insert("Level".into(), level);
+            }
+            let version = SETTINGS_BINARY_VERSION;
+            SettingsBytecode { version, instances }
+        };
+        for (files, studio, expected) in [
+            ("AABB", "BBAA", [2, 3, 0, 1].as_slice()),
+            ("ABB", "BB", &[1, 2]),
+            ("AAAH", "BAAH", &[0, 1, 2, 3]),
+        ] {
+            let (files, mut studio) = (store("editor", files), store("debug", studio));
+            assert!(align_settings_ids_to_reference(&files, &mut studio));
+            let twins = studio.instances.iter().filter(|row| row.name == "Twin");
+            let ids = twins.map(|row| row.settings_id.clone()).collect::<Vec<_>>();
+            let expected = expected.iter().map(|at| format!("editor:{at}"));
+            assert_eq!(ids, expected.collect::<Vec<_>>());
+        }
+    }
+
+    /// A large store takes the ids a small one does, and a pull remembers what
+    /// it wrote only where Studio numbers the instances as the files do.
+    #[test]
+    fn a_large_store_takes_the_ids_of_a_small_one() {
+        let store = |ids: &str, names: [&str; 4], levels: [usize; 4]| {
+            let row = |at: usize, name: &str, parent| {
+                let id = format!("{ids}{at}");
+                SettingsBytecodeInstance::new(id, name.into(), "Folder".into(), parent)
+            };
+            let mut instances = vec![row(0, "Root", None)];
+            for (at, (name, level)) in names.into_iter().zip(levels).enumerate() {
+                let mut row = row(at + 1, name, Some(0));
+                row.attributes.insert("Level".into(), json!(level));
+                instances.push(row);
+            }
+            let version = SETTINGS_BINARY_VERSION;
+            encode_settings_bytecode(&SettingsBytecode { version, instances }).unwrap()
+        };
+        let twins = ["Twin", "Twin", "One", "Two"];
+        let swapped = ["Twin", "Twin", "Two", "One"];
+        let (before, other, twin) = ([1, 2, 3, 4], [1, 2, 3, 9], [1, 9, 3, 4]);
+        for (files, studio, names, levels, is_remembered) in [
+            ("debug:0_", "debug:0_", twins, other, true),
+            ("debug:0_", "debug:0_", twins, twin, false),
+            ("debug:0_", "debug:1_", twins, other, false),
+            ("debug:0_", "debug:0_", swapped, other, false),
+            ("editor:", "editor:", twins, other, true),
+            ("editor:", "editor:", twins, twin, true),
+            ("editor:", "debug:1_", twins, twin, false),
+        ] {
+            let case = format!("{files} {studio} {names:?} {levels:?}");
+            let (files, studio) = (store(files, twins, before), store(studio, names, levels));
+            let StreamingAlignmentPlan::Changed {
+                aligned_ids,
+                stored_as_observed,
+                ..
+            } = planned(&files, &studio)
+            else {
+                panic!("{case}: nothing changed");
+            };
+            let aligned = align_pulled_settings_bytes_to_reference(&files, &studio).unwrap();
+            let SettingsAlignment::Changed(aligned) = aligned else {
+                panic!("{case}: nothing changed in a small one");
+            };
+            let aligned = decoded_test_document(&aligned);
+            assert!(settings_ids(&aligned).eq(&aligned_ids), "{case}");
+            assert_eq!(stored_as_observed, is_remembered, "{case}");
         }
     }
 
