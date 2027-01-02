@@ -2142,6 +2142,289 @@ mod tests {
         serde_json::from_value(value).unwrap()
     }
 
+    /// What the code for gamepads uses of Roblox, over the state `S`.
+    const ROBLOX: &str = r#"
+        local now, beats = 0, 0
+        os = { clock = function() now += 0.05 return now end }
+        local function items()
+            return setmetatable({}, { __index = function(all, name)
+                local item = { Name = name }
+                rawset(all, name, item)
+                return item
+            end })
+        end
+        Enum = { UserInputType = items(), KeyCode = items() }
+        local manager = { slot = S.saved }
+        local function marker(name)
+            return { Name = name, Destroy = function() S.marked = "" end }
+        end
+        function manager:FindFirstChild(name) return if S.marked == name then marker(name) else nil end
+        function manager:GetAttribute() return self.slot end
+        function manager:SetAttribute(_, slot) S.saved = slot end
+        Instance = { new = function()
+            return setmetatable({}, { __newindex = function(made, key, value)
+                rawset(made, key, value)
+                if key == "Parent" then S.marked = made.Name end
+            end })
+        end }
+        local function connected()
+            local pads = {}
+            for _, pad in S.pads do
+                if beats >= (pad.from or 0) and beats < (pad.to or 1000) then table.insert(pads, pad) end
+            end
+            return pads
+        end
+        local function pad(of)
+            for _, pad in connected() do if Enum.UserInputType[pad.name] == of then return pad end end
+            return {}
+        end
+        local input = {}
+        function input:GetConnectedGamepads()
+            local types = {}
+            for _, pad in connected() do table.insert(types, Enum.UserInputType[pad.name]) end
+            return types
+        end
+        function input:GetGamepadConnected(of) return pad(of).name ~= nil end
+        function input:GetLastInputType() return Enum.UserInputType[S.last] end
+        function input:IsGamepadButtonDown(of, key) return table.find(pad(of).buttons or {}, key.Name) ~= nil end
+        function input:GetGamepadState(of)
+            local objects, pad = {}, pad(of)
+            for _, name in { "ButtonA", "ButtonB", "ButtonR2", "Thumbstick1", "Thumbstick2" } do
+                local at = (pad.at or {})[name] or { 0, 0, 0 }
+                table.insert(objects, { KeyCode = Enum.KeyCode[name], Position = { X = at[1], Y = at[2], Z = at[3] } })
+            end
+            return objects
+        end
+        local services = {
+            VirtualInputManager = manager,
+            UserInputService = input,
+            Players = { LocalPlayer = S.player and { Name = S.player } },
+            RunService = {
+                IsEdit = function() return S.edit == true end,
+                Heartbeat = { Wait = function() beats += 1 end },
+            },
+        }
+        game = { Name = "Park", GetService = function(_, name) return services[name] end }
+    "#;
+
+    /// A Studio with one client, whose gamepads are in the state given.
+    fn with_gamepads(state: Value) -> (BridgeServer, std::sync::Arc<Mutex<Value>>) {
+        use crate::studio::automation::play_state_tests::data_model;
+        use crate::studio::bridge::BRIDGE_ROLE_PLAY_CLIENT;
+        use crate::studio::bridge::routing_tests::{edit_info, fixture, play_info};
+        use mlua::LuaSerdeExt;
+        let bridge = fixture();
+        let state = std::sync::Arc::new(Mutex::new(state));
+        let of_client = state.clone();
+        data_model(&bridge, edit_info("edit", 20), |_| json!({ "ok": true }));
+        let client = play_info("ann", "edit", BRIDGE_ROLE_PLAY_CLIENT, "Ann", 20);
+        data_model(&bridge, client, move |asked| {
+            let Some(code) = asked["code"].as_str() else {
+                return json!({ "ok": true });
+            };
+            let mut state = of_client.lock().unwrap();
+            let lua = mlua::Lua::new();
+            let shared = lua.to_value(&*state).unwrap();
+            lua.globals().set("S", shared.clone()).unwrap();
+            lua.load(ROBLOX).exec().unwrap();
+            let result = lua.load(code).eval::<mlua::Value>().unwrap();
+            *state = lua.from_value(shared).unwrap();
+            json!({ "ok": true, "results": [lua.from_value::<Value>(result).unwrap()] })
+        });
+        (bridge, state)
+    }
+
+    fn of_client(bridge: &BridgeServer) -> GamepadGame<'_> {
+        GamepadGame {
+            bridge,
+            target: BridgeTarget::Client,
+            player: Some("1"),
+            pid: std::process::id(),
+            runtime_id: "ann",
+        }
+    }
+
+    fn own_gamepad() -> Value {
+        json!({
+            "name": "Gamepad2",
+            "buttons": ["ButtonA"],
+            "at": { "Thumbstick1": [0.5, -1.0, 0], "ButtonR2": [0, 0, 0.75] },
+        })
+    }
+
+    #[test]
+    fn a_gamepad_goes_on_with_what_it_held_and_leaves_a_real_one_alone() {
+        let real = json!({ "name": "Gamepad1", "buttons": ["ButtonB"] });
+        let (bridge, state) = with_gamepads(json!({
+            "player": "Ann", "saved": "Gamepad2", "pads": [real, own_gamepad()],
+        }));
+        let game = of_client(&bridge);
+        let found = game.mark("nonce").unwrap();
+        assert_eq!(found.connected_before, ["Gamepad1", "Gamepad2"]);
+        let initial = found.initial;
+        assert_eq!(
+            (initial.player_name.as_str(), initial.place_name.as_str()),
+            ("Ann", "Park")
+        );
+        assert_eq!(initial.existing_slot.as_deref(), Some("Gamepad2"));
+        let held = serde_json::to_string(&initial.held).unwrap();
+        assert_eq!(initial.held.len(), 3, "{held}");
+        for name in ["ButtonA", "Thumbstick1", "ButtonR2"] {
+            assert!(held.contains(name), "{held}");
+        }
+        assert_eq!(state.lock().unwrap()["marked"], "nonce");
+        game.unmark("nonce");
+        assert_eq!(state.lock().unwrap()["marked"], "");
+        assert!(client_has_held_virtual_gamepad(&bridge, Some("1")));
+
+        state.lock().unwrap()["pads"][1] = json!({ "name": "Gamepad2" });
+        assert!(!client_has_held_virtual_gamepad(&bridge, Some("1")));
+        state.lock().unwrap()["saved"] = json!("Gamepad5");
+        let fresh = game.mark("nonce").unwrap().initial;
+        assert!(fresh.existing_slot.is_none() && fresh.held.is_empty());
+        assert!(!client_has_held_virtual_gamepad(&bridge, Some("1")));
+
+        *state.lock().unwrap() = json!({ "pads": [] });
+        let early = game.mark("nonce").err().unwrap().to_string();
+        assert!(early.contains("no LocalPlayer yet"), "{early}");
+        *state.lock().unwrap() = json!({ "pads": [], "edit": true });
+        assert_eq!(game.mark("nonce").unwrap().initial.player_name, "");
+    }
+
+    #[test]
+    fn a_new_gamepad_is_the_one_that_was_not_there_before() {
+        let (bridge, state) = with_gamepads(json!({
+            "player": "Ann",
+            "pads": [{ "name": "Gamepad1" }, { "name": "Gamepad2", "from": 3 }],
+        }));
+        let game = of_client(&bridge);
+        let detect = |before: &[&str]| {
+            let before = before.iter().map(ToString::to_string).collect::<Vec<_>>();
+            detect_connected_gamepad_slot(&game, "nonce", &before).unwrap()
+        };
+        assert_eq!(detect(&["Gamepad1"]).as_deref(), Some("Gamepad2"));
+        assert_eq!(state.lock().unwrap()["saved"], "Gamepad2");
+        assert_eq!(detect(&["Gamepad1", "Gamepad2"]), None);
+
+        let after = || {
+            let before = ["Gamepad1", "Gamepad2"].map(str::to_string);
+            wait_connected_gamepads_after_disconnect(&game, &before).unwrap()
+        };
+        state.lock().unwrap()["pads"] =
+            json!([{ "name": "Gamepad1" }, { "name": "Gamepad2", "to": 3 }]);
+        assert_eq!(after(), ["Gamepad1"]);
+        state.lock().unwrap()["pads"] = json!([{ "name": "Gamepad1" }, { "name": "Gamepad2" }]);
+        assert_eq!(after(), ["Gamepad1", "Gamepad2"]);
+    }
+
+    #[test]
+    fn a_gamepad_tells_which_of_its_last_inputs_the_game_has() {
+        let (bridge, state) = with_gamepads(json!({
+            "player": "Ann", "last": "Gamepad2", "pads": [own_gamepad()],
+        }));
+        let button = |name, pressed| GamepadAction::Button {
+            name,
+            key_code: 1,
+            pressed,
+        };
+        let observe = |batch: &[GamepadAction]| {
+            let batch = batch.iter().map(|action| (0, *action)).collect::<Vec<_>>();
+            let mut observed = serde_json::Map::new();
+            observe_gamepad_batch(&bridge, Some("1"), "Gamepad2", &batch, &mut observed).unwrap();
+            Value::Object(observed)
+        };
+        let all = [
+            button("ButtonA", false),
+            button("ButtonA", true),
+            button("ButtonB", false),
+            GamepadAction::Stick {
+                name: "Thumbstick1",
+                key_code: 2,
+                x: 0.5,
+                y: -1.0,
+            },
+            GamepadAction::Trigger {
+                name: "ButtonR2",
+                key_code: 3,
+                value: 0.5,
+            },
+        ];
+        let seen =
+            json!({ "ButtonA": true, "ButtonB": true, "Thumbstick1": true, "ButtonR2": false });
+        assert_eq!(observe(&all), seen);
+        assert_eq!(observe(&[GamepadAction::Wait { ms: 5 }]), json!({}));
+        state.lock().unwrap()["last"] = json!("Keyboard");
+        assert_eq!(observe(&all[1..2]), json!({ "ButtonA": false }));
+    }
+
+    #[test]
+    fn a_click_that_changed_something_is_not_told_to_have_missed() {
+        let mut result = json!({ "hits": [
+            { "path": "Workspace.Crate", "note": "no ClickDetector" },
+            { "path": "Shop", "note": "no button there" },
+            { "path": "Shop.Buy", "note": "covered" },
+        ] });
+        drop_answered_notes(&mut result);
+        let notes = result["hits"].as_array().unwrap().iter();
+        let notes = notes.map(|hit| hit["note"].as_str()).collect::<Vec<_>>();
+        assert_eq!(notes, [None, None, Some("covered")]);
+
+        for (method, wanted) in [
+            ("os", "gamepad+os"),
+            ("virtual", "gamepad+virtual"),
+            ("mixed", "gamepad+mixed"),
+        ] {
+            let (mut by_client, mut by_window) = (false, false);
+            let sent = json!({ "inputMethod": method });
+            record_other_method(&sent, &mut by_client, &mut by_window);
+            assert_eq!(combined_input_method(by_client, by_window), wanted);
+        }
+    }
+
+    /// On a Mac a shield needs the window of the client.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn an_input_answers_with_what_the_client_saw_of_it() {
+        use crate::studio::automation::play_state_tests::data_model;
+        use crate::studio::bridge::BRIDGE_ROLE_PLAY_CLIENT;
+        use crate::studio::bridge::routing_tests::{edit_info, fixture, play_info};
+        let bridge = fixture();
+        data_model(&bridge, edit_info("edit", 20), |_| json!({ "ok": true }));
+        let asked = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let heard = asked.clone();
+        let client = play_info("ann", "edit", BRIDGE_ROLE_PLAY_CLIENT, "Ann", 20);
+        data_model(&bridge, client, move |params| {
+            if let Some(actions) = params["actions"].as_array() {
+                heard.lock().unwrap().extend(actions.iter().cloned());
+            }
+            json!({
+                "ok": true, "heldKeys": ["W"], "hits": null, "textObserved": false,
+                "actionUnixMs": 7, "throughSystemUi": ["Prompt"], "internal": 1,
+            })
+        });
+        let request = json!({
+            "player": "1", "timeAction": true, "profileSeconds": 0.5,
+            "actions": [{ "action": "key-down", "key": "W" }, { "action": "text", "text": "hi" }],
+        });
+        let request = serde_json::from_value(request).unwrap();
+        let mut sent = false;
+        let result = virtual_input_result_at(&request, &bridge, 0, true, &mut sent).unwrap();
+        assert!(sent);
+        assert_eq!(
+            result,
+            json!({
+                "ok": true, "action": "input", "actions": 2, "inputMethod": "virtual",
+                "heldKeys": ["W"], "textObserved": false, "actionUnixMs": 7,
+                "throughSystemUi": ["Prompt"],
+            })
+        );
+        let asked = asked.lock().unwrap();
+        let kinds = asked.iter().map(|action| action["type"].as_str().unwrap());
+        assert_eq!(kinds.collect::<Vec<_>>(), ["key", "text", "wait"]);
+        assert!(asked[0]["timed"] == true && asked[0]["profileSeconds"] == 0.5);
+        assert!(asked[1]["timed"].is_null());
+    }
+
     #[test]
     fn gamepad_hold_uses_sixty_second_cap_and_merges_mixed_fields() {
         let long_press = action(json!({ "action": "key-press", "key": "ButtonA", "ms": 30_000 }));

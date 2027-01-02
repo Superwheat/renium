@@ -551,3 +551,129 @@ mod memory {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BYTES: usize = 4096;
+
+    fn tap() -> Tap {
+        let pid = std::process::id();
+        Tap {
+            hook: None,
+            shared: Arc::new(Shared::with(pid, 7, (4, BYTES)).unwrap()),
+            clock: Clock {
+                ticks: 5000,
+                a_second: 1000.0,
+                now: Instant::now(),
+            },
+            pid,
+            fps: 60.0,
+            next: 1,
+            last: Instant::now(),
+            lost: 0,
+            still: Duration::ZERO,
+        }
+    }
+
+    /// Hands over a picture as Studio does.
+    fn draw(tap: &Tap, slot: usize, number: u64, (width, height, pitch): (u32, u32, u32)) {
+        let start = tap.shared.memory.start;
+        // SAFETY: nothing reads the slot before it has its number.
+        unsafe {
+            let drawn = &raw mut (*start.cast::<Header>()).slot[slot];
+            (*drawn).ticks = 4000 + number as i64;
+            (*drawn).width = width;
+            (*drawn).height = height;
+            (*drawn).pitch = pitch;
+            start
+                .add(PICTURES + slot * BYTES)
+                .write_bytes(number as u8, BYTES);
+            (*drawn).number.store(number, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn pictures_come_in_the_order_they_were_drawn_and_give_their_place_back() {
+        let mut tap = tap();
+        let header = tap.shared.header();
+        assert_eq!(
+            (header.version, header.slots, header.slot_bytes),
+            (VERSION, 4, BYTES as u64)
+        );
+        assert_eq!(header.active.load(Ordering::Relaxed), 1);
+        assert_eq!(header.window.load(Ordering::Relaxed), 7);
+        assert!(tap.take().unwrap().is_none());
+        draw(&tap, 0, 2, (16, 8, 20));
+        draw(&tap, 3, 1, (16, 8, 20));
+        let (first, ticks) = tap.take().unwrap().unwrap();
+        assert_eq!((ticks, first.width, first.height), (4001, 16, 8));
+        assert_eq!(*first, [1; 20 * 12]);
+        let (second, _) = tap.take().unwrap().unwrap();
+        assert!(second.iter().all(|byte| *byte == 2));
+        let number = |slot: usize| {
+            let number = &tap.shared.header().slot[slot].number;
+            number.load(Ordering::Relaxed)
+        };
+        assert_eq!((number(0), number(3)), (2, 1));
+        drop(first);
+        assert_eq!((number(0), number(3)), (2, 0));
+        drop(second);
+        assert_eq!(number(0), 0);
+
+        for (at, size) in [(3, (16, 400, 16)), (4, (16, 8, 12))] {
+            draw(&tap, 1, at, size);
+            let refused = tap.take().err().unwrap().to_string();
+            assert!(refused.contains("does not fit its place"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_film_counts_only_what_it_misses_itself() {
+        let mut tap = tap();
+        let second = Duration::from_secs(1);
+        assert_eq!(tap.clock.moment(6000), tap.clock.now + second);
+        assert_eq!(tap.clock.moment(5000), tap.clock.now);
+        let lose =
+            |tap: &Tap, pictures| tap.shared.header().lost.store(pictures, Ordering::Relaxed);
+        lose(&tap, 3);
+        tap.lost = 2;
+        tap.still = second;
+        assert_eq!((tap.lost(), tap.still()), (5, second));
+        tap.last = Instant::now().checked_sub(STILL).unwrap();
+        assert!(tap.still() >= second + STILL);
+        tap.begin();
+        assert_eq!((tap.lost(), tap.still()), (0, Duration::ZERO));
+        lose(&tap, 1);
+        assert_eq!(tap.lost(), 1);
+    }
+
+    #[test]
+    fn studio_learns_that_nobody_takes_its_pictures_any_more() {
+        let shared = Shared::new(std::process::id(), 7, WAITING_BYTES / 2).unwrap();
+        assert_eq!(shared.header().slots, 4, "never fewer");
+        // SAFETY: as above.
+        unsafe {
+            let error = &raw mut (*shared.memory.start.cast::<Header>()).error;
+            error.cast::<u8>().copy_from(b"gone".as_ptr(), 4);
+        }
+        assert_eq!(shared.error(), "gone");
+        let name = shared.memory.name().to_string();
+        #[cfg(target_os = "linux")]
+        {
+            let held = std::fs::File::open(format!("/dev/shm/{name}")).unwrap();
+            drop(shared);
+            use std::os::unix::fs::FileExt;
+            let mut active = [9; 4];
+            let at = std::mem::offset_of!(Header, active) as u64;
+            held.read_exact_at(&mut active, at).unwrap();
+            assert_eq!(active, [0; 4]);
+            assert!(!std::path::Path::new("/dev/shm").join(&name).exists());
+        }
+        #[cfg(target_os = "macos")]
+        assert!(name.len() <= 30, "{name}");
+        #[cfg(windows)]
+        assert!(name.starts_with("Local\\renium-film-"), "{name}");
+    }
+}
