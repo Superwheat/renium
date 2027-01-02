@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from areas.lifecycle import _adapter, _env, _run
-from run import RBX, Context, Scenario
+from run import RBX, Context, Scenario, ScenarioSkip
 
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 # A release 99.0.0 of every component for every system, signed with a key that signs nothing else.
@@ -105,13 +105,16 @@ def checks_and_watchers_go_as_told(ctx: Context):
 def an_update_asks_about_an_open_place(ctx: Context):
     """TOOL-105: a new plugin does not close a Studio whose place is only a file: the update stops before its
     download and names the choices."""
+    place = ctx.rbx("setup", "--status", ok=None, timeout=60).get("installedAt")
+    if not place:
+        raise ScenarioSkip("ordinary Studio, whose plugin this is about, has not run here")
+    plugin = Path(place)
     ctx.open_studio()
     ctx.luau("workspace:SetAttribute('Unsaved', 7)")
     artifact = {"url": "https://example.invalid/a", "sha256": "00"}
     systems = [f"{system}-{kind}" for system in ("linux", "macos", "windows") for kind in ("aarch64", "x86_64")]
     components = {system: {part: artifact for part in ("cli", "plugin", "extension")} for system in systems}
     ctx.write("release.json", json.dumps({"payload": {"schemaVersion": 1, "version": "99.0.0", "components": components}, "signature": RELEASE_SIGNATURE}))
-    plugin = Path(ctx.rbx("setup", "--status", ok=None, timeout=60).get("installedAt") or "")
     before = plugin.is_file() and plugin.read_bytes()
     refused = _run(ctx, "upd", "apply", "--component", "plugin", "--manifest", "release.json", env=_env(ctx, RENIUM_UPDATE_PUBLIC_KEY=RELEASE_KEY), ok=False, timeout=60)
     ctx.expect("--local-places save-and-close, leave-open or terminate" in refused.error, f"what the update says: {refused.error[:600]}")
