@@ -15,13 +15,18 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 
-from areas.play import _own_test_windows, _poll
-from run import HEADLESS, Context, Scenario
+from areas.films import _ended
+from areas.lifecycle import _scratch_home
+from areas.play import _own_test_windows, _play, _poll, _stop
+from run import HEADLESS, RBX, Context, Scenario, ScenarioSkip
 
 POINTER = int(os.environ.get("RENIUM_SCENARIO_POINTER") or 0)
 ABOVE, BELOW, OWNER = 3, 2, 4  # GW_HWNDPREV, GW_HWNDNEXT, GW_OWNER
+# A chunk that names the signal and times it gets every frame from Renium.
+DRAWN = "local R, name = game:GetService('RunService'), 'RenderStepped' for _ = 1, 10 do R[name]:Wait() end local began, n = os.clock(), 0 while os.clock() - began < 1.5 do R[name]:Wait() n += 1 end return n / 1.5"
 OWN_WORK = """
 import ctypes as c, sys
 from ctypes import wintypes as w
@@ -117,6 +122,20 @@ class OwnWork:
         named = [w for w in self.stack() if self.pid(w) == pid and not self.user.GetWindow(w, OWNER) and self.title(w).endswith("Roblox Studio")]
         self.ctx.expect(len(named) == 1, f"main windows of Studio {pid}: {[self.title(w) for w in named]}")
         return named[0]
+
+    def place(self, window) -> tuple:
+        area = wintypes.RECT()
+        self.user.GetWindowRect(wintypes.HWND(window), ctypes.byref(area))
+        return area.left, area.top, area.right - area.left, area.bottom - area.top
+
+    def drawn(self, pid: int, *player: str) -> float:
+        """How many frames a second a Studio draws once its window had the focus and lost it, told by the messages
+        that come with it. One that always stood behind draws them all."""
+        for window in [w for w in self.stack() if self.pid(w) == pid and not self.user.GetWindow(w, OWNER)]:
+            for message in (7, 8, 6, 28):  # WM_SETFOCUS, WM_KILLFOCUS, WM_ACTIVATE, WM_ACTIVATEAPP
+                self.user.SendMessageTimeoutW(wintypes.HWND(window), message, 0, 0, 2, 5000, None)
+        time.sleep(0.3)
+        return self.ctx.rbx(*(("lc", DRAWN, *player) if player else ("l", "--edit", DRAWN)), timeout=60).get("results")[0]
 
     def undisturbed(self, pids, when: str):
         """None of these Studios came to the front, over this window, or took the pointer."""
@@ -239,6 +258,98 @@ def a_test_waits_for_a_click(ctx: Context):
             ctx.rbx("play", "-x", ok=None, timeout=120)
 
 
+def a_studio_somebody_left_draws_on(ctx: Context):
+    """WIN-004: a Studio that lost the focus draws one frame in four. fps unlock brings the others back, also under
+    another window and when the focus goes once more, default takes that back, and --global does it for a test that
+    begins later."""
+    ctx.open_studio()
+    if HEADLESS:
+        return
+    home = dict(_scratch_home(ctx), LOCALAPPDATA=str(ctx.root / "home/AppData/Local"))
+
+    def everywhere(mode: str):
+        done = subprocess.run([RBX, "fps", mode, "--global"], cwd=ctx.root, env=dict(os.environ, **home), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        ctx.expect(done.returncode == 0, f"fps {mode} --global: {done.stdout[:500]} {done.stderr[:500]}")
+
+    def player() -> int:
+        _play(ctx, "-p", "1", "--mode", "play")
+        return next(client["pid"] for client in _own_test_windows(ctx, ctx.rbx("cs", timeout=60)) if client.get("role") == "play-client")
+
+    with OwnWork(ctx) as work:
+        def unlocked(pid: int, *of: str):
+            held = work.drawn(pid, *of)
+            ctx.rbx("fps", "unlock", *(("-p", *of) if of else ()), timeout=60)
+            try:
+                free = work.drawn(pid, *of)
+                studio = next(w for w in work.stack() if work.pid(w) == pid)
+                work.user.SetWindowPos(wintypes.HWND(work.window), None, *work.place(studio), 0x14)  # SWP_NOZORDER | SWP_NOACTIVATE
+                covered = work.drawn(pid, *of)
+            finally:
+                ctx.rbx("fps", "default", *(("-p", *of) if of else ()), timeout=60)
+            after = work.drawn(pid, *of)
+            ctx.expect(min(free, covered) > 2.5 * max(held, after), f"{of or 'Edit'}: {held} frames a second, unlocked {free}, covered {covered}, default {after}")
+            work.undisturbed({pid}, "fps")
+
+        unlocked(_edit(ctx))
+        try:
+            unlocked(player(), "1")
+            _stop(ctx)
+            everywhere("unlock")
+            pid = player()
+            rates = []
+            ctx.expect(_poll(ctx, lambda: rates.append(work.drawn(pid, "1")) or rates[-1] > 30, 10, 0), f"a test after unlock --global: {rates}")
+            everywhere("default")
+            ctx.expect(work.drawn(pid, "1") < 20, "default --global")
+        finally:
+            everywhere("default")
+            _stop(ctx)
+
+
+def film_in_the_background(ctx: Context):
+    """PLAY-107: a film of a Studio that lost the focus has the frames that were asked for, in Edit and in a test, and
+    nearly each shows something new, though Studio draws 15 a second there by itself, before and after it. Filming
+    leaves the focus and the window alone."""
+    if HEADLESS:
+        raise ScenarioSkip("this Studio has no window")
+    pid = ctx.open_studio().get("pid")
+    motion = (
+        "local c, p = workspace.CurrentCamera, Instance.new('Part') p.Anchored, p.Size, p.Parent = true, Vector3.new(8, 8, 2), workspace c.CameraType = Enum.CameraType.Scriptable "
+        "c.CFrame = CFrame.lookAt(Vector3.new(0, 908, 25), Vector3.new(0, 904, 0)) local began = os.clock() while os.clock() - began < 4 do local t = os.clock() - began "
+        "p.CFrame = CFrame.new(math.sin(t * 3) * 6, 904, 0) * CFrame.Angles(t, t * 2, 0) p.Color = Color3.fromHSV(t * 0.17 % 1, 1, 1) task.wait() end p:Destroy() c.CameraType = Enum.CameraType.Custom return true"
+    )
+    with OwnWork(ctx) as work:
+        studio = work.studio(pid)
+
+        def filmed(name: str, *player: str):
+            film, place = ctx.root / f"{name}.mp4", work.place(studio)
+            own = work.drawn(pid, *player)
+            ctx.expect(own < 20, f"{name}: Studio draws {own} frames a second without the focus, too many to show what a film of 30 needs")
+            ctx.rbx("rs", *(("-p", *player) if player else ("--studio",)), "--fps", "30", "--max-seconds", "4", "-o", str(film), timeout=120)
+            ctx.rbx(*(("lc", motion, *player) if player else ("l", "--edit", motion)), timeout=60)
+            ended = _ended(ctx, "--no-review")
+            ctx.expect(ended.get("achievedFps") > 27 and ended.get("durationMs") > 3500 and not any(ended.get(key) for key in ("throttled", "captureFallback", "resizedFrames")), f"{name}: {ended.json}")
+            work.undisturbed({pid}, f"a film of {name}")
+            ctx.expect(work.place(studio) == place, f"{name}: the window was at {place} and is at {work.place(studio)}")
+
+            def picture(frame: int) -> bytes:
+                shown = ctx.root / f"{name}{frame}.png"
+                ctx.rbx("rf", str(film), "--frame", str(frame), "--crop", "0.25,0.25,0.5,0.5", "-o", str(shown), timeout=60)
+                return shown.read_bytes()
+
+            with ThreadPoolExecutor(4) as pool:
+                pictures = len(set(pool.map(picture, range(40, 60))))
+            ctx.expect(pictures >= 16, f"{name}: {pictures} different pictures in 20 frames")
+            after = work.drawn(pid, *player)
+            ctx.expect(after < 20, f"{name}: {after} frames a second after the film")
+
+        filmed("edit")
+        _play(ctx)
+        try:
+            filmed("test", "1")
+        finally:
+            _stop(ctx)
+
+
 def _hand(user, what: int, *to):
     """Somebody's hand: presses (2) or lets go (4) of the left button, moves (0) the pointer, or brings (-1) a window to
     the front."""
@@ -298,4 +409,6 @@ SCENARIOS = [
     Scenario("WIN-001", "Studio and tests stay behind", "small", studio_and_tests_stay_behind, platforms=WINDOWS),
     Scenario("WIN-002", "a minimized Studio answers", "small", a_minimized_studio_answers, platforms=WINDOWS),
     Scenario("WIN-003", "a test waits for a click", "small", a_test_waits_for_a_click, platforms=WINDOWS),
+    Scenario("WIN-004", "a Studio somebody left draws on", "small", a_studio_somebody_left_draws_on, platforms=WINDOWS, exclusive=True),
+    Scenario("PLAY-107", "film in the background", "small", film_in_the_background, platforms=WINDOWS, exclusive=True),
 ]
