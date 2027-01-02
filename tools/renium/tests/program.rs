@@ -2,7 +2,9 @@
 //! what it keeps in the home of whoever runs it.
 
 use std::fs;
+use std::io::{BufRead as _, Write as _};
 use std::path::Path;
+use std::process::Stdio;
 
 use serde_json::Value;
 
@@ -1095,4 +1097,261 @@ fn a_copy_of_the_project_is_made_for_a_name_and_brought_back() {
     run(&scratch, &game, &["dm", "stop"]);
     let all = run(&scratch, &game, &["dm", "status", "--all"]);
     assert!(!all.out.contains("alive=true"), "{}", all.out);
+}
+
+/// What the editor extension asks `rbx ed` for its tree.
+struct Tree {
+    program: std::process::Child,
+    answers: std::io::Lines<std::io::BufReader<std::process::ChildStdout>>,
+    ids: std::collections::HashMap<String, Value>,
+}
+
+impl Tree {
+    fn of(scratch: &Scratch, game: &Path, parent: u32) -> Self {
+        let parent = parent.to_string();
+        let args = ["ed", "-r", ".", "-d", "src", "-s", "Workspace,Lighting"];
+        let mut program = scratch
+            .command(&args)
+            .args(["--parent-pid", &parent])
+            .current_dir(game)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let answers = std::io::BufReader::new(program.stdout.take().unwrap()).lines();
+        let ids = std::collections::HashMap::new();
+        Self {
+            program,
+            answers,
+            ids,
+        }
+    }
+
+    #[track_caller]
+    fn told(&mut self, line: &str) -> Value {
+        writeln!(self.program.stdin.as_mut().unwrap(), "{line}").unwrap();
+        serde_json::from_str(&self.answers.next().unwrap().unwrap()).unwrap()
+    }
+
+    #[track_caller]
+    fn ask(&mut self, asked: &str, mut with: Value) -> Value {
+        with["t"] = asked.into();
+        with["id"] = 7.into();
+        let told = self.told(&with.to_string());
+        assert_eq!(told["requestId"], 7, "{told}");
+        told
+    }
+
+    /// The same of the row that was last shown with this name.
+    #[track_caller]
+    fn ask_of(&mut self, asked: &str, name: &str, mut with: Value) -> Value {
+        with["n"] = self.ids[name].clone();
+        self.ask(asked, with)
+    }
+
+    /// Each row of an answer: its depth, its name and what is set of it.
+    #[track_caller]
+    fn rows(&mut self, told: &Value) -> String {
+        const SHOWN: [(u64, char); 5] = [(2, '>'), (8, 'v'), (16, '*'), (32, 'x'), (256, '-')];
+        let mut rows = Vec::new();
+        for row in told["rows"].as_array().expect("rows") {
+            let (name, set) = (row[2].as_str().unwrap(), row[7].as_u64().unwrap());
+            self.ids.insert(name.to_owned(), row[0].clone());
+            let set = SHOWN.iter().filter(|(bit, _)| set & bit != 0);
+            let set = set.map(|(_, sign)| *sign).collect::<String>();
+            rows.push(format!("{}{name}{set}", row[5]));
+        }
+        rows.join(" ")
+    }
+}
+
+#[test]
+fn the_editor_opens_searches_and_follows_the_tree() {
+    let (scratch, game) = project("program-tree");
+    for args in [
+        &["ba", "Workspace", "-n", "Yard", "-c", "Folder"][..],
+        &["ba", "Workspace.Yard", "-n", "Gate", "-c", "Part"],
+        &["ba", "Workspace.Yard", "-n", "Lamp", "-c", "Part"],
+        &["bs", "Workspace", "Main", "-p", "Enabled=false"],
+    ] {
+        run(&scratch, &game, args).success();
+    }
+    let json = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+    let (all, found) = (json(r#"{"a":0,"c":50}"#), json(r#"{"m":"search"}"#));
+    let mut tree = Tree::of(&scratch, &game, std::process::id());
+
+    assert_eq!(tree.ask("init", all.clone())["totalRows"], 2);
+    let told = tree.ask("rows", all.clone());
+    assert_eq!(tree.rows(&told), "0Workspace> 0Lighting");
+    let told = tree.ask_of("exp", "Workspace", all.clone());
+    let closed = "0Workspace>v 1Yard>- 1Door- 1Mainx- 0Lighting";
+    assert_eq!(tree.rows(&told), closed);
+    let told = tree.ask_of("exp", "Yard", json(r#"{"a":1,"c":3}"#));
+    assert_eq!(tree.rows(&told), "1Yard>v- 2Gate- 2Lamp-");
+    assert_eq!((&told["start"], &told["totalRows"]), (&1.into(), &7.into()));
+    let told = tree.ask_of("col", "Yard", all.clone());
+    assert_eq!(tree.rows(&told), closed);
+
+    let told = tree.ask_of("det", "Door", json("{}"));
+    let door = &told["details"];
+    assert_eq!(door["pathSegments"], json(r#"["Workspace","Door"]"#));
+    assert_eq!(door["properties"]["Transparency"], 0.5);
+    assert_eq!(door["parentId"], tree.ids["Workspace"]);
+    let told = tree.ask_of("det", "Main", json("{}"));
+    let source = told["details"]["sourcePath"].as_str().unwrap();
+    assert!(source.ends_with("Main.server.luau"), "{source}");
+    let told = tree.ask_of("det", "Lighting", json("{}"));
+    assert_eq!(told["details"]["kind"], "service");
+    let told = tree.ask("det", json(r#"{"n":"Workspace:gone"}"#));
+    assert_eq!(told["code"], "not_found");
+
+    let told = tree.ask("ss", json(r#"{"q":"a","sid":3}"#));
+    assert_eq!(
+        (&told["searchId"], &told["matchCount"]),
+        (&3.into(), &5.into())
+    );
+    let told = tree.ask("sr", all.clone());
+    assert_eq!(told["matchCount"], 5);
+    assert_eq!(
+        tree.rows(&told),
+        "0Workspace>v* 1Yard>v*- 2Gate*- 2Lamp*- 1Main*x-"
+    );
+    let told = tree.ask_of("col", "Yard", found);
+    assert_eq!(tree.rows(&told), "0Workspace>v* 1Yard>*- 1Main*x-");
+    for (from, step, to) in [
+        ("Workspace", 1, "Yard"),
+        ("Yard", 1, "Main"),
+        ("Main", 1, "Workspace"),
+        ("Workspace", -1, "Main"),
+        ("Yard", -1, "Workspace"),
+        ("Main", -1, "Yard"),
+    ] {
+        let told = tree.ask_of("sm", from, serde_json::json!({ "d": step }));
+        assert_eq!(told["nodeId"], tree.ids[to], "{from} {step}");
+    }
+    assert_eq!(tree.ask("cs", json("{}"))["totalRows"], 5);
+
+    let told = tree.ask_of("rv", "Lamp", json("{}"));
+    assert_eq!(
+        (&told["rowIndex"], &told["totalRows"]),
+        (&3.into(), &7.into())
+    );
+    run(&scratch, &game, &["rm", "Workspace.Yard.Gate"]).success();
+    let told = tree.ask("rl", json(r#"{"s":["Workspace"]}"#));
+    assert_eq!(
+        (&told["type"], &told["totalRows"]),
+        (&"ready".into(), &6.into())
+    );
+    let told = tree.ask("rows", all);
+    assert_eq!(
+        tree.rows(&told),
+        "0Workspace>v 1Yard>v- 2Lamp- 1Door- 1Mainx- 0Lighting"
+    );
+
+    assert_eq!(tree.told("{")["code"], "bad_json");
+    assert_eq!(tree.ask("none", json("{}"))["code"], "unknown_request");
+    assert_eq!(tree.ask("exp", json("{}"))["code"], "bad_request");
+    drop(tree.program.stdin.take());
+    assert!(tree.program.wait().unwrap().success());
+
+    // Its editor is gone, though the way to it is still open.
+    let mut editor = scratch
+        .command(&["--version"])
+        .stdout(Stdio::null())
+        .spawn();
+    let editor = editor.as_mut().unwrap();
+    editor.wait().unwrap();
+    let mut left = Tree::of(&scratch, &game, editor.id());
+    assert!(left.program.wait().unwrap().success());
+}
+
+/// `rbx ck -- COMMAND`: the script runs, what reads files reads them, and
+/// everything else of Renium in it is only checked.
+#[test]
+fn a_rehearsed_script_changes_nothing_and_names_what_is_wrong() {
+    let (scratch, game) = project("program-rehearsal");
+    let lines = [
+        "rbx tr Workspace > tree.txt",
+        "rbx ba Workspace -n Made -c Folder",
+        "rbx l \"return 1\" > one.txt",
+        "rbx l \"return 5 + 5\" -o seen.txt",
+    ];
+    fs::write(game.join("go.bat"), lines.join("\n")).unwrap();
+    let wrong = "rbx l \"return (\"\nrbx l \"return Nobody\"\nrbx ba --nmae A";
+    fs::write(game.join("bad.bat"), wrong).unwrap();
+    let rehearse = |script: &str| {
+        let shell: &[&str] = if cfg!(windows) {
+            &["cmd", "/q", "/c"]
+        } else {
+            &["sh"]
+        };
+        let begin = ["ck", "--say", "return 5 + 5=7", "--"];
+        run(&scratch, &game, &[&begin, shell, &[script]].concat())
+    };
+    let before = run(&scratch, &game, &["tr", "Workspace"]);
+    let last = |told: &Told| -> Value {
+        let line = told.out.lines().last().unwrap();
+        serde_json::from_str(line).unwrap_or_else(|_| panic!("{}{}", told.out, told.err))
+    };
+    let told = last(&rehearse("go.bat"));
+    assert_eq!((&told["ok"], &told["commands"]), (&true.into(), &4.into()));
+    let wrote = |file: &str| fs::read_to_string(game.join(file)).unwrap();
+    assert_eq!(wrote("tree.txt"), before.out);
+    assert!(wrote("one.txt").contains(r#""rehearsed":true"#));
+    assert_eq!(wrote("seen.txt").trim(), "7");
+
+    let told = rehearse("bad.bat");
+    assert!(!told.ok);
+    let answer = last(&told);
+    assert_eq!(
+        (&answer["ok"], &answer["commands"]),
+        (&false.into(), &3.into())
+    );
+    for (place, why) in ["syntax error", "Nobody is nil", "did you mean --name?"]
+        .iter()
+        .enumerate()
+    {
+        let told = answer["wrong"][place].as_str().unwrap();
+        assert!(told.contains(why), "{told}");
+    }
+    assert_eq!(run(&scratch, &game, &["tr", "Workspace"]).out, before.out);
+}
+
+/// A daemon at rest that holds more than it may starts another one, which
+/// takes over its ports, and ends.
+#[test]
+fn a_daemon_that_holds_too_much_is_followed_by_another() {
+    let (scratch, game) = project("program-renewal");
+    let record = scratch.0.join("daemon.json");
+    let asked = |words: &[&str]| {
+        let done = scratch
+            .command(&[&["--output-mode", "json"], words].concat())
+            .current_dir(&game)
+            .env("RENIUM_DAEMON_NAME", "renewed")
+            .env("RENIUM_DAEMON_FILE", &record)
+            .env("RENIUM_MOST_HELD_MB", "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&done.stderr).into_owned();
+        assert!(done.status.success(), "{said}");
+        serde_json::from_slice::<Value>(&done.stdout).unwrap()
+    };
+    let serves = || {
+        let text = fs::read(&record).unwrap_or_default();
+        serde_json::from_slice::<Value>(&text).unwrap_or_default()
+    };
+    assert_eq!(asked(&["collab", "status"])["running"], false);
+    let first = serves();
+    let started = std::time::Instant::now();
+    while serves()["pid"] == first["pid"] || serves()["starting"] != false {
+        assert!(started.elapsed().as_secs() < 90, "{first}");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let second = serves();
+    assert_eq!(asked(&["collab", "status"])["running"], false);
+    for same in ["name", "controlPort", "bridgePorts"] {
+        assert_eq!(first[same], second[same], "{same}");
+    }
+    asked(&["dm", "stop", "renewed", "--force"]);
+    assert!(!record.exists());
 }

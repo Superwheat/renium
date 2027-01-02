@@ -2871,63 +2871,6 @@ fn explorer_error(request_id: u64, code: &str, message: &str) -> Value {
     })
 }
 
-fn explorer_request_id(request: &Value) -> u64 {
-    request
-        .get("requestId")
-        .or_else(|| request.get("id"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-}
-
-fn normalize_explorer_request_type(raw: &str) -> &str {
-    match raw {
-        "init" => "initialize",
-        "rows" => "getRows",
-        "exp" => "expand",
-        "col" => "collapse",
-        "det" => "selectDetails",
-        "ss" => "searchStart",
-        "sr" => "searchRows",
-        "sm" => "searchMatch",
-        "cs" => "clearSearch",
-        "rl" | "reload" => "reloadServices",
-        "rv" | "reveal" => "revealNode",
-        "quit" => "shutdown",
-        other => other,
-    }
-}
-
-fn explorer_request_type(request: &Value) -> &str {
-    normalize_explorer_request_type(
-        request
-            .get("type")
-            .or_else(|| request.get("command"))
-            .or_else(|| request.get("t"))
-            .and_then(Value::as_str)
-            .unwrap_or(""),
-    )
-}
-
-fn explorer_str<'a>(request: &'a Value, keys: &[&str]) -> Option<&'a str> {
-    keys.iter()
-        .find_map(|key| request.get(*key).and_then(Value::as_str))
-}
-
-fn explorer_u64(request: &Value, keys: &[&str]) -> Option<u64> {
-    keys.iter()
-        .find_map(|key| request.get(*key).and_then(Value::as_u64))
-}
-
-fn explorer_i64(request: &Value, keys: &[&str]) -> Option<i64> {
-    keys.iter()
-        .find_map(|key| request.get(*key).and_then(Value::as_i64))
-}
-
-fn explorer_array<'a>(request: &'a Value, keys: &[&str]) -> Option<&'a Vec<Value>> {
-    keys.iter()
-        .find_map(|key| request.get(*key).and_then(Value::as_array))
-}
-
 pub(crate) fn watch_parent_and_exit(parent_pid: u32) {
     std::thread::spawn(move || {
         #[cfg(windows)]
@@ -2997,10 +2940,13 @@ pub(crate) fn explorer_daemon(args: ExplorerDaemonArgs) -> Result<()> {
                 continue;
             }
         };
-        let request_id = explorer_request_id(&request);
-        let request_type = explorer_request_type(&request);
+        // The editor extension sends each name in short.
+        let text = |key: &str| request[key].as_str();
+        let size = |key: &str| request[key].as_u64().map(|value| value as usize);
+        let request_id = request["id"].as_u64().unwrap_or(0);
+        let request_type = text("t").unwrap_or("");
         let response = match request_type {
-            "initialize" => match state.initialize() {
+            "init" => match state.initialize() {
                 Ok(()) => json!({
                     "type": "ready",
                     "requestId": request_id,
@@ -3011,22 +2957,18 @@ pub(crate) fn explorer_daemon(args: ExplorerDaemonArgs) -> Result<()> {
                 }),
                 Err(error) => explorer_error(request_id, "initialize_failed", &error.to_string()),
             },
-            "getRows" => {
-                let mode = ExplorerViewMode::parse(explorer_str(&request, &["mode", "m"]));
-                let start = explorer_u64(&request, &["start", "a"]).unwrap_or(0) as usize;
-                let count = explorer_u64(&request, &["count", "c"])
-                    .unwrap_or(80)
-                    .min(2500) as usize;
+            "rows" => {
+                let mode = ExplorerViewMode::parse(text("m"));
+                let start = size("a").unwrap_or(0);
+                let count = size("c").unwrap_or(80).min(2500);
                 state.rows_window(request_id, mode, start, count)
             }
-            "expand" | "collapse" => {
-                let mode = ExplorerViewMode::parse(explorer_str(&request, &["mode", "m"]));
-                let start = explorer_u64(&request, &["start", "a"]).unwrap_or(0) as usize;
-                let count = explorer_u64(&request, &["count", "c"])
-                    .unwrap_or(80)
-                    .min(2500) as usize;
-                if let Some(node_id) = explorer_str(&request, &["nodeId", "n"]) {
-                    if request_type == "expand" {
+            "exp" | "col" => {
+                let mode = ExplorerViewMode::parse(text("m"));
+                let start = size("a").unwrap_or(0);
+                let count = size("c").unwrap_or(80).min(2500);
+                if let Some(node_id) = text("n") {
+                    if request_type == "exp" {
                         state.expand(node_id, mode);
                     } else {
                         state.collapse(node_id, mode);
@@ -3040,28 +2982,26 @@ pub(crate) fn explorer_daemon(args: ExplorerDaemonArgs) -> Result<()> {
                     )
                 }
             }
-            "selectDetails" => {
-                let node_id = explorer_str(&request, &["nodeId", "n"]).unwrap_or("");
+            "det" => {
+                let node_id = text("n").unwrap_or("");
                 state.details(request_id, node_id)
             }
-            "searchStart" => {
-                let query = explorer_str(&request, &["query", "q"]).unwrap_or("");
-                let search_id = explorer_u64(&request, &["searchId", "sid"]).unwrap_or(request_id);
+            "ss" => {
+                let query = text("q").unwrap_or("");
+                let search_id = request["sid"].as_u64().unwrap_or(request_id);
                 state.start_search(request_id, search_id, query)
             }
-            "searchRows" => {
-                let start = explorer_u64(&request, &["start", "a"]).unwrap_or(0) as usize;
-                let count = explorer_u64(&request, &["count", "c"])
-                    .unwrap_or(80)
-                    .min(25000) as usize;
+            "sr" => {
+                let start = size("a").unwrap_or(0);
+                let count = size("c").unwrap_or(80).min(25000);
                 state.rows_window(request_id, ExplorerViewMode::Search, start, count)
             }
-            "searchMatch" => {
-                let node_id = explorer_str(&request, &["nodeId", "n"]);
-                let delta = explorer_i64(&request, &["delta", "d"]).unwrap_or(1);
+            "sm" => {
+                let node_id = text("n");
+                let delta = request["d"].as_i64().unwrap_or(1);
                 state.search_match(request_id, node_id, delta)
             }
-            "clearSearch" => {
+            "cs" => {
                 state.clear_search();
                 json!({
                     "type": "ready",
@@ -3071,8 +3011,9 @@ pub(crate) fn explorer_daemon(args: ExplorerDaemonArgs) -> Result<()> {
                     "totalRows": state.total_rows(ExplorerViewMode::Normal),
                 })
             }
-            "reloadServices" => {
-                let services = explorer_array(&request, &["services", "s"])
+            "rl" => {
+                let services = request["s"]
+                    .as_array()
                     .map(|values| {
                         values
                             .iter()
@@ -3093,9 +3034,8 @@ pub(crate) fn explorer_daemon(args: ExplorerDaemonArgs) -> Result<()> {
                     Err(error) => explorer_error(request_id, "reload_failed", &error.to_string()),
                 }
             }
-            "revealNode" => {
-                let row_index = explorer_str(&request, &["nodeId", "n"])
-                    .and_then(|node_id| state.reveal(node_id));
+            "rv" => {
+                let row_index = text("n").and_then(|node_id| state.reveal(node_id));
                 let total_rows = state.total_rows(ExplorerViewMode::Normal);
                 json!({
                     "type": "invalidateRows",
@@ -3107,28 +3047,6 @@ pub(crate) fn explorer_daemon(args: ExplorerDaemonArgs) -> Result<()> {
                     "totalRows": total_rows,
                     "rowIndex": row_index,
                 })
-            }
-            "cancel" => json!({
-                "type": "error",
-                "requestId": explorer_u64(&request, &["cancelRequestId", "cid"]).unwrap_or(request_id),
-                "code": "cancelled",
-                "message": "Request cancelled",
-                "stale": true,
-            }),
-            "shutdown" => {
-                writeln!(
-                    stdout,
-                    "{}",
-                    serde_json::to_string(&json!({
-                        "type": "ready",
-                        "requestId": request_id,
-                        "snapshotVersion": state.snapshot_version,
-                        "viewVersion": state.view_version,
-                        "totalRows": state.total_rows(ExplorerViewMode::Normal),
-                    }))?
-                )?;
-                stdout.flush()?;
-                break;
             }
             other => explorer_error(
                 request_id,
