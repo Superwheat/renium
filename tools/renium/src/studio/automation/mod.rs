@@ -10151,7 +10151,7 @@ mod play_state_tests {
             sessions::connects(window, "Player1".into(), Some(settings));
         };
         for (lent, kept) in [(false, Multi(1)), (true, Play)] {
-            sessions::began(Instant::now(), 0, window, Multi(1), saves, None);
+            sessions::began(Instant::now(), 0, window, Multi(1), saves, Every::default());
             sessions::tries(window, "--with try", "Main", lent);
             assert_eq!(kept_plan(Some(Multi(1)), window, &again), Some(kept));
             slower(1.0);
