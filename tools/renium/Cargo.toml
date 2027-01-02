@@ -22,7 +22,7 @@ md-5 = "0.10"
 clap = { version = "4.5.53", features = ["derive", "string"] }
 renium-plugin-sdk = { path = "../renium-plugin-sdk" }
 full_moon = { version = "2.2.0", features = ["luau"] }
-mlua = { version = "0.11.6", features = ["luau-jit", "vendored", "serialize", "error-send"] }
+mlua = { version = "=0.12.0", features = ["luau-jit", "vendored", "serialize", "error-send"] }
 serde = { version = "1.0.228", features = ["derive", "rc"] }
 serde_json = { version = "1.0.145", features = ["raw_value"] }
 ureq = { version = "=2.10.1", features = ["json", "proxy-from-env"] }
@@ -33,6 +33,7 @@ tungstenite = { version = "0.28.0", features = ["rustls-tls-webpki-roots"] }
 png = "0.17"
 mp4 = "0.14"
 openh264 = "0.9.7"
+openh264-sys2 = "0.9.7"
 oxideav-aac = "0.2.0"
 symphonia = { version = "0.5.5", default-features = false, features = ["aac", "flac", "isomp4", "mp3", "ogg", "pcm", "vorbis", "wav"] }
 walkdir = "2.5.0"

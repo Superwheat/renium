@@ -27,6 +27,21 @@
 - **Examples of a `LocalizationTable` stay** when a push, `rbx bep` or `rbx ex` makes the table. Studio reads them under another name than it saves them with, so they arrived empty, and the next pull took them out of the files.
 - **Values in stores of an older format stay.** Where Live Sync or a pull took in only what had come, gone or moved, values could be lost in a store that no newer version had written yet.
 - **Part colors arrive as the nearest color Studio can hold.** A color value of 0.3 became 76 of 255 in Studio where a push changed it, and is now 77 as everywhere else.
+- **A death told by `rbx inp`:** it is told also where the game destroys the character as soon as it dies. On a Mac without a window, about one in three was missed.
+- **Pictures and films of a Studio window on Linux:** they show its view to the last row and column. In a maximized Studio they lay 4 pixels too far up and left, with a strip of Studio's frame at their edge, and `rbx sc --like` called everything in a design moved.
+- **Waits in a test on a Mac without a window:** the time in which Studio does nothing is left out there too. `rbx wait 20s` took 20 s.
+- **A test window that stands still while it opens, without a window:** `rbx play -s` closes it and starts the test again there too. On Linux it said that a session with 0 clients was running.
+- **Values in `rbx test --offline`:** they now match Studio to the last digit where they were slightly off: seeded `Random` (`NextNumber` with limits, `NextUnitVector`), `Color3` (`ToHSV`, `fromHSV`, `Lerp`), `Vector2`, `UDim2:Lerp`, `BrickColor.new` of a color right between two, and, on a Mac, `math.noise`. `NextInteger` over more than 4 billion numbers was often one too high.
+- **`HttpService:UrlEncode` in `rbx test --offline`:** it encodes `-`, `_`, `.`, and `~` as well, as Studio does.
+- **Two gamepad buttons in one `rbx inp`:** in `down ButtonB key ButtonX up ButtonB` the game heard X before B, and the next button of `key DPadUp key DPadLeft` before the first was let go. Each now arrives in the order asked.
+- **A saved place after a test:** it stays saved. For each test Renium wrote notes on the place itself, and taking them off again counted as a change, so `rbx play -x` and `rbx status` called the place unsaved in Rodium.
+- **Long runs in a Studio without a window:** the place stays open for them. After 30 minutes without another command it closed in the middle of a longer `rbx l -t SECONDS`, or of a run that `--detach` had started.
+- **A place whose Studio without a window ended:** it opens without a window again also where a command from another project folder opens it. There it came back in an ordinary Studio.
+- **`rbx turn --copy --own` in a project open without a window:** the Studio of the turn opens without one too. It opened an ordinary Studio on the screen unless `studioHeadlessTurns` was set; `--window` still asks for one.
+- **A folder with the id of another service's script**, as projects from older versions have them: `rbx ps` and Live Sync leave it a folder. After a Studio that ended by itself, they could stop with "has different classes for ReplicatedStorage/Shared".
+- **`rbx tool` in a Studio without a window:** it says that Studio's own MCP program needs a window and how to open the place in one. On a Mac it looked for ten seconds and then told the user to press a button that is not there.
+- **`rbx dev set` with a size that Studio does not show:** it says which size is shown instead. It reported success, for example for `4k` on a Mac without a window, where the screen stayed at 1920x1080.
+- **`rbx lon --stop`** no longer adds that Terrain edits will not sync live and that it tries again, when live sync was stopped while it was still reading the Terrain.
 - **3D thumbnails in `rbx oc`:** `asset thumbnail-3d`, `avatar avatar-3d` and `avatar outfit-3d` answer again; they asked an address where Roblox has none. `group status` and `matchmaking shutdown-all`, which Roblox no longer offers, are gone.
 - **`rbx rs --quality` of 6 or less on an NVIDIA card:** it makes the smallest file. The card took the number for none at all, and the film came out larger than one at 95.
 - **`jumps` of a film:** the edge of something that moves slowly is no longer named as a change all at once. At low graphics levels Studio draws it in steps of two pixels.
@@ -35,9 +50,12 @@
 - **`git stash pop` and `git checkout` after Git brought an instance back.** Studio gives such an instance a new id, and the next pull wrote it into the store, which Git then took for a change and refused to touch. New ids alone are no longer a change to Git.
 - **`rbx init --with git` when Git refuses.** It no longer leaves a `.gitattributes` in the folder.
 - **VS Code warning about `studioHeadlessTurns`.** After `rbx cfg set studioHeadlessTurns true`, the extension no longer calls it an unknown setting.
+- **Scripts with `const`**, which Roblox takes as a word of Luau now. `rbx ck`, edits, `rbx l` and `rbx test --offline` called them invalid. Renium's own Luau is 0.728 now, it was 0.709.
+- **Single pictures of a film made on a Mac:** `rbx rf --frame`, `--at-ms` and the sheets show the one that was asked for. About every fifth time it was the one after it.
 - **`rbx re -o film.mp4`** puts the film there. It ended the recording and wrote nothing at that path. With an ending that is neither `.mp4` nor `.png` it now refuses and the recording goes on.
 - **Settings of older versions in the editor.** The extension no longer refuses a settings file that still holds one that is gone, such as `playTeleportNative`.
 - **Commit & Push in the editor works in a project without an `instances` folder.** It ended with "pathspec 'instances' did not match any files".
+- **Git in the editor for a project opened by another path.** Under a short Windows name (`C:\Users\SOMEBO~1\...`) or through a link to a folder above it, every Git action ended with "Configured projectRoot is outside the Git repository".
 - **New modules with children in `rbx play --with`.** A module and the scripts below it, new or taken into a folder of its own, stand as in the project. The children could land in a folder of the same name beside it, so `require` found nothing in the module.
 - **`rbx test --offline --with`** runs the tests with the scripts tried. It left the option out and answered for the project's. Options that only a Play has, such as `--setup` or `--net`, are refused instead of ignored.
 - **Chunks that begin with a bracket**, such as `(require(me.Kit) :: any).SPEED = 2`, run in Play. They ended with "Expected identifier when parsing expression".
@@ -67,6 +85,7 @@
 - **A class that Roblox does not have:** `rbx ps` said "Native reader class is absent from reflection metadata". It now names the instance and its class, and the class too where Studio knows it but cannot make one.
 - **Folders twice after both sides moved them:** with Live Sync off, the files renamed a folder or put something into it while Studio moved that folder to another service. `rbx ps` and `rbx lon` asked about a removal that never was, and the files' answer left the folder at both places. Now both edits arrive without a question. Where both sides moved folders into each other, Renium asks which one goes back, together with what else is open.
 - **Windows installer without anybody to answer:** `install.ps1 -Interactive` ends with "Installation cancelled." once its input is over. It asked for the editor forever.
+- **Values Studio limits, under Live Sync:** Live Sync did not say that Studio took a smaller value than the files have, such as a `Sound.Volume` of 50, where it came with a new instance, and a later pull could put Studio's value into the files. After the files renamed an instance with such a value, the next `rbx ps` stopped with a conflict that nobody had caused. Live Sync now names the value with `rbx lst`, and it stays known when its instance is renamed or moved.
 
 ## 0.8.2 - 2027-01-01
 

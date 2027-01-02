@@ -5843,6 +5843,12 @@ updateMouse()
 			return gui.ScreenOrientation, if gui.ScreenOrientation == starter.ScreenOrientation then "StarterGui" else "PlayerGui"
 		end
 
+		local function hasSize(size, width, height)
+			local long, short = sides(width, height)
+			local shownLong, shownShort = sides(size.X, size.Y)
+			return shownLong <= long + 2 and shownLong >= long * 0.7 and shownShort <= short + 2 and shownShort >= short * 0.7
+		end
+
 		local function settleViewport(before, after, size, limit)
 			local lock = isClient and axis(screenLock())
 			local function layout(configured)
@@ -5853,7 +5859,7 @@ updateMouse()
 			local moved = width == widthBefore and height == heightBefore and wanted == wantedBefore
 			local started = os.clock()
 			local changed = started
-			local hasSize
+			local arrived
 			repeat
 				RunService.Heartbeat:Wait()
 				assertDeviceActive()
@@ -5862,15 +5868,8 @@ updateMouse()
 				if size ~= previous then
 					changed, moved = now, true
 				end
-				hasSize = true
-				if width then
-					local long, short = sides(width, height)
-					local shownLong, shownShort = sides(size.X, size.Y)
-					hasSize = shownLong <= long + 2 and shownLong >= long * 0.7
-						and shownShort <= short + 2 and shownShort >= short * 0.7
-						and (wanted == nil or wanted == shownAxis(size))
-				end
-			until now - changed >= (if width then 0.3 else 0.1) and moved and hasSize or now - started >= limit
+				arrived = not width or hasSize(size, width, height) and (wanted == nil or wanted == shownAxis(size))
+			until now - changed >= (if width then 0.3 else 0.1) and moved and arrived or now - started >= limit
 		end
 
 		local function report(configured, info)
@@ -6052,6 +6051,8 @@ updateMouse()
 		if orientation and not after.orientation then
 			local fixed = `{info.name} does not rotate`
 			deviceNote = if deviceNote then `{deviceNote}. {fixed}` else fixed
+		elseif params.width and not deviceSession and not hasSize(viewportSize(), params.width, params.height) then
+			deviceNote = `Studio shows {result.viewport.width}x{result.viewport.height} instead of {params.width}x{params.height}`
 		end
 		result.deviceNote = deviceNote
 		if action == "stop" then
@@ -6486,16 +6487,6 @@ updateMouse()
 	end
 
 	local function releasePlayOwnership()
-		if playSession.launchNonce ~= nil and game:GetAttribute("__ReniumLaunchNonce") == playSession.launchNonce then
-			game:SetAttribute("__ReniumLaunchNonce", nil)
-			game:SetAttribute("__ReniumBridgePorts", nil)
-		end
-		if
-			playSession.ownerRuntimeId ~= nil
-			and game:GetAttribute("__ReniumEditRuntimeId") == playSession.ownerRuntimeId
-		then
-			game:SetAttribute("__ReniumEditRuntimeId", nil)
-		end
 		playSession.mode = nil
 		playSession.players = nil
 		playSession.launchNonce = nil
@@ -6823,12 +6814,6 @@ updateMouse()
 				playSession.ownerRuntimeId = tostring(runtimeContext.runtimeId or "")
 				playSession.owned = true
 				playSession.ownerGeneration = operationGeneration
-				game:SetAttribute("__ReniumLaunchNonce", requestedLaunchNonce)
-				game:SetAttribute("__ReniumEditRuntimeId", playSession.ownerRuntimeId)
-				local bridgePorts = if runtimeContext.bridgePorts then runtimeContext.bridgePorts() else nil
-				if type(bridgePorts) == "table" and #bridgePorts > 0 then
-					game:SetAttribute("__ReniumBridgePorts", table.concat(bridgePorts, ","))
-				end
 				local token = playSession.token
 				local mode = playSession.mode
 				local testArgs = {
@@ -6836,7 +6821,7 @@ updateMouse()
 						nonce = requestedLaunchNonce,
 						editRuntimeId = playSession.ownerRuntimeId,
 						placeName = game.Name,
-						bridgePorts = bridgePorts,
+						bridgePorts = if runtimeContext.bridgePorts then runtimeContext.bridgePorts() else nil,
 					},
 					value = params.args,
 				}
@@ -6895,6 +6880,12 @@ updateMouse()
 		return result
 	end
 
+	-- The test that this Edit window runs for Renium. A note of it on the place
+	-- would count as a change that Studio wants to save.
+	function api.launchNonce(): string?
+		return playSession.launchNonce
+	end
+
 	function api.studioState()
 		local status = playStatus("status")
 		return {
@@ -6906,7 +6897,7 @@ updateMouse()
 			runState = currentRunStateText(),
 			playRunning = status.running,
 			playStarting = status.starting,
-			launchNonce = status.launchNonce or game:GetAttribute("__ReniumLaunchNonce"),
+			launchNonce = status.launchNonce,
 			teamCreate = RunService:IsEdit() and #game:GetService("Players"):GetChildren() > 0,
 			placeVersion = game.PlaceVersion,
 			changedAt = runtimeContext.changedAt(),

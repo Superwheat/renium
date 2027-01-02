@@ -145,20 +145,31 @@ function BridgePlayer.create(coveredBy: () -> string?, now: () -> number)
 			elseif child.Name == "HumanoidRootPart" then
 				rootPart = child
 			elseif child:IsA("Humanoid") then
-				local health = child.Health
+				local health, isDead = child.Health, false
 				child.HealthChanged:Connect(function(left)
 					if left < health and left > 0 then
 						tell("hurt", `was hurt: health {short(left)}/{short(child.MaxHealth)}`)
 					end
 					health = left
 				end)
-				child.Died:Connect(function()
+				local function dies()
+					if isDead then
+						return
+					end
+					isDead = true
 					local height = if rootPart then rootPart.Position.Y else math.huge
 					local fell = height < workspace.FallenPartsDestroyHeight + 10
 					died = { name = player.Name, at = os.clock(), fell = fell }
 					tell("died", if fell
 						then FELL
 						else `died{if rootPart then ` at {at(rootPart.Position)}` else ""}`)
+				end
+				child.Died:Connect(dies)
+				-- Died does not come for one that the game destroys at once.
+				child.AncestryChanged:Connect(function()
+					if child.Health <= 0 then
+						dies()
+					end
 				end)
 			end
 		end)

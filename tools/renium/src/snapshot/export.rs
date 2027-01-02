@@ -6144,13 +6144,8 @@ pub(crate) fn exported_parts_to_service_state(
     }
     let native_properties_by_instance = parts.native_properties_by_instance;
     let class_defaults_by_class = normalize_class_defaults(parts.class_defaults);
-    let mut state = build_service_state_from_instances(
-        service,
-        None,
-        parts.instances,
-        class_defaults_by_class,
-        true,
-    )?;
+    let mut state =
+        build_service_state_from_instances(service, parts.instances, class_defaults_by_class)?;
     if let Some(native_properties) = native_properties_by_instance {
         if native_properties.len() != state.instances.len() {
             bail!(
@@ -7109,7 +7104,6 @@ mod publication_tests {
         let context = crate::editor::paths::editor_run_context_value;
         let state = build_service_state_from_instances(
             service,
-            None,
             vec![
                 row(1, service, service, json!({})),
                 row(2, "Shared", "Folder", json!({})),
@@ -7127,7 +7121,6 @@ mod publication_tests {
                 ),
             ],
             HashMap::new(),
-            true,
         )?;
         import_service_state_with_sourcemap_virtual(
             state,
@@ -7227,7 +7220,6 @@ mod publication_tests {
                 let texts = if first { [own, file] } else { [file, own] };
                 let state = build_service_state_from_instances(
                     service,
-                    None,
                     vec![
                         row(1, service, service, ""),
                         row(2, "Shared", "Folder", ""),
@@ -7235,7 +7227,6 @@ mod publication_tests {
                         row(4, "Lib", "ModuleScript", texts[1]),
                     ],
                     HashMap::new(),
-                    true,
                 )?;
                 let copy = twice.then(|| {
                     let (root, source) = (&stage.import_project_root, &stage.import_src_dir);
@@ -7897,7 +7888,6 @@ mod publication_tests {
             };
             build_service_state_from_instances(
                 "ReplicatedStorage",
-                None,
                 vec![
                     SnapshotInstance {
                         name: "ReplicatedStorage".into(),
@@ -7910,7 +7900,6 @@ mod publication_tests {
                     module(4, "Added", "return 'added'\n"),
                 ],
                 HashMap::new(),
-                true,
             )
             .unwrap()
         };
@@ -8090,7 +8079,6 @@ mod publication_tests {
         let stage_src = stage.import_project_root.join(&stage.import_src_dir);
         let state = build_service_state_from_instances(
             "ReplicatedStorage",
-            None,
             vec![
                 SnapshotInstance {
                     name: "ReplicatedStorage".into(),
@@ -8111,7 +8099,6 @@ mod publication_tests {
                 },
             ],
             HashMap::new(),
-            true,
         )
         .unwrap();
         let store_gate = Mutex::new(());
@@ -8148,7 +8135,6 @@ mod publication_tests {
         let stage_src = stage.import_project_root.join(&stage.import_src_dir);
         let state = build_service_state_from_instances(
             "ReplicatedStorage",
-            None,
             vec![
                 SnapshotInstance {
                     name: "ReplicatedStorage".into(),
@@ -8169,7 +8155,6 @@ mod publication_tests {
                 },
             ],
             HashMap::new(),
-            true,
         )
         .unwrap();
         let store_gate = Mutex::new(());

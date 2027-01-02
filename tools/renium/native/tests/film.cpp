@@ -30,8 +30,13 @@ int main()
     const auto quick = [](int n) { return std::int64_t{5900 + n * 7919 % 4100}; };
     for (const auto took : apart(60, 600, quick))
         check(took == 16'666, "a quick game does not draw in step with the film");
+    for (const auto took : apart(30, 600, quick))
+        check(took == 16'666, "a slow film holds the game below 60 pictures a second");
     for (const auto took : apart(24, 600, quick))
-        check(took == 20'833, "a slow film holds the game below 30 pictures a second");
+        check(took == 13'888, "the pictures of a slow film are not equally far apart");
+    const auto busy = apart(30, 600, [](int n) { return std::int64_t{n % 2 ? 11'000 : 21'000}; });
+    for (std::size_t n = 30; n < busy.size(); ++n)
+        check(busy[n] == 33'333, "a computer that is late for every second picture goes on so");
     for (const auto took : apart(60, 600, [](int) { return std::int64_t{25'000}; }))
         check(took == 25'000, "a slow game waits for the film");
 

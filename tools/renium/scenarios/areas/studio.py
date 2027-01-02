@@ -106,7 +106,7 @@ def tools_of_studio(ctx: Context):
     """PLUG-106: `tool` lists what Studio's own MCP server has beside Renium's commands and runs one of them."""
     ctx.open_studio()
     if HEADLESS:
-        ctx.expect_in("not installed", ctx.rbx("tool", ok=False, timeout=120).error, "Rodium has no MCP program")
+        ctx.expect_in("--headless=false", ctx.rbx("tool", ok=False, timeout=120).error, "Rodium has no MCP program")
         return
     listed = ctx.rbx("tool", json_mode=False, timeout=120).stdout
     ctx.expect_in("list_roblox_skills", listed, "the tools")
@@ -147,6 +147,8 @@ def packages_of_roblox(ctx: Context):
     try:
         run("init", timeout=60)
         run("so", file.name, timeout=200)
+        # On a Mac the Lighting that Studio adds to such a place comes selected.
+        run("l", "--edit", "game:GetService('Selection'):Set({}) return true")
         version, held, selected = at("Icon")
         ctx.expect((version, selected) == (1, 0), f"before: {version}, {selected} selected")
         ctx.expect_in("does not own", run("pd", "Workspace.Icon", ok=False).error, "a change to somebody else's package")

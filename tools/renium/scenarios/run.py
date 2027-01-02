@@ -38,6 +38,14 @@ if os.name == "nt" and not ctypes.windll.kernel32.GetConsoleCP():
 
     subprocess.Popen = WindowlessPopen
 
+if sys.version_info < (3, 10):
+    def write_text(path, data, encoding=None, errors=None, newline=None):
+        """The Python that a Mac comes with knows no `newline` there."""
+        with path.open("w", encoding=encoding, errors=errors, newline=newline) as handle:
+            return handle.write(data)
+
+    Path.write_text = write_text
+
 HERE = Path(__file__).resolve().parent
 FIXTURES = {
     "small": Path(os.environ.get("RENIUM_SCENARIO_FIXTURE", r"E:\Documents\rblx\renium-scenario-fixture")),
@@ -1366,6 +1374,8 @@ def main() -> int:
     if args.only:
         wanted = {item.strip() for item in args.only.split(",") if item.strip()}
         scenarios = [s for s in scenarios if s.id in wanted]
+        if unknown := wanted - {s.id for s in scenarios}:
+            parser.error(f"no such rows: {', '.join(sorted(unknown))}")
     if args.size:
         scenarios = [s for s in scenarios if s.size == args.size]
     if args.list:

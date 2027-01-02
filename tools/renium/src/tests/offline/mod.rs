@@ -16,6 +16,7 @@ use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
 use crate::tests::support::{settings_document, settings_instance, temp_dir};
 
 mod announced;
+mod answers;
 mod edits;
 mod files;
 mod links;

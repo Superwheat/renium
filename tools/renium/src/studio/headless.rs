@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -58,6 +58,8 @@ const CHANGES: &str = "changes";
 
 /// The engine ends this long after the last request.
 const IDLE_SECONDS: &str = "1800";
+/// What takes longer could outlast that, counted from the last request noted.
+const LONG_USE: Duration = Duration::from_secs(1700);
 // Its first start on Linux fetches Roblox Studio.
 const START_LIMIT: Duration = Duration::from_secs(1200);
 const OPEN_LIMIT: Duration = Duration::from_secs(120);
@@ -580,18 +582,33 @@ fn left_half_open(sessions: &Path, target: &StudioReopenTarget) -> Option<u32> {
     })
 }
 
-/// Notes that a request goes to the Studio `pid`: only a session that nobody
-/// uses reaches its idle end.
-pub(crate) fn note_use(pid: u32) {
+/// Notes that a request goes to the Studio `pid`, whose answer may take `time`:
+/// only a session that nobody uses reaches its idle end. Where that is long,
+/// the session is in use until the connection that this returns is closed.
+pub(crate) fn note_use(pid: u32, time: Duration) -> Option<TcpStream> {
+    if time > LONG_USE {
+        return of(pid)?.connection();
+    }
     static TOLD: Mutex<BTreeMap<u32, Instant>> = Mutex::new(BTreeMap::new());
     let mut told = TOLD.lock_recover();
     told.retain(|_, at| at.elapsed() < Duration::from_secs(60));
     if told.contains_key(&pid) {
-        return;
+        return None;
     }
     told.insert(pid, Instant::now());
     drop(told);
     thread::spawn(move || of(pid).map(|session| session.call("ping", json!({}), STATUS_LIMIT)));
+    None
+}
+
+/// Keeps the Studio `pid` from its idle end for the next `time`.
+pub(crate) fn stays_in_use(pid: u32, time: Duration) {
+    if let Some(mut connection) = note_use(pid, time) {
+        thread::spawn(move || {
+            let _ = connection.set_read_timeout(Some(time));
+            let _ = connection.read(&mut [0]);
+        });
+    }
 }
 
 /// The engine whose Edit window this is, if one of Renium Studio runs it.
@@ -612,6 +629,18 @@ struct Kept {
     at: SystemTime,
     file: PathBuf,
     note: PathBuf,
+}
+
+/// Whether the place was open without a window, whichever project opened it, and
+/// nobody closed it.
+pub(crate) fn had_open(target: &StudioReopenTarget) -> bool {
+    let sessions = folder().and_then(|folder| Ok(fs::read_dir(folder)?));
+    let sessions = sessions.into_iter().flatten().flatten();
+    sessions
+        .map(|entry| Session(entry.path()))
+        .filter(|session| session.0 == session.place_file())
+        .filter_map(|session| session.place())
+        .any(|place| same_place(&place, target))
 }
 
 pub(crate) fn left_behind(target: &StudioReopenTarget) -> Left {
@@ -1255,6 +1284,16 @@ impl Session {
             Ok(Some(Ready::Listens { native_dir, .. })) => native_dir,
             _ => None,
         }
+    }
+
+    /// A connection that asks for nothing.
+    fn connection(&self) -> Option<TcpStream> {
+        let Ready::Listens { port, token, .. } = self.ready().ok()?? else {
+            return None;
+        };
+        let mut stream = connect(port, STATUS_LIMIT).ok()?;
+        writeln!(stream, "{token}").ok()?;
+        Some(stream)
     }
 
     fn call(&self, method: &str, parameters: Value, limit: Duration) -> Result<Value> {
@@ -2004,6 +2043,37 @@ mod tests {
         fs::write(place.file.as_ref().unwrap(), "saved since").unwrap();
         let said = told().tell(None).unwrap();
         assert!(said.ends_with(" its program, and what was not saved is lost."));
+    }
+
+    #[test]
+    fn rodium_is_found_where_it_installs_itself_and_on_the_path() {
+        let test =
+            "studio::headless::tests::rodium_is_found_where_it_installs_itself_and_on_the_path";
+        if !crate::tests::support::runs_in_its_own_process(test) {
+            return;
+        }
+        let home = crate::tests::support::temp_dir("rodium-path");
+        let of_user = "HOME USERPROFILE APPDATA LOCALAPPDATA XDG_DATA_HOME XDG_CONFIG_HOME";
+        let on_path = home.join("bin");
+        let folders = of_user.split(' ').map(|name| (name, &home));
+        for (name, folder) in folders.chain([("PATH", &on_path)]) {
+            // SAFETY: this process runs this test alone.
+            unsafe { std::env::set_var(name, folder) };
+        }
+        let missing = program().unwrap_err().to_string();
+        assert!(missing.contains("not installed here"), "{missing}");
+        let [now, before] = installed().unwrap();
+        let [name, older] = PROGRAMS;
+        for program_file in [
+            on_path.join(older),
+            on_path.join(name),
+            before.join(older),
+            now.join(name),
+        ] {
+            fs::create_dir_all(program_file.parent().unwrap()).unwrap();
+            fs::write(&program_file, "").unwrap();
+            assert_eq!(program().unwrap(), program_file);
+        }
     }
 
     #[test]
