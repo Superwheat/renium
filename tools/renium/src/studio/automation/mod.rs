@@ -10415,24 +10415,28 @@ mod play_state_tests {
         ) {
             return;
         }
-        let mut windows = [(); 2].map(|()| crate::tests::support::sleeper());
-        let [server, other] = [0, 1].map(|at: usize| windows[at].id());
         let bridge = Arc::new(solo_session(false).0);
         runs_in(&bridge, 0, "edit", std::process::id());
-        runs_in(&bridge, 0, "server", server);
         shortage::watch(Arc::clone(&bridge));
-        [server, other].into_iter().for_each(shortage::connects);
-        stop_play_session(&bridge, "edit", None, &thread::sleep).unwrap();
-        for window in &mut windows {
+        let told_of_end = |stop: &dyn Fn()| {
+            let mut window = crate::tests::support::sleeper();
+            shortage::connects(window.id());
+            runs_in(&bridge, 0, "server", window.id());
+            stop();
             window.kill().unwrap();
             window.wait().unwrap();
-        }
+            shortage::before_end(window.id())
+        };
+        // It can tell of one once it has looked at the memory.
         let deadline = Instant::now() + Duration::from_secs(20);
-        while shortage::before_end(other).is_none() {
+        while told_of_end(&|| ()).is_none() {
             assert!(Instant::now() < deadline, "one that nobody stopped");
             thread::sleep(Duration::from_millis(50));
         }
-        assert_eq!(shortage::before_end(server), None);
+        let told = told_of_end(&|| {
+            stop_play_session(&bridge, "edit", None, &thread::sleep).unwrap();
+        });
+        assert_eq!(told, None);
     }
 
     /// Only a player whose line was made slow needs the server for that.
