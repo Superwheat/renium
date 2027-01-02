@@ -4365,6 +4365,37 @@ fn what_both_sides_moved_into_one_another_by_another_service_is_asked_about() ->
     Ok(())
 }
 
+/// The files and Studio each moved something into the same folder of another
+/// service, which the files moved into what Studio put there.
+#[test]
+fn what_both_sides_moved_to_one_place_is_settled_by_the_decisions() -> Result<()> {
+    let below = [
+        ("home", "Home", "Folder", "root"),
+        ("door", "Door", "Folder", "home"),
+        ("lamp", "Lamp", "Folder", "home"),
+        ("hall", "Hall", "Folder", "root2"),
+        ("junk", "Junk", "Folder", "root2"),
+    ];
+    let services = ["ReplicatedStorage", "ServerStorage"];
+    for both_moved_lamp in [false, true] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(&fixture, &below)?;
+        day.move_row("door", services, "hall")?;
+        if both_moved_lamp {
+            day.move_row("lamp", [services[0]; 2], "root")?;
+            studio_moves(&day, &[["lamp", "junk"]]);
+        }
+        day.move_row("hall", [services[1], services[0]], "home")?;
+        studio_moves(&day, &[["home", "hall"]]);
+        let [edited, _] = day.stand()?;
+        let answer = day.run("ps")?;
+        assert!(answer.contains("cannot be chosen"), "{answer}");
+        day.start_deciding(ConflictSide::Editor)?;
+        assert_eq!(day.stand()?, [edited.clone(), edited], "{both_moved_lamp}");
+    }
+    Ok(())
+}
+
 #[test]
 fn what_studio_put_into_a_script_goes_with_it_to_another_service() -> Result<()> {
     let mut checks = Cases::default();
