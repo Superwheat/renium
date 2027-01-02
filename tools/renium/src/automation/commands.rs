@@ -2302,6 +2302,105 @@ mod open_check_tests {
     }
 
     #[test]
+    fn sticks_and_triggers_are_moved_as_far_as_asked() {
+        let actions = input_actions(&words("stick L 0.5,-1 trigger R2 0.25")).unwrap();
+        assert_eq!(
+            actions,
+            [
+                json!({ "action": "stick", "stick": "L", "axisX": 0.5, "axisY": -1.0 }),
+                json!({ "action": "trigger", "trigger": "R2", "value": 0.25 }),
+            ]
+        );
+        for (typed, wrong) in [
+            ("stick L 1", "X,Y pair"),
+            ("stick L a,1", "stick X"),
+            ("stick L 1,b", "stick Y"),
+            ("stick up 1,1", "use L or R"),
+            ("trigger R2 full", "between 0 and 1"),
+            ("trigger A 1", "use L2 or R2"),
+        ] {
+            let refused = input_actions(&words(typed)).unwrap_err().to_string();
+            assert!(refused.contains(wrong), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_status_in_text_leaves_out_what_it_says_twice_or_not_at_all() {
+        let client = |id: &str, role: &str, pid: u32| json!({ "runtimeId": id, "role": role, "pid": pid, "placeName": "Shop" });
+        let status = |others: u32, version: u64, pending: u64| {
+            json!({
+                "clients": [client("a", "edit", 1), client("b", "play-server", others)],
+                "selected": "a", "persistence": {}, "teamCreate": true,
+                "placeVersion": version, "liveSync": { "running": true, "pending": pending },
+            })
+        };
+        let mut one = status(1, 0, 0);
+        trim_status_text(&mut one);
+        assert_eq!(
+            one,
+            json!({
+                "clients": [{ "role": "edit", "pid": 1, "placeName": "Shop" }, { "role": "play-server" }],
+                "persistence": {}, "liveSync": { "running": true },
+            })
+        );
+        let mut two = status(2, 7, 3);
+        two.as_object_mut().unwrap().remove("persistence");
+        let whole = two.clone();
+        trim_status_text(&mut two);
+        assert_eq!(two, whole);
+
+        let operation = |verdict: &str| json!({ "verdict": verdict, "rva": 7 });
+        let found = ["ready", "missing", "ready"].map(operation);
+        let mut native = json!({ "ok": true, "nativeOperations": { "operations": found } });
+        summarize_native_operations(&mut native);
+        assert_eq!(
+            native,
+            json!({ "ok": true, "native": { "ready": 2, "missing": 1 } })
+        );
+    }
+
+    #[test]
+    fn a_picture_with_wrong_moments_is_refused_before_the_steps_ahead_of_it() {
+        use clap::Parser as _;
+        let check = |words: &[&str]| {
+            let typed = [&["rbx", "sc", "a.png"], words].concat();
+            crate::cli::queue::check(crate::cli::Cli::try_parse_from(typed).unwrap().command)
+        };
+        assert!(check(&[]).is_ok());
+        assert!(check(&["--frames-ms", "0,250"]).is_ok());
+        assert!(check(&["--frames-ms", "0,soon"]).is_err());
+        assert!(check(&["--frames-ms", "0", "--crop", "here"]).is_err());
+    }
+
+    #[test]
+    fn places_are_named_and_ordered_by_their_ids() {
+        use clap::Parser as _;
+        crate::daemon::TEST_DAEMON.set(Some(
+            |operation, params| json!({ "asked": [operation, params] }),
+        ));
+        for (words, operation, parameters) in [
+            (
+                &["pn", "7", "match"][..],
+                op::PLACE_RENAME,
+                json!({ "placeId": 7, "alias": "match" }),
+            ),
+            (
+                &["po", "8", "7"],
+                op::PLACE_REORDER,
+                json!({ "order": [8, 7] }),
+            ),
+        ] {
+            let typed = [&["rbx"], words].concat();
+            let command = crate::cli::Cli::try_parse_from(typed).unwrap().command;
+            let answer = crate::app::output::capture_json_output(|| {
+                crate::cli::dispatch::dispatch(command, None)
+            });
+            assert_eq!(answer.unwrap()["asked"], json!([operation, parameters]));
+        }
+        crate::daemon::TEST_DAEMON.set(None);
+    }
+
+    #[test]
     fn a_refused_input_action_names_the_right_spelling() {
         let usage = input_actions(&words("no-such-action"))
             .unwrap_err()

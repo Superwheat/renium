@@ -16,7 +16,7 @@ use crate::app::output::{print_json_output, print_tables};
 use crate::automation::luau_outline::{
     LuauPart, Part, luau_functions, luau_functions_around, luau_parts,
 };
-use crate::automation::{BoundContext, Failure, op};
+use crate::automation::{Failure, op};
 use crate::bytecode::references::PlacedStores;
 use crate::cli::{
     AssetInsertArgs, AssetSearchArgs, BridgeConnectionArgs, GenerateModelArgs, JobStatusArgs,
@@ -247,18 +247,21 @@ fn store_search(args: &AssetSearchArgs, words: &str) -> anyhow::Result<Value> {
     };
     let creator = args.creator.as_deref().map(crate::cloud::user_id);
     let creator = creator.transpose()?;
-    let mut result = crate::cloud::assets::search(
-        &json!({
-            "scope": "creator-store",
-            "query": words,
-            "assetType": category,
-            "maxResults": args.limit,
-            "cursor": args.cursor,
-            "options": { "audioTypes": kinds, "userId": creator },
-        }),
-        None,
-    )
-    .map_err(|failure| anyhow::anyhow!(failure.0.m))?;
+    let most = args.limit.clamp(1, 100).to_string();
+    let creator = creator.map(|id| id.to_string());
+    let query = [
+        ("searchCategoryType", Some(category.unwrap_or("Model"))),
+        ("query", Some(words)),
+        ("maxPageSize", Some(&most)),
+        ("pageToken", args.cursor.as_deref()),
+        ("audioTypes", kinds),
+        ("userId", creator.as_deref()),
+    ];
+    let query = query
+        .iter()
+        .filter_map(|(name, value)| Some((*name, (*value)?)));
+    let mut result =
+        crate::cloud::assets::search(query).map_err(|failure| anyhow::anyhow!(failure.0.m))?;
     result["assetType"] = json!(asset_type);
     let mut records = (items(&result, "results").iter())
         .map(|item| store_result(item, args.details))
@@ -1599,15 +1602,6 @@ fn script_search_at(
     Ok(result)
 }
 
-pub(crate) fn script_search(context: &BoundContext, parameters: &Value) -> Result<Value, Failure> {
-    script_search_at(
-        Path::new(&context.root),
-        Path::new(&context.source),
-        parameters,
-        false,
-    )
-}
-
 /// The script file at a path in the project or in what it maps beside itself.
 fn resolve_script(mapping: &ScriptMapping, requested: &str) -> Result<PathBuf, Failure> {
     let root = mapping.root;
@@ -2099,10 +2093,6 @@ pub(crate) fn script_there_or_removed(
     }
 }
 
-fn script_read_at(root: &Path, source: &Path, parameters: &Value) -> Result<Value, Failure> {
-    script_read_with(&ScriptMapping::new(root, source), parameters, None)
-}
-
 /// The script file a read names. A name several scripts share means the one that
 /// has most of what is in `names`, or where none has any of it, the one with the
 /// names nearest to them.
@@ -2494,22 +2484,6 @@ fn script_read_functions(
     Ok(value)
 }
 
-pub(crate) fn script_read(context: &BoundContext, parameters: &Value) -> Result<Value, Failure> {
-    script_read_at(
-        Path::new(&context.root),
-        Path::new(&context.source),
-        parameters,
-    )
-}
-
-pub(super) fn script_grep_at(
-    root: &Path,
-    source: &Path,
-    parameters: &Value,
-) -> Result<Value, Failure> {
-    script_grep_shaped(root, source, parameters, false)
-}
-
 /// A grep of the project's scripts. Besides the lines that hold the text it finds
 /// those that use a constant or a remote given that text, and those that build a
 /// name which may be it, which the `note` names. A result made for `text` carries
@@ -2517,7 +2491,7 @@ pub(super) fn script_grep_at(
 /// `enclosing` functions of a script's hits, and with `fn` a long function's
 /// hits and the lines around them in place of its source. There a query that
 /// matches nothing is read another way, as `other_reading` describes.
-fn script_grep_shaped(
+pub(super) fn script_grep_shaped(
     root: &Path,
     source: &Path,
     parameters: &Value,
@@ -3497,20 +3471,24 @@ pub(super) fn in_scope(relative: &str, scope: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-pub(crate) fn script_grep(context: &BoundContext, parameters: &Value) -> Result<Value, Failure> {
-    script_grep_at(
-        Path::new(&context.root),
-        Path::new(&context.source),
-        parameters,
-    )
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
 
-    use serde_json::json;
+    use serde_json::{Value, json};
 
-    use super::{lines_asked, script_grep_at, script_hits_text, store_search};
+    use super::{
+        ScriptMapping, lines_asked, script_grep_shaped, script_hits_text, script_read_with,
+        store_search,
+    };
+
+    fn read_at(
+        root: &Path,
+        source: &Path,
+        asked: &Value,
+    ) -> Result<Value, crate::automation::Failure> {
+        script_read_with(&ScriptMapping::new(root, source), asked, None)
+    }
 
     #[test]
     fn a_store_search_asks_for_what_was_typed() {
@@ -3548,6 +3526,10 @@ mod tests {
             (
                 &["hit", "--type", "sound", "-l", "2"],
                 "searchCategoryType=Audio&query=hit&maxPageSize=2",
+            ),
+            (
+                &["hit", "-l", "500"],
+                "searchCategoryType=Model&query=hit&maxPageSize=100",
             ),
             (
                 &["hit", "--type", "mesh"],
@@ -3685,6 +3667,34 @@ mod tests {
     }
 
     #[test]
+    fn a_search_in_a_part_of_a_script_leaves_out_the_rest_of_it() {
+        let root = crate::tests::support::temp_dir("search-part");
+        let source = root.join("src");
+        std::fs::create_dir_all(&source).unwrap();
+        let shop = "local function buy()\n\tprint(1)\nend\nlocal function sell()\n\tprint(2)\nend";
+        std::fs::write(source.join("Shop.luau"), shop).unwrap();
+        let hits = |asked: Value| {
+            script_grep_shaped(&root, &source, &asked, false).map_err(|failure| failure.0.m)
+        };
+        for asked in [
+            json!({ "query": "print", "scope": "Shop:sell" }),
+            json!({ "query": "print", "words": ["Shop:sell"] }),
+        ] {
+            let found = hits(asked).unwrap();
+            assert_eq!(found["totalMatches"], 1, "{found}");
+            assert_eq!(found["results"][0]["hits"][0]["line"], 5, "{found}");
+        }
+        let first = hits(json!({ "query": "print", "scope": "Shop:buy" })).unwrap();
+        assert_eq!(first["totalMatches"], 1, "{first}");
+        let unknown = hits(json!({ "query": "print", "scope": "Shop:sel" })).unwrap_err();
+        assert!(
+            unknown.contains("Shop:sel: no function or key"),
+            "{unknown}"
+        );
+        assert!(unknown.contains("sell"), "{unknown}");
+    }
+
+    #[test]
     fn only_a_read_can_select_a_duplicate_by_function() {
         let root = crate::tests::support::temp_dir("duplicate-script");
         let _cleanup = crate::system::files::OnDrop::new(|| {
@@ -3701,8 +3711,7 @@ mod tests {
         }
         let read = |names: &str| {
             let names = names.split(',').collect::<Vec<_>>();
-            super::script_read_at(&root, &source, &json!({ "path": "Shop", "fn": names }))
-                .map_err(|e| e.0.m)
+            read_at(&root, &source, &json!({ "path": "Shop", "fn": names })).map_err(|e| e.0.m)
         };
         for names in ["sell", "sell,byuu", "selll"] {
             assert_eq!(read(names).unwrap()["path"], "src/B/Shop.luau", "{names}");
@@ -3726,21 +3735,21 @@ mod tests {
             ("SRC/B/SHOP", "src/B/Shop.luau"),
             ("client.ui.panel", "src/Client/Ui/Panel/init.client.luau"),
         ] {
-            let found = super::script_read_at(&root, &source, &json!({ "path": named }));
+            let found = read_at(&root, &source, &json!({ "path": named }));
             assert_eq!(found.map_err(|e| e.0.m).unwrap()["path"], file);
             let hits = json!({ "query": "n", "scope": named });
-            let hits = script_grep_at(&root, &source, &hits).map_err(|e| e.0.m);
+            let hits = script_grep_shaped(&root, &source, &hits, false).map_err(|e| e.0.m);
             assert_eq!(hits.unwrap()["results"][0]["path"], file);
         }
         let below = json!({ "query": "print", "scope": "Client/Ui" });
-        let below = script_grep_at(&root, &source, &below).map_err(|e| e.0.m);
+        let below = script_grep_shaped(&root, &source, &below, false).map_err(|e| e.0.m);
         assert_eq!(below.unwrap()["totalMatches"], 1);
         std::fs::write(source.join("Client/Build.luau"), "print(2)").unwrap();
         let folder = json!({ "query": "print", "scope": "ui" });
-        let folder = script_grep_at(&root, &source, &folder).map_err(|e| e.0.m);
+        let folder = script_grep_shaped(&root, &source, &folder, false).map_err(|e| e.0.m);
         assert_eq!(folder.unwrap()["totalMatches"], 1);
         let far = json!({ "path": "Panel", "startLine": 7 });
-        let far = super::script_read_at(&root, &source, &far).map_err(|e| e.0.m);
+        let far = read_at(&root, &source, &far).map_err(|e| e.0.m);
         assert!(far.unwrap_err().ends_with("has 1 lines, none at 7"));
         for typed in [
             "Panle",
@@ -3749,7 +3758,7 @@ mod tests {
             "ui.panle",
             "Panle.client",
         ] {
-            let unknown = super::script_read_at(&root, &source, &json!({ "path": typed }));
+            let unknown = read_at(&root, &source, &json!({ "path": typed }));
             let unknown = unknown.map_err(|e| e.0.m).unwrap_err();
             assert!(
                 unknown.ends_with("; nearest: src/Client/Ui/Panel/init.client.luau"),
@@ -3757,7 +3766,7 @@ mod tests {
             );
         }
         for typed in ["Client", "src/client/"] {
-            let folder = super::script_read_at(&root, &source, &json!({ "path": typed }));
+            let folder = read_at(&root, &source, &json!({ "path": typed }));
             assert_eq!(
                 super::script_read_text(&folder.map_err(|e| e.0.m).unwrap()),
                 "src/Client is a folder; its scripts and their lines, read one with sr NAME:\n\
@@ -3765,7 +3774,7 @@ mod tests {
             );
         }
         let nowhere = json!({ "query": "print", "scope": "Client/Shop" });
-        assert!(script_grep_at(&root, &source, &nowhere).is_err());
+        assert!(script_grep_shaped(&root, &source, &nowhere, false).is_err());
         let mapping = super::ScriptMapping::new(&root, &source);
         let both = super::same_named(&mapping, &json!({ "path": "Shop" }));
         assert_eq!(both.len(), 2);
@@ -3782,7 +3791,7 @@ mod tests {
         for dir in ["A", "B"] {
             std::fs::write(source.join(dir).join("Main.server.luau"), "print(1)").unwrap();
         }
-        let main = super::script_read_at(&root, &source, &json!({ "path": "Main.server" }));
+        let main = read_at(&root, &source, &json!({ "path": "Main.server" }));
         let main = main.map_err(|e| e.0.m).unwrap_err();
         assert!(main.starts_with("Main.server names 2 scripts"), "{main}");
         for command in ["ck", "ps"] {
@@ -4040,7 +4049,7 @@ return Config
         )
         .unwrap();
         let grep = |parameters: serde_json::Value| {
-            script_grep_at(&root, &source, &parameters).map_err(|failure| failure.0.m)
+            script_grep_shaped(&root, &source, &parameters, false).map_err(|failure| failure.0.m)
         };
         let hits = |value: &serde_json::Value| {
             value["results"]

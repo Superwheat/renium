@@ -1344,18 +1344,16 @@ pub(crate) fn capture_output(
     mode: CaptureMode,
     run: impl FnOnce() -> Result<()>,
 ) -> (Result<()>, Option<Value>, String) {
-    CAPTURED_OUTPUT.with_borrow_mut(|output| *output = Ok(None));
-    CAPTURE_MODE.set(mode);
-    CAPTURED_STDOUT.with_borrow_mut(|captured| {
-        *captured = (mode != CaptureMode::Structured).then(String::new)
-    });
+    let stdout = (mode != CaptureMode::Structured).then(String::new);
+    let outer = (
+        CAPTURED_OUTPUT.replace(Ok(None)),
+        CAPTURE_MODE.replace(mode),
+        CAPTURED_STDOUT.replace(stdout),
+    );
     let result = run();
-    let output = CAPTURED_OUTPUT
-        .with_borrow_mut(|output| std::mem::replace(output, Err(())).unwrap_or_default());
-    CAPTURE_MODE.set(CaptureMode::Structured);
-    let stdout = CAPTURED_STDOUT
-        .with_borrow_mut(Option::take)
-        .unwrap_or_default();
+    let output = CAPTURED_OUTPUT.replace(outer.0).unwrap_or_default();
+    CAPTURE_MODE.set(outer.1);
+    let stdout = CAPTURED_STDOUT.replace(outer.2).unwrap_or_default();
     (result, output, stdout)
 }
 

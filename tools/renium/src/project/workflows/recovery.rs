@@ -185,4 +185,29 @@ mod tests {
         assert!(directory.join("other_AutoRecovery_0.rbxl").is_file());
         assert!(!directory.join("place_AutoRecovery_0.rbxl").exists());
     }
+
+    #[test]
+    fn a_place_opens_without_the_recovery_files_that_studio_would_ask_about() {
+        let name = "project::workflows::recovery::tests::a_place_opens_without_the_recovery_files_that_studio_would_ask_about";
+        if !crate::tests::support::runs_for_a_new_user(name) {
+            return;
+        }
+        assert_eq!(set_aside_recovery_files("place", None), None);
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let roblox = match std::env::consts::OS {
+            "windows" => "Roblox",
+            "macos" => "Library/Application Support/Roblox",
+            _ => "vinegar/prefixes/studio/drive_c/users/me/AppData/Local/Roblox",
+        };
+        let folder = home.join(roblox).join("RobloxStudio/AutoSaves");
+        fs::create_dir_all(&folder).unwrap();
+        for name in ["place_AutoRecovery_0.rbxl", "other_AutoRecovery_0.rbxl"] {
+            fs::write(folder.join(name), name).unwrap();
+        }
+        let told = set_aside_recovery_files("place", None).unwrap();
+        assert!(told.contains("Archived"), "{told}");
+        assert!(!folder.join("place_AutoRecovery_0.rbxl").exists());
+        assert!(folder.join("other_AutoRecovery_0.rbxl").exists());
+        assert_eq!(fs::read_dir(folder.join("Archived")).unwrap().count(), 1);
+    }
 }

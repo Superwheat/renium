@@ -4510,6 +4510,44 @@ mod daemon_record_tests {
     }
 
     #[test]
+    fn all_daemons_are_stopped_at_once() {
+        let name = "project::workflows::daemon_record_tests::all_daemons_are_stopped_at_once";
+        if !crate::tests::support::runs_for_a_new_user(name) {
+            return;
+        }
+        let file = crate::daemon::daemon_discovery_paths().remove(0);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let running = ["daemon.json", "daemon-other.json"].map(|name| {
+            let (daemon, serves) = stand_in(vec![json!({})], Duration::ZERO);
+            let record = file.with_file_name(name);
+            let written = json!({
+                "name": name, "host": daemon.host, "controlPort": daemon.control_port,
+                "pid": daemon.pid, "processStartIdentity": daemon.process_start_identity,
+            });
+            fs::write(&record, written.to_string()).unwrap();
+            (record, daemon.pid, serves)
+        });
+        let stopped = crate::app::output::capture_json_output(|| stop_all_daemons(true)).unwrap();
+        assert_eq!(
+            stopped,
+            json!({ "ok": true, "stopped": ["daemon-other.json", "daemon.json"] })
+        );
+        for (record, pid, serves) in running {
+            assert_eq!(serves.join().unwrap(), 0);
+            assert!(!record.exists() && !crate::daemon::is_process_alive(pid));
+        }
+    }
+
+    #[test]
+    fn a_process_counts_as_new_from_its_start_on() {
+        let mut process = crate::tests::support::sleeper();
+        assert!(is_new(process.id()));
+        process.kill().unwrap();
+        process.wait().unwrap();
+        assert!(!is_new(process.id()));
+    }
+
+    #[test]
     fn a_daemon_that_is_slow_to_answer_is_stopped_all_the_same() {
         let (daemon, serves) = stand_in(vec![json!({ "active": [] })], Duration::from_millis(2500));
         let record = crate::tests::support::temp_dir("slow-daemon").join("daemon-stand-in.json");
@@ -5678,6 +5716,93 @@ mod tests {
             upgraded
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_project_begun_outside_a_repository_gets_one() -> Result<()> {
+        let root = crate::tests::support::temp_dir("init-kind-git");
+        let begin = |path: &Path, skip_git: bool| {
+            run_init(InitArgs {
+                kind: Some(RojoKind::Model),
+                skip_git,
+                path: path.to_path_buf(),
+                with: Vec::new(),
+                rojo: None,
+                guides: Guides::Never,
+                preview: false,
+            })?;
+            let set_up = [".git", ".gitattributes"];
+            anyhow::Ok(set_up.map(|name| path.join(name).exists()))
+        };
+        assert_eq!(begin(&root.join("none"), true)?, [false, false]);
+        let outer = root.join("game");
+        assert_eq!(begin(&outer, false)?, [true, true]);
+        assert_eq!(begin(&outer.join("tools/inner"), false)?, [false, false]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_lock_file_decides_which_package_manager_installs() {
+        let root = crate::tests::support::temp_dir("package-manager");
+        for (lock, name) in [
+            ("pnpm-lock.yaml", "pnpm"),
+            ("yarn.lock", "yarn"),
+            ("bun.lock", "bun"),
+            ("bun.lockb", "bun"),
+            ("package-lock.json", "npm"),
+        ] {
+            fs::write(root.join(lock), "").unwrap();
+            let chosen = match project_package_manager(&root) {
+                Ok(path) => path.file_stem().unwrap().to_string_lossy().into_owned(),
+                Err(missing) => missing.to_string(),
+            };
+            assert!(
+                chosen == name || chosen.starts_with(&format!("{name} is selected")),
+                "{lock}: {chosen}"
+            );
+            fs::remove_file(root.join(lock)).unwrap();
+        }
+    }
+
+    #[test]
+    fn roblox_ts_is_installed_only_where_the_project_asks_for_it() {
+        let root = crate::tests::support::temp_dir("roblox-ts-asked");
+        let asked = |package: &str, config: &str| {
+            fs::write(root.join("package.json"), package).unwrap();
+            fs::write(root.join("tsconfig.json"), config).unwrap();
+            validate_roblox_ts_project(&root).map_err(|error| error.to_string())
+        };
+        let uses = r#"{"devDependencies":{"roblox-ts":"^3"}}"#;
+        assert_eq!(asked(uses, "{}"), Ok(()));
+        let unused = asked("{}", "{}").unwrap_err();
+        assert!(unused.contains("must declare roblox-ts"), "{unused}");
+        for config in ["[]", "no"] {
+            let wrong = asked(uses, config).unwrap_err();
+            assert!(wrong.contains("tsconfig.json"), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn another_build_of_rbx_on_the_path_is_told() {
+        let root = crate::tests::support::temp_dir("stale-rbx");
+        let folders = ["own", "same", "old", "foreign", "none"].map(|name| root.join(name));
+        for (folder, text) in folders.iter().zip([
+            "RENIUM_AGENT_CLI new",
+            "RENIUM_AGENT_CLI new",
+            "RENIUM_AGENT_CLI old",
+            "another program",
+        ]) {
+            fs::create_dir(folder).unwrap();
+            fs::write(folder.join("rbx.exe"), text).unwrap();
+        }
+        let old = folders[2].join("rbx.exe");
+        let path = [&folders[..], &folders[2..3]].concat();
+        let stale = stale_rbx_copies(path, &folders[0].join("rbx.exe"));
+        assert_eq!(stale, std::slice::from_ref(&old));
+        let told = rbx_launcher_check(&stale);
+        assert_eq!(told.status, "warn");
+        assert!(told.detail.contains(&old.display().to_string()));
+        assert_eq!(rbx_launcher_check(&[]).status, "ok");
     }
 
     #[test]

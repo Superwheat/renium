@@ -12539,6 +12539,31 @@ pub(crate) mod sync_tests {
         );
     }
 
+    /// The services are those whose values the file gives, with their stores
+    /// though none has one yet.
+    #[test]
+    fn a_pushed_project_file_stands_for_the_services_it_gives_values() -> Result<()> {
+        use clap::Parser as _;
+        let root = crate::tests::support::temp_dir("push-project-file");
+        let project = root.join("renium.project.jsonc");
+        fs::create_dir_all(root.join("lib"))?;
+        fs::write(
+            &project,
+            r#"{"schemaVersion": 1, "tree": {
+                "Lighting": {"$properties": {"Brightness": 5}},
+                "ReplicatedStorage": {"Lib": {"$path": "lib"}}}}"#,
+        )?;
+        let mut args = PushEditorChangesArgs::try_parse_from(["ps"])?;
+        args.project.project_root = root.clone();
+        args.project.src_root = root.join("src");
+        args.changed_paths.push(project);
+        add_service_store_paths(&mut args)?;
+        assert_eq!(args.services, ["Lighting"]);
+        let store = crate::project::storage::service_store(&root.join("src/Lighting"));
+        assert_eq!(args.changed_paths, [store]);
+        Ok(())
+    }
+
     /// An edit of a store takes in each script file below its folder, those of
     /// a project in there too, which makes other instances of them.
     #[test]

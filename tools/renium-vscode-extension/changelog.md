@@ -76,6 +76,8 @@
 - **Scripts with `const`**, which Roblox takes as a word of Luau now. `rbx ck`, edits, `rbx l` and `rbx test --offline` called them invalid. Renium's own Luau is 0.728 now, it was 0.709.
 - **Single pictures of a film made on a Mac:** `rbx rf --frame`, `--at-ms` and the sheets show the one that was asked for. About every fifth time it was the one after it.
 - **`rbx re -o film.mp4`** puts the film there. It ended the recording and wrote nothing at that path. With an ending that is neither `.mp4` nor `.png` it now refuses and the recording goes on.
+- **`stand` for somebody who has just sat down:** they get up and the seat stays where it is. They stayed in it and took it along to the new place.
+- **`getfenv()` and `setfenv(1, ...)` in `rbx l --edit`** mean the chunk that calls them, as in any script. What a chunk set that way was gone for it.
 - **`rbx pl --export-all-properties`** is gone. It had no effect any more: a pull wrote the same files with and without it.
 - **Settings of older versions in the editor.** The extension no longer refuses a settings file that still holds one that is gone, such as `playTeleportNative`.
 - **Commit & Push in the editor works in a project without an `instances` folder.** It ended with "pathspec 'instances' did not match any files".
@@ -98,6 +100,8 @@
 - **Project file edited twice in a row under Live Sync:** Live Sync compares again when the project changes while it notes what it sent. It stopped with "Project file ... changed while Studio changes were being applied" until the next start. A folder that one edit takes out and the next maps again comes back to Studio.
 - **Redo after an undo in Studio:** `rbx l` and other commands that only read no longer take away the steps you can redo. They did whenever one of Studio's own panels changed meanwhile, as Renium's does after each sync.
 - **"Open scripts externally" after no editor opened a script:** the script goes to the editor again once it was closed in Studio, also when no other script was open there.
+- **References inside a `.model.json`.** One to an instance that was added in Studio is still set after the next build: the file now gives that instance an `id`. Before, the reference came back empty. In a copy of such a file the references lead to the instances of the copy.
+- **Projects in a temporary folder of a Mac:** one that is not trusted can no longer use folders of the system, such as `/etc`. Renium asked about that everywhere else.
 - **Pull filters in model, metadata, script and project files:** what `filters` or a Rojo project's `syncbackRules` leave in Studio no longer goes into a `.model.json`, `.meta.json` or project file, and a script among it keeps its file and text. They held for the stores alone.
 - **Markdown files mapped with an adapter:** a text that begins with a heading or a list no longer starts with an empty line, and a quote or a list item whose text is a paragraph stands behind its mark instead of on the line below.
 - **Pull in a Rojo project with `syncbackRules`, or one with `filters`:** the next pull goes on with the copy of the project that the last one worked in. On Windows each copied every script three times, about 5 seconds with 3,000 of them.

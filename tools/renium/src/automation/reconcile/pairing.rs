@@ -1613,3 +1613,22 @@ pub(crate) fn align_transient_script_guids(
         }
     }
 }
+
+#[test]
+fn records_without_a_listed_difference_name_what_only_one_has() {
+    let one = |property: &str, attribute: &str| {
+        let mut held = SettingsBytecodeInstance::new("a".into(), "A".into(), "Part".into(), None);
+        held.properties.insert("Anchored".into(), json!(true));
+        held.properties.insert(property.into(), json!(1));
+        held.attributes.insert(attribute.into(), json!(1));
+        let version = SETTINGS_BINARY_VERSION;
+        SettingsBytecode {
+            version,
+            instances: vec![held],
+        }
+    };
+    assert_eq!(
+        describe_unlisted_difference(&one("X", "x"), 0, &one("Y", "y"), 0),
+        ": records differ; keys only in studio [Y], only in files [X], attributes only in studio [y], only in files [x]"
+    );
+}

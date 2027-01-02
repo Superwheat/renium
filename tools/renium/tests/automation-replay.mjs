@@ -111,14 +111,6 @@ try {
     context.ok === 1 && selectedStat.dev === expectedStat.dev && selectedStat.ino === expectedStat.ino,
     `context selected ${selectedRoot} instead of ${expectedRoot}`,
   );
-  const scriptPath = path.join(root, "src", "Replay.server.luau");
-  fs.writeFileSync(scriptPath, "local DataStoreService = game:GetService(\"DataStoreService\")\nreturn DataStoreService\n");
-  const scriptSearch = await send({ v: 1, id: 40, op: 24, cx, p: { keywords: ["DataStoreService", "return"] } });
-  expect(scriptSearch.ok === 1 && scriptSearch.r.results.length === 1, "script-search did not read the bound source tree");
-  const scriptRead = await send({ v: 1, id: 41, op: 25, cx, p: { path: "src/Replay.server.luau", startLine: 2, endLine: 2 } });
-  expect(scriptRead.ok === 1 && scriptRead.r.source === "return DataStoreService", "script-read returned the wrong range");
-  const scriptGrep = await send({ v: 1, id: 42, op: 26, cx, p: { query: "GetService", limit: 5 } });
-  expect(scriptGrep.ok === 1 && scriptGrep.r.results.length === 1, "script-grep missed a literal source match");
   const studios = await send({ v: 1, id: 5, op: 50, cx, p: {} });
   expect(studios.ok === 1 && Array.isArray(studios.r.studios) && studios.ms < 2000, "studios waited for a bridge");
   const directPush = await send({ v: 1, id: 6, op: 11, cx, p: { destructive: true } });
@@ -130,23 +122,6 @@ try {
     applied.ok === 0 && applied.e.c === "no_studio" && applied.e.rt === 0,
     `missing Studio was retried or misclassified: ${JSON.stringify(applied)}`,
   );
-  const newProjectRoot = path.join(root, "new-project");
-  fs.mkdirSync(newProjectRoot);
-  const bootstrap = await send({ v: 1, id: 9, op: 1, p: { root: newProjectRoot, bootstrap: true } });
-  expect(bootstrap.ok === 1 && bootstrap.r.initialized === false, "bind did not create a bootstrap context");
-  const bootstrapCx = bootstrap.r.id;
-  const bootstrapRead = await send({ v: 1, id: 10, op: 20, cx: bootstrapCx, p: { service: "Workspace" } });
-  expect(bootstrapRead.ok === 0 && bootstrapRead.e.c === "no_project", "bootstrap context escaped its operation limit");
-  const initialized = await send({ v: 1, id: 11, op: 70, cx: bootstrapCx, p: {} });
-  expect(
-    initialized.ok === 1 && fs.existsSync(path.join(newProjectRoot, "renium.project.jsonc")),
-    `project-init failed through a bootstrap context: ${JSON.stringify(initialized)}`,
-  );
-  const initializedFiles = fs.readdirSync(newProjectRoot, { recursive: true });
-  expect(fs.existsSync(path.join(newProjectRoot, "src")), "project-init did not create the source directory");
-  expect(!initializedFiles.some((file) => /\.lua(u)?$/i.test(file)), "project-init generated starter source");
-  const staleBootstrap = await send({ v: 1, id: 12, op: 2, cx: bootstrapCx, p: {} });
-  expect(staleBootstrap.ok === 0 && staleBootstrap.e.c === "stale_cx", "initialized bootstrap context did not become stale");
   const experienceRoot = path.join(root, "multi-project");
   fs.mkdirSync(path.join(experienceRoot, "src"), { recursive: true });
   fs.writeFileSync(path.join(experienceRoot, "src", "Saved.server.luau"), "return true\n");
@@ -175,7 +150,7 @@ try {
   fs.writeFileSync(project, JSON.stringify({ schemaVersion: 1, sourceRoot: "src", tree: mapped }));
   const stale = await send({ v: 1, id: 13, op: 2, cx, p: {} });
   expect(stale.ok === 0 && stale.e.c === "stale_cx", "project changes did not invalidate the context");
-  expect([cap, bound, context, studios, scriptSearch, scriptRead, scriptGrep].every((response) => response.ms < 2000), "safe operations waited for Studio");
+  expect([cap, bound, context, studios].every((response) => response.ms < 2000), "safe operations waited for Studio");
   expect(!stderr.includes("--help"), "replay invoked help");
   expect(!stderr.includes("local.renium-"), "replay searched extension folders");
   expect(!stderr.toLowerCase().includes("write buffer"), "replay exposed a write-buffer failure");

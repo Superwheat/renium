@@ -114,7 +114,10 @@ fn public_within(url: &str, limit: Duration) -> Result<Value> {
     let asked = std::time::Instant::now();
     let response = match crate::cloud::agent().get(url).timeout(limit).call() {
         Ok(response) | Err(ureq::Error::Status(_, response)) => response,
-        Err(_) if asked.elapsed() >= limit => bail!("no answer within {} s", limit.as_secs()),
+        // Windows ends a wait some milliseconds early.
+        Err(_) if asked.elapsed() + Duration::from_millis(50) >= limit => {
+            bail!("no answer within {} s", limit.as_secs())
+        }
         Err(error) => bail!("{error}"),
     };
     let response = crate::cloud::read_response(response).map_err(anyhow::Error::msg)?;
@@ -538,7 +541,7 @@ mod tests {
             901 => (13, "Coin "),
             902 => (13, "Hidden"),
             903 => (10, "Trees"),
-            904 => (3, "Punch"),
+            904 | 1_000_904 => (3, "Punch"),
             905 => (4, "Rock"),
             906 => (61, "Wave"),
             907 => (11, "Hoodie"),

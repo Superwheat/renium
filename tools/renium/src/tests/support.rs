@@ -216,13 +216,53 @@ impl SimRng {
 /// hold. `RENIUM_SIM_SEEDS=N` runs N seeds instead of `default_seeds`,
 /// `RENIUM_SIM_FIRST=S` starts at seed S, and `RENIUM_SIM_SEED=S` replays one
 /// seed and prints its steps; `RENIUM_SIM_SEED=S,T` runs those, and prints them
-/// with `RENIUM_SIM_DUMP`.
+/// with `RENIUM_SIM_DUMP`. `RENIUM_SIM_PART` as `part_of` has it.
 /// Gives the number of seeds it ran. One that does not end stops the tests.
 pub(crate) fn run_seeds(
     default_seeds: u64,
     run: impl Fn(u64, &mut Vec<String>) -> Result<(), String> + Sync,
 ) -> u64 {
     run_seeds_and(default_seeds, &[], run)
+}
+
+/// `RENIUM_SIM_PART=I-N` leaves a test every Nth of its seeds or cases from the
+/// Ith on, so N processes share them.
+fn part_of<T>(all: Vec<T>) -> Vec<T> {
+    if let Ok(part) = std::env::var("RENIUM_SIM_PART") {
+        let (at, of) = part.split_once('-').expect("RENIUM_SIM_PART is I-N");
+        return every(at.parse().unwrap(), of.parse().unwrap(), all);
+    }
+    all
+}
+
+fn every<T>(at: usize, of: usize, all: Vec<T>) -> Vec<T> {
+    assert!(at < of, "there is no part {at} of {of}");
+    all.into_iter().skip(at).step_by(of).collect()
+}
+
+/// `RENIUM_SIM_TOLD=FILE` gets a line of each test that ran `count` of `all` seeds
+/// or cases, with the seconds they took one after another: whoever shares them
+/// out adds them up.
+fn tell_part(count: usize, all: usize, took: std::time::Duration) {
+    if let Some(file) = std::env::var_os("RENIUM_SIM_TOLD") {
+        let test = std::thread::current();
+        let (test, took) = (test.name().unwrap_or("main"), took.as_secs_f64());
+        let line = format!("{test} {count} of {all} in {took:.1}\n");
+        let file = fs::File::options().create(true).append(true).open(file);
+        file.unwrap().write_all(line.as_bytes()).unwrap();
+    }
+}
+
+#[test]
+fn the_parts_of_a_test_have_each_of_its_cases_once() {
+    for count in 0..20 {
+        for of in 1..8 {
+            let parts = (0..of).flat_map(|at| every(at, of, (0..count).collect()));
+            let mut parts = parts.collect::<Vec<_>>();
+            parts.sort_unstable();
+            assert_eq!(parts, (0..count).collect::<Vec<_>>(), "{of} parts");
+        }
+    }
 }
 
 /// What a seed that fails says: with `RENIUM_SIM_DUMP` also where the error
@@ -260,6 +300,8 @@ pub(crate) fn run_seeds_and(
                 .collect()
         }
     };
+    let all = seeds.len();
+    let seeds = part_of(seeds);
     let steps_asked = std::env::var_os("RENIUM_SIM_SEED").is_some()
         && (seeds.len() == 1 || std::env::var_os("RENIUM_SIM_DUMP").is_some());
     let count = seeds.len();
@@ -267,6 +309,7 @@ pub(crate) fn run_seeds_and(
     // so the seeds are spread over plain threads instead of that pool.
     let next = AtomicUsize::new(0);
     let failures = std::sync::Mutex::new(Vec::new());
+    let took = std::sync::Mutex::new(std::time::Duration::ZERO);
     let workers = places().min(count);
     let running = std::sync::Mutex::new(HashMap::new());
     let (works, ended) = std::sync::mpsc::channel::<()>();
@@ -275,6 +318,7 @@ pub(crate) fn run_seeds_and(
         for worker in 0..workers {
             let works = works.clone();
             let (next, seeds, failures, running, run) = (&next, &seeds, &failures, &running, &run);
+            let took = &took;
             scope.spawn(move || {
                 let _works = works;
                 while let Some(&seed) = seeds.get(next.fetch_add(1, Ordering::Relaxed)) {
@@ -303,11 +347,13 @@ pub(crate) fn run_seeds_and(
                             .push((seed, format!("{steps}seed {seed}: {failure}")));
                     }
                     running.lock().unwrap().remove(&worker);
+                    *took.lock().unwrap() += began.elapsed();
                 }
             });
         }
         drop(works);
     });
+    tell_part(count, all, took.into_inner().unwrap());
     let mut failures = failures.into_inner().unwrap();
     failures.sort();
     assert!(
@@ -401,10 +447,13 @@ impl<'a> Cases<'a> {
 
     /// Fails with what any of them found wrong, in the order they were added.
     pub(crate) fn run(self) -> anyhow::Result<()> {
-        let count = self.0.len();
-        assert!(count > 0, "no case was added");
-        let next = std::sync::Mutex::new(self.0.into_iter().enumerate());
+        assert!(!self.0.is_empty(), "no case was added");
+        let all = self.0.len();
+        let cases = part_of(self.0.into_iter().enumerate().collect());
+        let count = cases.len();
+        let next = std::sync::Mutex::new(cases.into_iter());
         let wrong = std::sync::Mutex::new(Vec::new());
+        let took = std::sync::Mutex::new(std::time::Duration::ZERO);
         std::thread::scope(|scope| {
             for _ in 0..places().min(count) {
                 scope.spawn(|| {
@@ -413,10 +462,12 @@ impl<'a> Cases<'a> {
                             return;
                         };
                         let _place = Place::take();
+                        let began = std::time::Instant::now();
                         let mut found = Vec::new();
                         let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             case(&mut found)
                         }));
+                        *took.lock().unwrap() += began.elapsed();
                         match ended {
                             Ok(Ok(())) => {}
                             Ok(Err(error)) => found.push(format!("{error:#}")),
@@ -428,6 +479,7 @@ impl<'a> Cases<'a> {
                 });
             }
         });
+        tell_part(count, all, took.into_inner().unwrap());
         let mut wrong = wrong.into_inner().unwrap();
         wrong.sort_by_key(|(at, _)| *at);
         let told = wrong.iter().map(|(at, text)| format!("case {at}: {text}"));
@@ -657,4 +709,23 @@ fn runs_alone_with(test: &str, environment: &[(&str, &str)]) -> bool {
     let said = String::from_utf8_lossy(&ran.stdout) + String::from_utf8_lossy(&ran.stderr);
     assert!(said.contains(" 1 passed;"), "{test} by itself: {said}");
     false
+}
+
+/// A session of the project at `root` with a place.
+pub(crate) fn bound_to(root: &Path) -> crate::automation::BoundContext {
+    crate::automation::BoundContext {
+        id: 1,
+        initialized: true,
+        project: root.display().to_string(),
+        root: root.display().to_string(),
+        experience: root.display().to_string(),
+        source: root.join("src").display().to_string(),
+        resource_lease: None,
+        place_id: Some(20),
+        game_id: Some(10),
+        selector: String::new(),
+        runtime_id: Some("staged-review".into()),
+        plugin_build: None,
+        fingerprint: String::new(),
+    }
 }

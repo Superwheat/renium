@@ -298,6 +298,14 @@ do
 	press(conflict)
 	press(ui.conflictOptionButtons.prompt)
 	assert(resolution == "prompt" and plugin.stored.Renium_conflictResolution == "prompt")
+	-- A section is as high as what it holds, and the page as long as all of them.
+	local clip, page = find(options, "ContentClip"), find(options, "Root", "Content")
+	find(clip, "Content").AbsoluteSize = Vector2.new(400, 333)
+	assert(clip.Size.Y.Offset == 333, `a section: {clip.Size.Y.Offset}`)
+	for _, child in page.children do
+		if child.class == "UIListLayout" then child.AbsoluteContentSize = Vector2.new(0, 900) end
+	end
+	assert(page.CanvasSize.Y.Offset == 932, `the page: {page.CanvasSize.Y.Offset}`)
 	assert(find(conflict, "Value").Text == "Ask me")
 	assert(Settings.loadConflictResolution(plugin, "Renium_", nil) == "prompt")
 
@@ -499,6 +507,10 @@ do
 	assert(lines()[1] ~= first, table.concat(lines(), ", "))
 	list.CanvasPosition, list.AbsoluteSize = Vector2.zero, Vector2.new(400, 400)
 	settle()
+
+	window.Enabled = false
+	press(find(plugin.widgets.ReniumStatus, "Action"))
+	assert(seen(window), "its notice opens the review")
 
 	local function decided() return ui.getEditorPushReviewDecision({ reviewId = asked.reviewId }) end
 	assert(decided().decided == false)

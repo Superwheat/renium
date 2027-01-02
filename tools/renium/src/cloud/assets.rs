@@ -29,34 +29,6 @@ const UNSENT: &str = "unsent";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct AssetSearch {
-    #[serde(default = "default_store_scope")]
-    scope: String,
-    #[serde(default)]
-    query: String,
-    asset_type: Option<String>,
-    filter: Option<String>,
-    user_id: Option<u64>,
-    max_results: Option<u32>,
-    cursor: Option<String>,
-    #[serde(default)]
-    facets: Vec<String>,
-    #[serde(default)]
-    tags: Vec<String>,
-    verified_creators_only: Option<bool>,
-    min_price_cents: Option<u64>,
-    max_price_cents: Option<u64>,
-    audio_min_duration: Option<u32>,
-    audio_max_duration: Option<u32>,
-    #[serde(default = "default_key_env")]
-    key_env: String,
-    oauth_env: Option<String>,
-    #[serde(default)]
-    options: Map<String, Value>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ImageUpload {
     #[serde(alias = "imagePaths")]
     images: Vec<String>,
@@ -72,10 +44,6 @@ struct ImageUpload {
     wait_seconds: f64,
     via: Option<String>,
     batch: Option<batch::Batch>,
-}
-
-fn default_store_scope() -> String {
-    "creator-store".to_string()
 }
 
 fn default_key_env() -> String {
@@ -134,71 +102,17 @@ fn checked_response(
     Ok(response.body)
 }
 
-fn append_query(url: &mut url::Url, name: &str, value: &Value) -> Result<(), Failure> {
-    let mut query = url.query_pairs_mut();
-    match value {
-        Value::Null => {}
-        Value::String(value) => {
-            query.append_pair(name, value);
-        }
-        Value::Number(value) => {
-            query.append_pair(name, &value.to_string());
-        }
-        Value::Bool(value) => {
-            query.append_pair(name, &value.to_string());
-        }
-        Value::Array(values) => {
-            for value in values {
-                let value = value.as_str().ok_or_else(|| {
-                    failure(
-                        "bad_req",
-                        format!("asset-search p.options.{name} arrays must contain strings"),
-                        false,
-                        "asset-search",
-                    )
-                })?;
-                query.append_pair(name, value);
-            }
-        }
-        _ => {
-            return Err(failure(
-                "bad_req",
-                format!("asset-search p.options.{name} must be scalar or a string array"),
-                false,
-                "asset-search",
-            ));
-        }
-    };
-    Ok(())
-}
-
-fn studio_user_id(
-    bridge: Option<&BridgeServer>,
-    runtime: Option<&str>,
-    next: &str,
-) -> Result<u64, Failure> {
+/// Who is signed in to the open Studio.
+fn studio_user_id(bridge: Option<&BridgeServer>) -> Result<u64, Failure> {
     let bridge = bridge.ok_or_else(|| {
-        let text = match next {
-            "image-upload" => {
-                "No Studio is open to say who is signed in; name the creator with --user ID or --group ID"
-            }
-            _ => "User inventory search needs a connected Studio or an explicit userId",
-        };
+        let text = "No Studio is open to say who is signed in; name the creator with --user ID or --group ID";
         failure("no_studio", text, false, "studios")
     })?;
-    let result = match runtime {
-        Some(runtime) => bridge.call_for_runtime_with_timeout(
-            "getCreatorContext",
-            json!({}),
-            BridgeTarget::Edit,
-            runtime,
-            None,
-        ),
-        None => bridge.call_for_target("getCreatorContext", json!({}), BridgeTarget::Edit),
-    }
-    .map_err(|error| failure("no_studio", format!("{error:#}"), false, "studios"))?;
+    let result = bridge
+        .call_for_target("getCreatorContext", json!({}), BridgeTarget::Edit)
+        .map_err(|error| failure("no_studio", format!("{error:#}"), false, "studios"))?;
     ensure_plugin_api_ok(&result)
-        .map_err(|error| failure("unsupported", format!("{error:#}"), false, next))?;
+        .map_err(|error| failure("unsupported", format!("{error:#}"), false, "image-upload"))?;
     result
         .get("userId")
         .and_then(Value::as_u64)
@@ -208,150 +122,27 @@ fn studio_user_id(
                 "unsupported",
                 "Studio did not provide the signed-in creator user ID",
                 false,
-                next,
+                "image-upload",
             )
         })
 }
 
-pub(crate) fn search(
-    parameters: &Value,
-    studio: Option<(&BridgeServer, &str)>,
+/// One page of the Creator Store.
+pub(crate) fn search<'a>(
+    query: impl Iterator<Item = (&'a str, &'a str)>,
 ) -> Result<Value, Failure> {
-    let request: AssetSearch = serde_json::from_value(parameters.clone()).map_err(|error| {
-        failure(
-            "bad_req",
-            format!("Invalid asset-search payload: {error}"),
-            false,
-            "asset-search",
-        )
-    })?;
-    let max_results = request.max_results.unwrap_or(25).clamp(1, 100);
-    match request.scope.trim().to_ascii_lowercase().as_str() {
-        "auto" | "creator-store" | "creator_store" | "store" => {
-            let mut url = url::Url::parse(&format!("{API_ROOT}/toolbox-service/v2/assets:search"))
-                .expect("static Creator Store URL is valid");
-            url.query_pairs_mut()
-                .append_pair(
-                    "searchCategoryType",
-                    request.asset_type.as_deref().unwrap_or("Model"),
-                )
-                .append_pair("query", &request.query)
-                .append_pair("maxPageSize", &max_results.to_string());
-            if let Some(cursor) = request.cursor.as_deref() {
-                url.query_pairs_mut().append_pair("pageToken", cursor);
-            }
-            for facet in &request.facets {
-                url.query_pairs_mut().append_pair("facets", facet);
-            }
-            for tag in &request.tags {
-                url.query_pairs_mut().append_pair("tags", tag);
-            }
-            for (name, value) in [
-                (
-                    "includeOnlyVerifiedCreators",
-                    request.verified_creators_only.map(Value::Bool),
-                ),
-                (
-                    "minPriceCents",
-                    request.min_price_cents.map(|value| json!(value)),
-                ),
-                (
-                    "maxPriceCents",
-                    request.max_price_cents.map(|value| json!(value)),
-                ),
-                (
-                    "audioMinDurationSeconds",
-                    request.audio_min_duration.map(|value| json!(value)),
-                ),
-                (
-                    "audioMaxDurationSeconds",
-                    request.audio_max_duration.map(|value| json!(value)),
-                ),
-            ] {
-                if let Some(value) = value {
-                    append_query(&mut url, name, &value)?;
-                }
-            }
-            for (name, value) in &request.options {
-                append_query(&mut url, name, value)?;
-            }
-            let body = checked_response(
-                agent().get(url.as_str()).call(),
-                &CloudAuth::Anonymous,
-                "asset-search",
-            )?;
-            Ok(json!({
-                "scope": "creator-store",
-                "results": body.get("creatorStoreAssets").cloned().unwrap_or_else(|| body.clone()),
-                "nextPageCursor": body.get("nextPageCursor").or_else(|| body.get("nextPageToken")).cloned(),
-            }))
-        }
-        "user" | "inventory" => {
-            let user_id = match request.user_id {
-                Some(id) if id > 0 => id,
-                _ => studio_user_id(
-                    studio.map(|(bridge, _)| bridge),
-                    studio.map(|(_, runtime)| runtime),
-                    "asset-search",
-                )?,
-            };
-            let auth = CloudAuth::from_env(
-                false,
-                &request.key_env,
-                request.oauth_env.as_deref(),
-                "asset-search",
-            )?;
-            let mut url = url::Url::parse(&format!(
-                "{API_ROOT}/cloud/v2/users/{user_id}/inventory-items"
-            ))
-            .expect("numeric user inventory URL is valid");
-            url.query_pairs_mut()
-                .append_pair("maxPageSize", &max_results.to_string());
-            if let Some(cursor) = request.cursor.as_deref() {
-                url.query_pairs_mut().append_pair("pageToken", cursor);
-            }
-            let filter = request.filter.or_else(|| {
-                request
-                    .asset_type
-                    .map(|kind| format!("inventoryItemAssetTypes={kind}"))
-            });
-            if let Some(filter) = filter {
-                url.query_pairs_mut().append_pair("filter", &filter);
-            }
-            let body = checked_response(
-                auth.request("GET", url.as_str()).call(),
-                &auth,
-                "asset-search",
-            )?;
-            let mut results = body
-                .get("inventoryItems")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            if !request.query.is_empty() {
-                let needle = request.query.to_ascii_lowercase();
-                results.retain(|item| item.to_string().to_ascii_lowercase().contains(&needle));
-            }
-            Ok(json!({
-                "scope": "user",
-                "userId": user_id,
-                "results": results,
-                "nextPageCursor": body.get("nextPageToken").cloned(),
-            }))
-        }
-        "group" | "universe" => Err(failure(
-            "unsupported",
-            "Roblox does not expose group or universe Creator Inventory through a plugin-accessible or public Open Cloud endpoint",
-            false,
-            "asset-search",
-        )),
-        scope => Err(failure(
-            "bad_req",
-            format!("Unknown asset-search scope {scope}"),
-            false,
-            "asset-search",
-        )),
-    }
+    let url = format!("{API_ROOT}/toolbox-service/v2/assets:search");
+    let url = url::Url::parse_with_params(&url, query).expect("static Creator Store URL is valid");
+    let body = checked_response(
+        agent().get(url.as_str()).call(),
+        &CloudAuth::Anonymous,
+        "asset-search",
+    )?;
+    Ok(json!({
+        "scope": "creator-store",
+        "results": body.get("creatorStoreAssets").cloned().unwrap_or_else(|| body.clone()),
+        "nextPageCursor": body.get("nextPageCursor").or_else(|| body.get("nextPageToken")).cloned(),
+    }))
 }
 
 fn resolve_image_path(root: &Path, path: &str) -> PathBuf {
@@ -760,7 +551,7 @@ pub(crate) fn upload(
         )
     })?;
     if let Some(batch) = &mut request.batch {
-        batch.name_creators(|| studio_user_id(bridge, None, "image-upload"))?;
+        batch.name_creators(|| studio_user_id(bridge))?;
     }
     if let Some(batch) = &request.batch {
         let route = UploadRoute::choose(&request, bridge)?;
@@ -801,7 +592,7 @@ pub(crate) fn upload(
     } else {
         let user_id = match request.user_id.filter(|id| *id > 0) {
             Some(id) => id,
-            None => studio_user_id(bridge, None, "image-upload")?,
+            None => studio_user_id(bridge)?,
         };
         (
             json!({ "userId": user_id.to_string() }),
@@ -945,70 +736,6 @@ pub(crate) fn studio_upload(parameters: &Value) -> bool {
         && images
             .iter()
             .all(|source| source.as_str().is_some_and(is_web))
-}
-
-#[cfg(test)]
-#[test]
-fn an_option_nobody_gave_is_not_asked_for() {
-    let mut url = url::Url::parse("https://roblox.com/search").unwrap();
-    for (name, value) in [
-        ("audioTypes", json!(null)),
-        ("userId", json!(7)),
-        ("tags", json!(["a", "b"])),
-    ] {
-        assert!(append_query(&mut url, name, &value).is_ok());
-    }
-    assert_eq!(url.query(), Some("userId=7&tags=a&tags=b"));
-}
-
-#[cfg(test)]
-#[test]
-fn every_limit_of_an_asset_search_reaches_roblox() {
-    use crate::tests::support::{KEY_ENV, runs_for_a_new_user};
-
-    if !runs_for_a_new_user("cloud::assets::every_limit_of_an_asset_search_reaches_roblox") {
-        return;
-    }
-    let web = crate::tests::web::Web::saying(|asked| {
-        let page = match asked.address.contains("/inventory-items") {
-            true => {
-                json!({ "inventoryItems": [{ "name": "Tree" }, { "name": "Car" }], "nextPageToken": "b" })
-            }
-            false => json!({ "creatorStoreAssets": [{ "id": 1 }], "nextPageCursor": "b" }),
-        };
-        Some(page.into())
-    });
-    let found = |request: Value| {
-        let found = search(&request, None).unwrap_or_else(|failure| panic!("{}", failure.0.m));
-        let [asked] = &web.asked()[..] else {
-            panic!("{request}")
-        };
-        let key = asked.header("x-api-key").map(str::to_string);
-        (asked.line(), key, found)
-    };
-    let (line, key, page) = found(json!({
-        "query": "tree", "assetType": "Audio", "maxResults": 500, "cursor": "a",
-        "facets": ["f1", "f2"], "tags": ["t1"], "verifiedCreatorsOnly": true,
-        "minPriceCents": 1, "maxPriceCents": 2, "audioMinDuration": 3, "audioMaxDuration": 4,
-    }));
-    assert_eq!(
-        line,
-        "GET apis.roblox.com/toolbox-service/v2/assets:search?searchCategoryType=Audio&query=tree&maxPageSize=100&pageToken=a&facets=f1&facets=f2&tags=t1&includeOnlyVerifiedCreators=true&minPriceCents=1&maxPriceCents=2&audioMinDurationSeconds=3&audioMaxDurationSeconds=4"
-    );
-    assert_eq!(key, None);
-    assert_eq!(page["results"], json!([{ "id": 1 }]));
-    assert_eq!(page["nextPageCursor"], "b");
-
-    let (line, key, page) = found(json!({
-        "scope": "inventory", "userId": 42, "query": "TREE", "assetType": "Model", "cursor": "a", "keyEnv": KEY_ENV,
-    }));
-    assert_eq!(
-        line,
-        "GET apis.roblox.com/cloud/v2/users/42/inventory-items?maxPageSize=25&pageToken=a&filter=inventoryItemAssetTypes%3DModel"
-    );
-    assert_eq!(key.as_deref(), Some("the-key"));
-    assert_eq!(page["results"], json!([{ "name": "Tree" }]));
-    assert_eq!(page["nextPageCursor"], "b");
 }
 
 #[test]

@@ -302,34 +302,6 @@ pub(crate) fn align_pulled_settings_documents_to_reference(
     })
 }
 
-/// Like `align_pulled_settings_documents_to_reference`, when the caller has
-/// already dropped the captured `ServiceState` and `observed` encodes to the
-/// exact bytes that `ServiceState` would produce.
-pub(crate) fn align_pulled_settings_documents_without_state(
-    reference: SettingsBytecode,
-    observed: SettingsBytecode,
-    started: std::time::Instant,
-    stored: &[u8],
-) -> Result<PulledAlignment> {
-    let stored_as_observed = AtomicBool::new(false);
-    let alignment = align_settings_documents(
-        reference,
-        observed,
-        AlignmentInput {
-            observed_bytes: ObservedBytes::EncodeDocument,
-            keep_viewport_camera: true,
-            cache_key: None,
-            started,
-            stored_as_observed: Some(&stored_as_observed),
-            previous: Some(stored),
-        },
-    )?;
-    Ok(PulledAlignment {
-        alignment,
-        stored_as_observed: stored_as_observed.into_inner(),
-    })
-}
-
 /// A pull's alignment, and whether the store it leaves on disk holds the
 /// observed document, with the viewport camera a pull keeps: exactly so where
 /// the store was left as it was, and as the encoder of documents writes that
@@ -3301,7 +3273,6 @@ pub(crate) fn instance_lacks_enum_types(instance: &SettingsBytecodeInstance) -> 
 enum ObservedBytes<'a> {
     Given(&'a [u8]),
     Encode(&'a dyn Fn() -> Result<Vec<u8>>),
-    EncodeDocument,
 }
 
 struct AlignmentInput<'a> {
@@ -3407,9 +3378,6 @@ fn align_settings_documents(
             match observed_bytes {
                 ObservedBytes::Given(bytes) => bytes.to_vec(),
                 ObservedBytes::Encode(encode) => encode()?,
-                ObservedBytes::EncodeDocument => {
-                    encode_settings_bytecode_over(&observed, false, previous)?
-                }
             }
         };
         phases.end("encode in place");

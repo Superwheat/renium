@@ -3012,6 +3012,7 @@ pub(crate) fn create_symlink(target: &Path, link: &Path, directory: bool) -> Res
 #[cfg(test)]
 mod heavy_delta_tests {
     use super::*;
+    use serde_json::json;
 
     fn document(rows: usize, class_name: &str) -> SettingsBytecode {
         let mut instances = vec![SettingsBytecodeInstance::new(
@@ -3032,6 +3033,78 @@ mod heavy_delta_tests {
             version: SETTINGS_BINARY_VERSION,
             instances,
         }
+    }
+
+    #[test]
+    fn namesakes_of_either_copy_and_all_below_them_are_read_too() {
+        let rows = |rows: &[(&str, Option<usize>)]| {
+            let row = |(name, parent): &(&str, _)| {
+                SettingsBytecodeInstance::new(
+                    String::new(),
+                    (*name).into(),
+                    "Folder".into(),
+                    *parent,
+                )
+            };
+            rows.iter().map(row).collect::<Vec<_>>()
+        };
+        let studio = rows(&[
+            ("root", None),
+            ("Twin", Some(0)),
+            ("Twin", Some(0)),
+            ("Below", Some(1)),
+            ("Alone", Some(0)),
+            ("New", Some(0)),
+        ]);
+        let files = rows(&[("root", None), ("Alone", Some(0)), ("Alone", Some(0))]);
+        let twins = twins_of_both((&studio, &files), |index| match index {
+            0 => Some(0),
+            4 => Some(1),
+            _ => None,
+        });
+        assert_eq!(twins, [false, true, true, true, true, false]);
+    }
+
+    #[test]
+    fn two_roots_of_one_name_with_a_package_are_not_imported() {
+        let mut held = document(3, "Model");
+        held.instances[2].name = "Item0".into();
+        let link = |parent| {
+            let class = "PackageLink".to_string();
+            SettingsBytecodeInstance::new("link".into(), class.clone(), class, Some(parent))
+        };
+        assert!(!same_named_roots_share_a_package(&held));
+        held.instances.push(link(3));
+        assert!(!same_named_roots_share_a_package(&held));
+        held.instances.push(link(2));
+        assert!(same_named_roots_share_a_package(&held));
+    }
+
+    #[test]
+    fn a_project_that_leaves_something_in_studio_is_not_imported() -> Result<()> {
+        let root = crate::tests::support::temp_dir("import-eligible");
+        let context = crate::tests::support::bound_to(&root);
+        assert!(native_replacement_eligible(&context)?);
+        for (project, allowed) in [
+            (json!({"schemaVersion": 1}), true),
+            (
+                json!({"schemaVersion": 1, "root": {"$ignoreUnknownInstances": true}}),
+                false,
+            ),
+            (
+                json!({"schemaVersion": 1, "filters": [
+                    {"action": "ignore", "direction": "files-to-studio", "glob": "Workspace/**"},
+                ]}),
+                false,
+            ),
+        ] {
+            fs::write(root.join("renium.project.jsonc"), project.to_string())?;
+            assert_eq!(native_replacement_eligible(&context)?, allowed, "{project}");
+        }
+        fs::write(root.join("renium.project.jsonc"), r#"{"schemaVersion": 1}"#)?;
+        fs::write(root.join("renium-link.json"), "{}")?;
+        assert!(!native_replacement_eligible(&context)?);
+        Ok(())
     }
 
     #[test]

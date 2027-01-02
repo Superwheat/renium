@@ -306,8 +306,8 @@ def variants_over_an_event(ctx: Context):
 
 
 def every_studio_unlocked(ctx: Context):
-    """MEAS-112: fps unlock --global reaches the Studio that is open and one that opens later, until default --global
-    takes it back; a number holds one window alone."""
+    """MEAS-112: fps unlock --global reaches the Studio that is open and one that opens later, also once the daemon
+    started anew, until default --global takes it back; a number holds one window alone."""
     ctx.open_studio()
     ctx.expect_in("holds one window", ctx.rbx("fps", "30", "--global", ok=False, timeout=60).error, "a number for every Studio")
     if HEADLESS:
@@ -326,8 +326,11 @@ def every_studio_unlocked(ctx: Context):
         ctx.expect(ctx.rbx("fps", timeout=60).get("unlocked") is True, "fps of this window alone")
         ctx.close_studio()
         ctx.reopen_studio()
-        later = _poll(ctx, lambda: (lambda one: one if one.get("unlocked") else None)(own()), 20, 1)
+        unlocked = lambda: _poll(ctx, lambda: (lambda one: one if one.get("unlocked") else None)(own()), 20, 1)
+        later = unlocked()
         ctx.expect(later and later["pid"] != first["pid"], f"the one that opened later: {later or own()}, before {first}")
+        ctx.rbx("dm", "stop", ok=None, timeout=60)
+        ctx.expect((unlocked() or {}).get("pid") == later["pid"], f"with a new daemon: {own()}")
         back = own("default")
         ctx.expect(not back.get("unlocked") and ctx.rbx("fps", timeout=60).get("mode") == "default", f"fps default --global: {back}")
     finally:

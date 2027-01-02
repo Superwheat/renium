@@ -2731,3 +2731,27 @@ fn store_conflict(
     }
     record
 }
+
+#[test]
+fn the_first_difference_of_a_merge_names_who_has_it() {
+    let store = |value: f64| {
+        let mut door = crate::tests::support::settings_instance("door", "Door", "Part", Some(0));
+        let transparency = serde_json::json!(value);
+        door.properties.insert("Transparency".into(), transparency);
+        crate::tests::support::settings_document(vec![
+            crate::tests::support::settings_instance("root", "Workspace", "Workspace", None),
+            door,
+        ])
+    };
+    let (last, other) = (store(0.5), store(0.75));
+    let told = first_three_way_property_difference(&last, &last, &other).unwrap();
+    assert!(told.starts_with("Door (door) Transparency: "), "{told}");
+    assert!(
+        told.ends_with("editor_changed=false studio_changed=true"),
+        "{told}"
+    );
+    assert_eq!(
+        first_three_way_property_difference(&last, &last, &last),
+        None
+    );
+}

@@ -774,6 +774,17 @@ fn signed_release(key: &ed25519_dalek::SigningKey, version: &str, components: &s
     format!(r#"{{"payload":{payload},"signature":"{signature}"}}"#)
 }
 
+/// The copy is made by a process of its own. While this one writes a program, a
+/// test beside it that starts something holds the file open too, and until that
+/// is over nobody can start the program.
+#[cfg(target_os = "linux")]
+fn copied_program(to: std::path::PathBuf) {
+    let copied = std::process::Command::new("cp")
+        .args([scratch::renium(), to])
+        .status();
+    assert!(copied.unwrap().success());
+}
+
 /// A whole update of an installed Renium, with releases that lie in a folder:
 /// the `curl` that fetches them takes them from there.
 #[cfg(target_os = "linux")]
@@ -814,7 +825,7 @@ fn an_update_replaces_the_installed_renium_or_leaves_it_as_it_was() {
     fs::create_dir_all(extensions.join("local.renium-0.0.1")).unwrap();
     let root = home.join(".local/share/renium");
     fs::create_dir_all(root.join("renium-guides")).unwrap();
-    fs::copy(scratch::renium(), root.join("renium")).unwrap();
+    copied_program(root.join("renium"));
     script(&root.join("rbx"), "# RENIUM_CLI of before\n");
     fs::write(root.join("renium-guides/gone.md"), "before").unwrap();
     fs::write(root.join("own.txt"), "mine").unwrap();
@@ -949,7 +960,7 @@ fn an_update_replaces_the_installed_renium_or_leaves_it_as_it_was() {
     let own = home.join("tools");
     script(&own.join("rbx"), "RENIUM_CLI=1 exec renium\n");
     script(&own.join("rbx.cmd"), "# of somebody else\n");
-    fs::copy(scratch::renium(), own.join("renium")).unwrap();
+    copied_program(own.join("renium"));
     fs::remove_file(home.join("asked")).unwrap();
     let extension = ["--component", "extension"];
     let (ok, said) = update_of(&own.join("renium"), "good.json", &extension);
@@ -976,7 +987,7 @@ fn an_update_replaces_the_installed_renium_or_leaves_it_as_it_was() {
     );
 
     // The one inside an extension leaves it to the one installed for the user.
-    fs::copy(scratch::renium(), installed.join("bin/renium")).unwrap();
+    copied_program(installed.join("bin/renium"));
     script(&root.join("renium"), "echo \"to the user's: $@\"\n");
     let (ok, said) = update_of(&installed.join("bin/renium"), "good.json", &["--force"]);
     let passed_on = "to the user's: update apply --manifest good.json --component cli --force --local-places ask";

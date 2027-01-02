@@ -325,6 +325,8 @@ fn a_value_given_or_taken_back_stands_against_the_default() -> Result<()> {
         for [had, lacked] in &[pair(["root", "held"])?, pair(["1", "2"])?] {
             let gone = of(&without, had, had)?;
             assert_eq!(gone, [default.clone(), None], "{name}");
+            let own = with_own_defaults(&without, had, had)?.map(|store| (store, Vec::new()));
+            assert_eq!(held(Some([own, None]))?, gone, "{name}");
             let came = of(&with, lacked, lacked)?;
             assert_eq!(came, [None, default.clone()], "{name}");
             if let Some([_, Some((store, given))]) = told([&with; 2], lacked, lacked)? {

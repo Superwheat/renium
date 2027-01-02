@@ -1,7 +1,6 @@
 use super::*;
 use crate::automation::reconcile::{SnapshotEntry, derived_project_path};
 use crate::cli::{LinkApplyArgs, ProjectSourceArgs};
-use crate::settings::bytecode::decode_settings_bytecode;
 use crate::system::files::sha256_hex;
 use crate::system::path_map::PathMap;
 
@@ -271,21 +270,12 @@ fn capture_outside_references(src_root: &Path, services: &[String]) -> Result<Ou
     let mut inputs = Vec::new();
     for path in collect_project_settings_files(src_root, std::iter::empty())? {
         let bytes = fs::read(&path)?;
-        let (service, file_ids) = if crate::settings::bytecode::blocks::reads_in_blocks(&bytes) {
-            let (service, refs) =
-                crate::settings::bytecode::blocks::external_reference_targets(&bytes, None)?;
-            let ids = refs.into_iter().flat_map(|item| item.ids).collect();
-            (service, ids)
-        } else {
-            let document = decode_settings_bytecode(&bytes)?;
-            let service = document.instances.first().map(|root| root.name.clone());
-            let ids = referenced_settings_ids(&document);
-            (service, ids)
-        };
+        let (service, refs) =
+            crate::settings::bytecode::blocks::external_reference_targets(&bytes, None)?;
         let above = crate::project::storage::names_above(&path);
         if (above.first().or(service.as_ref())).is_some_and(|name| !services.contains(name)) {
             inputs.push((path, Some(sha256_hex(&bytes))));
-            ids.extend(file_ids);
+            ids.extend(refs.into_iter().flat_map(|item| item.ids));
         }
     }
     Ok(OutsideReferences { ids, inputs })

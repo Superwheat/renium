@@ -1801,6 +1801,50 @@ mod tests {
         assert_eq!(changes.told(true)["added"], json!(["c/two 2.0.0"]));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_mapped_packages_folder_is_filled_once_for_what_wally_asks() {
+        use clap::Parser as _;
+        let root = temp_dir("wally-mapped");
+        let save = |name: &str, text: &str| fs::write(root.join(name), text).unwrap();
+        save(
+            "renium.project.jsonc",
+            r#"{"schemaVersion":1,"tree":{"ReplicatedStorage":{"Packages":{"$path":"Packages"}}}}"#,
+        );
+        save("wally.toml", "[package]\nname = \"a/b\"\n");
+        // `sh install` runs this in the place of `wally install`.
+        let install = |version: &str| {
+            let text = format!(
+                "echo x >> runs\nrm -rf Packages\nmkdir -p Packages/_Index/a_lib@{version}\n"
+            );
+            save("install", &text);
+        };
+        let sync = |more: &[&str]| {
+            let root = root.to_str().unwrap();
+            let typed = ["rbx", "wally", "--wally-path", "sh", "--project-root", root];
+            let crate::cli::Commands::SyncWallyPackages(args) =
+                crate::cli::Cli::try_parse_from([&typed, more].concat())
+                    .unwrap()
+                    .command
+            else {
+                panic!("that is not a wally command");
+            };
+            let told = sync_wally_packages_result(args).unwrap();
+            let runs = fs::read_to_string(Path::new(root).join("runs")).unwrap();
+            (told, runs.lines().count())
+        };
+        install("1.0.0");
+        let (told, runs) = sync(&[]);
+        assert_eq!((&told["added"], runs), (&json!("a/lib 1.0.0"), 1));
+        assert_eq!(sync(&[]).1, 1);
+        save("wally.toml", "[package]\nname = \"a/c\"\n");
+        install("1.1.0");
+        let (told, runs) = sync(&[]);
+        let updated = &told["updated"];
+        assert_eq!((updated, runs), (&json!("a/lib 1.0.0 -> 1.1.0"), 2));
+        assert_eq!(sync(&["--force"]).1, 3);
+    }
+
     /// Wally fails while another install holds the index all projects share.
     #[cfg(unix)]
     #[test]

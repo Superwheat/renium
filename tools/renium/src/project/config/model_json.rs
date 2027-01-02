@@ -15,6 +15,7 @@ use super::projection::{
     projection_settings_id, set_stage_properties, take_service_document,
 };
 use super::projection_references::given_again;
+use super::write_back::give_references;
 use super::{keep_stage_document, read_saved, take_record_properties};
 
 fn validate_model_json_hierarchy(instances: &[Value]) -> Result<Vec<String>> {
@@ -275,7 +276,7 @@ fn tell_apart_from(document: &SettingsBytecode, target: usize, instances: &mut [
     }
     let mut taken = others().map(str::to_string).collect::<HashSet<_>>();
     let mut renamed = HashMap::new();
-    for instance in instances {
+    for instance in &mut *instances {
         if let Some(parent) = instance["parentId"].as_str().and_then(|id| renamed.get(id)) {
             instance["parentId"] = json!(parent);
         }
@@ -288,6 +289,13 @@ fn tell_apart_from(document: &SettingsBytecode, target: usize, instances: &mut [
             taken.insert(own.clone());
             renamed.insert(id.to_string(), own.clone());
             instance["id"] = json!(own);
+        }
+    }
+    for instance in instances {
+        for record in ["properties", "attributes"] {
+            if let Some(record) = instance[record].as_object_mut() {
+                give_references(record, &renamed);
+            }
         }
     }
 }

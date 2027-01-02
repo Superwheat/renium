@@ -95,28 +95,6 @@ pub(crate) fn note_sync_completion(bridge: &BridgeServer) {
     });
 }
 
-pub(crate) fn is_transient_bridge_error(err: &anyhow::Error) -> bool {
-    let message = err
-        .chain()
-        .map(std::string::ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(": ");
-    [
-        crate::studio::bridge::BUSY,
-        crate::studio::bridge::NOT_YET,
-        "Bridge call failed",
-        "Bridge send failed",
-        "Bridge read failed",
-        "Bridge closed while waiting",
-        "closed before hello",
-        "failed waiting for hello",
-        "No plugin bridge channels connected",
-        "Only ",
-    ]
-    .iter()
-    .any(|needle| message.contains(needle))
-}
-
 pub(crate) fn validate_bridge_info(info: &BridgeInfoPayload) -> Result<()> {
     if info.protocol_version != BRIDGE_PROTOCOL_VERSION {
         bail!(
@@ -6783,6 +6761,26 @@ mod publication_tests {
         container: PathBuf,
         root: PathBuf,
         stage: Option<ExportProjectStage>,
+    }
+
+    /// The copy of a folder that a pull works in.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_copied_as_a_link() {
+        let root = crate::tests::support::temp_dir("copied-links");
+        fs::create_dir_all(root.join("from/in")).unwrap();
+        fs::write(root.join("from/in/A.luau"), "a").unwrap();
+        std::os::unix::fs::symlink("in/A.luau", root.join("from/B.luau")).unwrap();
+        std::os::unix::fs::symlink("gone", root.join("from/C")).unwrap();
+        for (from, to) in [("from", "to"), ("from/B.luau", "alone/B.luau")] {
+            copy_isolated_path(&root.join(from), &root.join(to)).unwrap();
+        }
+        let leads = |path: &str| fs::read_link(root.join(path)).unwrap();
+        for copy in ["to/B.luau", "alone/B.luau"] {
+            assert_eq!(leads(copy), Path::new("in/A.luau"));
+        }
+        assert_eq!(leads("to/C"), Path::new("gone"));
+        assert_eq!(fs::read_to_string(root.join("to/in/A.luau")).unwrap(), "a");
     }
 
     #[test]
