@@ -60,6 +60,7 @@
 - **A class that Roblox does not have:** `rbx ps` said "Native reader class is absent from reflection metadata". It now names the instance and its class, and the class too where Studio knows it but cannot make one.
 - **Folders twice after both sides moved them:** with Live Sync off, the files renamed a folder or put something into it while Studio moved that folder to another service. `rbx ps` and `rbx lon` asked about a removal that never was, and the files' answer left the folder at both places. Now both edits arrive without a question. Where both sides moved folders into each other, Renium asks which one goes back, together with what else is open.
 - **Windows installer without anybody to answer:** `install.ps1 -Interactive` ends with "Installation cancelled." once its input is over. It asked for the editor forever.
+- **Values Studio limits, under Live Sync:** Live Sync did not say that Studio took a smaller value than the files have, such as a `Sound.Volume` of 50, where it came with a new instance, and a later pull could put Studio's value into the files. After the files renamed an instance with such a value, the next `rbx ps` stopped with a conflict that nobody had caused. Live Sync now names the value with `rbx lst`, and it stays known when its instance is renamed or moved.
 
 ## 0.8.2 - 2027-01-01
 
