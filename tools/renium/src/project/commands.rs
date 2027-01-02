@@ -177,7 +177,7 @@ impl Staged {
         if read.as_ref().is_some_and(|(_, stored)| stored.is_none()) {
             // A script file that moved gets its instance back first, whose id
             // the edit then finds.
-            crate::automation::reconcile::locked_in_line(&store, || Ok(()))?;
+            crate::automation::reconcile::locked_in_line(&[&store], || Ok(()))?;
             list_again();
             read = Some(read_store_ahead(&store)?);
         }

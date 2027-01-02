@@ -855,11 +855,12 @@ impl BatchLocks {
             let held = HeldStores::lock(files.iter().map(PathBuf::as_path))?;
             anyhow::Ok((files, held))
         };
-        let (files, held) = match (script_files, files.first()) {
-            (ScriptFiles::TakenIn, Some(file)) => {
-                crate::automation::reconcile::locked_in_line(file, lock)?
+        let (files, held) = match script_files {
+            ScriptFiles::TakenIn => {
+                let files = files.iter().map(PathBuf::as_path).collect::<Vec<_>>();
+                crate::automation::reconcile::locked_in_line(&files, lock)?
             }
-            _ => lock()?,
+            ScriptFiles::Moved(..) => lock()?,
         };
         let mut keys = HashMap::new();
         let ordered = files.iter().map(|file| settings_lock_order_key(file));

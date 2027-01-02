@@ -1630,7 +1630,7 @@ pub(super) fn apply_project_links_inner(
         let mut stores =
             stores.filter_map(|target| target.storage.as_ref()?.settings_file.as_ref());
         if let Some(store) = stores.find(|store| store.is_file()) {
-            crate::automation::reconcile::locked_in_line(store, || Ok(()))?;
+            crate::automation::reconcile::locked_in_line(&[store], || Ok(()))?;
         }
     }
     let mut target_settings_files: Vec<PathBuf> = targets

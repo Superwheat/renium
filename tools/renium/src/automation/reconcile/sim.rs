@@ -23,6 +23,7 @@ mod syncs;
 
 const SERVICE: &str = "ReplicatedStorage";
 const ROOT: &str = "root";
+pub(super) const SERVICE_ID: &str = "1";
 const DEFAULT_SEEDS: u64 = 64;
 const ROUNDS: usize = 5;
 
@@ -238,8 +239,12 @@ impl Tree {
     }
 
     /// The id a store gives `id`: an instance two services hold goes by
-    /// `id~SERVICE` in the second, and by its own id in the store there.
+    /// `id~SERVICE` in the second, and by its own id in the store there. A
+    /// capture gives every service the same one.
     fn stored<'a>(&self, id: &'a str) -> &'a str {
+        if self.nodes.get(id).is_some_and(|node| node.parent.is_none()) {
+            return SERVICE_ID;
+        }
         let own = id.split('~').next().unwrap_or(id);
         let beside =
             |own| self.nodes.contains_key(own) && self.service_of(own) == self.service_of(id);
@@ -418,6 +423,13 @@ impl Tree {
             .map_err(|error| format!("the store does not decode: {error:#}"))?;
         let paths = source_paths_by_settings_index(&document, settings_path)
             .map_err(|error| format!("script paths: {error:#}"))?;
+        let service = (document.instances.first()).map_or("", |root| root.name.as_str());
+        let known = |id: &str| match (id, service) {
+            (SERVICE_ID, "ServerStorage") => "root2".to_string(),
+            (SERVICE_ID, "Workspace") => "root3".to_string(),
+            (SERVICE_ID, _) => ROOT.to_string(),
+            _ => id.to_string(),
+        };
         for (row, (instance, path)) in document.instances.iter().zip(paths).enumerate() {
             if instance.parent_index.is_some_and(|parent| parent >= row) {
                 return Err(format!("{} stands before its parent", instance.settings_id));
@@ -445,7 +457,7 @@ impl Tree {
                 class: instance.class_name.clone(),
                 parent: instance
                     .parent_index
-                    .map(|parent| document.instances[parent].settings_id.clone()),
+                    .map(|parent| known(&document.instances[parent].settings_id)),
                 value: value
                     .and_then(|value| {
                         (value.get("settingsId"))
@@ -453,7 +465,10 @@ impl Tree {
                             .or(Some(value))
                     })
                     .and_then(Value::as_str)
-                    .map(str::to_string),
+                    .map(|value| match instance.class_name.as_str() {
+                        "ObjectValue" => known(value),
+                        _ => value.to_string(),
+                    }),
                 attributes: instance
                     .attributes
                     .iter()
@@ -463,7 +478,7 @@ impl Tree {
             };
             if self
                 .nodes
-                .insert(instance.settings_id.clone(), node)
+                .insert(known(&instance.settings_id), node)
                 .is_some()
             {
                 return Err(format!("identity {} twice", instance.settings_id));

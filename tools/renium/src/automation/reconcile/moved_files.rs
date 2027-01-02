@@ -394,18 +394,24 @@ pub(crate) fn place_script_files(
     Ok(gone)
 }
 
-/// What `lock` takes for an edit of the store at `settings_file` or another
-/// of its project, after `follow_moved_files`: the edit would drop the
+/// What `lock` takes for an edit of the stores at `settings_files`, all of one
+/// project, after `follow_moved_files`: the edit would drop the
 /// instances whose files are gone. The files are looked at under the locks, so
 /// what was listed for that still stands for the edit. Where some may have
 /// moved the locks are given back first: what follows them takes its own.
-pub(crate) fn locked_in_line<T>(settings_file: &Path, lock: impl Fn() -> Result<T>) -> Result<T> {
+pub(crate) fn locked_in_line<T>(
+    settings_files: &[&Path],
+    lock: impl Fn() -> Result<T>,
+) -> Result<T> {
     let locked = lock()?;
+    let Some(settings_file) = settings_files.first() else {
+        return Ok(locked);
+    };
     let Some(files) = OutOfLine::of(settings_file)? else {
         return Ok(locked);
     };
     drop(locked);
-    files.follow()?;
+    files.follow(settings_files)?;
     lock()
 }
 
@@ -433,14 +439,28 @@ impl OutOfLine {
         Ok(latest_record(&root).map(|_| Self { root, source, now }))
     }
 
-    fn follow(self) -> Result<()> {
+    /// Refuses an edit that would drop the instance of a script which waits for
+    /// the store of the service it moved to.
+    fn follow(self, settings_files: &[&Path]) -> Result<()> {
         let Some(synced) = latest_sync(&self.root)? else {
             return Ok(());
         };
         IN_LINE.set(Some(self.now.clone()));
         // What the running command sends is all that its own entry holds.
         let _command = crate::app::context::run_as("mv");
-        follow_moves((&self.root, &self.source), &synced, None, Reach::Moves)?;
+        let folders = (&*self.root, &*self.source);
+        let followed = follow_moves(folders, &synced, None, Reach::Moves)?;
+        let key = |path: &Path| path_key(&absolutize_for_daemon(path));
+        let edited = settings_files.iter().map(|file| key(file));
+        let edited = edited.collect::<HashSet<_>>();
+        let lost = lost_since(&self.root, &synced).map(|store| key(&self.root.join(store)));
+        let lost = lost.collect::<HashSet<_>>();
+        let waits = |moved: &&Followed| {
+            edited.contains(&key(&moved.stores[0])) && lost.contains(&key(&moved.stores[1]))
+        };
+        if let Some(moved) = followed.iter().find(waits) {
+            return Err(moved.refused(&self.root));
+        }
         IN_LINE.take().unwrap_or(self.now).keep();
         Ok(())
     }

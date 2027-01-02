@@ -3534,7 +3534,7 @@ pub(super) fn with_what_may_have_moved(
         stands.extend(ids.map(|id| (id.clone(), path.clone())));
     }
     let mut all = BTreeMap::<_, AHashSet<_>>::new();
-    for (_, store) in was.iter().filter(|(path, _)| of(path)) {
+    for (own, store) in was.iter().filter(|(path, _)| of(path)) {
         let rows = store.rows()?;
         let gone = rows.at.keys().filter(|id| !stands.contains_key(*id));
         let gone = gone.cloned().collect::<AHashSet<_>>();
@@ -3543,7 +3543,11 @@ pub(super) fn with_what_may_have_moved(
             let above = |id: &&String| rows.parent(id);
             let mut above = std::iter::successors(rows.parent(&instance.settings_id), above);
             let depth = above.clone().count();
-            let place = above.find_map(|id| stands.get(id));
+            // All services can have the same id.
+            let place = above.find_map(|id| match rows.parent(id) {
+                Some(_) => stands.get(id),
+                None => now.get_key_value(own).map(|(path, _)| path),
+            });
             if let Some(path) = place {
                 let order = (depth, rows.at[&instance.settings_id]);
                 under

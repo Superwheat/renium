@@ -6580,7 +6580,7 @@ pub(super) fn lock_or_create_service_store(
     if is_service && !service.is_empty() && !settings_file.exists() {
         check_service(service)?;
     }
-    let held = locked_in_line(settings_file, || HeldStores::lock([settings_file]))?;
+    let held = locked_in_line(&[settings_file], || HeldStores::lock([settings_file]))?;
     if is_gone(settings_file) {
         make_store(settings_file, service)
             .with_context(|| format!("Failed to create {}", settings_file.display()))?;
@@ -6615,8 +6615,9 @@ pub(super) fn lock_existing_service_stores<'a>(
     for settings_file in &settings_files {
         find_service_store(settings_file)?;
     }
-    let lock = || HeldStores::lock(settings_files.iter().copied());
-    (settings_files.first()).map_or_else(lock, |file| locked_in_line(file, lock))
+    locked_in_line(&settings_files, || {
+        HeldStores::lock(settings_files.iter().copied())
+    })
 }
 
 /// Where a store's lock stands in the order every command takes store locks

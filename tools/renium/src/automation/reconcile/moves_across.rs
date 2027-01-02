@@ -694,12 +694,21 @@ fn circle_of(
         .only(other))
 }
 
+/// What the instance at `row` stands in: its id, or the name of a service, as
+/// all of these can have the same id.
+fn stands_in(store: &SettingsBytecode, row: usize) -> Option<&str> {
+    let above = &store.instances[store.instances[row].parent_index?];
+    Some(match above.parent_index {
+        Some(_) => &above.settings_id,
+        None => &above.name,
+    })
+}
+
 /// What each instance stood in at the last sync, by their ids.
 fn parents(last: &Documents) -> HashMap<&str, &str> {
     let stores = last.values().flat_map(|store| {
-        let id = |row: usize| store.instances[row].settings_id.as_str();
-        let rows = store.instances.iter().enumerate();
-        rows.filter_map(move |(row, instance)| Some((id(row), id(instance.parent_index?))))
+        let rows = ids(store).enumerate();
+        rows.filter_map(|(row, id)| Some((id, stands_in(store, row)?)))
     });
     stores.collect()
 }
@@ -720,8 +729,8 @@ impl<'a> Took<'a> {
     }
 
     fn is_moved(&self, row: usize) -> bool {
-        let id = |row: usize| self.store.instances[row].settings_id.as_str();
-        self.store.instances[row].parent_index.map(id) != self.was.get(id(row)).copied()
+        let id = self.store.instances[row].settings_id.as_str();
+        stands_in(self.store, row) != self.was.get(id).copied()
     }
 
     /// What this side moved itself to have `id` here: that or what holds it.
@@ -1765,5 +1774,54 @@ mod tests {
         };
         let parents = away.parents(&mut store, &ids);
         assert_eq!(parents, [("outer", "root"), ("inner", "outer")]);
+    }
+
+    /// A capture gives each service the same id, which does not hide that an
+    /// instance moved from one right into another.
+    #[test]
+    fn what_both_sides_moved_into_the_same_service_stands_there_and_asks_nothing() -> Result<()> {
+        let (shelf, tool) = (("shelf", "Folder", 0), ("tool", "Folder", 0));
+        let made = ("made", "Folder", 0);
+        for roots in [["a", "b"], ["1", "1"]] {
+            let project = |below: [&[(&str, &str, usize)]; 2]| {
+                side([(roots[0], below[0]), (roots[1], below[1])])
+            };
+            for (what, last, files, studio, stand) in [
+                (
+                    "right into it",
+                    project([&[KIT], &[]]),
+                    project([&[made], &[KIT]]),
+                    project([&[], &[KIT]]),
+                    &["kit"][..],
+                ),
+                (
+                    "along with another and right into it",
+                    project([&[KIT, shelf, ("tool", "Folder", 2)], &[]]),
+                    project([&[shelf], &[KIT, ("tool", "Folder", 1)]]),
+                    project([&[KIT, shelf], &[tool]]),
+                    &["kit", "tool"],
+                ),
+            ] {
+                let (merged, asked, _) = super::super::merge::merge_snapshots_with_changes(
+                    Some(&last),
+                    &files,
+                    &studio,
+                    ConflictPreference::None,
+                    None,
+                )?;
+                assert_eq!(asked.len(), 0, "{what} {roots:?}: {asked:?}");
+                let mut stands = Vec::new();
+                for (_, path) in store_paths(&merged) {
+                    let store = super::settings_document(merged.entries.get(path))?;
+                    stands.extend(below_root(&store).map(str::to_string));
+                }
+                for id in ["kit", "tool"] {
+                    let count = stands.iter().filter(|one| *one == id).count();
+                    let once = usize::from(stand.contains(&id));
+                    assert_eq!(count, once, "{what} {roots:?}: {stands:?}");
+                }
+            }
+        }
+        Ok(())
     }
 }

@@ -557,6 +557,11 @@ fn twin(id: &str, service: &str) -> String {
 
 /// The id the model gives the instance the files know as `id` in `service`.
 fn held_in(studio: &Tree, service: &str, id: &str) -> Option<String> {
+    if id == super::super::sim::SERVICE_ID {
+        let mut services = (studio.nodes.iter()).filter(|(_, node)| node.parent.is_none());
+        let found = services.find(|(_, node)| node.name == service);
+        return found.map(|(id, _)| id.clone());
+    }
     [id.to_string(), twin(id, service)]
         .into_iter()
         .find(|id| studio.nodes.contains_key(id) && studio.service_of(id) == Some(service))
@@ -1865,7 +1870,8 @@ impl<'a> Day<'a> {
                 own = SettingsBytecode::read_file(&store)?.instances;
             } else if store.is_file() {
                 let rows = SettingsBytecode::read_file(&store)?.instances;
-                others.extend(rows.into_iter().map(|row| row.settings_id));
+                let below = rows.into_iter().filter(|row| row.parent_index.is_some());
+                others.extend(below.map(|row| row.settings_id));
             }
         }
         let mut marks = Marks::new();
@@ -2657,7 +2663,12 @@ impl<'a> Day<'a> {
     fn edit_by_command(&mut self, service: &str, store: &Path, fresh: u64) -> Result<String> {
         let before = self.file_marks(None)?;
         let emptied = self.folders_emptied()?;
-        crate::automation::reconcile::locked_in_line(store, || Ok(()))?;
+        match crate::automation::reconcile::locked_in_line(&[store], || Ok(())) {
+            Err(error) if self.refuses_a_move(&error) => {
+                return Ok("files: a command waits for a store".into());
+            }
+            locked => locked?,
+        }
         self.moved.clear();
         self.deleted.clear();
         if !store.is_file() {
@@ -3947,7 +3958,15 @@ impl Day<'_> {
     }
 
     /// Edits the files as `rbx ba` does.
-    fn edit_row(&self, op: Value) -> Result<()> {
+    fn edit_row(&self, mut op: Value) -> Result<()> {
+        for name in ["path", "parent"] {
+            if op[name]
+                .as_str()
+                .is_some_and(|id| ["root", "root2"].contains(&id))
+            {
+                op[name] = json!(super::super::sim::SERVICE_ID);
+            }
+        }
         let resolve = |service: &str| -> Result<_> {
             let [store, _] = self.scopes.get(service).context("no such service")?;
             Ok((self.root.join(store), service.to_string()))
@@ -5067,6 +5086,68 @@ fn a_script_moved_before_its_namesake_leaves_that_its_text() -> Result<()> {
                 "{case}: {answer}"
             );
         }
+    }
+    Ok(())
+}
+
+/// The files moved scripts to a service whose store is away, and only the store
+/// they left still tells what they are.
+#[test]
+fn an_edit_waits_for_the_store_that_scripts_moved_to() -> Result<()> {
+    for command in ["ps", "lon"] {
+        let fixture = day_fixture()?;
+        let rows = [
+            ("box", "Box", "Folder", "root"),
+            ("tool", "Tool", "ModuleScript", "box"),
+            ("part", "Part", "ModuleScript", "tool"),
+            ("note", "Note", "StringValue", "root"),
+            ("sign", "Sign", "StringValue", "root2"),
+        ];
+        let mut day = day_of(&fixture, &rows)?;
+        let price = BTreeMap::from([("Price".to_string(), "5".to_string())]);
+        let give = |day: &Day<'_>| {
+            let mut studio = day.studio.borrow_mut();
+            let tool = studio.nodes.get_mut("tool").context("Studio has it")?;
+            tool.attributes.clone_from(&price);
+            anyhow::Ok(())
+        };
+        give(&day)?;
+        day.pull(&[])?;
+        let [left, store] = ["ReplicatedStorage", "ServerStorage"]
+            .map(|service| day.root.join(&day.scopes[service][0]));
+        fs::create_dir_all(day.root.join("src/ServerStorage"))?;
+        fs::rename(
+            day.root.join("src/ReplicatedStorage/Box"),
+            day.root.join("src/ServerStorage/Box"),
+        )?;
+        let away = fs::read(&store)?;
+        fs::remove_file(&store)?;
+        day.studio.borrow_mut().nodes.remove("part");
+
+        let rename = json!({
+            "op": "rename", "service": "ReplicatedStorage", "path": "note", "name": "Other",
+        });
+        let held = fs::read(&left)?;
+        let refused = day.edit_row(rename.clone()).unwrap_err();
+        let refused = format!("{refused:#}");
+        assert!(
+            refused.contains("moved into a service whose store is gone"),
+            "{refused}"
+        );
+        assert!(refused.contains("ServerStorage.renium"), "{refused}");
+        assert_eq!(fs::read(&left)?, held);
+        let other = left.with_file_name("Workspace.renium");
+        crate::automation::reconcile::locked_in_line(&[&other], || Ok(()))?;
+
+        fs::write(&store, away)?;
+        day.edit_row(rename)?;
+        let answer = day.run_next(command).context(command)?;
+        let studio = day.studio.borrow();
+        let named = |name: &str| studio.nodes.values().find(|node| node.name == name);
+        assert!(named("Part").is_none(), "{command}: {answer}");
+        assert!(named("Other").is_some(), "{command}: {answer}");
+        let tool = named("Tool").context("Studio keeps the script")?;
+        assert_eq!(tool.attributes, price, "{command}: {answer}");
     }
     Ok(())
 }
@@ -7282,7 +7363,7 @@ fn a_push_of_one_file_that_makes_something_anew_leaves_the_others_alone() -> Res
             ("tool", "Tool", "ModuleScript", "root2"),
         ];
         let mut day = day_of(&fixture, &nodes)?;
-        for (id, value) in [("lens", "flat"), ("far", "lens"), ("price", "1")] {
+        for (id, value) in [("lens", "flat"), ("far", "lens"), ("price", "one")] {
             let mut studio = day.studio.borrow_mut();
             studio.nodes.get_mut(id).unwrap().value = Some(value.into());
         }
@@ -7303,7 +7384,7 @@ fn a_push_of_one_file_that_makes_something_anew_leaves_the_others_alone() -> Res
             "edited" => {
                 let mut held = SettingsBytecode::read_file(&beside)?;
                 let price = held.instances.iter_mut().find(|row| row.name == "Price");
-                (price.unwrap().properties).insert("Value".into(), json!("2"));
+                (price.unwrap().properties).insert("Value".into(), json!("two"));
                 fs::write(&beside, encode_settings_bytecode(&held)?)?;
             }
             "gone" => fs::remove_file(&beside)?,
@@ -7318,7 +7399,7 @@ fn a_push_of_one_file_that_makes_something_anew_leaves_the_others_alone() -> Res
         let studio = day.studio.borrow().nodes.clone();
         let named = |name: &str| studio.values().find(|node| node.name == name).unwrap();
         assert_eq!(named("Lens").class, class, "{what}");
-        assert_eq!(named("Price").value.as_deref(), Some("1"), "{what}");
+        assert_eq!(named("Price").value.as_deref(), Some("one"), "{what}");
         let far = named("Far").value.as_ref().map(|id| day.names_of_node(id));
         assert_eq!(far.as_deref(), Some("ReplicatedStorage/Box/Lens"), "{what}");
         assert_eq!(
@@ -12310,8 +12391,8 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 49] = [
-        3400000428, 3100001318, 1800160134, 1800120159, 2600000757, 2600001010, 1910000050,
+    const FAILED: [u64; 50] = [
+        1137, 3400000428, 3100001318, 1800160134, 1800120159, 2600000757, 2600001010, 1910000050,
         1910000131, 1690000017, 1680000304, 1680000104, 1670000153, 1640000007, 1630000314,
         1610000621, 1610000213, 1542000210, 1570000274, 1580000279, 1610000307, 1610000338,
         1610000437, 1610000521, 8700000556, 8700001562, 8700002282, 8700003568, 8700003634,

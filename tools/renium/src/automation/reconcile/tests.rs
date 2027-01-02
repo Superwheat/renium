@@ -7966,12 +7966,8 @@ type Across<'a> = &'a [(&'a str, &'a str, &'a str, usize)];
 
 fn across_stores(stores: [(&str, Across<'_>); 3]) -> ProjectSnapshot {
     let entries = stores.map(|(service, rows)| {
-        let root = crate::tests::support::settings_instance(
-            format!("{service}-root"),
-            service,
-            service,
-            None,
-        );
+        // A capture gives every service this id.
+        let root = crate::tests::support::settings_instance("1", service, service, None);
         let rows = (rows.iter()).map(|(id, name, class, above)| {
             crate::tests::support::settings_instance(*id, *name, *class, Some(*above))
         });
@@ -8211,6 +8207,38 @@ fn what_another_store_took_leaves_a_lost_one_with_the_files_given_back() -> Resu
         let store = settings_document(files.entries.get(&lost[0])).unwrap();
         let ids = store.instances[1..].iter().map(|row| &*row.settings_id);
         assert_eq!(ids.collect::<Vec<_>>(), ["shelf"]);
+    }
+    Ok(())
+}
+
+/// What the files have no more while a store is lost comes back into the service
+/// it was in, and into no other.
+#[test]
+fn what_may_have_moved_into_a_lost_store_comes_back_where_it_was() -> Result<()> {
+    let none: Across<'_> = &[];
+    let inner = ("inner", "Inner", "Folder", 1);
+    let services = ["ReplicatedStorage", "ServerStorage", "Workspace"];
+    let path =
+        |service: &str| PathBuf::from(format!("src/{service}/__roblox_sync_settings.renium"));
+    for was_in in 0..2 {
+        let side = |rows| {
+            let mut stores = services.map(|service| (service, none));
+            stores[was_in].1 = rows;
+            across_stores(stores)
+        };
+        let stood = [BOX, inner];
+        let (last, mut files) = (side(&stood), side(none));
+        for lost in [1 - was_in, 2] {
+            let lost = [path(services[lost])];
+            common_state::with_what_may_have_moved(&mut files, [&last, &last], &lost, &|_| true)?;
+            for (at, service) in services.iter().enumerate() {
+                let store = settings_document(files.entries.get(path(service))).unwrap();
+                let ids = store.instances[1..].iter().map(|row| &*row.settings_id);
+                let stands: &[&str] = if at == was_in { &["box", "inner"] } else { &[] };
+                assert_eq!(ids.collect::<Vec<_>>(), stands, "{service} {lost:?}");
+            }
+            files = side(none);
+        }
     }
     Ok(())
 }
