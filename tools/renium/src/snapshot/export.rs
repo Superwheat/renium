@@ -5817,8 +5817,8 @@ fn export_snapshots_core(
 
     let total_run_ms = elapsed_ms(total_started);
     let handshake_ms = all_channels_connected_to_bridge_info_ms;
-    let core_export_ms = bridge_info_to_first_service_export_ms
-        + first_service_export_to_last_service_export_ms;
+    let core_export_ms =
+        bridge_info_to_first_service_export_ms + first_service_export_to_last_service_export_ms;
     let import_critical_tail_ms = last_service_export_to_dispatcher_drain_start_ms
         + dispatcher_drain_ms
         + sourcemap_finalize_ms

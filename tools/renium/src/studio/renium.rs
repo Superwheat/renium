@@ -220,22 +220,33 @@ fn opened_since(
     Ok(opened.and_then(|(window, _)| window.engine()))
 }
 
-/// Opens a place in a window that stays behind the others, and tells the pid
-/// of its engine.
-pub(crate) fn open(program: &Path, target: &StudioReopenTarget) -> Result<u32> {
-    let (key, place) = match (&target.file, target.game_id, target.place_id) {
+/// How its program is told of a place.
+fn named_to_it(target: &StudioReopenTarget) -> Result<(&'static str, String)> {
+    Ok(match (&target.file, target.game_id, target.place_id) {
         (Some(file), ..) => ("--place", headless::engine_path(&place_file_path(file))),
         (None, Some(universe), Some(place)) => ("--cloud", format!("{universe}:{place}")),
         _ => bail!("Renium Studio needs a place file, or the numbers of a published place"),
-    };
+    })
+}
+
+/// Opens a place in a window that stays behind the others, and tells the pid
+/// of its engine.
+pub(crate) fn open(program: &Path, target: &StudioReopenTarget) -> Result<u32> {
+    let (key, place) = named_to_it(target)?;
     // Studio loads no plugin that comes after it started.
     #[cfg(target_os = "linux")]
     {
         workflows::vinegar::prepare_renium_prefix()?;
         super::input::open_behind("renium-shell.exe")?;
     }
+    started(program, &["--background", key, &place], target)
+}
+
+/// Starts the program and waits until its window shows the place.
+fn started(program: &Path, arguments: &[&str], target: &StudioReopenTarget) -> Result<u32> {
     let before = dated_windows();
-    let mut ended = start(program, &["--background", key, &place].map(OsStr::new))?;
+    let arguments = arguments.iter().map(OsStr::new).collect::<Vec<_>>();
+    let mut ended = start(program, &arguments)?;
     let started = Instant::now();
     let mut note = WaitNote::new();
     loop {
@@ -340,14 +351,9 @@ fn a_place_opens_in_the_studio_the_user_chose() {
     assert_eq!(opener(Kind::Headless), engine);
 }
 
-#[test]
-fn only_a_window_that_came_since_counts_as_the_one_that_opened_the_place() {
-    use std::io::{BufRead as _, BufReader, Write as _};
-    const NAME: &str =
-        "studio::renium::only_a_window_that_came_since_counts_as_the_one_that_opened_the_place";
-    if !crate::tests::support::runs_for_a_new_user(NAME) {
-        return;
-    }
+/// Where a new user's windows of Renium Studio put their files.
+#[cfg(test)]
+fn windows_folder() -> PathBuf {
     let local = match cfg!(windows) {
         true => PathBuf::from(env::var_os("LOCALAPPDATA").unwrap()),
         false => {
@@ -357,22 +363,79 @@ fn only_a_window_that_came_since_counts_as_the_one_that_opened_the_place() {
     };
     let folder = local.join(WINDOWS);
     fs::create_dir_all(&folder).unwrap();
-    // A window that shows this place in this engine.
-    let shows = |place: u32, engine: u32| {
-        let window = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = window.local_addr().unwrap().port();
-        let edit = serde_json::json!({ "name": "edit", "pid": engine, "unix_pid": engine });
-        let place = serde_json::json!({ "placeId": place, "universeId": 10 });
-        let status = serde_json::json!({ "result": { "place": place, "processes": [edit] } });
-        thread::spawn(move || {
-            for mut asks in window.incoming().flatten() {
-                let asked = BufReader::new(&asks).lines().nth(1);
-                assert!(asked.unwrap().unwrap().contains("status"));
-                writeln!(asks, "{status}").unwrap();
-            }
-        });
-        serde_json::json!({ "port": port, "token": "secret", "pid": 1 })
+    folder
+}
+
+/// The file of a window that shows this place in this engine, and answers.
+#[cfg(test)]
+fn window_that_shows(place: u32, engine: u32) -> Value {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    let window = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = window.local_addr().unwrap().port();
+    let edit = serde_json::json!({ "name": "edit", "pid": engine, "unix_pid": engine });
+    let place = serde_json::json!({ "placeId": place, "universeId": 10 });
+    let status = serde_json::json!({ "result": { "place": place, "processes": [edit] } });
+    thread::spawn(move || {
+        for mut asks in window.incoming().flatten() {
+            let asked = BufReader::new(&asks).lines().nth(1);
+            assert!(asked.unwrap().unwrap().contains("status"));
+            writeln!(asks, "{status}").unwrap();
+        }
+    });
+    serde_json::json!({ "port": port, "token": "secret", "pid": 1 })
+}
+
+#[cfg(unix)]
+#[test]
+fn the_program_is_told_the_place_and_waited_for_until_its_window_shows_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+    const NAME: &str =
+        "studio::renium::the_program_is_told_the_place_and_waited_for_until_its_window_shows_it";
+    if !crate::tests::support::runs_for_a_new_user(NAME) {
+        return;
+    }
+    let target = |file: Option<&str>, place_id| StudioReopenTarget {
+        file: file.map(PathBuf::from),
+        game_id: Some(10),
+        place_id,
     };
+    let (key, file) = named_to_it(&target(Some("/places/Shop.rbxl"), None)).unwrap();
+    assert_eq!(key, "--place");
+    assert!(file.ends_with("Shop.rbxl"), "{file}");
+    let cloud = target(None, Some(5));
+    assert_eq!(named_to_it(&cloud).unwrap(), ("--cloud", "10:5".to_owned()));
+    assert!(named_to_it(&target(None, None)).is_err());
+
+    let (folder, bin) = (
+        windows_folder(),
+        crate::tests::support::program_dir("shell"),
+    );
+    let program = bin.join("renium-studio");
+    let does = |what: &str| {
+        fs::write(&program, format!("#!/bin/sh\n{what}\n")).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let opened = || started(&program, &["--cloud", "10:5"], &cloud);
+    does("exit 3");
+    let error = opened().unwrap_err().to_string();
+    assert!(error.contains("ended before the place was open"), "{error}");
+    let window = bin.join("window.json");
+    fs::write(&window, window_that_shows(5, 44).to_string()).unwrap();
+    let (window, folder) = (window.display(), folder.display());
+    does(&format!(
+        "[ \"$*\" = \"--cloud 10:5\" ] && mv '{window}' '{folder}/1.json' && exec sleep 2"
+    ));
+    assert_eq!(opened().unwrap(), 44);
+}
+
+#[test]
+fn only_a_window_that_came_since_counts_as_the_one_that_opened_the_place() {
+    const NAME: &str =
+        "studio::renium::only_a_window_that_came_since_counts_as_the_one_that_opened_the_place";
+    if !crate::tests::support::runs_for_a_new_user(NAME) {
+        return;
+    }
+    let (folder, shows) = (windows_folder(), window_that_shows);
     let write = |name: &str, said: Value| fs::write(folder.join(name), said.to_string()).unwrap();
     let target = StudioReopenTarget {
         file: None,

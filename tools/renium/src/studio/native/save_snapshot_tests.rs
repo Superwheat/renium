@@ -255,6 +255,94 @@ fn saved_snapshot_checks_contract_references_and_order() -> Result<()> {
 }
 
 #[test]
+fn a_place_studio_does_not_write_itself_is_saved_from_what_the_plugin_sends() -> Result<()> {
+    use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs};
+    use crate::studio::bridge::routing_tests::{connect, edit_info, fixture as bridge};
+    use tungstenite::{Message, WebSocket, protocol::Role};
+
+    let root = crate::tests::support::temp_dir("save-plugin");
+    let args = PushEditorChangesArgs::new(
+        ProjectSourceArgs {
+            project_root: root.clone(),
+            src_root: "src".into(),
+        },
+        BridgeConnectionArgs::local(0.1),
+    );
+    for named in [false, true] {
+        let (_, export) = fixture()?;
+        let bridge = bridge();
+        let stream = connect(&bridge, 0, edit_info("saved", 21));
+        let groups = (export.groups.iter())
+            .map(|group| {
+                json!({
+                    "service": group.service, "targetPath": group.target_path,
+                    "count": group.count, "instanceCount": group.instance_count,
+                    "classNames": [], "rootProperties": group.root_properties,
+                    "identityCarrierClass": group.identity_carrier_class,
+                    "identityCarrierPrefix": group.identity_carrier_prefix,
+                    "identityCarrierSlots": group.identity_carrier_slots,
+                    "identityCarrierCount": group.identity_carrier_count,
+                })
+            })
+            .collect::<Vec<_>>();
+        let studio = thread::spawn(move || {
+            let mut socket = WebSocket::from_raw_socket(stream, Role::Client, None);
+            let mut asked = Vec::new();
+            while let Ok(Message::Text(text)) = socket.read() {
+                let request: Value = serde_json::from_str(&text).unwrap();
+                let (method, params) = (&request["method"], &request["params"]);
+                asked.push(method.as_str().unwrap().to_string());
+                let length = export.bytes.len();
+                let result = match asked.last().unwrap().as_str() {
+                    "beginEditorBinaryExport" => {
+                        assert_eq!(params["serviceFilter"], Value::Null);
+                        json!({ "groups": groups, "propertySchemaByClass": {} })
+                    }
+                    "readEditorBinaryExport" => json!({
+                        "start": 1, "nextStart": length + 1, "total": length,
+                        "chunk": base64::encode(&export.bytes),
+                    }),
+                    "finishEditorBinaryExport" => {
+                        json!({ "found": params["exportId"].is_string() })
+                    }
+                    other => panic!("unexpected request {other}"),
+                };
+                let answer = json!({ "id": request["id"], "ok": true, "result": result });
+                let answer = Message::Text(answer.to_string().into());
+                socket.send(answer).unwrap();
+            }
+            asked
+        });
+        let file = root.join(format!("{named}.rbxl"));
+        // This process is no Studio, so none writes the place.
+        let count = match named {
+            true => write_edit_place_snapshot(&bridge, "saved", &file, None, None)?,
+            false => write_live_editor_place_snapshot(&bridge, &args, &file, None)?,
+        };
+        drop(bridge);
+        assert_eq!(
+            studio.join().unwrap(),
+            ["begin", "read", "finish"].map(|step| format!("{step}EditorBinaryExport"))
+        );
+        let saved = RbxPlaceFormat::Binary.read(&file)?;
+        assert_eq!(saved.descendants().count(), count);
+        let roots = saved.root().children().iter();
+        let roots = roots.map(|root| saved.get_by_ref(*root).unwrap());
+        let roots = roots.map(|root| (root.class.as_str(), root.children().len()));
+        assert_eq!(
+            roots.collect::<Vec<_>>(),
+            [("Workspace", 4), ("ReplicatedStorage", 2)]
+        );
+        let services = HashSet::from(["Workspace".to_string()]);
+        let database = rbx_reflection_database::get()?;
+        let own = read_place_service_root_property_values(&file, &services, database)?;
+        assert_eq!(own.keys().collect::<Vec<_>>(), ["Workspace"]);
+        assert_eq!(own["Workspace"]["Gravity"], 99.0);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_place_saved_without_the_native_part_keeps_its_unique_ids() -> Result<()> {
     let root = crate::tests::support::temp_dir("save-unique-ids");
     let _cleanup = OnDrop::new(|| {

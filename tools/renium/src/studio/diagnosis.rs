@@ -2251,6 +2251,50 @@ mod tests {
     }
 
     #[test]
+    fn a_studio_is_known_by_what_its_own_log_says() {
+        use std::io::Write as _;
+        const NAME: &str = "studio::diagnosis::tests::a_studio_is_known_by_what_its_own_log_says";
+        if !crate::tests::support::runs_for_a_new_user(NAME) {
+            return;
+        }
+        // On Linux a Studio's log is the one it has open, wherever that lies.
+        let folder = match super::studio_log_directory() {
+            Some(folder) if !cfg!(target_os = "linux") => folder,
+            _ => crate::tests::support::temp_dir("own-log"),
+        };
+        std::fs::create_dir_all(&folder).unwrap();
+        let other = folder.join("0.1_20261224T000100Z_Studio_2_last.log");
+        let opened = "t,3 [telemetryLog] State: OpenPlaceSuccess\n";
+        std::fs::write(other, format!("t,0 for process '1'\n{opened}")).unwrap();
+        let mine = folder.join("0.1_20261224T000100Z_Studio_1_last.log");
+        let mut log = std::fs::File::create(mine).unwrap();
+        let mut says = |text: &str| log.write_all(text.as_bytes()).unwrap();
+        let pid = std::process::id();
+        let started = super::studio_process_started_unix(pid);
+        says(&format!(
+            "t,0.1 Constructing UIThreadNotifier for process '{pid}'\n"
+        ));
+        says("t,2.1 [FLog::PlaceManager] Start to open place\n");
+        assert_eq!(super::studio_place_open_pending(pid, started), Some(2));
+        assert!(!super::has_opened_its_place(pid));
+        says(opened);
+        assert_eq!(super::studio_place_open_pending(pid, started), None);
+        assert!(super::has_opened_its_place(pid));
+
+        let main = "ServerScriptService.Main";
+        says(&line(
+            10,
+            "PlaySoloManager] initiatePlaySolo: StartingPlayTest",
+        ));
+        says(&error(11, main, "no Shop"));
+        says(&error(13, main, "heard"));
+        let until = super::UNIX_EPOCH + super::Duration::from_millis(1_798_070_472_900);
+        let errors = super::errors_before(pid, until);
+        let told = errors.iter().map(|error| error["message"].as_str());
+        assert_eq!(told.collect::<Vec<_>>(), [Some("no Shop")]);
+    }
+
+    #[test]
     fn a_slow_stop_names_what_it_waited_for() {
         let line = |second: u32, event: &str| {
             let clock = second + 100;

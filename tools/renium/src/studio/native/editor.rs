@@ -2426,6 +2426,113 @@ mod native_identity_tests {
     }
 
     #[test]
+    fn a_reference_that_studio_s_file_leaves_out_is_asked_for_and_reaches_its_instance() {
+        use crate::roblox::schema::{PropertySchemaEntry, PropertySchemaMap, TYPE_ID_REF};
+        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
+        use tungstenite::{Message, WebSocket, protocol::Role};
+
+        let value = |target| vec![("Value".into(), RbxVariant::Ref(target))];
+        let native = || NativeServiceDom {
+            instances: vec![
+                flat_instance(1, None, "Workspace", "Folder", Vec::new()),
+                flat_instance(2, Some(0), "Second", "ObjectValue", value(RbxRef::none())),
+                flat_instance(3, Some(0), "First", "ObjectValue", value(RbxRef::some(2))),
+            ],
+            new_index_by_dense_ref: Some(vec![0, 1, 2]),
+            native_index_by_overlay_index: vec![0, 2, 1],
+            captured_debug_ids: None,
+            captured_root_properties: Map::new(),
+            path_segments_by_ref: Arc::new(HashMap::new()),
+            path_ordinals_by_ref: Arc::new(HashMap::new()),
+        };
+        let schema = PropertySchemaMap::from([(
+            "ObjectValue".to_string(),
+            vec![PropertySchemaEntry {
+                name: "Value".into(),
+                type_id: TYPE_ID_REF,
+                enum_type: None,
+            }],
+        )]);
+        let mut group = plugin_place_group(2, 3, 0);
+        group.class_names = vec!["Folder".into(), "ObjectValue".into()];
+        let bridge = fixture();
+        let stream = connect(&bridge, 0, edit_info("references", 21));
+        let studio = thread::spawn(move || {
+            let mut socket = WebSocket::from_raw_socket(stream, Role::Client, None);
+            let mut asked = Vec::new();
+            while let Ok(Message::Text(text)) = socket.read() {
+                let request: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(request["method"], "getEditorBinaryOverlayChunk");
+                asked.push(request["params"].clone());
+                // The third that the plugin counts refers to its second.
+                let reference = json!([0, "first", "Workspace", "First"]);
+                let text = json!({
+                    "format": crate::rbx::decode::NATIVE_OVERLAY_PROTOCOL_VERSION,
+                    "codecVersion": "compact-v5-schema-9", "total": 3, "strings": [],
+                    "items": [[1, [[3, false, 1, [reference]]]]],
+                })
+                .to_string();
+                let result = json!({
+                    "start": 1, "nextStart": text.len() + 1, "total": text.len(), "chunk": text,
+                });
+                let answer = json!({ "id": request["id"], "ok": true, "result": result });
+                let answer = Message::Text(answer.to_string().into());
+                socket.send(answer).unwrap();
+            }
+            asked
+        });
+        let database = rbx_reflection_database::get().unwrap();
+        let filters = ["Folder", "ObjectValue"]
+            .map(|class| (class.to_string(), native_property_filter(database, class)));
+        let (enums, filters) = (EnumValueNameMap::new(), HashMap::from(filters));
+        let dependencies = NativeServiceFinishDependencies {
+            bridge: &bridge,
+            export_id: "export",
+            enum_value_names_by_type: &enums,
+            database,
+            native_filters: &filters,
+            run_started: Instant::now(),
+            whole: false,
+        };
+        let given = native();
+        let order = &given.native_index_by_overlay_index;
+        let request = conditional_ref_overlay_request(&given.instances, &schema, order);
+        let input = NativeServiceFinishInput {
+            native: given,
+            debug_ids: ["root", "first", "second"]
+                .map(|id| Some(id.into()))
+                .to_vec(),
+            settings_ids: Vec::new(),
+            overlay: NativeOverlayFetch {
+                metrics: ChunkFetchMetrics::default(),
+                compact_expand_ms: 0.0,
+                request_ms: 0.0,
+                debug_ids: Vec::new(),
+                settings_ids: Vec::new(),
+                items: Vec::new(),
+            },
+            reference_prefetch: None,
+            reference_request: Some(request),
+            export_started_ms: 0.0,
+        };
+        let exported = finish_native_service_export(&dependencies, &group, input).unwrap();
+        let held = exported.output.parts.instances.iter();
+        let held = held.map(|one| (one.name.as_str(), one.properties.get("Value").cloned()));
+        let first = json!({ "_type": "Ref", "instanceIndex": 3 });
+        assert!(held.collect::<Vec<_>>().contains(&("Second", Some(first))));
+        drop(bridge);
+        let [asked] = &studio.join().unwrap()[..] else {
+            panic!("one question for one service")
+        };
+        assert_eq!(asked["service"], "Workspace");
+        let packed = base64::encode([3, 0, 0]);
+        assert_eq!(
+            asked["overlayPropertiesByClass"],
+            json!({ "ObjectValue": [["Value", { "packed": packed, "count": 1 }]] })
+        );
+    }
+
+    #[test]
     fn root_camera_reference_uses_native_order_like_other_overlay_references() {
         let mut root = Map::from_iter([
             (
@@ -8283,6 +8390,26 @@ mod export_worker_tests {
         done_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("begin_capture_overlay_workers deadlocked on empty export or early exit");
+    }
+
+    #[test]
+    fn the_other_services_are_read_once_the_largest_one_is() {
+        let gate = std::sync::Arc::new(super::NativePriorityWorkerGate::new(false));
+        let (through, passed) = mpsc::channel();
+        for worker in 0..2 {
+            let (gate, through) = (gate.clone(), through.clone());
+            std::thread::spawn(move || {
+                gate.wait();
+                through.send(worker)
+            });
+        }
+        assert!(passed.recv_timeout(Duration::from_millis(100)).is_err());
+        gate.release();
+        for _ in 0..2 {
+            passed.recv_timeout(Duration::from_secs(20)).unwrap();
+        }
+        // Where every worker has a large service, none waits.
+        super::NativePriorityWorkerGate::new(true).wait();
     }
 
     #[test]
