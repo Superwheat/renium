@@ -2358,6 +2358,59 @@ mod tests {
     }
 
     #[test]
+    fn what_cannot_be_pressed_is_refused_before_anything_is() {
+        let told = |given: Value| {
+            let action = serde_json::from_value(given).unwrap();
+            core_gui_command(&action).map_err(|error| error.to_string())
+        };
+        let label = json!({"action": "press", "text": "Leave"});
+        assert_eq!(told(label), Ok(json!({"type": "press", "label": "Leave"})));
+        let point = json!({"action": "dismiss", "x": 4, "y": 5});
+        assert_eq!(told(point), Ok(json!({"type": "dismiss", "x": 4, "y": 5})));
+        let anywhere = json!({"action": "dismiss"});
+        assert_eq!(told(anywhere), Ok(json!({"type": "dismiss"})));
+        let why = "press needs a button label or x/y";
+        assert_eq!(told(json!({"action": "press"})), Err(why.into()));
+        let why = "x and y must be supplied together";
+        assert_eq!(told(json!({"action": "press", "x": 4})), Err(why.into()));
+
+        let panel = |given: &[Value]| panel_commands(given, || Ok(1000.0));
+        let click = json!({"action": "click", "x": 100, "y": 50, "ofWidth": 500});
+        let clicked = panel(&[click]).unwrap();
+        assert_eq!([&clicked[0]["x"], &clicked[0]["y"]], [200, 100]);
+        for given in [
+            json!({"action": "press", "text": "Leave"}),
+            json!({"action": "touch", "x": 4, "y": 5}),
+        ] {
+            let told = panel(&[json!({"action": "wait", "ms": 1}), given]).unwrap_err();
+            assert!(
+                (told.to_string()).starts_with("The panels of plugins take mouse and keyboard"),
+                "{told}"
+            );
+        }
+
+        let bridge = crate::studio::bridge::routing_tests::fixture();
+        let wait = json!({"action": "wait", "ms": 1});
+        for (given, why) in [
+            (
+                json!({"actions": []}),
+                "input requires 1 through 256 actions",
+            ),
+            (
+                json!({"actions": vec![wait.clone(); 257]}),
+                "input requires 1 through 256 actions",
+            ),
+            (
+                json!({"actions": [wait], "profileSeconds": 11}),
+                "with 0.25 through 10 seconds",
+            ),
+        ] {
+            let told = input_result(&given, &bridge, &|_| unreachable!()).unwrap_err();
+            assert!(told.to_string().ends_with(why), "{told}");
+        }
+    }
+
+    #[test]
     fn a_list_that_stops_tells_what_ran_and_what_did_not() {
         let actions: Vec<InputAction> = serde_json::from_value(json!([
             { "action": "click", "path": "Shop.Buy" },

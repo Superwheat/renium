@@ -11055,6 +11055,21 @@ mod play_state_tests {
     }
 
     #[test]
+    fn players_come_and_go_only_in_a_test_that_runs() {
+        let bridge = crate::studio::bridge::routing_tests::fixture();
+        let told = add_test_players_result(&bridge, 1, &|_| {}).unwrap_err();
+        assert!(
+            (told.to_string()).starts_with("No play test is running; start one"),
+            "{told}"
+        );
+        let told = leave_test_result(&bridge, 1, 0.0).unwrap_err();
+        assert!(
+            (told.to_string()).starts_with("No play server is connected; --leave"),
+            "{told}"
+        );
+    }
+
+    #[test]
     fn what_is_left_of_a_test_is_closed_for_its_place_only() {
         use crate::studio::bridge::routing_tests::{connect, connect_from, fixture};
         let bridge = fixture();

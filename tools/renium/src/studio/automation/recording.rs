@@ -1855,6 +1855,37 @@ fn a_recording_goes_into_an_mp4_only() {
     }
 }
 
+#[test]
+fn a_recording_that_cannot_be_is_refused_before_it_waits_for_anything() {
+    let bridge = crate::studio::bridge::routing_tests::fixture();
+    for (asked, why) in [
+        (
+            json!({"studio": true, "client": true}),
+            "studio cannot be combined with client or player",
+        ),
+        (
+            json!({"studio": true, "player": "1"}),
+            "studio cannot be combined with client or player",
+        ),
+        (json!({"fps": 61}), "a number from 1 through 60"),
+        (json!({"fps": 0}), "a number from 1 through 60"),
+        (
+            json!({"when": "true", "timeout": 241}),
+            "--timeout takes up to 240 seconds",
+        ),
+        (json!({"maxSeconds": 0.5}), "a number from 1 through 3600"),
+        (json!({"maxSeconds": 3601}), "a number from 1 through 3600"),
+        (json!({"quality": 101}), "a number from 0 through 100"),
+        (
+            json!({"size": "5000x1000"}),
+            "--size goes up to 4096 pixels",
+        ),
+    ] {
+        let told = start(&asked, &bridge, Path::new("."), 0.0).unwrap_err();
+        assert!(told.to_string().contains(why), "{asked}: {told:#}");
+    }
+}
+
 fn validate_recording_output_path(output: &Path) -> Result<()> {
     let ext = output.extension().and_then(|value| value.to_str());
     if ext.is_some_and(|value| value.eq_ignore_ascii_case("mp4")) {
