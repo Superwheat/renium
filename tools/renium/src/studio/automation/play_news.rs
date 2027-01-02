@@ -756,6 +756,23 @@ mod tests {
     }
 
     #[test]
+    fn the_errors_of_a_play_are_counted_and_the_most_frequent_named() {
+        let _turn = TURN.lock_recover();
+        let window = "news-most";
+        let of_a_chunk = "ServerScriptService.__ReniumServerRunner_7 cost.luau:85: broken";
+        let game = [(1, 2), (2, 9), (3, 1), (4, 5)];
+        let game = game.map(|(id, count)| error(id, &format!("Main:{id}: broken"), count));
+        server(
+            window,
+            json!([&game[..], &[error(5, of_a_chunk, 50)]].concat()),
+        );
+        let most = "4 different since this Play began: server: Main:2: broken (x9); server: Main:4: broken (x5); server: Main:1: broken (x2)";
+        assert_eq!(errors(window, |_| true).as_deref(), Some(most));
+        assert_eq!(errors(window, |_| false), None, "a runtime that ended");
+        assert_eq!(errors("news-none", |_| true), None);
+    }
+
+    #[test]
     fn an_answer_that_holds_the_error_is_enough() {
         let _turn = TURN.lock_recover();
         let window = "news-answer";
