@@ -387,7 +387,7 @@ WALK = (
 
 def animation_as_poses(ctx: Context):
     """LOOK-105: --play shows an animation that was never uploaded as poses of a plain R15 rig, tells its length
-    and says when its loop jumps, and nothing of the rig stays."""
+    and says when its loop jumps, and nothing of the rig stays; with --frames-ms it starts over at the first moment."""
     ctx.open_studio()
     count = "return #workspace:GetChildren()"
     for end, jumps in ((30, False), (-60, True)):
@@ -400,6 +400,33 @@ def animation_as_poses(ctx: Context):
         wrong = str(shown.get("looksWrong"))
         ctx.expect(("loop" in wrong) == jumps, f"a loop that ends at {end} degrees: {wrong}")
         ctx.expect(ctx.luau(count) == before, "nothing of it stays in Workspace")
+    # After a second the legs change sides and stay so: only an animation that starts with the first picture shows both.
+    snap = WALK.replace("'Walk'", "'Snap'").replace("q.Loop = true", "q.Loop = false").replace("key(0.5, -30) key(1, {end})", "key(1, 60) key(1.05, -60) key(4, -60)").replace("key(0, 30)", "key(0, 60)")
+    ctx.luau(snap)
+    sheet = ctx.root / "snap.png"
+    ctx.rbx("sc", "--look-at", "R15", "--play", "ServerStorage.Snap", "--frames-ms", "100,1800", "-o", str(sheet), timeout=180)
+    rows = _pixels(sheet)
+    half = len(rows[0]) // 2
+    other = sum(max(abs(a - b) for a, b in zip(row[x], row[x + half])) > 40 for row in rows for x in range(half)) / (half * len(rows))
+    ctx.expect(other > 0.01, f"share of the picture {_size(sheet)} that differs between its moments: {other:.4f}")
+
+
+def panel_of_a_plugin(ctx: Context):
+    """LOOK-601: sc --preview PluginGuiService.TITLE shows the panel of a plugin as it stands, and leaves it open and
+    nothing of its copy behind."""
+    ctx.open_studio()
+    ctx.luau("""local panel = plugin:CreateDockWidgetPluginGuiAsync("RowPanel", DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float, true, true, 300, 200, 200, 100))
+        panel.Name = "RowPanel" panel.Title = "Row" local full = Instance.new("Frame") full.Name = "Full" full.Size = UDim2.fromScale(1, 1) full.BorderSizePixel = 0 full.BackgroundColor3 = Color3.new(1, 0, 0) full.Parent = panel return true""")
+    try:
+        count = "return #game:GetService('CoreGui'):GetChildren()"
+        before, picture = ctx.luau(count), ctx.root / "panel.png"
+        ctx.rbx("sc", "--preview", "PluginGuiService.Row", "-o", str(picture), timeout=120)
+        rows = _pixels(picture)
+        red = sum(r > 200 and g < 60 and b < 60 for row in rows for r, g, b in row) / (len(rows) * len(rows[0]))
+        ctx.expect(red > 0.015, f"share of the picture {_size(picture)} that is the panel: {red:.3f}")
+        ctx.expect(ctx.luau(count) == before, "nothing of the copy stays")
+    finally:
+        ctx.luau("local panel = game:GetService('PluginGuiService'):FindFirstChild('RowPanel') if panel then panel:Destroy() end return true")
 
 
 SCREEN = (
@@ -594,6 +621,7 @@ SCENARIOS = [
     Scenario("LOOK-102", "how much a picture shows", "small", how_much_a_picture_shows),
     Scenario("LOOK-103", "dark places and a player's eyes", "small", dark_places_and_eyes),
     Scenario("LOOK-104", "map judged and set down", "small", map_judged_and_set_down),
+    Scenario("LOOK-601", "panel of a plugin", "small", panel_of_a_plugin),
     Scenario("LOOK-105", "animation as poses", "small", animation_as_poses),
     Scenario("LOOK-106", "screen of a player", "small", screen_of_a_player),
     Scenario("LOOK-107", "whole screen of a device", "small", whole_screen_of_a_device, exclusive=True),

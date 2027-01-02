@@ -464,5 +464,4 @@ fn the_history_of_the_sound_of_a_studio_stays_short() {
     record(&dir, "auto");
     assert_eq!(read("history.log").lines().count(), 1);
     assert!(read("history.1.log").starts_with("xx"));
-    fs::remove_dir_all(dir).unwrap();
 }

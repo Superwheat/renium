@@ -2132,7 +2132,7 @@ def scene_thing_by_thing(ctx: Context):
 
 def performance_profile(ctx: Context):
     """PLAY-124: pf ls lists tiers; pf use applies a profile to the Studio pid and again after a save and
-    reopen; pf off clears it."""
+    reopen, after pf cal measured the computer anew and after the daemon started anew; pf off clears it."""
     if os.name != "nt":
         refused = ctx.rbx("pf", "use", "low", ok=False, timeout=60)
         ctx.expect_in("on Windows only", refused.error, "pf elsewhere names what to use instead")
@@ -2154,6 +2154,12 @@ def performance_profile(ctx: Context):
         new_pid = ctx.rbx("cs", timeout=60).pointer("/clients/0/pid")
         again = _poll(ctx, lambda: (lambda r: r if str(new_pid) in json.dumps(r.json) else None)(ctx.rbx("pf", "show", timeout=60)), 20, 1)
         ctx.expect(again, f"pf show after reopen lacks pid {new_pid}")
+        limits = lambda told: [told.get("phase"), told.get("calibrated")] + [told.pointer(f"/studios/0/{name}") for name in ("pid", "cpuPercent", "cores", "priority")]
+        measured = _poll(ctx, lambda: steady(ctx.rbx("pf", "cal", ok=None, timeout=120)), 90, 3)
+        ctx.expect(measured and measured.ok and limits(measured) == limits(again), f"pf cal with a profile in use: {measured and (measured.error or measured.json)}, before {again.json}")
+        ctx.rbx("dm", "stop", ok=None, timeout=60)
+        kept = ctx.rbx("pf", "show", timeout=60)
+        ctx.expect(limits(kept) == limits(again), f"pf show of a new daemon: {kept.json}, before {again.json}")
     finally:
         off = ctx.rbx("pf", "off", ok=None, timeout=120)
     ctx.expect(off.get("phase") == "off" or ctx.rbx("pf", "status", ok=None, timeout=60).get("phase") == "off", f"pf off: {off.json}")

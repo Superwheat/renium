@@ -383,3 +383,82 @@ do
 	assert(next(hit.connected) == nil, "the marker is heard no longer")
 	assert(table.concat(facts.played, " | ") == "idle 0.02 to 0.17 s | mood 0.02 to 0.17 s", table.concat(facts.played, " | "))
 end
+
+-- What keeps a rig from moving as it should, of a rig made for it.
+do
+	local Thing = {}
+	Thing.__index = Thing
+	local function new(class, parent, more)
+		local one = setmetatable(more or {}, Thing)
+		one.ClassName, one.Name, one.Parent, one.children = class, one.Name or class, parent, {}
+		if parent then table.insert(parent.children, one) end
+		return one
+	end
+	function Thing:IsA(class)
+		return self.ClassName == class or self.ClassName == "Part" and class == "BasePart" or self.ClassName == "Motor6D" and class == "JointInstance"
+	end
+	function Thing:GetDescendants()
+		local found = {}
+		for _, child in self.children do
+			table.insert(found, child)
+			table.move(child:GetDescendants(), 1, 1e3, #found + 1, found)
+		end
+		return found
+	end
+	function Thing:IsDescendantOf(above) return table.find(above:GetDescendants(), self) ~= nil end
+	function Thing:QueryDescendants(class)
+		local found = {}
+		for _, one in self:GetDescendants() do
+			if one:IsA(class) then table.insert(found, one) end
+		end
+		return found
+	end
+	function Thing:FindFirstChild(name)
+		for _, one in self:GetDescendants() do
+			if one.Name == name then return one end
+		end
+		return nil
+	end
+	function Thing:FindFirstChildOfClass(class) return self:QueryDescendants(class)[1] end
+	Thing.FindFirstChildWhichIsA = Thing.FindFirstChildOfClass
+	local function part(name, parent, y)
+		return new("Part", parent, { Name = name, Size = Vector3.new(1, 1, 1), Anchored = false, CFrame = CFrame.new(0, y, 0), Position = Vector3.new(0, y, 0) })
+	end
+	local function rig(legs)
+		local model, parts = new("Model", nil, { Name = "Guard" }), {}
+		for index, name in { "HumanoidRootPart", "LeftUpperLeg", "LeftFoot", "RightFoot" } do
+			parts[name] = part(name, model, 10 - index)
+		end
+		for name, above in { LeftUpperLeg = "HumanoidRootPart", LeftFoot = "LeftUpperLeg", RightFoot = "LeftUpperLeg" } do
+			new("Motor6D", parts[name], { Name = name, Part0 = parts[above], Part1 = parts[name], C0 = CFrame.new(0, -1, 0), C1 = CFrame.new() })
+		end
+		new("Humanoid", model, { RigType = roblox.Enum.HumanoidRigType.R15, HipHeight = legs })
+		return model, parts
+	end
+	local motion = Motion.create({ pathOf = function(one) return one.Name end })
+	local function faults(model)
+		local lines = {}
+		for _, line in motion.rigFaults(model) do table.insert(lines, line.t) end
+		return table.concat(lines, " | ")
+	end
+	-- The root is 1 stud high, and its feet end 2 studs below it.
+	clean("a rig that is right", faults((rig(2))))
+	holds("a rig that hangs", faults((rig(3))), "Guard: its HipHeight is 3.00 but its feet are 2.00 below its root, so it floats; set HipHeight to 2.00")
+	holds("a rig that sinks", faults((rig(1))), "so it sinks into the ground; set HipHeight to 2.00")
+	local model, parts = rig(2)
+	parts.HumanoidRootPart.Anchored = true
+	clean("a root that is held", faults(model))
+	parts.LeftFoot.Anchored = true
+	assert(faults(model) == "Guard: LeftFoot is Anchored, so no animation moves it; only the root may be", faults(model))
+	for _, one in parts do one.Anchored = true end
+	holds("all of it held", faults(model), " are Anchored, so no animation moves them; only the root may be")
+	model, parts = rig(2)
+	part("Hat", model, 9)
+	holds("a part that nothing holds", faults(model), "Hat is joined to nothing and will fall off")
+	part("Bag", model, 9)
+	holds("two of them", faults(model), "Hat and 1 more parts are joined to nothing and will fall off")
+	local crate = new("Model", nil, { Name = "Crate" })
+	part("Side", crate, 1)
+	part("Lid", crate, 2)
+	clean("what is no rig", faults(crate))
+end
