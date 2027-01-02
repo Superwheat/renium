@@ -135,7 +135,7 @@ local harvest = box("TextButton", "Harvest", 0, "Harvest")
 local layer = make("ScreenGui", "FruitHud", { DisplayOrder = 3, AbsoluteSize = Vector2.new(800, 600) }, { harvest })
 local services = {
 	PluginGuiService = make("PluginGuiService", "PluginGuiService", nil, { panel }),
-	CoreGui = make("CoreGui", "CoreGui", nil, { make("ScreenGui", "RobloxGui", nil, { box("TextButton", "Own", 0, "Studio's own") }), layer }),
+	CoreGui = make("CoreGui", "CoreGui", nil, { make("ScreenGui", "RobloxGui", nil, { box("TextButton", "Own", 0, "Studio's own") }), make("ScreenGui", "PlayerList", nil, { box("TextLabel", "Player", 0, "Ann") }), layer }),
 	StarterGui = make("StarterGui", "StarterGui", { ProcessUserInput = false }),
 	Players = {},
 	RunService = {
@@ -352,6 +352,8 @@ assert(string.find(refused("Fruit Panel", { { type = "wait", ms = 1 }, { type = 
 local looked = act("view", { { type = "click", path = "Workspace.Door" }, { type = "click", x = 5, y = 6 } })
 same("what was hit", table.concat(looked.hits, ", "), "Workspace.Door, nothing")
 assert(string.find(refused("view", { { type = "click", path = "Workspace.Gone" } }), "Workspace.Gone is not there", 1, true))
+act("view", { { type = "click", path = "Workspace.Gone", optional = true }, { type = "wait-for", path = "Workspace.Door", ms = 1000 }, { type = "wait-for", path = "not Workspace.Gone", ms = 1000 } })
+same("a wait in the 3D view", refused("view", { { type = "wait-for", path = "Workspace.Gone", ms = 1000 } }), "Waited 1 s for Workspace.Gone")
 door.inView = false
 assert(string.find(refused("view", { { type = "click", path = "Workspace.Door" } }), "out of view: rbx l --edit", 1, true))
 

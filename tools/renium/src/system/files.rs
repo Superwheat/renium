@@ -53,6 +53,22 @@ fn still_there(program: PathBuf) -> PathBuf {
     }
 }
 
+/// Linux tells names in upper and lower case apart.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn a_file_is_known_by_its_name_on_disk_also_below_a_linked_folder() {
+    let root = crate::tests::support::temp_dir("spelled-otherwise");
+    let [packages, shared] = ["packages", "Shared"].map(|name| root.join(name));
+    fs::create_dir(&packages).unwrap();
+    fs::write(packages.join("Door.luau"), "").unwrap();
+    crate::automation::reconcile::create_symlink(&packages, &shared, true).unwrap();
+    for folder in ["packages", "Shared"] {
+        let told = ["Door.luau", "door.luau", "Gate.luau"]
+            .map(|name| is_spelled_otherwise(&root, &root.join(folder).join(name)));
+        assert_eq!(told, [false, true, false], "{folder}");
+    }
+}
+
 /// The end of an older update runs from a copy that is thrown away.
 #[test]
 fn what_an_update_starts_runs_from_the_installed_program() {
@@ -1838,6 +1854,21 @@ mod reach_tests {
         replace_file(&next, &file, false).unwrap();
         reader.join().unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "new");
+    }
+
+    #[test]
+    fn a_wait_for_deletions_ends_when_nothing_of_them_is_left() {
+        let folder = crate::tests::support::temp_dir("discards");
+        for wait in [wait_for_discards, wait_for_discards_in_projects] {
+            let staged = folder.join("staged");
+            fs::create_dir(&staged).unwrap();
+            for number in 0..2000 {
+                fs::write(staged.join(number.to_string()), "").unwrap();
+            }
+            discard_directory(&staged);
+            wait();
+            assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+        }
     }
 
     #[test]

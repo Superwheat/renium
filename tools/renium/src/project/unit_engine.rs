@@ -1,14 +1,16 @@
 //! How `rbx test --offline` runs Luau: which code becomes machine code, and
 //! what ends a run that takes too long.
 
+use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_int, c_uint, c_void};
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use mlua::chunk::Compiler;
 use mlua::ffi;
-use mlua::{Compiler, Function, Lua, Table};
+use mlua::{Function, Lua, Table};
 
 /// The globals whose members change while a script runs. All others are looked
 /// up once, when it is loaded.
@@ -96,6 +98,11 @@ const FIRST_LOOK: Duration = Duration::from_millis(8);
 /// How often one is taken after it.
 const LOOK: Duration = Duration::from_millis(1);
 
+/// What the names of Renium's own side of the tests begin with.
+pub(super) const OWN: &str = "rbx ";
+/// How many lines are told of where a run ended.
+const PLACES: usize = 4;
+
 type Interrupt = unsafe extern "C-unwind" fn(*mut ffi::lua_State, c_int);
 
 /// Where Luau asks at every loop and call whether somebody wants to interrupt
@@ -121,23 +128,109 @@ impl Bell {
     }
 }
 
+/// The run on this thread, which ends once the thread has worked until
+/// `until`: what other programs take of the computer does not count.
+struct Run {
+    longest: Duration,
+    until: Duration,
+    warms: bool,
+    ended: Option<String>,
+    /// Until then the memory is not looked at: what handles that it is full
+    /// has to come through.
+    spared: Duration,
+}
+
+thread_local! {
+    static RUN: RefCell<Option<Run>> = const { RefCell::new(None) };
+}
+
+/// Why and where the run on this thread ended, if it did before its time.
+pub(super) fn ended() -> Option<String> {
+    RUN.with_borrow_mut(|run| run.as_mut()?.ended.take())
+}
+
+/// How long the calling thread has worked.
+#[cfg(unix)]
+fn worked() -> Duration {
+    let mut time = unsafe { std::mem::zeroed::<libc::timespec>() };
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut time) };
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
+#[cfg(windows)]
+fn worked() -> Duration {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let [mut created, mut left, mut kernel, mut user] =
+        unsafe { std::mem::zeroed::<[FILETIME; 4]>() };
+    unsafe {
+        GetThreadTimes(
+            GetCurrentThread(),
+            &mut created,
+            &mut left,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    let ticks =
+        |time: FILETIME| u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
+    Duration::from_nanos((ticks(kernel) + ticks(user)) * 100)
+}
+
 /// How many functions of the stack are made machine code at a time.
 const DEEP: c_int = 6;
 /// In kilobytes: a fault that gathers without end stops here, not when the
 /// computer has nothing left.
 const MOST_MEMORY: c_int = 4 << 20;
 
-/// Makes machine code of the functions that run at this moment.
-unsafe extern "C-unwind" fn warm(state: *mut ffi::lua_State, gc: c_int) {
+/// What a test that handles the end for its memory may work meanwhile.
+const HANDLED: Duration = Duration::from_millis(100);
+
+/// Why what runs has to end now, if it has to.
+unsafe fn why_to_end(state: *mut ffi::lua_State, run: &mut Run) -> Option<String> {
+    let now = worked();
+    if run.ended.is_some() || now >= run.until {
+        // It rings on, so that no script gets past it with a pcall.
+        let why = format!("the tests ran for {} s", run.longest.as_secs());
+        run.ended.get_or_insert_with(|| {
+            let places = unsafe { places_of(state) }.join(", called from ");
+            let at = if places.is_empty() {
+                ""
+            } else {
+                " and were at "
+            };
+            format!("{why}{at}{places}")
+        });
+        return Some(why);
+    }
+    Bell::of(state).hush();
+    let is_full = || unsafe { ffi::lua_gc(state, ffi::LUA_GCCOUNT, 0) } >= MOST_MEMORY;
+    if now < run.spared || !is_full() {
+        return None;
+    }
+    unsafe { ffi::lua_gc(state, ffi::LUA_GCCOLLECT, 0) };
+    run.spared = worked() + HANDLED;
+    is_full().then(|| "the tests hold 4 GB of memory".into())
+}
+
+/// Ends a run that goes on for too long, and makes machine code of the
+/// functions that run at this moment.
+unsafe extern "C-unwind" fn look(state: *mut ffi::lua_State, gc: c_int) {
     if gc >= 0 {
         return;
     }
-    Bell::of(state).hush();
+    unsafe { ffi::lua_rawcheckstack(state, 3) };
+    let (why, warms) = RUN.with_borrow_mut(|run| {
+        let run = run.as_mut().expect("a run is watched");
+        (unsafe { why_to_end(state, run) }, run.warms)
+    });
+    if let Some(why) = why {
+        unsafe { end(state, why) };
+    }
+    if !warms {
+        return;
+    }
     unsafe {
-        ffi::lua_rawcheckstack(state, 3);
-        if ffi::lua_gc(state, ffi::LUA_GCCOUNT, 0) >= MOST_MEMORY {
-            end(state, c"the tests hold 4 GB of memory");
-        }
         let mut about = std::mem::zeroed::<ffi::lua_Debug>();
         for level in 0..DEEP {
             if ffi::lua_getinfo(state, level, c"fsa".as_ptr(), &mut about) == 0 {
@@ -184,6 +277,7 @@ struct Call {
     base: *mut c_void,
     function: *mut *const Closure,
     top: *mut c_void,
+    code: *const c_void,
     next: *const c_uint,
     results: c_int,
     flags: c_uint,
@@ -227,22 +321,31 @@ unsafe fn go_on_native(state: *mut ffi::lua_State, level: c_int) {
 }
 
 /// Ends what runs with an error that names its place.
-unsafe fn end(state: *mut ffi::lua_State, why: &CStr) -> ! {
+unsafe fn end(state: *mut ffi::lua_State, why: String) -> ! {
     unsafe {
         ffi::luaL_where(state, 0);
-        ffi::lua_pushstring(state, why.as_ptr());
+        ffi::lua_pushlstring(state, why.as_ptr().cast(), why.len());
+        drop(why);
         ffi::lua_concat(state, 2);
         ffi::lua_error(state)
     }
 }
 
-unsafe extern "C-unwind" fn stop(state: *mut ffi::lua_State, gc: c_int) {
-    if gc < 0 {
-        unsafe {
-            ffi::lua_rawcheckstack(state, 3);
-            end(state, c"the tests ran for 120 s");
+/// The lines of scripts that run at this moment, from the inner one out.
+unsafe fn places_of(state: *mut ffi::lua_State) -> Vec<String> {
+    let mut places = Vec::new();
+    let mut about = unsafe { std::mem::zeroed::<ffi::lua_Debug>() };
+    let mut level = 0;
+    while places.len() < PLACES
+        && unsafe { ffi::lua_getinfo(state, level, c"sl".as_ptr(), &mut about) } != 0
+    {
+        level += 1;
+        let source = unsafe { CStr::from_ptr(about.short_src) }.to_string_lossy();
+        if about.currentline > 0 && !source.starts_with(OWN) {
+            places.push(format!("{source}:{}", about.currentline));
         }
     }
+    places
 }
 
 /// Watches a run from a thread of its own, until it is dropped.
@@ -259,17 +362,20 @@ impl Watch {
         unsafe { lua.exec_raw::<()>((), |state| bell = Some(Bell::of(state)))? };
         let bell = bell.expect("the state was read");
         let (over, ended) = mpsc::channel();
-        let end = Instant::now() + longest;
+        RUN.set(Some(Run {
+            longest,
+            until: worked() + longest,
+            warms,
+            ended: None,
+            spared: Duration::ZERO,
+        }));
+        let first = if warms { FIRST_LOOK } else { longest };
         let thread = std::thread::spawn(move || {
             let bell = bell;
-            let mut wait = FIRST_LOOK;
+            let mut wait = first;
             while let Err(mpsc::RecvTimeoutError::Timeout) = ended.recv_timeout(wait) {
                 wait = LOOK;
-                if Instant::now() >= end {
-                    bell.ring(stop);
-                } else if warms {
-                    bell.ring(warm);
-                }
+                bell.ring(look);
             }
         });
         Ok(Self {
@@ -285,5 +391,88 @@ impl Drop for Watch {
         drop(self.over.take());
         let _ = self.thread.take().map(std::thread::JoinHandle::join);
         self.bell.hush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SUM: &[u8] = b"local function sum(seconds)
+    local clock, n, turns = os.clock, 0, 0
+    local over = clock() + seconds
+    repeat
+        for i = 1, 1000 do n = (n * 7 + i) % 1009 end
+        turns += 1
+    until clock() > over
+    return n, turns
+end
+return sum";
+
+    fn sum(lua: &Lua, is_hot: bool) -> Function {
+        let top = load(lua, "sum", SUM, &lua.globals(), is_hot).unwrap();
+        top.call(()).unwrap()
+    }
+
+    fn is_machine_code(lua: &Lua, function: &Function) -> bool {
+        let mut is_machine_code = false;
+        unsafe {
+            lua.exec_raw::<()>(function, |state| {
+                let closure = ffi::lua_topointer(state, -1).cast::<Closure>();
+                let code = &*(*closure).code;
+                is_machine_code = code.entry != code.first;
+                ffi::lua_settop(state, 0);
+            })
+        }
+        .unwrap();
+        is_machine_code
+    }
+
+    #[test]
+    fn what_runs_long_becomes_machine_code_while_it_runs() {
+        // Luau makes none on Windows for ARM.
+        let is_supported = unsafe { ffi::luau_codegen_supported() } == 1;
+        for (seconds, warms, is_hot, expected) in [
+            (0.1, true, false, true),
+            (0.0, true, false, false),
+            (0.1, false, false, false),
+            (0.0, false, true, true),
+        ] {
+            let lua = Lua::new();
+            lua.enable_jit(false);
+            let sum = sum(&lua, is_hot);
+            {
+                let _watch = Watch::over(&lua, Duration::from_secs(60), warms).unwrap();
+                let (n, turns) = sum.call::<(f64, u32)>(seconds).unwrap();
+                let expected = (0..turns)
+                    .flat_map(|_| 1..=1000)
+                    .fold(0, |n, i| (n * 7 + i) % 1009);
+                assert_eq!(n, f64::from(expected), "the same value after {turns} turns");
+            }
+            let found = is_machine_code(&lua, &sum);
+            let expected = expected && is_supported;
+            assert_eq!(found, expected, "{seconds} s, warms {warms}, hot {is_hot}");
+        }
+    }
+
+    #[test]
+    fn a_busy_computer_does_not_end_a_run() {
+        let lua = Lua::new();
+        let longest = Duration::from_millis(300);
+        let watch = Watch::over(&lua, longest, true).unwrap();
+        let others = lua.create_function(move |_, ()| {
+            std::thread::sleep(longest * 2);
+            Ok(())
+        });
+        let run = lua.load("(...)() local n = 0 for i = 1, 1e5 do n += i end return n");
+        assert!(run.call::<f64>(others.unwrap()).is_ok());
+        let endless = lua.load("while true do pcall(function() while true do end end) end");
+        assert!(endless.set_name("=try.luau").exec().is_err());
+        drop(watch);
+        let told = ended().unwrap();
+        assert!(
+            told.starts_with("the tests ran for 0 s and were at try.luau:1"),
+            "{told}"
+        );
     }
 }

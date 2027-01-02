@@ -1741,8 +1741,8 @@ do
 	reset()
 	local levels = { { Value = 0 }, { Value = 1 }, { Value = 2 } }
 	local rendering = { EditQualityLevel = levels[1], QualityLevel = levels[2] }
-	local RenderQuality = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRenderQuality.module.luau"))()
-	local graphics = RenderQuality.create(function() return rendering end, function() return { SavedQualityLevel = levels[1] } end, levels, nil, { read = function() return nil end })
+	local RenderQuality = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRenderQuality.module.luau"), { environment = { task = { spawn = function(run) coroutine.wrap(run)() end, wait = coroutine.yield } } })()
+	local graphics = RenderQuality.create(function() return rendering end, function() return { SavedQualityLevel = levels[1] } end, levels, nil, { read = function() return nil end, write = function() end, inTest = function() return false end })
 	local change = graphics.handle({ action = "set", values = { edit = 2, play = 2 } })
 	rendering.QualityLevel = levels[1]
 	local restored = graphics.handle({ action = "restore", guard = change })
@@ -2763,6 +2763,24 @@ services.RunService.RenderStepped = { Wait = function()
 end }
 result = send({ clickPath("Workspace.Behind") })
 assert(result.ok and result.hits[1].path == "Workspace.Behind", result.error or `the camera turns to what is clicked behind it: {result.hits[1].path}`)
+do
+	local runs, bound, frames = services.RunService, {}, 0
+	local binds, unbinds, heartbeat = runs.BindToRenderStep, runs.UnbindFromRenderStep, runs.Heartbeat
+	runs.BindToRenderStep = function(_, name) bound[name] = true end
+	runs.UnbindFromRenderStep = function(_, name) bound[name] = nil end
+	runs.PreSimulation = newSignal()
+	runs.Heartbeat = { Connect = runs.PreSimulation.Connect, Wait = function()
+		frames += 1
+		if frames == 2 then
+			assert(next(bound), "a look turns the view frame by frame")
+			api.requestCancellation()
+		end
+		heartbeat.Wait()
+	end }
+	local message = failure({ onPath("look", "Workspace.Aside") })
+	assert(string.find(message, "cancelled", 1, true) and next(bound) == nil, `a cancelled look turns the view no further: {message}, {next(bound)}`)
+	runs.BindToRenderStep, runs.UnbindFromRenderStep, runs.Heartbeat, runs.PreSimulation = binds, unbinds, heartbeat, nil
+end
 userInput.MouseBehavior = Enum.MouseBehavior.LockCenter
 services.RunService.RenderStepped = { Wait = function()
 	if camera.CFrame ~= facing then

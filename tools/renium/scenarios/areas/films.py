@@ -399,6 +399,7 @@ def motion_that_jerks(ctx: Context) -> None:
     things while they go on."""
     _played(ctx)
     try:
+        # Every 51st frame, so that a film of every second one has some of the jerks wherever it begins.
         things = (
             "local g = Instance.new('ScreenGui') g.IgnoreGuiInset = true g.DisplayOrder = 1000 g.Parent = game.Players.LocalPlayer.PlayerGui "
             "local back = Instance.new('Frame') back.Size = UDim2.fromScale(1, 1) back.BackgroundColor3 = Color3.fromRGB(30, 30, 40) back.BorderSizePixel = 0 back.Parent = g "
@@ -407,7 +408,7 @@ def motion_that_jerks(ctx: Context) -> None:
             "for i = 0, 119 do thing(0.03 + i % 15 * 0.065 + i // 15 % 2 * 0.02, 0.05 + i // 15 * 0.12, 130) end "
             "local go = {} for i = 0, 27 do go[i] = thing(0, 0.11 + i % 7 * 0.12, 250) end "
             "local n, late = 0, { [25] = 2, [26] = 4, [27] = 3 } "
-            "game:GetService('RunService').PreRender:Connect(function() n += 1 local at = n - (_G.jerks and late[n % 50] or 0) "
+            "game:GetService('RunService').PreRender:Connect(function() n += 1 local at = n - (_G.jerks and late[n % 51] or 0) "
             "for i, f in go do f.Position = UDim2.fromScale((i // 7 * 0.25 + i % 7 * 0.03 + at * 0.0025) % 1, f.Position.Y.Scale) end end) return true"
         )
         _client(ctx, things)

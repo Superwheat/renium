@@ -59,6 +59,9 @@ fn studio_that_sends(operation: u16, parameters: &Value) -> Value {
         parameters["tool"].as_str(),
         endpoint.map(|path| path.trim_end_matches('?')),
     ) {
+        (Some("get_permissions"), _) if arguments["experience_id"] != 10 => json!({
+            "daemonRefuses": "The open place isn't published. Publish it first, or pass the experience_id of another experience",
+        }),
         (Some("get_permissions"), _) => json!({ "result": { "experience": {
             "preset": "Custom",
             "permissions": [
@@ -97,6 +100,11 @@ fn without_a_key_the_open_studio_sends_what_its_user_allows() {
     let may = without(&["key"]).unwrap();
     assert_eq!(may["allowed"], 1);
     assert_eq!(may["notAllowed"], json!(["universe.place:write"]));
+    let of_no_game = refused(keyless(&["key"]));
+    assert!(
+        of_no_game.ends_with("or name another game with `--universe ID`"),
+        "{of_no_game}"
+    );
     let games = without(&["games"]).unwrap();
     assert_eq!(games["count"], 2, "{games}");
     let found = without(&["games", "anns obby"]).unwrap();
@@ -298,7 +306,8 @@ fn studio_of_ann(asked: &Asked) -> Option<Answer> {
             ],
         }),
         "apis.roblox.com/asset-delivery-api/v1/assetId/120/version/8"
-        | "apis.roblox.com/asset-delivery-api/v1/assetId/120/version/3" => {
+        | "apis.roblox.com/asset-delivery-api/v1/assetId/120/version/3"
+        | "apis.roblox.com/asset-delivery-api/v1/assetId/110/version/3" => {
             json!({ "location": "https://files.rbxcdn.com/place?token=SECRET" })
         }
         "apis.roblox.com/asset-delivery-api/v1/assetId/99" => json!({
@@ -373,6 +382,10 @@ fn fetch_downloads_the_published_version_of_a_game_by_its_name() {
     let older = named(&["--place-id", "120", "--version", "3", "-o", path]).unwrap();
     assert_eq!(older["version"], 3);
     assert!(!web.lines().iter().any(|line| line.contains("/history")));
+    for experience in [&["--universe", "11"][..], &["11"]] {
+        let fetched = named(&[experience, &["--version", "3", "-o", path]].concat()).unwrap();
+        assert_eq!(fetched["placeId"], 110, "{experience:?}");
+    }
 
     let project = root.join("race");
     let _root = crate::app::context::name_root_for_thread(project.clone());
@@ -589,9 +602,9 @@ fn forms_files_and_raw_bodies_arrive_as_they_were_given() {
         web.asked().remove(0)
     };
     let asked = sent(&[
-        "post", "/v1/a", "--json", &object, "-q", "x=a b", "--header", "X-Mine=1",
+        "post", "/v1/a", "--json", &object, "-q", "x=a b", "-q", "x=c", "--header", "X-Mine=1",
     ]);
-    assert_eq!(asked.line(), "POST apis.roblox.com/v1/a?x=a+b");
+    assert_eq!(asked.line(), "POST apis.roblox.com/v1/a?x=a+b&x=c");
     assert_eq!(asked.json(), json!({ "n": 1 }));
     assert_eq!(asked.header("x-mine"), Some("1"));
     let asked = sent(&["patch", "/v1/a", "--field", "a=1", "--field", "b=two"]);
@@ -691,6 +704,221 @@ fn every_picture_of_an_upload_is_tried_and_told() {
     );
     let one = oc(&["image-upload", "--user", "7", &good]).unwrap();
     assert_eq!(one["images"][0]["uri"], "rbxassetid://77");
+}
+
+#[test]
+fn an_upload_roblox_still_works_on_is_followed_to_its_end() {
+    if !alone("an_upload_roblox_still_works_on_is_followed_to_its_end") {
+        return;
+    }
+    let file = written("slow.png", PNG);
+    let working = || json!({ "path": "operations/op", "done": false }).into();
+    let web = in_turn([
+        working(),
+        working(),
+        json!({ "done": true, "response": { "assetId": "88" } }).into(),
+        working(),
+        json!({ "done": true, "error": { "message": "too rude" } }).into(),
+        working(),
+        working(),
+    ]);
+    let upload = |seconds: &str| {
+        let words = ["image-upload", "--user", "7", "--wait-seconds", seconds];
+        oc(&[&words[..], &[&file]].concat())
+    };
+    let made = upload("30").unwrap();
+    assert_eq!(made["images"][0]["uri"], "rbxassetid://88");
+    let asked = web.lines();
+    assert_eq!(
+        asked[1..],
+        ["GET apis.roblox.com/assets/v1/operations/op"; 2]
+    );
+    let told = refused(upload("30"));
+    assert!(
+        told.contains("rejected the image") && told.contains("too rude"),
+        "{told}"
+    );
+    let left = upload("0").unwrap();
+    assert_eq!(
+        left["images"][0]["next"],
+        "rbx oc asset operation op --wait"
+    );
+}
+
+/// What `rbx` with these words prints in the project `root`.
+fn rbx(root: &std::path::Path, words: &[&str]) -> Value {
+    use crate::app::output::{CaptureMode, capture_output};
+    use crate::cli::Commands;
+    let typed = crate::cli::Cli::try_parse_from([&["rbx"][..], words].concat()).unwrap();
+    let run = || match typed.command {
+        Commands::ImageUpload(args) => crate::automation::commands::image_upload(args, Some(root)),
+        Commands::AssetSearch(args) => crate::automation::tools::asset_search_command(args),
+        Commands::Docs(args) => crate::project::workflows::run_docs(args),
+        Commands::RojoUpload(args) => crate::cli::rojo::upload(args, Some(root)),
+        _ => unreachable!(),
+    };
+    let (ended, printed, _) = capture_output(CaptureMode::Structured, run);
+    ended.unwrap_or_else(|error| panic!("{words:?}: {error:#}"));
+    printed.unwrap()
+}
+
+#[test]
+fn files_of_a_manifest_go_up_once_and_are_compared_with_what_roblox_has() {
+    if !alone("files_of_a_manifest_go_up_once_and_are_compared_with_what_roblox_has") {
+        return;
+    }
+    let root = crate::tests::support::project_dir("manifest");
+    for name in ["coin.png", "gem.png"] {
+        std::fs::write(root.join(name), PNG).unwrap();
+    }
+    let files =
+        json!([{ "source": "coin.png", "userId": 7 }, { "source": "gem.png", "userId": 7 }]);
+    std::fs::write(root.join("art.json"), files.to_string()).unwrap();
+    let web = Web::saying(|asked| {
+        let about = |name: &str| {
+            json!({
+                "assetId": "1", "assetType": "Image", "displayName": name,
+                "creationContext": { "creator": { "userId": "7" } },
+                "moderationResult": { "moderationState": "Approved" },
+            })
+        };
+        let said = match asked.address.strip_prefix("apis.roblox.com/assets/v1/")? {
+            "assets" if asked.text().contains(r#""displayName":"coin""#) => {
+                json!({ "path": "operations/op" })
+            }
+            "assets" => json!({ "assetId": 99 }),
+            "operations/op" => json!({ "done": true, "response": { "assetId": "77" } }),
+            "assets/77" => about("coin"),
+            "assets/99" => about("stone"),
+            _ => return None,
+        };
+        Some(said.into())
+    });
+    let upload = |more: &[&str]| {
+        let words = ["iu", "--manifest", "art.json", "--key-env", KEY_ENV];
+        rbx(&root, &[&words[..], more].concat())
+    };
+    let made = upload(&[]);
+    let ids = json!({ "coin.png": { "assetId": "77" }, "gem.png": { "assetId": "99" } });
+    assert_eq!(made["assets"], ids, "{made}");
+    assert_eq!(web.asked().len(), 3);
+    assert_eq!(upload(&[])["assets"], ids);
+    assert!(web.asked().is_empty(), "a finished file went up again");
+    let compared = upload(&["--verify"]);
+    let compared = ["coin.png", "gem.png"].map(|name| {
+        let found = &compared["assets"][name]["verification"];
+        (found["ok"].clone(), found["nameMatches"].clone())
+    });
+    let expected = [(json!(true), json!(true)), (json!(false), json!(false))];
+    assert_eq!(compared, expected);
+    assert!(web.asked().iter().all(|asked| asked.method == "GET"));
+}
+
+#[test]
+fn a_rojo_project_goes_up_to_its_place_the_way_its_key_may() {
+    if !alone("a_rojo_project_goes_up_to_its_place_the_way_its_key_may") {
+        return;
+    }
+    let root = crate::tests::support::project_dir("rojo-upload");
+    let scripts = root.join("src/ServerScriptService");
+    std::fs::create_dir_all(&scripts).unwrap();
+    std::fs::write(scripts.join("Main.server.luau"), "print(1)").unwrap();
+    let web = Web::saying(|asked| {
+        let old_key = asked.header("x-api-key") == Some("old");
+        let said = match asked.address.strip_prefix("apis.roblox.com/")? {
+            "assets/v1/assets/20" if old_key => return Some((403, json!({})).into()),
+            "assets/v1/assets/20" => json!({ "path": "operations/op" }),
+            "assets/v1/operations/op" => json!({ "done": true, "response": { "revisionId": "4" } }),
+            "universes/v1/10/places/20/versions?versionType=Published" => {
+                json!({ "versionNumber": 5 })
+            }
+            _ => return None,
+        };
+        Some(said.into())
+    });
+    let upload = |key: &str| {
+        let words = ["rojo", "upload", "--asset_id", "20", "--universe_id", "10"];
+        rbx(&root, &[&words[1..], &["--api_key", key]].concat())
+    };
+    let sent = upload("new");
+    assert_eq!(
+        (&sent["done"], &sent["revision"]),
+        (&json!(true), &json!("4"))
+    );
+    let asked = web.asked();
+    assert_eq!(asked[0].line(), "PATCH apis.roblox.com/assets/v1/assets/20");
+    let parts = asked[0].parts();
+    let request: Value = serde_json::from_str(&parts[0][3]).unwrap();
+    assert_eq!(request, json!({ "assetId": "20", "published": true }));
+    assert!(parts[1][3].starts_with("<roblox!"), "no place was sent");
+    upload("old");
+    let asked = web.asked();
+    let sent = |asked: &&crate::tests::web::Asked| asked.method == "POST";
+    let asked = asked.iter().find(sent).expect("nothing was published");
+    assert_eq!(key_of(asked), Some("old"));
+    assert!(asked.text().starts_with("<roblox!"), "no place was sent");
+}
+
+#[test]
+fn assets_are_shown_side_by_side_and_those_without_a_picture_are_named() {
+    if !alone("assets_are_shown_side_by_side_and_those_without_a_picture_are_named") {
+        return;
+    }
+    let mut is_drawn = false;
+    let web = Web::saying(move |asked| {
+        if asked.address == "pictures.rbxcdn.com/911" {
+            return Some(PNG.into());
+        }
+        let first = match std::mem::replace(&mut is_drawn, true) {
+            true => "Completed",
+            false => "Pending",
+        };
+        let pictures = json!({ "data": [
+            { "targetId": 911, "state": first, "imageUrl": "https://pictures.rbxcdn.com/911" },
+            { "targetId": 904, "state": "Blocked" },
+        ] });
+        let asks = asked
+            .address
+            .starts_with("thumbnails.roblox.com/v1/assets?assetIds=911,904&");
+        asks.then(|| pictures.into())
+    });
+    let root = temp_dir("pictures");
+    let shot = root.join("shown.png");
+    let told = rbx(
+        &root,
+        &["as", "901", "904", "--shot", shot.to_str().unwrap()],
+    );
+    assert_eq!(told["noPicture"], json!([904]), "{told}");
+    assert_eq!(web.asked().len(), 3, "a picture still drawn is waited for");
+    assert!(std::fs::read(shot).unwrap().starts_with(&PNG[..8]));
+}
+
+#[test]
+fn the_documentation_is_loaded_once_a_day_and_refused_without_pages() {
+    if !alone("the_documentation_is_loaded_once_a_day_and_refused_without_pages") {
+        return;
+    }
+    let page = "<document url=\"/docs/en-us/reference/engine/classes/Folder.md\" title=\"Folder\">\r\n---\r\nname: Folder\r\ntype: class\r\nsummary: \"Holds things.\"\r\n---\r\n\r\n</document>\r\n";
+    let web = Web::saying(move |asked| {
+        let text = match asked.address.as_str() {
+            "create.roblox.com/docs/reference/engine/llms.txt" => "- [Folder](/docs)\r\n",
+            "create.roblox.com/docs/llms-full.txt" => page,
+            _ => return None,
+        };
+        Some(text.as_bytes().into())
+    });
+    let root = temp_dir("docs");
+    for asked in [2, 0] {
+        let told = rbx(&root, &["docs", "Folder"]);
+        let text = told["text"].as_str().unwrap();
+        assert!(text.contains("Holds things."), "{text}");
+        assert_eq!(web.asked().len(), asked);
+    }
+    drop(web);
+    std::fs::remove_dir_all(crate::app::update::user_data_dir().unwrap().join("cache")).unwrap();
+    let _web = Web::saying(|_| Some(b"We are down".as_slice().into()));
+    let told = format!("{:#}", super::docs::library().unwrap_err());
+    assert!(told.contains("sent no documentation pages"), "{told}");
 }
 
 #[test]

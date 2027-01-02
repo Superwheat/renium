@@ -241,9 +241,8 @@ impl<'a> Reader<'a> {
             );
         let before = |sign| at > 0 && self.sign(at - 1, sign);
         if !known
-            || [".", ":", "local", "function"]
-                .iter()
-                .any(|sign| before(sign))
+            || [".", ":", "function"].iter().any(|sign| before(sign))
+            || at > 0 && self.declares(at - 1)
         {
             return None;
         }
@@ -320,14 +319,18 @@ impl<'a> Reader<'a> {
         target
     }
 
+    fn declares(&self, at: usize) -> bool {
+        self.sign(at, "local") || self.name(at) == Some("const")
+    }
+
     /// The name of the local the word at `at` begins, and the word its value
     /// begins with.
     fn local(&self, at: usize) -> Option<(String, Option<usize>)> {
-        let name = self.name(at + 1).filter(|_| self.sign(at, "local"))?;
+        let name = self.name(at + 1).filter(|_| self.declares(at))?;
         let mut value = at + 2;
         if self.sign(value, ":") {
             value += (value..self.words.len())
-                .take_while(|&at| !self.sign(at, "=") && !self.sign(at, "local"))
+                .take_while(|&at| !self.sign(at, "=") && !self.declares(at))
                 .count();
         }
         let is_given = self.sign(value, "=");
@@ -1932,6 +1935,7 @@ mod tests {
                 ]
             )]
         );
+        assert_eq!(astray_checks(&root), told, "a push that names no scripts");
         let source = root.join("src");
         for (word, file) in [
             ("Close", "tools/probe.luau"),
@@ -2159,14 +2163,21 @@ CASE
             ),
             ("local shop = get(\"Shop\") require(shop)", Some("(Shop)")),
         ] {
-            let (found, _) = requires(&source.replace("CASE", case), &script);
-            let found = found.iter().map(|require| match &require.target {
-                Target::Called(texts) => format!("({})", texts.join(", ")),
-                Target::At(path) => path.join("."),
-                Target::Ending(names) => format!("…{}", names.join(".")),
-                Target::Below(names) => format!("{}.*", names.join(".")),
-            });
-            assert_eq!(found.collect::<Vec<_>>(), Vec::from_iter(target), "{case}");
+            let source = source.replace("CASE", case);
+            for source in [source.replace("local ", "const "), source] {
+                let (found, _) = requires(&source, &script);
+                let found = found.iter().map(|require| match &require.target {
+                    Target::Called(texts) => format!("({})", texts.join(", ")),
+                    Target::At(path) => path.join("."),
+                    Target::Ending(names) => format!("…{}", names.join(".")),
+                    Target::Below(names) => format!("{}.*", names.join(".")),
+                });
+                assert_eq!(
+                    found.collect::<Vec<_>>(),
+                    Vec::from_iter(target),
+                    "{source}"
+                );
+            }
         }
     }
 

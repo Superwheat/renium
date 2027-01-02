@@ -59,7 +59,7 @@ use crate::snapshot::types::{
 };
 use crate::studio::bridge::{
     BridgeChunk, BridgeServer, ChunkFetchMetrics, DEFAULT_EXPORT_CHUNK_SIZE,
-    MAX_BRIDGE_CHUNK_BYTES, SourceBatchMap, for_request, while_asking,
+    MAX_BRIDGE_CHUNK_BYTES, SourcesByIndex, for_request, while_asking,
 };
 use crate::system::files::sanitize_name;
 use crate::system::files::{OnDrop, fnv1a_hex};
@@ -857,6 +857,58 @@ fn receive_editor_binary_export_batch_payload(
     Ok(bytes)
 }
 
+/// Takes the export of each of the first `remaining` services out of `bytes`:
+/// their number, the length of each and then the exports. Returns how many they
+/// are, and their length together.
+fn take_export_batch(
+    bytes: Vec<u8>,
+    remaining: &[String],
+    parts: &mut HashMap<String, NativeBinaryBatchPart>,
+) -> Result<(usize, usize)> {
+    if bytes.len() < 4 {
+        bail!("Studio native export batch omitted its header");
+    }
+    let batch_count =
+        u32::from_le_bytes(bytes[0..4].try_into().expect("four-byte batch count")) as usize;
+    if batch_count == 0 || batch_count > remaining.len() {
+        bail!("Studio native export batch returned an invalid service count");
+    }
+    let header_bytes = 4 + batch_count * 4;
+    if header_bytes > bytes.len() {
+        bail!("Studio native export batch has a truncated header");
+    }
+    let bytes = Arc::<[u8]>::from(bytes);
+    let mut byte_offset = header_bytes;
+    for (index, service) in remaining.iter().take(batch_count).enumerate() {
+        let length_offset = 4 + index * 4;
+        let length = u32::from_le_bytes(
+            bytes[length_offset..length_offset + 4]
+                .try_into()
+                .expect("four-byte batch length"),
+        ) as usize;
+        if length == 0 {
+            bail!("Studio native export batch contains an empty service payload");
+        }
+        let end = byte_offset
+            .checked_add(length)
+            .filter(|end| *end <= bytes.len())
+            .context("Studio native export batch contains an invalid service length")?;
+        let part = NativeBinaryBatchPart {
+            bytes: Arc::clone(&bytes),
+            start: byte_offset,
+            end,
+        };
+        if parts.insert(service.clone(), part).is_some() {
+            bail!("Studio native export batch duplicated a service");
+        }
+        byte_offset = end;
+    }
+    if byte_offset != bytes.len() {
+        bail!("Studio native export batch contains trailing data");
+    }
+    Ok((batch_count, byte_offset - header_bytes))
+}
+
 fn receive_editor_binary_export_batches(
     bridge: &BridgeServer,
     export_id: &str,
@@ -875,54 +927,9 @@ fn receive_editor_binary_export_batches(
             remaining,
             serialization_complete,
         )?;
-        if bytes.len() < 4 {
-            bail!("Studio native export batch omitted its header");
-        }
-        let batch_count =
-            u32::from_le_bytes(bytes[0..4].try_into().expect("four-byte batch count")) as usize;
-        if batch_count == 0 || batch_count > remaining.len() {
-            bail!("Studio native export batch returned an invalid service count");
-        }
-        let header_bytes = 4 + batch_count * 4;
-        if header_bytes > bytes.len() {
-            bail!("Studio native export batch has a truncated header");
-        }
-        let bytes = Arc::<[u8]>::from(bytes);
-        let mut byte_offset = header_bytes;
-        for (index, service) in remaining.iter().take(batch_count).enumerate() {
-            let length_offset = 4 + index * 4;
-            let length = u32::from_le_bytes(
-                bytes[length_offset..length_offset + 4]
-                    .try_into()
-                    .expect("four-byte batch length"),
-            ) as usize;
-            if length == 0 {
-                bail!("Studio native export batch contains an empty service payload");
-            }
-            let end = byte_offset
-                .checked_add(length)
-                .filter(|end| *end <= bytes.len())
-                .context("Studio native export batch contains an invalid service length")?;
-            if parts
-                .insert(
-                    service.clone(),
-                    NativeBinaryBatchPart {
-                        bytes: Arc::clone(&bytes),
-                        start: byte_offset,
-                        end,
-                    },
-                )
-                .is_some()
-            {
-                bail!("Studio native export batch duplicated a service");
-            }
-            payload_bytes += length;
-            byte_offset = end;
-        }
-        if byte_offset != bytes.len() {
-            bail!("Studio native export batch contains trailing data");
-        }
-        service_offset += batch_count;
+        let (services, length) = take_export_batch(bytes, remaining, &mut parts)?;
+        payload_bytes += length;
+        service_offset += services;
     }
     if verbose_timing_logs() {
         println!(
@@ -2297,14 +2304,14 @@ mod native_identity_tests {
 
     #[test]
     fn script_sources_follow_identity_remapping() {
-        let mut sources = SourceBatchMap::default();
-        sources.by_index.insert(2, "first".to_string());
-        sources.by_index.insert(3, "second".to_string());
+        let mut sources = SourcesByIndex::default();
+        sources.insert(2, "first".to_string());
+        sources.insert(3, "second".to_string());
 
         remap_script_source_indices(&mut sources, &[0, 2, 1]).unwrap();
 
-        assert_eq!(sources.by_index.get(&2).map(String::as_str), Some("second"));
-        assert_eq!(sources.by_index.get(&3).map(String::as_str), Some("first"));
+        assert_eq!(sources.get(&2).map(String::as_str), Some("second"));
+        assert_eq!(sources.get(&3).map(String::as_str), Some("first"));
     }
 
     #[test]
@@ -3157,11 +3164,11 @@ fn remap_native_overlay_items(
 }
 
 fn remap_script_source_indices(
-    source_map: &mut SourceBatchMap,
+    source_map: &mut SourcesByIndex,
     native_index_by_overlay_index: &[usize],
 ) -> Result<()> {
-    let by_overlay_index = std::mem::take(&mut source_map.by_index);
-    source_map.by_index.reserve(by_overlay_index.len());
+    let by_overlay_index = std::mem::take(source_map);
+    source_map.reserve(by_overlay_index.len());
     for (overlay_index, source) in by_overlay_index {
         let native_index = overlay_index
             .checked_sub(1)
@@ -3169,7 +3176,7 @@ fn remap_script_source_indices(
             .copied()
             .context("Script source instance index is out of range")?
             + 1;
-        if source_map.by_index.insert(native_index, source).is_some() {
+        if source_map.insert(native_index, source).is_some() {
             bail!("Script source identity map contains a duplicate index");
         }
     }
@@ -7694,6 +7701,279 @@ fn merge_editor_summary_checked(summary: &mut Map<String, Value>, result: &Value
 #[cfg(test)]
 mod source_change_tests {
     use super::*;
+    use crate::editor::types::{
+        BulkColumnKind, BulkPropertyColumn, BulkPropertyValues, BulkTreeNode,
+        EditorBulkPropertyPatch,
+    };
+
+    fn bulk_patch(
+        service: &str,
+        parts: u32,
+        columns: Vec<BulkPropertyColumn>,
+    ) -> EditorBulkPropertyPatch {
+        let nodes = (1..=parts).map(|ordinal| BulkTreeNode {
+            parent: 0,
+            ordinal,
+            name_idx: 0,
+            class_idx: 0,
+        });
+        EditorBulkPropertyPatch {
+            service: service.into(),
+            strings: vec!["Part".into()],
+            nodes: nodes.collect(),
+            field_count: columns.iter().map(|column| column.rows.len()).sum(),
+            columns,
+            instance_count: parts as usize,
+            expected_terrain_digest: None,
+            return_old_values: false,
+            package_targets: Vec::new(),
+        }
+    }
+
+    fn bulk_column(
+        kind: BulkColumnKind,
+        name: &str,
+        rows: u32,
+        values: BulkPropertyValues,
+    ) -> BulkPropertyColumn {
+        BulkPropertyColumn {
+            kind,
+            property_name: name.into(),
+            rows: (1..=rows).collect(),
+            values,
+        }
+    }
+
+    fn bytes_of(value: &Value) -> Vec<u8> {
+        base64::decode(value.as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_push_of_many_values_arrives_whole_in_pieces() {
+        let (parts, moved) = (600_000, 200_000_u32);
+        let frame = |row: u32| [row as f32; 12];
+        let frames = BulkPropertyValues::CFrame((1..=moved).map(frame).collect());
+        let property = BulkColumnKind::Property;
+        let patches = [
+            bulk_patch(
+                "Workspace",
+                parts,
+                vec![
+                    bulk_column(property, "CFrame", moved, frames),
+                    bulk_column(
+                        property,
+                        "Anchored",
+                        parts,
+                        BulkPropertyValues::BoolConst(true),
+                    ),
+                ],
+            ),
+            bulk_patch(
+                "Lighting",
+                1,
+                vec![bulk_column(
+                    BulkColumnKind::AssertModelScale,
+                    "Scale",
+                    1,
+                    BulkPropertyValues::F64(vec![2.5]),
+                )],
+            ),
+        ];
+        let mut asked = Vec::new();
+        let mut studio = |steps: Vec<(&'static str, Value)>| {
+            let answers = steps.into_iter().map(|(method, request)| {
+                assert_eq!(method, "applyEditorBulkProperties");
+                let columns = request["columns"].as_array().unwrap();
+                let rows = columns.iter().filter_map(|column| column["count"].as_u64());
+                let answer =
+                    json!({ "ok": true, "exactRetained": true, "verified": rows.sum::<u64>() });
+                asked.push(request);
+                Ok(answer)
+            });
+            answers.collect()
+        };
+        let ending = Ending {
+            release: None,
+            read_back: None,
+        };
+        let mut summary = Map::new();
+        let sent = send_bulk_property_patches(
+            &mut studio,
+            &patches,
+            Some("t"),
+            Some(ending),
+            &mut summary,
+        );
+        // What can refuse the push goes before what changes something.
+        let services = asked.iter().map(|request| request["service"].as_str());
+        let mut services = Vec::from_iter(services.map(Option::unwrap));
+        let pieces = services.len() - 1;
+        services.dedup();
+        assert_eq!(services, ["Lighting", "Workspace"]);
+        assert!(pieces > 3, "{pieces}");
+        assert_eq!(
+            sent.unwrap().0.into_iter().collect::<Vec<_>>(),
+            services,
+            "every value was told to be there"
+        );
+        assert_eq!(summary["propertySent"], parts + 1);
+        let commits = asked.iter().map(|request| request["commit"].is_object());
+        assert_eq!(
+            commits.collect::<Vec<_>>(),
+            [vec![false; pieces], vec![true]].concat()
+        );
+
+        let (mut nodes, mut rows, mut values, mut anchored) =
+            <(Vec<u8>, Vec<u8>, Vec<u8>, u64)>::default();
+        for request in &asked[1..] {
+            let mut held = 0;
+            let tree = &request["tree"];
+            if tree.is_object() {
+                assert_eq!(tree["nodeOffset"], nodes.len() / BULK_TREE_NODE_BYTES);
+                let piece = bytes_of(&tree["nodes"]);
+                held += piece.len();
+                nodes.extend(piece);
+            }
+            for column in request["columns"].as_array().unwrap() {
+                let of = bytes_of(&column["rows"]);
+                held += of.len();
+                if column["propertyName"] == "Anchored" {
+                    assert_eq!(column["value"], true);
+                    anchored += column["count"].as_u64().unwrap();
+                    continue;
+                }
+                let piece = bytes_of(&column["values"]);
+                held += piece.len();
+                rows.extend(of);
+                values.extend(piece);
+            }
+            assert!(held <= BULK_PROPERTY_CHUNK_RAW_BYTES + 64, "{held}");
+        }
+        let node = |ordinal: u32| [0, ordinal, 0, 0].map(u32::to_le_bytes);
+        assert!(nodes == (1..=parts).flat_map(node).flatten().collect::<Vec<_>>());
+        assert!(rows == (1..=moved).flat_map(u32::to_le_bytes).collect::<Vec<_>>());
+        let value = |row| frame(row).map(f32::to_le_bytes);
+        assert!(values == (1..=moved).flat_map(value).flatten().collect::<Vec<_>>());
+        assert_eq!(anchored, u64::from(parts));
+    }
+
+    #[test]
+    fn a_push_of_many_values_that_studio_cannot_keep_apart_is_read_back() {
+        let transparent = BulkPropertyValues::F32(vec![0.5; 2]);
+        let column = bulk_column(BulkColumnKind::Property, "Transparency", 2, transparent);
+        let patches =
+            ["Lighting", "Workspace"].map(|service| bulk_patch(service, 2, vec![column.clone()]));
+        let push = |answer: Value| {
+            let mut asked = 0;
+            let mut studio = |steps: Vec<(&'static str, Value)>| {
+                asked += 1;
+                Ok(vec![answer.clone(); steps.len()])
+            };
+            let mut summary = Map::new();
+            let sent = send_bulk_property_patches(&mut studio, &patches, None, None, &mut summary);
+            (sent.map(|(verified, _)| verified.len()), asked, summary)
+        };
+        let kept = json!({ "ok": true, "exactRetained": true, "verified": 2 });
+        let (verified, asked, summary) = push(kept.clone());
+        assert_eq!((verified.unwrap(), asked), (2, 2));
+        assert_eq!(summary["exactRetained"], true);
+        for (key, value) in [
+            ("verified", json!(1)),
+            ("protectedWrites", json!(["Workspace.Part"])),
+            ("sideEffectObserved", json!(true)),
+        ] {
+            let mut less = kept.clone();
+            less[key] = value;
+            let (verified, asked, _) = push(less);
+            assert_eq!((verified.unwrap(), asked), (0, 2), "{key}");
+        }
+        let whole = json!({ "ok": true, "fallbackFullCapture": true, "fallbackReason": "names" });
+        let (verified, asked, summary) = push(whole);
+        assert_eq!((verified.unwrap(), asked), (0, 1));
+        assert_eq!(summary["fallbackReason"], "names");
+        let refused = json!({ "ok": false, "error": "locked" });
+        let error = push(refused).0.unwrap_err().to_string();
+        assert!(error.ends_with("push batch: locked"), "{error}");
+    }
+
+    #[test]
+    fn exports_of_several_services_are_taken_apart_or_refused() {
+        let services = ["Workspace", "Lighting", "Teams"].map(str::to_string);
+        let taken = |count: u32, lengths: &[u32], payload: &[u8]| {
+            let header = [count].into_iter().chain(lengths.iter().copied());
+            let mut bytes = Vec::from_iter(header.flat_map(u32::to_le_bytes));
+            bytes.extend(payload);
+            let mut parts = HashMap::new();
+            let told = take_export_batch(bytes, &services, &mut parts);
+            let of = |name: &String| {
+                let part = parts.get(name)?;
+                Some(part.bytes[part.start..part.end].to_vec())
+            };
+            (
+                told.map_err(|error| error.to_string()),
+                services.each_ref().map(of),
+            )
+        };
+        let (told, [workspace, lighting, teams]) = taken(2, &[3, 2], b"abcde");
+        assert_eq!(told, Ok((2, 5)));
+        assert_eq!(
+            [workspace, lighting, teams],
+            [Some(b"abc".to_vec()), Some(b"de".to_vec()), None]
+        );
+        for (count, lengths, payload, why) in [
+            (0, &[][..], &b""[..], "an invalid service count"),
+            (4, &[1, 1, 1, 1], b"abcd", "an invalid service count"),
+            (3, &[1], b"", "a truncated header"),
+            (2, &[3, 0], b"abc", "an empty service payload"),
+            (2, &[3, 3], b"abcde", "an invalid service length"),
+            (2, &[3, 1], b"abcde", "trailing data"),
+        ] {
+            let told = taken(count, lengths, payload).0.unwrap_err();
+            assert!(told.ends_with(why), "{told}");
+        }
+        let mut parts = HashMap::new();
+        let mut take =
+            || take_export_batch([1, 0, 0, 0, 1, 0, 0, 0, 7].into(), &services, &mut parts);
+        assert!(take().is_ok());
+        assert!(
+            take()
+                .unwrap_err()
+                .to_string()
+                .ends_with("duplicated a service")
+        );
+        let short = take_export_batch(vec![1, 0], &services, &mut HashMap::new());
+        assert!(
+            short
+                .unwrap_err()
+                .to_string()
+                .ends_with("omitted its header")
+        );
+    }
+
+    #[test]
+    fn what_studio_packs_is_read_back_whole() {
+        let held = b"many parts ".repeat(50);
+        let packed = base64::encode(zstd::bulk::compress(&held, 3).unwrap());
+        let plain = base64::encode(&held);
+        for value in [
+            json!(plain),
+            json!({ "t": "buffer", "base64": plain }),
+            json!({ "t": "buffer", "zbase64": packed }),
+        ] {
+            assert_eq!(
+                decode_bridge_buffer(&value, held.len(), "Parts").unwrap(),
+                held
+            );
+            let cut = decode_bridge_buffer(&value, held.len() + 1, "Parts");
+            assert!(cut.unwrap_err().to_string().starts_with("Parts "));
+        }
+        let places = [2, 0, 1];
+        let moved = reorder_overlay_items(vec!["a", "b", "c"], &places, "name").unwrap();
+        assert_eq!(moved, ["b", "c", "a"]);
+        for wrong in [&[0, 1][..], &[0, 1, 1], &[0, 1, 3]] {
+            assert!(reorder_overlay_items(vec![1, 2, 3], wrong, "name").is_err());
+        }
+    }
 
     #[test]
     fn a_namesake_of_an_import_is_told_from_what_is_made_beside_it() {

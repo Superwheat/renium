@@ -1,11 +1,12 @@
 use super::*;
 use crate::settings::equivalence::{
-    SettingsAlignment, align_pulled_settings_documents_to_reference,
+    PulledAlignment, SettingsAlignment, align_pulled_settings_documents_to_reference,
+    align_pulled_settings_documents_without_state, settings_documents_match,
 };
 use crate::tests::support::run_seeds_and;
 
 /// The seeds beyond those of every run that once failed.
-const FAILED: [u64; 3] = [2_011_253, 7_006_254, 997_101_881];
+const FAILED: [u64; 5] = [2_898, 4_814, 2_011_253, 7_006_254, 997_101_881];
 
 /// A service's store with cameras, nested instances, same-named siblings,
 /// references, nested enum items and ids of the kinds a capture gives:
@@ -646,6 +647,7 @@ fn a_pull_of_changed_values_answers_what_the_whole_alignment_answers() {
         AtomicUsize::new(0),
     );
     let by_instance = AtomicUsize::new(0);
+    let (streamed, streamed_otherwise) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let (renumbered, renumbered_from_memory) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let (renamed, renamed_and_changed) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let (grown, shrunk) = (AtomicUsize::new(0), AtomicUsize::new(0));
@@ -779,6 +781,9 @@ fn a_pull_of_changed_values_answers_what_the_whole_alignment_answers() {
                     renumbered_from_memory.fetch_add(1, Ordering::Relaxed);
                 }
             }
+            let both = (now.rows.encodes_as_its_document()
+                && (seed as usize + round).is_multiple_of(4))
+            .then(|| (reference.clone(), observed.clone()));
             let aligned = align_pulled_settings_documents_to_reference(
                 reference,
                 observed,
@@ -786,6 +791,41 @@ fn a_pull_of_changed_values_answers_what_the_whole_alignment_answers() {
                 std::time::Instant::now(),
                 &file,
             );
+            let agrees = |other: &PulledAlignment| {
+                aligned.as_ref().is_ok_and(|aligned| {
+                    same_alignment(Some(&other.alignment), Some(&aligned.alignment))
+                })
+            };
+            if let Some((reference, observed)) = both {
+                let now = std::time::Instant::now();
+                let other =
+                    align_pulled_settings_documents_without_state(reference, observed, now, &file);
+                if !other.map_or(aligned.is_err(), |other| agrees(&other)) {
+                    return Err(format!("round {round}: another answer without the state"));
+                }
+            }
+            let mut is_as_observed = false;
+            // The way of a large store, which never holds a whole document.
+            let begun = std::time::Instant::now();
+            match pull_align_captured_store_streaming(&state, &now.rows, &file, None, begun) {
+                Ok(None) => {}
+                Ok(Some((other, _))) if agrees(&other) => {
+                    is_as_observed = other.stored_as_observed;
+                    streamed.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(_) if aligned.is_err() => {}
+                Ok(Some((other, _)))
+                    if aligned.as_ref().is_ok_and(|aligned| {
+                        same_but_for_ids(&other.alignment, &aligned.alignment, &file)
+                    }) =>
+                {
+                    streamed_otherwise.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(Some(_)) => return Err(format!("round {round}: another answer when streamed")),
+                Err(error) => {
+                    return Err(format!("round {round}: fails when streamed: {error:#}"));
+                }
+            }
             match (&unremembered, &aligned) {
                 (None, _) => {}
                 (Some(_), Err(error)) => {
@@ -868,7 +908,10 @@ fn a_pull_of_changed_values_answers_what_the_whole_alignment_answers() {
                     (*beside == super::captured::Beside::Same).then_some(now.rows)
                 }
                 (SettingsAlignment::Changed(_), false, Some(_)) => Some(now.rows),
-                (_, false, None) => aligned.stored_as_observed.then_some(now.rows),
+                // Whichever of the two says so, the next round goes by it.
+                (_, false, None) => {
+                    (aligned.stored_as_observed || is_as_observed).then_some(now.rows)
+                }
             };
             if let SettingsAlignment::Changed(bytes) = aligned.alignment {
                 file = bytes;
@@ -902,6 +945,8 @@ fn a_pull_of_changed_values_answers_what_the_whole_alignment_answers() {
                 && written >= 400
                 && whole >= 500
                 && by_instance.load(Ordering::Relaxed) >= 1_000
+                && streamed.load(Ordering::Relaxed) >= 1_000
+                && streamed_otherwise.load(Ordering::Relaxed) <= 20
                 && renumbered.load(Ordering::Relaxed) >= 150
                 && renumbered_from_memory.load(Ordering::Relaxed) >= 25
                 && renamed.load(Ordering::Relaxed) >= 25
@@ -909,9 +954,11 @@ fn a_pull_of_changed_values_answers_what_the_whole_alignment_answers() {
                 && grown.load(Ordering::Relaxed) >= 40
                 && shrunk.load(Ordering::Relaxed) >= 10
                 && displaced_by_instance.load(Ordering::Relaxed) >= 300,
-            "of {} stores with an instance at another place {} by instance, kept {kept}, written {written}, by the whole alignment {whole}, under other ids {} and {} of them from memory, under other UniqueIds {} and {} of them with other values, with an instance more {} and less {}",
+            "of {} stores with an instance at another place {} by instance, kept {kept}, written {written}, by the whole alignment {whole}, streamed {} and {} of them under ids of their own, under other ids {} and {} of them from memory, under other UniqueIds {} and {} of them with other values, with an instance more {} and less {}",
             displaced.load(Ordering::Relaxed),
             displaced_by_instance.load(Ordering::Relaxed),
+            streamed.load(Ordering::Relaxed),
+            streamed_otherwise.load(Ordering::Relaxed),
             renumbered.load(Ordering::Relaxed),
             renumbered_from_memory.load(Ordering::Relaxed),
             renamed.load(Ordering::Relaxed),
@@ -920,6 +967,33 @@ fn a_pull_of_changed_values_answers_what_the_whole_alignment_answers() {
             shrunk.load(Ordering::Relaxed),
         );
     }
+}
+
+/// Whether the two leave the same instances in the store at `file`. Where its
+/// ids and its UniqueIds say different things of an instance, either counts,
+/// and neither attributes of Roblox's own alone nor values that compare alike
+/// need to be written.
+fn same_but_for_ids(left: &SettingsAlignment, right: &SettingsAlignment, file: &[u8]) -> bool {
+    let [left, right] = [left, right].map(|alignment| {
+        let bytes = match alignment {
+            SettingsAlignment::Equivalent => file,
+            SettingsAlignment::Changed(bytes) => bytes,
+        };
+        decode_settings_bytecode(bytes).unwrap()
+    });
+    let leaves = |document: SettingsBytecode| {
+        let rows = document.instances.into_iter();
+        let rows = rows.map(|mut row| {
+            row.attributes.retain(|name, _| !name.starts_with("RBX_"));
+            let (place, values) = (
+                (row.parent_index, row.name),
+                (row.properties, row.attributes),
+            );
+            (place, row.class_name, values)
+        });
+        rows.collect::<Vec<_>>()
+    };
+    settings_documents_match(&left, &right, false) || leaves(left) == leaves(right)
 }
 
 /// Whether two pulls answer alike: both keep the file, or both write the

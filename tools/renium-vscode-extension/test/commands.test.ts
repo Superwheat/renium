@@ -32,6 +32,9 @@ test("Every command of the editor does what it did", async () => {
   const cli = path.join(home, "renium");
   fs.writeFileSync(cli, "");
   settings.cliPath = cli;
+  // A packaged extension has the plugin with it; a folder of sources need not.
+  fs.mkdirSync(path.join(home, "assets"));
+  fs.writeFileSync(path.join(home, "assets/Renium.rbxm"), Buffer.from("<roblox!\x89\xff\r\n\x1a\n\0\0", "latin1"));
   start();
   await new Promise(resolve => setTimeout(resolve, 100));
   const kept = fs.readFileSync(path.resolve(__dirname, "../../test/commands.txt"), "utf8").split(/\r?\n/).filter(Boolean);

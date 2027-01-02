@@ -495,7 +495,7 @@ impl Study {
     }
 
     /// A study with its two roots: the threads', and the scripts'.
-    fn new() -> Self {
+    pub fn new() -> Self {
         let mut study = Self::default();
         let name = study.name("");
         for _ in 0..=SCRIPTS {
@@ -509,14 +509,25 @@ impl Study {
 
     fn of(bytes: &[u8], question: &Question) -> Result<Self> {
         let mut study = Self::new();
-        study.whose = question.whose;
+        study.add(bytes, question)?;
+        Ok(study)
+    }
+
+    /// Adds another capture, in which the turns go on.
+    pub fn add_turns(&mut self, bytes: &[u8], first: u32, whose: Whose) -> Result<()> {
+        self.add(bytes, &by_turns(first, whose, true))
+    }
+
+    fn add(&mut self, bytes: &[u8], question: &Question) -> Result<()> {
+        self.whose = question.whose;
+        self.walk = Walk::default();
         let capture = Capture::open(bytes)?;
         for index in 0..capture.segments.len() {
             let mut segment = capture.segment(index)?;
             segment.leave_out(question.first);
-            study.segment(segment, question);
+            self.segment(segment, question);
         }
-        Ok(study)
+        Ok(())
     }
 
     /// The timers of a segment, by the numbers that it gave them.
@@ -2529,14 +2540,17 @@ fn split_words(split: &[f64; PARTS.len()]) -> String {
 
 /// The frames of a whole capture, each turn of its variants also by scope.
 pub(super) fn frames(bytes: &[u8], first: u32, whose: Whose, turns: bool) -> Result<Study> {
-    let question = Question {
+    Study::of(bytes, &by_turns(first, whose, turns))
+}
+
+fn by_turns<'a>(first: u32, whose: Whose, turns: bool) -> Question<'a> {
+    Question {
         top: 1,
         first,
         whose,
         turns,
         ..Question::default()
-    };
-    Study::of(bytes, &question)
+    }
 }
 
 /// A whole capture in one line, with what the scopes of a name took in it.
@@ -3369,9 +3383,9 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "all: CPU 5.01 ms",
-                "half: CPU 3.01 ms (-2 ±0)",
-                "same: CPU 5.01 ms (same ±0)"
+                "all: 100 FPS, CPU 5.01 ms",
+                "half: 100 FPS (same ±0), CPU 3.01 ms (-2 ±0)",
+                "same: 100 FPS (same ±0), CPU 5.01 ms (same ±0)"
             ]
             .map(|line| format!("{line}, 640 draw calls, 1.2M triangles"))
         );

@@ -317,6 +317,17 @@ impl Response {
         notice
     }
 
+    /// A last notice for whose sake the command fails.
+    pub fn failing(id: u64, text: &str) -> Self {
+        let mut notice = Self::notice(id, text);
+        notice.r = Some(json!({ "notice": text, "last": true, "fails": true }));
+        notice
+    }
+
+    pub fn is_failing(&self) -> bool {
+        (self.r.as_ref()).is_some_and(|notice| notice["fails"] == true)
+    }
+
     pub fn is_last_notice(&self) -> bool {
         self.r.as_ref().is_some_and(|notice| notice["last"] == true)
     }
@@ -413,6 +424,9 @@ pub(crate) fn opened_studio(root: &Path) -> Option<(StudioReopenTarget, u32)> {
 
 /// The Studio in which a place of the project was last open.
 pub(crate) fn last_studio(root: &Path, target: &StudioReopenTarget) -> Kind {
+    if crate::studio::headless::had_open(target) {
+        return Kind::Headless;
+    }
     opened_places(root)
         .find(|open| same_place(&open.target, target))
         .map_or(Kind::Usual, |open| open.studio)

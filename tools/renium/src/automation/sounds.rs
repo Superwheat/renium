@@ -229,7 +229,7 @@ fn written(script: &str, staged: &HashMap<String, (String, PathBuf)>) -> Vec<Ask
     static NAMED: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\b\d{7,}\b").expect("valid asset numbers"));
     static KEY: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"^\s*(?:local\s+)?(?:\["?)?([\w.]+)"?\]?\s*="#).expect("valid key")
+        Regex::new(r#"^\s*(?:(?:local|const)\s+)?(?:\["?)?([\w.]+)"?\]?\s*="#).expect("valid key")
     });
     let mut sounds = Vec::<Asked>::new();
     for line in script.lines() {
@@ -389,6 +389,7 @@ mod tests {
     #[test]
     fn a_script_names_its_sounds_by_their_keys() {
         let script = r#"local Theme = "rbxassetid://1837863083"
+	const Rain = "rbxassetid://1837863084"
 	[Enum.Material.Grass] = { 9118685591, 9118686853 },
 	["Boss Roar"] = 9118685591,
 	{ Key = "Duck", SoundId = 99644023500630, Price = 3000 },
@@ -401,11 +402,47 @@ mod tests {
             Vec::from_iter(sounds.map(|sound| sound.title)),
             [
                 "Theme 1837863083",
+                "Rain 1837863084",
                 "Enum.Material.Grass 9118685591",
                 "Enum.Material.Grass 9118686853",
                 "99644023500630",
                 "Horn audio/horn.ogg"
             ]
         );
+    }
+
+    /// The volume and the group's volume count, and a few sounds have no middle.
+    #[test]
+    fn the_sound_that_stands_out_is_told_with_the_volume_that_evens_it() {
+        use crate::studio::sound::{listen, tests::wav};
+        let tone = |peak: f64| {
+            let turn = std::f64::consts::TAU / 48.0;
+            let wave = (0..48_000).map(|at| [(peak * (turn * f64::from(at)).sin()) as f32; 2]);
+            listen(wav(&wave.collect::<Vec<_>>())).unwrap()
+        };
+        let asked = |title: &str, volume: f64| super::Asked {
+            title: title.into(),
+            id: None,
+            file: None,
+            written: false,
+            gain: super::decibels(volume),
+            volume,
+        };
+        let mut sounds =
+            Vec::from(["Step", "Coin", "Click"].map(|name| (asked(name, 0.5), tone(0.1))));
+        sounds.push((asked("Boss", 0.5), tone(0.7)));
+        let told = |sounds: &[(super::Asked, crate::studio::sound::Heard)]| {
+            super::uneven(sounds.iter().map(|(asked, heard)| (asked, heard)))
+        };
+        let of_boss = told(&sounds);
+        assert_eq!(of_boss.len(), 1, "{of_boss:?}");
+        assert!(
+            of_boss[0].starts_with("Boss: 17 dB louder than the middle of these 4 effects (")
+                && of_boss[0].ends_with("; Volume=0.071 evens it"),
+            "{of_boss:?}"
+        );
+        assert!(told(&sounds[1..]).is_empty());
+        sounds[3].0 = asked("Boss", 0.0);
+        assert!(told(&sounds).is_empty(), "a silent one is meant");
     }
 }

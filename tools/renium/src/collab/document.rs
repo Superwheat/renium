@@ -747,6 +747,20 @@ mod tests {
     }
 
     #[test]
+    fn a_conflict_that_still_stands_is_not_put_into_another_one() {
+        let labels = MergeLabels {
+            local: "host",
+            remote: "room",
+            base: Base::Common,
+        };
+        let stands = "<<<<<<< host\nmine\n=======\nroom\n>>>>>>> room\n";
+        assert_eq!(merge_lines("old\n", stands, "room\n", &labels), {
+            "room\n<<<<<<< host\nmine\n=======\n>>>>>>> room\n"
+        });
+        assert_eq!(merge_lines("old\n", "mine\n", stands, &labels), stands);
+    }
+
+    #[test]
     fn a_line_ending_switch_does_not_collide_with_concurrent_edits() {
         let labels = MergeLabels {
             local: "guest",

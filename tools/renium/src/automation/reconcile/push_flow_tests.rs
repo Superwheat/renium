@@ -8,6 +8,7 @@ use std::thread;
 use tungstenite::{Message, WebSocket, protocol::Role};
 
 use crate::snapshot::export::{PublicationStep, hook_publication_steps};
+use crate::tests::support::Cases;
 
 mod day_sim;
 
@@ -1808,6 +1809,67 @@ fn files_remove_and_rename_an_instance_with_a_value_studio_did_not_take() -> Res
 }
 
 #[test]
+fn live_sync_follows_an_instance_with_a_value_studio_did_not_take() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.context.experience.clone_from(&fixture.context.root);
+    let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+    let root = Path::new(&context.root);
+    let store = PathBuf::from("instances/ReplicatedStorage.renium");
+    let without = fs::read(root.join(&store))?;
+    let holding = |name: &str, transparency: f64| {
+        let mut document = decode_settings_bytecode(&without)?;
+        let mut part =
+            SettingsBytecodeInstance::new("part".into(), name.into(), "Part".into(), Some(0));
+        (part.properties).insert("Transparency".into(), json!(transparency));
+        document.instances.push(part);
+        encode_settings_bytecode(&document)
+    };
+    let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
+    let synced = capture_snapshot(root, &scopes)?;
+    remember_pushed(context, bridge, &scopes, &synced)?;
+    let coordinator = Coordinator::default();
+    let setup = coordinator.prepare(context, bridge, writing_pair())?;
+    let mut record = load_record(context, &setup.key)?.unwrap();
+    record.baseline = Some(StoredSnapshot::write(root, &setup.key, &synced)?);
+    write_record(context, &setup.key, &record)?;
+    let push = |files: &[u8], made: u32| {
+        fs::write(root.join(&store), files)?;
+        MUTATION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |_, _| {
+                let mut summary = summary(false);
+                summary.insert("instanceCreated".into(), json!(made));
+                Ok(StagedPushResult {
+                    read: HashSet::new(),
+                    generated: ProjectSnapshot::default(),
+                    summary,
+                })
+            }))
+        });
+        let paths = std::slice::from_ref(&store);
+        let pushed =
+            coordinator.push_editor_changes(context, &setup.key, bridge, paths, (None, None))?;
+        assert!(MUTATION.with(|slot| slot.borrow_mut().take().is_none()));
+        anyhow::Ok(pushed.summary)
+    };
+    let mut studio = synced.clone();
+    (studio.entries).insert(store.clone(), SnapshotEntry::file(holding("Part", 0.0)?));
+    replace_capture(studio);
+    let told = push(&holding("Part", 0.5)?, 1)?;
+    let named = json!(["ReplicatedStorage.Part.Transparency (Studio holds 0.0)"]);
+    assert_eq!(told["unsupportedProperties"], named);
+    push(&holding("Other", 0.5)?, 0)?;
+    let note = unkept_note(root, &setup.key)?.context("the value is still known")?;
+    assert!(
+        note.contains("ReplicatedStorage.Other.Transparency"),
+        "{note}"
+    );
+    assert!(!note.contains("Storage.Part"), "{note}");
+    push(&without, 0)?;
+    assert_eq!(unkept_note(root, &setup.key)?, None);
+    Ok(())
+}
+
+#[test]
 fn what_filters_keep_out_of_a_push_stays_the_files_work() -> Result<()> {
     for replaces in [false, true] {
         let mut fixture = Fixture::new()?;
@@ -2215,6 +2277,22 @@ fn a_held_push_goes_where_a_value_studio_did_not_take_is_in_no_store() -> Result
         known.save()?;
         assert_eq!(unkept_note(root, &key)?.is_some(), described);
     }
+    // The store of its service says nothing of an instance in a folder that has
+    // a store of its own.
+    let folder = PathBuf::from("instances/ReplicatedStorage/Kit.renium");
+    document.instances[0].class_name = "Folder".into();
+    document.instances[0].name = "Kit".into();
+    (document.instances.last_mut().unwrap().properties).insert("Transparency".into(), json!(0.5));
+    fs::create_dir_all(root.join(&folder).parent().unwrap())?;
+    fs::write(root.join(&folder), encode_settings_bytecode(&document)?)?;
+    let paths = [folder];
+    remember_pushed(context, bridge, &paths, &capture_snapshot(root, &paths)?)?;
+    let mut row = stored;
+    row["pathSegments"] = json!(["ReplicatedStorage", "Kit", "Part"]);
+    atomic_write_file(&unkept_path(root, &key), &serde_json::to_vec(&[row])?)?;
+    let paths = std::slice::from_ref(&store);
+    remember_pushed(context, bridge, paths, &capture_snapshot(root, paths)?)?;
+    assert!(unkept_note(root, &key)?.is_some());
     Ok(())
 }
 
@@ -6153,40 +6231,44 @@ fn a_push_sends_that_files_of_one_name_went() -> Result<()> {
             ],
         ),
     ];
+    let mut checks = Cases::default();
     for shape in RojoPair::SHAPES {
         for (files, made) in &cases {
-            let pair = RojoPair::new(shape)?;
-            fs::write(pair.file("A.luau"), text)?;
-            fs::write(pair.file("A.meta.json"), "{}")?;
-            let (sent, answer) = pair.push([&[script]; 2], false)?;
-            assert_eq!(sent, [""; 0], "{shape:?} {answer:?}");
-            for (file, text) in files {
-                fs::write(pair.file(file), text)?;
-            }
-            let all = [&[script], &made[..]].concat();
-            let (sent, answer) = pair.push([&[script], &all], false)?;
-            assert_eq!(sent.len(), made.len(), "{shape:?} {files:?} {answer:?}");
-            for (file, _) in files {
-                fs::remove_file(pair.file(file))?;
-            }
-            let (mut sent, answer) = pair.push([&all, &[script]], false)?;
-            sent.sort();
-            let wanted = made.iter().map(|row| format!("deleteInstances {}", row.0));
-            let mut wanted = wanted.collect::<Vec<_>>();
-            wanted.sort();
-            assert_eq!(sent, wanted, "{shape:?} {files:?} {answer:?}");
-            let store = Path::new(&pair.fixture.context.root).join(match pair.source {
-                "src/shared" => "instances/ReplicatedStorage/Shared.renium",
-                _ => "instances/ReplicatedStorage.renium",
+            checks.add(move |_| {
+                let pair = RojoPair::new(shape)?;
+                fs::write(pair.file("A.luau"), text)?;
+                fs::write(pair.file("A.meta.json"), "{}")?;
+                let (sent, answer) = pair.push([&[script]; 2], false)?;
+                assert_eq!(sent, [""; 0], "{shape:?} {answer:?}");
+                for (file, text) in files {
+                    fs::write(pair.file(file), text)?;
+                }
+                let all = [&[script], &made[..]].concat();
+                let (sent, answer) = pair.push([&[script], &all], false)?;
+                assert_eq!(sent.len(), made.len(), "{shape:?} {files:?} {answer:?}");
+                for (file, _) in files {
+                    fs::remove_file(pair.file(file))?;
+                }
+                let (mut sent, answer) = pair.push([&all, &[script]], false)?;
+                sent.sort();
+                let wanted = made.iter().map(|row| format!("deleteInstances {}", row.0));
+                let mut wanted = wanted.collect::<Vec<_>>();
+                wanted.sort();
+                assert_eq!(sent, wanted, "{shape:?} {files:?} {answer:?}");
+                let store = Path::new(&pair.fixture.context.root).join(match pair.source {
+                    "src/shared" => "instances/ReplicatedStorage/Shared.renium",
+                    _ => "instances/ReplicatedStorage.renium",
+                });
+                if store.exists() {
+                    let mut held = SettingsBytecode::read_file(&store)?.instances;
+                    held.retain(|row| row.name.starts_with('T'));
+                    assert_eq!(held.len(), 0, "{shape:?} {files:?}");
+                }
+                Ok(())
             });
-            if store.exists() {
-                let mut held = SettingsBytecode::read_file(&store)?.instances;
-                held.retain(|row| row.name.starts_with('T'));
-                assert_eq!(held.len(), 0, "{shape:?} {files:?}");
-            }
         }
     }
-    Ok(())
+    checks.run()
 }
 
 /// Files of one name go after the folder of that name did.
@@ -9761,60 +9843,66 @@ fn staged_push_keeps_undo_only_if_the_mutation_may_have_started() -> Result<()> 
 
 #[test]
 fn a_new_library_takes_the_place_of_what_studio_has_there_alone() -> Result<()> {
+    let mut checks = Cases::default();
     for case in 0..16 {
-        let [is_twin, stood, has_more, is_file] = [0, 1, 2, 3].map(|bit| case >> bit & 1 == 1);
-        let pair = RojoPair::new(RojoPair::SHAPES[0])?;
-        let write = |file: &str, text: &str| {
-            fs::create_dir_all(pair.file(file).parent().unwrap())?;
-            fs::write(pair.file(file), text)
-        };
-        write("A.luau", "return 1")?;
-        let mut held = vec![("A", "ModuleScript", None)];
-        if is_twin {
+        checks.add(move |_| {
+            let [is_twin, stood, has_more, is_file] = [0, 1, 2, 3].map(|bit| case >> bit & 1 == 1);
+            let pair = RojoPair::new(RojoPair::SHAPES[0])?;
+            let write = |file: &str, text: &str| {
+                fs::create_dir_all(pair.file(file).parent().unwrap())?;
+                fs::write(pair.file(file), text)
+            };
+            write("A.luau", "return 1")?;
+            let mut held = vec![("A", "ModuleScript", None)];
+            if is_twin {
+                write(
+                    "Twin/default.project.json",
+                    r#"{"name":"Twin","tree":{"$path":"lib"}}"#,
+                )?;
+                write("Twin/lib/init.luau", "return 2")?;
+                write("Twin/lib/In.luau", "return 1")?;
+                write("Twin.luau", "return 1")?;
+                held.extend(
+                    ["Twin/init", "Twin/In", "Twin"].map(|name| (name, "ModuleScript", None)),
+                );
+            }
+            if stood {
+                fs::create_dir(pair.file("Lib"))?;
+                held.push(("Lib", "Folder", None));
+            }
+            pair.push([&held; 2], false)?;
+            let source = if is_file { "main.luau" } else { "lib" };
+            let project = format!(r#"{{"name":"Lib","tree":{{"$path":"{source}"}}}}"#);
+            write("Lib/default.project.json", &project)?;
             write(
-                "Twin/default.project.json",
-                r#"{"name":"Twin","tree":{"$path":"lib"}}"#,
+                if is_file {
+                    "Lib/main.luau"
+                } else {
+                    "Lib/lib/init.luau"
+                },
+                "return 1",
             )?;
-            write("Twin/lib/init.luau", "return 2")?;
-            write("Twin/lib/In.luau", "return 1")?;
-            write("Twin.luau", "return 1")?;
-            held.extend(["Twin/init", "Twin/In", "Twin"].map(|name| (name, "ModuleScript", None)));
-        }
-        if stood {
-            fs::create_dir(pair.file("Lib"))?;
-            held.push(("Lib", "Folder", None));
-        }
-        pair.push([&held; 2], false)?;
-        let source = if is_file { "main.luau" } else { "lib" };
-        let project = format!(r#"{{"name":"Lib","tree":{{"$path":"{source}"}}}}"#);
-        write("Lib/default.project.json", &project)?;
-        write(
-            if is_file {
-                "Lib/main.luau"
-            } else {
-                "Lib/lib/init.luau"
-            },
-            "return 1",
-        )?;
-        if has_more {
-            write("Lib/README.md", "x")?;
-        }
-        let mut after = held.clone();
-        after.retain(|(name, ..)| *name != "Lib");
-        after.push(("Lib", "ModuleScript", None));
-        let (sent, _) = pair.push([&held, &after], false)?;
-        let sent = sent
-            .iter()
-            .filter(|row| row.contains("Lib"))
-            .collect::<Vec<_>>();
-        let rows = match stood {
-            true if is_file && !is_twin => &["deleteInstances Lib", "upsertInstances Lib"][..],
-            true => &["upsertInstances Lib for a Folder"],
-            false => &["upsertInstances Lib"],
-        };
-        assert_eq!(sent, rows, "{is_twin} {stood} {has_more} {is_file}");
+            if has_more {
+                write("Lib/README.md", "x")?;
+            }
+            let mut after = held.clone();
+            after.retain(|(name, ..)| *name != "Lib");
+            after.push(("Lib", "ModuleScript", None));
+            let (sent, _) = pair.push([&held, &after], false)?;
+            let sent = sent
+                .iter()
+                .filter(|row| row.contains("Lib"))
+                .collect::<Vec<_>>();
+            let rows = match stood {
+                true if is_file && !is_twin => &["deleteInstances Lib", "upsertInstances Lib"][..],
+                true => &["upsertInstances Lib for a Folder"],
+                false => &["upsertInstances Lib"],
+            };
+            assert_eq!(sent, rows, "{is_twin} {stood} {has_more} {is_file}");
+            Ok(())
+        });
     }
-    Ok(())
+    checks.run()
 }
 
 #[test]

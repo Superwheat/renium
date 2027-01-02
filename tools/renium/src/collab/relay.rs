@@ -170,7 +170,7 @@ mod tests {
         if !crate::tests::support::runs_in_its_own_process(test) {
             return;
         }
-        let (folder, _removed) = crate::tests::support::folder_for_programs("relay");
+        let folder = crate::tests::support::program_dir("relay");
         for name in ["HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "PATH"] {
             let value = match name {
                 "PATH" => format!("{}:/usr/bin:/bin", folder.display()),

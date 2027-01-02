@@ -549,7 +549,7 @@
           "type": "boolean",
           "default": false,
           "scope": "application",
-          "description": "Open the further Studios of rbx turn --copy without a window. Shared with rbx cfg set studioHeadlessTurns true --scope user. Needs Rodium."
+          "description": "Open the further Studios of rbx turn --copy without a window. Where this is not set, they open as the project's Studio did. Shared with rbx cfg set studioHeadlessTurns true --scope user. Needs Rodium."
         },
         "renium.studioProgram": {
           "type": "string",

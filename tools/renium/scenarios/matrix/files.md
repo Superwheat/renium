@@ -51,7 +51,7 @@ Size small = baseplate fixture. All rows run on Windows, macOS and Linux.
 | MCP-002 | a failed step | text below a command; a wrong edit in the middle; `resume` | the text as it is; the reads still ran; the corrected step runs |
 | MCP-003 | registration | `mcp --install`, `--uninstall` with Claude Code, Codex and Cursor there | only Renium's entry comes and goes |
 | MCP-004 | pictures | edit, Luau and `sc` in one call; `images: none` | the picture inside the answer; only its path |
-| TOOL-001 | kept checks | `do --keep`, `do NAME`, a changed game, `--accept` | the changed answer named with the old one; accepted afterwards |
+| TOOL-001 | kept checks | `do --keep`, `do NAME`, a changed game, `--accept` | the changed answer named with the old one; accepted afterwards; of a trial `--with` another script only its answer |
 | TOOL-002 | a test in one call | `test --push --until --result`; an error in the game | the result; the session over; script and line of the error |
 | TOOL-003 | straight into Studio | `se`, `cp --push`, `bim --push`, `br --push`, `cmp studio` | Studio has each at once; no difference left |
 | TOOL-004 | save | `save` | the file has what only Studio had; Studio stays open |
@@ -70,6 +70,7 @@ Size small = baseplate fixture. All rows run on Windows, macOS and Linux.
 | TOOL-102 | a Studio that ends | `l` for 100 s, `sx --terminate` meanwhile | an answer within 10 s that names `rbx ro` |
 | TOOL-103 | checks and watchers | `ck --strict --all`, `se --modernize`, `sm --watch --interval-ms`, `ad watch --interval-ms`; no Studio | what may be nil; `task.wait`; each output follows its file within 3 s |
 | TOOL-104 | a turn of its own | `turn NAME 5 --copy --own -- rbx l …` | the command ran in a second Studio; the first one is unchanged |
+| TOOL-105 | an update beside an open place | `upd apply --component plugin --manifest FILE` with a place that is only a file open | a refusal that names the choices of `--local-places`; Studio and the plugin as they were |
 
 ## E. Pictures and films (areas/looks.py)
 
@@ -119,3 +120,17 @@ Size small = baseplate fixture. All rows run on Windows, macOS and Linux.
 | SESS-006 | cost | `perf scene`, `assets`, `network` | the busy remote by name |
 | SESS-007 | queries | classes, values, parts of values, parents, `or`; `--count-by` | exactly those instances |
 | SESS-008 | input of a device | a phone, a tablet and a console, a key and a picture on each | touch or a gamepad alone from the game's first line on; the key arrives; the picture has the whole screen |
+| SESS-009 | a place without a window | a second `so`, an undo, `fps`, `audio` | one Studio; no history; never held back or heard |
+| SESS-010 | an engine that ends | the process ended after unsaved changes, then a command; ended while one runs in a test | the place open again, the answer, that it ended and what became of its changes; the running one says so at once |
+| SESS-011 | many players without a window | `play -s -p 10`, `play -x` | each on a client of its own; all of them gone |
+| SESS-012 | a place nobody uses | a program asked for 20 s instead of 30 minutes, a wait, `so --headless`; then 30 s under `l -t 3000` and under `l --detach`; 115 s of Live Sync with a program asked for 100 (not on Windows) | closed by itself; the unsaved change back, and told; open under all three |
+| SESS-013 | a process of a test that ends | `play -s -p 2`, then a player and the server ended from outside | `play -x` ends the rest; the log names that process alone; the next test starts |
+| SESS-014 | a place closed during its test | `sx --terminate` with a game that works in `BindToClose`, and with one that stands still | the game gets its time; the other one holds nothing up |
+| SESS-015 | graphics levels that are lent | a picture, two films, a test and a phone beside Studio's own level | that level meanwhile, the own one after it |
+| SESS-016 | a place saved during its test | `save` in each kind of test | the changes of Edit in the file, nothing of the test, which goes on |
+| SESS-017 | a place another background process has | `--daemon NAME so` | it names the one that has it, and opens the place once that one is gone |
+| SESS-018 | an opening cut short | `so` ended after 0.2 to 1.3 s, then the next command | an answer soon, one Studio |
+| SESS-019 | trails of hundredths of a second | `rs` and `re` of such a game, twice | both films; the test lives on |
+| SESS-020 | the first moment of a test | a click into a box, text, a click in the last corner, pictures | each arrives once; the picture as large as the view or as asked for |
+| SESS-021 | an engine that ends at work | ended under Live Sync and in a push of 1,500 files | the files' changes of that time in Studio |
+| SESS-022 | a chat that ends | `so` in a session of its own that is ended (not on Windows) | the same Studio answers |

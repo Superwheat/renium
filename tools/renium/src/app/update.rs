@@ -3273,6 +3273,36 @@ mod result_tests {
         assert!(plan.unattended && plan.components.len() == 3);
     }
 
+    #[test]
+    fn the_end_of_an_older_update_goes_on_as_the_installed_program() {
+        if !crate::tests::support::runs_for_a_new_user(
+            "app::update::result_tests::the_end_of_an_older_update_goes_on_as_the_installed_program",
+        ) {
+            return;
+        }
+        let root = crate::tests::support::temp_dir("older-update");
+        let [target, plan, result] = ["renium", "plan.json", "result.json"].map(|n| root.join(n));
+        fs::write(&target, "").unwrap();
+        let text = json!({
+            "version": "0.7.10", "target": target, "stage": root.join("stage"),
+            "plugin": null, "extensionInstalls": [], "components": ["cli"],
+            "studioReopenTargets": [], "localStudiosLeftOpen": 0, "unattended": false,
+        });
+        fs::write(&plan, text.to_string()).unwrap();
+        // Nobody has reserved the place of a helper, so it ends there.
+        let ended = run_update_helper(UpdateHelperArgs {
+            parent_pid: 0,
+            plan,
+            fallback_result: result.clone(),
+            result,
+            transaction_id: "7-1".into(),
+        });
+        let ended = ended.unwrap_err().to_string();
+        assert!(ended.contains("reservation"), "{ended}");
+        let goes_on_as = resolved_current_executable().unwrap();
+        assert_eq!(goes_on_as, fs::canonicalize(target).unwrap());
+    }
+
     /// A script stands in for `curl`, which downloads whatever is asked for as
     /// the address itself.
     #[cfg(unix)]
@@ -3512,7 +3542,7 @@ mod extension_tests {
 
     #[test]
     fn an_editor_that_takes_no_extension_is_named_with_the_way_to_try_again() {
-        let (folder, _removed) = crate::tests::support::folder_for_programs("editors");
+        let folder = crate::tests::support::program_dir("editors");
         let editor = |name: &str, script: &str| {
             let cli = folder.join(name);
             fs::write(&cli, format!("#!/bin/sh\n{script}\n")).unwrap();

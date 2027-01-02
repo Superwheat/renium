@@ -227,15 +227,7 @@ impl FpsController {
         let mut bytes = [0u8; PARAM_SIZE];
         put_u32(&mut bytes, 0, PARAM_SIZE as u32);
         put_u32(&mut bytes, 4, 1);
-        put_u32(
-            &mut bytes,
-            8,
-            match action {
-                Action::Status => 0,
-                Action::Default => 1,
-                Action::Unlock => 2,
-            },
-        );
+        put_u32(&mut bytes, 8, action.code());
         put_u32(&mut bytes, 12, self.layout.frame_counter_offset);
         put_u32(&mut bytes, 16, self.layout.throttle_count_offset);
         put_u32(&mut bytes, 20, self.layout.reset_counter_value as u32);
@@ -249,6 +241,7 @@ impl FpsController {
             32,
             self.studio_base + self.layout.should_skip_rva,
         );
+        put_u32(&mut bytes, 48, action.most());
 
         let mut remote = self.process.allocate(PARAM_SIZE)?;
         self.process.write(remote.address, &bytes)?;
@@ -294,13 +287,13 @@ impl FpsController {
     }
 
     pub(crate) fn step(&mut self, action: Action) -> Result<FpsState> {
-        if action == Action::Unlock && !self.active_is_current {
+        if action.holds() && !self.active_is_current {
             self.upgrade_active_helper()?;
         }
         let state = self.run_step_on(self.active_entry, action)?;
         match action {
-            Action::Unlock if state.unlocked => self.owns_unlock = true,
             Action::Default => self.owns_unlock = false,
+            _ if state.unlocked && action.holds() => self.owns_unlock = true,
             _ => {}
         }
         Ok(state)

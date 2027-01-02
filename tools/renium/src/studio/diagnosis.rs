@@ -1887,6 +1887,13 @@ mod tests {
             .env(crate::studio::headless::SESSION_VARIABLE, &session)
             .spawn()
             .unwrap();
+        // It shows a moment after the program began.
+        let environment = format!("/proc/{}/environ", engine.id());
+        let is_shown = (0..1000).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            std::fs::read(&environment).is_ok_and(|shown| !shown.is_empty())
+        });
+        assert!(is_shown);
         let [windowless, usual] = [engine.id(), 14].map(verdict);
         engine.kill().unwrap();
         engine.wait().unwrap();

@@ -5,11 +5,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::thread;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
-use super::network::Preset;
+use super::network::Every;
 use super::result_text::compact_value;
 use super::{PlayLaunchPlan, Saves, SavesMode};
 use crate::daemon::{Caller, is_process_alive, request_caller};
@@ -62,18 +62,20 @@ struct Session {
     /// The command that is ending it now.
     stopping: Option<(&'static str, Event)>,
     ended: Option<End>,
-    /// The connection the session was started with.
-    net: Option<Preset>,
+    /// What every player of the session was started with.
+    every: Every,
     /// The connection `rbx net set` gave each player, by name.
     network: BTreeMap<String, Value>,
     outdated: bool,
     changed: Vec<String>,
     /// The scripts it tries in place of the project's.
     trial: Option<(String, String)>,
+    /// The other agents that were told of them, and when they last were.
+    told_trial: HashMap<String, Instant>,
+    /// Whether every command in it fails once the game raised an error.
+    fails_on_errors: bool,
     /// Whether its one player has a server of its own for these alone.
     lent: bool,
-    /// The agents that know of them.
-    told_trial: HashSet<String>,
     /// The agents in it, each with how many of `changed` it was told of.
     agents: HashMap<String, usize>,
     /// The agents that were not told yet that the session they worked in, the
@@ -91,7 +93,7 @@ pub(super) fn began(
     edit_runtime_id: &str,
     plan: PlayLaunchPlan,
     mut saves: Saves,
-    net: Option<Preset>,
+    every: Every,
 ) {
     if saves.mode == SavesMode::Fresh {
         saves.mode = SavesMode::Copy;
@@ -117,13 +119,14 @@ pub(super) fn began(
             servers: Vec::new(),
             stopping: None,
             ended: None,
-            net,
+            every,
             network: BTreeMap::new(),
             outdated: false,
             changed: Vec::new(),
             trial: None,
+            told_trial: HashMap::new(),
+            fails_on_errors: false,
             lent: false,
-            told_trial: HashSet::new(),
             lost,
         },
     );
@@ -136,7 +139,43 @@ pub(super) fn tries(edit_runtime_id: &str, asked: &str, said: &str, lent: bool) 
     if let Some(session) = SESSIONS.lock_recover().get_mut(edit_runtime_id) {
         session.trial = Some((asked.to_string(), said.to_string()));
         session.lent = lent;
-        session.told_trial.insert(session.began.by.agent.clone());
+    }
+}
+
+/// Has every command in the session that began last fail once an error of the
+/// game came.
+pub(super) fn fail_on_errors(edit_runtime_id: &str) {
+    if let Some(session) = SESSIONS.lock_recover().get_mut(edit_runtime_id) {
+        session.fails_on_errors = true;
+    }
+}
+
+/// Whether the last session was started so, and a restart does the same.
+pub(super) fn failed_on_errors(edit_runtime_id: &str) -> bool {
+    let sessions = SESSIONS.lock_recover();
+    (sessions.get(edit_runtime_id)).is_some_and(|session| session.fails_on_errors)
+}
+
+/// The servers of a running session whose commands fail once an error came.
+pub(crate) fn failing_on_errors(edit_runtime_id: &str) -> Option<Vec<String>> {
+    let sessions = SESSIONS.lock_recover();
+    let session = sessions.get(edit_runtime_id)?;
+    (session.fails_on_errors && session.ended.is_none()).then(|| session.servers.clone())
+}
+
+/// What a start says of the session that is in its way.
+pub(super) fn in_the_way(edit_runtime_id: &str) -> String {
+    let agent = request_caller().unwrap_or_default().agent;
+    let sessions = SESSIONS.lock_recover();
+    let of_another = sessions
+        .get(edit_runtime_id)
+        .filter(|session| session.ended.is_none() && session.began.by.agent != agent);
+    match of_another {
+        Some(session) => format!(
+            "a session of another agent is running, started {} (`-w 300` waits for its end)",
+            session.began.told()
+        ),
+        None => "a session is running".to_string(),
     }
 }
 
@@ -455,8 +494,10 @@ pub(super) fn connections(edit_runtime_id: &str) -> BTreeMap<String, Value> {
     session.map_or_else(BTreeMap::new, |session| session.network.clone())
 }
 
-pub(super) fn net(edit_runtime_id: &str) -> Option<Preset> {
-    SESSIONS.lock_recover().get(edit_runtime_id)?.net
+pub(super) fn every(edit_runtime_id: &str) -> Every {
+    let sessions = SESSIONS.lock_recover();
+    let session = sessions.get(edit_runtime_id);
+    session.map_or_else(Every::default, |session| session.every)
 }
 
 pub(super) fn launched_as(edit_runtime_id: &str) -> Option<(PlayLaunchPlan, Saves)> {
@@ -467,27 +508,43 @@ pub(super) fn launched_as(edit_runtime_id: &str) -> Option<(PlayLaunchPlan, Save
 
 /// What the agent of this request does not know yet of the session it works
 /// in: that it replaced the one the agent used, and that it runs old code. A
-/// `test` of old code is told so each time.
+/// `test` of old code is told so each time. Nothing counts as told that a
+/// command threw away.
 pub(crate) fn news(edit_runtime_id: &str, tests: bool) -> Vec<String> {
+    const AGAIN: Duration = Duration::from_secs(10);
     let caller = request_caller().unwrap_or_default();
     let mut sessions = SESSIONS.lock_recover();
     let Some(session) = sessions.get_mut(edit_runtime_id) else {
         return Vec::new();
     };
     let mut news = Vec::new();
+    if !tests && !caller.hears {
+        session.agents.entry(caller.agent).or_default();
+        return news;
+    }
     if caller.process != session.began.by.process && session.lost.remove(&caller.agent) {
         news.push(format!(
             "This is a new Play, started {}; what was set up in the last one is gone",
             session.began.told()
         ));
     }
-    if let Some((asked, said)) = &session.trial
-        && (session.told_trial.insert(caller.agent.clone()) || tests)
-    {
-        news.push(format!(
-            "This Play, started {}, does not run the project's scripts but tries others, with {asked}: {said}. `rbx play -r` starts the project's",
-            session.began.told()
-        ));
+    let is_own = session.began.by.agent == caller.agent;
+    if let Some((asked, said)) = session.trial.as_ref().filter(|_| tests || !is_own) {
+        let began = session.began.told();
+        let known = session.told_trial.get(&caller.agent);
+        let again = known.is_none_or(|at| at.elapsed() >= AGAIN);
+        if known.is_none() || tests {
+            news.push(format!(
+                "This Play, started {began}, does not run the project's scripts but tries others, with {asked}: {said}. `rbx play -r` starts the project's"
+            ));
+        } else if again {
+            news.push(format!(
+                "Still the Play of another agent that tries scripts with {asked}, started {began}"
+            ));
+        }
+        if again {
+            (session.told_trial).insert(caller.agent.clone(), Instant::now());
+        }
     }
     let told = session.agents.entry(caller.agent).or_default();
     if *told < session.changed.len() || tests && *told > 0 {
@@ -528,7 +585,14 @@ mod tests {
                 mode: SavesMode::Real,
                 block_http: false,
             };
-            began(Instant::now(), 7, window, PlayLaunchPlan::Play, saves, None);
+            began(
+                Instant::now(),
+                7,
+                window,
+                PlayLaunchPlan::Play,
+                saves,
+                Every::default(),
+            );
         };
         let hears = |agent: &str, process: u32| by(agent, process, "l", || news(window, false));
         let nothing = Vec::<String>::new();
@@ -570,6 +634,58 @@ mod tests {
     }
 
     #[test]
+    fn whoever_works_in_a_trial_of_another_agent_keeps_hearing_of_it() {
+        let window = "trial-window";
+        by("ann", 1, "play -s --with ../new", || {
+            let saves = Saves {
+                mode: SavesMode::Real,
+                block_http: false,
+            };
+            began(
+                Instant::now(),
+                7,
+                window,
+                PlayLaunchPlan::Play,
+                saves,
+                Every::default(),
+            );
+            tries(window, "--with ../new", "Shop.luau is another", false);
+        });
+        let hears = |agent: &str| by(agent, 2, "lc", || news(window, false));
+        let unread = crate::daemon::fixture_request_notices(Caller {
+            agent: "bob".to_string(),
+            ..Caller::default()
+        });
+        assert!(news(window, false).is_empty());
+        unread();
+        assert!(hears("ann").is_empty());
+        assert_eq!(
+            hears("bob"),
+            [
+                "This Play, started 0 s ago by `rbx play -s --with ../new`, does not run the project's scripts but tries others, with --with ../new: Shop.luau is another. `rbx play -r` starts the project's"
+            ]
+        );
+        assert!(hears("bob").is_empty());
+        let earlier = Instant::now() - Duration::from_secs(11);
+        let mut sessions = SESSIONS.lock_recover();
+        let session = sessions.get_mut(window).unwrap();
+        session.told_trial.insert("bob".to_string(), earlier);
+        drop(sessions);
+        assert_eq!(
+            hears("bob"),
+            [
+                "Still the Play of another agent that tries scripts with --with ../new, started 0 s ago by `rbx play -s --with ../new`"
+            ]
+        );
+        assert_eq!(
+            by("bob", 3, "play -s", || in_the_way(window)),
+            "a session of another agent is running, started 0 s ago by `rbx play -s --with ../new` (`-w 300` waits for its end)"
+        );
+        let own = by("ann", 3, "play -s", || in_the_way(window));
+        assert_eq!(own, "a session is running");
+    }
+
+    #[test]
     fn the_next_window_of_a_project_takes_over_the_session_of_a_closed_studio() {
         let start = |agent: &str, window: &str, project: &str| {
             let _selection =
@@ -585,7 +701,7 @@ mod tests {
                     window,
                     PlayLaunchPlan::Multi(2),
                     saves,
-                    None,
+                    Every::default(),
                 )
             });
         };

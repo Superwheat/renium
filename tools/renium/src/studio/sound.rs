@@ -732,6 +732,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn what_is_wrong_with_each_sound_stands_together() {
+        let mut result = json!({ "ok": true });
+        tell(&mut result, "music", (json!("even"), Vec::new()));
+        assert_eq!(result, json!({ "ok": true, "music": "even" }));
+        tell(
+            &mut result,
+            "shot",
+            (json!("loud"), vec!["crackles".into()]),
+        );
+        tell(&mut result, "door", (json!("cut"), vec!["clicks".into()]));
+        assert_eq!(result["soundsWrong"], json!(["clicks", "crackles"]));
+    }
+
+    #[test]
     fn a_sound_file_is_told_in_a_line() {
         let quiet = |seconds| tone(seconds, -200.0);
         let step = [

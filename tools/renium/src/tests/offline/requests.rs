@@ -9,7 +9,7 @@ use crate::tests::web::{Asked, Web};
 static ASKED: Mutex<Vec<(String, Value)>> = Mutex::new(Vec::new());
 
 /// The words of a command line; what stands in single quotes is one.
-fn words(line: &str) -> Vec<String> {
+pub(super) fn words(line: &str) -> Vec<String> {
     let mut words = Vec::new();
     for (at, part) in line.split('\'').enumerate() {
         match at % 2 {
@@ -124,7 +124,8 @@ fn options_reach_studio() {
     while let Some(line) = lines.next() {
         let mut expected = Vec::new();
         while let Some(below) = lines.next_if(|line| line.starts_with("  ")) {
-            expected.push(below.to_owned());
+            let heard = !cfg!(target_os = "macos");
+            expected.push(below.replace("NOT_ON_A_MAC", &heard.to_string()));
         }
         let root = fx.path("");
         let args = words(line)

@@ -3573,6 +3573,20 @@ fn a_store_edit_notes_the_values_its_push_sends_and_reads_back() {
 }
 
 #[test]
+fn a_model_that_went_along_with_its_holder_is_not_read_back_where_it_was_put() {
+    let document = settings_document(vec![
+        settings_instance("root", "Workspace", "Workspace", None),
+        settings_instance("car", "Car", "Model", Some(0)),
+        settings_instance("door", "Door", "Model", Some(1)),
+    ]);
+    let mut edits = crate::bytecode::assign::Edits::new(true);
+    edits.note_place(&document, 2, ("Position", &json!("the door's")), &[]);
+    edits.note_place(&document, 1, ("Position", &json!("the car's")), &[2]);
+    let read = edits.split().1;
+    assert_eq!(json!(read.places), json!({ "car": "the car's" }));
+}
+
+#[test]
 fn pushed_batch_finds_renamed_moved_and_removed_instances_by_their_old_paths() {
     let fx = Fixture::new("batch-ops-push");
     let outcome = batch_outcome(

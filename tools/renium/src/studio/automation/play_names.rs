@@ -3,6 +3,7 @@
 //! failed read could have meant.
 use std::collections::HashMap;
 
+use full_moon::ast::luau::{ConstAssignment, ConstFunction};
 use full_moon::ast::{Expression, Field, LastStmt, Parameter, Prefix, Stmt, Var};
 use full_moon::node::Node;
 use full_moon::tokenizer::TokenReference;
@@ -93,6 +94,14 @@ impl Visitor for FreeNames {
         self.declare([node.name()]);
     }
 
+    fn visit_const_assignment_end(&mut self, node: &ConstAssignment) {
+        self.declare(node.names());
+    }
+
+    fn visit_const_function(&mut self, node: &ConstFunction) {
+        self.declare([node.name()]);
+    }
+
     fn visit_function_declaration(&mut self, node: &ast::FunctionDeclaration) {
         let name = node.name();
         let Some(first) = name.names().iter().next() else {
@@ -129,8 +138,10 @@ impl Visitor for FreeNames {
     fn visit_repeat(&mut self, node: &ast::Repeat) {
         self.scopes.push(HashSet::new());
         for statement in node.block().stmts() {
-            if let Stmt::LocalAssignment(local) = statement {
-                self.declare(local.names());
+            match statement {
+                Stmt::LocalAssignment(local) => self.declare(local.names()),
+                Stmt::ConstAssignment(local) => self.declare(local.names()),
+                _ => {}
             }
         }
     }
@@ -747,6 +758,11 @@ mod tests {
             ("local Coins = 1 print(Coins, workspace.Coins)", ""),
             ("return game.Players.me, shared.Coins, { p1 = 2 }", ""),
             ("local function walk(p1) return p1, walk end", ""),
+            (
+                "const Coins = 1 const function pay() return Coins, pay end",
+                "",
+            ),
+            ("repeat const done = check() until done", "check"),
             ("function reset() end reset()", ""),
             ("Total = 0 Total += 1 return Total", ""),
             (

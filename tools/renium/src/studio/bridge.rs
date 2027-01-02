@@ -208,7 +208,6 @@ pub(crate) fn is_editor_method(method: &str) -> bool {
             "getStudioChangeState"
                 | "verifyPushProof"
                 | "requestProtectedWriteReview"
-                | "configurePropertyCandidates"
                 | "setExportOptions"
                 | "recordSyncCompletion"
         )
@@ -661,11 +660,7 @@ pub(crate) fn merge_team_create(values: impl Iterator<Item = Option<bool>>) -> O
     values.flatten().max()
 }
 
-#[derive(Default)]
-pub(crate) struct SourceBatchMap {
-    pub(crate) by_index: HashMap<usize, String>,
-    pub(crate) by_key: HashMap<String, String>,
-}
+pub(crate) type SourcesByIndex = HashMap<usize, String>;
 
 pub(crate) struct BridgeSocket {
     pub(crate) port: u16,
@@ -1851,6 +1846,24 @@ impl BridgeServer {
             (snapshot.bridge_info.runtime_id == runtime_id)
                 .then(|| normalize_bridge_role(Self::bridge_role_key_base(&snapshot.role_key)))
         })
+    }
+
+    /// Runs `then` once a runtime has been gone for some seconds.
+    pub(crate) fn when_gone(&self, runtime_id: String, then: impl FnOnce() + Send + 'static) {
+        let (channels, alive) = (self.channels.clone(), Arc::clone(&self.alive));
+        thread::spawn(move || {
+            let mut gone = 0;
+            while gone < 3 && alive.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_secs(1));
+                let is_there = channels.iter().any(|channel| {
+                    let known = channel.snapshots.lock_recover();
+                    let mut known = known.values();
+                    known.any(|snapshot| snapshot.bridge_info.runtime_id == runtime_id)
+                });
+                gone = if is_there { 0 } else { gone + 1 };
+            }
+            then();
+        });
     }
 
     /// The launch of the Play that a runtime belongs to.
@@ -5082,9 +5095,9 @@ impl BridgeServer {
         lease_id: Option<&str>,
     ) -> Result<BridgeResponse> {
         let _profile = crate::app::profile::span(&format!("bridge request {method}"));
-        if let Some(pid) = socket.studio_pid {
-            crate::studio::headless::note_use(pid);
-        }
+        let timeout = timeout.unwrap_or_else(|| bridge_response_timeout(method));
+        let _in_use =
+            (socket.studio_pid).and_then(|pid| crate::studio::headless::note_use(pid, timeout));
         #[cfg(not(target_os = "macos"))]
         let _settings_change = socket
             .studio_pid
@@ -5097,7 +5110,6 @@ impl BridgeServer {
                 OnDrop::new(note)
             });
         let started = Instant::now();
-        let timeout = timeout.unwrap_or_else(|| bridge_response_timeout(method));
         if timeout.is_zero() {
             return Err(BridgeResponseTimeout(format!(
                 "Bridge response timed out before {method}"
