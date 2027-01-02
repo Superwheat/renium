@@ -1615,3 +1615,26 @@ fn keep_values(now: &mut Value, was: &Value) {
         _ => {}
     }
 }
+
+#[test]
+fn values_that_stay_behind_are_put_back_where_the_same_instance_stands() {
+    let was = json!({"className": "Folder", "children": [
+        {"name": "Door", "className": "Part", "properties": {"Transparency": 0}},
+        {"name": "Old", "className": "Part", "attributes": {"Level": 1}},
+    ]});
+    let mut now = json!({"className": "Folder", "properties": {"Archivable": false}, "children": [
+        {"name": "Door", "className": "Part", "properties": {"Transparency": 1}, "attributes": {"Level": 3}},
+        {"name": "New", "className": "Part", "attributes": {"Level": 2}},
+        {"name": "Last", "className": "Part"},
+    ]});
+    keep_values(&mut now, &was);
+    let kept = json!({"className": "Folder", "children": [
+        {"name": "Door", "className": "Part", "properties": {"Transparency": 0}},
+        {"name": "New", "className": "Part", "attributes": {"Level": 2}},
+        {"name": "Last", "className": "Part"},
+    ]});
+    assert_eq!(now, kept);
+    assert!(!holds_code(&now));
+    now["children"][1]["children"] = json!([{"name": "Main", "ClassName": "LocalScript"}]);
+    assert!(holds_code(&now));
+}

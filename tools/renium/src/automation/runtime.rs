@@ -4289,7 +4289,6 @@ struct LiveOperationOptions {
     settle_paths: Vec<PathBuf>,
     notify_paths: Vec<PathBuf>,
     queue_paths: Vec<PathBuf>,
-    baseline_paths: Vec<PathBuf>,
     acknowledged_side: Option<BaselineSide>,
     file_writes: Option<String>,
     event_wait_seconds: Option<f64>,
@@ -4343,7 +4342,6 @@ impl LiveOperationOptions {
             settle_paths: paths("settlePaths"),
             notify_paths: paths("notifyPaths"),
             queue_paths: paths("queuePaths"),
-            baseline_paths: paths("baselinePaths"),
             acknowledged_side,
             file_writes: object
                 .get("fileWrites")
@@ -4464,16 +4462,6 @@ fn handle_managed_live_status_command(
                 context.id,
                 options.notify_paths.iter().cloned(),
             )
-        })));
-    }
-    if !options.baseline_paths.is_empty() {
-        let baselines = state
-            .live_sync()
-            .baseline_files(context, &options.baseline_paths)
-            .map_err(automation_failure)?;
-        return Ok(Some(json!({
-            "daemon": state.live_sync().status(context.id),
-            "baselines": baselines,
         })));
     }
     Ok(None)

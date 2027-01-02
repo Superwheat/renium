@@ -2252,26 +2252,9 @@ mod review_threshold_tests {
     use super::*;
     use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs};
     use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
+    use crate::tests::support::bound_to as context;
     use std::thread;
     use tungstenite::{Message, WebSocket, protocol::Role};
-
-    fn context(root: &Path) -> BoundContext {
-        BoundContext {
-            id: 1,
-            initialized: true,
-            project: root.display().to_string(),
-            root: root.display().to_string(),
-            experience: root.display().to_string(),
-            source: root.join("src").display().to_string(),
-            resource_lease: None,
-            place_id: Some(20),
-            game_id: Some(10),
-            selector: String::new(),
-            runtime_id: Some("staged-review".into()),
-            plugin_build: None,
-            fingerprint: String::new(),
-        }
-    }
 
     #[test]
     fn a_staged_push_reviews_against_the_authored_projects_threshold() {

@@ -3711,3 +3711,19 @@ impl ReconcilePushPlan {
             && self.extra_property_changes.is_empty()
     }
 }
+
+#[test]
+fn a_pull_reads_the_service_again_that_something_came_from() {
+    let stopped = |stores: &[&str]| {
+        let stores = stores.iter().map(PathBuf::from).collect();
+        anyhow::Error::from(crate::snapshot::export::CameFromUnread(stores))
+    };
+    let captured = BTreeSet::from(["Workspace".to_string()]);
+    let [inside, outside] = [
+        "instances/Workspace/Map.renium",
+        "instances/Lighting.renium",
+    ];
+    assert!(came_from_within(&stopped(&[inside]), &captured));
+    assert!(!came_from_within(&stopped(&[inside, outside]), &captured));
+    assert!(!came_from_within(&anyhow::anyhow!("gone"), &captured));
+}

@@ -658,3 +658,22 @@ fn runs_alone_with(test: &str, environment: &[(&str, &str)]) -> bool {
     assert!(said.contains(" 1 passed;"), "{test} by itself: {said}");
     false
 }
+
+/// A session of the project at `root` with a place.
+pub(crate) fn bound_to(root: &Path) -> crate::automation::BoundContext {
+    crate::automation::BoundContext {
+        id: 1,
+        initialized: true,
+        project: root.display().to_string(),
+        root: root.display().to_string(),
+        experience: root.display().to_string(),
+        source: root.join("src").display().to_string(),
+        resource_lease: None,
+        place_id: Some(20),
+        game_id: Some(10),
+        selector: String::new(),
+        runtime_id: Some("staged-review".into()),
+        plugin_build: None,
+        fingerprint: String::new(),
+    }
+}

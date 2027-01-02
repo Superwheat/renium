@@ -4528,45 +4528,6 @@ impl Coordinator {
         })
     }
 
-    pub(crate) fn baseline_files(
-        &self,
-        context: &BoundContext,
-        key: &str,
-        paths: &[PathBuf],
-    ) -> Result<BTreeMap<String, String>> {
-        let pair_lock = self.pair_lock(key);
-        let _pair = pair_lock.lock_recover();
-        let record = load_record(context, key)?.context("Reconciliation state is missing")?;
-        let baseline = record
-            .baseline
-            .as_ref()
-            .context("Reconciliation baseline is missing")?;
-        let root = Path::new(&context.root);
-        let requested = paths
-            .iter()
-            .filter_map(|requested| {
-                let absolute = absolutize_under(root, requested);
-                let relative = absolute.strip_prefix(root).ok()?.to_path_buf();
-                Some((absolute, relative))
-            })
-            .collect::<Vec<_>>();
-        let scopes = requested
-            .iter()
-            .map(|(_, relative)| relative.clone())
-            .collect::<Vec<_>>();
-        let baseline = baseline.load_scopes(root, key, &scopes)?;
-        let mut files = BTreeMap::new();
-        for (absolute, relative) in requested {
-            let Some(SnapshotEntry::File(bytes)) = baseline.entries.get(&relative) else {
-                continue;
-            };
-            let content = String::from_utf8(bytes.to_vec())
-                .with_context(|| format!("Baseline file {} is not UTF-8", relative.display()))?;
-            files.insert(absolute.to_string_lossy().into_owned(), content);
-        }
-        Ok(files)
-    }
-
     pub(crate) fn claim_target(&self, identity: &PairIdentity) -> Option<String> {
         let mut owners = self.owners.lock_recover();
         let target = identity.target_key();
@@ -5181,6 +5142,42 @@ fn prepared_studio_settings_changes(
 #[cfg(test)]
 mod decision_tests {
     use super::*;
+
+    #[test]
+    fn a_refused_decision_says_what_became_of_its_conflict() {
+        let conflict = |id: &str, field: &str, detail: &str| -> Conflict {
+            let conflict = json!({
+                "id": id, "kind": "property", "path": "instances/Workspace.renium",
+                "instance": { "id": "door", "path": "Workspace.Door" },
+                "field": field, "detail": detail,
+            });
+            serde_json::from_value(conflict).unwrap()
+        };
+        let listed = [
+            conflict("aa", "Size", "Size of Door: 1 or 2"),
+            conflict("bb", "Color", "Color of Door"),
+            conflict("cc", "Name", "Name of Door"),
+        ];
+        let open = [
+            conflict("dd", "Size", "Size of Door: 1 or 3"),
+            conflict("cc", "Name", "Name of Door"),
+        ];
+        let refusal = RefusedDecisions {
+            reasons: vec!["ee cannot be decided".into()],
+            unknown: ["aa", "bb", "cc", "ff"].map(str::to_string).into(),
+            open: Vec::new(),
+        };
+        let unknown = unknown_decisions_message(&["ff"]);
+        assert_eq!(
+            refusal_message(&refusal, &listed, &open),
+            format!(
+                "ee cannot be decided; Conflict aa changed since it was listed; it is dd now: Size of Door: 1 or 3; \
+                 Conflict bb is no longer open: Color of Door; \
+                 These decisions cannot be applied together, decide another side for one of them: cc Name of Door; \
+                 {unknown}; nothing was applied"
+            )
+        );
+    }
 
     fn setup(
         decisions: &[(&str, ConflictSide)],
