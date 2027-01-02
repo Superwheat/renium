@@ -1000,7 +1000,188 @@ fn print_followed_console_entries(args: &PluginConsoleOutputArgs, result: &Value
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
+
     use super::*;
+
+    fn asked(args: &[&str]) -> PluginConsoleOutputArgs {
+        PluginConsoleOutputArgs::parse_from(["co"].iter().chain(args))
+    }
+
+    #[test]
+    fn the_consoles_of_a_test_read_as_one_text() {
+        let error =
+            |message: &str| json!({ "type": "MessageError", "message": message, "unix": 7 });
+        let print = json!({ "type": "MessageOutput", "message": "hi" });
+        let own = json!({ "ok": true, "count": 1, "hasMore": false, "truncated": true, "entries": [error("no")] });
+        let mut all = json!({
+            "server": own,
+            "clients": [
+                own,
+                { "player": 2, "entries": [] },
+                { "player": 3, "error": "it closed" },
+                { "entries": [print] },
+            ],
+        });
+        compact_all_console_result(&mut all);
+        let short = json!({ "truncated": true, "entries": [{ "type": "error", "message": "no" }] });
+        assert_eq!([&all["server"], &all["clients"][0]], [&short, &short]);
+        let text = "server console:\n[error] no\nclient 1 console: the same as the server's\nclient 2 console: empty\nclient 3 console: error: it closed\nclient 4 console:\n[print] hi";
+        assert_eq!(format_all_console_text(&all, Rest::Asked), text);
+
+        let failed = |id: u32| error(&format!("No sound rbxassetid://{id}"));
+        let many =
+            json!({ "server": { "entries": (100_001..=100_010).map(failed).collect::<Value>() } });
+        let listed = format_all_console_text(&many, Rest::Listed);
+        assert!(listed.contains("100009 and 1 more)\n`rbx co --all --level error -n 1000` lists"));
+        for rest in [Rest::Asked, Rest::Gone] {
+            let told = format_all_console_text(&many, rest);
+            assert!(told.ends_with("100009, 100010)"), "{told}");
+        }
+        all["server"]["leftOut"] = json!(3);
+        for (rest, note) in [
+            (
+                Rest::Asked,
+                "Older lines are left out; a larger -n shows them",
+            ),
+            (Rest::Gone, "-n 1000` lists them"),
+        ] {
+            let told = format_all_console_text(&all, rest);
+            assert!(told.ends_with(note), "{told}");
+        }
+    }
+
+    #[test]
+    fn a_console_text_begins_with_what_goes_on_from_it() {
+        let read = json!({ "ok": true, "entries": [], "folded": 2, "epoch": "a", "nextSeq": 4, "matched": 1 });
+        let header = console_text_header(&read, 0);
+        assert_eq!(header, json!({ "nextSeq": 4, "matched": 1 }));
+        assert_eq!(console_text_header(&read, 3)["epoch"], "a");
+    }
+
+    #[test]
+    fn a_followed_console_goes_on_after_its_last_line_and_anew_in_another_play() {
+        let args = asked(&["-f", "--interval-ms", "1"]);
+        let (mut epoch, mut since, mut from_oldest) = (None, 5, false);
+        let mut next = |answer: Value| {
+            handle_console_follow_result(&args, &answer, &mut epoch, &mut since, &mut from_oldest)
+                .unwrap();
+            (since, from_oldest)
+        };
+        let first = json!({ "epoch": "a", "nextSeq": 9, "hasMore": true });
+        assert_eq!(next(first), (9, false));
+        assert_eq!(next(json!({ "epoch": "a" })), (9, false));
+        let other = json!({ "epoch": "b", "nextSeq": 3 });
+        assert_eq!(next(other.clone()), (0, true), "its first lines are read");
+        assert_eq!(next(other), (3, false));
+
+        for (given, wanted) in [("1", 25), ("300", 300), ("99999", 10_000)] {
+            let interval = console_follow_interval(&asked(&["--interval-ms", given]));
+            assert_eq!(interval, Duration::from_millis(wanted));
+        }
+        for (message, goes_on) in [
+            ("Connection reset by peer", true),
+            ("The daemon control endpoint is unavailable", true),
+            ("Bridge read failed", true),
+            ("Timed out: multiple Studio windows are open", false),
+            ("No player matched 'Bob'", false),
+            ("--grep takes a regex", false),
+        ] {
+            let error = anyhow::anyhow!("{message}").context("co");
+            assert_eq!(
+                is_transient_console_follow_error(&error),
+                goes_on,
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_limit_keeps_the_errors_of_scripts_before_others() {
+        let entry = |kind: &str, message: &str| json!({ "type": kind, "message": message });
+        let mut own = entry("MessageError", "attempt to index nil");
+        own["where"] = json!("Script 'Workspace.Main', Line 3");
+        let waits = format!("{INFINITE_YIELD}'Workspace:WaitForChild(\"Chest\")'");
+        let console = json!({ "entries": [
+            own,
+            entry("MessageError", "Failed to load sound"),
+            entry("MessageError", "Failed to load mesh"),
+            entry("MessageWarning", &waits),
+            entry("MessageWarning", "slow"),
+            entry("MessageOutput", "a.b"),
+            entry("MessageOutput", "a.b"),
+            entry("MessageOutput", "aXb"),
+        ] });
+        let read = |args: &[&str], level: Option<&str>| {
+            let mut args = asked(args);
+            args.level.extend(level.map(str::to_string));
+            let read = filtered_console_result(&args, console.clone()).unwrap();
+            let entries = read["entries"].as_array().unwrap().iter();
+            let messages = entries.map(|entry| entry["message"].as_str().unwrap().to_string());
+            (messages.collect::<Vec<_>>(), read)
+        };
+        let (shown, told) = read(&["--level", "error", "-n", "2"], None);
+        assert_eq!(shown, ["attempt to index nil", "Failed to load mesh"]);
+        assert_eq!(
+            [&told["scanned"], &told["matched"], &told["leftOut"]],
+            [8, 3, 1]
+        );
+        assert_eq!(read(&["--level", "warning"], None).0, [&waits, "slow"]);
+        assert_eq!(read(&["--level", "error"], Some(STALLS)).0.len(), 4);
+        let (shown, told) = read(&["--level", "output", "-F", "--grep", "A.B"], None);
+        assert_eq!((shown, &told["folded"]), (vec!["a.b".into()], &json!(1)));
+        assert_eq!(read(&["--grep", "^a.b$"], None).0, ["a.b", "aXb"]);
+        let (shown, told) = read(&["-n", "1"], None);
+        assert_eq!(shown, ["aXb"]);
+        assert!(told["scanned"].is_null() && told["leftOut"] == 7);
+    }
+
+    #[test]
+    fn all_consoles_are_read_at_once_and_one_that_fails_says_so() {
+        use crate::studio::automation::play_state_tests::data_model;
+        use crate::studio::bridge::routing_tests::{edit_info, fixture, play_info};
+        use crate::studio::bridge::{BRIDGE_ROLE_PLAY_CLIENT, BRIDGE_ROLE_PLAY_SERVER};
+        let bridge = fixture();
+        data_model(
+            &bridge,
+            edit_info("edit", 20),
+            |_: &Value| json!({ "ok": true }),
+        );
+        for (runtime, player) in [("server", ""), ("bob", "Bob"), ("ann", "Ann")] {
+            let role = match player {
+                "" => BRIDGE_ROLE_PLAY_SERVER,
+                _ => BRIDGE_ROLE_PLAY_CLIENT,
+            };
+            let info = play_info(runtime, "edit", role, player, 20);
+            data_model(&bridge, info, move |asked: &Value| match runtime {
+                "bob" => json!({ "ok": false, "error": "it is leaving" }),
+                _ => json!({ "ok": true, "entries": [{
+                    "type": "MessageOutput",
+                    "message": format!("{runtime} {} {}", asked["limit"], asked["sinceSeq"]),
+                }] }),
+            });
+        }
+        let args = asked(&["--all", "-n", "7", "--since-seq", "2"]);
+        let all = get_console_output_result(&args, &bridge).unwrap();
+        let said = |side: &Value| side["entries"][0]["message"].clone();
+        assert_eq!(said(&all["server"]), "server 7 2");
+        let clients = all["clients"].as_array().unwrap();
+        assert_eq!(clients.len(), 2);
+        let of = |player: u64| clients.iter().find(|client| client["player"] == player);
+        assert_eq!(said(of(1).unwrap()), "ann 7 2");
+        assert_eq!(
+            of(2).unwrap(),
+            &json!({ "player": 2, "error": "it is leaving" })
+        );
+        let one = get_console_output_result(&asked(&["-p", "1"]), &bridge).unwrap();
+        assert_eq!(said(&one), "ann 50 0");
+        let filtered = get_console_output_result(&asked(&["--server", "--grep", "s"]), &bridge);
+        assert_eq!(
+            said(&filtered.unwrap()),
+            "server 1000 0",
+            "-n counts the matches"
+        );
+    }
 
     #[test]
     fn a_start_tells_the_waits_whose_child_is_missing_still() {

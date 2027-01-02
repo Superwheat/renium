@@ -1247,7 +1247,12 @@ end
 
 #[test]
 fn a_build_tells_what_the_typescript_compiler_printed() {
-    let fx = empty_folder("typescript-errors");
+    // The compiler is a program of this folder.
+    #[cfg(unix)]
+    let root = crate::tests::support::program_dir("typescript-errors");
+    #[cfg(windows)]
+    let root = temp_dir("typescript-errors");
+    let fx = Fixture { root };
     let compiler = if cfg!(windows) {
         (
             "node_modules/.bin/rbxtsc.cmd",

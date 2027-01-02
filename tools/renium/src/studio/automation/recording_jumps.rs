@@ -931,6 +931,25 @@ mod tests {
 
     const SIZE: (usize, usize) = (640, 360);
 
+    #[test]
+    fn a_jump_is_told_for_the_part_of_the_picture_that_is_asked_for() {
+        let mut jump = Jump::new(9, Kind::Shows(2), [0.25, 0.5, 0.25, 0.25], 1.0);
+        for (part, is_in) in [
+            ([0.0, 0.0, 1.0, 1.0], true),
+            ([0.4, 0.6, 0.5, 0.1], true),
+            ([0.5, 0.5, 0.5, 0.5], false),
+            ([0.0, 0.0, 1.0, 0.5], false),
+        ] {
+            assert_eq!(jump.is_in(part), is_in, "{part:?}");
+        }
+        assert_eq!(jump.region((400, 200)), [100, 100, 100, 50]);
+        assert_eq!(jump.frames(), [8, 9, 11]);
+        jump.kind = Kind::Stays;
+        assert_eq!(jump.frames(), [8, 9, 10]);
+        let half = shared([0.0, 0.0, 0.5, 1.0], [0.25, 0.0, 0.5, 1.0]);
+        assert!((half - 1.0 / 3.0).abs() < 1e-6, "{half}");
+    }
+
     /// A film in which `draw` paints rectangles over a ground with a pattern
     /// that moves by `pan` pixels a picture.
     fn film(

@@ -268,4 +268,68 @@ mod tests {
         let awaited = awaited_child(yields);
         assert_eq!(awaited, Some(("Workspace".into(), "Chest".into())));
     }
+
+    #[test]
+    fn a_pushed_script_that_waits_for_what_nothing_adds_ends_the_wait() {
+        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture, play_info};
+        use crate::studio::bridge::{BRIDGE_ROLE_PLAY_SERVER, bind_request_edit_runtime};
+        use tungstenite::{Message, WebSocket, protocol::Role};
+
+        let root = crate::tests::support::temp_dir("pushed-waits");
+        let folder = root.join("src/ServerScriptService");
+        std::fs::create_dir_all(&folder).unwrap();
+        let script = folder.join("Bonus.server.luau");
+        std::fs::write(&script, "workspace:WaitForChild(\"Chest\")\n").unwrap();
+        let pushed = PushedScripts::new(&root, [script]);
+        let bridge = fixture();
+        let _edit = connect(&bridge, 0, edit_info("edit", 1));
+        let server = play_info("server", "edit", BRIDGE_ROLE_PLAY_SERVER, "", 1);
+        let server = connect(&bridge, 1, server);
+        let studio = std::thread::spawn(move || {
+            let mut socket = WebSocket::from_raw_socket(server, Role::Client, None);
+            let mut asked = Vec::new();
+            while let Ok(Message::Text(text)) = socket.read() {
+                let request: Value = serde_json::from_str(&text).unwrap();
+                let params = &request["params"];
+                let result = if request["method"] == "explainMissing" {
+                    asked.push(params["asked"].clone());
+                    let lasting = asked.len() == 2;
+                    json!({ "answers": [{ "lasting": lasting, "reason": "no Chest yet" }] })
+                } else {
+                    assert_eq!(request["method"], "getConsoleOutput");
+                    let warning = json!({
+                        "type": "MessageWarning",
+                        "message": "Infinite yield possible on 'Workspace:WaitForChild(\"Chest\")'",
+                        "where": "Script 'ServerScriptService.Bonus', Line 1",
+                    });
+                    let heard = params["sinceSeq"] == 7;
+                    let entries = if heard { json!([]) } else { json!([warning]) };
+                    json!({ "nextSeq": 7, "entries": entries })
+                };
+                let answer = json!({ "id": request["id"], "ok": true, "result": result });
+                let answer = Message::Text(answer.to_string().into());
+                socket.send(answer).unwrap();
+            }
+            asked
+        });
+        let _bound = bind_request_edit_runtime("edit");
+        let mut watch = Watch::default();
+        let mut look = |waited: f64| {
+            watch.look(&pushed, &bridge, waited);
+            (watch.ended(), watch.said().unwrap())
+        };
+        // It may still come, so the next look waits twice as long.
+        let (ended, said) = look(6.0);
+        assert!(!ended && !said.contains("no Chest yet"), "{said}");
+        assert!(!look(11.0).0);
+        let (ended, said) = look(12.0);
+        assert!(ended, "{said}");
+        assert!(
+            said.contains("; no Chest yet; nothing in this place is called Chest"),
+            "{said}"
+        );
+        drop(bridge);
+        let chest = json!([["Workspace", "Chest"]]);
+        assert_eq!(studio.join().unwrap(), [chest.clone(), chest]);
+    }
 }
