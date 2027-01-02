@@ -4933,3 +4933,199 @@ fn adding_a_script_that_an_earlier_add_took_in_makes_no_second_one() {
         .ok();
     assert_eq!(count("Late"), 2);
 }
+
+#[test]
+fn a_property_or_attribute_is_found_by_its_name_in_another_case() {
+    let fx = Fixture::new("other-case");
+    let store = fx.store_arg("Workspace");
+    let set = |args: &[&str]| {
+        let set = ["bs", "-f", &store, "Lobby.Door", "-p"];
+        fx.text(&[&set[..], args].concat()).ok();
+        fx.read_store("Workspace").instances[2].clone()
+    };
+    let door = set(&["owner=Bob"]);
+    assert_eq!(door.attributes["Owner"], json!("Bob"));
+    assert!(!door.attributes.contains_key("owner"));
+    // An attribute written as such is its own, whatever the property is called.
+    let door = set(&["@anchored=false"]);
+    assert_eq!(door.attributes["anchored"], json!(false));
+    assert!(!door.attributes.contains_key("Anchored"));
+    assert_eq!(door.properties["Anchored"], json!(true));
+    set(&["Fresh=1", "--scope", "property"]);
+    set(&["@fresh=5"]);
+    let door = set(&["fresh=2", "--scope", "property"]);
+    assert_eq!(door.properties["Fresh"], json!(2));
+    assert!(!door.properties.contains_key("fresh"));
+}
+
+#[test]
+fn an_edit_of_all_that_match_leaves_the_instance_it_names() {
+    let fx = Fixture::new("where-not-itself");
+    let store = fx.store_arg("Workspace");
+    let set = [
+        "bs",
+        "-f",
+        &store,
+        "--where",
+        "is:Workspace",
+        "-p",
+        "@Seen=true",
+    ];
+    let said = fx.text(&set).err();
+    assert!(said.contains("No instance under Workspace"), "{said}");
+    let rows = fx.read_store("Workspace").instances;
+    assert!(rows.iter().all(|row| !row.attributes.contains_key("Seen")));
+}
+
+#[test]
+fn an_edit_of_all_that_match_stays_below_the_instance_it_names() {
+    let fx = Fixture::new("where-scope");
+    let store = fx.store_arg("Workspace");
+    let set = |target: &[&str], value: &str| {
+        let query = ["--where", "is:Folder or is:BasePart", "-p", value];
+        let set = [&["bs", "-f", &store], target, &query].concat();
+        let matched = fx.text(&set).ok()["matched"].clone();
+        let instances = fx.read_store("Workspace").instances;
+        let marked = instances
+            .iter()
+            .filter(|row| row.attributes.contains_key("Mark"));
+        (
+            matched,
+            marked
+                .map(|row| row.settings_id.clone())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let parts = ["door", "border1", "border2"].map(String::from);
+    assert_eq!(set(&["Lobby"], "@Mark=1"), (json!(3), parts.to_vec()));
+    let all = ["lobby", "door", "border1", "border2", "cafe"].map(String::from);
+    assert_eq!(set(&[], "@Mark=2"), (json!(5), all.to_vec()));
+}
+
+#[test]
+fn a_property_batch_writes_its_values_and_nothing_into_a_read_only_link() {
+    let fx = nested_link_fixture("link-property-values");
+    let (root, batch) = (fx.path(""), fx.path("panel-edit.json"));
+    let edit = |id: &str, class: &str, path: &[&str]| {
+        let edit = json!([{
+            "service": "ReplicatedStorage", "settingsId": id, "className": class,
+            "pathSegments": path, "pathOrdinals": vec![1; path.len()],
+            "scope": "attribute", "property": "Mark", "value": "x",
+        }]);
+        fs::write(&batch, edit.to_string()).unwrap();
+        fx.text(&[
+            "bytecode-apply-property-batch",
+            "--project-root",
+            &root,
+            "--input",
+            &batch,
+            "--direction",
+            "files-to-studio",
+        ])
+    };
+    let inside = ["ReplicatedStorage", "Outer", "Shared", "Util"];
+    let refused = edit("editor:2", "ModuleScript", &inside).err();
+    assert_eq!(refused, NESTED_LINK_REFUSAL);
+    edit("editor:3", "Folder", &inside[..2]).ok();
+    let instances = fx.read_store("ReplicatedStorage").instances;
+    let marked = instances
+        .iter()
+        .filter(|row| row.attributes.contains_key("Mark"));
+    let marked = marked.map(|row| (&*row.name, &row.attributes["Mark"]));
+    assert_eq!(marked.collect::<Vec<_>>(), [("Outer", &json!("x"))]);
+}
+
+#[test]
+fn only_what_a_removal_leaves_moves_up_in_the_order_it_had() {
+    let before = settings_document(vec![
+        settings_instance("ws", "Workspace", "Workspace", None),
+        settings_instance("b", "B", "Folder", Some(0)),
+        settings_instance("a", "A", "Folder", Some(0)),
+        settings_instance("in-a", "InA", "Folder", Some(2)),
+        settings_instance("deep", "Deep", "Folder", Some(3)),
+        settings_instance("in-b", "InB", "Folder", Some(1)),
+        settings_instance("stays", "Stays", "Folder", Some(0)),
+    ]);
+    let mut after = before.clone();
+    after.instances.remove(2);
+    after.instances.remove(1);
+    for (id, parent) in [("in-a", 0), ("deep", 1), ("in-b", 0), ("stays", 0)] {
+        let mut rows = after.instances.iter_mut();
+        let row = rows.find(|row| row.settings_id == id).unwrap();
+        row.parent_index = Some(parent);
+    }
+    after.instances.swap(1, 3);
+    after.instances[2].parent_index = Some(3);
+    let kept =
+        crate::bytecode::edit::kept_instance_moves(&before, &after, Path::new("Workspace.renium"));
+    let names = kept
+        .iter()
+        .map(|(child, parent)| [child, parent].map(|path| path.path_segments.join(".")));
+    assert_eq!(
+        names.collect::<Vec<_>>(),
+        [
+            ["Workspace.A.InA", "Workspace"],
+            ["Workspace.B.InB", "Workspace"]
+        ]
+    );
+}
+
+#[test]
+fn a_batch_counts_the_stores_it_changed_and_copies_a_script_in_its_kind_of_file() {
+    let fx = Fixture::new("batch-copies");
+    let config = fx.source_path("ReplicatedStorage", 2);
+    fs::rename(&config, config.with_extension("lua")).unwrap();
+    let ops = json!([
+        {"op": "set", "path": "ReplicatedStorage.Link", "props": {"Value": "Workspace.Lobby"}},
+        {"op": "clone", "path": "ReplicatedStorage.Shared.Config", "name": "Copy"},
+    ]);
+    let result = run_batch(&fx, &ops.to_string()).unwrap();
+    assert_eq!(result["stores"], json!(1), "{result}");
+    let copy = config.with_file_name("Copy.lua");
+    assert_eq!(fs::read_to_string(copy).unwrap(), super::CONFIG_SOURCE);
+}
+
+#[test]
+fn a_copy_of_a_script_takes_no_linked_source() {
+    let fx = Fixture::new("copy-values");
+    let mut store = fx.read_store("ReplicatedStorage");
+    let linked = json!("rbxassetid://1");
+    let script = &mut store.instances[2];
+    script
+        .properties
+        .insert("LinkedSource".into(), linked.clone());
+    fx.write_store("ReplicatedStorage", &store);
+    let ops = json!([{"op": "clone", "path": "ReplicatedStorage.Shared", "name": "Copy"}]);
+    run_batch(&fx, &ops.to_string()).unwrap();
+    let store = fx.read_store("ReplicatedStorage");
+    let at = |name: &str| {
+        store
+            .instances
+            .iter()
+            .position(|row| row.name == name)
+            .unwrap()
+    };
+    let main = (store.instances.iter()).find(|row| row.parent_index == Some(at("Copy")));
+    let main = main.unwrap();
+    assert!(!main.properties.contains_key("LinkedSource"));
+    assert_eq!(store.instances[2].properties["LinkedSource"], linked);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_removal_takes_the_link_to_a_folder_and_leaves_what_is_behind_it() {
+    let fx = Fixture::new("linked-folder");
+    let shared = fx.root.join("src/ReplicatedStorage/Shared");
+    let behind = fx.root.join("library");
+    fs::rename(&shared, &behind).unwrap();
+    std::os::unix::fs::symlink(&behind, &shared).unwrap();
+    fx.text(&["rm", "ReplicatedStorage", "Shared", "-r", &fx.path("")])
+        .ok();
+    assert!(
+        !fx.names("ReplicatedStorage")
+            .contains(&"Shared".to_string())
+    );
+    assert!(!shared.is_symlink());
+    let text = fs::read_to_string(behind.join("Config.luau")).unwrap();
+    assert_eq!(text, super::CONFIG_SOURCE);
+}

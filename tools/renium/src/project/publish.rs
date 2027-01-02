@@ -1937,6 +1937,9 @@ mod tests {
         assert!(save_place_api_refused(
             "Studio publish failed: Game:SavePlace can only be called from a server script. Save Place API must be enabled for this place"
         ));
+        for refused in ["Save Place API is off", "SavePlace is off"] {
+            assert!(save_place_api_refused(refused), "{refused}");
+        }
         assert!(!save_place_api_refused("connection closed"));
         assert_eq!(days_from_civil(1970, 1, 1), 0);
         assert_eq!(days_from_civil(2000, 3, 1), 11_017);
@@ -2383,6 +2386,14 @@ mod tests {
             [&json!(false), &json!(7)]
         );
         assert!(uploads().is_empty());
+        let typed = ["rbx", "publish", "--open-cloud", "--as", "20", "--universe"];
+        let typed = [
+            &typed[..],
+            &["10", "--dry-run", "--key-env", "NOBODY_SET_THIS"],
+        ]
+        .concat();
+        let without_key = publish_as_open_cloud(&args(&typed), None, 20).unwrap();
+        assert_eq!(without_key["dryRun"], true);
 
         let done = publish(&[]);
         assert_eq!(

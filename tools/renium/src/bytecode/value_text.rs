@@ -502,6 +502,15 @@ mod tests {
     }
 
     #[test]
+    fn a_text_and_a_whole_number_print_as_they_are() {
+        assert_eq!(value_text(&json!(""), Place::Line), "\"\"");
+        let whole = json!(9_007_199_254_740_993_i64);
+        assert_eq!(value_text(&whole, Place::Line), "9007199254740993");
+        let texts = field_texts(Some(&json!({"Names": ["a", "b"]})), None, Place::Row);
+        assert!(texts.concat().starts_with("Names="), "{texts:?}");
+    }
+
+    #[test]
     fn fonts_and_equal_corner_radii_print_in_their_short_form() {
         let radius = |offset: i64| json!({"_type": "UDim", "scale": 0, "offset": offset});
         let texts = |properties: Value| field_texts(Some(&properties), None, Place::Row).join(" ");

@@ -13,11 +13,11 @@ const char* kNames[] = {"nothing", "the window", "a panel", "the view"};
 // Studio as Qt and its engine make it, with or without Renium.
 struct Studio
 {
-    const bool renium;
+    const bool renium, turns;
     Widget front = None, last = View, mouse = None;
     bool test = false, clicked = false, plays = false;
     double time = 1, came = 0;
-    bool starts = false;
+    bool starts = false, told = false;
     static inline Studio* now = nullptr;
 
     void set(Widget widget)
@@ -62,7 +62,14 @@ struct Studio
         set(widget);
     }
 
-    bool holds() const { return plays && front == View; }
+    // A game that turns its view with the mouse asks for that in front.
+    void ask()
+    {
+        if (renium && holds())
+            renium_game_mouse::onAsk();
+    }
+
+    bool holds() const { return plays && turns && front == View; }
 };
 }
 
@@ -76,6 +83,7 @@ static void focus(void* widget) { Studio::now->set(Studio::of(widget)); }
 static bool isGame(const void* widget) { return Studio::of(widget) == View; }
 static void* instead(const void*, void* before) { return Studio::at(before && !isGame(before) ? Studio::of(before) : Window); }
 static double seconds() { return Studio::now->time; }
+static void tell(bool plays) { Studio::now->told = plays; }
 }
 
 int main()
@@ -88,18 +96,19 @@ int main()
     int orders = 1;
     for (int at = 0; at < kLength; ++at)
         orders *= kChoices;
-    for (int order = 0; order < orders * 2; ++order)
+    for (int order = 0; order < orders * 4; ++order)
     {
-        const bool windows = order % 2;
-        Studio with{true}, without{false};
+        const bool windows = order % 2, turns = order / 2 % 2;
+        Studio with{true, turns}, without{false, turns};
         renium_game_mouse::starts = false;
         renium_game_mouse::cameAt = 0;
+        renium_game_mouse::takes = renium_game_mouse::enters = false;
         std::string taken;
         bool started = false, runs = false, own = false, theirs = false;
-        for (int at = 0, rest = order / 2; at < kLength; ++at, rest /= kChoices)
+        for (int at = 0, rest = order / 4; at < kLength; ++at, rest /= kChoices)
         {
             const char step = kSteps[rest % kChoices];
-            const Widget had = with.front;
+            const Widget had = with.front, before = with.last;
             taken += step;
             for (Studio* studio : {&with, &without})
             {
@@ -139,20 +148,25 @@ int main()
                         renium_game_mouse::onJoin();
                     break;
                 }
+                studio->ask();
             }
             switch (step)
             {
             case 'T': started = true, runs = own = theirs = false; break;
-            case 'R': runs = runs || started; break;
+            // Who is in a game that leaves the mouse alone is known as there.
+            case 'R': theirs = theirs || (runs && !turns && with.front == View), runs = runs || started; break;
             case 'E': started = runs = own = false; break;
             case 'P': own = true, started = runs = false; break;
             case 'v': theirs = theirs || (runs && had != None); break;
-            case 'D': theirs = theirs && with.front == View; break;
+            case 'D': theirs = (theirs || (runs && !turns)) && with.front == View; break;
             }
             const bool may = own || (runs && theirs);
             const char* wrong = with.holds() && !may ? "a test has the mouse"
-                : runs && theirs && step == 'v' && !with.holds() ? "a click into the game does not give it the mouse"
-                : own && step == 'P' && with.holds() != (with.front != None) ? "a Play of theirs does not get the mouse"
+                : !turns && runs && step == 'v' && with.front != View ? "a click does not bring somebody into a game that leaves the mouse alone"
+                : !turns && runs && step == 'c' && had == None && before == View && with.front != View ? "somebody is not back in a game that leaves the mouse alone"
+                : (step == 'v' || step == 'p' || step == 'T') && with.told != (step == 'v') ? "what is told of who plays is wrong"
+                : turns && runs && theirs && step == 'v' && !with.holds() ? "a click into the game does not give it the mouse"
+                : turns && own && step == 'P' && with.holds() != (with.front != None) ? "a Play of theirs does not get the mouse"
                 : own && (step == 'c' || step == 'v' || step == 'p') && with.holds() != without.holds() && with.last == without.last ? "a Play of theirs differs"
                 : (step == 'T' || step == 'R') && had == Panel && !(runs && theirs) && with.front != Panel ? "a test takes the focus from a panel"
                 : nullptr;

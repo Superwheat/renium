@@ -164,18 +164,32 @@ void applyPointerOwnership()
     applyPointerOwnership(NSApp.active && !renium_game_mouse::isWithheld());
 }
 
+// A game wants the pointer that is kept from it.
+void askInVain()
+{
+    static std::atomic<bool> asked{false};
+    if (!NSApp.active || !renium_game_mouse::isWithheld() || asked.exchange(true)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        asked = false;
+        renium_game_mouse::attempt(renium_game_mouse::onAsk);
+    });
+}
+
 CGError pointerWarp(CGPoint point)
 {
+    askInVain();
     std::lock_guard<std::mutex> guard(pointerLock);
     return pointerOwner ? CGWarpMouseCursorPosition(point) : kCGErrorSuccess;
 }
 CGError pointerMove(CGDirectDisplayID display, CGPoint point)
 {
+    askInVain();
     std::lock_guard<std::mutex> guard(pointerLock);
     return pointerOwner ? CGDisplayMoveCursorToPoint(display, point) : kCGErrorSuccess;
 }
 CGError pointerAssociate(boolean_t connected)
 {
+    if (!connected) askInVain();
     std::lock_guard<std::mutex> guard(pointerLock);
     associationRequested = connected;
     return pointerOwner ? CGAssociateMouseAndMouseCursorPosition(connected) : kCGErrorSuccess;
@@ -221,6 +235,8 @@ void installPointerGuard()
                         // Cmd-Tab, a click) or the system: the guard is over.
                         guarded.store(false, std::memory_order_relaxed);
                         applyPointerOwnership(!renium_game_mouse::isWithheld());
+                        // What it asked for in the background stands.
+                        if (!associationRequested) askInVain();
                     }];
     [center addObserverForName:NSApplicationWillResignActiveNotification
                         object:nil
@@ -239,10 +255,11 @@ bool watchClicks()
 {
     if (!watchesClicks && renium_game_mouse::connect())
         watchesClicks = [NSEvent
-            addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown
+            addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown | NSEventMaskKeyDown
                                          handler:^NSEvent*(NSEvent* event) {
                                              const double at = event.timestamp;
-                                             renium_game_mouse::attempt([at] { renium_game_mouse::onPress(at); });
+                                             if (event.type == NSEventTypeKeyDown) renium_game_mouse::attempt(renium_game_mouse::onKey);
+                                             else renium_game_mouse::attempt([at] { renium_game_mouse::onPress(at); });
                                              return event;
                                          }] != nil;
     return watchesClicks;
@@ -301,7 +318,13 @@ static void give()
 }
 
 static double seconds() { return NSProcessInfo.processInfo.systemUptime; }
+
+static std::atomic<bool> plays{false};
+static void tell(bool now) { plays = now; }
 }
+
+// Whether what somebody presses goes to the game.
+extern "C" bool ReniumPlays() { return renium_game_mouse::plays; }
 
 extern "C" bool ReniumArmLaunchGuard()
 {

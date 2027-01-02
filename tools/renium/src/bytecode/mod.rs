@@ -100,8 +100,9 @@ use crate::settings::tree::{editor_service_root_index, settings_children_by_pare
 use crate::snapshot::export::{ExportProjectStage, is_store_path};
 use crate::system::files::{
     PreparedFile, Recent, absolutize_under, canonical_path, case_folded_path_key, exact_path_key,
-    is_gone, local_state_of, make_folder, path_key, read_file_if_present, service_settings_path,
-    set_path_readonly, validate_filesystem_instance_name, write_bytes_if_changed,
+    is_gone, local_state_of, make_folder, path_key, reach, read_file_if_present, retry_denied,
+    service_settings_path, set_path_readonly, validate_filesystem_instance_name,
+    write_bytes_if_changed,
 };
 use crate::system::listing::{ListedOnce, Listing, is_folder, list_again, read_again};
 
@@ -5394,9 +5395,7 @@ fn write_bytecode_source_file(
 
 /// Writes one script file and says whether it held another text.
 fn write_source(path: &Path, source: &str) -> Result<bool> {
-    let changed = read_file_if_present(path)
-        .with_context(|| format!("Failed to read {}", path.display()))?
-        .is_none_or(|current| current != source.as_bytes());
+    let changed = read_file_if_present(path)?.is_none_or(|current| current != source.as_bytes());
     let writes = BTreeMap::from([(path.to_path_buf(), source.as_bytes().to_vec())]);
     apply_file_mutations(&writes, &[])?;
     Ok(changed)
@@ -6056,14 +6055,14 @@ pub(super) fn apply_file_mutations_with_permissions(
 /// is, which such a program does not stop as it stops a replacement.
 fn put_back(from: &Path, to: &Path, renamed: bool, original: &[u8]) -> Result<()> {
     let moved = if renamed {
-        fs::rename(to, from)
+        retry_denied(|| fs::rename(to, from))
     } else {
         Ok(())
     };
     let Err(error) = moved else {
         return write_bytes_if_changed(from, original);
     };
-    fs::write(from, original).with_context(|| format!("Failed to write {}", from.display()))?;
+    reach(from, |at| fs::write(at, original))?;
     Err(error.into())
 }
 
@@ -6203,7 +6202,7 @@ fn write_file_mutations(
         .par_iter()
         .with_min_len(crate::system::files::FILES_PER_TASK)
         .map(|path| read_file_if_present(path))
-        .collect::<io::Result<Vec<_>>>()?;
+        .collect::<Result<Vec<_>>>()?;
     let in_place = removals.is_empty()
         && links.is_empty()
         && case_moves.is_empty()
@@ -6328,7 +6327,7 @@ fn write_file_mutations(
             }
             write_bytes_if_changed(path, &original)
         } else if path.is_file() {
-            fs::remove_file(path).map_err(anyhow::Error::from)
+            reach(path, |at| fs::remove_file(at))
         } else {
             Ok(())
         };
@@ -6691,7 +6690,7 @@ pub(super) fn locked_store_key(settings_file: &Path) -> String {
 
 pub(super) fn acquire_settings_file_lock(settings_file: &Path) -> Result<SettingsFileLock> {
     if let Some(parent) = settings_file.parent() {
-        make_folder(parent).with_context(|| format!("Failed to create {}", parent.display()))?;
+        make_folder(parent)?;
     }
     let path = settings_lock_path(settings_file);
     let locked = || -> io::Result<same_file::Handle> {
@@ -6862,6 +6861,25 @@ mod whole_write_tests {
 }
 
 #[cfg(test)]
+mod listed_write_tests {
+    use super::*;
+
+    #[test]
+    fn a_new_store_is_found_by_a_command_that_listed_the_folder_before() {
+        let root = crate::tests::support::project_dir("write-listed");
+        let source = root.join("src");
+        fs::create_dir_all(source.join("Workspace")).unwrap();
+        let _listed = ListedOnce::begin();
+        let stores = || crate::project::storage::stores_beside(&source).unwrap();
+        assert!(stores().is_empty());
+        let store = root.join("instances/Workspace.renium");
+        let writes = BTreeMap::from([(store.clone(), b"new".to_vec())]);
+        write_file_mutations(&writes, &[], &BTreeMap::new()).unwrap();
+        assert_eq!(stores(), [store]);
+    }
+}
+
+#[cfg(test)]
 mod source_folder_tests {
     use super::*;
     use crate::settings::bytecode::SETTINGS_BINARY_VERSION;
@@ -6972,6 +6990,22 @@ mod content_successor_tests {
         }
     }
 
+    #[test]
+    fn an_attribute_in_another_case_is_the_one_there_is() {
+        let mut part =
+            SettingsBytecodeInstance::new("p".into(), "Door".into(), "Part".into(), None);
+        part.attributes.insert("Coins".into(), json!(1));
+        let mut document = SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: vec![part],
+        };
+        for (given, differs) in [("coins", true), ("Coins", false)] {
+            let (value, scope) = (&mut json!(5), PropertyScope::Auto);
+            let edit = stored_property_edit(&mut document, 0, given, value, scope).unwrap();
+            assert_eq!((edit.0.as_str(), edit.1), ("Coins", differs));
+        }
+    }
+
     fn locked(stores: &[PathBuf]) -> Vec<String> {
         let locks = acquire_settings_file_locks(stores.iter().map(PathBuf::as_path)).unwrap();
         let listed = fs::read_dir(stores[0].parent().unwrap()).unwrap();
@@ -6995,5 +7029,32 @@ mod content_successor_tests {
         assert_eq!(first, ["ä.renium.lock", "ö.renium.lock"]);
         assert_eq!(second, first);
         fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod stored_name_tests {
+    use super::*;
+
+    #[test]
+    fn a_property_is_named_as_its_instance_holds_it() {
+        let named = |held: &str, asked: &str| {
+            let root =
+                crate::tests::support::settings_instance("root", "StarterGui", "StarterGui", None);
+            let mut icon =
+                crate::tests::support::settings_instance("icon", "Icon", "ImageButton", Some(0));
+            icon.properties.insert(held.into(), json!(1));
+            let document = crate::tests::support::settings_document(vec![root, icon]);
+            let name = canonical_stored_property_name(&document, 1, asked, PropertyScope::Auto);
+            name.unwrap()
+        };
+        for (held, asked, name) in [
+            ("ImageContent", "Image", Some("ImageContent")),
+            ("Visible", "Image", None),
+            ("NotKnownYet", "notknownyet", Some("NotKnownYet")),
+            ("NotKnownYet", "NotKnownYet", None),
+        ] {
+            assert_eq!(named(held, asked).as_deref(), name, "{held} {asked}");
+        }
     }
 }

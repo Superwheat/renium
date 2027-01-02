@@ -1135,14 +1135,15 @@ fn pull_once(
         true => Vec::new(),
         false => stores_before(&synced, &published),
     };
+    let root = Path::new(&context.root);
+    let both = crate::automation::reconcile::settled_by_pull(&synced, root, &published)?;
     synced.remember(
         &published.publish_paths,
         &[&published.preserved[..], &published.gone].concat(),
         &published.settled,
-        published.both.clone(),
+        both,
     )?;
     drop(remembering);
-    let root = Path::new(&context.root);
     remember_mapped((root, mapped), &last.path, &parsed_services)?;
     if !live {
         told_aside(&last.path, Path::new(&context.root), &published.unheld)?;
@@ -7612,6 +7613,11 @@ mod tests {
             let said = said.into_iter().flatten().collect::<Vec<_>>();
             assert_eq!(said, [(says.0, &json!(says.1))]);
         }
+        let sent = Map::from_iter([("timing".to_string(), json!(1))]);
+        for read_back in [true, false] {
+            let answer = compact_push_summary(&sent, &json!({}), read_back);
+            assert_eq!(answer.contains_key("unchanged"), read_back);
+        }
         let names = (1..=25).map(|at| format!("Workspace.Part.Value{at}"));
         let names = json!(names.collect::<Vec<_>>());
         let summary = Map::from_iter([("unsupportedProperties".to_string(), names)]);
@@ -9962,7 +9968,8 @@ mod tests {
                 if request["method"] == "getStudioState" && !std::mem::replace(&mut hung, true) {
                     continue;
                 }
-                let answer = json!({ "id": request["id"], "ok": true, "result": { "ok": true } });
+                let result = json!({ "ok": true, "teamCreate": true, "placeVersion": null });
+                let answer = json!({ "id": request["id"], "ok": true, "result": result });
                 if peer.send(Message::Text(answer.to_string().into())).is_err() {
                     break;
                 }
@@ -9995,7 +10002,10 @@ mod tests {
             ids
         };
         let asked = json!({ "bridgeWaitSeconds": 60.0 });
-        assert_eq!(listed(asked), ["hangs"]);
+        assert_eq!(listed(asked.clone()), ["hangs"]);
+        let status = studio_status_result(&context, &asked, None, &bridge, 0.1);
+        assert_eq!(status["teamCreate"], true);
+        assert!(status.get("placeVersion").is_none(), "{status}");
         let of_all = json!({ "bridgeWaitSeconds": 60.0, "all": true });
         assert_eq!(listed(of_all), ["hangs", "other"]);
     }
@@ -10144,6 +10154,16 @@ mod tests {
             })
         };
         asked.recv_timeout(Duration::from_secs(20)).unwrap();
+        let busy = busy_failure(op::LUAU, &bridge, "slow-a").0;
+        let (running, detail) = (operation_name(op::MULTI_EDIT), busy.d.unwrap());
+        let by = crate::cli::command_of(running);
+        let told = format!("Studio is busy: `{by}` has run for 0 s. `rbx l` did not run.");
+        assert!(busy.m.starts_with(&told), "{}", busy.m);
+        assert_eq!([&busy.c, &busy.n], ["busy", "studios"]);
+        assert_eq!(
+            serde_json::to_value(detail).unwrap(),
+            json!({ "operation": running, "elapsedSeconds": 0, "retryAfterMs": 1000 })
+        );
         // The slow request holds one of the connections that a Studio has.
         serve(connect(&bridge, 1, edit_info("slow-a", 31)), "slow-a", None);
         for (id, operation, studio) in [

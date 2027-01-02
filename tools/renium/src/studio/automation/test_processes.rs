@@ -454,7 +454,7 @@ mod tests {
 
     #[test]
     fn orphans_are_test_processes_of_an_exited_edit_window() {
-        let processes = [
+        let mut processes = [
             other(0, 0),
             other(4, 0),
             // A restarted Edit window: the old one (pid 10) has exited.
@@ -500,6 +500,10 @@ mod tests {
             )
         };
         assert_eq!([12, 22, 40, 41].map(edit_of), [None, Some(20), None, None]);
+        processes.reverse();
+        let listed = orphan_test_processes(&processes, &clients);
+        let listed = listed.iter().map(|orphan| orphan.pid);
+        assert_eq!(listed.collect::<Vec<_>>(), [11, 12, 40, 41]);
     }
 
     #[test]

@@ -730,5 +730,25 @@ mod tests {
             }
         }
         assert!(found.is_empty(), "without a word: {}", found.join("\n"));
+        assert_eq!(
+            about(&crate::cli::command(), "--version"),
+            "The version of rbx"
+        );
+    }
+
+    #[test]
+    fn a_job_done_to_an_instance_is_one_for_renium() {
+        let root = crate::cli::command();
+        for (job, ours) in [("create an instance", true), ("create a pass", false)] {
+            let (lines, is_ours) = asked(&root, job);
+            assert_eq!(is_ours, ours, "{job}: {lines:?}");
+        }
+        for (text, is_api) in [
+            ("MoveTo", true),
+            ("Humanoid:Move", true),
+            ("scale the GUI", false),
+        ] {
+            assert_eq!(names_an_api(text), is_api, "{text}");
+        }
     }
 }

@@ -658,11 +658,13 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
         "native/renium_player_input.h".to_string(),
         "native/renium_sign_in_windows.h".to_string(),
         "native/renium_slot_windows.h".to_string(),
+        "native/renium_someone_windows.h".to_string(),
         "native/renium_shader_cache_windows.h".to_string(),
         source.display().to_string(),
         "native/renium_studio_reader.h".to_string(),
         "native/renium_studio_plugins.h".to_string(),
         "native/renium_studio_windows.h".to_string(),
+        "native/renium_opened_windows.h".to_string(),
         "native/renium_studio_observation.h".to_string(),
         "native/renium_studio_history.h".to_string(),
         "native/renium_studio_terrain.h".to_string(),
@@ -778,6 +780,7 @@ fn build_macos(out_dir: &Path, native_digest: &str) {
     println!("cargo:rerun-if-changed=native/renium_player_input.h");
     println!("cargo:rerun-if-changed=native/renium_saves.h");
     println!("cargo:rerun-if-changed=native/renium_saves_macos.h");
+    println!("cargo:rerun-if-changed=native/renium_someone_macos.h");
     println!("cargo:rerun-if-changed=native/renium_pace_macos.mm");
     println!("cargo:rerun-if-changed=native/renium_weak_macos.cpp");
     println!("cargo:rerun-if-changed=native/renium_imports_macos.h");
@@ -785,6 +788,7 @@ fn build_macos(out_dir: &Path, native_digest: &str) {
     println!("cargo:rerun-if-changed=native/renium_studio_window_macos.mm");
     println!("cargo:rerun-if-changed=native/renium_studio_plugins.h");
     println!("cargo:rerun-if-changed=native/renium_studio_windows.h");
+    println!("cargo:rerun-if-changed=native/renium_opened_windows.h");
     println!("cargo:rerun-if-changed={}", launch_guard_source.display());
     println!("cargo:rerun-if-changed={}", launcher_source.display());
     println!("cargo:rerun-if-changed=native/renium_studio_history.h");
@@ -1133,6 +1137,7 @@ fn main() {
     println!("cargo:rerun-if-changed=native/renium_requests_macos.h");
     println!("cargo:rerun-if-changed=native/renium_connection_macos.h");
     println!("cargo:rerun-if-changed=native/renium_game_mouse.h");
+    println!("cargo:rerun-if-changed=native/renium_opened_windows.h");
     println!("cargo:rerun-if-changed=native/renium_game_mouse_qt.h");
     println!("cargo:rerun-if-changed=native/renium_package_call.h");
     println!("cargo:rerun-if-changed=native/renium_main_thread_release.h");
@@ -1183,6 +1188,10 @@ fn main() {
             ("property-many", Path::new("native/tests/property_many.cpp")),
             ("property-task", Path::new("native/tests/property_task.cpp")),
             ("game-mouse", Path::new("native/tests/game_mouse.cpp")),
+            (
+                "opened-windows",
+                Path::new("native/tests/opened_windows.cpp"),
+            ),
         ];
         if target_os == "windows" {
             tests.extend([
@@ -1220,7 +1229,7 @@ fn main() {
         }
         if matches!(target_os.as_str(), "windows" | "macos") {
             tests.push(("weak", Path::new("native/tests/weak.cpp")));
-            tests.push(("film", Path::new("native/tests/film.cpp")));
+            tests.push(("film-pace", Path::new("native/tests/film.cpp")));
             tests.push((
                 "terrain-transaction",
                 Path::new("native/tests/terrain_transaction.cpp"),

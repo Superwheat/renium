@@ -891,23 +891,25 @@ fn a_push_of_unchanged_files_writes_a_lost_record_again() -> Result<()> {
     let services = std::slice::from_ref(&fixture.service);
     let mut args = fixture.push_args();
     args.yes = true;
+    let baseline = || -> Result<VerifiedFullPush> {
+        Ok(VerifiedFullPush {
+            connections: bridge.runtime_connection_signature("push-fixture"),
+            input: full_push_cache_input(&args, services)?,
+            project: fixture.desired.clone(),
+            paths: paths.clone(),
+            proof: json!({"test": true}),
+            expires: Instant::now() + Duration::from_secs(60),
+            sourcemap: None,
+            pulled: None,
+            left: LeftAlone::default(),
+            held_back: None,
+            relay: None,
+        })
+    };
     let push = || {
-        bridge.verified_full_pushes.lock_recover().insert(
-            "push-fixture".into(),
-            VerifiedFullPush {
-                connections: bridge.runtime_connection_signature("push-fixture"),
-                input: full_push_cache_input(&args, services)?,
-                project: fixture.desired.clone(),
-                paths: paths.clone(),
-                proof: json!({"test": true}),
-                expires: Instant::now() + Duration::from_secs(60),
-                sourcemap: None,
-                pulled: None,
-                left: LeftAlone::default(),
-                held_back: None,
-                relay: None,
-            },
-        );
+        let mut pushes = bridge.verified_full_pushes.lock_recover();
+        pushes.insert("push-fixture".into(), baseline()?);
+        drop(pushes);
         push_project_replacement(context, bridge, services, args.clone())
     };
     let hashes = synced_files(context, bridge)?.hashes;
@@ -927,6 +929,17 @@ fn a_push_of_unchanged_files_writes_a_lost_record_again() -> Result<()> {
     assert!(record.exists());
     assert_eq!(push()?["unchanged"], true);
     assert!(synced_files(context, bridge)?.hashes.is_empty());
+    // `git checkout` took the stores back to others with it.
+    let store = Path::new("instances/ReplicatedStorage.renium");
+    fs::write(root.join(store), "older")?;
+    fs::remove_dir_all(root.join(".renium"))?;
+    pair()?;
+    write_lost_record(context, bridge, &baseline()?)?;
+    let kept = synced_files(context, bridge)?.kept(store);
+    assert!(
+        kept.is_some()
+            && kept.map(SnapshotEntry::file) == fixture.desired.entries.get(store).cloned()
+    );
     Ok(())
 }
 
@@ -1451,6 +1464,65 @@ fn the_hour_of_a_place_that_rojo_built_is_no_change_of_studio() -> Result<()> {
             vec![(given.as_object().unwrap().clone(), Vec::<String>::new())]
         });
         assert_eq!(sent, expected, "replace {replace}, {text} in Studio");
+    }
+    Ok(())
+}
+
+/// Stores of a version that did not know these values yet.
+#[test]
+fn a_replacing_push_leaves_values_an_older_store_could_not_tell_of() -> Result<()> {
+    use crate::tests::support::{settings_document, settings_instance};
+    let item = |name: &str| json!({ "_type": "EnumItem", "name": name });
+    for (service, files, studio, sends) in [
+        (
+            "StarterGui",
+            json!({ "ShowDevelopmentGui": false }),
+            json!({ "ShowDevelopmentGui": false, "InteractionMode": item("FocusSelection") }),
+            false,
+        ),
+        (
+            "Lighting",
+            json!({ "Brightness": 3.0, "LightAttenuationMode": item("1") }),
+            json!({ "Brightness": 3.0, "LightAttenuationMode": item("Realistic") }),
+            false,
+        ),
+        (
+            "Lighting",
+            json!({ "Brightness": 3.0, "LightAttenuationMode": item("0") }),
+            json!({ "Brightness": 3.0, "LightAttenuationMode": item("Realistic") }),
+            true,
+        ),
+    ] {
+        let fixture = Fixture::for_service(service)?;
+        let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+        let root = Path::new(&context.root);
+        let document = |values: &Value| {
+            let mut row = settings_instance("root", service, service, None);
+            row.properties = values.as_object().unwrap().clone();
+            encode_settings_bytecode(&settings_document(vec![row]))
+        };
+        let mut held = capture_snapshot(root, &[PathBuf::from("src"), PathBuf::from("instances")])?;
+        let store = PathBuf::from(format!("instances/{service}.renium"));
+        crate::system::files::atomic_write_file(&root.join(&store), &document(&files)?)?;
+        (held.entries).insert(store, SnapshotEntry::file(document(&studio)?));
+        replace_capture(held);
+        let sent = Arc::new(Mutex::new(false));
+        let seen = Arc::clone(&sent);
+        MUTATION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |_, _| {
+                *seen.lock().unwrap() = true;
+                Ok(StagedPushResult {
+                    read: HashSet::new(),
+                    generated: ProjectSnapshot::default(),
+                    summary: Map::from_iter([("heldForReview".into(), json!(true))]),
+                })
+            }));
+        });
+        let mut args = fixture.push_args();
+        args.replace_studio = true;
+        let services = std::slice::from_ref(&fixture.service);
+        push_project_replacement(context, bridge, services, args)?;
+        assert_eq!(*sent.lock().unwrap(), sends, "{files} over {studio}");
     }
     Ok(())
 }
@@ -2101,6 +2173,46 @@ fn live_sync_follows_an_instance_with_a_value_studio_did_not_take() -> Result<()
     assert!(!note.contains("Storage.Part"), "{note}");
     push(&without, 0)?;
     assert_eq!(unkept_note(root, &setup.key)?, None);
+    Ok(())
+}
+
+#[test]
+fn live_sync_reads_nothing_back_after_a_new_folder_of_scripts() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.context.experience.clone_from(&fixture.context.root);
+    let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+    let root = Path::new(&context.root);
+    let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
+    let synced = capture_snapshot(root, &scopes)?;
+    remember_pushed(context, bridge, &scopes, &synced)?;
+    let coordinator = Coordinator::default();
+    let setup = coordinator.prepare(context, bridge, writing_pair())?;
+    let mut record = load_record(context, &setup.key)?.unwrap();
+    record.baseline = Some(StoredSnapshot::write(root, &setup.key, &synced)?);
+    write_record(context, &setup.key, &record)?;
+    let folder = PathBuf::from("src/ReplicatedStorage/Made");
+    fs::create_dir_all(root.join(&folder))?;
+    for name in ["init.luau", "In.luau"] {
+        fs::write(root.join(&folder).join(name), "return 1\n")?;
+    }
+    MUTATION.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(|_, _| {
+            let mut summary = summary(false);
+            summary.insert("instanceCreated".into(), json!(2));
+            summary.insert("sourceVerified".into(), json!(2));
+            Ok(StagedPushResult {
+                read: HashSet::new(),
+                generated: ProjectSnapshot::default(),
+                summary,
+            })
+        }));
+    });
+    CAPTURES.with(|slot| slot.borrow_mut().clear());
+    replace_capture(synced);
+    let paths = [&folder, &folder.join("init.luau"), &folder.join("In.luau")].map(Clone::clone);
+    coordinator.push_editor_changes(context, &setup.key, bridge, &paths, (None, None))?;
+    assert!(MUTATION.with(|slot| slot.borrow_mut().take().is_none()));
+    assert_eq!(CAPTURES.with(|slot| slot.borrow_mut().drain(..).count()), 1);
     Ok(())
 }
 
@@ -5908,6 +6020,31 @@ fn a_repeated_start_goes_on_from_the_last_sync() -> Result<()> {
     write_record(context, &first.key, &record)?;
     let again = coordinator.prepare(context, bridge, writing_pair())?;
     assert!(!again.requires_reconcile);
+    Ok(())
+}
+
+#[test]
+fn a_push_of_chosen_files_looks_at_the_mapped_folders_only_where_a_store_is_lost() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+    let root = Path::new(&context.root);
+    fs::write(
+        root.join("renium.project.jsonc"),
+        r#"{"schemaVersion":1,"tree":{"ReplicatedStorage":{"Shared":{"$path":"src/shared"}}}}"#,
+    )?;
+    let script = PathBuf::from("src/shared/A.luau");
+    fs::create_dir_all(root.join("src/shared"))?;
+    fs::write(root.join(&script), "return 1")?;
+    let scopes = ["src".into(), "instances".into()];
+    remember_pushed(context, bridge, &scopes, &capture_snapshot(root, &scopes)?)?;
+    let synced = synced_files(context, bridge)?;
+    let searches = || config::LOOKED_UP.with(|[_, elsewhere]| elsewhere.take());
+    searches();
+    let lost = || lost_beside(context, &synced, std::slice::from_ref(&script));
+    assert_eq!((lost(), searches()), (Vec::new(), 0));
+    let store = PathBuf::from("instances/ReplicatedStorage.renium");
+    fs::remove_file(root.join(&store))?;
+    assert_eq!((lost(), searches()), (vec![store], 1));
     Ok(())
 }
 

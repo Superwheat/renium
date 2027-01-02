@@ -5594,6 +5594,60 @@ mod tests {
     }
 
     #[test]
+    fn init_says_what_it_brings_up_to_date_and_leaves_the_rest() {
+        let root = crate::tests::support::temp_dir("init-again");
+        let init = |preview: bool, with: Vec<InitFeature>| {
+            run_init(InitArgs {
+                kind: None,
+                skip_git: false,
+                path: root.clone(),
+                with,
+                rojo: None,
+                guides: Guides::Auto,
+                preview,
+            })
+        };
+        init(false, Vec::new()).unwrap();
+        let (project, claude) = (root.join(PROJECT_FILE_NAME), root.join("CLAUDE.md"));
+        let guide = root.join(PROJECT_INSTRUCTIONS_FILE);
+        let (own, rules, old) = (r#"{"schemaVersion":1}"#, "# Rules\n", "# Renium 0.1\n");
+        let text = |path: &Path| fs::read_to_string(path).unwrap();
+        let current = text(&guide);
+        fs::write(&project, own).unwrap();
+        fs::write(&claude, rules).unwrap();
+        fs::write(&guide, old).unwrap();
+
+        let plan = crate::app::output::capture_json_output(|| init(true, Vec::new())).unwrap();
+        let listed = |list: &str, names: [&str; 2]| {
+            let list = plan[list].as_array().unwrap();
+            names.iter().all(|name| list.contains(&json!(name)))
+        };
+        assert!(
+            listed("update", ["CLAUDE.md", PROJECT_INSTRUCTIONS_FILE]),
+            "{plan}"
+        );
+        assert_eq!(plan["update"].as_array().unwrap().len(), 2, "{plan}");
+        assert_eq!(plan["create"], json!([]));
+        assert!(listed("keep", ["AGENTS.md", PROJECT_FILE_NAME]), "{plan}");
+        let as_before = || {
+            assert_eq!(
+                [text(&claude), text(&project), text(&guide)],
+                [rules, own, old]
+            )
+        };
+        as_before();
+
+        // What a failed one changed is as it was before.
+        fs::write(root.join(".git"), "gitdir: nowhere\n").unwrap();
+        init(false, vec![InitFeature::Git]).unwrap_err();
+        as_before();
+        fs::remove_file(root.join(".git")).unwrap();
+        init(false, Vec::new()).unwrap();
+        assert_eq!(text(&claude), format!("{rules}\n{CLAUDE_POINTER}"));
+        assert_eq!([text(&project), text(&guide)], [own, &current]);
+    }
+
+    #[test]
     fn the_guide_of_a_project_ends_with_the_revision_it_is_of() {
         let marked = format!(
             "{}\n<!-- renium-instructions: {} -->\n",
@@ -5745,6 +5799,17 @@ mod tests {
         assert_eq!(
             [fs::read(&agents).unwrap(), fs::read(&claude).unwrap()],
             before
+        );
+    }
+
+    #[test]
+    fn the_guide_ends_with_its_revision() {
+        let written = String::from_utf8(agent_instructions().unwrap()).unwrap();
+        let revision = env!("RENIUM_INSTRUCTIONS_REVISION");
+        let text = EMBEDDED_AGENT_INSTRUCTIONS.trim_end();
+        assert_eq!(
+            written,
+            format!("{text}\n<!-- renium-instructions: {revision} -->\n")
         );
     }
 

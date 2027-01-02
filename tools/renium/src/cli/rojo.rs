@@ -816,6 +816,7 @@ mod tests {
                 ),
                 ("src/init.luau", "return {}\n"),
                 ("src/Notes.txt", "text"),
+                ("src/Docs/Words.txt", "text"),
                 (
                     "wally.toml",
                     "[package]\nname = \"a/b\"\nversion = \"0.1.0\"\nregistry = \"x\"\nrealm = \"shared\"\n",
@@ -862,12 +863,16 @@ mod tests {
             &root,
             &[(
                 "default.project.json",
-                r#"{"name":"Game","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"src"}}}"#,
+                r#"{"name":"Obby","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"src"}}}"#,
             )],
         );
         map("default.project.json")?;
+        let made: Value = serde_json::from_str(&fs::read_to_string(root.join("sourcemap.json"))?)?;
+        assert_eq!(made["name"], json!("Obby"));
         let own = config::load_project(Some(&project("default.project.json")), None)?;
         assert!(!is_left_to_rojo(&own));
+        map("dev.project.json")?;
+        assert!(is_left_to_rojo(&own), "one of another project file");
         Ok(())
     }
 

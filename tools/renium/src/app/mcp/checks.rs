@@ -1483,6 +1483,12 @@ mod tests {
                 "tick 1040",
                 "tick 1000 -> <896..1144>",
             ),
+            (
+                "tick 1001",
+                "tick 1010",
+                "tick 1043",
+                "tick 1001 -> <897..1147>",
+            ),
         ] {
             let compared = compare(kept, first, second);
             assert_eq!(compared.varied, [varied]);
@@ -1498,6 +1504,11 @@ mod tests {
             ("Coins 40", "Coins 41", "Coins 42"),
             ("Dog", "Cat", "Cow"),
             ("pets", "pets 1", "pets 1 2"),
+            (
+                "Round_1f3c9a7e-22b0-4c1d",
+                "Round_9b7de011-73aa-4f0e",
+                "Lobby",
+            ),
             (range, "took 0.7s, 3 left", "took 0.71s, 3 left"),
         ] {
             let compared = compare(kept, first, second);
@@ -1509,6 +1520,27 @@ mod tests {
     }
 
     #[test]
+    fn what_stands_between_open_places_still_counts() {
+        let kept = "took <varies> in Shop for <varies> coins";
+        let same = compare(
+            kept,
+            "took 3 s in Shop for 40 coins",
+            "took 4 s in Shop for 9 coins",
+        );
+        assert_eq!((same.kept.as_str(), same.seen.as_str()), (kept, kept));
+        assert!(covers(
+            &tokens(kept),
+            &tokens("took 3 s in Shop for 40 coins")
+        ));
+        assert!(!covers(
+            &tokens(kept),
+            &tokens("took 3 s in Bank for 40 coins")
+        ));
+        let whole = compare("at 5", "at 5.0", "at 5.0");
+        assert_eq!(whole.differences, ["at 5 -> 5.0"]);
+    }
+
+    #[test]
     fn what_earlier_versions_left_open_and_did_not_say_is_told() {
         let kept = r#"{"at":<varies>,"doubled":<varies>,"n":3}"#;
         let first = r#"{"at":[1,2],"doubled":0,"n":3}"#;
@@ -1516,7 +1548,8 @@ mod tests {
         assert_eq!(open, ["at (now [1,2])", "doubled (now 0)"]);
         let open = left_open(kept, first, r#"{"at":[1],"doubled":0,"n":3}"#);
         assert_eq!(open, ["doubled (now 0)"]);
-        for (kept, seen) in [(first, first), ("ok<varies>", "ok"), (VARIES, first)] {
+        let asked = (r#"{"door":"?","n":1}"#, r#"{"door":"3","n":1}"#);
+        for (kept, seen) in [(first, first), ("ok<varies>", "ok"), (VARIES, first), asked] {
             assert_eq!(left_open(kept, seen, seen), [""; 0], "{kept}");
         }
         let news = |command: &str, kept: &str, seen: &str| with_news(&words(command), kept, seen);

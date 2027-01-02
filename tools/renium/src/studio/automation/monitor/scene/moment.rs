@@ -180,5 +180,23 @@ mod tests {
         };
         assert_eq!(of("Door").abs_diff(of("Fan")), 1, "{told}");
         assert_eq!(order(&[], 0), []);
+
+        // Each has lamps of its own; the door's are too few to tell of it.
+        let alone = [(&[0][..], 1.0), (&[1], 100.0), (&[2], 50.0)];
+        let told = super::told(&[step(0.0, &alone)], &names);
+        let line = told["steps"][0].as_str().unwrap();
+        assert!(
+            line.ends_with(
+                ": Fan 100 (100 by it alone), Flag 50 (50 by it alone), Door 1 (1 by it alone)"
+            ),
+            "{line}"
+        );
+        assert_eq!(
+            told["stopInThisOrder"],
+            json!([
+                "Fan: leaves about 61 (CFrame 60 a second)",
+                "Flag: leaves about 1 (CFrame 60 a second)"
+            ])
+        );
     }
 }

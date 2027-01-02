@@ -3607,6 +3607,44 @@ mod read_back_tests {
             assert_eq!(verified, Some(agrees), "{class}.{name} {live:?}");
         }
     }
+    #[test]
+    fn a_live_value_agrees_within_what_a_float_keeps() {
+        for (stored, live, agrees) in [
+            (json!(1.0), json!(1.0005), Some(true)),
+            (json!(1.0), json!(1.01), Some(false)),
+            (json!(50000.0), json!(50004.0), Some(true)),
+            (json!([1, 2]), json!([1, 2]), Some(true)),
+            (json!([1, 2]), json!([1, 2, 3]), Some(false)),
+            (
+                json!({"_type": "A", "enumType": "B", "x": 1}),
+                json!({"_type": "A", "x": 1}),
+                Some(true),
+            ),
+            (
+                json!({"_type": "A", "x": 1}),
+                json!({"_type": "A", "x": 2}),
+                Some(false),
+            ),
+            (json!({"x": 1}), json!({"y": 1}), None),
+        ] {
+            assert_eq!(live_value_agrees(&stored, &live), agrees, "{stored} {live}");
+        }
+    }
+
+    #[test]
+    fn an_orientation_is_read_back_as_it_was_given() {
+        for given in [[30.0, 40.0, 50.0], [-20.0, 170.0, -95.0], [90.0, 35.0, 0.0]] {
+            let read = orientation_from_rotation_rows(rotation_rows(given, [1, 0, 2]));
+            let apart = read
+                .iter()
+                .zip(given)
+                .map(|(read, given)| (read - given).abs());
+            assert!(
+                apart.into_iter().all(|apart| apart < 1e-3),
+                "{given:?} {read:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

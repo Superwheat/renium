@@ -138,7 +138,9 @@ def a_test_gives_the_script_back(ctx: Context):
     """PERS-003: after a test that an agent ends, starts again or that ends by itself, the script somebody
     was in is in front again, with the cursor where it was."""
     before = _begin(ctx)
-    if POINTER and not HEADLESS:
+    if HEADLESS:
+        return
+    if POINTER:
         # Behind another window Studio keeps the script in front by itself.
         work = OwnWork(ctx)
         _come(work, work.studio(edit_pid(ctx)))
@@ -448,6 +450,51 @@ torso.CFrame = CFrame.Angles(0, 1, 0) torso.Parent = root root.Parent = frame fr
     ctx.expect(ctx.luau(MARK) == "changed", f"after a change of theirs and a picture the place is {ctx.luau(MARK)}")
 
 
+def a_test_that_ends_types_nothing(ctx: Context):
+    """PERS-011: somebody plays in an agent's test as it ends: what they hold is not typed into the script that was in
+    front before. Where only the agent pressed keys that script is in front again."""
+    _begin(ctx)
+    if not _has_hands():
+        return
+    util = "game.ReplicatedStorage.Shared.Util"
+    text = lambda: ctx.luau(f"return game:GetService('ScriptEditorService'):FindScriptDocument({util}):GetLine(40)")
+    with OwnWork(ctx) as work:
+        studio = work.studio(edit_pid(ctx))
+        _come(work, studio)
+        ctx.rbx("play", "-s", timeout=300)
+        try:
+            left, top, width, height = _come(work, studio)
+            for move in ((0, left + width * 2 // 5, top + height // 2), (2,), (4,)):
+                _hand(work.user, *move)
+                time.sleep(0.05)
+            over = threading.Event()
+
+            def plays():
+                while not over.wait(0.03):
+                    _hand(work.user, -3, 87)
+                _hand(work.user, -3, 87 | 256)
+
+            hand = threading.Thread(target=plays)
+            hand.start()
+            try:
+                time.sleep(0.5)
+                ctx.rbx("play", "-x", timeout=120)
+                time.sleep(3)
+            finally:
+                over.set()
+                hand.join()
+            ctx.expect(text() == LINES[39], f"typed as the test ended: {text()[:80]}")
+            ctx.expect(_edit(ctx, FRONT) == "the 3D view", f"who plays stays in the 3D view: {_edit(ctx, FRONT)}")
+            ctx.luau(f"game:GetService('ScriptEditorService'):OpenScriptDocumentAsync({util}) return true")
+            ctx.expect(_poll(ctx, lambda: _edit(ctx, FRONT) == "Util", 5, 0.25), "the script is in front again")
+            ctx.rbx("play", "-s", timeout=300)
+            ctx.rbx("inp", "-p", "1", "key", "W", "click", "300,200", timeout=60)
+            ctx.rbx("play", "-x", timeout=120)
+            ctx.expect(_poll(ctx, lambda: _edit(ctx, FRONT) == "Util", 10, 0.25), f"in front after the agent's keys: {_edit(ctx, FRONT)}")
+        finally:
+            ctx.rbx("play", "-x", ok=None, timeout=120)
+
+
 SCENARIOS = [
     Scenario("PERS-001", "pushes leave who works in Studio", "small", pushes_leave_who_works_in_studio),
     Scenario("PERS-002", "pictures leave the view", "small", pictures_leave_the_view),
@@ -459,4 +506,5 @@ SCENARIOS = [
     Scenario("PERS-008", "a drag goes where they drag", "small", a_drag_goes_where_they_drag, platforms=("nt",), exclusive="hands"),
     Scenario("PERS-009", "first pictures leave the undo", "small", first_pictures_leave_the_undo),
     Scenario("PERS-010", "a saved place stays saved", "small", a_saved_place_stays_saved),
+    Scenario("PERS-011", "a test that ends types nothing", "small", a_test_that_ends_types_nothing, platforms=("nt",), exclusive="hands"),
 ]

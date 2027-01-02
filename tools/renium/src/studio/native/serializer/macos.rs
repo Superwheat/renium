@@ -138,7 +138,11 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
             Err(Unjudged::RunningOnly("whether its sound can be muted").into())
         }
         NativeOperation::ViewportCapture => Err(Unjudged::RunningOnly("its windows").into()),
-        NativeOperation::Recording => Err(Unjudged::RunningOnly("what it draws with").into()),
+        NativeOperation::Recording => {
+            let build = lookup::Build::of(path)?;
+            let limit = build.frame_limit()? - build.image.base;
+            Ok(serde_json::json!({"limitRva": limit, "runningOnly": "what it draws with"}))
+        }
         NativeOperation::Pace => Err(Unjudged::RunningOnly("how it reads its clock").into()),
         NativeOperation::WeakPlayer => {
             Err(Unjudged::RunningOnly("how its players and its server talk").into())

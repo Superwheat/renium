@@ -60,9 +60,12 @@ struct Studio {
 };
 
 std::uint32_t g_shown = 0;
+UINT g_interval = 0;
+bool g_someone = false;
 Studio* g_studio = nullptr;
 PresentFn g_real = nullptr;
 HRESULT STDMETHODCALLTYPE Shown(IDXGISwapChain* chain, UINT interval, UINT flags) {
+    g_interval = interval;
     Com<ID3D11Texture2D> back, read;
     CHECK(SUCCEEDED(chain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(back.Put()))));
     D3D11_TEXTURE2D_DESC desc{};
@@ -92,7 +95,9 @@ std::uint32_t Studio::Draws(float red, float blue) {
     CHECK(SUCCEEDED(device->CreateRenderTargetView(back.it, nullptr, target.Put())));
     const float color[4]{red, 0, blue, 1};
     context->ClearRenderTargetView(target.it, color);
-    CHECK(SUCCEEDED(chain->Present(0, 0)));
+    renium_someone::there = g_someone;
+    renium_someone::looked = GetTickCount64();
+    CHECK(SUCCEEDED(chain->Present(1, 0)));
     return g_shown;
 }
 
@@ -204,5 +209,33 @@ int main() {
     CHECK(studio.Draws(0, 1) == Color(0, 0, 255));
     CHECK(sized->active == 0);
     sized.End();
+    studio.Resize(WIDTH, HEIGHT);
+
+    // A film sets Studio's own limit. Studio has it back once the film ends, or
+    // with the next picture where Renium ended first.
+    for (const bool ends : {true, false}) {
+        std::int32_t limit = 0;
+        Memory film(studio);
+        film.request.limit = reinterpret_cast<std::uintptr_t>(&limit);
+        film.Start(kFilm);
+        for (int n = 0; n < 10; ++n) studio.Draws(1, 0);
+        CHECK(limit >= 60 && limit % 60 == 0);
+        // Someone who comes to that window has the game at its own rate.
+        CHECK(g_interval == 0);
+        g_someone = true;
+        studio.Draws(1, 0);
+        CHECK(limit == 0 && g_interval == 1);
+        g_someone = false;
+        for (int n = 0; n < 10; ++n) studio.Draws(1, 0);
+        CHECK(limit >= 60 && limit % 60 == 0);
+        if (ends) {
+            film.End();
+        } else {
+            film->active = 0;
+            studio.Draws(1, 0);
+        }
+        CHECK(limit == 0);
+        film.End();
+    }
     return 0;
 }

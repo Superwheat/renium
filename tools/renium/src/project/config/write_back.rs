@@ -23,7 +23,8 @@ use crate::settings::equivalence::{
 use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::export::SyncedFiles;
 use crate::system::files::{
-    atomic_write_file, exact_path_key, read_file_if_present, sanitize_name, sha256_hex,
+    atomic_write_file, exact_path_key, make_folder, reach, read_file_if_present, sanitize_name,
+    sha256_hex,
 };
 
 use super::adapter_format::{AdapterFormat, localization_json_to_csv};
@@ -693,10 +694,10 @@ fn with_files<T>(
     let put = |path: &Path, bytes: Option<&[u8]>| -> Result<()> {
         match bytes {
             Some(bytes) => {
-                fs::create_dir_all(path.parent().unwrap_or(path))?;
+                make_folder(path.parent().unwrap_or(path))?;
                 atomic_write_file(path, bytes)
             }
-            None if path.is_file() => Ok(fs::remove_file(path)?),
+            None if path.is_file() => reach(path, |at| fs::remove_file(at)),
             None => Ok(()),
         }
     };
@@ -718,7 +719,7 @@ fn with_files<T>(
         put(path, bytes.as_deref())?;
     }
     for folder in absent.iter().filter(|folder| folder.is_dir()) {
-        fs::remove_dir_all(folder)?;
+        reach(folder, |at| fs::remove_dir_all(at))?;
     }
     result
 }

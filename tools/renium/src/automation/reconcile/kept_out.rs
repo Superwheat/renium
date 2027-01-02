@@ -1,10 +1,14 @@
 //! What the project's `filters` keep out of a push as whole instances: it is
 //! no part of the push and stays work of the files, as an edit that nobody
-//! sent does. Single fields are left out as the push is written.
+//! sent does. Single fields are left out as the push is written. And where they
+//! may keep something of a pull from the files.
 
 use super::common_state::{edits_beside_own_changes, script_folders, without_changes_of};
-use super::merge::{paths_as_held, script_paths_of, scripts_document};
-use super::unlike_rows::{pair_off, under_ids_of, with_the_files_ids};
+use super::instance_pull::TouchedStore;
+use super::merge::{
+    paths_as_held, script_paths_of, scripts_document, source_paths_by_settings_index,
+};
+use super::unlike_rows::{pair_off, rows_unalike, under_ids_of, with_the_files_ids};
 use super::*;
 use crate::editor::paths::{build_editor_instance_paths, infer_editor_source_path_spec_in_service};
 use crate::project::config::{
@@ -12,6 +16,7 @@ use crate::project::config::{
     filter_allows_property, filter_candidate_fields, filter_path_segments,
 };
 use crate::project::storage::store_target;
+use crate::settings::bytecode::blocks::decode_rows_with_structure;
 use crate::snapshot::export::is_store_path;
 
 #[derive(Default)]
@@ -64,6 +69,132 @@ pub(super) fn leaves_value(
             allowed(rules, direction, candidate, name)
         })? {
             return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The services where one of the `rules`, each of which keeps something from
+/// the files, names what Studio changed of the `held` stores: a row that the
+/// `taken` ones have otherwise, one above it, or that of a script.
+pub(super) fn services_kept_back(
+    rules: &[FilterRule],
+    held: &ProjectSnapshot,
+    taken: &[TouchedStore],
+) -> Result<BTreeSet<String>> {
+    let mut kept = BTreeSet::new();
+    if rules.is_empty() {
+        return Ok(kept);
+    }
+    for (path, before) in held.entries.iter().filter(|(path, _)| is_store_path(path)) {
+        let (Some(service), Some(target)) = (service_of_store(path), store_target(path)) else {
+            continue;
+        };
+        let of_service = || taken.iter().filter(|store| store.service == service);
+        let SnapshotEntry::File(before) = before else {
+            continue;
+        };
+        let now = (of_service().find(|store| store.path == *path)).and_then(|it| it.now.as_ref());
+        let scripts = (of_service().map(|store| &store.path))
+            .filter(|path| !is_store_path(path))
+            .collect::<HashSet<_>>();
+        if kept.contains(&service) || now.is_none() && scripts.is_empty() {
+            continue;
+        }
+        let holders = &target[..target.len().saturating_sub(1)];
+        let sides = [before, now.unwrap_or(before)];
+        if names_a_change(rules, (path, holders), sides, &scripts)? {
+            kept.insert(service);
+        }
+    }
+    Ok(kept)
+}
+
+fn names_a_change(
+    rules: &[FilterRule],
+    (path, holders): (&Path, &[String]),
+    stores: [&FileBytes; 2],
+    scripts: &HashSet<&PathBuf>,
+) -> Result<bool> {
+    let Some(unalike) = rows_unalike(stores[0], stores[1])? else {
+        return Ok(true);
+    };
+    let mut sides = Vec::new();
+    for (store, (structure, rows)) in stores.into_iter().zip(unalike) {
+        let mut edited = Vec::new();
+        if !scripts.is_empty() {
+            let document = scripts_document(Some(&SnapshotEntry::File(store.clone())))?;
+            let paths = source_paths_by_settings_index(&document, path)?;
+            edited.extend((paths.into_iter().enumerate()).filter_map(|(row, path)| {
+                let path = path?;
+                let is_edited = |path: &PathBuf| scripts.contains(path);
+                (is_edited(&path) || other_file_form(&path).is_some_and(|path| is_edited(&path)))
+                    .then_some(row)
+            }));
+        }
+        let mut read = BTreeSet::new();
+        for row in rows.iter().chain(&edited) {
+            let mut line = Some(*row);
+            while let Some(row) = line.filter(|row| read.insert(*row)) {
+                line = structure.instances[row].parent_index;
+            }
+        }
+        let read = Vec::from_iter(read);
+        let instances = decode_rows_with_structure(store, &structure.instances, &read)?;
+        let instances = read.into_iter().zip(instances).collect::<BTreeMap<_, _>>();
+        sides.push((rows, edited, instances));
+    }
+    for (at, (rows, edited, instances)) in sides.iter().enumerate() {
+        let (others, _, other_instances) = &sides[1 - at];
+        let others = (others.iter())
+            .map(|row| (&other_instances[row].settings_id, &other_instances[row]))
+            .collect::<HashMap<_, _>>();
+        let texts = edited.iter().map(|row| (row, true));
+        for (row, is_text) in rows.iter().map(|row| (row, false)).chain(texts) {
+            let line = std::iter::successors(Some(&instances[row]), |instance| {
+                instances.get(&instance.parent_index?)
+            });
+            let line = line.collect::<Vec<_>>();
+            let names = line.iter().rev().map(|row| row.name.clone());
+            let mut place = holders.iter().cloned().chain(names).collect::<Vec<_>>();
+            let differs = |attribute: bool, name: &str| {
+                let value = |row: &SettingsBytecodeInstance| match attribute {
+                    true => row.attributes.get(name).cloned(),
+                    false => row.properties.get(name).cloned(),
+                };
+                if is_text {
+                    return !attribute && name == "Source";
+                }
+                let other = others.get(&line[0].settings_id);
+                other.is_none_or(|other| value(other) != value(line[0]))
+            };
+            for rule in rules {
+                let (attribute, name) = match (&rule.property, &rule.attribute) {
+                    (Some(name), _) => (false, name),
+                    (None, Some(name)) => (true, name),
+                    (None, None) => continue,
+                };
+                let allowed = match attribute {
+                    true => filter_allows_attribute,
+                    false => filter_allows_property,
+                };
+                let rule = std::slice::from_ref(rule);
+                if differs(attribute, name)
+                    && !judged(line[0], &place, |_, candidate| {
+                        allowed(rule, FilterDirection::StudioToFiles, candidate, name)
+                    })?
+                {
+                    return Ok(true);
+                }
+            }
+            for row in line {
+                if !judged(row, &place, |_, candidate| {
+                    filter_allows_instance(rules, FilterDirection::StudioToFiles, candidate)
+                })? {
+                    return Ok(true);
+                }
+                place.pop();
+            }
         }
     }
     Ok(false)
@@ -317,7 +448,7 @@ pub(super) fn write_beside(
             |held: Option<&_>| with_own_writes(path, [both.entries.get(path), Some(&now), held]);
         let file = root.join(path);
         let _lock = crate::bytecode::acquire_settings_file_lock(&file)?;
-        let held = unless_gone(fs::read(&file))?.map(SnapshotEntry::file);
+        let held = reach(&file, |at| unless_gone(fs::read(at)))?.map(SnapshotEntry::file);
         if let Some(SnapshotEntry::File(after)) = beside(held.as_ref())?
             && held != Some(SnapshotEntry::File(after.clone()))
         {

@@ -9,6 +9,7 @@ use anyhow::Result;
 use crate::project::workflows::windows_launch::hold_mouse;
 #[cfg(not(windows))]
 use crate::studio::native::serializer::hold_mouse;
+use crate::studio::native::serializer::{ensure_history_suppression, target_name};
 
 const LOOK: Duration = Duration::from_millis(250);
 /// The test's own connection holds it well before that.
@@ -24,10 +25,17 @@ pub(crate) struct Held {
 /// Keeps it as well, and nobody waits for Studio's answer.
 pub(crate) type Start = std::thread::JoinHandle<Option<Held>>;
 
-/// From the start of a test in Studio `pid` on.
-pub(crate) fn start(pid: u32) -> Option<Start> {
+/// From the start of a test in Studio `pid` on, which has the place `name` open.
+pub(crate) fn start(pid: u32, name: String) -> Option<Start> {
     let has_window = super::headless::of(pid).is_none();
-    has_window.then(|| std::thread::spawn(move || said(pid, hold_mouse(pid, true))))
+    has_window.then(|| {
+        std::thread::spawn(move || {
+            let held = said(pid, hold_mouse(pid, true));
+            // The plugin asks there, when the test ends, whether somebody plays.
+            ensure_history_suppression(pid, || target_name(pid, &name));
+            held
+        })
+    })
 }
 
 /// Lets the connection of a test that runs now take over.

@@ -32,9 +32,9 @@ use crate::settings::tree::{editor_service_root_index, settings_children_by_pare
 use crate::snapshot::types::{ServiceState, SnapshotInstance};
 use crate::system::contents;
 use crate::system::files::{
-    absolutize_for_daemon, atomic_write_file, path_key, read_file_if_present, read_json_file,
-    service_settings_path, strip_extended_prefix, write_json_file, write_staged_json_streaming,
-    write_utf8_file,
+    absolutize_for_daemon, atomic_write_file, path_key, reach, read_file_if_present,
+    read_json_file, service_settings_path, strip_extended_prefix, write_json_file,
+    write_staged_json_streaming, write_utf8_file,
 };
 use crate::system::listing::{ListedFiles, ListedOnce, Listing};
 use crate::system::watch::FileWatcher;
@@ -1235,7 +1235,7 @@ impl MadeOf {
             if !path.is_file() {
                 continue;
             }
-            let bytes = contents::read(&path)?;
+            let bytes = reach(&path, contents::read)?;
             if !is_block_store(&bytes) {
                 return Ok(None);
             }
@@ -1360,7 +1360,7 @@ pub(crate) fn follow_the_files(root: &Path) -> Result<Option<Vec<u8>>> {
     };
     let file = root.join("sourcemap.json");
     if is_left_to_rojo(&loaded) {
-        return Ok(read_file_if_present(&file)?);
+        return read_file_if_present(&file);
     }
     let (_, text, is_held) = as_the_files_make(&loaded, root, &file)?;
     if !is_held {
@@ -1916,5 +1916,41 @@ mod tests {
         let shared = std::env::temp_dir().join("team/shared/init.luau");
         assert_eq!(way_from(&root, &shared), "../shared/init.luau");
         assert_eq!(way_from(&root, Path::new("src/A.luau")), "src/A.luau");
+    }
+
+    #[test]
+    fn a_sourcemap_in_another_order_is_written_anew() {
+        let root = temp_dir("sourcemap-order");
+        let node = |name: &str| SourcemapNode {
+            name: name.into(),
+            class_name: name.into(),
+            file_paths: Vec::new(),
+            children: Vec::new(),
+        };
+        let mut map = make_sourcemap_root(&root);
+        for (names, current) in [
+            (["Workspace", "ReplicatedStorage"], true),
+            (["ReplicatedStorage", "Workspace"], false),
+        ] {
+            map.children = names.map(node).to_vec();
+            assert_eq!(sourcemap_root_is_current(&root, &map), current, "{names:?}");
+        }
+        write_sourcemap_root(&root, map).unwrap();
+        for (service, class) in [("Lighting", "Lighting"), ("Workspace", "Changed")] {
+            let writer = crate::snapshot::import::SourcemapWriter::start(root.clone(), false, None);
+            let mut sent = node(service);
+            sent.class_name = class.into();
+            let message =
+                crate::snapshot::import::SourcemapWriterMessage::Service(service.into(), sent);
+            writer.sender().send(message).unwrap();
+            writer.request_finish();
+            writer.join().unwrap();
+        }
+        let map = load_existing_sourcemap_root(&root).unwrap().unwrap();
+        let held = map.children.iter().map(|node| node.class_name.as_str());
+        assert_eq!(
+            held.collect::<Vec<_>>(),
+            ["Changed", "Lighting", "ReplicatedStorage"]
+        );
     }
 }

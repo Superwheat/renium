@@ -1,6 +1,7 @@
 // Studio's own windows, panels and bars: what Qt shows in them, and input for
 // them. What an engine draws in one is read from that engine.
 #pragma once
+#include "renium_opened_windows.h"
 #include "renium_studio_plugins.h"
 #include <algorithm>
 #include <chrono>
@@ -237,14 +238,10 @@ inline void Enter(void* widget, const Point& local, const Point& global) {
 namespace quiet {
 // What runtimes keep in front of the functions of a class.
 constexpr int kBefore = 2;
-constexpr std::chrono::seconds kOpensWithin{10};
-// A menu comes a quarter of a second after the click on it, or later where
-// Studio is busy.
-constexpr std::chrono::seconds kMenuOpensWithin{2};
 
-inline std::vector<void*> hidden;
-// When an agent did something last, and a person: what can open a window, or a letter.
-inline Clock::time_point ours, theirs, typed;
+struct Hidden { void* window; Clock::time_point used; };
+inline std::vector<Hidden> hidden;
+inline Inputs inputs;
 alignas(16) inline void* filter[8];
 inline void* functions[kBefore + 16];
 inline void* inputFunctions[kDestructors + 1];
@@ -293,7 +290,16 @@ inline void Keep(void* window, bool kept) {
         handle, kTakesNoFocus, kept);
 }
 
-inline bool IsHidden(const void* window) { return std::find(hidden.begin(), hidden.end(), window) != hidden.end(); }
+inline auto Find(const void* window) {
+    return std::find_if(hidden.begin(), hidden.end(), [&](const Hidden& one) { return one.window == window; });
+}
+
+inline bool IsHidden(const void* window) { return Find(window) != hidden.end(); }
+
+inline void Use(const void* window) {
+    const auto found = Find(window);
+    if (found != hidden.end()) found->used = Clock::now();
+}
 
 inline void CloseMenu(void* menu) {
     ClickBeside(menu);
@@ -302,16 +308,25 @@ inline void CloseMenu(void* menu) {
 // Closes the menus of an agent, which would take a person's input.
 inline void CloseMenus() {
     const auto all = hidden;
-    for (const auto window : all)
+    for (const auto& [window, used] : all)
         if (IsHidden(window) && IsMenu(window)) CloseMenu(window);
 }
 
-inline void ShowAll() {
-    for (const auto window : std::exchange(hidden, {})) {
+template <class Which>
+void Show(Which which) {
+    const auto all = hidden;
+    for (const auto& one : all) {
+        const auto window = one.window;
+        if (!which(one) || !IsHidden(window)) continue;
+        hidden.erase(Find(window));
         Keep(window, false);
         const auto own = static_cast<void**>(window)[1];
         Qt<void(void*)>(RENIUM_QT("Widgets", "?show_sys@QWidgetPrivate@@QEAAXXZ", "_ZN14QWidgetPrivate8show_sysEv"), own);
     }
+}
+
+inline void ShowAll() {
+    Show([](const Hidden&) { return true; });
 }
 
 // A panel that floats makes Studio active, too, also while it is out of sight.
@@ -332,14 +347,14 @@ inline Press pressed = Press::None;
 
 // A person's input is for what they see, also while an agent works.
 inline void MakeWay(Press press) {
-    const auto now = Clock::now(), acted = ours;
+    const auto now = Clock::now(), acted = inputs.ours;
     CloseMenus();
-    ours = acted;
-    (press == Press::Letter ? typed : theirs) = now;
+    inputs.ours = acted;
+    (press == Press::Letter ? inputs.typed : inputs.theirs) = now;
     // A click puts the focus where they want it now.
     if (press == Press::Button) focus::moved = true;
     else if (focus::lent) focus::GiveBack(false);
-    if (now - ours > kOpensWithin) ShowAll();
+    Show([&](const Hidden& one) { return inputs.shows(one.used, now); });
 }
 
 // What an editor shows beside the cursor, such as the words that fit, belongs to it.
@@ -350,12 +365,6 @@ inline bool IsOfEditor(const void* window) {
     if (!editor || !Lives(editor)) return false;
     const auto inside = Below(editor, nullptr, WidgetKind());
     return std::find(inside.begin(), inside.end(), window) != inside.end();
-}
-
-// Whether an agent had this window open, and not the person beside it.
-inline bool IsAgents(const void* window, Clock::time_point now) {
-    if (ours <= theirs || now - ours >= (ours > typed ? kOpensWithin : kMenuOpensWithin)) return false;
-    return !IsOfEditor(window);
 }
 
 // When Qt was given the input that this event tells of.
@@ -371,7 +380,7 @@ inline unsigned long GivenAt(const void* event) {
 inline void See(void* object, void* event) {
     const auto kind = *reinterpret_cast<const std::uint16_t*>(static_cast<const char*>(event) + 16);
     const auto now = Clock::now();
-    const auto held = std::find(hidden.begin(), hidden.end(), object);
+    const auto held = Find(object);
     switch (kind) {
     case 2: // MouseButtonPress
     case 3: // MouseButtonRelease
@@ -381,13 +390,13 @@ inline void See(void* object, void* event) {
         // Input waits in Qt, and what an agent did before it can have opened a menu
         // since the system told of it.
         if (!Is(object, "QWindow")) break;
-        if (GivenAt(event) >= kOurs) ours = now;
+        if (GivenAt(event) >= kOurs) inputs.ours = now;
         else if (kind != 3) MakeWay(kind == 6 || kind == 51 ? pressed : Press::Button);
         break;
     case 17: // Show
         if (held == hidden.end() && Is(object, "QWidget") && WindowOf(object) == object &&
-            !Is(object, "QMainWindow") && IsAgents(object, now)) {
-            hidden.push_back(object);
+            !Is(object, "QMainWindow") && inputs.isAgents(now) && !IsOfEditor(object)) {
+            hidden.push_back({object, now});
             Keep(object, true);
         }
         break;
@@ -409,7 +418,7 @@ inline void See(void* object, void* event) {
         CloseMenus();
         ShowAll();
     }
-    if (hidden.empty() && now - ours > kOpensWithin) {
+    if (hidden.empty() && now - inputs.ours > kOpensWithin) {
         installed = false;
         // An agent that was ended in its work has not done so.
         if (focus::lent) focus::GiveBack();
@@ -469,7 +478,7 @@ inline bool SeesInput(void*, const void*, void* message, long*) {
 
 // What opens from now on comes of what an agent does.
 inline void Begin() {
-    ours = Clock::now();
+    inputs.ours = Clock::now();
     if (installed) return;
     if (!filter[0]) {
         Qt<void*(void*, void*)>(RENIUM_QT("Core", "??0QObject@@QEAA@PEAV0@@Z", "_ZN7QObjectC1EPS_"), filter, nullptr);
@@ -674,6 +683,7 @@ inline void Input(const std::string& with) {
     const auto window = WindowOf(widget);
     const auto handle = HandleOf(window);
     if (!handle) throw std::runtime_error("Its window is not shown");
+    quiet::Use(window);
     quiet::StaysOffScreen(window, false);
     const auto corner = OnScreen(window, {0, 0});
     // Windows tells Qt the pixels of the screen.
@@ -880,7 +890,11 @@ inline std::string ReniumStudioWindows(const std::string& request) {
     }
     if (what == "commands") return ListCommands();
     if (what == "menus") return ListMenus();
-    if (what == "read") return Reader(Widget(with)).answer();
+    if (what == "read") {
+        const auto widget = Widget(with);
+        quiet::Use(WindowOf(widget));
+        return Reader(widget).answer();
+    }
     if (what == "picture") return Picture(with);
     if (what == "press" || what == "input" || what == "trigger") {
         quiet::Begin();

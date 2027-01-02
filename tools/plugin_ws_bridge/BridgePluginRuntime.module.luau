@@ -546,7 +546,7 @@ function BridgePluginRuntime.start(context)
 		networkSimulation = networkSimulation,
 		renderQuality = renderQuality,
 		keepFront = function()
-			return requireChildModule("BridgeScriptDocuments").keepFront()
+			return requireChildModule("BridgeScriptDocuments").keepFront(requireChildModule("BridgeRun").isNobodyPlaying)
 		end,
 		watchDrawing = watchDrawing,
 		runtimeId = Config.bridgeRuntimeId,

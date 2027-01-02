@@ -1178,17 +1178,19 @@ pub(crate) mod tests {
 
     #[test]
     fn requests_require_a_context_and_reject_unknown_fields() {
-        let request = Request {
-            v: 1,
-            id: 1,
-            op: op::PUSH,
-            cx: None,
-            p: json!({}),
-        };
-        assert!(matches!(
-            request.validate(),
-            Err(Failure(ProtocolError { c, .. })) if c == "bad_req"
-        ));
+        for p in [json!({}), json!({ "pid": 123 })] {
+            let request = Request {
+                v: 1,
+                id: 1,
+                op: op::PUSH,
+                cx: None,
+                p,
+            };
+            assert!(matches!(
+                request.validate(),
+                Err(Failure(ProtocolError { c, .. })) if c == "bad_req"
+            ));
+        }
         assert!(
             Request {
                 v: 1,
@@ -1237,5 +1239,32 @@ pub(crate) mod tests {
             serde_json::from_str::<Request>(r#"{"v":1,"id":1,"op":0,"p":{},"command":"find"}"#)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_project_bound_again_keeps_its_context() {
+        let state = State::default();
+        let context = |root: &str, runtime: &str| BoundContext {
+            id: 0,
+            initialized: true,
+            project: String::new(),
+            root: root.into(),
+            experience: String::new(),
+            source: String::new(),
+            resource_lease: None,
+            place_id: None,
+            game_id: None,
+            selector: String::new(),
+            runtime_id: Some(runtime.into()),
+            plugin_build: None,
+            fingerprint: String::new(),
+        };
+        let first = state.insert_context(context("a", "one"));
+        let other = state.insert_context(context("b", "one"));
+        let again = state.insert_context(context("a", "two"));
+        assert_eq!(first.id, again.id);
+        assert_ne!(first.id, other.id);
+        let held = state.context(first.id).unwrap();
+        assert_eq!(held.runtime_id.as_deref(), Some("two"));
     }
 }

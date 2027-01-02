@@ -39,7 +39,7 @@ pub(super) fn take_over(root: &Path, folder: &Path) -> Result<()> {
             .then_some((directory, older))
     };
     drop_oldest_entries(folder, KEPT_ENTRIES, true);
-    let mut entries = (fs::read_dir(folder)?.flatten())
+    let mut entries = (reach(folder, |at| fs::read_dir(at))?.flatten())
         .filter_map(|entry| read(entry.path()))
         .collect::<Vec<_>>();
     entries.sort_by_key(|(_, older)| std::cmp::Reverse(older.committed_at));

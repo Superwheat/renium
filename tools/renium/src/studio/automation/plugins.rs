@@ -1561,12 +1561,14 @@ mod tests {
             "buttons": [
                 { "id": "fileSaveAction", "text": "Save" },
                 { "id": "user_Fruit.lua_Tools_s", "text": "Save" },
+                { "id": "user_Fruit.lua_Tools_l", "text": "save" },
                 { "id": "user_Fruit.lua_Tools_a", "text": "Cut && pack", "enabled": false },
                 { "id": "user_Fruit.lua_Tools_b", "text": "Cut && pack", "enabled": true },
             ],
             "menu": [
                 { "id": "menu:0", "text": "&Sort", "items": [{ "id": "menu:0:1", "text": "By &name" }] },
             ],
+            "question": { "title": "Delete it?", "text": "<p>Delete it?</p>", "answers": [] },
         });
         let shown = serde_json::from_value::<Shown>(shown).unwrap();
         let shown = shown.made_plain(false);
@@ -1578,6 +1580,8 @@ mod tests {
             let found = find(&shown, name).unwrap().map(|item| item.id.as_str());
             assert_eq!(found, Some(id), "{name}");
         }
+        let asked = shown.question.unwrap().told();
+        assert_eq!(asked, "Delete it?", "the title says it already");
     }
 
     #[test]

@@ -21,7 +21,7 @@ use crate::app::timing::current_millis;
 use crate::system::LockRecover;
 use crate::system::files::{
     atomic_write_file, count_as, home_directory, read_file_if_present, resolved_current_executable,
-    retry_denied, sha256_hex,
+    sha256_hex,
 };
 use crate::system::tools::child_command;
 
@@ -740,9 +740,7 @@ fn read_update_helper_reservation() -> Result<Option<UpdateHelperReservation>> {
 /// The update, its helper and every other `rbx` read this file while one of
 /// them writes it, so it is replaced in one step and a reader repairs nothing.
 fn helper_reservation_in(path: &Path) -> Result<Option<UpdateHelperReservation>> {
-    let Some(bytes) = retry_denied(|| read_file_if_present(path))
-        .with_context(|| format!("Failed to read {}", path.display()))?
-    else {
+    let Some(bytes) = read_file_if_present(path)? else {
         return Ok(None);
     };
     serde_json::from_slice(&bytes)
@@ -3013,6 +3011,9 @@ mod result_tests {
         ));
         assert!(!editor_requires_restart(
             "Extension 'renium.vsix' was installed."
+        ));
+        assert!(!editor_requires_restart(
+            "Error: close every window of VS Code before reinstalling Renium."
         ));
     }
 

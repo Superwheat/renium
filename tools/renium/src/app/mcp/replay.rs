@@ -611,7 +611,7 @@ fn play_round(
                 let session = step_output(&session.text).unwrap_or_default();
                 let running = session["running"] == true;
                 if running && !session["launchNonce"].is_string() {
-                    return Err("A Play session that Renium did not start is running. rbx play -x ends it, if nobody plays in it".into());
+                    return Err("A Play session that Renium did not start is running. Only when the user asked you to end it: `rbx play -x --users-play`".into());
                 }
                 let joined =
                     running && !fresh && session["outdated"] != true && joinable(steps, &place);
@@ -2004,11 +2004,9 @@ mod tests {
         let passed = settled(&steps, "", true, &mut exec, owned).unwrap();
         assert!(passed.differences.is_empty(), "{:?}", passed.differences);
         assert_eq!(passed.left_open[0], "Coins (now 40)");
-        assert!(
-            passed
-                .notes("shop", &steps, true)
-                .contains("RENIUM/checks/shop.txt")
-        );
+        let notes = passed.notes("shop", &steps, true);
+        assert!(notes.contains("left these open") && notes.contains("Coins (now 40)"));
+        assert!(notes.contains("RENIUM/checks/shop.txt"), "{notes}");
         assert_eq!(passed.notes("shop", &steps, false), "");
         assert!(passed.notes("shop", &steps, true).contains("step 2 is"));
         let mut mended = steps[..2].to_vec();
@@ -2022,6 +2020,61 @@ mod tests {
         assert_eq!(passed.kept, steps);
         let also = ["played Shop.Click3", "played Shop.Till"].map(str::to_owned);
         assert_eq!(passed.missing(&also), ["played Shop.Till"]);
+    }
+
+    #[test]
+    fn what_a_newer_version_tells_besides_is_kept_and_named() {
+        let mut game = Game::default();
+        let mut run = |args: &[String], _: Option<&str>, _: bool| {
+            let mut step = game.run(args);
+            match args[0].as_str() {
+                "inp" => step.text = r#"{"changed":["opened Shop"],"pressed":"Buy"}"#.into(),
+                "ui" => step.text = r#"{"n":1,"drawn":2,"pressed":3}"#.into(),
+                _ => {}
+            }
+            step
+        };
+        let steps = [
+            line("play -s", Some("")),
+            line(
+                "inp -p 1 click Shop.Buy",
+                Some(r#"{"changed":["opened Shop"]}"#),
+            ),
+            line("ui -p 1", Some(r#"{"n":1}"#)),
+        ];
+        let owned = &mut OwnedSteps::default();
+        let grown = settled(&steps, "0.8.0", true, &mut run, owned).unwrap();
+        assert!(grown.differences.is_empty(), "{:?}", grown.differences);
+        assert_eq!(grown.news, ["drawn", "pressed"]);
+        let kept = grown.kept[2].answer.as_deref();
+        assert_eq!(kept, Some(r#"{"drawn":2,"n":1,"pressed":3}"#));
+        let notes = grown.notes("shop", &steps, true);
+        assert!(notes.contains("kept: drawn"), "{notes}");
+        let own = settled(&steps, checks::RENIUM, true, &mut run, owned).unwrap();
+        assert!(own.news.is_empty());
+        assert_eq!(own.differences.len(), 3, "{:?}", own.differences);
+        assert!(!own.unsteady);
+    }
+
+    #[test]
+    fn a_value_that_is_another_one_in_each_run_is_told_as_unsteady() {
+        let mut game = Game::default();
+        let mut run = |args: &[String], _: Option<&str>, _: bool| {
+            let mut step = game.run(args);
+            if args[0] == "l" {
+                let coins = ["3", "90"][usize::from(game.clock > 4)];
+                step.text = format!(r#"{{"Coins":{coins}}}"#);
+            }
+            step
+        };
+        let steps = [
+            line("play -s", Some("")),
+            line("l --server coins", Some(r#"{"Coins":40}"#)),
+        ];
+        let owned = &mut OwnedSteps::default();
+        let found = settled(&steps, checks::RENIUM, true, &mut run, owned).unwrap();
+        assert_eq!(differences(&found), ["Coins 40 -> 3, then 90"]);
+        assert!(found.unsteady);
     }
 
     #[test]

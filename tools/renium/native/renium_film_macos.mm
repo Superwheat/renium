@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 #include "renium_film.h"
+#include "renium_someone_macos.h"
 
 // Hands the pictures of the 3D view to Renium: with the commands that draw one
 // and give it to the window, the graphics card also writes it into the memory
@@ -62,7 +63,6 @@ struct Film : std::enable_shared_from_this<Film> {
     FilmHeader* header = nullptr;
     std::size_t bytes = 0;
     pid_t host = 0;
-    std::int64_t interval = 0, next = 0;
     FilmPace pace;
     std::uint64_t sent = 0;
     bool busy[kFilmSlots]{};
@@ -77,7 +77,8 @@ struct Film : std::enable_shared_from_this<Film> {
     id<MTLTexture> kept = nil;
     std::int64_t until = 0;
 
-    explicit Film(double fps) : interval(static_cast<std::int64_t>(1e9 / fps)), pace(1e9, fps) {}
+    Film(double fps, volatile std::int32_t* limit)
+        : pace(1e9, fps, limit) {}
     ~Film() {
         [drawn release];
         [kept release];
@@ -140,7 +141,7 @@ bool Film::Shows(CAMetalLayer* other) {
 void Film::Take(id<MTLCommandBuffer> commands, id<CAMetalDrawable> shown) {
     const auto now = Now();
     if (still ? busy[0] || header->slot[0].number.load(std::memory_order_acquire) != kFilmAsked
-              : next && now < next - interval / 4) return;
+              : pace.Early(now)) return;
     id<MTLTexture> back = shown.texture;
     if (back.framebufferOnly) return;
     if (kill(host, 0) && errno == ESRCH) return Say(*header, "Renium has ended");
@@ -151,7 +152,7 @@ void Film::Take(id<MTLCommandBuffer> commands, id<CAMetalDrawable> shown) {
         && plain != MTLPixelFormatRGB10A2Unorm)
         throw std::runtime_error("Studio draws in a pixel format that is not known: " + std::to_string(back.pixelFormat));
     Use(commands.device);
-    next = next && now < next + interval ? next + interval : now + interval;
+    pace.Taken(now);
 
     // NV12 has one color for each two by two pixels.
     const NSUInteger odd = whole ? 0 : 1;
@@ -207,7 +208,7 @@ void Film::Stay(id<MTLCommandBuffer> commands, id<CAMetalDrawable> shown) {
         like.storageMode = MTLStorageModePrivate;
         to = kept = [commands.device newTextureWithDescriptor:like];
         if (!kept) throw std::runtime_error("No room for a picture");
-        until = now + interval;
+        until = now + kStillSeconds * std::int64_t{1'000'000'000};
     } else if (now > until || kept.device != commands.device || kept.width != back.width || kept.height != back.height
         || kept.pixelFormat != back.pixelFormat) {
         throw std::runtime_error("The view changed or stood still for too long");
@@ -265,8 +266,10 @@ void See(id<MTLCommandBuffer> commands) {
     std::int64_t due = 0;
     {
         std::lock_guard lock(filmMutex);
-        for (const auto& film : films)
-            if (film->drawn && !film->whole && film->Running()) due = film->pace.Due(Now());
+        for (const auto& film : films) {
+            if (!film->Running()) film->pace.End();
+            else if (film->drawn && !film->whole) due = film->pace.Due(Now(), renium_someone::IsThere());
+        }
     }
     WaitUntil(due);
     std::lock_guard lock(filmMutex);
@@ -352,7 +355,8 @@ FilmHeader* Room(const std::string& name, std::size_t& bytes) {
 
 // Starts to hand pictures to the process `host` at most `fps` times a second, or
 // what else `kind` asks for, or ends that without `fps`.
-void ReniumFilm(const std::string& name, double fps, int host, std::uint32_t kind) {
+// `limit` is where Studio keeps its own, or nowhere.
+void ReniumFilm(const std::string& name, double fps, int host, std::uint32_t kind, volatile std::int32_t* limit) {
     @autoreleasepool {
         if (!fps) {
             std::lock_guard lock(filmMutex);
@@ -360,13 +364,12 @@ void ReniumFilm(const std::string& name, double fps, int host, std::uint32_t kin
             wanted = opened != nil || !films.empty();
             return;
         }
-        auto next = std::make_shared<Film>(fps);
+        auto next = std::make_shared<Film>(fps, limit);
         next->name = name;
         next->whole = kind != kFilm;
         next->still = kind == kStill;
         next->header = Room(name, next->bytes);
         next->host = host;
-        if (next->still) next->interval = kStillSeconds * std::int64_t{1'000'000'000};
         if (next->header->version != kFilmVersion || next->header->slots > kFilmSlots
             || kFilmPictures + next->header->slots * next->header->slot_bytes > next->bytes)
             throw std::runtime_error("This Studio still runs the recorder of another Renium: restart Studio");

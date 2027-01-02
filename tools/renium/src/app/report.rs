@@ -1294,19 +1294,18 @@ mod tests {
         fs::write(directory.join("report.json"), b"{}").unwrap();
         fs::write(directory.join("report.md"), b"# Report").unwrap();
         fs::write(directory.join("daemon.log.bak"), b"old").unwrap();
-        fs::write(directory.join("crashes/2026-10-21T03-00-00.json"), b"{}").unwrap();
+        let crashes = (0..12).map(|hour| format!("crashes/2026-10-21T{hour:02}-00-00.json"));
+        let crashes = crashes.collect::<Vec<_>>();
+        for at in 0..crashes.len() {
+            let crash = &crashes[at * 5 % crashes.len()];
+            fs::write(directory.join(crash), b"{}").unwrap();
+        }
         fs::write(directory.join("crashes/dump.dmp"), b"x").unwrap();
         let (files, ignored) = collect_report_files(&directory).unwrap();
         fs::remove_dir_all(&directory).unwrap();
         let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "crashes/2026-10-21T03-00-00.json",
-                "report.json",
-                "report.md"
-            ]
-        );
+        let reports = ["report.json", "report.md"].map(String::from);
+        assert_eq!(names, [crashes, reports.to_vec()].concat());
         assert_eq!(ignored, ["crashes/dump.dmp", "daemon.log.bak", "notes/"]);
     }
 

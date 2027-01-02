@@ -104,6 +104,24 @@ pub(super) fn lost_stores(
     Ok(stores_lost(folders, services, had))
 }
 
+/// `stores_lost` since the last sync, `synced`, of the services that `paths`
+/// are in. Which these are can take a listing of all that the project maps,
+/// so that is looked up only where some service lost a store.
+pub(super) fn lost_beside(
+    context: &BoundContext,
+    synced: &SyncedFiles,
+    paths: &[PathBuf],
+) -> Vec<PathBuf> {
+    let folders = [Path::new(&context.root), Path::new(&context.source)];
+    let had = |store: &Path| synced.hashes.contains_key(store);
+    let lost = stores_lost(folders, &sync_services(), had);
+    if lost.is_empty() {
+        return lost;
+    }
+    let paths = paths.iter().cloned().collect();
+    stores_lost(folders, &services_for_snapshot_paths(context, &paths), had)
+}
+
 /// The files with a store for each of the `differences` where no sync had
 /// one: what `studio` holds, without the scripts that a sync `had` and the
 /// empty `folders` that the files lost, as far as the push `names` them.

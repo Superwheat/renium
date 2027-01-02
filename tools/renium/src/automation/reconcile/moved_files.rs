@@ -25,7 +25,7 @@ use crate::settings::tree::{
 };
 use crate::snapshot::export::is_store_path;
 use crate::system::files::{
-    absolutize_for_daemon, case_folded_path_key, normalized_child_stem_key, path_key,
+    absolutize_for_daemon, case_folded_path_key, make_folder, normalized_child_stem_key, path_key,
     sanitize_name, unique_child_stem,
 };
 
@@ -1013,7 +1013,10 @@ pub(super) fn join_forms<'a>(
     files: impl Iterator<Item = &'a PathBuf>,
 ) -> Result<bool> {
     let is_like = |path: &Path, form: &Path| -> Result<bool> {
-        let texts = [fs::read(path)?, fs::read(form)?];
+        let texts = [
+            reach(path, |at| fs::read(at))?,
+            reach(form, |at| fs::read(at))?,
+        ];
         let [text, held] = [0, 1].map(|at| String::from_utf8_lossy(&texts[at]));
         Ok(shared_percent(&line_counts(&text), &line_counts(&held)) >= 50)
     };
@@ -1029,7 +1032,7 @@ pub(super) fn join_forms<'a>(
             continue;
         }
         if !synced.hashes.contains_key(place) {
-            if fs::read(path)? != fs::read(&form)? {
+            if reach(path, |at| fs::read(at))? != reach(&form, |at| fs::read(at))? {
                 bail!(
                     "{} and {} are files of the same script; bring them together in one and remove the other",
                     path.strip_prefix(root)?.display(),
@@ -1039,13 +1042,13 @@ pub(super) fn join_forms<'a>(
             continue;
         }
         let unedited = |file: &Path| -> Result<bool> {
-            let held = SnapshotEntry::file(fs::read(file)?);
+            let held = SnapshotEntry::file(reach(file, |at| fs::read(at))?);
             Ok(held_at_last_sync(synced, place, Some(&held)))
         };
         if unedited(&form)? {
-            fs::rename(path, &form)?;
+            reach(path, |at| fs::rename(at, &form))?;
         } else if unedited(path)? {
-            fs::remove_file(path)?;
+            reach(path, |at| fs::remove_file(at))?;
         } else {
             bail!(
                 "{} and {} are files of the same script, and both were edited; bring them together in one and remove the other",
@@ -1128,7 +1131,9 @@ fn twins<'a>(root: &Path, files: impl Iterator<Item = &'a PathBuf>) -> Result<Ve
         };
         if !folders.contains_key(folder) {
             let mut names = HashMap::<_, Vec<_>>::new();
-            let listed = unless_gone(fs::read_dir(folder))?.into_iter().flatten();
+            let listed = reach(folder, |at| unless_gone(fs::read_dir(at)))?
+                .into_iter()
+                .flatten();
             for path in listed.flatten().map(|listed| listed.path()) {
                 names.entry(lower(&path)).or_default().push(path);
             }
@@ -1206,8 +1211,8 @@ impl<'a> Paired<'a> {
             scripts,
             files,
             texts: compared
-                .map(|file| fs::read(&file.path))
-                .collect::<io::Result<_>>()?,
+                .map(|file| reach(&file.path, |at| fs::read(at)))
+                .collect::<Result<_>>()?,
             file_of: vec![None; scripts.len()],
             is_away: scripts.iter().map(is_away).collect(),
             taken: vec![false; files.len()],
@@ -2097,7 +2102,7 @@ impl Stores<'_> {
             .collect::<HashSet<_>>();
         let (mut copies, mut others) = (Vec::new(), Vec::new());
         for file in new.drain(..) {
-            let text = fs::read(&file.path)?;
+            let text = reach(&file.path, |at| fs::read(at))?;
             let is_copy = digests_of(&file.path, &text).any(|digest| standing.contains(&digest));
             if is_copy { &mut copies } else { &mut others }.push(file);
         }
@@ -2765,10 +2770,10 @@ impl Stores<'_> {
                 continue;
             };
             if holds {
-                fs::create_dir_all(form.parent().context("A script file has a folder")?)?;
+                make_folder(form.parent().context("A script file has a folder")?)?;
             }
             list_again();
-            fs::rename(path, &form)?;
+            reach(path, |at| fs::rename(at, &form))?;
             if !holds {
                 let _ = fs::remove_dir(path.parent().context("A script file has a folder")?);
             }
@@ -2980,7 +2985,7 @@ impl Stores<'_> {
             };
             let now = path.with_file_name(now);
             if !now.exists() {
-                fs::rename(&path, &now).with_context(|| {
+                retry_denied(|| fs::rename(&path, &now)).with_context(|| {
                     let [path, now] = [&path, &now].map(|path| path.display());
                     format!("{path} is to be {now}, where no other has its name")
                 })?;
@@ -3146,6 +3151,97 @@ mod tests {
             refuse_twins(&root, [source.join("ReplicatedStorage/Beside.luau")].iter())?;
             fs::remove_file(&twin)?;
             let _ = fs::remove_dir(source.join("ReplicatedStorage/Box"));
+        }
+        Ok(())
+    }
+
+    /// The store of a service is gone and a script of it moved. Nothing says so
+    /// where another store took something of it.
+    #[test]
+    fn a_lost_store_takes_the_moves_in_it_unless_another_store_has_of_it() -> Result<()> {
+        let root = project_dir("lost-store-with-moves");
+        let source = root.join("src");
+        let held = |service: &str, ids: &[&str]| {
+            let mut rows = vec![settings_instance("root", service, service, None)];
+            rows.extend((ids.iter()).map(|id| settings_instance(*id, *id, "Folder", Some(0))));
+            crate::settings::bytecode::encode_settings_bytecode(
+                &crate::tests::support::settings_document(rows),
+            )
+        };
+        let services = ["ReplicatedStorage", "ServerStorage", "Workspace"];
+        let stores = services.map(|service| PathBuf::from(format!("instances/{service}.renium")));
+        let script = PathBuf::from("src/ServerStorage/Main.luau");
+        let mut synced = SyncedFiles {
+            path: root.join("state.pull.rmp"),
+            ..Default::default()
+        };
+        let mut hashes = PathMap::from([(script.clone(), sha256_hex(b"return 1"))]);
+        for (service, store) in services.iter().zip(&stores) {
+            // The one in the last is the same in both and was there before.
+            let ids = [&["a", "b"][..], &["c"], &["a"]];
+            let at = stores.iter().position(|one| one == store).unwrap();
+            let bytes = held(service, ids[at])?;
+            if at > 0 {
+                crate::system::files::atomic_write_file(&root.join(store), &bytes)?;
+            }
+            hashes.insert(store.clone(), synced.keep(store, bytes)?);
+        }
+        synced.hashes = Arc::new(hashes);
+        crate::system::files::atomic_write_file(&root.join(&script), b"return 2")?;
+        let context = BoundContext {
+            id: 1,
+            initialized: true,
+            project: String::new(),
+            root: root.to_string_lossy().into_owned(),
+            experience: String::new(),
+            source: source.to_string_lossy().into_owned(),
+            resource_lease: None,
+            place_id: None,
+            game_id: None,
+            selector: String::new(),
+            runtime_id: None,
+            plugin_build: None,
+            fingerprint: String::new(),
+        };
+        let moved = |from: usize, to: usize| Followed {
+            from: vec!["ReplicatedStorage".into(), "Old".into()],
+            to: vec!["ReplicatedStorage".into(), "New".into()],
+            stores: [&stores[from], &stores[to]].map(|store| root.join(store)),
+            file: source.join("ReplicatedStorage/New.luau"),
+        };
+        let asked = services.map(String::from);
+        let lost =
+            |followed: &[Followed]| lost_stores_moved_in(&context, &synced, &asked, followed);
+        let gone = vec![stores[0].clone()];
+        assert_eq!(lost(&[moved(0, 0)]), gone);
+        assert!(lost(&[moved(0, 1)]).is_empty());
+        let other = root.join(&stores[1]);
+        crate::system::files::atomic_write_file(&other, &held("ServerStorage", &["c", "d"])?)?;
+        assert_eq!(lost(&[moved(0, 0)]), gone);
+        crate::system::files::atomic_write_file(&other, &held("ServerStorage", &["c", "b"])?)?;
+        assert!(lost(&[moved(0, 0)]).is_empty());
+        Ok(())
+    }
+
+    /// The text of a script in a read-only package is in the store alone.
+    #[test]
+    fn a_script_of_a_read_only_package_gets_no_file_and_stays() -> Result<()> {
+        let root = temp_dir("packed-is-not-gone");
+        let folder = crate::tests::support::write_packed_link_project(&root);
+        config::try_load_project(None, Some(&root))?;
+        let store = root.join("instances/ReplicatedStorage.renium");
+        let before = fs::read(&store)?;
+        for (last, reach) in [(&before[..], Reach::Moves), (b"older", Reach::Whole)] {
+            let synced = SyncedFiles {
+                hashes: Arc::new(PathMap::from([(
+                    PathBuf::from("instances/ReplicatedStorage.renium"),
+                    sha256_hex(last),
+                )])),
+                ..Default::default()
+            };
+            follow_moves((&root, &root.join("src")), &synced, None, reach)?;
+            assert!(!folder.join("Shared").exists());
+            assert!(fs::read(&store)? == before);
         }
         Ok(())
     }

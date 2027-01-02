@@ -753,12 +753,22 @@ mod canonical_tests {
                 .with_property("Archivable", RbxVariant::Bool(root_archivable)),
         );
         dom.insert(package, RbxInstanceBuilder::new("PackageLink"));
-        dom.insert(
-            package,
-            RbxInstanceBuilder::new("StringValue")
-                .with_name("Value")
-                .with_property("Value", RbxVariant::String(value.to_string())),
-        );
+        let text = RbxInstanceBuilder::new("StringValue")
+            .with_name("Value")
+            .with_property("Value", RbxVariant::String(value.to_string()));
+        let pointer = RbxInstanceBuilder::new("ObjectValue")
+            .with_name("Pointer")
+            .with_property("Value", RbxVariant::Ref(text.referent()));
+        let mut inside = [text, pointer];
+        if root_archivable {
+            let noted = rbx_dom_weak::types::Attributes::new().with("Mark", 1.0);
+            let root = dom.get_by_ref_mut(package).unwrap();
+            root.properties.insert("Attributes".into(), noted.into());
+            inside.reverse();
+        }
+        for instance in inside {
+            dom.insert(package, instance);
+        }
         (dom, package)
     }
 
@@ -769,7 +779,7 @@ mod canonical_tests {
         let desired_refs = canonical_rbx_import_refs(&desired);
         let live_refs = canonical_rbx_import_refs(&live);
         let database = rbx_reflection_database::get().unwrap();
-        let property_filters = ["Model", "StringValue"]
+        let property_filters = ["Model", "StringValue", "ObjectValue"]
             .into_iter()
             .map(|class_name| {
                 (

@@ -1104,6 +1104,8 @@ mod tests {
         requests: usize,
         ends_after: usize,
         kept: usize,
+        /// The first thing of each set that was hidden, by request.
+        hidden: Vec<Vec<usize>>,
     }
 
     impl Game {
@@ -1159,6 +1161,8 @@ mod tests {
         fn without(&mut self, sets: &[Vec<usize>], _: bool) -> Result<Vec<Amounts>> {
             self.requests += 1;
             ensure!(self.requests <= self.ends_after, "the Play is over");
+            let first = sets.iter().filter_map(|set| set.first());
+            self.hidden.push(first.copied().collect());
             let less = |set: &Vec<usize>| {
                 let mut less = [0.0; 5];
                 for at in 0..self.all.len() {
@@ -1217,6 +1221,7 @@ mod tests {
             requests: 0,
             ends_after,
             kept: 0,
+            hidden: Vec::new(),
         }
     }
 
@@ -1271,6 +1276,36 @@ mod tests {
             all.check()
         );
         assert!(!all.nothing.is_empty(), "its own noise is measured too");
+    }
+
+    #[test]
+    fn what_takes_little_stays_whole_and_every_second_turn_goes_backwards() {
+        let mut game = game(usize::MAX);
+        game.noise = 0.0;
+        game.all = vec![
+            ("Workspace", 0.0, 0.0, 0.0, None),
+            ("Workspace.Hall", 5.0, 3.0, 0.0, Some(0)),
+            ("Workspace.Hall.Wall", 1.0, 2.0, 0.0, Some(1)),
+            ("Workspace.Hut", 0.0, 0.0, 0.0, Some(0)),
+            ("Workspace.Hut.Door", 0.01, 0.01, 0.0, Some(3)),
+            ("Workspace.Rock", 0.01, 0.01, 0.0, Some(0)),
+        ];
+        let mut all = survey(&game);
+        all.whole = [0.0; 5];
+        all.turn(&mut game, &[0], false).unwrap();
+        assert_eq!(all.whole, game.whole(), "what a frame takes by now");
+        (all.whole, all.things[0].turns) = ([0.0; 5], Vec::new());
+        all.control(&mut game, 1).unwrap();
+        assert_eq!(all.whole, game.whole());
+        game.hidden.clear();
+        all.every(&mut game, f64::INFINITY).unwrap();
+        let named = |name: &str| all.things.iter().any(|thing| thing.name == name);
+        assert!(named("Workspace.Hall.Wall") && !named("Workspace.Hut.Door"));
+        let turns = Vec::from_iter(game.hidden.iter().filter(|turn| turn.len() > 1));
+        let mut second = turns[1].clone();
+        second.retain(|at| turns[0].contains(at));
+        second.reverse();
+        assert_eq!(second, *turns[0]);
     }
 
     #[test]
@@ -1421,6 +1456,16 @@ mod tests {
         thing.turns.push([0.1, 2.0, 0.0, 0.0, 0.0]);
         let (cost, noise) = thing.cost(CPU, &spread);
         assert!(cost < 0.2 && noise < 0.2, "{cost} ±{noise}");
+
+        let all = Survey {
+            timed: true,
+            whole: [20.0, 5.0, 0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        assert!(all.is_known(&thing, &[0.01; 5]));
+        assert!(!all.is_known(&thing, &[1.0; 5]), "it strays");
+        thing.turns.truncate(1);
+        assert!(!all.is_known(&thing, &[0.01; 5]), "one turn proves nothing");
     }
 
     #[test]

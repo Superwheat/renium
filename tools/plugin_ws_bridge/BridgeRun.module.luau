@@ -52,6 +52,13 @@ function BridgeRun.withoutUndo(callback)
 	return table.unpack(results, 2, results.n)
 end
 
+-- Whether the native helper knows that what somebody presses in Studio goes to
+-- no game.
+function BridgeRun.isNobodyPlaying(): boolean
+	local history = game:GetService("ChangeHistoryService")
+	return (pcall(history.FinishRecording, history, "__ReniumPlays", Enum.FinishRecordingOperation.Cancel))
+end
+
 -- Asks the native helper about what Studio keeps of a place that was changed
 -- since it was saved. Says whether it could.
 local function mark(action: string): boolean

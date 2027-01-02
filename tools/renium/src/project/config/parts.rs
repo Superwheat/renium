@@ -20,7 +20,7 @@ use super::{
     jsonc_holding, load_project_schema, mapped_sources, parse_jsonc_value, read_saved, schema_of,
     try_load_project,
 };
-use crate::system::files::{atomic_write_file, ends_with_ignore_ascii_case};
+use crate::system::files::{atomic_write_file, ends_with_ignore_ascii_case, make_folder, reach};
 use crate::system::listing::is_private;
 
 const GIVEN: [&str; 5] = ["$attributes", "$className", "$id", "$properties", "$tags"];
@@ -119,7 +119,7 @@ pub(super) fn noted_as_told(root: &Path) -> Option<Vec<String>> {
 }
 
 fn write_note(note: &Path, text: &str) -> Result<()> {
-    fs::create_dir_all(note.parent().context("The note has no folder")?)?;
+    make_folder(note.parent().context("The note has no folder")?)?;
     fs::write(note, text).with_context(|| format!("Failed to write {}", note.display()))
 }
 
@@ -415,7 +415,7 @@ pub(crate) fn write_project_parts<'a>(
             .with_context(|| format!("Failed to read {}", path.display()))?;
         let written = text_with_parts(&path, &text, parts, false)?;
         if written != text && is_private(root) {
-            fs::write(&path, written)?;
+            reach(&path, |at| fs::write(at, &written))?;
         } else if written != text {
             atomic_write_file(&path, written.as_bytes())?;
         }

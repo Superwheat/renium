@@ -3866,3 +3866,36 @@ fn store_side(
 #[cfg(test)]
 #[path = "text_sim.rs"]
 mod text_sim;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::support::{settings_document, settings_instance};
+
+    /// A reference into the store then names the row of what came back.
+    #[test]
+    fn a_store_gets_back_only_what_was_asked_for() {
+        let to = |row: usize| {
+            serde_json::json!({
+                "_type": "Ref",
+                "settingsId": "back",
+                "instanceIndex": row,
+                "pathSegments": ["Workspace", "Back"],
+                "pathOrdinals": [1, 1],
+            })
+        };
+        let root = settings_instance("root", "Workspace", "Workspace", None);
+        let below = |id: &str, name: &str| settings_instance(id, name, "Folder", Some(0));
+        let mut pointer = settings_instance("pointer", "Pointer", "ObjectValue", Some(0));
+        pointer.properties.insert("Value".into(), to(99));
+        let (gone, back) = (below("gone", "Gone"), below("back", "Back"));
+        let source = settings_document(vec![root.clone(), gone, back, pointer.clone()]);
+        let merged = settings_document(vec![root, pointer]);
+        let asked = HashSet::from(["back".to_string()]);
+        let rows = restore_removed_instances(&merged, &source, &asked).instances;
+        let at = |name: &str| rows.iter().position(|row| row.name == name);
+        assert_eq!((rows.len(), at("Gone")), (3, None));
+        let value = &rows[at("Pointer").unwrap()].properties["Value"];
+        assert_eq!(*value, to(at("Back").unwrap() + 1));
+    }
+}

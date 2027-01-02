@@ -4550,6 +4550,147 @@ fn a_new_script_where_a_renamed_one_stood_keeps_its_file() {
     }
 }
 
+/// A `ReplicatedStorage` whose rows name the row above them, with its files and
+/// the folders above these.
+fn nested_snapshot(rows: &[(&str, &str, &str, usize)], files: &[(&str, &[u8])]) -> ProjectSnapshot {
+    let flat = (rows.iter())
+        .map(|(id, name, class, _)| (*id, *name, *class))
+        .collect::<Vec<_>>();
+    let mut snapshot = scripts_snapshot(&flat, &[]);
+    let folder = Path::new("src/ReplicatedStorage");
+    let store = folder.join("__roblox_sync_settings.renium");
+    let mut document = settings_document(snapshot.entries.get(&store)).unwrap();
+    for (row, (.., above)) in document.instances[1..].iter_mut().zip(rows) {
+        row.parent_index = Some(*above);
+    }
+    let held = SnapshotEntry::file(encode_settings_bytecode(&document).unwrap());
+    snapshot.entries.insert(store, held);
+    for (name, text) in files {
+        let file = folder.join(name);
+        for above in file.ancestors().skip(1).take_while(|at| *at != folder) {
+            (snapshot.entries).insert(above.into(), SnapshotEntry::Directory);
+        }
+        snapshot
+            .entries
+            .insert(file, SnapshotEntry::file(text.to_vec()));
+    }
+    snapshot
+}
+
+fn names_below<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> Vec<String> {
+    let mut names = paths
+        .filter(|path| !crate::snapshot::export::is_store_path(path))
+        .filter_map(|path| path.strip_prefix("src/ReplicatedStorage").ok())
+        .map(conflict_path)
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    names
+}
+
+#[test]
+fn a_script_below_folders_that_each_side_renamed_one_of_stands_below_both_new_names() {
+    let side = |outer, inner, text: &[u8]| {
+        let rows = [
+            ("outer", outer, "Folder", 0),
+            ("inner", inner, "Folder", 1),
+            ("a", "A", "ModuleScript", 2),
+        ];
+        nested_snapshot(&rows, &[(&format!("{outer}/{inner}/A.luau"), text)])
+    };
+    let baseline = side("Old", "In", b"return 1");
+    let editor = side("New", "In", b"return 2");
+    let studio = side("Old", "Inner", b"return 1");
+    let (merged, conflicts, changes) = merge_snapshots_with_changes(
+        Some(&baseline),
+        &editor,
+        &studio,
+        ConflictPreference::None,
+        None,
+    )
+    .unwrap();
+    assert!(conflicts.is_empty(), "{conflicts:?}");
+    let text = script_text(&merged, "New/Inner/A.luau");
+    assert_eq!(text.as_deref(), Some("return 2"));
+    let whole = ["New", "New/Inner", "New/Inner/A.luau"];
+    assert_eq!(names_below(merged.entries.keys()), whole);
+    let of_files = ["New/In", "New/In/A.luau", "New/Inner", "New/Inner/A.luau"];
+    assert_eq!(names_below(changes.editor.iter()), of_files);
+    let of_studio = ["Old", "Old/Inner", "Old/Inner/A.luau"];
+    assert_eq!(
+        names_below(changes.studio.iter()),
+        [&whole[..], &of_studio].concat()
+    );
+}
+
+#[test]
+fn a_folder_kept_for_the_script_studio_edited_is_no_change_for_studio() {
+    let rows = [
+        ("folder", "Folder", "Folder", 0),
+        ("a", "A", "ModuleScript", 1),
+    ];
+    let side = |text: &[u8]| nested_snapshot(&rows, &[("Folder/A.luau", text)]);
+    let (baseline, studio) = (side(b"return 1"), side(b"return 2"));
+    let (merged, conflicts, changes) = merge_snapshots_with_changes(
+        Some(&baseline),
+        &nested_snapshot(&[], &[]),
+        &studio,
+        ConflictPreference::Studio,
+        None,
+    )
+    .unwrap();
+    assert!(conflicts.is_empty(), "{conflicts:?}");
+    let kept = ["Folder", "Folder/A.luau"];
+    assert_eq!(names_below(merged.entries.keys()), kept);
+    assert_eq!(names_below(changes.editor.iter()), kept);
+    assert_eq!(names_below(changes.studio.iter()), [""; 0]);
+}
+
+/// Both files still stand, so nothing but the stores tells it.
+#[test]
+fn two_scripts_both_sides_gave_each_others_names_take_the_edits_of_both_along() {
+    let text = |name: &str, first: &str, last: &str| {
+        format!("-- {name}{first}\nlocal a\nlocal b\nlocal c\nreturn 1{last}\n")
+    };
+    let side = |names: [&str; 2], first: &str, last: &str| {
+        let rows = [
+            ("a", names[0], "ModuleScript"),
+            ("b", names[1], "ModuleScript"),
+        ];
+        let files = names.map(|name| format!("{name}.luau"));
+        let texts = ["a", "b"].map(|name| text(name, first, last));
+        scripts_snapshot(&rows, &[(&files[0], &texts[0]), (&files[1], &texts[1])])
+    };
+    let baseline = side(["A", "B"], "", "");
+    let editor = side(["B", "A"], " files", "");
+    let studio = side(["B", "A"], "", " + 1");
+    let (merged, conflicts) =
+        merge_snapshots(Some(&baseline), &editor, &studio, ConflictPreference::None).unwrap();
+    assert!(conflicts.is_empty(), "{conflicts:?}");
+    for (file, name) in [("B.luau", "a"), ("A.luau", "b")] {
+        let wanted = text(name, " files", " + 1");
+        assert_eq!(script_text(&merged, file), Some(wanted), "{file}");
+    }
+}
+
+#[test]
+fn a_script_studio_only_renamed_takes_the_edit_of_a_file_that_is_no_unicode_along() {
+    let side = |name, text: &[u8]| {
+        let rows = [("a", name, "ModuleScript", 0)];
+        nested_snapshot(&rows, &[(&format!("{name}.luau"), text)])
+    };
+    let baseline = side("Old", b"return '\xe9'");
+    let edited = b"return '\xe9\xe9'";
+    let (editor, studio) = (side("Old", edited), side("New", b"return '\xe9'"));
+    let (merged, conflicts) =
+        merge_snapshots(Some(&baseline), &editor, &studio, ConflictPreference::None).unwrap();
+    assert!(conflicts.is_empty(), "{conflicts:?}");
+    assert_eq!(names_below(merged.entries.keys()), ["New.luau"]);
+    let file = merged
+        .entries
+        .get(Path::new("src/ReplicatedStorage/New.luau"));
+    assert!(file == Some(&SnapshotEntry::file(edited.to_vec())));
+}
+
 /// The files of a project with mounted folders are not brought into the form
 /// their scripts take.
 #[test]
@@ -5397,7 +5538,8 @@ fn a_store_prepared_from_its_changed_instances_is_pushed_as_the_whole_documents_
     // The copies of each store this test prepares (`copies_key`).
     let copies = std::sync::Mutex::new(HashSet::new());
     let paired_first_before = super::replacement::PAIRED_FIRST.load(Ordering::Relaxed);
-    run_seeds_and(300, &[596, 1923, 2601, 1590000439], |seed, _| {
+    let failed = [596, 1923, 2601, 1590000439, 2800002433];
+    run_seeds_and(300, &failed, |seed, _| {
         use crate::settings::bytecode::blocks::sim::{blocks_of_both, in_blocks};
         let mut rng = SimRng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         // Stores of several blocks: a block both copies hold byte for byte
@@ -7403,15 +7545,29 @@ fn a_weld_studio_replaced_with_a_rigid_constraint_is_not_put_back() {
         "Studio still holds the weld"
     );
 
-    let mut editor = document(Some(("Weld", "Joint")));
+    for joint in [("Weld", "Joint"), ("Folder", "AccessoryWeld")] {
+        let mut editor = document(Some(joint));
+        drop_joints_studio_migrated(
+            &mut editor,
+            &document(Some(("RigidConstraint", "AccessoryRigidConstraint"))),
+        );
+        assert_eq!(
+            editor,
+            document(Some(joint)),
+            "only the accessory weld is migrated"
+        );
+    }
+
+    let mut editor = document(Some(("Weld", "AccessoryWeld")));
+    editor.instances[1].name = "Cap".into();
+    let before = editor.clone();
     drop_joints_studio_migrated(
         &mut editor,
         &document(Some(("RigidConstraint", "AccessoryRigidConstraint"))),
     );
     assert_eq!(
-        editor,
-        document(Some(("Weld", "Joint"))),
-        "only the accessory weld is migrated"
+        editor, before,
+        "another accessory's constraint says nothing"
     );
 
     for (duplicate_editor, duplicate_studio) in [(true, false), (false, true), (true, true)] {
@@ -7641,8 +7797,415 @@ fn what_studio_computes_anew_by_itself_is_no_value_it_lost() {
             pack(""),
             false,
         ),
+        ("Folder", "TexturePack", pack("a"), pack("b"), false),
+        (
+            "Part",
+            "PivotOffset",
+            frame(1.0, 0.0),
+            frame(1.0005, 0.00005),
+            false,
+        ),
     ] {
         let equal = verification_values_equal(true, class, name, Some(&sent), Some(&held));
         assert_eq!(equal, is_kept, "{class}.{name}: {sent} and {held}");
     }
+}
+
+/// Studio takes no new shape for a union it has, so that is made anew with all
+/// that stands in it. One right below a service keeps its place.
+#[test]
+fn a_union_of_another_shape_is_made_anew_with_what_stands_in_it() -> Result<()> {
+    use crate::tests::support::{settings_document, settings_instance};
+    let store = |shape: &str, text: &str, moved_to: usize| {
+        let mut rows = vec![
+            settings_instance("root", "Workspace", "Workspace", None),
+            settings_instance("box", "Box", "Folder", Some(0)),
+            settings_instance("lens", "Lens", "UnionOperation", Some(1)),
+            settings_instance("text", "Text", "StringValue", Some(2)),
+            settings_instance("hold", "Hold", "Weld", Some(2)),
+            settings_instance("moved", "Moved", "Folder", Some(moved_to)),
+            settings_instance("near", "Near", "Folder", Some(1)),
+            settings_instance("same", "Same", "UnionOperation", Some(1)),
+            settings_instance("top", "Top", "UnionOperation", Some(0)),
+        ];
+        for (row, name, value) in [
+            (2, "AssetId", shape),
+            (3, "Value", text),
+            (7, "Name2", shape),
+            (8, "AssetId", shape),
+        ] {
+            rows[row].properties.insert(name.into(), json!(value));
+        }
+        settings_document(rows)
+    };
+    let (files, studio) = (store("bent", "new", 1), store("flat", "old", 2));
+    let mut plan = ReconcilePushPlan::default();
+    let path = Path::new("instances/Workspace.renium");
+    super::push_plan::append_aligned_settings_push_plan(path, &files, &studio, &mut plan)?;
+    let sent = ["lens", "text", "hold", "moved", "same", "top"];
+    assert_eq!(
+        plan.target_settings_ids,
+        sent.map(|id| format!("Workspace/{id}"))
+    );
+    let mut made = plan.recreated_settings_ids.iter().collect::<Vec<_>>();
+    made.sort();
+    assert_eq!(made, ["hold", "lens", "text"]);
+    let deletes = plan
+        .instance_deletes
+        .iter()
+        .flat_map(|change| &change.instances);
+    let deleted = deletes.map(|row| row.settings_id.as_str());
+    assert_eq!(deleted.collect::<Vec<_>>(), ["lens"]);
+    let joints = plan
+        .removed_joints
+        .iter()
+        .map(|joint| joint.settings_id.as_deref());
+    assert_eq!(joints.collect::<Vec<_>>(), [Some("hold")]);
+    Ok(())
+}
+
+/// What a push names of Studio has the identity that Studio's own copy gave it,
+/// where that copy is the one the plan was made from.
+#[test]
+fn a_plan_names_what_studio_has_by_the_identities_of_its_copy() -> Result<()> {
+    use crate::editor::types::{EditorInstanceChange, EditorInstanceDescriptor};
+    use crate::tests::support::{settings_document, settings_instance};
+    let path = PathBuf::from("instances/Workspace.renium");
+    let store = |ids: [&str; 3], name: &str| {
+        settings_document(vec![
+            settings_instance(ids[0], "Workspace", "Workspace", None),
+            settings_instance(ids[1], name, "Folder", Some(0)),
+            settings_instance(ids[2], "Gone", "Folder", Some(0)),
+        ])
+    };
+    for (name, is_same) in [("Kept", true), ("Another", false)] {
+        let captured = store(["debug:1", "debug:2", "debug:3"], name);
+        let bytes = encode_settings_bytecode(&captured)?;
+        let studio = ProjectSnapshot {
+            entries: PathMap::from([(path.clone(), SnapshotEntry::file(bytes))]),
+        };
+        let previous = store(["root", "kept", "gone"], "Kept");
+        let current = previous.clone();
+        let change = PreparedEditorSettingsChange { previous, current };
+        let mut plan = ReconcilePushPlan::default();
+        for service in ["Workspace", "Lighting"] {
+            let (key, place) = (
+                (service.to_string(), "kept".to_string()),
+                Default::default(),
+            );
+            plan.previous_paths.insert(key, place);
+            plan.instance_deletes.push(EditorInstanceChange {
+                mode: "deleteInstances".into(),
+                service: service.into(),
+                allow_deletes: false,
+                instances: vec![EditorInstanceDescriptor {
+                    settings_id: "gone".into(),
+                    ..Default::default()
+                }],
+                preserve_instances: Vec::new(),
+            });
+        }
+        let prepared = HashMap::from([(path.clone(), change)]);
+        super::push_plan::attach_capture_identities(&mut plan, &studio, &prepared)?;
+        let known = |service: &str| {
+            let key = (service.to_string(), "kept".to_string());
+            plan.previous_identities.get(&key).map(String::as_str)
+        };
+        let deleted = plan
+            .instance_deletes
+            .iter()
+            .map(|change| change.instances[0].previous_settings_id.as_deref());
+        let named = |id: &'static str| is_same.then_some(id);
+        assert_eq!(
+            [known("Workspace"), known("Lighting")],
+            [named("debug:2"), None]
+        );
+        assert_eq!(deleted.collect::<Vec<_>>(), [named("debug:3"), None]);
+    }
+    Ok(())
+}
+
+type Across<'a> = &'a [(&'a str, &'a str, &'a str, usize)];
+
+fn across_stores(stores: [(&str, Across<'_>); 3]) -> ProjectSnapshot {
+    let entries = stores.map(|(service, rows)| {
+        let root = crate::tests::support::settings_instance(
+            format!("{service}-root"),
+            service,
+            service,
+            None,
+        );
+        let rows = (rows.iter()).map(|(id, name, class, above)| {
+            crate::tests::support::settings_instance(*id, *name, *class, Some(*above))
+        });
+        let rows = [root].into_iter().chain(rows).collect();
+        let document = crate::tests::support::settings_document(rows);
+        let path = format!("src/{service}/__roblox_sync_settings.renium");
+        let store = encode_settings_bytecode(&document).unwrap();
+        (PathBuf::from(path), SnapshotEntry::file(store))
+    });
+    ProjectSnapshot {
+        entries: entries.into_iter().collect(),
+    }
+}
+
+const TOOL: (&str, &str, &str, usize) = ("tool", "Tool", "ModuleScript", 0);
+const SHELF: (&str, &str, &str, usize) = ("shelf", "Shelf", "Folder", 0);
+const BOX: (&str, &str, &str, usize) = ("box", "Box", "Folder", 0);
+
+#[test]
+fn what_studio_moved_counts_where_the_files_changed_where_it_was() -> Result<()> {
+    let side = |a: Across<'_>, b: Across<'_>, c: Across<'_>| {
+        across_stores([
+            ("ReplicatedStorage", a),
+            ("ServerStorage", b),
+            ("Workspace", c),
+        ])
+    };
+    let last = side(&[TOOL, SHELF], &[BOX], &[]);
+    let moved = side(&[SHELF], &[BOX, TOOL], &[]);
+    let made = ("made", "Made", "Folder", 0);
+    for (what, studio, files, counts) in [
+        (
+            "edited",
+            &moved,
+            side(&[TOOL, SHELF, made], &[BOX], &[]),
+            [true, false],
+        ),
+        (
+            "elsewhere",
+            &moved,
+            side(&[TOOL, SHELF], &[BOX], &[made]),
+            [false, false],
+        ),
+        ("removed", &moved, side(&[SHELF], &[BOX], &[]), [true, true]),
+        (
+            "moved too",
+            &moved,
+            side(&[SHELF], &[BOX, TOOL], &[]),
+            [true, false],
+        ),
+        (
+            "another removed",
+            &moved,
+            side(&[TOOL], &[BOX], &[]),
+            [true, false],
+        ),
+        (
+            "new below the removed",
+            &side(&[TOOL, SHELF, ("new", "New", "Folder", 2)], &[], &[]),
+            side(&[TOOL], &[BOX], &[]),
+            [false, false],
+        ),
+    ] {
+        let sides = SnapshotSides {
+            baseline: Some(&last),
+            editor: &files,
+            studio,
+            paired: None,
+            aligned: None,
+            lost: &[],
+            circles: &[],
+            beside: None,
+        };
+        let found = [false, true].map(|beside| moves_across::studio_moved(&sides, beside));
+        let [alone, beside] = found;
+        assert_eq!([alone?, beside?], counts, "{what}");
+    }
+    Ok(())
+}
+
+/// Each store of a place opened from its file can number its instances on its
+/// own: one id in two stores is no instance that stands twice.
+#[test]
+fn stores_that_share_ids_merge_where_nobody_moved_anything() -> Result<()> {
+    use crate::tests::support::{settings_document, settings_instance};
+    let side = |roots: [&str; 2], below: [&[(&str, &str)]; 2]| {
+        let services = ["ReplicatedStorage", "ServerStorage"];
+        let stores = services.into_iter().zip(roots).zip(below);
+        let entries = stores.map(|((service, root), below)| {
+            let root = settings_instance(root, service, service, None);
+            let below = below.iter();
+            let below = below.map(|(id, name)| settings_instance(*id, *name, "Folder", Some(0)));
+            let document = settings_document([root].into_iter().chain(below).collect());
+            let store = encode_settings_bytecode(&document).unwrap();
+            let path = format!("src/{service}/__roblox_sync_settings.renium");
+            (PathBuf::from(path), SnapshotEntry::file(store))
+        });
+        ProjectSnapshot {
+            entries: entries.collect(),
+        }
+    };
+    let (home, hall, mine) = (("2", "Home"), ("2", "Hall"), ("mine", "Mine"));
+    let (lamp, room) = (("3", "Lamp"), ("3", "Room"));
+    for (what, last, studio, files) in [
+        (
+            "the services",
+            side(["storage", "1"], [&[("home", "Home")], &[("hall", "Hall")]]),
+            side(["1", "shared"], [&[("home", "Home")], &[("hall", "Hall")]]),
+            side(
+                ["storage", "1"],
+                [&[("home", "Home")], &[("hall", "Hall"), mine]],
+            ),
+        ),
+        (
+            "what they hold",
+            side(["1", "1"], [&[home], &[hall, room]]),
+            side(["1", "shared"], [&[home, lamp], &[hall, room]]),
+            side(["1", "1"], [&[home], &[hall, room, mine]]),
+        ),
+        (
+            "one that is new in each",
+            side(["storage", "1"], [&[("home", "Home")], &[("hall", "Hall")]]),
+            side(
+                ["1", "shared"],
+                [&[("home", "Home"), lamp], &[("hall", "Hall")]],
+            ),
+            side(
+                ["storage", "1"],
+                [&[("home", "Home")], &[("hall", "Hall"), room]],
+            ),
+        ),
+    ] {
+        let sides = SnapshotSides {
+            baseline: Some(&last),
+            editor: &files,
+            studio: &studio,
+            paired: None,
+            aligned: None,
+            lost: &[],
+            circles: &[],
+            beside: None,
+        };
+        assert!(moves_across::studio_moved(&sides, false)?, "{what}");
+        let merged = merge_snapshot_sides(&sides, ConflictPreference::None.into(), None);
+        let (merged, asked, _) = merged.with_context(|| what.to_string())?;
+        assert!(asked.is_empty(), "{what}: {asked:?}");
+        let names = |project: &ProjectSnapshot| -> Result<BTreeSet<String>> {
+            let mut names = BTreeSet::new();
+            for entry in project.entries.values() {
+                if let SnapshotEntry::File(store) = entry {
+                    let store = SettingsBytecode::decode_structure(store)?;
+                    names.extend(store.instances.into_iter().map(|row| row.name));
+                }
+            }
+            Ok(names)
+        };
+        let expected = names(&studio)?.union(&names(&files)?).cloned().collect();
+        assert_eq!(names(&merged)?, expected, "{what}");
+    }
+    Ok(())
+}
+
+/// The files moved a script to another service and another one took its place:
+/// a pull names Studio's, which still stands there, after that one.
+#[test]
+fn a_script_gets_the_name_it_had_where_another_took_its_place_in_the_files() -> Result<()> {
+    let root = crate::tests::support::temp_dir("named-as-last");
+    let side = |a: Across<'_>, b: Across<'_>| {
+        let none: Across<'_> = &[];
+        across_stores([
+            ("ReplicatedStorage", a),
+            ("ServerStorage", b),
+            ("Workspace", none),
+        ])
+    };
+    let copy = ("copy", "Tool", "ModuleScript", 0);
+    let before = side(&[TOOL, SHELF], &[BOX]);
+    let files = side(&[copy, SHELF], &[BOX, TOOL]);
+    let mut last = SyncedFiles {
+        path: root.join("state.pull.rmp"),
+        ..Default::default()
+    };
+    let mut hashes = PathMap::default();
+    for (path, entry) in &before.entries {
+        let SnapshotEntry::File(bytes) = entry else {
+            continue;
+        };
+        hashes.insert(path.clone(), last.keep(path, bytes.to_vec())?);
+    }
+    last.hashes = Arc::new(hashes);
+    let renamed_shelf = ("shelf", "Tool", "ModuleScript", 0);
+    for (what, rows, named) in [
+        ("alone", vec![copy, SHELF], vec!["tool", "shelf"]),
+        (
+            "beside its own",
+            vec![copy, SHELF, ("tool", "Kept", "ModuleScript", 0)],
+            vec!["copy", "shelf", "tool"],
+        ),
+        ("another known one", vec![renamed_shelf], vec!["shelf"]),
+    ] {
+        let mut studio = side(&rows, &[BOX]);
+        let changed = moves_across::name_moved_as_last(&mut studio, &files, &last)?;
+        let store = PathBuf::from("src/ReplicatedStorage/__roblox_sync_settings.renium");
+        let document = settings_document(studio.entries.get(&store)).unwrap();
+        let ids = document.instances[1..].iter().map(|row| &*row.settings_id);
+        assert_eq!(ids.collect::<Vec<_>>(), named, "{what}");
+        assert_eq!(changed.contains(&store), what == "alone", "{what}");
+    }
+    Ok(())
+}
+
+/// A script file that the lost store comes back with goes with its script, one
+/// that the files have anyway stays.
+#[test]
+fn what_another_store_took_leaves_a_lost_one_with_the_files_given_back() -> Result<()> {
+    let none: Across<'_> = &[];
+    let script = PathBuf::from("src/ReplicatedStorage/Tool.luau");
+    let side = |a: Across<'_>, b: Across<'_>| {
+        let mut side = across_stores([
+            ("ReplicatedStorage", a),
+            ("ServerStorage", b),
+            ("Workspace", none),
+        ]);
+        let text = SnapshotEntry::file(b"return 1".to_vec());
+        side.entries.insert(script.clone(), text);
+        side
+    };
+    let last = side(&[TOOL, SHELF], &[BOX]);
+    let lost = [PathBuf::from(
+        "src/ReplicatedStorage/__roblox_sync_settings.renium",
+    )];
+    for came_back in [true, false] {
+        let mut files = side(&[TOOL, SHELF], &[BOX, TOOL]);
+        let went = lost_stores::leave_what_moved(&mut files, &last, &lost, &|_| came_back)?;
+        assert!(went.contains(&script), "{went:?}");
+        assert_eq!(files.entries.contains_key(&script), !came_back);
+        let store = settings_document(files.entries.get(&lost[0])).unwrap();
+        let ids = store.instances[1..].iter().map(|row| &*row.settings_id);
+        assert_eq!(ids.collect::<Vec<_>>(), ["shelf"]);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_store_no_sync_had_comes_for_a_script_the_files_lost_and_for_no_other() -> Result<()> {
+    let script = PathBuf::from("src/ReplicatedStorage/Tool.luau");
+    let store = PathBuf::from("src/ReplicatedStorage/__roblox_sync_settings.renium");
+    let mut studio = across_stores([
+        ("ReplicatedStorage", &[TOOL, SHELF]),
+        ("ServerStorage", &[]),
+        ("Workspace", &[]),
+    ]);
+    let text = |text: &str| SnapshotEntry::file(text.as_bytes().to_vec());
+    studio.entries.insert(script.clone(), text("return 1"));
+    let differences = [store.clone(), script.clone()].into();
+    for edited in [true, false] {
+        let mut files = studio.clone();
+        files.entries.remove(&store);
+        files.entries.remove(&script);
+        if edited {
+            files.entries.insert(script.clone(), text("return 2"));
+        }
+        let given = lost_stores::with_stores_never_had(
+            Path::new("src"),
+            &|path| *path == *script,
+            (&files, &studio),
+            (&differences, &[]),
+            &|_| true,
+        )?;
+        let stores = given.map(|(_, stores)| stores);
+        assert_eq!(stores, (!edited).then(|| vec![store.clone()]));
+    }
+    Ok(())
 }

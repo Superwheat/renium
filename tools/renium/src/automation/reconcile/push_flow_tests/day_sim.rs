@@ -24,6 +24,8 @@ use crate::tests::support::{SimRng as Rng, run_seeds_and, told};
 
 mod beside_git;
 mod panel_switches;
+#[cfg(windows)]
+mod scanned;
 
 type Marks = BTreeMap<String, usize>;
 
@@ -856,7 +858,15 @@ fn take_push(
             // The plugin knows an instance by its place too, unless the push
             // says that Studio has none there.
             let is_found = known.is_none() && is_whole && !input.plan.recreates(service, id);
-            let at = || instance_at(&before, &names_down_to(&document, row));
+            // Or below its parent, which the push may have given another name.
+            let below = || {
+                let above = &document.instances[instance.parent_index?].settings_id;
+                let above = instance_of(&before, service, &id_there(above));
+                let is_it = |node: &Node| node.parent == above && node.name == instance.name;
+                let mut nodes = before.nodes.iter().filter(|(_, node)| is_it(node));
+                nodes.next().map(|(id, _)| id)
+            };
+            let at = || instance_at(&before, &names_down_to(&document, row)).or_else(below);
             let there = (is_found.then(|| was_at(id).or_else(at)))
                 .flatten()
                 .filter(|at| before.nodes[*at].class == instance.class_name)
@@ -3050,16 +3060,36 @@ impl<'a> Day<'a> {
             let left = studio.keys().filter(|mark| self.dropped[0].contains(*mark));
             self.revived.extend(left.cloned());
         }
+        // A script without its text may have moved on into a store that is away: a
+        // push names it and leaves it, and a later command writes the text back.
+        let left = answer.text.split("this push left alone (").nth(1);
+        let left = left.and_then(|text| text.split(')').next());
+        if let Some(left) = left.filter(|_| !self.away.is_empty()) {
+            let mut marks = Marks::new();
+            for node in self.studio.borrow().nodes.values() {
+                let files = ["", "/init"].map(|form| format!("/{}{form}.luau", node.name));
+                if let Some(source) = node.source.as_ref()
+                    && files.iter().any(|file| left.contains(file))
+                {
+                    count_lines(&mut marks, source);
+                }
+            }
+            let back = marks.into_keys();
+            self.revived
+                .extend(back.filter(|mark| self.dropped[0].contains(mark)));
+        }
         Ok(())
     }
 
-    /// Whether each script of Studio that held the line `mark` is one that the
-    /// files have with another text, so that only its copy is away.
+    /// Whether each instance of Studio that held the line or value `mark` is one
+    /// that the files have with another, so that only its copy is away.
     fn has_new_text(&self, stood: &Tree, mark: &str) -> Result<bool> {
         let [files, studio] = self.references()?;
         let holds = |node: &Node| {
             let mut lines = node.source.iter().flat_map(|text| text.lines());
             lines.any(|line| line == mark)
+                || node.value.as_deref() == Some(mark)
+                || node.attributes.values().any(|value| value == mark)
         };
         let held = stood.nodes.iter().filter(|(_, node)| holds(node));
         let mut held = held.map(|(id, _)| id).peekable();
@@ -3262,6 +3292,8 @@ impl<'a> Day<'a> {
         self.dropped[0].extend(self.leaving.iter().cloned());
         self.note_given_up(&after, answer);
         self.note_named_once(&after[1], answer)?;
+        // One that left Studio is work of the files alone once Git brings it back.
+        (self.synced).retain(|mark| after[1].contains_key(mark) || !away.contains_key(mark));
         for mark in after[0]
             .keys()
             .filter(|mark| after[1].contains_key(*mark) && !self.leaving.contains(*mark))
@@ -3767,6 +3799,98 @@ fn what_moved_out_of_a_lost_store_stays_where_it_is() -> Result<()> {
     Ok(())
 }
 
+/// Its last text is in the store that is gone alone, and no copy has it.
+#[test]
+fn a_script_both_sides_edited_is_a_conflict_where_the_files_moved_it_from_a_lost_store()
+-> Result<()> {
+    for command in ["pl", "ps"] {
+        let fixture = day_fixture()?;
+        let below = [
+            ("shop", "Shop", "ModuleScript", "root"),
+            ("price", "Price", "StringValue", "shop"),
+            ("box", "Box", "Folder", "root2"),
+        ];
+        let mut day = day_of(&fixture, &below)?;
+        let services = ["ReplicatedStorage", "ServerStorage"];
+        day.move_row("shop", services, "box")?;
+        let script = day.root.join("src/ServerStorage/Box/Shop/init.luau");
+        fs::write(&script, "return 'file'\n")?;
+        let text = Some("local a = 'studio'\nprint(a)\n".to_string());
+        day.studio
+            .borrow_mut()
+            .nodes
+            .get_mut("shop")
+            .unwrap()
+            .source = text;
+        fs::remove_file(day.root.join(&day.scopes[services[0]][0]))?;
+        let answer = day.run(command)?;
+        let answer = serde_json::from_str::<Value>(&answer)?;
+        let conflicts = answer["conflicts"].as_array().context("no conflict")?;
+        let named = conflicts
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>();
+        assert_eq!(named.len(), 1, "{command}: {answer}");
+        assert!(
+            named[0].contains("src/ServerStorage/Box/Shop/init.luau"),
+            "{command}: {answer}"
+        );
+        let there = ["", "/Shop", "/Shop/Price"].map(|below| format!("ServerStorage/Box{below}"));
+        assert_eq!(day.stand()?[0], BTreeSet::from(there), "{command}");
+        assert_eq!(fs::read_to_string(&script)?, "return 'file'\n");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_reference_leads_to_what_changed_its_place_after_the_save_that_opens() -> Result<()> {
+    let mut checks = Cases::default();
+    for change in ["rename", "move", "across"] {
+        for (side, after) in [("pl", "ps"), ("pl", "lon"), ("ps", "ps"), ("ps", "lon")] {
+            checks.add(move |_| {
+                let fixture = day_fixture()?;
+                let below = [
+                    ("thing", "Thing", "Folder", "root"),
+                    ("box", "Box", "Folder", "root"),
+                    ("box2", "Box", "Folder", "root2"),
+                    ("refer", "Refer", "ObjectValue", "root2"),
+                ];
+                let mut day = day_of(&fixture, &below)?;
+                let node = |day: &Day, id: &str, change: &dyn Fn(&mut Node)| {
+                    change(day.studio.borrow_mut().nodes.get_mut(id).unwrap());
+                };
+                node(&day, "refer", &|refer| refer.value = Some("thing".into()));
+                day.pull(&[])?;
+                day.save()?;
+                let [here, there] = ["ReplicatedStorage", "ServerStorage"];
+                let (into, parent) = match change {
+                    "across" => (there, "box2"),
+                    _ => (here, "box"),
+                };
+                match (change, side) {
+                    ("rename", "pl") => node(&day, "thing", &|thing| thing.name = "Named".into()),
+                    ("rename", _) => day.edit_row(json!({
+                        "op": "rename", "service": here, "path": "thing", "name": "Named",
+                    }))?,
+                    (_, "pl") => node(&day, "thing", &|thing| thing.parent = Some(parent.into())),
+                    _ => day.move_row("thing", [here, into], parent)?,
+                }
+                day.run(side)?;
+                let stood = day.stand()?;
+                day.reopen()?;
+                day.run(after)?;
+                let said = format!("{change} {side} {after}");
+                assert_eq!(day.stand()?, stood, "{said}");
+                for side in day.references()? {
+                    assert_eq!(side["refer"].as_deref(), Some("thing"), "{said}");
+                }
+                Ok(())
+            });
+        }
+    }
+    checks.run()
+}
+
 /// The path by which `holder` in ServerStorage refers to something.
 fn path_of_reference(day: &Day<'_>, holder: &str) -> Result<Vec<String>> {
     let store = SettingsBytecode::read_file(&day.root.join(&day.scopes["ServerStorage"][0]))?;
@@ -3916,6 +4040,138 @@ fn of_two_scripts_alike_in_a_renamed_folder_the_deleted_one_goes() -> Result<()>
         assert!(nodes.contains_key("b3"), "{above}, {command}");
         assert!(!nodes.contains_key("b4"), "{above}, {command}");
         assert!(src.join("Zoo/Zero.luau").exists(), "{above}, {command}");
+    }
+    Ok(())
+}
+
+/// The files removed a value that Studio refers to anew. Where the decisions
+/// keep that reference the value comes back, with what it refers to itself.
+#[test]
+fn what_comes_back_for_a_reference_keeps_its_own() -> Result<()> {
+    let mut wrong = Vec::new();
+    let pulls: [Option<&[&str]>; 3] = [None, Some(&[]), Some(&["ReplicatedStorage"])];
+    for (case, pulled) in (0..16).flat_map(|case| pulls.map(|pulled| (case, pulled))) {
+        let [studio_renames, files_rename, edited, other] = [1, 2, 4, 8].map(|bit| case & bit != 0);
+        let fixture = day_fixture()?;
+        let day = day_of(
+            &fixture,
+            &[
+                ("home", "Home", "Folder", "root"),
+                ("tool", "Tool", "ModuleScript", "home"),
+                ("link", "Link", "ObjectValue", "root2"),
+                ("ring", "Ring", "ObjectValue", "home"),
+                ("stay", "Stay", "ObjectValue", "root2"),
+            ],
+        )?;
+        let refer = |day: &Day<'_>, holder: &str, to: &str| {
+            let mut studio = day.studio.borrow_mut();
+            studio.nodes.get_mut(holder).unwrap().value = Some(to.into());
+        };
+        refer(&day, "link", "tool");
+        refer(&day, "stay", "tool");
+        day.pull(&[])?;
+        day.edit_row(json!({ "op": "remove", "service": "ServerStorage", "path": "link" }))?;
+        refer(&day, "ring", "link");
+        if studio_renames {
+            day.studio.borrow_mut().nodes.get_mut("home").unwrap().name = "Yard".into();
+        }
+        if files_rename {
+            day.edit_row(json!({ "op": "rename", "service": "ReplicatedStorage", "path": "tool", "name": "Axe" }))?;
+        }
+        if edited {
+            let mut studio = day.studio.borrow_mut();
+            studio
+                .nodes
+                .get_mut("link")
+                .unwrap()
+                .attributes
+                .insert("K1".into(), "a1".into());
+        }
+        if let Some(services) = pulled {
+            day.pull(services)?;
+        }
+        day.bridge.verified_full_pushes.lock_recover().clear();
+        day.arm();
+        let asked = day.start(writing_pair())?;
+        let mut configuration = writing_pair();
+        let side = |conflict: &Conflict| match conflict.detail.contains("Value refers to") || other
+        {
+            true => ConflictSide::Studio,
+            false => ConflictSide::Editor,
+        };
+        configuration.decisions = asked
+            .conflicts
+            .iter()
+            .map(|one| (one.id.clone(), side(one)))
+            .collect();
+        day.arm();
+        let end = day.start(configuration)?.error;
+        let held = ["Link", "Stay"]
+            .map(|name| path_of_reference(&day, name).map_err(|error| error.to_string()));
+        let tool = [
+            ["Home", "Tool"],
+            ["Yard", "Tool"],
+            ["Home", "Axe"],
+            ["Yard", "Axe"],
+        ][case & 3];
+        let expected = vec![
+            "ReplicatedStorage".to_string(),
+            tool[0].into(),
+            tool[1].into(),
+        ];
+        let there = ["link", "stay"].map(|id| {
+            let studio = day.studio.borrow();
+            studio.nodes.get(id).and_then(|node| node.value.clone())
+        });
+        if held
+            .iter()
+            .any(|held| held.as_ref().ok() != Some(&expected))
+            || there.iter().any(|there| there.as_deref() != Some("tool"))
+            || asked.conflicts.len() > 2
+            || end.is_some()
+        {
+            wrong.push(format!("{case} pulled {pulled:?} studio {studio_renames} files {files_rename} edited {edited} other {other}: {end:?} files {held:?} Studio {there:?}, asked {:?}", asked.conflicts.iter().map(|one| one.detail.clone()).collect::<Vec<_>>()));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// The files moved a script out of a service, then its text went, and with it
+/// the store of that service. Nothing tells whether the text was deleted: a push
+/// leaves the script in Studio and names it, and its text comes back.
+#[test]
+fn a_text_that_went_beside_a_lost_store_is_named_and_comes_back() -> Result<()> {
+    for pulled in [false, true] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("tool", "Tool", "ModuleScript", "root"),
+                ("part", "Part", "Folder", "tool"),
+            ],
+        )?;
+        day.pull(&[])?;
+        day.move_row("tool", ["ReplicatedStorage", "ServerStorage"], "root2")?;
+        if pulled {
+            day.pull(&[])?;
+        }
+        let script = day.root.join("src/ServerStorage/Tool/init.luau");
+        let text = fs::read_to_string(&script)?;
+        fs::remove_file(&script)?;
+        fs::remove_file(day.root.join(&day.scopes["ReplicatedStorage"][0]))?;
+        let told = day.run("ps --replace-studio")?;
+        let left = told.split("this push left alone (").nth(1);
+        let left = left.and_then(|told| told.split(')').next());
+        assert!(
+            left.is_some_and(|left| left.contains("src/ServerStorage/Tool/init.luau")),
+            "pulled {pulled}: {told}"
+        );
+        assert!(day.studio.borrow().nodes["tool"].source.is_some());
+        day.run("pl ReplicatedStorage")?;
+        day.run("lon")?;
+        assert_eq!(fs::read_to_string(&script)?, text, "pulled {pulled}");
+        assert!(day.studio.borrow().nodes["tool"].source.is_some());
     }
     Ok(())
 }
@@ -4549,6 +4805,195 @@ fn what_both_sides_moved_to_one_place_is_settled_by_the_decisions() -> Result<()
     Ok(())
 }
 
+/// The files put a folder into another one and that one into another service,
+/// where Studio moved the folder itself: it is asked about, and stands once.
+#[test]
+fn what_both_sides_moved_to_another_service_stands_once() -> Result<()> {
+    let below = [
+        ("home", "Home", "Folder", "root"),
+        ("hall", "Hall", "Folder", "root2"),
+        ("room", "Room", "Folder", "hall"),
+        ("door", "Door", "Folder", "root2"),
+        ("pin", "Pin", "ModuleScript", "door"),
+    ];
+    let services = ["ReplicatedStorage", "ServerStorage"];
+    let sides = [ConflictSide::Studio, ConflictSide::Editor];
+    for case in 0..8 {
+        let (by_files, renamed, side) = (case & 1 == 0, case & 2 == 0, sides[case >> 2]);
+        let fixture = day_fixture()?;
+        let mut day = day_of(&fixture, &below)?;
+        if by_files {
+            day.move_row("door", [services[1]; 2], "room")?;
+            day.move_row("hall", [services[1], services[0]], "home")?;
+            studio_moves(&day, &[["door", "root"]]);
+        } else {
+            day.move_row("door", [services[1], services[0]], "root")?;
+            studio_moves(&day, &[["door", "room"], ["hall", "home"]]);
+        }
+        let name = if renamed { "New" } else { "Door" };
+        if renamed {
+            let service = services[0];
+            let rename =
+                json!({ "op": "rename", "service": service, "path": "door", "name": name });
+            day.edit_row(rename)?;
+        }
+        let answer = day.run("ps")?;
+        assert!(
+            answer.contains("parent: Studio has"),
+            "{by_files} {renamed}: {answer}"
+        );
+        assert_eq!(
+            answer.contains("name: Studio has"),
+            renamed,
+            "{by_files}: {answer}"
+        );
+        day.start_deciding(side)?;
+        let is_of_files = side == ConflictSide::Editor;
+        let name = if is_of_files { name } else { "Door" };
+        let place = match by_files == is_of_files {
+            true => format!("ReplicatedStorage/Home/Hall/Room/{name}"),
+            false => format!("ReplicatedStorage/{name}"),
+        };
+        let pin = format!("{place}/Pin");
+        let expected = [
+            "ReplicatedStorage/Home",
+            "ReplicatedStorage/Home/Hall",
+            "ReplicatedStorage/Home/Hall/Room",
+            &place,
+            &pin,
+        ];
+        let expected = BTreeSet::from(expected.map(str::to_string));
+        assert_eq!(
+            day.stand()?,
+            [expected.clone(), expected],
+            "{by_files} {renamed} {side:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Both sides move and remove folders between two services at once: with every
+/// conflict decided for the one side, each instance stands once.
+#[test]
+fn what_both_sides_move_between_services_stands_once_by_the_decisions() -> Result<()> {
+    let below = [
+        ("home", "Home", "Folder", "root"),
+        ("hall", "Hall", "Folder", "root2"),
+        ("room", "Room", "Folder", "hall"),
+        ("lamp", "Lamp", "Folder", "hall"),
+        ("door", "Door", "ModuleScript", "room"),
+        ("desk", "Desk", "Folder", "home"),
+        ("book", "Book", "ModuleScript", "desk"),
+    ];
+    const GONE: &str = "";
+    type Moves<'a> = &'a [[&'a str; 2]];
+    let cases: [(Moves<'_>, Moves<'_>, &[&str]); 5] = [
+        (
+            &[["door", "lamp"], ["hall", "root"]],
+            &[["room", "home"], ["lamp", "root"]],
+            &[
+                "Home",
+                "Home/Desk",
+                "Home/Desk/Book",
+                "Home/Room",
+                "Hall",
+                "Lamp",
+                "Lamp/Door",
+            ],
+        ),
+        (
+            &[["home", GONE]],
+            &[["hall", "root"], ["door", "home"]],
+            &["Hall", "Hall/Lamp", "Hall/Room", "Hall/Room/Door"],
+        ),
+        (
+            &[["desk", "root2"], ["book", "root2"]],
+            &[["desk", "root2"]],
+            &[
+                "Home",
+                ">Desk",
+                ">Book",
+                ">Hall",
+                ">Hall/Lamp",
+                ">Hall/Room",
+                ">Hall/Room/Door",
+            ],
+        ),
+        (
+            &[["hall", "root"], ["lamp", "root2"]],
+            &[["hall", "home"], ["door", "lamp"], ["lamp", GONE]],
+            &[
+                "Home",
+                "Home/Desk",
+                "Home/Desk/Book",
+                "Hall",
+                "Hall/Room",
+                "Hall/Room/Door",
+                ">Lamp",
+            ],
+        ),
+        (
+            &[["home", "root2"], ["hall", GONE]],
+            &[["desk", "hall"]],
+            &[">Home", ">Home/Desk", ">Home/Desk/Book"],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (case, (own, others, expected)) in cases.into_iter().enumerate() {
+        for side in [ConflictSide::Editor, ConflictSide::Studio] {
+            let fixture = day_fixture()?;
+            let mut day = day_of(&fixture, &below)?;
+            let (files, studio) = match side {
+                ConflictSide::Editor => (own, others),
+                ConflictSide::Studio => (others, own),
+            };
+            let mut parents = BTreeMap::from(below.map(|(id, _, _, parent)| (id, parent)));
+            for &[id, parent] in files {
+                let service = |mut id: &str| {
+                    while let Some(above) = parents.get(id) {
+                        id = above;
+                    }
+                    ["ReplicatedStorage", "ServerStorage"][usize::from(id == "root2")]
+                };
+                if parent == GONE {
+                    day.edit_row(json!({ "op": "remove", "service": service(id), "path": id }))?;
+                } else {
+                    day.move_row(id, [service(id), service(parent)], parent)?;
+                    parents.insert(id, parent);
+                }
+            }
+            for &[id, parent] in studio {
+                if parent != GONE {
+                    studio_moves(&day, &[[id, parent]]);
+                    continue;
+                }
+                let nodes = &mut day.studio.borrow_mut().nodes;
+                let mut left = vec![id.to_string()];
+                while let Some(id) = left.pop() {
+                    nodes.remove(&id);
+                    let held = nodes
+                        .iter()
+                        .filter(|(_, node)| node.parent.as_ref() == Some(&id));
+                    left.extend(held.map(|(id, _)| id.clone()));
+                }
+            }
+            let answer = day.start_deciding(side).map_err(|error| error.to_string());
+            let expected = (expected.iter())
+                .map(|place| match place.strip_prefix('>') {
+                    Some(place) => format!("ServerStorage/{place}"),
+                    None => format!("ReplicatedStorage/{place}"),
+                })
+                .collect::<BTreeSet<_>>();
+            let stand = day.stand()?;
+            if answer.is_err() || stand != [expected.clone(), expected] {
+                wrong.push(format!("{case} {side:?}: {answer:?} {stand:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
 /// The decisions for the files' moves would put a folder into itself by what
 /// Studio moved, which is told, and the other decision goes through.
 #[test]
@@ -4574,6 +5019,15 @@ fn decisions_that_cannot_be_applied_together_are_told_as_such() -> Result<()> {
     let refused = refused.to_string();
     assert!(refused.contains("cannot be applied together"), "{refused}");
     assert!(!refused.contains("changed since"), "{refused}");
+    assert_eq!(day.stand()?, before);
+    let mut for_files = writing_pair();
+    for_files.conflict_preference = ConflictPreference::Editor;
+    day.arm();
+    let refused = day.start(for_files).err().unwrap().to_string();
+    assert!(
+        refused.contains("stand twice, nowhere or in itself"),
+        "{refused}"
+    );
     assert_eq!(day.stand()?, before);
     let mut configuration = writing_pair();
     let asked = day.start(writing_pair())?;
@@ -5977,7 +6431,7 @@ fn edits_after_the_record_went_are_sent_in_every_service() -> Result<()> {
     ];
     let mut day = day_of(&fixture, &below)?;
     day.run_next("ps")?;
-    fs::remove_dir_all(day.root.join(".renium"))?;
+    reach(day.root.join(".renium"), |at| fs::remove_dir_all(at))?;
     let key = day.identity.pair_key();
     write_record(day.context, &key, &no_record(&day.identity))?;
     for (id, name) in [("one", "One"), ("two", "Two")] {
@@ -8513,7 +8967,7 @@ fn stores_of_an_older_renium_go_through_every_command() -> Result<()> {
             false => {
                 // A pull deletes its stage in there in the background.
                 crate::system::files::wait_for_discards();
-                fs::remove_dir_all(day.root.join(".renium"))?;
+                reach(day.root.join(".renium"), |at| fs::remove_dir_all(at))?;
             }
         }
         let mut added = day.studio.borrow().nodes["rest"].clone();
@@ -8709,7 +9163,7 @@ fn a_new_script_whose_file_goes_before_any_sync_is_deleted() -> Result<()> {
             let mut day = day_of(&fixture, &[("tool", "Tool", "ModuleScript", "root")])?;
             if !known {
                 crate::system::files::wait_for_discards();
-                fs::remove_dir_all(day.root.join(".renium"))?;
+                reach(day.root.join(".renium"), |at| fs::remove_dir_all(at))?;
                 let key = day.identity.pair_key();
                 write_record(day.context, &key, &no_record(&day.identity))?;
                 day.open()?;
@@ -9729,7 +10183,11 @@ fn run_day(
         let (before, stood) = (day.marks()?, day.studio.borrow().clone());
         let references = day.references()?;
         let holders = copies.then(|| day.holders()).transpose()?;
+        #[cfg(windows)]
+        let scan = scanned::scan_of(&day.root)?;
         let answer = day.command(log)?;
+        #[cfg(windows)]
+        drop(scan);
         day.moved.clear();
         log.push(format!("  answered {}", answer.text));
         if std::env::var_os("RENIUM_SIM_DUMP").is_some() {
@@ -9754,7 +10212,8 @@ fn run_day(
 #[test]
 fn a_place_that_opens_again_tells_what_the_files_replaced_beside_a_moved_script() -> Result<()> {
     let mut checks = Cases::default();
-    for replaced in [false, true] {
+    let by_hand = "by hand in Studio too, which saves it";
+    for (moved, replaced) in [("ps", false), ("ps", true), ("", true), (by_hand, true)] {
         for (again, unsaved) in [(false, false), (false, true), (true, false), (true, true)] {
             checks.add(move |_| {
                 let fixture = day_fixture()?;
@@ -9782,7 +10241,13 @@ fn a_place_that_opens_again_tells_what_the_files_replaced_beside_a_moved_script(
                 set(&day, "level", "studio");
                 set(&day, "price", "studio");
                 day.save()?;
-                day.run("ps")?;
+                if moved == by_hand {
+                    let parent = Some("root2".into());
+                    (day.studio.borrow_mut().nodes.get_mut("tool").unwrap()).parent = parent;
+                    day.save()?;
+                } else if !moved.is_empty() {
+                    day.run(moved)?;
+                }
                 if unsaved {
                     let folder = Node {
                         name: "Box".into(),
@@ -9811,7 +10276,7 @@ fn a_place_that_opens_again_tells_what_the_files_replaced_beside_a_moved_script(
                     assert_eq!(
                         held.as_deref(),
                         Some(wanted),
-                        "{id}, {replaced}, {again}, {unsaved}"
+                        "{id}, {moved}, {replaced}, {again}, {unsaved}"
                     );
                 }
                 assert_eq!(
@@ -10524,6 +10989,97 @@ fn a_pull_beside_a_conflict_keeps_the_folder_of_a_removed_script() -> Result<()>
     Ok(())
 }
 
+/// Whatever a pull has to do beside it, a script that the files removed and
+/// that Studio moved stays removed, or is asked about. It comes back alone with
+/// the store that had it, where the files lost that too.
+#[test]
+fn a_removed_script_that_studio_moved_stays_away_whatever_else_a_pull_does() -> Result<()> {
+    let own = "ReplicatedStorage";
+    let mut cases = Vec::new();
+    for beside in ["nothing", "lost", "lost and a form", "both edited"] {
+        for service in [own, "ServerStorage"] {
+            for (to, folder) in [(own, "box"), ("ServerStorage", "shelf")] {
+                for side in [ConflictSide::Editor, ConflictSide::Studio] {
+                    cases.push((beside, service, (to, folder), side));
+                }
+            }
+        }
+    }
+    let mut wrong = Vec::new();
+    for (beside, service, (to, folder), side) in cases {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("box", "Box", "Folder", "root"),
+                ("code", "Code", "ModuleScript", "root"),
+                ("first", "First", "Folder", "root"),
+                ("next", "Next", "Folder", "root"),
+                ("gear", "Gear", "ModuleScript", "root"),
+                ("shelf", "Shelf", "Folder", "root2"),
+                ("one", "One", "Folder", "root2"),
+                ("two", "Two", "Folder", "root2"),
+                ("tool", "Tool", "ModuleScript", "root2"),
+            ],
+        )?;
+        let source = day.root.join("src");
+        fs::remove_file(source.join("ReplicatedStorage/Code.luau"))?;
+        let [into, one, two, tool] = if service == own {
+            ["box", "first", "next", "Gear"]
+        } else {
+            ["shelf", "one", "two", "Tool"]
+        };
+        {
+            let mut studio = day.studio.borrow_mut();
+            studio.nodes.get_mut("code").unwrap().parent = Some(folder.into());
+            if beside == "both edited" {
+                studio.nodes.get_mut(two).unwrap().name = "Three".into();
+            }
+        }
+        if beside == "both edited" {
+            day.move_row(one, [service, service], into)?;
+        }
+        if beside == "lost and a form" {
+            let scripts = source.join(service);
+            fs::create_dir_all(scripts.join(tool))?;
+            fs::rename(
+                scripts.join(format!("{tool}.luau")),
+                scripts.join(tool).join("init.luau"),
+            )?;
+        }
+        if beside.starts_with("lost") {
+            fs::remove_file(day.root.join(&day.scopes[service][0]))?;
+        }
+        let case = format!("{beside} in {service}, moved to {to}, {side:?}");
+        let place = match folder {
+            "box" => "ReplicatedStorage/Box/Code",
+            _ => "ServerStorage/Shelf/Code",
+        };
+        let back = beside.starts_with("lost") && service == own;
+        let mut asks = false;
+        for command in ["pl", "pl", "ps"] {
+            let answer = day.run(command)?;
+            asks = command == "ps" && answer.contains("onflict");
+            if !back && source.join(format!("{place}.luau")).exists() {
+                wrong.push(format!("{case}, {command}: {answer}"));
+            }
+        }
+        if asks {
+            day.start_deciding(side)?;
+        }
+        let [files, studio] = day.stand()?;
+        let stays = back || asks && side == ConflictSide::Studio;
+        if files != studio || studio.contains(place) != stays {
+            wrong.push(format!("{case}, asks {asks}: {files:?} and {studio:?}"));
+        }
+        if asks != (!back && (to != own || beside == "both edited" && service == own)) {
+            wrong.push(format!("{case}: asks {asks}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
 /// The files removed a script that Studio moved. No file says so at either
 /// place, and still a pull does not bring it back.
 #[test]
@@ -10623,6 +11179,43 @@ fn a_script_keeps_one_file_when_its_store_and_an_older_save_come_back() -> Resul
         day.studio.borrow().nodes["one"].source.as_deref(),
         Some(edited)
     );
+    Ok(())
+}
+
+#[test]
+fn a_script_renamed_by_hand_as_studio_did_keeps_its_edit_without_its_store() -> Result<()> {
+    for (child, commands) in [(false, &["pl", "lon", "ps"][..]), (true, &["lon"])] {
+        for command in commands {
+            let fixture = day_fixture()?;
+            let rows = [
+                ("tool", "Tool", "ModuleScript", "root"),
+                ("other", "Other", "ModuleScript", "root"),
+            ];
+            let mut day = day_of(&fixture, &rows)?;
+            let mut studio = day.studio.borrow_mut();
+            studio.nodes.get_mut("tool").unwrap().name = "Named".into();
+            if child {
+                let mut inside = studio.nodes["other"].clone();
+                (inside.class, inside.source) = ("Folder".into(), None);
+                inside.parent = Some("tool".into());
+                studio.nodes.insert("inside".into(), inside);
+            }
+            drop(studio);
+            let folder = day.root.join("src/ReplicatedStorage");
+            let edited = "return 'edited'\n";
+            fs::remove_file(folder.join("Tool.luau"))?;
+            fs::write(folder.join("Named.luau"), edited)?;
+            fs::remove_file(day.root.join("instances/ReplicatedStorage.renium"))?;
+            let answer = day.run(command)?;
+            let what = format!("child {child}, {command}: {answer}");
+            let name = ["Named.luau", "Named/init.luau"][usize::from(child)];
+            let files =
+                [name, "Other.luau"].map(|name| Path::new("src/ReplicatedStorage").join(name));
+            assert_eq!(day.scripts()?, files, "{what}");
+            let text = fs::read_to_string(folder.join(name))?;
+            assert_eq!(text, edited, "{what}");
+        }
+    }
     Ok(())
 }
 
@@ -10816,12 +11409,13 @@ fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
 /// place, so nothing but where they stand tells them apart.
 #[test]
 fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
-    const FAILED: [u64; 35] = [
-        2600002368, 2600000528, 1910000418, 1900000536, 1680000480, 1670000253, 1660000451,
-        1660000052, 1660000181, 1660000207, 1660000426, 1650000294, 1630000179, 1620000059,
-        1620000062, 1610000203, 8600000457, 8600002152, 1540000567, 1540000163, 1550000351,
-        1560000067, 1560000534, 1560000671, 1550001706, 1800070056, 1800090007, 1800130321,
-        1800150323, 1800150431, 1800140155, 1800160291, 1800170430, 1800170398, 2500000386,
+    const FAILED: [u64; 39] = [
+        2800001139, 2800000813, 2800000556, 2700000568, 2600002368, 2600000528, 1910000418,
+        1900000536, 1680000480, 1670000253, 1660000451, 1660000052, 1660000181, 1660000207,
+        1660000426, 1650000294, 1630000179, 1620000059, 1620000062, 1610000203, 8600000457,
+        8600002152, 1540000567, 1540000163, 1550000351, 1560000067, 1560000534, 1560000671,
+        1550001706, 1800070056, 1800090007, 1800130321, 1800150323, 1800150431, 1800140155,
+        1800160291, 1800170430, 1800170398, 2500000386,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, true, false], log).map_err(|error| told(&error))
@@ -10842,6 +11436,50 @@ fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))
     });
+}
+
+/// The one that moved has a place in the store alone, the other one a file.
+#[test]
+fn a_script_that_studio_moves_onto_another_new_one_keeps_its_text() -> Result<()> {
+    for next in ["ps", "lon"] {
+        let fixture = day_fixture()?;
+        let below = [
+            ("to", "To", "Folder", "root"),
+            ("from", "From", "Folder", "root"),
+            ("kit", "Kit", "Folder", "from"),
+            ("old", "Old", "ModuleScript", "kit"),
+        ];
+        let mut day = day_of(&fixture, &below)?;
+        let source = day.root.join("src/ReplicatedStorage");
+        let [from, to] = ["From/Kit", "To/Kit"].map(|kit| source.join(kit));
+        fs::write(from.join("New.luau"), "return 'first'\n")?;
+        // As a command that edits the store takes the script into it.
+        day.edit_row(json!({
+            "op": "set", "service": "ReplicatedStorage", "path": "to", "attrs": {"K": "v"},
+        }))?;
+        fs::create_dir_all(&to)?;
+        for name in ["New.luau", "Old.luau"] {
+            fs::copy(from.join(name), to.join(name))?;
+        }
+        fs::write(from.join("New.luau"), "return 'edited'\n")?;
+        (day.studio.borrow_mut().nodes.get_mut("kit"))
+            .context("no kit")?
+            .parent = Some("to".into());
+        let texts = |day: &Day| -> Result<BTreeSet<String>> {
+            let files = day.scripts()?.into_iter();
+            files
+                .map(|file| Ok(fs::read_to_string(day.root.join(file))?))
+                .collect()
+        };
+        let all = ["edited", "first", "old"].map(|text| format!("return '{text}'\n"));
+        let all = BTreeSet::from(all);
+        let pulled = day.run_next("pl")?;
+        assert_eq!(texts(&day)?, all, "{pulled}");
+        assert!(pulled.contains("From/Kit/New.luau"), "{pulled}");
+        let answer = day.run_next(next).map_err(|error| format!("{error:#}"));
+        assert_eq!(texts(&day)?, all, "{next}: {answer:?}");
+    }
+    Ok(())
 }
 
 /// Studio opens without a value that refers into a service whose store is away,
@@ -11063,6 +11701,37 @@ fn a_reference_of_the_files_alone_follows_a_rename_in_studio() -> Result<()> {
             assert_eq!(nodes["refer"].value.as_deref(), Some("thing"), "{command}");
             assert_eq!(nodes["side"].attributes.len(), 1, "{command}");
         }
+    }
+    Ok(())
+}
+
+/// The pull takes the service with the work of both sides alone.
+#[test]
+fn a_reference_follows_a_rename_in_studio_beside_an_unsent_move() -> Result<()> {
+    for (known, command) in [("", "pl"), ("", "pl ReplicatedStorage"), (KNOWN, "pl")] {
+        let fixture = day_fixture()?;
+        let below = [
+            ("top", "Top", "Folder", "root"),
+            ("thing", "Thing", "StringValue", "top"),
+            ("box", "Box", "Folder", "root"),
+            ("second", "Second", "StringValue", "root"),
+            ("refer", "Refer", "ObjectValue", "root2"),
+        ];
+        let mut day = day_of(&fixture, &below)?;
+        let node = |day: &Day, id: &str, change: &dyn Fn(&mut Node)| {
+            change(day.studio.borrow_mut().nodes.get_mut(id).unwrap());
+        };
+        node(&day, "refer", &|refer| refer.value = Some("thing".into()));
+        if known == KNOWN {
+            day.run(known)?;
+        }
+        day.run("pl")?;
+        day.move_row("second", ["ReplicatedStorage"; 2], "box")?;
+        node(&day, "top", &|top| top.name = "Named".into());
+        day.run(command)?;
+        let path = path_of_reference(&day, "Refer")?;
+        let wanted = ["ReplicatedStorage", "Named", "Thing"];
+        assert_eq!(path, wanted, "{known:?} {command}");
     }
     Ok(())
 }

@@ -2009,6 +2009,31 @@ fn a_studio_that_opens_again_gets_longer_than_an_open_one() {
     }
 }
 
+#[cfg(all(test, not(target_os = "linux")))]
+#[test]
+fn the_place_file_of_a_studio_without_a_window_is_known_by_its_process() {
+    use crate::tests::support;
+    if !support::runs_for_a_new_user(
+        "editor::review::the_place_file_of_a_studio_without_a_window_is_known_by_its_process",
+    ) {
+        return;
+    }
+    let sessions = crate::app::update::user_data_dir()
+        .unwrap()
+        .join("headless");
+    fs::create_dir_all(&sessions).unwrap();
+    let pid = std::process::id();
+    let session = json!({"port": 1, "token": "secret", "pid": pid});
+    let opens = |place: Value| {
+        fs::write(sessions.join("1-1.place"), place.to_string()).unwrap();
+        fs::write(sessions.join("1-1.json"), session.to_string()).unwrap();
+        local_place_path_for_pid(pid)
+    };
+    let file = sessions.join("Shop - Old.rbxlx");
+    assert_eq!(opens(json!({ "file": file })), Some(file));
+    assert_eq!(opens(json!({"gameId": 2, "placeId": 1})), None);
+}
+
 fn wait_for_reopened_local_studio(
     bridge: &BridgeServer,
     place: &Path,

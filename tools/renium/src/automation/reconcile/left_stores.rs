@@ -58,7 +58,8 @@ impl LeftStores {
         let ordinals = ordinals.unwrap_or_default();
         let above = self.placed.led_into(&segments).1 - 1;
         if !self.read.contains_key(&key) {
-            let store = SettingsBytecode::held_structure(&fs::read(&self.files[&key])?)?;
+            let store =
+                SettingsBytecode::held_structure(&reach(&self.files[&key], |at| fs::read(at))?)?;
             let mut named = Named::default();
             for (row, instance) in store.instances.iter().enumerate() {
                 let place = (instance.parent_index, instance.name.clone());

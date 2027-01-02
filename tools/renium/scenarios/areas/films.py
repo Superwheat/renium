@@ -8,7 +8,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from run import Context, Scenario
+from run import HEADLESS, Context, Scenario, ScenarioSkip
 
 from areas.looks import WALK, _blue, _pixels, _played, _red, _size, _stop
 from areas.play import needs_sound_output
@@ -91,13 +91,13 @@ def what_changes_at_once(ctx: Context):
             "local f = Instance.new('Folder') f.Name = 'Swarm' f.Parent = workspace for i = 1, 12 do local p = Instance.new('Part') p.Name = 'S' .. i p.Anchored = true p.Size = Vector3.new(5, 5, 1) p.Material = Enum.Material.Neon p.Color = Color3.new(1, 1, 0) p.Parent = f end "
             "local began, turn = os.clock(), 0 while os.clock() - began < {seconds} do local t = os.clock() - began turn += 1 / 30 for i = 1, 12 do local p = f:FindFirstChild('S' .. i) if p then p.Position = Vector3.new(-44 + (i - 1) % 6 * 17 + math.sin(turn + i) * 2, if i > 6 then 912 else 890, 4) {vanish} end end task.wait() end f:Destroy() return true"
         )
-        ctx.rbx("lc", "--detach", "quiet", swarm.replace("{seconds}", "6").replace("{vanish}", ""), "1", timeout=60)
+        ctx.rbx("lc", "--detach", "quiet", swarm.replace("{seconds}", "30").replace("{vanish}", ""), "1", timeout=60)
         time.sleep(1)
         ctx.rbx("rs", "-p", "1", "--size", "640x360", "--fps", "30", "--level", "3", "--max-seconds", "3", "-o", str(quiet), timeout=120)
         time.sleep(3.2)
         calm = _ended(ctx)
         ctx.expect(not calm.get("jumps"), f"only moving: {calm.get('jumps')}")
-        time.sleep(3)
+        _client(ctx, "workspace.Swarm:Destroy() return true")
         film = ctx.root / "jumps.mp4"
         vanish = "if _G.filmed and os.clock() - _G.filmed > i * 0.3 then p:Destroy() end"
         ctx.rbx("lc", "--detach", "swarm", swarm.replace("{seconds}", "12").replace("{vanish}", vanish), "1", timeout=60)
@@ -108,7 +108,7 @@ def what_changes_at_once(ctx: Context):
         jumps = ended.get("jumps") or []
         ctx.expect(len(jumps) == 9 and "--jumps 2" in jumps[-1] and Path(str(ended.get("jumpsPicture"))).is_file(), f"what vanishes: {jumps}")
         rest = ctx.rbx("rf", str(film), "--jumps", "2", timeout=60).get("jumps") or []
-        ctx.expect(len(rest) >= 2 and not set(rest) & set(jumps), f"the next ones: {rest}")
+        ctx.expect(rest and f"and {len(rest)} smaller" in jumps[-1] and not set(rest) & set(jumps), f"the next ones: {rest} after {jumps}")
         stood = ctx.root / "stood.mp4"
         ctx.rbx("lc", "--detach", "stand", "task.wait(1.5) local t = os.clock() while os.clock() - t < 1.2 do end return true", "1", timeout=60)
         ctx.rbx("rs", "-p", "1", "--size", "320x180", "-o", str(stood), timeout=120)
@@ -425,6 +425,29 @@ def motion_that_jerks(ctx: Context) -> None:
         _stop(ctx)
 
 
+def the_game_sets_the_pace(ctx: Context) -> None:
+    """FILM-113: while a film runs, Studio's own limit makes the game draw a multiple of the film's pictures,
+    at least 60 a second, so it answers the mouse and the keys as before; afterwards it has its own rate again."""
+    if HEADLESS:
+        raise ScenarioSkip("a Studio without a window hands over its pictures in another way")
+    _played(ctx)
+    try:
+        ctx.rbx("fps", "unlock", "-p", "1", timeout=60)
+        count = "local n, t = 0, os.clock() local c = game:GetService('RunService').PreRender:Connect(function() n += 1 end) task.wait(3) c:Disconnect() return n / (os.clock() - t)"
+        before = _client(ctx, count)
+        ctx.rbx("rs", "-p", "1", "--size", "640x360", "--fps", "24", "--level", "1", "--max-seconds", "15", timeout=120)
+        time.sleep(3)
+        filmed = _client(ctx, count)
+        _ended(ctx, "--no-review")
+        after = _client(ctx, count)
+        rates = f"{before:.1f} pictures a second before the film, {filmed:.1f} in it, {after:.1f} after it"
+        # Three for each of the film, where the game alone draws 60; a few come late.
+        ctx.expect(65 < filmed < 75, rates)
+        ctx.expect(abs(after - before) < 0.05 * before, rates)
+    finally:
+        _stop(ctx)
+
+
 SCENARIOS = [
     Scenario("FILM-101", "moments by the game's clock", "small", moments_by_the_game_clock),
     Scenario("FILM-102", "what changes at once", "small", what_changes_at_once),
@@ -438,4 +461,5 @@ SCENARIOS = [
     Scenario("FILM-110", "film put where re says", "small", film_put_where_re_says),
     Scenario("FILM-111", "a film moves as the game does", "small", moves_as_in_the_game),
     Scenario("FILM-112", "motion that jerks", "small", motion_that_jerks),
+    Scenario("FILM-113", "the game sets the pace", "small", the_game_sets_the_pace, exclusive=True),
 ]

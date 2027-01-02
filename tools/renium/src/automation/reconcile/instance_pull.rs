@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 
+use super::kept_out::services_kept_back;
 use super::structure_pull::{KnownIds, restructured_stores};
 use super::*;
 use crate::project::package_links::LinkCFrame;
@@ -1171,6 +1172,8 @@ pub(crate) struct StudioMoved {
     pub(crate) referring: BTreeSet<String>,
     /// Where something other than the stores of a service tells of instances.
     pub(crate) told: BTreeMap<String, Vec<config::ToldPlace>>,
+    /// The filters that keep something of Studio's from the files.
+    pub(crate) filters: Vec<config::FilterRule>,
     /// The services where it moved too that a pull of chosen ones leaves to a
     /// later one.
     pub(crate) beside: BTreeSet<String>,
@@ -1263,8 +1266,9 @@ impl StudioMoved {
     pub(crate) fn mapped_whole(mut self, root: &Path) -> Result<Self> {
         if let Some(loaded) = config::try_load_project(None, Some(root))? {
             let own = config::OwnFiles::of(&loaded)?;
+            self.filters = config::filters_from_files(&loaded).cloned().collect();
             let touched = self.touched.iter_mut();
-            let mapped = touched.filter(|(service, _)| !own.take(service));
+            let mapped = touched.filter(|(service, _)| !own.hold(service));
             for (service, touched) in mapped {
                 if touched.is_some()
                     && let Some(places) = own.places_in(&loaded, service)?
@@ -1658,6 +1662,11 @@ pub(crate) fn taken_in_parts(
                     log_not_taken(&format!("{}: {reason}", store.service));
                     whole.insert(store.service.clone());
                 }
+                let kept = services_kept_back(&moved.filters, held, &taken.stores)?;
+                for service in kept {
+                    log_not_taken(&format!("{service}: a filter names what changed"));
+                    whole.insert(service);
+                }
                 whole = moved.with_referring(whole, held)?;
                 if !whole.is_empty() && taken.premise != ScopedPremise::Held {
                     return Ok(TouchedStores::none(moved.captured()));
@@ -2022,13 +2031,13 @@ pub(super) fn stage_instance_stores(
         );
         let staged = stage.project_root.join(path);
         let Some(now) = now else {
-            crate::system::files::unless_gone(fs::remove_file(&staged))?;
+            crate::system::files::reach(&staged, |at| unless_gone(fs::remove_file(at)))?;
             continue;
         };
         if let Some(parent) = staged.parent() {
-            fs::create_dir_all(parent)?;
+            make_folder(parent)?;
         }
-        fs::write(&staged, now)?;
+        reach(&staged, |at| fs::write(at, now))?;
     }
     stage.publish_beside(paths, current);
     stage.note_placed(written.iter().map(|store| &store.path));

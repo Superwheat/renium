@@ -14,6 +14,7 @@
 //! come back too. A target that stands in another store now is none removed:
 //! the reference follows it.
 
+use super::common_state::PlacesTaken;
 use super::*;
 use crate::bytecode::edit::{instance_path_key, instance_path_parts_key};
 use crate::bytecode::references::PlacedStores;
@@ -577,7 +578,8 @@ impl MergeOutcome<'_> {
         self.rewrite_store(store, before, document)
     }
 
-    /// Puts lost instances of one store back, as the merge's base had them.
+    /// Puts lost instances of one store back, as the merge's base had them,
+    /// with what they refer to where that stands now.
     /// Returns the ids of the instances the store gained.
     fn restore_targets(
         &mut self,
@@ -588,7 +590,7 @@ impl MergeOutcome<'_> {
         let before = settings_document(self.merged.get(store))?;
         let mut source = settings_document(baseline.entries.get(store))?;
         remove_reconciliation_derived_properties(&mut source);
-        let restored = restore_removed_instances(&before, &source, settings_ids);
+        let mut restored = restore_removed_instances(&before, &source, settings_ids);
         let held = before
             .instances
             .iter()
@@ -600,6 +602,25 @@ impl MergeOutcome<'_> {
             .filter(|instance| !held.contains(instance.settings_id.as_str()))
             .map(|instance| instance.settings_id.clone())
             .collect::<HashSet<_>>();
+        // What these refer to can have another place than the base had it at.
+        let mut apart = Vec::new();
+        for (path, was) in (baseline.entries.iter()).filter(|(path, _)| is_store_path(path)) {
+            if let (SnapshotEntry::File(was), Some(SnapshotEntry::File(is))) =
+                (was, self.merged.get(path))
+                && !same_structure_frame(was, is)
+            {
+                let stores = [was, is].map(|store| SettingsBytecode::decode_structure(store));
+                let [was, is] = stores;
+                apart.push((path.clone(), [was?, is?]));
+            }
+        }
+        let places = PlacesTaken::between(apart)?;
+        for instance in &mut restored.instances {
+            if restored_ids.contains(&instance.settings_id) {
+                places.name_in_values(&mut instance.properties);
+                places.name_in_values(&mut instance.attributes);
+            }
+        }
         self.rewrite_store(store, before, &restored)?;
         Ok(restored_ids)
     }

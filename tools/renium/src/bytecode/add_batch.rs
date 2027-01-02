@@ -4169,4 +4169,62 @@ Line 5: a line starts with the name of an instance"
         let _ = fs::remove_dir_all(&root);
         Ok(())
     }
+
+    #[test]
+    fn a_batch_locks_the_stores_its_values_lead_into_and_no_others() {
+        let root = crate::tests::support::project_dir("batch-locks");
+        let services = [
+            "Lighting",
+            "ReplicatedStorage",
+            "ServerStorage",
+            "Workspace",
+        ];
+        for service in services {
+            fs::create_dir_all(root.join("src").join(service)).unwrap();
+            let store = root.join("instances").join(format!("{service}.renium"));
+            SettingsBytecode {
+                version: SETTINGS_BINARY_VERSION,
+                instances: vec![SettingsBytecodeInstance::new(
+                    service.into(),
+                    service.into(),
+                    service.into(),
+                    None,
+                )],
+            }
+            .write_file(&store)
+            .unwrap();
+        }
+        let locked = |value: Value| {
+            let ops = json!([{
+                "op": "set", "path": "ReplicatedStorage.Link", "props": {"Value": value},
+            }]);
+            let ops = parse_batch_ops(&ops.to_string()).unwrap();
+            let mapped = MappedStores::default();
+            let how = (ScriptFiles::TakenIn, &mapped);
+            let locks = BatchLocks::acquire(&ops, &resolver(&root), how).unwrap();
+            let names = locks.keys.values().map(|store| {
+                let name = Path::new(store).file_stem().unwrap();
+                // Windows holds both cases for one file.
+                name.to_string_lossy().to_lowercase()
+            });
+            Vec::from_iter(names.collect::<BTreeSet<_>>())
+        };
+        let path = json!({"_type": "Ref", "pathSegments": ["Workspace", "Box"]});
+        for leads in [
+            json!("Workspace.Box"),
+            json!("game.Workspace.Box"),
+            json!(".Workspace.Box"),
+            json!(["Workspace.Box"]),
+            json!({"Target": "Workspace.Box"}),
+            json!({"Target": path}),
+        ] {
+            let locked = locked(leads.clone());
+            assert_eq!(locked, ["replicatedstorage", "workspace"], "{leads}");
+        }
+        let by_id = json!({"_type": "Ref", "settingsId": "box"});
+        assert_eq!(locked(by_id), services.map(str::to_lowercase));
+        for none in [json!("Workspace"), json!("a text. And more."), json!(1)] {
+            assert_eq!(locked(none.clone()), ["replicatedstorage"], "{none}");
+        }
+    }
 }

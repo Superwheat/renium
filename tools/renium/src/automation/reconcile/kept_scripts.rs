@@ -90,7 +90,7 @@ pub(super) fn give_back(
         }
         let file = root.join(path);
         let _lock = crate::bytecode::acquire_settings_file_lock(&file)?;
-        let now = unless_gone(fs::read(&file))?.map(SnapshotEntry::file);
+        let now = reach(&file, |at| unless_gone(fs::read(at)))?.map(SnapshotEntry::file);
         if now.as_ref() != held {
             return Ok(false);
         }

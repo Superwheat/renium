@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use super::{ProjectSnapshot, ScopeSet, SnapshotEntry};
 use crate::system::contents::FileBytes;
-use crate::system::files::{atomic_write_parts, hex, sha256_hex};
+use crate::system::files::{atomic_write_parts, hex, reach, sha256_hex};
 use crate::system::path_map::PathMap;
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -372,8 +372,7 @@ impl StoredSnapshot {
                     .and_then(|name| name.to_str())
                     .is_some_and(|name| !used.contains(name))
             {
-                fs::remove_file(&path)
-                    .with_context(|| format!("Failed to remove {}", path.display()))?;
+                reach(&path, |at| fs::remove_file(at))?;
             }
         }
         Ok(())

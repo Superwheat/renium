@@ -1545,6 +1545,44 @@ mod native_property_tests {
         }
     }
 
+    /// A push of some instances sends the text that a store holds of these
+    /// alone, and that of scripts only.
+    #[test]
+    fn a_push_of_some_instances_sends_no_text_of_another() {
+        let mut document = target_first_fixture(0);
+        let text = ("Source".to_string(), json!("no script"));
+        document.instances[3].properties.extend([text]);
+        for (id, texts) in [("id-3", 0), ("id-5", 0), ("id-7", 1)] {
+            let filter = EditorPropertyFilter {
+                settings_ids: HashSet::from([id.into()]),
+                ..Default::default()
+            };
+            let options = EditorTargetChangeOptions {
+                upsert_instances: true,
+                properties: true,
+                property_scope: EditorPropertyScope::All,
+                database: rbx_reflection_database::get().unwrap(),
+                outside_references: None,
+                created: None,
+                untold: &[],
+            };
+            let paths = build_editor_instance_paths(&document, "Workspace");
+            let mut named = EditorChangeSet::default();
+            append_editor_target_inline_source_changes_with_paths(
+                &mut named,
+                &document,
+                "Workspace",
+                &filter,
+                &paths,
+            );
+            let mut pushed = EditorChangeSet::default();
+            append_editor_target_changes(&mut pushed, &document, "Workspace", &filter, options);
+            for changes in [named, pushed] {
+                assert_eq!(changes.source_changes.len(), texts, "{id}");
+            }
+        }
+    }
+
     /// Studio can list same-named siblings in another order than the store, so
     /// a push looks for each by its values: where it stands first of all.
     #[test]
@@ -1881,5 +1919,56 @@ mod native_property_tests {
             .len(),
             2
         );
+    }
+
+    #[test]
+    fn only_a_few_instances_of_one_name_are_told_apart_by_their_values() {
+        for (count, told) in [(1, false), (2, true), (32, true), (33, false)] {
+            let mut document = target_first_fixture(0);
+            let twin = document.instances.len();
+            for at in 0..count {
+                let id = format!("twin-{at}");
+                let mut row =
+                    SettingsBytecodeInstance::new(id, "Twin".into(), "Part".into(), Some(0));
+                row.properties.insert("Transparency".into(), json!(at));
+                document.instances.push(row);
+            }
+            let given = editor_instance_descriptor_from_path(
+                &document,
+                twin,
+                vec!["Workspace".into(), "Twin".into()],
+                vec![1, 1],
+                &editor_sibling_group_counts(&document),
+            );
+            let values = given.unwrap().match_properties;
+            assert_eq!(!values.is_empty(), told, "{count}");
+        }
+    }
+
+    #[test]
+    fn a_script_in_the_store_goes_to_studio_beside_a_file_of_the_same_id_elsewhere() {
+        let document = target_first_fixture(0);
+        let paths = build_editor_instance_paths(&document, "Workspace");
+        for (service, sent) in [("ReplicatedStorage", 2), ("Workspace", 1)] {
+            let mut changes = EditorChangeSet::default();
+            let inline = (document.instances.iter()).find(|row| row.name == "Inline");
+            changes.source_changes.push(EditorSourceChange {
+                service: service.into(),
+                settings_id: Some(inline.unwrap().settings_id.clone()),
+                path_segments: vec![service.into(), "Inline".into()],
+                path_ordinals: vec![1, 1],
+                class_name: "ModuleScript".into(),
+                source: Some("return 1".into()),
+                deleted: false,
+            });
+            append_editor_target_inline_source_changes_with_paths(
+                &mut changes,
+                &document,
+                "Workspace",
+                &EditorPropertyFilter::default(),
+                &paths,
+            );
+            assert_eq!(changes.source_changes.len(), sent, "{service}");
+        }
     }
 }

@@ -1572,7 +1572,10 @@ fn a_rehearsed_script_changes_nothing_and_names_what_is_wrong() {
         "rbx ba Workspace -n Made -c Folder",
         "rbx l \"return 1\" > one.txt",
         "rbx l \"return 5 + 5\" -o seen.txt",
+        "sort seen.txt > used.txt",
+        "rbx l \"return 5 + 5\" -o made.txt",
     ];
+    fs::write(game.join("seen.txt"), "the real result\n").unwrap();
     fs::write(game.join("go.bat"), lines.join("\n")).unwrap();
     let mut wrong = "rbx l \"return (\"\nrbx l \"return Nobody\"\nrbx ba --nmae A".to_owned();
     let mut reasons = vec!["syntax error", "Nobody is nil", "did you mean --name?"];
@@ -1596,11 +1599,13 @@ fn a_rehearsed_script_changes_nothing_and_names_what_is_wrong() {
         serde_json::from_str(line).unwrap_or_else(|_| panic!("{}{}", told.out, told.err))
     };
     let told = last(&rehearse("go.bat"));
-    assert_eq!((&told["ok"], &told["commands"]), (&true.into(), &4.into()));
+    assert_eq!((&told["ok"], &told["commands"]), (&true.into(), &5.into()));
     let wrote = |file: &str| fs::read_to_string(game.join(file)).unwrap();
     assert_eq!(wrote("tree.txt"), before.out);
     assert!(wrote("one.txt").contains(r#""rehearsed":true"#));
-    assert_eq!(wrote("seen.txt").trim(), "7");
+    assert_eq!(wrote("used.txt").trim(), "7");
+    assert_eq!(wrote("seen.txt"), "the real result\n");
+    assert!(!game.join("made.txt").exists());
 
     let told = rehearse("bad.bat");
     assert!(!told.ok);
@@ -1711,9 +1716,20 @@ print('asks', flush=True)
             String::from_utf8_lossy(&said).into_owned(),
         )
     };
-    let (ok, said) = asked(&["l", "return 1"]);
-    assert!(!ok && said.contains("signed out"), "{said}");
-    assert!(!record.exists(), "a daemon was started to wait for it");
+    // While another test has a Studio of this name starting, a command waits
+    // for that one.
+    let mut said = String::new();
+    let tells = (0..4).any(|_| {
+        let (ok, told) = asked(&["l", "return 1"]);
+        let waited = record.exists();
+        said = format!("{told}\na daemon was started to wait for it: {waited}");
+        if waited {
+            asked(&["dm", "stop", "sign-in", "--force"]);
+            let _ = fs::remove_file(&record);
+        }
+        !ok && !waited && told.contains("signed out")
+    });
+    assert!(tells, "{said}");
     assert!(studio.try_wait().unwrap().is_none(), "{said}");
     let (ok, said) = asked(&["sx", "--terminate"]);
     assert!(ok, "{said}");
@@ -1725,6 +1741,23 @@ print('asks', flush=True)
     asked(&["dm", "stop", "sign-in", "--force"]);
 }
 
+/// The folders of a command are deleted beside its work. One that an ended
+/// program left goes with them, and takes longer than the rest of the command.
+#[test]
+fn a_command_ends_once_its_folders_are_gone() {
+    let (scratch, game) = project("discards");
+    run(&scratch, &game, &["bep", "-o", "built.rbxl"]).success();
+    let left = game.join(".renium/.renium-trash-99999998-1-0");
+    fs::create_dir_all(&left).unwrap();
+    for number in 0..if cfg!(windows) { 3_000 } else { 30_000 } {
+        fs::write(left.join(number.to_string()), "").unwrap();
+    }
+    run(&scratch, &game, &["pi", "built.rbxl"]).success();
+    assert!(!left.exists());
+}
+
+/// A daemon at rest that holds more than it may starts another one, which
+/// takes over its ports, and ends.
 #[test]
 fn a_daemon_that_holds_too_much_is_followed_by_another() {
     let (scratch, game) = project("program-renewal");

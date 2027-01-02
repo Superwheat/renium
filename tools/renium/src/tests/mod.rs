@@ -2808,3 +2808,30 @@ fn assert_exported_mesh_initial_size_without_mesh_size(
         "exported MeshPart should not serialize MeshSize"
     );
 }
+
+/// A store may leave out that the text of a script is in a file.
+#[test]
+fn vc_merge_takes_a_script_without_its_marker_as_one_with_it() {
+    let marker = json!(crate::settings::EXTERNAL_SOURCE_MARKER);
+    let held = |marked: bool, on: bool| {
+        let values = [("Enabled", json!(on)), ("Source", marker.clone())];
+        let values = &values[..1 + usize::from(marked)];
+        settings_document(vec![
+            vc_test_instance("root", "S", "Folder", None, &[]),
+            vc_test_instance("main", "Main", "Script", Some(0), values),
+        ])
+    };
+    for marked in [
+        [true, false, true],
+        [false, true, true],
+        [true, true, false],
+    ] {
+        let [base, ours, theirs] = marked;
+        let sides = (held(base, true), held(ours, false), held(theirs, true));
+        let (merged, conflicts) = merge_settings_documents(&sides.0, &sides.1, &sides.2, None);
+        assert!(conflicts.is_empty(), "{marked:?}");
+        let script = &merged.instances[1].properties;
+        assert_eq!(script.get("Source"), Some(&marker), "{marked:?}");
+        assert_eq!(script.get("Enabled"), Some(&json!(false)), "{marked:?}");
+    }
+}

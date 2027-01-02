@@ -12,7 +12,7 @@ use std::sync::{LazyLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard
 use ahash::AHashMap;
 use rayon::prelude::*;
 
-use crate::system::files::{FILES_PER_TASK, exact_path_key};
+use crate::system::files::{FILES_PER_TASK, exact_path_key, retry_denied};
 
 /// A folder of a copy, and its scripts by the `key` of their names.
 struct Folder {
@@ -165,7 +165,7 @@ pub(super) fn take_back(path: &Path) {
 /// The script at `path` stands at `to` from here on.
 pub(super) fn move_script(path: &Path, to: PathBuf) -> io::Result<()> {
     let Some(source) = source_of(path) else {
-        return fs::rename(path, to);
+        return retry_denied(|| fs::rename(path, &to));
     };
     take_back(path);
     lend([(source, to)]);
@@ -198,7 +198,9 @@ pub(super) fn below(folder: &Path) -> Vec<(PathBuf, PathBuf)> {
 pub(super) fn write_out(copy: &Path) -> io::Result<bool> {
     let scripts = below(copy);
     let writes = scripts.par_iter().with_min_len(FILES_PER_TASK);
-    writes.try_for_each(|(source, script)| fs::copy(source, copy.join(script)).map(drop))?;
+    writes.try_for_each(|(source, script)| {
+        retry_denied(|| fs::copy(source, copy.join(script))).map(drop)
+    })?;
     take_back_below(copy);
     Ok(!scripts.is_empty())
 }

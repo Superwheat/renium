@@ -1515,10 +1515,21 @@ mod tests {
             runtime_selector(Some("baseplate"), Some(&identity), Some(&saved)),
             "10:20"
         );
+        let saved = StudioReopenTarget {
+            game_id: Some(0),
+            ..saved
+        };
         assert_eq!(
-            runtime_selector(Some("baseplate"), Some(&identity), None),
-            "baseplate"
+            runtime_selector(Some("baseplate"), Some(&identity), Some(&saved)),
+            "20"
         );
+        for unpublished in [None, Some(0)] {
+            identity.place_id = unpublished;
+            assert_eq!(
+                runtime_selector(Some("baseplate"), Some(&identity), None),
+                "baseplate"
+            );
+        }
         assert_eq!(runtime_selector(Some("Place1"), None, None), "Place1");
         let unpublished = resolve_experience_place(&root, Some("arena"));
         assert_eq!(unpublished.unwrap().unwrap().place_id, None);

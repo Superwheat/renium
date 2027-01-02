@@ -456,6 +456,15 @@ fn a_store_has_changes_of_studio_where_its_values_really_differ() {
         };
         SnapshotEntry::file(encode_settings_bytecode(&document).unwrap())
     };
+    let full = store("Folder", json!({}));
+    let root =
+        SettingsBytecodeInstance::new("root".into(), "Workspace".into(), "Workspace".into(), None);
+    let (version, instances) = (SETTINGS_BINARY_VERSION, vec![root]);
+    let emptied = encode_settings_bytecode(&SettingsBytecode { version, instances });
+    let emptied = SnapshotEntry::file(emptied.unwrap());
+    let path = Path::new("instances/Workspace.renium");
+    let told = told_by(path, [Some(&full), Some(&emptied)], |_| false).unwrap();
+    assert!(told.is_some(), "one that is gone is a change as well");
     let sides = [1, 2].map(under);
     for (studio, differs) in [(0, false), (1, true)] {
         let path = Path::new("instances/Workspace.renium");

@@ -1016,4 +1016,25 @@ return function(props) return Handlers.sell(props) end
         assert_eq!(parsed.len(), 1);
         assert!(luau_functions_around("local f = function(", &[1]).is_err());
     }
+
+    #[test]
+    fn a_table_after_a_callback_is_listed_after_it() {
+        let source = "\
+Hook(function()
+end, {
+\tSpeed = { 1 },
+})
+";
+        let parts = luau_parts(source).unwrap();
+        let listed = (parts.iter()).map(|part| (part.name.as_str(), part.part));
+        assert_eq!(
+            listed.collect::<Vec<_>>(),
+            [
+                ("Hook", Part::Callback),
+                ("Hook", Part::Key),
+                ("Hook.Speed", Part::Key),
+                ("Hook.Speed[1]", Part::Item)
+            ]
+        );
+    }
 }

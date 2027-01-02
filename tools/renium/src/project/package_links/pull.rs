@@ -365,3 +365,31 @@ pub(super) fn changed_restore_baseline(
     }
     Ok(changed)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::pull_tests::{local_package_fixture, prepare_pull};
+    use super::*;
+
+    #[test]
+    fn a_restore_stops_when_a_store_it_left_out_has_changed_since() {
+        let root = local_package_fixture("pull-changed-reference");
+        let services = ["ReplicatedStorage".to_string()];
+        let stage = prepare_pull(&root, &["ReplicatedStorage"]);
+        let (source, scratch) = (Path::new("src"), root.join("scratch"));
+        let restore =
+            PullLinkRestore::prepare(&root, source, &stage.project_root, &scratch, &services);
+        let restore = restore.unwrap().unwrap();
+        let store = root.join("instances/ServerStorage.renium");
+        let outside = OutsideReferences {
+            ids: HashSet::new(),
+            inputs: vec![(store, Some("before".into()))],
+        };
+        assert!(restore.policy.references.set(Ok(outside)).is_ok());
+        let error = format!("{:#}", restore.apply(&stage.project_root).err().unwrap());
+        assert!(error.contains("changed during pull"), "{error}");
+        assert!(error.contains("ServerStorage.renium"), "{error}");
+        drop(stage);
+        let _ = fs::remove_dir_all(root);
+    }
+}

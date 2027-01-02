@@ -5637,6 +5637,32 @@ mod tests {
                 assert!(!queued.contains(&companion), "{name}, {moved}");
             }
         }
+        // All files are looked through only where news of them was lost, not
+        // twice at once, and not while they are paused.
+        let (now, before) = (Instant::now(), Instant::now() - RESCAN_RETRY);
+        for (lost, paused, last) in [
+            (true, false, before),
+            (false, false, before),
+            (true, false, now + RESCAN_RETRY * 100),
+            (true, true, before),
+        ] {
+            if paused {
+                control.pause();
+            }
+            let (mut at, mut still_lost) = (last, lost);
+            rescan_project_if_due(
+                &mut project,
+                &PathMap::new(),
+                &mut pending,
+                &mut blocked,
+                &control,
+                &mut at,
+                &mut still_lost,
+            );
+            let looks = lost && !paused && last == before;
+            assert_eq!(at != last, looks, "{lost}, {paused}");
+            assert_eq!(still_lost, lost && !looks);
+        }
     }
 
     #[test]

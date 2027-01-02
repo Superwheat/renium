@@ -32,8 +32,8 @@ use crate::settings::instance::PropertyScope;
 use crate::system::files::{
     OnDrop, absolutize_for_daemon as absolute_path, atomic_write_file, canonical_path,
     discard_directory, ends_with_ignore_ascii_case, exact_path_key as path_slash, home_directory,
-    is_windows_reserved_name, note_reach, path_extension_is, path_word, resolve_by_name,
-    service_settings_path, write_utf8_file,
+    is_windows_reserved_name, make_folder, note_reach, path_extension_is, path_word, reach,
+    resolve_by_name, service_settings_path, write_utf8_file,
 };
 
 mod adapter_format;
@@ -73,10 +73,10 @@ pub(crate) use write_back::{
 };
 
 pub(crate) use projection::{
-    OwnFiles, PlainStamps, ToldPlace, files_of_service, goes_by_its_name, maps_into_service,
-    metadata_files_in, note_how_read, own_files, plain_stamps_below, projection_source_owner_paths,
-    read_folder, rewrite_staged_stores, services_of_source, services_of_sources, stage_pushed,
-    stage_some, stage_to_build, stage_to_read,
+    OwnFiles, PlainStamps, ToldPlace, files_of_service, filters_from_files, goes_by_its_name,
+    maps_into_service, metadata_files_in, note_how_read, own_files, plain_stamps_below,
+    projection_source_owner_paths, read_folder, rewrite_staged_stores, services_of_source,
+    services_of_sources, stage_pushed, stage_some, stage_to_build, stage_to_read,
 };
 use projection::{
     adapter_target_script_path, compile_projection, file_target_destination, is_metadata_sidecar,
@@ -2263,7 +2263,7 @@ fn folder_project_among<P: std::borrow::Borrow<LoadedProject>>(
         let script = infer_source_script(segment, &project_script_naming(&loaded.project));
         let name = script.and_then(|(_, stem, _)| stem);
         let name = name.as_deref().unwrap_or(segment);
-        for entry in fs::read_dir(&folder)? {
+        for entry in reach(&folder, |at| fs::read_dir(at))? {
             if let Some(project) = project_in(&entry?.path())?
                 && nested_project_name(project.borrow()) == name
             {
@@ -4344,7 +4344,7 @@ pub(crate) fn make_missing_folders(root: &Path) -> Result<Vec<(String, bool)>> {
             let folder = part.root.join(&part.source);
             let missing = !folder.exists();
             if missing {
-                fs::create_dir_all(&folder)?;
+                make_folder(&folder)?;
             }
             Ok((path_slash(&part.source), missing))
         })
@@ -4809,7 +4809,7 @@ pub(crate) fn rojo_project_files(directory: &Path) -> Result<Vec<PathBuf>> {
         return Ok(Vec::new());
     }
     let mut projects = Vec::new();
-    for entry in fs::read_dir(directory)? {
+    for entry in reach(directory, |at| fs::read_dir(at))? {
         let path = entry?.path();
         if is_rojo_project(&path) && !crate::system::listing::is_apple_double(&path) {
             projects.push(path);
@@ -6525,6 +6525,107 @@ mod tests {
         Ok(())
     }
 
+    /// The files of a folder that Rojo maps inside another one stand in both
+    /// places, and a class that the tree gives goes over the usual one there.
+    #[test]
+    fn a_rojo_project_has_a_folder_inside_another_one_twice() -> Result<()> {
+        let root = crate::tests::support::temp_dir("rojo-inside");
+        let script = root.join("code/inner/A.luau");
+        fs::create_dir_all(script.parent().unwrap())?;
+        fs::write(&script, "return 1")?;
+        let player = json!({ "StarterPlayerScripts": { "$className": "Folder" } });
+        let tree = json!({
+            "$className": "DataModel",
+            "ReplicatedStorage": { "Code": { "$path": "code" } },
+            "ServerStorage": { "Inner": { "$path": "code/inner" } },
+            "StarterPlayer": player,
+        });
+        let project = json!({ "name": "x", "tree": tree });
+        fs::write(root.join("default.project.json"), project.to_string())?;
+        let loaded = load_project(None, Some(&root))?;
+        for folder in ["code", "code/inner"] {
+            let held = scripts_of_folder(&loaded, &root.join(folder), vec![(script.clone(), ())])?;
+            assert_eq!(held, [(script.clone(), ())], "{folder}");
+        }
+        let given = serde_json::to_value(&loaded.project.tree)?;
+        assert_eq!(given["StarterPlayer"], player);
+        Ok(())
+    }
+
+    /// An instance goes by its file, whatever its properties say; an attribute
+    /// may have any name.
+    #[test]
+    fn a_name_is_no_property_but_may_be_an_attribute() -> Result<()> {
+        let values = Map::from_iter([("Name".to_string(), json!("Other"))]);
+        assert!(projection::normalize_property_map(Some("Folder"), &values)?.is_empty());
+        assert_eq!(projection::normalize_property_map(None, &values)?, values);
+        Ok(())
+    }
+
+    #[test]
+    fn what_a_library_makes_of_a_model_file_is_told_by_that_file() -> Result<()> {
+        let root = crate::tests::support::temp_dir("library-model");
+        fs::create_dir(root.join("npm"))?;
+        let tree = json!({ "$className": "DataModel", "ReplicatedStorage": { "Lib": { "$path": "npm" } } });
+        let item = r#"<roblox version="4"><Item class="Folder" referent="A"><Properties><string name="Name">X</string></Properties></Item></roblox>"#;
+        for (file, text) in [
+            (
+                "default.project.json",
+                json!({ "name": "game", "tree": tree }).to_string(),
+            ),
+            (
+                "npm/default.project.json",
+                r#"{"name": "lib", "tree": {"$path": "lib.rbxmx"}}"#.into(),
+            ),
+            ("npm/lib.rbxmx", item.into()),
+        ] {
+            fs::write(root.join(file), text)?;
+        }
+        let stage = stage_project(&load_project(None, Some(&root))?)?;
+        let source = stage.source_of("ReplicatedStorage.Lib");
+        assert_eq!(source, Some(&*root.join("npm/lib.rbxmx")));
+        Ok(())
+    }
+
+    /// A script in a mapped folder keeps a folder of its own, for a library
+    /// may map that one.
+    #[test]
+    fn only_scripts_of_mapped_folders_keep_their_folders() -> Result<()> {
+        let root = crate::tests::support::temp_dir("kept-folders");
+        for folder in ["lib/Tool", "src/ServerStorage/Tool"] {
+            fs::create_dir_all(root.join(folder))?;
+        }
+        let project = r#"{"schemaVersion":1,"sourceRoot":"src","mounts":[{"source":"lib","target":"ReplicatedStorage.Lib"}]}"#;
+        fs::write(root.join(PROJECT_FILE_NAME), project)?;
+        load_project(None, Some(&root))?;
+        let keeps = |folder: &str| cached_script_naming(&root.join(folder)).keeps_folders;
+        assert!(keeps("lib/Tool") && !keeps("src/ServerStorage/Tool"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_change_behind_a_linked_folder_is_staged() -> Result<()> {
+        let root = crate::tests::support::temp_dir("linked-folder");
+        for folder in ["shared", "real"] {
+            fs::create_dir(root.join(folder))?;
+        }
+        let (script, staged) = (
+            root.join("real/A.luau"),
+            "ReplicatedStorage/Shared/linked/A.luau",
+        );
+        std::os::unix::fs::symlink("../real", root.join("shared/linked"))?;
+        let project =
+            r#"{"schemaVersion":1,"tree":{"ReplicatedStorage":{"Shared":{"$path":"shared"}}}}"#;
+        fs::write(root.join(PROJECT_FILE_NAME), project)?;
+        for text in ["return 1", "return 2, 3"] {
+            fs::write(&script, text)?;
+            let stage = stage_project_cached(&load_project(None, Some(&root))?, &[])?;
+            assert_eq!(fs::read_to_string(stage.root().join(staged))?, text);
+        }
+        Ok(())
+    }
+
     /// With what it names in another service, which its files name by path.
     #[test]
     fn a_service_composed_alone_is_as_in_the_whole_project() -> Result<()> {
@@ -7869,6 +7970,31 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_service_is_made_without_what_is_left_out() -> Result<()> {
+        let root = crate::tests::support::temp_dir("left-out");
+        for folder in ["one", "two", "three"] {
+            fs::create_dir(root.join(folder))?;
+        }
+        let service = "ReplicatedStorage";
+        let tree = json!({ service: { "Two": { "$path": "two" }, "Three": { "$path": "three" } } });
+        let mounts = json!([{ "source": "one", "target": "ReplicatedStorage.One" }]);
+        let project = json!({ "schemaVersion": 1, "tree": tree, "mounts": mounts });
+        fs::write(root.join(PROJECT_FILE_NAME), project.to_string())?;
+        for (without, kept) in [
+            (&[][..], &["One", "Three", "Two"][..]),
+            (&["one"], &["Three", "Two"]),
+            (&["two"], &["One", "Three"]),
+        ] {
+            let without = without.iter().map(PathBuf::from).collect::<Vec<_>>();
+            let made = composed_services(&root, &[service.to_string()], &without)?;
+            let rows = made[service].instances[1..].iter();
+            let names = rows.map(|row| &*row.name).collect::<BTreeSet<_>>();
+            assert_eq!(names.into_iter().collect::<Vec<_>>(), kept);
+        }
+        Ok(())
+    }
+
     /// Each shared thread waits for files that only another one can copy.
     #[test]
     fn a_project_is_composed_on_all_shared_threads_at_once() -> Result<()> {
@@ -8034,33 +8160,6 @@ mod tests {
         .unwrap();
         assert_eq!(value["url"], "https://example.com//x");
         assert_eq!(value["items"], json!([1, 2]));
-    }
-
-    /// What one instance changed in Studio goes into the store beside what
-    /// stands there only where no filter may keep some of it from the files.
-    #[test]
-    fn a_pull_of_one_instance_asks_the_filters_first() {
-        let root = crate::tests::support::temp_dir("filters-of-one");
-        let path = root.join("renium.project.jsonc");
-        for (filters, taken) in [
-            ("[]", true),
-            (
-                r#"[{"class": "Part", "direction": "files-to-studio"}]"#,
-                true,
-            ),
-            (r#"[{"class": "Part", "action": "include"}]"#, true),
-            (r#"[{"class": "Part"}]"#, false),
-            (
-                r#"[{"class": "Part", "direction": "studio-to-files"}]"#,
-                false,
-            ),
-        ] {
-            let project = format!(r#"{{"schemaVersion": 1, "filters": {filters}}}"#);
-            fs::write(&path, project).unwrap();
-            let own = OwnFiles::of(&load_project(None, Some(&root)).unwrap()).unwrap();
-            assert!(own.hold("Workspace"), "{filters}");
-            assert_eq!(own.take("Workspace"), taken, "{filters}");
-        }
     }
 
     /// A filter may have one condition alone, whichever it is, and none

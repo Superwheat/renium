@@ -517,6 +517,14 @@ mod tests {
         let listing = list_in(&path)?;
         assert!(!serde_json::to_string(&listing)?.contains("rbx-secret"));
         assert_eq!(listing["keys"].as_array().map(Vec::len), Some(2));
+        let storage = match std::env::consts::OS {
+            "windows" => "dpapi",
+            "macos" => "keychain",
+            _ => "file",
+        };
+        assert_eq!(listing["storage"], storage);
+        let hour_ago = std::time::UNIX_EPOCH.elapsed()?.as_secs() - 3600;
+        assert!(listing["keys"][0]["addedUnix"].as_u64() > Some(hour_ago));
         let raw = fs::read_to_string(&path)?;
         if cfg!(not(target_os = "linux")) {
             assert!(!raw.contains("rbx-secret"));
@@ -526,6 +534,11 @@ mod tests {
         remove_in(&path, "backup")?;
         assert_eq!(secret_in(&path, None)?, key("studio", "rbx-secret-1"));
         assert!(secret_in(&path, Some("backup")).is_err());
+        #[cfg(target_os = "macos")]
+        for (name, stays) in [("studio", true), ("backup", false)] {
+            let found = security("", &["find-generic-password", "-a", name, "-s", SERVICE])?;
+            assert_eq!(found.status.success(), stays, "{name} in the keychain");
+        }
         assert!(add_in(&path, "bad name", "x").is_err());
         assert!(add_in(&path, "ok", " ").is_err());
         Ok(())

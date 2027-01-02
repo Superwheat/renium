@@ -1154,10 +1154,16 @@ fn held_rows(
 /// store's instances. Of an instance that a push of named values made, it may
 /// lack the `UniqueId` and what only folders have, which such a push does not
 /// send, and any script may say that its source is in a file.
-fn are_known([known, files]: &[ProjectSnapshot; 2]) -> Result<bool> {
-    for path in known.entries.keys().chain(files.entries.keys()) {
-        let [known, files] = [known, files].map(|side| side.entries.get(path));
+fn are_known([last, disk]: &[ProjectSnapshot; 2]) -> Result<bool> {
+    let is_folder = |entry: &SnapshotEntry| matches!(entry, SnapshotEntry::Directory);
+    for path in last.entries.keys().chain(disk.entries.keys()) {
+        let [known, files] = [last, disk].map(|side| side.entries.get(path));
         if known == files {
+            continue;
+        }
+        // A folder that held nothing any more when it went makes no instance.
+        let mut below = last.entries.below(path).map(|(_, entry)| entry);
+        if files.is_none() && known.is_some_and(is_folder) && below.all(is_folder) {
             continue;
         }
         if !is_store_path(path) || known.is_none() || files.is_none() {
@@ -1280,7 +1286,8 @@ fn seeded_syncs_keep_what_both_sides_last_held() {
         &[
             90, 147, 4505, 4559, 995003702, 996020969, 998028104, 999023255, 1000018722,
             1000019496, 1000025164, 1022003934, 1032002767, 1231000541, 2300002905, 2300003219,
-            2300004067, 2300012297,
+            2300004067, 2300012297, 2800013538, 2900003070, 2900004972, 2900010464, 2900010885,
+            2900013273, 2900019440, 2900019778,
         ],
         run_sync_seed,
     );

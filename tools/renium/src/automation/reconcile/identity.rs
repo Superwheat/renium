@@ -318,7 +318,7 @@ pub(crate) fn saved_pair_identities(root: &Path, experience: &Path) -> Result<Ve
         {
             continue;
         }
-        let Some(bytes) = unless_gone(fs::read(entry.path()))? else {
+        let Some(bytes) = reach(entry.path(), |at| unless_gone(fs::read(at)))? else {
             continue;
         };
         let Ok(record) = rmp_serde::from_slice::<PairRecord>(&bytes) else {
@@ -443,12 +443,7 @@ pub(super) fn write_full_record(
     write_record(context, key, record)?;
     settle_aside(Path::new(&context.root), key, synced, false)?;
     let path = pull_state_path(Path::new(&context.root), key);
-    if let Err(error) = fs::remove_file(path)
-        && error.kind() != io::ErrorKind::NotFound
-    {
-        return Err(error.into());
-    }
-    Ok(())
+    reach(path, |at| unless_gone(fs::remove_file(at)).map(drop))
 }
 
 pub(crate) fn write_record(context: &BoundContext, key: &str, record: &PairRecord) -> Result<()> {

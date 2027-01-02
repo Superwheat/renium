@@ -110,7 +110,7 @@ fn check_locators(
             return Ok(json!({ "contract": crate::studio::fps::NEVER_HELD }));
         }
         NativeOperation::FpsUnlock => return fps::probe(memory, studio),
-        NativeOperation::Recording => return film::probe(loaded, from_file),
+        NativeOperation::Recording => return film::probe(memory, loaded, studio),
         NativeOperation::Pace => return pace::probe(studio),
         NativeOperation::WeakPlayer => return Ok(weak::contract()),
         NativeOperation::SeparateSaves => return saves::probe(memory, loaded, studio),

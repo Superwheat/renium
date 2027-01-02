@@ -1081,6 +1081,11 @@ mod tests {
         let root = "line-order";
         let has = |name: &str, minutes| asks(root, name, minutes).unwrap()["yours"] == true;
         assert!(has("lamps", Some(10)));
+        let alone = served(root, &json!({ "action": "show" })).unwrap();
+        assert!(
+            alone["free"].is_null() && alone.get("next").is_none(),
+            "{alone}"
+        );
         let world = asks(root, "world", Some(8)).unwrap();
         assert_eq!(
             (&world["before"], &world["for"]),
@@ -1101,6 +1106,12 @@ mod tests {
         let status = in_studio(root, None, None, told).unwrap();
         assert!(status.ends_with("2 in line, `rbx turn` lists them"));
         assert!(has("lamps", None), "its own turn goes on");
+        let more = asks(root, "lamps", Some(30)).unwrap();
+        assert_eq!(
+            (&more["waiting"], &more["minutes"]),
+            (&json!(2), &json!(10)),
+            "a turn grows only while nobody waits"
+        );
 
         let ends = |name: &str| ends(root, name);
         ends("lamps").unwrap();
@@ -1336,11 +1347,43 @@ mod tests {
 
         let shown = served(root, &json!({})).unwrap();
         assert_eq!(shown["beside"].as_array().unwrap().len(), 3);
+        assert_eq!(shown["turns"], json!(["plain", "doors", "world", "hall"]));
         assert_eq!(shown["inProject"], true);
         for name in ["doors", "world", "hall", "plain"] {
             ends(root, name).unwrap();
         }
         assert_eq!(served(root, &json!({})).unwrap()["free"], true);
+    }
+
+    #[test]
+    fn the_first_in_line_leaves_the_projects_studio_to_one_that_needs_it() {
+        let root = "line-leaves";
+        assert_eq!(has(&copies(root, "lamps", true, true)), Some(false));
+        assert_eq!(has(&copies(root, "hall", true, false)), None);
+        assert_eq!(asks(root, "plain", Some(5)).unwrap()["before"], 1);
+        ends(root, "lamps").unwrap();
+        assert_eq!(has(&copies(root, "hall", true, true)), Some(true));
+        assert_eq!(asks(root, "plain", None).unwrap()["yours"], true);
+        for name in ["hall", "plain"] {
+            ends(root, name).unwrap();
+        }
+    }
+
+    #[test]
+    fn open_studios_take_more_memory_until_their_play_runs() {
+        let root = "line-grows";
+        copies(root, "lamps", true, true);
+        copies(root, "doors", true, true);
+        change(root, |line| {
+            assert_eq!(line.grows(), A_WINDOW, "one that has yet to open");
+            (line.most, line.holds) = (7, 4);
+            line.beside[0].beside.as_mut().unwrap().holds = 2;
+            assert_eq!(line.grows(), 3 + 5);
+            line.turn = None;
+            assert_eq!(line.grows(), 5);
+            line.beside.clear();
+            assert_eq!(line.grows(), 0);
+        });
     }
 
     #[test]
@@ -1469,6 +1512,36 @@ mod tests {
     }
 
     #[test]
+    fn a_command_that_asks_again_keeps_its_place() {
+        let root = "line-again";
+        let own = std::process::id();
+        asks(root, "lamps", Some(5)).unwrap();
+        let _told = crate::daemon::fixture_request_notices(Caller {
+            process: own,
+            ..Caller::default()
+        });
+        asks(root, "world", Some(5)).unwrap();
+        // Another command takes the place of one that is gone.
+        change(root, |line| {
+            let place = line.place("world").unwrap();
+            (place.seen, place.waiter) = (ago(HERE), 0);
+        });
+        asks(root, "world", Some(7)).unwrap();
+        change(root, |line| {
+            let place = line.place("world").unwrap();
+            assert!(place.is_here() && place.waiter == own);
+        });
+        let again = asks(root, "world", Some(9)).unwrap();
+        assert!(
+            again["before"] == 0 && again["changed"].is_null(),
+            "{again}"
+        );
+        for name in ["world", "lamps"] {
+            ends(root, name).unwrap();
+        }
+    }
+
+    #[test]
     fn each_studio_has_a_line_that_outlives_its_window() {
         let ask = |root: &str, window: Option<&str>, name: &str| {
             let asked = json!({ "action": "ask", "name": name, "minutes": 5 });
@@ -1491,5 +1564,9 @@ mod tests {
             "a second Studio of the project"
         );
         assert!(!ask(root, Some("open-2"), "doors") && !ask(root, None, "doors"));
+        for window in [None, Some("open-2")] {
+            let shown = in_studio(root, window, None, |studio| serve(studio, &json!({})));
+            assert_eq!(text(shown).unwrap()["isOpen"], window.is_some());
+        }
     }
 }

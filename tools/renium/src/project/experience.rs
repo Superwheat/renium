@@ -507,6 +507,15 @@ mod tests {
             set_top_level_member("{}", "k", &json!(1)).unwrap(),
             "{\n  \"k\": 1\n}"
         );
+        let shared_line = "{\n    \"a\": 1, \"b\": 2\n}";
+        assert_eq!(
+            set_top_level_member(shared_line, "k", &json!(3)).unwrap(),
+            "{\n    \"a\": 1, \"b\": 2,\n    \"k\": 3\n}"
+        );
+        assert_eq!(
+            set_top_level_member("{\n    \"a\": 1,\n \"b\": 2\n}", "k", &json!(1)).unwrap(),
+            "{\n    \"a\": 1,\n \"b\": 2,\n    \"k\": 1\n}"
+        );
         assert!(set_top_level_member("[1]", "k", &json!(1)).is_err());
     }
 

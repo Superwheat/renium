@@ -1309,6 +1309,35 @@ mod tests {
         assert!(told.contains("saved state is invalid"), "{told}");
     }
 
+    #[test]
+    fn a_studio_that_ended_is_told_no_more() {
+        let file = crate::tests::support::temp_dir("limits-ended").join("performance-profile.json");
+        let manager = Manager::at(Some(file));
+        // Its number belongs to another program by now.
+        let ended = Enrollment {
+            pid: std::process::id(),
+            start_identity: "an earlier one".into(),
+            backend_locator: "gone".into(),
+            generation: 0,
+            current_commit_bytes: 0,
+            original_affinity_mask: None,
+            original_priority_class: None,
+            residual_membership: false,
+            readback: AppliedReadback::default(),
+            error: None,
+        };
+        let told = |manager: &Manager| {
+            let told = manager.command_with_enrollments(&json!({ "action": "show" }), &[]);
+            told.unwrap()
+        };
+        let none = told(&manager);
+        let mut inner = manager.inner.lock_recover();
+        inner.state.enrollments.push(ended);
+        assert_ne!(manager.status(&inner.state), none);
+        drop(inner);
+        assert_eq!(told(&manager), none);
+    }
+
     const SMALL: &str = "redmi-2-2015";
 
     fn measured(key: String, single: f64, multi: f64) -> Calibration {

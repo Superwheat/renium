@@ -204,7 +204,7 @@ pub(crate) fn keep_files<'a>(
         {
             let mut held = sides.map(|side| side.map(held));
             if sides[1].is_none() && path.is_symlink() {
-                held[0] = Some((Held::Link(fs::read_link(path)?), Vec::new()));
+                held[0] = Some((Held::Link(reach(path, |at| fs::read_link(at))?), Vec::new()));
             }
             let files = projects.entry((root, source)).or_default();
             files.push((inside, held));
@@ -382,7 +382,8 @@ impl SyncHistory {
     }
 
     pub(super) fn open(directory: PathBuf) -> Result<Self> {
-        let record: SyncHistoryRecord = rmp_serde::from_slice(&fs::read(directory.join(RECORD))?)?;
+        let record: SyncHistoryRecord =
+            rmp_serde::from_slice(&reach(directory.join(RECORD), |at| fs::read(at))?)?;
         anyhow::ensure!(record.version == VERSION, "Sync history is unsupported");
         Ok(Self {
             directory,
@@ -672,7 +673,7 @@ impl SyncHistory {
         if path.exists() {
             return atomic_write_file(&path, &record);
         }
-        fs::write(&path, record).with_context(|| format!("Failed to write {}", path.display()))
+        reach(&path, |at| fs::write(at, &record))
     }
 
     /// Whether it changed Studio. A push first brings the stores in line with
@@ -1604,7 +1605,6 @@ impl<'a> Undo<'a> {
     fn on_disk(&self, path: &Path) -> Result<Option<Vec<u8>>> {
         held_by(self.root, path, |path| {
             read_file_if_present(&self.root.join(path))
-                .with_context(|| format!("Failed to read {}", path.display()))
         })
     }
 
@@ -2131,7 +2131,7 @@ fn apply_undo(
         for (link, target) in &links {
             let link = root.join(link);
             let folder = link.parent().unwrap_or(root);
-            fs::create_dir_all(folder)?;
+            make_folder(folder)?;
             super::replacement::create_symlink(target, &link, folder.join(target).is_dir())?;
             paths.push(link);
         }

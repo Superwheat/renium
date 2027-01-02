@@ -4,6 +4,7 @@ use crate::studio::film::{Clock, Kind};
 
 const FILM_REQUEST: u32 = 8;
 const PROBE: u32 = 1;
+const LIMIT: u32 = 3;
 
 pub(crate) struct FilmHook {
     pid: u32,
@@ -13,6 +14,8 @@ pub(crate) struct FilmHook {
 impl FilmHook {
     /// `memory` is the name of what the pictures go to.
     pub(crate) fn start(pid: u32, memory: &str, fps: f64) -> Result<(Self, Clock)> {
+        // Without it a film still takes what Studio draws.
+        let _ = tell_limit(pid);
         Ok((Self::of(pid, memory, fps, Kind::Film)?, Clock::now()))
     }
 
@@ -36,6 +39,13 @@ impl FilmHook {
         let memory = memory.to_string();
         Ok(Self { pid, memory })
     }
+}
+
+/// Where Studio keeps how many pictures it draws a second at most.
+fn tell_limit(pid: u32) -> Result<()> {
+    let build = lookup::Build::of(&process_executable_path(pid)?)?;
+    let numbers = [0, build.frame_limit()? - build.image.base];
+    ask_helper(pid, FILM_REQUEST, LIMIT, numbers, &build.image.uuid, &[]).map(drop)
 }
 
 impl Drop for FilmHook {

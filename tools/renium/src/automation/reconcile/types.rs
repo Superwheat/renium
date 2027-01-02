@@ -1105,12 +1105,12 @@ impl VerifiedFullPush {
         Ok(match (was, now) {
             (None, Some(Kind::File)) | (Some(_), None) => is_script,
             (Some(was), Some(Kind::File)) if is_script => {
-                let now = contents::read(&args.project_root.join(path))?;
+                let now = reach(args.project_root.join(path), contents::read)?;
                 !(crate::system::text::normalized_source_bytes(was))
                     .eq(crate::system::text::normalized_source_bytes(&now))
             }
             (Some(was), Some(Kind::File)) if is_store_path(path) => {
-                let now = contents::read(&args.project_root.join(path))?;
+                let now = reach(args.project_root.join(path), contents::read)?;
                 crate::settings::bytecode::blocks::values_unlike(was, &now)
                     .is_ok_and(|unlike| unlike.is_none_or(|rows| !rows.is_empty()))
             }
@@ -1455,7 +1455,7 @@ pub(crate) fn import_guard(root: &Path) -> Result<PullGuard> {
         if path.to_string_lossy().ends_with(".pull.rmp") {
             states.extend(SyncedFiles::read(path)?.map(|files| files.hashes));
         } else if path.extension().is_some_and(|extension| extension == "rmp")
-            && let Some(bytes) = unless_gone(fs::read(&path))?
+            && let Some(bytes) = reach(&path, |at| unless_gone(fs::read(at)))?
             && let Ok(record) = rmp_serde::from_slice::<PairRecord>(&bytes)
             && let Some(baseline) = record.baseline
         {
@@ -1481,7 +1481,9 @@ pub(super) fn latest_sync(root: &Path) -> Result<Option<SyncedFiles>> {
     }
     // A push that settles the pair meanwhile leaves its record alone.
     let record = root.join(".renium").join(RECORD_DIR);
-    let record = unless_gone(fs::read(record.join(format!("{key}.rmp"))))?;
+    let record = reach(record.join(format!("{key}.rmp")), |at| {
+        unless_gone(fs::read(at))
+    })?;
     let record = record.and_then(|record| rmp_serde::from_slice::<PairRecord>(&record).ok());
     Ok(record.and_then(|record| super::open_place::recorded_sync(root, key, &record)))
 }
@@ -1624,6 +1626,68 @@ pub(super) fn remember_sent(
     }
     both.extend(settled_scripts);
     files.advance(paths, unsent, digests, both).map(drop)
+}
+
+/// What both sides hold once `pulled` is in the files, where that is not what
+/// Studio holds. The stores that the files have otherwise, which the pull left
+/// or merged, name each instance that moved in others by its place there.
+pub(crate) fn settled_by_pull(
+    files: &SyncedFiles,
+    root: &Path,
+    pulled: &crate::snapshot::export::PublishedProjectChanges,
+) -> Result<SettledFiles> {
+    let mut both = pulled.both.clone();
+    let left = [&pulled.preserved[..], &pulled.gone].concat();
+    let [read, left] = [&pulled.publish_paths, &left].map(ScopeSet::new);
+    let takes = |path: &Path| read.contains(path) && !left.contains(path);
+    let now = |path: &Path| match both.get(path) {
+        Some(settled) => settled.as_deref(),
+        None if takes(path) => publish_digest(pulled.settled.get(path)),
+        None => files.digest(path),
+    };
+    let stores = files.hashes.keys().filter(|path| is_store_path(path));
+    let stores = stores.filter_map(|path| Some((path, now(path)?)));
+    let stores = stores.collect::<Vec<_>>();
+    let mut apart = Vec::new();
+    for (path, held) in &stores {
+        if (both.contains_key(*path) || !takes(path))
+            && unless_gone(contents::sha256(&root.join(path)))?.is_some_and(|(is, _)| is != *held)
+        {
+            apart.push(((*path).clone(), (*held).to_string()));
+        }
+    }
+    if apart.is_empty() {
+        return Ok(both);
+    }
+    let mut moved = Vec::new();
+    for (path, now) in stores {
+        if files.digest(path) == Some(now) {
+            continue;
+        }
+        let file = root.join(path);
+        let here = || {
+            let here = contents::read(&file).ok();
+            here.filter(|bytes| bytes.sha256() == now)
+        };
+        if let (Some(was), Some(now)) = (
+            files.kept(path),
+            here().or_else(|| files.kept_as(path, now)),
+        ) && !same_structure_frame(&was, &now)
+        {
+            let [was, now] = [was, now].map(|store| SettingsBytecode::decode_structure(&store));
+            moved.push((file, [was?, now?]));
+        }
+    }
+    let places = super::common_state::PlacesTaken::between(moved)?;
+    for (path, held) in apart.into_iter().filter(|_| !places.is_empty()) {
+        if let Some(store) = files.kept_as(&path, &held)
+            && let Some(named) = places.named_in_store(&store)?
+        {
+            let digest = files.keep(&path, named)?;
+            both.insert(path, Some(digest));
+        }
+    }
+    Ok(both)
 }
 
 pub(super) fn file_digests(project: &ProjectSnapshot) -> Vec<(PathBuf, String)> {
@@ -3572,6 +3636,8 @@ pub(crate) struct MergeChanges {
     /// Whether a decision or the preference settled a conflict: one that went
     /// for the files took back what Studio alone had.
     pub(crate) decided: bool,
+    /// Whether what one side moved to another service met itself there.
+    pub(crate) stands_twice: bool,
     /// The conflicts the preference settled, and what it overwrote as an
     /// answer says it.
     pub(crate) settled: Vec<Conflict>,
@@ -3727,4 +3793,28 @@ fn a_pull_reads_the_service_again_that_something_came_from() {
     assert!(came_from_within(&stopped(&[inside]), &captured));
     assert!(!came_from_within(&stopped(&[inside, outside]), &captured));
     assert!(!came_from_within(&anyhow::anyhow!("gone"), &captured));
+}
+
+#[cfg(test)]
+mod touched_tests {
+    use super::*;
+
+    #[test]
+    fn studio_tells_where_an_instance_that_moved_stands() {
+        let of = |place: Value| {
+            let mut told = json!({
+                "pathSegments": ["Workspace", "Pad"], "pathOrdinals": [1, 1], "kind": "subtree",
+            });
+            (told.as_object_mut().unwrap()).extend(place.as_object().unwrap().clone());
+            touched_instances(&json!([told])).unwrap().remove(0).place
+        };
+        let place = json!({ "debugId": "0_7", "parentDebugId": "0_1", "arrived": 3 });
+        let wanted = TouchedPlace {
+            debug_id: "0_7".into(),
+            parent_debug_id: "0_1".into(),
+            arrived: Some(3),
+        };
+        assert_eq!(of(place), Some(wanted));
+        assert_eq!(of(json!({ "debugId": "0_7" })), None);
+    }
 }

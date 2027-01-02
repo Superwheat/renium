@@ -3915,6 +3915,48 @@ mod platform {
     pub(super) fn rendered(pid: u32, place: &Place) -> Result<Pixels> {
         crate::studio::film::whole(pid, place)
     }
+
+    /// As a Studio that is starting does.
+    #[cfg(test)]
+    #[test]
+    fn a_program_that_answers_nothing_is_waited_for_a_second() {
+        use std::time::{Duration, Instant};
+        // SAFETY: this read-only system query has no preconditions.
+        if !unsafe { AXIsProcessTrusted() } {
+            eprintln!("not run: macOS lets this program ask no other for its windows");
+            return;
+        }
+        // It has no window and no icon in the Dock.
+        let script = "ObjC.import('Cocoa'); const app = $.NSApplication.sharedApplication; app.setActivationPolicy(2); app.run;";
+        let mut program = std::process::Command::new("/usr/bin/osascript")
+            .args(["-l", "JavaScript", "-e", script])
+            .spawn()
+            .unwrap();
+        let pid = program.id() as i32;
+        let ask = || {
+            let asked = Instant::now();
+            (shown_windows(pid).is_ok(), asked.elapsed())
+        };
+        let begun = Instant::now();
+        let mut answers = false;
+        while !answers && begun.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(20));
+            answers = ask().0;
+        }
+        // SAFETY: pid is the process started above, which was not waited for.
+        unsafe { libc::kill(pid, libc::SIGSTOP) };
+        // macOS by itself waits half a second longer. A busy computer can add to one of them.
+        let waits: Vec<_> = (0..4).map(|_| ask()).collect();
+        program.kill().unwrap();
+        program.wait().unwrap();
+        assert!(answers, "the program never told its windows");
+        let second = Duration::from_millis(900)..Duration::from_millis(1300);
+        assert!(waits.iter().all(|(told, _)| !told), "{waits:?}");
+        assert!(
+            waits.iter().any(|(_, wait)| second.contains(wait)),
+            "{waits:?}"
+        );
+    }
 }
 
 #[cfg(test)]

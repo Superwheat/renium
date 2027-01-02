@@ -103,12 +103,12 @@ impl Unfinished {
     /// then goes without a note.
     fn begin(root: &Path, name: &str, note: &Note) -> Result<Option<Self>> {
         let note = rmp_serde::to_vec_named(note)?;
-        let Ok(signature) = sign_note(&fs::canonicalize(root)?, &note) else {
+        let Ok(signature) = sign_note(&reach(root, |at| fs::canonicalize(at))?, &note) else {
             return Ok(None);
         };
         let bytes = [signature.as_slice(), &note].concat();
         let folder = root.join(UNFINISHED);
-        fs::create_dir_all(&folder)?;
+        make_folder(&folder)?;
         let mut number = 0;
         let (path, mut file) = loop {
             let path = folder.join(format!("{name}.{number}"));
@@ -270,7 +270,7 @@ pub(crate) fn take_back_unfinished(root: &Path) -> Result<Vec<String>> {
     let Ok(notes) = fs::read_dir(root.join(UNFINISHED)) else {
         return Ok(Vec::new());
     };
-    let place = fs::canonicalize(root)?;
+    let place = reach(root, |at| fs::canonicalize(at))?;
     let mut edits = BTreeMap::<String, (EditNote, Vec<Unfinished>)>::new();
     let mut swapped = Vec::new();
     for (held, note) in notes
@@ -367,11 +367,11 @@ fn swap_back(swaps: &Swaps, since: std::time::SystemTime) -> Result<bool> {
 
 /// Whether a file at or under `path` was written after `since`.
 fn written_after(path: &Path, since: std::time::SystemTime) -> Result<bool> {
-    let about = fs::symlink_metadata(path)?;
+    let about = reach(path, |at| fs::symlink_metadata(at))?;
     if !about.is_dir() {
         return Ok(about.modified()? > since);
     }
-    for entry in fs::read_dir(path)? {
+    for entry in reach(path, |at| fs::read_dir(at))? {
         if written_after(&entry?.path(), since)? {
             return Ok(true);
         }
@@ -396,10 +396,10 @@ fn recased(root: &Path, entry: &SyncHistory) -> Result<bool> {
             continue;
         };
         let (path, was) = (root.join(path), root.join(was));
-        let bytes = fs::read(&path)?;
+        let bytes = reach(&path, |at| fs::read(at))?;
         let pieces = KeptPieces::of(std::slice::from_ref(entry));
         let whole = pieces.whole(before, [bytes.as_slice()]);
-        fs::rename(&path, &was)?;
+        reach(&path, |at| fs::rename(at, &was))?;
         if let Some(whole) = whole {
             write_bytes_if_changed(&was, &whole)?;
         }
@@ -469,7 +469,7 @@ fn take_back(root: &Path, mut entry: SyncHistory, note: &EditNote) -> Result<boo
     }
     for path in &removals {
         crate::system::files::set_path_readonly(path, false)?;
-        fs::remove_file(path).with_context(|| format!("Failed to remove {}", path.display()))?;
+        reach(path, |at| fs::remove_file(at))?;
     }
     remove_folders();
     if !kept {
@@ -688,6 +688,7 @@ mod tests {
             let user = fs::read_to_string(root.join(&paths[0]))?;
             assert_eq!(user, if edited { "mine" } else { "old" });
             assert!(!root.join(&paths[1]).exists());
+            assert_eq!(fs::read_dir(root.join(UNFINISHED))?.count(), 0);
             // What a newer edit replaces is kept where it was.
             crate::system::files::wait_for_discards();
             assert_eq!(container.exists(), edited);

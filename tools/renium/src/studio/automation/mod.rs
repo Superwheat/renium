@@ -1477,6 +1477,12 @@ fn what_costs_tokens_is_said_now_and_then() {
     };
     let told = (1..=24).filter(|run| advice.resent(&probe(*run)) == Some(*run));
     assert_eq!(told.collect::<Vec<_>>(), [3, 6, 12, 24]);
+    // Another chunk, and the same words in other places, count anew.
+    let others = ["Title", "Text", "Lobby"].map(|word| probe(1).replace(word, "Name"));
+    let mut advice = TokenAdvice::default();
+    assert!(others.iter().all(|chunk| advice.resent(chunk).is_none()));
+    let [one, two] = ["local a = b\nc()", "local a = bc()"].map(luau_skeleton);
+    assert_ne!(one, two);
     assert!((0..9).all(|_| advice.resent("return 1").is_none()));
 
     let digits = "1.2345678 2.3456789 3.4567891 4.5678912";
@@ -4979,7 +4985,7 @@ fn start_play_with_retries(
     let plan = if lent { PlayLaunchPlan::Multi(1) } else { plan };
     let windows = plan.players().map(|players| u64::from(players) + 1);
     shortage::before_play(edit.as_ref().ok().copied(), windows);
-    let _panels = hold_panels(edit.as_ref().ok().copied());
+    let mut panels = hold_panels(edit.as_ref().ok().copied());
     if plan.players().is_none()
         && args.trial.is_none()
         && let Some(engine) = edit.ok().and_then(crate::studio::headless::of)
@@ -5073,6 +5079,8 @@ fn start_play_with_retries(
                 result["network"] = json!(connected);
             }
         }
+        // Somebody can look at the test while the game gets ready.
+        drop(panels.take());
         // The players' windows get their size and device while the game gets ready.
         let opened = thread::scope(|scope| {
             let opening = plan
@@ -5840,7 +5848,13 @@ fn launch_play_session(
     #[cfg(any(windows, target_os = "linux"))]
     let _child_guard = own_windows.then(|| watch.protect_children(together));
     let own_game = watch.edit_pid.filter(|_| !own_windows);
-    let mouse = own_game.and_then(crate::studio::game_mouse::start);
+    let mouse = own_game.and_then(|pid| {
+        let edit = bridge.cached_bridge_info_for_target(BridgeTarget::Edit);
+        crate::studio::game_mouse::start(
+            pid,
+            edit.map_or_else(|_| String::new(), |it| it.place_name.clone()),
+        )
+    });
     if own_windows {
         watch.hold_last_test();
     }
@@ -6328,6 +6342,7 @@ fn play_virtual_input(
     let mut merged = None;
     let mut held = HashSet::new();
     let mut opened = false;
+    let mut sized = false;
     while let Some(batch) = batches.pop_front() {
         // A click is asked again until its target is up: a panel the action
         // before it opened needs no wait written before it. A refusal lets go
@@ -6342,7 +6357,7 @@ fn play_virtual_input(
                     .and_then(Value::as_array)
                     .is_some_and(|held| !held.is_empty())
             });
-        let awaited = (held.is_empty() && !keys_held)
+        let mut awaited = (held.is_empty() && !keys_held)
             .then(|| batch.first().filter(|action| is_click(action)))
             .flatten()
             .map(|click| (click["step"].as_u64(), TestClock::start()));
@@ -6391,14 +6406,20 @@ fn play_virtual_input(
                 break result;
             };
             if result["withoutSize"] == true && asked.seconds() < DRAWN_TARGET_WAIT {
-                if !gave_client_a_size(bridge, player)? {
+                if gave_client_a_size(bridge, player)? {
+                    sized = true;
+                    awaited = awaited.map(|(step, _)| (step, TestClock::start()));
+                } else {
                     pause(bridge, CLICK_TARGET_POLL);
                 }
                 continue;
             }
             let waits = awaited.is_some_and(|(step, clock)| {
+                // What stands over the target while scripts still lay out a
+                // new screen is no menu that somebody has to close.
+                let answer = if sized { &Value::Null } else { &result };
                 result.get("failedStep").and_then(Value::as_u64) == step
-                    && click_target_may_appear(&failure.message, step, &result)
+                    && click_target_may_appear(&failure.message, step, answer)
                     && clock.seconds() < target_wait(&failure.message)
             });
             if !waits {
@@ -6867,6 +6888,23 @@ fn input_target(bridge: &BridgeServer, player: Option<&str>, params: Value) -> R
     }
 }
 
+/// What `read` tells of a target on a screen that has just got its size. Scripts
+/// that place their UI by that size, such as the chat, do so a moment later, and
+/// what stands over the target until then goes away.
+fn once_laid_out(bridge: &BridgeServer, read: impl Fn() -> Result<Value>) -> Result<Value> {
+    let clock = TestClock::start();
+    loop {
+        let bounds = read()?;
+        let may_go = bounds["refusal"]
+            .as_str()
+            .is_some_and(|refusal| click_target_may_appear(refusal, None, &bounds));
+        if !may_go || clock.seconds() >= CLICK_TARGET_WAIT {
+            return Ok(bounds);
+        }
+        pause(bridge, CLICK_TARGET_POLL);
+    }
+}
+
 fn gui_input_bounds(
     bridge: &BridgeServer,
     player: Option<&str>,
@@ -6880,7 +6918,7 @@ fn gui_input_bounds(
     let bounds = read()?;
     let bounds =
         if without_size(result_viewport_size(&bounds)) && gave_client_a_size(bridge, player)? {
-            read()?
+            once_laid_out(bridge, read)?
         } else {
             bounds
         };
@@ -8013,7 +8051,7 @@ fn run_luau_task(
 ) -> Result<LuauTaskOutcome> {
     let request = luau_request(code, "ReniumTask", target, timeout)?;
     let (mut result, _lift) =
-        send_luau(bridge, target, player, request, Some(code), timeout + 2.0)?;
+        send_luau(bridge, target, player, request, Some(code), timeout + 10.0)?;
     ensure_luau_api_ok(&result)?;
     let list = |value: &mut Value| match value.take() {
         Value::Array(items) => Some(items),
@@ -10068,6 +10106,8 @@ mod play_state_tests {
                 50.0,
             ),
             ("return 1 -- task.wait(90)", DEFAULT_LUAU_TIMEOUT_SECONDS),
+            ("repeat task.wait(0.1) until workspace.Ready.Value", 30.0),
+            ("for _ = 1, 9 do print(1) end", DEFAULT_LUAU_TIMEOUT_SECONDS),
         ] {
             assert_eq!(default_luau_run_timeout(code), seconds, "{code}");
         }
@@ -10776,6 +10816,7 @@ mod play_state_tests {
         let (bridge, asked) = solo_session(true);
         let result = stop_play_session(&bridge, "edit", Ends::Any, &thread::sleep).unwrap();
         assert_eq!(result["action"], "stop");
+        assert_eq!(result.get("sessionDevice"), None, "it had none of its own");
         assert!(studio_play_clients(&bridge, "edit").is_empty());
         assert!(asked.lock().unwrap().is_empty());
     }
@@ -11708,6 +11749,8 @@ mod compact_result_tests {
         let result =
             json!({ "output": [{ "type": "print", "message": "hi" }], "results": [returned] });
         assert!(luau_body(&result).contains("said:\n"));
+        let several = json!({ "results": [[{ "a": 1 }, { "a": 2 }], 5] });
+        assert_eq!(luau_body(&several), "[{\"a\":1},{\"a\":2}]\n5");
         let (printed, text) = luau_file(&result);
         assert_eq!(printed, ["[print] hi"]);
         assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), returned);

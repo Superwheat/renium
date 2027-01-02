@@ -1382,6 +1382,8 @@ fn set_property_refuses_an_item_of_another_enum() {
     for value in [
         r#"{"_type":"EnumItem","enumType":"Enum.Axis","value":0}"#,
         r#"{"_type":"EnumItem","enumType":"Axis","name":"X"}"#,
+        // KeyCode.World96 has the number of Material.Plastic.
+        r#"{"_type":"EnumItem","enumType":"KeyCode","value":256}"#,
     ] {
         assert_eq!(
             set(value).err(),
@@ -1917,6 +1919,31 @@ fn property_batches_store_values_in_the_form_of_the_property() {
     assert!(!stored.contains_key("anchored"));
     fx.text(&["bep", "-r", &root, "-o", &fx.path("panel.rbxl")])
         .ok();
+}
+
+#[test]
+fn a_name_in_another_case_sets_what_the_store_holds() {
+    let fx = Fixture::new("other-case");
+    let store = fx.store_arg("Workspace");
+    let add = ["ba", "-f", &store, "-n", "Gate", "-c", "Part"];
+    let values = ["-p", "Transparency=0.5", "-a", "Coins=1"];
+    fx.text(&[&add[..], &values].concat()).ok();
+    for (given, value, stored, asked) in [
+        ("transparency", "0.25", "Transparency", Some("transparency")),
+        ("Transparency", "0.25", "Transparency", None),
+        ("coins", "5", "Coins", None),
+        ("Coins", "5", "Coins", None),
+    ] {
+        let told = fx.text(&["bs", "-f", &store, "Gate", "-p", given, "--num", value]);
+        let told = told.ok();
+        assert_eq!(told["property"], stored, "{told}");
+        assert_eq!(told["requestedProperty"].as_str(), asked, "{told}");
+    }
+    let mut instances = fx.read_store("Workspace").instances.into_iter();
+    let gate = instances.find(|it| it.name == "Gate").unwrap();
+    assert_eq!(gate.properties["Transparency"], json!(0.25));
+    assert!(!gate.properties.contains_key("transparency"));
+    assert_eq!(Value::Object(gate.attributes), json!({ "Coins": 5.0 }));
 }
 
 #[test]

@@ -1743,6 +1743,21 @@ mod startup_policy_tests {
         assert_eq!(rendered, ["rbx", "--daemon=test", "--place=123", "status"]);
     }
 
+    #[test]
+    fn what_an_agent_runs_itself_looks_for_a_newer_version() {
+        use clap::Parser as _;
+        for (line, looks) in [
+            ("rbx status", true),
+            ("rbx tr Workspace", true),
+            ("rbx ps", true),
+            ("rbx help status", false),
+            ("rbx mcp", false),
+        ] {
+            let command = Cli::try_parse_from(line.split(' ')).unwrap().command;
+            assert_eq!(checks_agent_update(&command), looks, "{line}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_file_the_caller_has_open_stays_out_of_the_programs_started_here() {

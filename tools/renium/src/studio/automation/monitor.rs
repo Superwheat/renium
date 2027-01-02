@@ -1443,6 +1443,8 @@ mod tests {
             let part = |from: f64, longest: f64| json!({"from": from, "seconds": 0.5, "longestMs": longest});
             let mut result = json!({"measured": {"heartbeat": {"p50Ms": 16.7}, "recorder": {"read": read, "began": part(100.0, began), "ended": part(200.25, ended)}}});
             say_recorder(&mut result, Duration::from_millis(400));
+            let said = result["measured"].get("recorder");
+            assert!(said.is_none_or(Value::is_string), "{result}");
             result["measured"]["recorder"].take()
         };
         assert_eq!(told(20.0, 30.0, None), Value::Null);

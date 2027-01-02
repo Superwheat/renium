@@ -2598,4 +2598,17 @@ mod row_verify_tests {
             Some(&json!("debug:0_9"))
         );
     }
+
+    /// Studio tells of no property that Renium does not know, but of every
+    /// attribute.
+    #[test]
+    fn a_blank_attribute_that_studio_did_not_take_is_named() {
+        let held = crate::tests::support::settings_instance("pad", "Pad", "Folder", None);
+        let blank = Map::from_iter([("NewerThanRenium".to_string(), json!(false))]);
+        let none = Map::new();
+        for (properties, named) in [(true, 0), (false, 1)] {
+            let unlike = unlike_changed(&none, &blank, &none, properties, &held);
+            assert_eq!(unlike.count(), named);
+        }
+    }
 }

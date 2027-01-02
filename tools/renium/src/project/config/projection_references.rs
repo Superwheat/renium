@@ -455,7 +455,7 @@ fn complete_by_rojo_id(
         Some(stage),
     ] {
         let Some(root) = root else { continue };
-        for folder in std::fs::read_dir(root)? {
+        for folder in crate::system::files::reach(root, |at| std::fs::read_dir(at))? {
             let folder = folder?;
             let store = service_settings_path(&folder.path());
             if store.is_file() {

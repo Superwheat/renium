@@ -2577,12 +2577,11 @@ pub(crate) fn stage_snapshot_paths(
         }
     }
     for directory in directories {
-        fs::create_dir_all(&directory)
-            .with_context(|| format!("Failed to create {}", directory.display()))?;
+        make_folder(&directory)?;
     }
-    files.par_iter().try_for_each(|(path, bytes)| {
-        fs::write(path, bytes).with_context(|| format!("Failed to write {}", path.display()))
-    })
+    files
+        .par_iter()
+        .try_for_each(|(path, bytes)| reach(path, |at| fs::write(at, bytes)))
 }
 
 /// Every engine-set mesh or surface field that a push changes on an instance
@@ -2913,21 +2912,20 @@ pub(crate) fn apply_snapshot_paths(
                 {
                     continue;
                 }
-                fs::create_dir_all(&path)
-                    .with_context(|| format!("Failed to create {}", path.display()))?;
+                make_folder(&path)?;
             }
             Some(SnapshotEntry::File(bytes)) => {
                 if let Some(parent) = path.parent()
                     && parents_created.insert(parent.to_path_buf())
                 {
-                    fs::create_dir_all(parent)?;
+                    make_folder(parent)?;
                 }
                 file_writes.push((path, bytes));
             }
             Some(SnapshotEntry::Symlink { target, directory }) => {
                 remove_path(&path)?;
                 if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent)?;
+                    make_folder(parent)?;
                 }
                 create_symlink(target, &path, *directory)?;
             }
@@ -2941,9 +2939,7 @@ pub(crate) fn apply_snapshot_paths(
                     if contents::holds(&path, bytes).unwrap_or(false) {
                         return Ok(());
                     }
-                    fs::write(&path, bytes)
-                        .with_context(|| format!("Failed to write {}", path.display()))?;
-                    return Ok(());
+                    return reach(&path, |at| fs::write(at, bytes));
                 }
                 Ok(_) => remove_path(&path)?,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -2952,9 +2948,7 @@ pub(crate) fn apply_snapshot_paths(
                         .with_context(|| format!("Failed to inspect {}", path.display()));
                 }
             }
-            fs::write(&path, bytes)
-                .with_context(|| format!("Failed to write {}", path.display()))?;
-            Ok(())
+            reach(&path, |at| fs::write(at, bytes))
         })?;
     Ok(())
 }
@@ -2971,12 +2965,12 @@ pub(crate) fn remove_path(path: &Path) -> Result<()> {
             return Err(error).with_context(|| format!("Failed to inspect {}", path.display()));
         }
     };
-    if metadata.is_dir() && !metadata.file_type().is_symlink() {
-        fs::remove_dir_all(path)
-    } else {
-        fs::remove_file(path)
-    }
-    .with_context(|| format!("Failed to remove {}", path.display()))
+    reach(path, |path| {
+        match metadata.is_dir() && !metadata.file_type().is_symlink() {
+            true => fs::remove_dir_all(path),
+            false => fs::remove_file(path),
+        }
+    })
 }
 
 #[cfg(unix)]

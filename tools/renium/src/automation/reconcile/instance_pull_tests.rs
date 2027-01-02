@@ -2054,6 +2054,8 @@ fn a_service_the_tree_fills_is_pulled_by_what_its_stores_tell() {
         &script,
         (&[SERVICE, "Kit", "Other"], "subtree")
     ));
+    let bare = json!({"Kit": {}});
+    assert!(!told(&bare, &[], (&[SERVICE, "Kit"], "values")));
     let unknown = json!({"Shared": {"$path": "code/shared", "$ignoreUnknownInstances": true}});
     assert!(!told(&unknown, &script, (&below, "subtree")));
     let described = ["code/shared/Main.luau", "code/shared/init.meta.json"];
@@ -2083,7 +2085,10 @@ fn a_service_of_a_converted_project_is_pulled_by_what_its_files_tell() {
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, content).unwrap();
     };
-    let folders = json!({"Shared": node("shared"), "Lib": node("lib"), "One": node("One.luau")});
+    let folders = json!({
+        "Shared": node("shared"), "Lib": node("lib"), "One": node("One.luau"),
+        "Told": node("told"), "Bare": node("bare"), "File": node("file"),
+    });
     let tree = json!({"$className": "DataModel", SERVICE: folders});
     let ignored = ["**/*.spec.luau"];
     let place = json!({"name": "Place", "tree": tree, "globIgnorePaths": ignored});
@@ -2091,10 +2096,19 @@ fn a_service_of_a_converted_project_is_pulled_by_what_its_files_tell() {
     let library = json!({"$path": "src", "Extra": {"$className": "Folder"}});
     let library = json!({"name": "Named", "tree": library});
     put("lib/default.project.json", library.to_string());
+    let told = json!({"$path": "src", "$attributes": {"Level": 1}});
+    let bare = json!({"$className": "Folder", "In": {"$path": "in"}});
+    for (library, tree) in [("told", told), ("bare", bare), ("file", node("Only.luau"))] {
+        let text = json!({"name": library, "tree": tree}).to_string();
+        put(&format!("{library}/default.project.json"), text);
+    }
     for file in [
         "One.luau",
         "lib/src/Main.luau",
         "lib/src/Words.txt",
+        "file/Only.luau",
+        "told/src/Main.luau",
+        "bare/in/Main.luau",
         "shared/Main.luau",
         "shared/Main.spec.luau",
         "shared/Deep/init.luau",
@@ -2130,6 +2144,12 @@ fn a_service_of_a_converted_project_is_pulled_by_what_its_files_tell() {
         ("Lib.Extra", "values", false),
         ("Lib.Extra", "subtree", false),
         ("Lib.Extra.New", "subtree", true),
+        ("Told", "values", false),
+        ("Told.Main", "values", true),
+        ("File", "values", true),
+        ("File.New", "subtree", true),
+        ("Bare", "values", false),
+        ("Bare.In.Main", "values", true),
         ("One", "values", false),
         ("One.New", "subtree", false),
     ] {
@@ -2371,6 +2391,125 @@ fn files_of_a_service_are_written_beside_one_the_project_maps() -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// What one instance changed in Studio goes into the store by itself, unless a
+/// filter may keep some of it from the files.
+#[test]
+fn a_change_a_filter_names_is_left_to_the_whole_service() {
+    let store = PathBuf::from("instances/Workspace.renium");
+    let script = PathBuf::from("src/Workspace/Model/Main.server.luau");
+    let of = |id: &str, name: &str, class: &str, parent| row(id, name, class, parent, json!({}));
+    let held = || {
+        edited(|place| {
+            let main = of("main", "Main", "Script", Some(2));
+            place.instances.push(main);
+            instance(place, "p2").attributes = json!({"Price": 1}).as_object().unwrap().clone();
+        })
+    };
+    let quick = |filter: Value, edit: &dyn Fn(&mut SettingsBytecode), is_script: bool| {
+        let root = temp_dir("pull-beside-a-filter");
+        let project = json!({"schemaVersion": 1, "filters": [filter]});
+        let project_file = root.join("renium.project.jsonc");
+        fs::write(&project_file, project.to_string()).unwrap();
+        let _project = crate::app::context::select_automation_for_thread(None, project_file, None);
+        let mut now = held();
+        edit(&mut now);
+        let files = ProjectSnapshot {
+            entries: [
+                (store.clone(), SnapshotEntry::file(encoded(&held()))),
+                (script.clone(), SnapshotEntry::file(b"return 1".to_vec())),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let moved = StudioMoved {
+            services: BTreeSet::from(["Workspace".to_string()]),
+            touched: BTreeMap::from([("Workspace".into(), Some(vec![touched("one", &P1, &[])]))]),
+            ..Default::default()
+        };
+        let moved = moved.mapped_whole(&root).unwrap();
+        let (path, now) = match is_script {
+            true => (&script, b"return 2".to_vec()),
+            false => (&store, encoded(&now)),
+        };
+        let taken = taken_in_parts((&files, &Sent::default()), &moved, |_| {
+            Ok(Ok(TouchedStores {
+                stores: vec![TouchedStore {
+                    service: "Workspace".into(),
+                    path: path.clone(),
+                    now: Some(now.clone().into()),
+                    restructured: None,
+                    refers_out: false,
+                }],
+                premise: ScopedPremise::Held,
+                kept: None,
+                whole: BTreeSet::new(),
+            }))
+        });
+        let taken = taken.unwrap();
+        assert_ne!(taken.stores.is_empty(), taken.whole.is_empty());
+        !taken.stores.is_empty()
+    };
+    let seen = |place: &mut SettingsBytecode| set(place, "p1", "Transparency", json!(0.5));
+    let priced = |place: &mut SettingsBytecode| {
+        instance(place, "p2").attributes["Price"] = json!(2);
+    };
+    let came = |place: &mut SettingsBytecode| {
+        place
+            .instances
+            .push(of("fire", "Fire", "Sparkles", Some(3)));
+    };
+    let left = |place: &mut SettingsBytecode| _ = place.instances.pop();
+    let tagged = |place: &mut SettingsBytecode| set(place, "p1", "Tags", json!(["Draft"]));
+    let went = |place: &mut SettingsBytecode| instance(place, "p1").parent_index = Some(0);
+    let nothing = |_: &mut SettingsBytecode| {};
+    for (filter, edit, is_script, is_quick) in [
+        (
+            json!({"class": "Sparkles"}),
+            &seen as &dyn Fn(&mut _),
+            false,
+            true,
+        ),
+        (json!({"class": "Sparkles"}), &came, false, false),
+        (json!({"class": "Decal"}), &seen, false, true),
+        (json!({"class": "Part"}), &seen, false, false),
+        (
+            json!({"class": "Part", "action": "include"}),
+            &seen,
+            false,
+            true,
+        ),
+        (
+            json!({"class": "Part", "direction": "files-to-studio"}),
+            &seen,
+            false,
+            true,
+        ),
+        (
+            json!({"class": "Part", "direction": "studio-to-files"}),
+            &seen,
+            false,
+            false,
+        ),
+        (json!({"isA": "Folder"}), &seen, false, false),
+        (json!({"glob": "Workspace/Model/P1"}), &seen, false, false),
+        (json!({"glob": "Workspace/Model/P1"}), &went, false, false),
+        (json!({"glob": "Workspace/P1"}), &went, false, false),
+        (json!({"glob": "Workspace/Other/**"}), &went, false, true),
+        (json!({"property": "Transparency"}), &seen, false, false),
+        (json!({"property": "Anchored"}), &seen, false, true),
+        (json!({"attribute": "Price"}), &priced, false, false),
+        (json!({"attribute": "Price"}), &seen, false, true),
+        (json!({"tag": "Draft"}), &tagged, false, false),
+        (json!({"tag": "Draft"}), &seen, false, true),
+        (json!({"class": "Script"}), &left, false, false),
+        (json!({"class": "Script"}), &nothing, true, false),
+        (json!({"property": "Source"}), &nothing, true, false),
+        (json!({"class": "Part"}), &nothing, true, true),
+    ] {
+        assert_eq!(quick(filter.clone(), edit, is_script), is_quick, "{filter}");
+    }
 }
 
 /// Studio names what a push wrote by its place, which says nothing of one that

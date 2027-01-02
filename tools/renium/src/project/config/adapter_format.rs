@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use serde_yaml::Value as Data;
 
 use crate::automation::luau_words::is_name;
-use crate::system::files::{atomic_write_file, ends_with_ignore_ascii_case};
+use crate::system::files::{atomic_write_file, ends_with_ignore_ascii_case, reach};
 
 use super::projection::target_segments;
 use super::{
@@ -315,7 +315,7 @@ pub(super) fn validate_adapter_source(source: &Path, format: AdapterFormat) -> R
         bail!("Adapter input does not exist: {}", source.display());
     }
     if matches!(format, AdapterFormat::Rbxm | AdapterFormat::Rbxmx) {
-        let bytes = fs::read(source)?;
+        let bytes = reach(source, |at| fs::read(at))?;
         if !bytes.starts_with(b"<roblox") {
             let kind = if format == AdapterFormat::Rbxm {
                 "a recognized Roblox model"

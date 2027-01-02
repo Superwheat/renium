@@ -13,6 +13,7 @@ struct Request {
     start: u32,
     host: u32,
     fps: f64,
+    limit: u64,
     done: u32,
     kind: u32,
     name: [u16; 128],
@@ -20,12 +21,13 @@ struct Request {
 }
 
 const SIZE: usize = std::mem::size_of::<Request>();
-const _: () = assert!(SIZE == 544);
+const _: () = assert!(SIZE == 552);
 
 pub(crate) struct FilmHook {
     process: ProcessMemory,
     entry: usize,
     memory: String,
+    limit: u64,
 }
 
 // SAFETY: it owns its handle of the process, which any thread may use.
@@ -49,11 +51,15 @@ impl FilmHook {
         let process = ProcessMemory::open_for(NativeOperation::Recording, pid)?;
         let path = helper_file("renium-film", HELPER)?;
         let entry = helper_export_rva(&path, c"ReniumFilm")?;
-        let base = ensure_library_loaded(&process, &process.modules()?, 5_000, &path)?;
+        let loaded = process.modules()?;
+        let base = ensure_library_loaded(&process, &loaded, 5_000, &path)?;
+        // Without it a film still takes what Studio draws.
+        let limit = limit(&process, studio_module(&loaded)?).unwrap_or(0) as u64;
         let hook = Self {
             process,
             entry: base + entry,
             memory: memory.to_string(),
+            limit,
         };
         hook.ask(Some((fps, kind)))?;
         Ok(hook)
@@ -67,6 +73,7 @@ impl FilmHook {
             start: start.is_some().into(),
             host: std::process::id(),
             fps,
+            limit: self.limit,
             done: 0,
             kind: kind as u32,
             name: [0; 128],
@@ -97,9 +104,25 @@ impl Drop for FilmHook {
     }
 }
 
-pub(super) fn probe(loaded: &[ModuleEntry], from_file: bool) -> Result<serde_json::Value> {
-    if from_file {
-        return Err(Unjudged::RunningOnly("what it draws with").into());
+/// Where Studio keeps how many pictures it draws a second at most.
+fn limit(memory: &ProcessMemory, studio: &ModuleEntry) -> Result<usize> {
+    static LIMITS: PerBuild<(usize, [u32; 3])> = PerBuild::new();
+    let (limit, stamp) = LIMITS.get(&studio.path, |image| {
+        let limit = x64::flags::listed(image, crate::studio::film::FRAME_LIMIT)?;
+        Ok((limit, image.image_stamp))
+    })?;
+    verify_loaded_image(memory, studio, stamp)?;
+    Ok(studio.base + limit)
+}
+
+pub(super) fn probe(
+    memory: &ProcessMemory,
+    loaded: &[ModuleEntry],
+    studio: &ModuleEntry,
+) -> Result<serde_json::Value> {
+    if memory.file.is_some() {
+        let limit = limit(memory, studio)? - studio.base;
+        return Ok(serde_json::json!({"limitRva": limit, "runningOnly": "what it draws with"}));
     }
     let draws = |module: &ModuleEntry| module.name.eq_ignore_ascii_case("d3d11.dll");
     anyhow::ensure!(

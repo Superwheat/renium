@@ -220,3 +220,80 @@ fn first_pairing_twins_pivot_noise_preserves_real_edit_detection() {
         assert_eq!(!conflicts.is_empty(), conflict, "{conflicts:?}");
     }
 }
+
+fn partners_by_id(editor: &SettingsBytecode, studio: &SettingsBytecode) -> Vec<(String, String)> {
+    let partners = pairing::twins::resolve(editor, studio).partners;
+    let named = (studio.instances.iter().zip(partners)).map(|(row, partner)| {
+        let partner = partner.map(|at| editor.instances[at].settings_id.clone());
+        (row.settings_id.clone(), partner.unwrap_or_default())
+    });
+    named.collect()
+}
+
+/// A value may differ by what a float keeps and be another twin's all the same.
+#[test]
+fn a_twin_with_the_very_same_value_comes_before_one_with_nearly_the_same() {
+    let mut editor = twin_document();
+    for value in [0.5, 0.500_000_1, 0.9] {
+        let part = json!({"Transparency": value});
+        twin_add(&mut editor, 0, "Pad", "Part", part);
+    }
+    let mut studio = editor.clone();
+    for row in &mut studio.instances {
+        row.settings_id = format!("studio-{}", row.settings_id);
+    }
+    studio.instances[1..].rotate_left(1);
+    for (own, partner) in partners_by_id(&editor, &studio) {
+        assert_eq!(own, format!("studio-{partner}"));
+    }
+}
+
+/// Twins that refer to other twins, which refer to them: only all of them
+/// together say which is which.
+#[test]
+fn twins_that_refer_to_each_other_pair_together() {
+    let mut editor = twin_document();
+    for _ in 0..2 {
+        twin_add(&mut editor, 0, "Ask", "ObjectValue", json!({}));
+    }
+    for number in 0..2 {
+        let answer = twin_add(&mut editor, 0, "Answer", "ObjectValue", json!({}));
+        let tell = json!({"Value": number});
+        twin_add(&mut editor, answer, "Number", "IntValue", tell);
+    }
+    for (from, to) in [(1, 3), (2, 5), (3, 1), (5, 2)] {
+        let to = twin_ref(&editor, to);
+        editor.instances[from].properties.insert("Value".into(), to);
+    }
+    let studio = twin_observation(&editor);
+    for (own, partner) in partners_by_id(&editor, &studio) {
+        assert_eq!(own, format!("studio-{partner}"));
+    }
+}
+
+/// Studio writes a reference in its own way, which is no change.
+#[test]
+fn a_reference_to_the_same_target_is_taken_as_the_files_write_it() {
+    let mut editor = twin_document();
+    let target = twin_add(&mut editor, 0, "Target", "Part", json!({}));
+    let holder = twin_add(&mut editor, 0, "Holder", "ObjectValue", json!({}));
+    let value = twin_ref(&editor, target);
+    let holder_values = &mut editor.instances[holder];
+    (holder_values.properties).insert("Value".into(), value.clone());
+    (holder_values.attributes).insert("Kept".into(), value);
+    let mut studio = twin_observation(&editor);
+    let at = |document: &SettingsBytecode, name: &str| {
+        (document.instances.iter())
+            .position(|row| row.name == name)
+            .unwrap()
+    };
+    let (target, holder) = (at(&studio, "Target"), at(&studio, "Holder"));
+    let written = json!({"_type": "Ref", "instanceIndex": target + 1});
+    let values = &mut studio.instances[holder];
+    (values.properties).insert("Value".into(), written.clone());
+    (values.attributes).insert("Kept".into(), written);
+    assert!(twin_align(&mut editor, &mut studio).is_empty());
+    let (files, there) = (&editor.instances[2], &studio.instances[holder]);
+    assert_eq!(files.properties["Value"], there.properties["Value"]);
+    assert_eq!(files.attributes["Kept"], there.attributes["Kept"]);
+}

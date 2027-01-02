@@ -1569,6 +1569,24 @@ mod tests {
                 "instances": ["Workspace.A", "+4 more"], "verified": true,
             })
         );
+        for verified in [true, false] {
+            let studio = serde_json::json!({ "path": "A", "class": "Part", "kept": 1 });
+            let mut one = serde_json::json!({
+                "pathSegments": ["Workspace", "Pad"], "pathOrdinals": [1, 2], "index": 4,
+                "studio": studio, "verified": verified, "changedPaths": [],
+            });
+            super::trim_store_edit_result(&mut one, true);
+            let left = if verified {
+                serde_json::json!({ "kept": 1 })
+            } else {
+                studio
+            };
+            let told = serde_json::json!({
+                "path": "Workspace.Pad[2]", "studio": left, "verified": verified, "changedPaths": [],
+            });
+            assert_eq!(one, told);
+        }
+
         let line = "user_Renium.rbxm.Renium.Renium.BridgeView:264: ";
         for (said, kept) in [("Use rbx sc", false), ("attempt to index nil", true)] {
             let message = format!("{line}{said}");

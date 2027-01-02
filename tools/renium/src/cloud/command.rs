@@ -997,8 +997,16 @@ mod tests {
         assert_eq!(place.game_id, None);
         let named = fetch_identity(Some(&project), None, None, Some("Other")).unwrap();
         assert_eq!(named.place_id, None);
-        let bound = discover_identity(Some(&project), None, None).unwrap();
-        assert_eq!(bound.place_id, Some(20));
+        for place in [None, Some(20)] {
+            let bound = discover_identity(Some(&project), None, place).unwrap();
+            assert_eq!((bound.game_id, bound.place_id), (Some(10), Some(20)));
+        }
+        let half = discover_identity(Some(&project), Some(30), None).unwrap();
+        assert_eq!((half.game_id, half.place_id), (Some(30), Some(20)));
+        // Both ids need no project at all.
+        let nowhere = root.join("none/renium.project.jsonc");
+        let given = discover_identity(Some(&nowhere), Some(30), Some(40)).unwrap();
+        assert_eq!((given.game_id, given.place_id), (Some(30), Some(40)));
         fs::write(root.join(".renium/studio-target.json"), "{}").unwrap();
         crate::daemon::TEST_DAEMON.set(Some(|operation, _| {
             assert_eq!(operation, op::STUDIO_STATUS);
@@ -1006,6 +1014,17 @@ mod tests {
         }));
         assert_eq!(open_universe(Some(&project)), Some(77));
         crate::daemon::TEST_DAEMON.set(None);
+        // A place that is given lies in the game of the project.
+        fs::write(
+            root.join("renium.experience.json"),
+            r#"{"gameId":50,"places":{"lobby":{"placeId":60,"root":"lobby"}}}"#,
+        )
+        .unwrap();
+        let lobby = root.join("lobby/renium.project.jsonc");
+        fs::create_dir(root.join("lobby")).unwrap();
+        fs::copy(&project, &lobby).unwrap();
+        let given = discover_identity(Some(&lobby), None, Some(70)).unwrap();
+        assert_eq!((given.game_id, given.place_id), (Some(50), Some(70)));
     }
 
     #[test]

@@ -2130,9 +2130,12 @@ mod native_identity_tests {
             "ToPlayer",
             vec![("Value", person.into())],
         );
+        let marked = Attributes::new().with("ReniumSessionLock", true);
+        let other = vec![("Attributes", marked.into())];
+        add(storage, "Folder", "OfSomebody", other);
         let mut bytes = Vec::new();
         rbx_binary::to_writer(&mut bytes, &dom, &[players, storage]).unwrap();
-        let rows = [u32::MAX, 0, 1, 0, u32::MAX, 4, 4, 6, 4, 8, 8]
+        let rows = [u32::MAX, 0, 1, 0, u32::MAX, 4, 4, 6, 4, 8, 8, 4]
             .iter()
             .zip(1..)
             .flat_map(|(parent, serial)| capture_row(serial, *parent, &format!("id{serial}")))
@@ -2153,16 +2156,16 @@ mod native_identity_tests {
             decode_native_serialization_batch(bytes, &batch, groups, Arc::default(), rows)
         };
         let players = group("Players", 2, vec![]);
-        let services = decode(&[players.clone(), group("ServerStorage", 4, vec![2])]).unwrap();
+        let services = decode(&[players.clone(), group("ServerStorage", 5, vec![2])]).unwrap();
         let ids = |service: &str| services[service].captured_debug_ids.clone().unwrap();
         assert_eq!(ids("Players"), ["id1", "id4"]);
-        assert_eq!(ids("ServerStorage"), ["id5", "id9", "id10", "id11"]);
+        assert_eq!(ids("ServerStorage"), ["id5", "id9", "id10", "id11", "id12"]);
         let storage = &services["ServerStorage"];
         let parents = storage
             .instances
             .iter()
             .map(|instance| instance.parent_index);
-        assert!(parents.eq([None, Some(0), Some(1), Some(1)]));
+        assert!(parents.eq([None, Some(0), Some(1), Some(1), Some(0)]));
         // A reference to something left out leads nowhere.
         assert_eq!(
             storage.path_segments_by_ref.values().collect::<Vec<_>>(),
@@ -2170,10 +2173,10 @@ mod native_identity_tests {
         );
 
         // An engine that leaves out what is not Archivable is no failed pull.
-        let error = decode(&[players.clone(), group("ServerStorage", 5, vec![2])]);
+        let error = decode(&[players.clone(), group("ServerStorage", 6, vec![2])]);
         let error = error.err().unwrap();
         assert!(error.is::<super::super::capture::CaptureUnavailable>());
-        let error = decode(&[players, group("ServerStorage", 5, vec![])]);
+        let error = decode(&[players, group("ServerStorage", 6, vec![])]);
         let error = error.err().unwrap();
         assert!(!error.is::<super::super::capture::CaptureUnavailable>());
     }

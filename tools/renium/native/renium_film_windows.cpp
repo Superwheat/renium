@@ -23,6 +23,7 @@
 #include "renium_film.h"
 #include "renium_film_shader.h"
 #include "renium_slot_windows.h"
+#include "renium_someone_windows.h"
 
 namespace {
 using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
@@ -75,13 +76,11 @@ struct Film {
     std::wstring name;
     // Whether it takes all colors, and whether the window keeps its picture.
     bool whole = false, still = false;
-    std::int64_t interval = 0;
-    std::int64_t next = 0;
-    // The picture that the window keeps, and until when.
+    // The picture that the window keeps, for how long, and until when.
     Com<ID3D11Texture2D> kept;
     D3D11_TEXTURE2D_DESC like{};
     ID3D11Device* keeper = nullptr;
-    std::int64_t until = 0;
+    std::int64_t stays = 0, until = 0;
     FilmPace pace;
 
     ID3D11Device* device = nullptr;
@@ -102,8 +101,8 @@ struct Film {
     std::uint64_t sent = 0;
     std::thread copier;
 
-    explicit Film(double a_second, double fps)
-        : interval(static_cast<std::int64_t>(a_second / fps)), pace(a_second, fps) {}
+    Film(double a_second, double fps, std::uint64_t limit)
+        : pace(a_second, fps, reinterpret_cast<volatile std::int32_t*>(limit)) {}
     ~Film() {
         { std::lock_guard lock(mutex); ends = true; }
         wake.notify_one();
@@ -114,7 +113,7 @@ struct Film {
     void Fit(ID3D11Device* device, const D3D11_TEXTURE2D_DESC& back);
     void Collect(ID3D11DeviceContext* context, bool wait);
     void Draw(ID3D11DeviceContext* context, ID3D11Texture2D* back, std::int64_t now);
-    bool Present(IDXGISwapChain* chain);
+    bool Present(IDXGISwapChain* chain, bool someone);
     void Stay(IDXGISwapChain* chain);
     bool Running() const { return shared.header->active.load(std::memory_order_acquire) != 0; }
 };
@@ -293,7 +292,7 @@ void WaitUntil(std::int64_t due) {
 }
 
 // Answers whether the picture is one of this view.
-bool Film::Present(IDXGISwapChain* chain) {
+bool Film::Present(IDXGISwapChain* chain, bool someone) {
     DXGI_SWAP_CHAIN_DESC desc{};
     const HWND window = reinterpret_cast<HWND>(shared.header->window.load(std::memory_order_relaxed));
     if (FAILED(chain->GetDesc(&desc)) || !IsOf(desc, window, whole)) return false;
@@ -308,13 +307,13 @@ bool Film::Present(IDXGISwapChain* chain) {
     if (device && on.it != device && count) throw std::runtime_error("Studio changed its graphics device");
     Collect(context.it, false);
 
-    if (!whole) WaitUntil(pace.Due(Now()));
+    if (!whole) WaitUntil(pace.Due(Now(), someone));
     const auto now = Now();
     if (still ? count || shared.header->slot[0].number.load(std::memory_order_acquire) != kFilmAsked
-              : next && now < next - interval / 4) return true;
+              : pace.Early(now)) return true;
     Fit(on.it, size_of);
     if (size_of.Width != drawn.Width || size_of.Height != drawn.Height || size_of.Format != drawn.Format) return true;
-    next = next && now < next + interval ? next + interval : now + interval;
+    pace.Taken(now);
     if (count == room) shared.header->lost.fetch_add(1, std::memory_order_relaxed);
     else Draw(context.it, back.it, now);
     if (whole) Collect(context.it, true);
@@ -338,7 +337,7 @@ void Film::Stay(IDXGISwapChain* chain) {
     if (!kept) {
         like = now;
         keeper = on.it;
-        until = time + interval;
+        until = time + stays;
         now.Usage = D3D11_USAGE_DEFAULT;
         now.CPUAccessFlags = now.MiscFlags = 0;
         Check(on->CreateTexture2D(&now, nullptr, kept.Put()), "No room for a picture");
@@ -354,13 +353,15 @@ void Film::Stay(IDXGISwapChain* chain) {
 HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* chain, UINT interval, UINT flags) {
     if (!(flags & DXGI_PRESENT_TEST)) {
         std::unique_lock lock(g_mutex, std::try_to_lock);
+        const bool someone = lock && !g_films.empty() && renium_someone::IsThere();
         // All take their picture before a window gets its own back.
         if (lock) for (const bool stays : {false, true}) for (const auto& film : g_films) {
+            if (!film->Running()) film->pace.End();
             if ((stays && !film->still) || !film->Running()) continue;
             // The screen would add a beat of its own to that of the film.
             try {
                 if (stays) film->Stay(chain);
-                else if (film->Present(chain) && !film->whole) interval = 0;
+                else if (film->Present(chain, someone) && !film->whole && !someone) interval = 0;
             }
             catch (const std::exception& error) { Say(*film->shared.header, error.what()); }
         }
@@ -492,7 +493,7 @@ void Start(const FilmRequest& request) {
         throw std::runtime_error("This Studio is being recorded already");
     LARGE_INTEGER frequency;
     QueryPerformanceFrequency(&frequency);
-    auto film = std::make_unique<Film>(static_cast<double>(frequency.QuadPart), request.fps);
+    auto film = std::make_unique<Film>(static_cast<double>(frequency.QuadPart), request.fps, request.limit);
     film->name = request.name;
     film->whole = request.kind != kFilm;
     film->still = request.kind == kStill;
@@ -504,7 +505,7 @@ void Start(const FilmRequest& request) {
     shared.header = static_cast<FilmHeader*>(MapViewOfFile(shared.mapping, FILE_MAP_WRITE, 0, 0, 0));
     if (!shared.header) throw std::runtime_error("Renium's memory for the pictures cannot be read");
     if (shared.header->version != kFilmVersion || shared.header->slots > kFilmSlots) throw std::runtime_error("Another version of Renium asked for pictures");
-    if (film->still) film->interval = frequency.QuadPart * kStillSeconds;
+    if (film->still) film->stays = frequency.QuadPart * kStillSeconds;
     Hook();
     film->copier = std::thread(&Film::Copy, film.get());
     g_films.push_back(std::move(film));

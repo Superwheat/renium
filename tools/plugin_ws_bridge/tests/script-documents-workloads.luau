@@ -160,7 +160,7 @@ print("Script documents: a script gets the text its open tab already shows, and 
 
 -- Studio leaves its 3D view in front after a test. The script that was there
 -- before comes back once, when Studio opens its command bar again, and only where
--- nobody chose another tab or closed it.
+-- nobody chose another tab, closed it or plays.
 local function studio()
 	local seen = {}
 	local service = { ActiveScript = nil :: string?, opened = {}, closed = false }
@@ -204,10 +204,12 @@ for _, case in {
 	{ "Shop", "Other", true, "" },
 	{ "Shop", "Shop", true, "" },
 	{ "view", "view", true, "" },
+	{ "Shop", "view", true, "", true },
+	{ "Shop", "view", false, "", true },
 } do
 	local documents, service, seen = studio()
 	service.shows(case[1])
-	local isOver = documents.keepFront()
+	local isOver = documents.keepFront(function() return not case[5] end)
 	service.shows("view")
 	service.opens(false)
 	assert(#service.opened == 0, "no tab moves while the test runs")
@@ -224,7 +226,7 @@ end
 do
 	local documents, service = studio()
 	service.shows("Shop")
-	local isOver = documents.keepFront()
+	local isOver = documents.keepFront(function() return true end)
 	service.shows("view")
 	service.closed = true
 	isOver()

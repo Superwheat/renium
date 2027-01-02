@@ -31,6 +31,7 @@ pub(super) struct Build {
     serializer: Found<Serializer>,
     queue: Found<Queue>,
     package_flag: Found<u64>,
+    frame_limit: Found<u64>,
     undo_selection: Found<Vec<u64>>,
     playback: Found<u64>,
     history_rule: Found<HistoryRule>,
@@ -230,6 +231,7 @@ impl Build {
             serializer: OnceLock::new(),
             queue: OnceLock::new(),
             package_flag: OnceLock::new(),
+            frame_limit: OnceLock::new(),
             undo_selection: OnceLock::new(),
             playback: OnceLock::new(),
             history_rule: OnceLock::new(),
@@ -276,6 +278,9 @@ impl Build {
     }
     pub fn package_flag(&self) -> Result<u64> {
         self.kept(&self.package_flag, || package_flag(&self.image))
+    }
+    pub fn frame_limit(&self) -> Result<u64> {
+        self.kept(&self.frame_limit, || frame_limit(&self.image))
     }
     pub fn undo_selection(&self) -> Result<Vec<u64>> {
         self.kept(&self.undo_selection, || undo_selection(self))
@@ -1268,11 +1273,7 @@ fn package_flag(image: &Image) -> Result<u64> {
             }
         }
     }
-    for (at, _) in image.pointers_to(&names) {
-        if image.pointer(at + 8) == Some(NAME.len() as u64) {
-            flags.extend(image.pointer(at + 16));
-        }
-    }
+    flags.extend(listed(image, NAME));
     one(
         flags.into_iter().filter(|flag| {
             let place = Value::constant(*flag);
@@ -1287,6 +1288,22 @@ fn package_flag(image: &Image) -> Result<u64> {
                 && sizes == BTreeSet::from([1])
         }),
         format!("The place of the flag {NAME}"),
+    )
+}
+
+/// The places of the flags that are listed in data as name, length and place.
+fn listed(image: &Image, name: &str) -> impl Iterator<Item = u64> {
+    (image.pointers_to(&image.strings(name)).into_iter())
+        .filter(|(at, _)| image.pointer(at + 8) == Some(name.len() as u64))
+        .filter_map(|(at, _)| image.pointer(at + 16))
+}
+
+/// How many pictures Studio draws a second at most, a number of four bytes.
+fn frame_limit(image: &Image) -> Result<u64> {
+    let name = crate::studio::film::FRAME_LIMIT;
+    one(
+        listed(image, name).filter(|limit| image.writable(*limit)),
+        format!("The place of the flag {name}"),
     )
 }
 
@@ -2476,6 +2493,24 @@ mod tests {
                 works.then_some(flag),
                 "{form}"
             );
+        }
+    }
+
+    #[test]
+    fn the_limit_of_pictures_a_second_is_listed_with_its_name() {
+        let name = crate::studio::film::FRAME_LIMIT;
+        for (length, place, works) in [
+            (name.len() as u64, Some(DATA + 0x40), true),
+            (name.len() as u64 + 5, Some(DATA + 0x40), false),
+            (name.len() as u64, None, false),
+        ] {
+            let mut sample = Sample::new();
+            sample.function(|_| vec![RET]);
+            let text = sample.text(name);
+            sample.data(DATA + 0x40, 0);
+            sample.constants(&[text, length, place.unwrap_or(text)]);
+            let found = frame_limit(&sample.image()).ok();
+            assert_eq!(found, place.filter(|_| works));
         }
     }
 

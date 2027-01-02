@@ -1579,4 +1579,66 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn a_time_of_day_gives_the_clock_unless_the_place_has_one() {
+        use crate::snapshot::types::PropertyName;
+
+        let clock = |native: Option<&'static str>, given: Value| {
+            let mut native = (native.into_iter())
+                .map(|name| NativeSettingsProperty {
+                    name: PropertyName::from(name),
+                    value: NativeSettingsValue::Float64(9.0),
+                })
+                .collect::<Vec<_>>();
+            let mut properties = given.as_object().unwrap().clone();
+            normalize_lighting_clock(&mut native, &mut properties);
+            Value::Object(properties)
+        };
+        let noon = json!({"TimeOfDay": "12:00:00", "ClockTime": 12.0});
+        assert_eq!(clock(None, json!({"TimeOfDay": "12:0:0"})), noon);
+        assert_eq!(
+            clock(Some("Brightness"), json!({"TimeOfDay": "12:0:0"})),
+            noon
+        );
+        let own = json!({"TimeOfDay": "12:00:00", "ClockTime": 3.0});
+        assert_eq!(clock(None, own.clone()), own);
+        let without = json!({"TimeOfDay": "12:00:00"});
+        assert_eq!(clock(Some("ClockTime"), without.clone()), without);
+    }
+
+    #[test]
+    fn a_renamed_folder_keeps_its_id_in_whatever_order_its_children_come() {
+        use crate::tests::support::{settings_document, settings_instance};
+
+        let store = |inside: [&str; 2]| {
+            settings_document(vec![
+                settings_instance("1", "Workspace", "Workspace", None),
+                settings_instance("2", "Old", "Folder", Some(0)),
+                settings_instance(format!("of {}", inside[0]), inside[0], "Part", Some(1)),
+                settings_instance(format!("of {}", inside[1]), inside[1], "Part", Some(1)),
+            ])
+        };
+        let place = |inside: [&'static str; 2]| {
+            let [first, second] = inside.map(|name| (name, "Part", Some(1)));
+            let root = ("Workspace", "Workspace", None);
+            [root, ("New", "Folder", Some(0)), first, second]
+        };
+        for inside in [["A", "B"], ["B", "A"]] {
+            for stored in [["A", "B"], ["B", "A"]] {
+                let ids = stored_ids(&store(stored), &place(inside));
+                let held = inside.map(|name| format!("of {name}"));
+                let expected = ["2", &held[0], &held[1]].map(|id| Some(id.to_string()));
+                assert_eq!(ids[0], None, "the service has an id of its own");
+                assert_eq!(ids[1..], expected, "{inside:?} {stored:?}");
+            }
+        }
+        let gate: crate::snapshot::import::ImportReadyGate =
+            std::sync::Arc::new(|| anyhow::bail!("not copied"));
+        let root = crate::tests::support::temp_dir("store-not-copied");
+        let error = stored_service(&root, "Workspace", Some(&gate))
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), "not copied");
+    }
 }

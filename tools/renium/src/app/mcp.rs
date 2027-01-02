@@ -586,9 +586,9 @@ impl Server {
     fn notification(&self, method: &str, params: &Value) {
         if method == "notifications/cancelled"
             && let Some(id) = params.get("requestId")
-            && let Some(turn) = self.calls.lock_recover().get(&id.to_string())
         {
-            turn.cancel();
+            let turn = self.calls.lock_recover().remove(&id.to_string());
+            turn.inspect(|turn| turn.cancel());
         }
     }
 
@@ -2272,8 +2272,11 @@ mod tests {
     impl Client {
         fn new(patience: Duration) -> Self {
             let program = if cfg!(windows) { "ping" } else { "sleep" };
-            let base = std::env::current_dir().unwrap();
-            let mut server = Server::with_workers(program.into(), base, false).unwrap();
+            Self::of(program.into(), std::env::current_dir().unwrap(), patience)
+        }
+
+        fn of(program: PathBuf, base: PathBuf, patience: Duration) -> Self {
+            let mut server = Server::with_workers(program, base, false).unwrap();
             server.patience = patience;
             Self {
                 server: Arc::new(server),
@@ -2298,6 +2301,22 @@ mod tests {
                 false => json!([seconds.to_string()]),
             });
             self.send(id, json!({ "steps": steps.collect::<Vec<_>>() }));
+        }
+
+        fn cancel(&self, id: u64) {
+            let message = json!({
+                "method": "notifications/cancelled",
+                "params": {"requestId": id},
+            });
+            let outlet = Outlet::Batch(Arc::clone(&self.answers));
+            assert!(self.server.answer(&message, outlet).is_none());
+        }
+
+        /// Waits until every call so far is done.
+        fn ends(&mut self) {
+            for call in self.calls.drain(..) {
+                call.join().unwrap();
+            }
         }
 
         fn told(&self, id: u64) -> String {
@@ -2330,6 +2349,231 @@ mod tests {
         let (_, more) = told.split_once("Continue with ").expect(told);
         let more = more.split_once(" to wait").unwrap().0;
         serde_json::from_str(more).unwrap()
+    }
+
+    /// A program in a project that writes down each command: `wait 60` takes
+    /// that long, `play -s` starts a Play and a push of `Broken.luau` fails.
+    struct StandIn {
+        project: PathBuf,
+        program: PathBuf,
+    }
+
+    impl StandIn {
+        fn new(tag: &str) -> Self {
+            let project = crate::tests::support::project_dir(tag);
+            let asked = project.join("asked");
+            std::fs::write(&asked, "").unwrap();
+            let asked = asked.display();
+            #[cfg(windows)]
+            let text = format!(
+                "@echo off\r\n>>\"{asked}\" echo %*\r\n\
+                 set /a pings=%~2+1 2>nul\r\n\
+                 if \"%~1\"==\"wait\" ping -n %pings% 127.0.0.1 >nul\r\n\
+                 if \"%~1\"==\"play\" echo {{\"ok\":true,\"launchNonce\":\"n1\"}}\r\n\
+                 if \"%~2\"==\"Broken.luau\" exit /b 1\r\nexit /b 0\r\n"
+            );
+            #[cfg(unix)]
+            let text = format!(
+                "#!/bin/sh\necho \"$*\" >> '{asked}'\n\
+                 [ \"$1\" != wait ] || exec sleep \"$2\"\n\
+                 [ \"$1\" != play ] || echo '{{\"ok\":true,\"launchNonce\":\"n1\"}}'\n\
+                 [ \"$2\" != Broken.luau ]\n"
+            );
+            let program = project.join("rbx.cmd");
+            std::fs::write(&program, text).unwrap();
+            // While this process writes a program, one that a test beside it
+            // starts holds the file open too, and nobody can start it.
+            #[cfg(unix)]
+            let program = {
+                let copy = crate::tests::support::program_dir(tag).join("rbx");
+                let made = Command::new("sh")
+                    .args(["-c", "cp \"$0\" \"$1\" && chmod 755 \"$1\""])
+                    .args([&program, &copy])
+                    .status();
+                assert!(made.unwrap().success());
+                copy
+            };
+            Self { project, program }
+        }
+
+        fn client(&self, patience: Duration) -> Client {
+            Client::of(self.program.clone(), self.project.clone(), patience)
+        }
+
+        fn asked(&self) -> Vec<String> {
+            let asked = std::fs::read_to_string(self.project.join("asked")).unwrap();
+            asked.lines().map(|line| line.trim().to_owned()).collect()
+        }
+
+        fn is_asked(&self, last: &str) {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while self.asked().last().is_none_or(|asked| asked != last) {
+                assert!(Instant::now() < deadline, "{last} after {:?}", self.asked());
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[test]
+    fn a_call_leaves_its_play_open_unless_it_is_cancelled() {
+        let rbx = StandIn::new("mcp-cancelled");
+        let mut client = rbx.client(Duration::from_secs(60));
+        client.send(1, json!({"run": "play -s\nsg Shop"}));
+        client.told(1);
+        client.ends();
+        assert_eq!(rbx.asked(), ["play -s", "sg Shop"]);
+        assert!(client.server.calls.lock_recover().is_empty());
+
+        client.send(2, json!({"run": "play -s\nwait 60\nps"}));
+        rbx.is_asked("wait 60");
+        client.cancel(2);
+        client.ends();
+        let asked = rbx.asked();
+        assert_eq!(asked[2..4], ["play -s", "wait 60"]);
+        assert!(asked[4].starts_with("play -x"), "{asked:?}");
+        assert_eq!(asked.len(), 5, "{asked:?}");
+        assert!(client.answers.answers.lock_recover().is_empty());
+        assert!(client.server.calls.lock_recover().is_empty());
+    }
+
+    #[test]
+    fn nobody_waits_for_the_rest_of_a_cancelled_call() {
+        let rbx = StandIn::new("mcp-cancelled-more");
+        let mut client = rbx.client(Duration::from_millis(400));
+        client.send(1, json!({"run": "wait 60"}));
+        let more = token(&client.told(1));
+        client.send(2, more.clone());
+        client.cancel(2);
+        client.ends();
+        client.send(3, more);
+        assert!(client.told(3).starts_with("Nothing goes by this token"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_command_ends_with_its_job_and_what_it_started_only_with_a_whole_one() {
+        use std::io::BufRead;
+        use std::os::windows::process::CommandExt;
+
+        let says_later = |job: CommandJob| {
+            let started = "echo begun& ping -n 3 127.0.0.1 >nul& echo started";
+            let mut command = crate::system::tools::hidden_command("cmd")
+                .raw_arg(format!(
+                    "/c \"set /p go=& cmd /c \"{started}\"& echo command\""
+                ))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            job.adopt(&command);
+            let mut input = command.stdin.take().unwrap();
+            input.write_all(b"go\r\n").unwrap();
+            let output = io::BufReader::new(command.stdout.take().unwrap());
+            let mut lines = output.lines().map(|line| line.unwrap().trim().to_owned());
+            assert_eq!(lines.next().as_deref(), Some("begun"));
+            drop(job);
+            let later = lines.collect::<Vec<_>>();
+            command.wait().unwrap();
+            later
+        };
+        assert_eq!(says_later(CommandJob::new().unwrap()), ["started"]);
+        assert!(says_later(CommandJob::whole().unwrap()).is_empty());
+    }
+
+    /// Without one of its own, Windows opens a window for it where the server
+    /// has no console.
+    #[cfg(windows)]
+    #[test]
+    fn a_step_has_a_console_of_its_own_that_shows_no_window() {
+        use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
+        const NAME: &str = "app::mcp::tests::a_step_has_a_console_of_its_own_that_shows_no_window";
+        const SERVER: &str = "RENIUM_TEST_STEP_CONSOLE";
+
+        if std::env::var_os(SERVER).is_some() {
+            let mut sharing = [0; 8];
+            // SAFETY: the count is the one of the list; neither call takes more.
+            let (count, window) = unsafe {
+                let count = GetConsoleProcessList(sharing.as_mut_ptr(), sharing.len() as u32);
+                (count, GetConsoleWindow())
+            };
+            assert!(count < 2, "it shares the console of {sharing:?}");
+            assert!(window.is_null());
+            return;
+        }
+        if !crate::tests::support::runs_in_its_own_process(NAME) {
+            return;
+        }
+        // SAFETY: no other test runs in this process.
+        unsafe { std::env::set_var(SERVER, "1") };
+        let program = std::env::current_exe().unwrap();
+        let folder = std::env::current_dir().unwrap();
+        let mut client = Client::of(program, folder, Duration::from_secs(60));
+        client.send(1, json!({"steps": [["--exact", NAME]]}));
+        let told = client.told(1);
+        assert!(told.contains(" 1 passed;"), "{told}");
+    }
+
+    #[test]
+    fn an_ended_call_runs_none_of_its_later_steps() {
+        let rbx = StandIn::new("mcp-ended");
+        let mut client = rbx.client(Duration::from_millis(400));
+        client.send(1, json!({"run": "wait 60\nsg Shop"}));
+        let more = token(&client.told(1));
+        let first = client.server.turns.known_as(more["more"].as_str().unwrap());
+        rbx.is_asked("wait 60");
+        thread::sleep(Duration::from_millis(600));
+        client.send(2, json!({"run": "ps Shop.luau"}));
+        assert!(client.told(2).contains("step 2 did not run"));
+        client.ends();
+        assert_eq!(rbx.asked(), ["wait 60", "ps Shop.luau"]);
+        // One that was started and stopped at once may have written nothing.
+        let last = first.unwrap().goes_on("");
+        assert!(last.starts_with("step 1 `wait 60`"), "{last}");
+    }
+
+    #[test]
+    fn a_call_that_waited_for_another_tells_then_what_it_does_itself() {
+        let rbx = StandIn::new("mcp-behind");
+        let mut client = rbx.client(Duration::from_millis(200));
+        client.send(1, json!({"run": "wait 3"}));
+        client.send(2, json!({"run": "wait 60"}));
+        let mut told = client.told(2);
+        assert!(told.starts_with("this call has not begun"), "{told}");
+        rbx.is_asked("wait 60");
+        for id in 3.. {
+            client.send(id, token(&told));
+            told = client.told(id);
+            if told.starts_with("`wait 60` has run for") {
+                break;
+            }
+            assert!(id < 6, "{told}");
+        }
+    }
+
+    #[test]
+    fn a_call_with_a_step_held_back_is_kept_as_no_check() {
+        let rbx = StandIn::new("mcp-held");
+        let mut client = rbx.client(Duration::from_secs(60));
+        client.send(1, json!({"run": "ps Broken.luau"}));
+        client.send(2, json!({"run": "sg Shop\nplay -s", "keep": "shop: opens"}));
+        let held = client.told(2);
+        client.ends();
+        assert_eq!(rbx.asked(), ["ps Broken.luau", "sg Shop"]);
+        assert!(!held.contains("kept"), "{held}");
+        assert!(!rbx.project.join(checks::FOLDER).exists());
+    }
+
+    #[test]
+    fn single_steps_that_fail_bring_no_hint_to_send_several() {
+        let rbx = StandIn::new("mcp-single");
+        let mut client = rbx.client(Duration::from_secs(60));
+        for (id, step, hinted) in [(1, "ps Main.luau", true), (2, "ps Broken.luau", false)] {
+            let before = Instant::now().checked_sub(Duration::from_secs(5));
+            *client.server.single_step_streak.lock_recover() = (3, before);
+            client.send(id, json!({ "run": step }));
+            assert_eq!(client.told(id).contains("consecutive single-step"), hinted);
+            client.ends();
+        }
     }
 
     #[test]

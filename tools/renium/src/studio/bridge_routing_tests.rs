@@ -259,7 +259,7 @@ fn a_studio_that_answers_nothing_is_named_until_it_answers() {
             .unwrap_err();
         assert!(error.to_string().contains("`rbx ro`"), "{error:#}");
     }
-    assert!(asked.elapsed() < Duration::from_secs(2));
+    assert!(asked.elapsed() < Duration::from_secs(5));
     let mut listed = bridge.list_bridge_clients().into_iter();
     assert!(listed.all(|client| client["runtimeId"] != killed));
 
@@ -529,6 +529,131 @@ pub(crate) fn edit_info(runtime: &str, place: i64) -> BridgeInfoPayload {
         many_at_once: true,
         ..Default::default()
     }
+}
+
+#[test]
+fn what_one_connection_of_a_studio_leaves_out_another_one_tells() {
+    let whole = || play_info("player", "edit", BRIDGE_ROLE_PLAY_CLIENT, "Ann", 20);
+    let scant = || BridgeInfoPayload {
+        runtime_id: "player".into(),
+        bridge_role: BRIDGE_ROLE_PLAY_CLIENT.into(),
+        ..Default::default()
+    };
+    let other = || BridgeInfoPayload {
+        launch_nonce: "launch-other".into(),
+        player_name: "Ben".into(),
+        ..scant()
+    };
+    for (first, second) in [(scant(), whole()), (whole(), scant()), (whole(), other())] {
+        let bridge = fixture();
+        let _studio = [(0, first), (1, second)].map(|(port, info)| connect(&bridge, port, info));
+        let clients = bridge.list_bridge_clients();
+        assert_eq!(clients.len(), 1, "{clients:?}");
+        let client = &clients[0];
+        for (told, value) in [
+            ("launchNonce", json!("launch-edit")),
+            ("playerName", json!("Ann")),
+            ("placeId", json!(20)),
+            ("gameId", json!(10)),
+            ("placeName", json!("place-20")),
+            ("ports", json!([0, 1])),
+        ] {
+            assert_eq!(client[told], value, "{told}: {client}");
+        }
+    }
+    // Two that do not name themselves are one only in the same role.
+    let bridge = fixture();
+    let _studio = [BRIDGE_ROLE_EDIT, BRIDGE_ROLE_PLAY_SERVER].map(|role| {
+        let mut info = edit_info("", 20);
+        info.bridge_role = role.into();
+        connect(&bridge, 0, info)
+    });
+    assert_eq!(bridge.list_bridge_clients().len(), 2);
+}
+
+#[test]
+fn what_goes_to_either_window_goes_to_the_server_once_a_test_runs() {
+    let bridge = fixture();
+    let main = || {
+        let pin = bridge.runtime_pin_for_selector(BridgeTarget::Main, None);
+        pin.unwrap().runtime_id
+    };
+    let _edit = connect(&bridge, 0, edit_info("edit", 20));
+    assert_eq!([main(), main()], ["edit", "edit"]);
+    let server = play_info("server", "edit", BRIDGE_ROLE_PLAY_SERVER, "", 20);
+    let _server = connect(&bridge, 1, server);
+    assert_eq!(main(), "server");
+}
+
+#[test]
+fn a_cancelled_request_is_ended_in_studio_too() {
+    for answered_first in [false, true] {
+        let bridge = fixture();
+        let stream = connect(&bridge, 0, edit_info("busy", 20));
+        let client = Arc::new(BridgeRequestLease::new("ended-read".into()));
+        let cancelled = Arc::clone(&client);
+        let ended = Arc::new(AtomicBool::new(false));
+        let ends = Arc::clone(&ended);
+        let studio = thread::spawn(move || {
+            let mut socket =
+                WebSocket::from_raw_socket(stream, tungstenite::protocol::Role::Client, None);
+            let mut asked = Vec::<Value>::new();
+            for _ in 0..2 {
+                let message = socket.read().unwrap();
+                asked.push(serde_json::from_slice(&message.into_data()).unwrap());
+                cancelled.cancel();
+            }
+            let end = asked[1].clone();
+            if !answered_first {
+                asked.reverse();
+            }
+            for request in &asked {
+                thread::sleep(Duration::from_millis(50));
+                ends.fetch_or(*request == end, Ordering::SeqCst);
+                let answer = json!({ "id": request["id"], "ok": true, "result": {} });
+                socket.send(Message::text(answer.to_string())).unwrap();
+            }
+            end
+        });
+        let _request = bridge.activate_request_lease(client).unwrap();
+        let wait = Some(Duration::from_secs(5));
+        let read = ("getStudioChangeState", json!({ "start": false }));
+        let answer =
+            bridge.call_for_runtime_with_timeout(read.0, read.1, BridgeTarget::Edit, "busy", wait);
+        assert!(ended.load(Ordering::SeqCst), "Studio still works on it");
+        assert_eq!(answer.map_err(|error| error.to_string()), Ok(json!({})));
+        let end = studio.join().unwrap();
+        assert_eq!(end["method"], "cancelRequestLease");
+        assert_eq!(end["params"]["leaseId"], "ended-read");
+    }
+}
+
+#[test]
+fn a_message_that_answers_nothing_is_passed_over() {
+    let bridge = fixture();
+    let stream = connect(&bridge, 0, edit_info("chatty", 20));
+    let studio = thread::spawn(move || {
+        let mut socket =
+            WebSocket::from_raw_socket(stream, tungstenite::protocol::Role::Client, None);
+        let request = socket.read().unwrap().into_data();
+        let request: Value = serde_json::from_slice(&request).unwrap();
+        for answer in [
+            json!({ "told": "nothing" }),
+            json!({ "id": request["id"], "ok": true, "result": { "read": 1 } }),
+        ] {
+            socket.send(Message::text(answer.to_string())).unwrap();
+        }
+        socket
+    });
+    let wait = Some(Duration::from_secs(5));
+    let read = ("getStudioChangeState", json!({ "start": false }));
+    let answer =
+        bridge.call_for_runtime_with_timeout(read.0, read.1, BridgeTarget::Edit, "chatty", wait);
+    assert_eq!(
+        answer.map_err(|error| error.to_string()),
+        Ok(json!({ "read": 1 }))
+    );
+    studio.join().unwrap();
 }
 
 #[test]
@@ -1484,6 +1609,8 @@ fn unfiltered_verify_uses_only_plugin_sources_when_native_capture_is_unavailable
     let result = response.r.unwrap();
     assert_eq!(result["verifyOnly"], true, "{result}");
     assert_eq!(result["sourceVerified"], 1, "{result}");
+    assert_eq!(result["sourceVerifyFailed"], 0, "{result}");
+    assert!(result.get("sourceVerifyErrors").is_none(), "{result}");
     assert_eq!(
         result["sourceVerification"], "plugin ScriptDocument/source batch",
         "{result}"

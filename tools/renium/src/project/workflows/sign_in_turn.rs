@@ -12,6 +12,8 @@ use memchr::memmem;
 use super::{launch_dir, take_turn, vinegar};
 use crate::automation::presence::WaitNote;
 use crate::studio::automation::PollWait;
+use crate::studio::automation::test_processes::test_role_from_command_line;
+use crate::studio::bridge::BRIDGE_ROLE_PLAY_CLIENT;
 use crate::studio::diagnosis::is_logging_in;
 use crate::studio::headless;
 use crate::studio::native::serializer::probes::{self, NativeOperation};
@@ -96,7 +98,12 @@ pub(crate) fn start_players(
     start: impl Fn(u32) -> Result<()>,
 ) -> Result<()> {
     const WINDOW: Duration = Duration::from_secs(10);
-    let running = || vinegar::studios().into_iter().map(|(pid, _)| pid);
+    // Any other Studio that opens meanwhile is not the player that was asked for.
+    let is_player = |line: &str| test_role_from_command_line(line) == Some(BRIDGE_ROLE_PLAY_CLIENT);
+    let running = || {
+        let studios = vinegar::studios().into_iter();
+        studios.filter_map(|(pid, line)| is_player(&line).then_some(pid))
+    };
     if !is_due() || take_their_own(edit) {
         return start(count);
     }
@@ -237,7 +244,8 @@ mod tests {
             // sign-in was renewed. It ends with its input.
             let waits = "import sys, threading; sys.stdin.buffer.raw.readline(); threading.Thread(target=sys.stdin.buffer.raw.read).start()";
             let mut studio = Command::new("python3");
-            studio.arg0("RobloxStudioBeta.exe").args(["-c", waits]);
+            studio.arg0("RobloxStudioBeta.exe");
+            studio.args(["-c", waits, "-task", "StartClient"]);
             let studio = studio.stdin(Stdio::piped()).spawn()?;
             started.borrow_mut().push((count, studio));
             Ok(())

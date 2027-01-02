@@ -820,6 +820,37 @@ fn only_a_request_that_names_no_credential_may_use_the_studio_login() {
     assert_eq!(login_answer(Err(unprepared)).unwrap_err().0.c, UNSENT);
 }
 
+/// Without any key an upload goes under the login of its Studio; where a
+/// default key is stored that cannot be read, it was meant to go with that.
+#[test]
+fn an_upload_without_a_key_goes_under_the_login_where_no_default_key_is_stored() {
+    if !crate::tests::support::runs_for_a_new_user(
+        "cloud::assets::an_upload_without_a_key_goes_under_the_login_where_no_default_key_is_stored",
+    ) {
+        return;
+    }
+    let bridge = crate::studio::bridge::routing_tests::fixture();
+    let request = serde_json::from_value::<ImageUpload>(json!({ "images": ["a.png"] })).unwrap();
+    let refused = || {
+        UploadRoute::choose(&request, Some(&bridge))
+            .err()
+            .unwrap()
+            .0
+            .m
+    };
+    let login = "without a key the upload goes under the Studio login";
+    let told = refused();
+    assert!(told.contains(login), "{told}");
+
+    let store = crate::app::update::lifecycle_state_dir()
+        .unwrap()
+        .join(crate::cloud::keys::KEYS_FILE);
+    std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+    std::fs::write(&store, "not a store").unwrap();
+    let told = refused();
+    assert!(!told.contains(login), "{told}");
+}
+
 /// Whether an upload request finds an Open Cloud credential where it runs;
 /// without one it goes to the daemon, for the login of its Studio.
 pub(crate) fn has_credential(key_env: &str, oauth_env: Option<&str>) -> bool {

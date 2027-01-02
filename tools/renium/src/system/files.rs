@@ -344,13 +344,13 @@ pub(crate) fn discard_directory(path: &Path) {
 /// Has nothing stand at `path` any more when it returns, for what is written
 /// there next. The deletion goes on in `parent`, as that of
 /// `discard_directory` does.
-pub(crate) fn clear_directory(path: &Path, parent: &Path) -> io::Result<()> {
+pub(crate) fn clear_directory(path: &Path, parent: &Path) -> Result<()> {
     match moved_to_trash(path, parent) {
         Ok(trash) => {
             remove_in_background(trash, parent.to_path_buf());
             Ok(())
         }
-        Err(_) => fs::remove_dir_all(path),
+        Err(_) => reach(path, |at| fs::remove_dir_all(at)),
     }
 }
 
@@ -579,9 +579,9 @@ pub(crate) fn read_json_file<T: DeserializeOwned>(path: &Path) -> Result<T> {
     serde_json::from_slice(json).with_context(|| format!("Invalid JSON in {}", path.display()))
 }
 
-pub(crate) fn read_file_if_present(path: &Path) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_file_if_present(path: &Path) -> Result<Option<Vec<u8>>> {
     if path.is_file() {
-        fs::read(path).map(Some)
+        reach(path, |at| fs::read(at)).map(Some)
     } else {
         Ok(None)
     }
@@ -719,16 +719,18 @@ pub(crate) fn write_utf8_file(path: &Path, content: &str) -> Result<()> {
 
 /// `fs::create_dir_all`, which takes Windows six times as long as this look
 /// where the folder is there already.
-pub(crate) fn make_folder(folder: &Path) -> io::Result<()> {
+pub(crate) fn make_folder(folder: impl AsRef<Path>) -> Result<()> {
+    let folder = folder.as_ref();
     match folder.is_dir() {
         true => Ok(()),
-        false => fs::create_dir_all(folder),
+        false => retry_denied(|| fs::create_dir_all(folder))
+            .with_context(|| format!("Failed to create {}", folder.display())),
     }
 }
 
 pub(crate) fn write_bytes_if_changed(path: &Path, content: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
-        make_folder(parent).with_context(|| format!("Failed to create {}", parent.display()))?;
+        make_folder(parent)?;
     }
 
     write_bytes_if_changed_in_existing_dir(path, content)
@@ -987,11 +989,11 @@ pub(crate) fn retry_denied<T>(act: impl FnMut() -> io::Result<T>) -> io::Result<
     retry_while_denied(20, act)
 }
 
-/// Has `change` change what a kept copy of project files has `at` a path, and
-/// names that where it fails. A virus scan may still hold what was written there
-/// last.
-pub(crate) fn change_kept<T>(at: &Path, change: impl Fn(&Path) -> io::Result<T>) -> Result<T> {
-    retry_denied(|| change(at)).with_context(|| format!("Failed to change {}", at.display()))
+/// What `act` does with the file or folder at `path`, which it names where that
+/// fails. A virus scan may still hold what was just written there.
+pub(crate) fn reach<T>(path: impl AsRef<Path>, act: impl Fn(&Path) -> io::Result<T>) -> Result<T> {
+    let path = path.as_ref();
+    retry_denied(|| act(path)).with_context(|| format!("Could not access {}", path.display()))
 }
 
 /// Whether Windows denies it, as it does while a file is held open: with
@@ -1338,12 +1340,8 @@ pub(crate) fn remove_file_if(path: &Path, check: impl Fn(&Path) -> Result<()>) -
         let _ = fs::remove_file(&removed);
         return checked;
     }
-    match fs::remove_file(path) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => {
-            Err(error).with_context(|| format!("Could not delete {}", path.display()))
-        }
-        _ => Ok(()),
-    }
+    reach(path, |path| unless_gone(fs::remove_file(path)))?;
+    Ok(())
 }
 
 /// `atomic_write_file` of `parts` one after another, without joining them.
@@ -1851,6 +1849,22 @@ pub(crate) fn resolve_link_project_root(raw: &Path) -> Result<PathBuf> {
 mod reach_tests {
     use super::*;
 
+    #[test]
+    fn only_a_module_named_as_a_file_of_another_kind_gets_a_number() {
+        let stem = |name: &str, class: &str| {
+            unique_child_stem(name, class, &mut AHashSet::new(), &mut AHashMap::new())
+        };
+        for (name, class, given) in [
+            ("Main.server", "ModuleScript", "Main.server_2"),
+            ("Main.server", "Script", "Main.server"),
+            ("Main.server", "Folder", "Main.server"),
+            ("Main", "ModuleScript", "Main"),
+            ("Init", "Folder", "Init_2"),
+        ] {
+            assert_eq!(stem(name, class), given, "{name} {class}");
+        }
+    }
+
     /// The short form of a folder, also above something that is not there
     /// yet, is the folder that projects are known by.
     #[cfg(windows)]
@@ -1870,6 +1884,21 @@ mod reach_tests {
         let store = Path::new("Later").join("Workspace.renium");
         assert_eq!(expand_short_names(short.join(&store)), long.join(&store));
         assert_eq!(place_file_path(&short), long);
+    }
+
+    /// A file takes the place of a link to a folder, which keeps what it has.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_takes_the_place_of_a_link_to_a_folder() {
+        let root = crate::tests::support::temp_dir("link-to-folder");
+        fs::create_dir(root.join("folder")).unwrap();
+        fs::write(root.join("folder/kept"), "").unwrap();
+        fs::write(root.join("default.project.json"), r#"{"tree":{}}"#).unwrap();
+        let file = root.join("Main.luau");
+        std::os::unix::fs::symlink("folder", &file).unwrap();
+        write_utf8_file(&file, "return 1").unwrap();
+        assert!(fs::symlink_metadata(&file).unwrap().is_file());
+        assert!(root.join("folder/kept").is_file());
     }
 
     /// What another program reads is moved aside and replaced once it is done.
@@ -1967,5 +1996,19 @@ mod reach_tests {
         forget_reach(&repo);
         assert_eq!(named("../../shared"), repo.join("shared"));
         assert_eq!(copy_root(Path::new("copies"), &lobby), Path::new("copies"));
+    }
+
+    #[test]
+    fn a_file_that_never_gets_into_its_place_leaves_nothing_beside_it() {
+        let folder = crate::tests::support::temp_dir("prepared-file");
+        let path = folder.join("store.renium");
+        fs::write(&path, "held").unwrap();
+        let count = || fs::read_dir(&folder).unwrap().count();
+        let prepared = PreparedFile::of(&path, b"next").unwrap();
+        assert!(prepared.is_some());
+        assert_eq!(count(), 2);
+        drop(prepared);
+        assert_eq!(count(), 1);
+        assert_eq!(fs::read(&path).unwrap(), b"held");
     }
 }

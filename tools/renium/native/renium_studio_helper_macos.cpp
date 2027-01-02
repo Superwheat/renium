@@ -58,7 +58,9 @@ extern "C" bool ReniumKeepPlayerInput();
 extern "C" void ReniumHoldPanels();
 extern "C" void ReniumReleasePanelsAfter(int connection);
 extern "C" void ReniumHoldMouse(bool starts, int connection);
-void ReniumFilm(const std::string& name, double fps, int host, std::uint32_t kind);
+extern "C" bool ReniumPlays();
+static const bool kHearsOfPlay = (renium_history::somebodyPlays = [] { return ReniumPlays(); }, true);
+void ReniumFilm(const std::string& name, double fps, int host, std::uint32_t kind, volatile std::int32_t* limit);
 extern "C" bool ReniumStudioIsActive();
 void ReniumStudioWindow(const std::string&, std::vector<unsigned char>&);
 void ReniumStudioView(const std::string&, std::vector<unsigned char>&);
@@ -2509,14 +2511,29 @@ static bool HandleClient(int client)
     if (request.command == 8)
     {
         const auto fps = std::bit_cast<double>(request.factoryRva);
+        static std::atomic<volatile std::int32_t*> limit{nullptr};
         try
         {
+            // 3 tells where Studio keeps its own limit of pictures a second.
+            if (request.reserved == 3)
+            {
+                std::intptr_t slide = 0;
+                const auto header = MainStudioImage(slide);
+                std::string error = "Studio's image is not there";
+                std::uintptr_t address = 0;
+                if (!header || !ResolveImageData(header, slide, request, request.executeRva, address, error))
+                    throw std::runtime_error(error);
+                limit = reinterpret_cast<volatile std::int32_t*>(address);
+                response.status = 0;
+                WriteExact(client, &response, sizeof(response));
+                return false;
+            }
             // 1 only asks whether this helper records, and a kind comes twice as large.
             if (request.titleLength != 0 || request.executeRva > INT32_MAX || request.reserved > 4 ||
                 (request.reserved != 1 && (path.empty() || (fps != 0 && !(fps >= 1 && fps <= 60)))))
                 throw std::runtime_error("invalid recording request");
             if (request.reserved != 1)
-                ReniumFilm(path, fps, static_cast<int>(request.executeRva), request.reserved / 2);
+                ReniumFilm(path, fps, static_cast<int>(request.executeRva), request.reserved / 2, limit);
             response.status = 0;
         }
         catch (const std::exception& error) { SetError(response, error.what()); }

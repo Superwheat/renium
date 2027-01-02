@@ -490,6 +490,24 @@ fn without_blocks(
 }
 
 #[test]
+fn a_number_keeps_the_digits_that_tell_it_from_another() {
+    for (value, shown) in [
+        (5.012_345, "5.012"),
+        (5.000_123_4, "5.000123"),
+        (0.987_654, "0.988"),
+        (0.001_234_56, "0.00123"),
+        (0.000_123_456, "0.000123"),
+        (-0.25, "-0.25"),
+        (3.0, "3"),
+    ] {
+        assert_eq!(number_text(value), shown, "{value}");
+    }
+    // A whole number of Luau's integers is no float and keeps every digit.
+    let id = json!(9_007_199_254_740_993_i64);
+    assert_eq!(compact_value(&id), id);
+}
+
+#[test]
 fn a_cframe_prints_its_place_and_its_turn_in_degrees() {
     let frame = |turn: [f64; 9]| {
         let components = [&[1.0, 2.5, -3.0][..], &turn].concat();

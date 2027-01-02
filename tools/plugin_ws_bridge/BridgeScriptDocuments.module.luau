@@ -34,7 +34,9 @@ end
 -- After a test Studio puts its 3D view in front of the script somebody was in.
 -- To be called before the test, and the answer once it is over. Studio opens its
 -- command bar again about a second earlier, right after the 3D view came.
-function BridgeScriptDocuments.keepFront(): () -> ()
+-- Whoever plays as it ends stays in the 3D view, else what they press would be
+-- typed into the script.
+function BridgeScriptDocuments.keepFront(isNobodyPlaying: () -> boolean): () -> ()
 	local front = StudioService.ActiveScript
 	local opened: RBXScriptConnection
 	local function comeBack()
@@ -42,7 +44,7 @@ function BridgeScriptDocuments.keepFront(): () -> ()
 			return
 		end
 		opened:Disconnect()
-		if front and StudioService.ActiveScript == nil and findScriptDocument(front) then
+		if front and StudioService.ActiveScript == nil and findScriptDocument(front) and isNobodyPlaying() then
 			task.spawn(pcall, (ScriptEditorService :: any).OpenScriptDocumentAsync, ScriptEditorService, front)
 		end
 	end

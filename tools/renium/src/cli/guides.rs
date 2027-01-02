@@ -317,6 +317,90 @@ mod tests {
     const ASKED: &str = include_str!("guides_asked.txt");
 
     #[test]
+    fn a_guide_is_read_by_its_headings_and_words() {
+        let held = |text: &str| roots(text).into_iter().collect::<Vec<_>>();
+        assert_eq!(
+            held("HTTP and ServerStorage"),
+            ["and", "http", "server", "serverstorag", "storag"]
+        );
+        let guide = "## Build\n```\n# the whole place\nrbx bep\n```\n\n## Empty\n";
+        let found = sections(&[("G.md", guide), ("kinds/ui.md", "# UI\nA page.")]);
+        let found = found.iter().map(|section| {
+            let lines = section.lines.iter().map(|line| line.0);
+            (section.heading, lines.collect::<Vec<_>>())
+        });
+        assert_eq!(
+            found.collect::<Vec<_>>(),
+            [("Build", vec!["# the whole place", "rbx bep"])]
+        );
+    }
+
+    /// What small guides say on a question, and whether that is sure.
+    #[test]
+    fn each_word_of_a_question_says_as_much_as_it_narrows_down() {
+        let ask = |question: &str, guide: &str| {
+            let found = find(question, (&[], false), &[("G.md", guide)]);
+            found.map(|found| (found.calls, found.sure))
+        };
+        let is = |calls: &[&str], sure: bool| {
+            let calls = calls.iter().map(|call| format!("G {call}"));
+            Some((calls.collect::<Vec<_>>(), sure))
+        };
+        let pages = "## How do I do it\nAsk somebody.\n## Pictures of a door\nIt has a handle.\n";
+        for (question, guide, answer) in [
+            // Plain words say nothing, and another word for the same is found too.
+            (
+                "how do I do pictures",
+                pages,
+                is(&["pictures of a door"], false),
+            ),
+            (
+                "how do I take a screenshot",
+                pages,
+                is(&["pictures of a door"], false),
+            ),
+            ("which zebra", pages, None),
+            // It is sure of what it says something on all the words of.
+            ("door handle", pages, is(&["pictures of a door"], true)),
+            (
+                "door handle color",
+                pages,
+                is(&["pictures of a door"], false),
+            ),
+            // Nearly every question is about a script, few about gravity.
+            (
+                "script gravity",
+                "## Scripts\nA script runs.\n## Physics\nThe gravity of a place.\n",
+                is(&["physics"], false),
+            ),
+            (
+                "crate lid",
+                "## Crate one\nIs red.\n## Crate two\nIs blue.\n## Crate three\nIs green.\n## Others\nThe lid opens.\n",
+                is(&["others"], false),
+            ),
+        ] {
+            assert_eq!(ask(question, guide), answer, "{question}");
+        }
+    }
+
+    #[test]
+    fn a_section_is_shown_whole_where_it_fits() {
+        let text = |guide: &str| {
+            let found = find("crate lid", (&[], false), &[("G.md", guide)]);
+            found.unwrap().text
+        };
+        let short = "## Crate lid\nIt opens.\nIt closes.\n";
+        assert_eq!(text(short), short);
+        let filler = "Nothing of it stands here, only words.\n".repeat(60);
+        let long = text(&format!("## Crate lid\n{filler}The lid opens.\n"));
+        assert!(long.contains("\nThe lid opens.\n"), "{long}");
+        let left = filler.lines().count() + 3 - long.lines().count();
+        let more = format!("\n[{left} more lines: rbx docs G crate lid]\n");
+        assert!(long.ends_with(&more), "{long}");
+        assert!(long.len() < TEXT_LIMIT + 100, "{}", long.len());
+    }
+
+    #[test]
     fn questions_lead_to_the_section_that_answers_them() {
         let root = crate::cli::command();
         let (mut first, mut near, mut all, mut wrong) = (0, 0, 0, Vec::new());

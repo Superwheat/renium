@@ -37,8 +37,8 @@ use crate::snapshot::export::SyncedFiles;
 use crate::snapshot::refs::{remap_record_reference_ids, store_service};
 use crate::system::contents::read_own;
 use crate::system::files::{
-    atomic_write_file, discard_directory, path_extension_is, read_file_if_present,
-    service_settings_path, sha256_hex, unique_child_stem,
+    atomic_write_file, discard_directory, make_folder, path_extension_is, reach,
+    read_file_if_present, service_settings_path, sha256_hex, unique_child_stem,
 };
 use crate::system::listing::Listing;
 use crate::system::path_map::PathMap;
@@ -274,7 +274,9 @@ pub(super) fn build_adapters(loaded: &LoadedProject, check: bool) -> Result<()> 
             let mut apply = Vec::new();
             for (adapter, format) in &reversible {
                 let key = adapter_key(adapter);
-                let source_hash = sha256_hex(&fs::read(loaded.root.join(&adapter.source))?);
+                let source_hash = sha256_hex(&reach(loaded.root.join(&adapter.source), |at| {
+                    fs::read(at)
+                })?);
                 let current =
                     adapter_target_bytes_from_root(loaded, &canonical_root, adapter, *format)?;
                 let expected = adapter_target_bytes_from_root(
@@ -346,7 +348,12 @@ pub(super) fn build_adapters(loaded: &LoadedProject, check: bool) -> Result<()> 
                 for service in services {
                     let staged = service_settings_path(&output_stage.root().join(&service));
                     let canonical = service_settings_path(&canonical_root.join(&service));
-                    compare_or_write(&canonical, &fs::read(&staged)?, check, &mut changed)?;
+                    compare_or_write(
+                        &canonical,
+                        &reach(&staged, |at| fs::read(at))?,
+                        check,
+                        &mut changed,
+                    )?;
                 }
             }
         }
@@ -367,7 +374,7 @@ pub(super) fn build_adapters(loaded: &LoadedProject, check: bool) -> Result<()> 
                 if check {
                     changed.push(path_slash(&baseline_path));
                 } else {
-                    fs::remove_file(&baseline_path)?;
+                    reach(&baseline_path, |at| fs::remove_file(at))?;
                 }
             }
         } else if !check {
@@ -376,7 +383,7 @@ pub(super) fn build_adapters(loaded: &LoadedProject, check: bool) -> Result<()> 
                     continue;
                 }
                 let format = adapter_format(adapter)?;
-                let source_bytes = fs::read(loaded.root.join(&adapter.source))?;
+                let source_bytes = reach(loaded.root.join(&adapter.source), |at| fs::read(at))?;
                 let key = adapter_key(adapter);
                 let target_hash = if format.is_reversible() {
                     let Some((_, target_hash)) = baseline_updates.get(&key) else {
@@ -475,7 +482,7 @@ fn prune_stale_adapter_targets(
             if check {
                 changed.push(path_slash(&previous_output));
             } else {
-                fs::remove_file(&previous_output)?;
+                reach(&previous_output, |at| fs::remove_file(at))?;
             }
         }
     }
@@ -1362,7 +1369,7 @@ pub(crate) fn syncback_project_projection(
                 fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
             plan.write(place.folder.join(path.strip_prefix(&folder)?), bytes)?;
         }
-        plan.write(place.store, fs::read(&settings)?)?;
+        plan.write(place.store, reach(&settings, |at| fs::read(at))?)?;
     }
     let mut parts = BTreeMap::new();
     if !documents.is_empty() {
@@ -2244,13 +2251,13 @@ fn syncback_nested_owner(
             for child_index in children[root_index].iter().copied() {
                 let child = extract_projection_subtree(document, child_index)?;
                 let child_destination = root.join(&document.instances[child_index].name);
-                fs::create_dir_all(&child_destination)?;
+                make_folder(&child_destination)?;
                 child.write_file(&service_settings_path(&child_destination))?;
                 for (source_path, source) in
                     reverse_script_plan(&child_destination, (&child, sources, &naming), &|_| false)?
                 {
                     if let Some(parent) = source_path.parent() {
-                        fs::create_dir_all(parent)?;
+                        make_folder(parent)?;
                     }
                     atomic_write_file(&source_path, source.as_bytes())?;
                 }
@@ -3718,10 +3725,8 @@ pub(super) fn plan_adapter_syncback(
         })?;
     }
     let baseline_bytes = serde_json::to_vec_pretty(&baseline)?;
-    let baseline_changed = read_file_if_present(&baseline_path)
-        .with_context(|| format!("Failed to read {}", baseline_path.display()))?
-        .as_deref()
-        != Some(baseline_bytes.as_slice());
+    let baseline_changed =
+        read_file_if_present(&baseline_path)?.as_deref() != Some(baseline_bytes.as_slice());
     Ok(AdapterSyncbackPlan {
         writes,
         baseline_path,
@@ -3789,7 +3794,7 @@ pub(super) fn write_file_transaction(writes: &[(PathBuf, Vec<u8>)]) -> Result<()
     let originals = writes
         .iter()
         .map(|(path, _)| read_file_if_present(path))
-        .collect::<io::Result<Vec<_>>>()?;
+        .collect::<Result<Vec<_>>>()?;
     for (index, (path, bytes)) in writes.iter().enumerate() {
         if let Err(error) = atomic_write_file(path, bytes) {
             let mut rollback_errors = Vec::new();
@@ -3814,7 +3819,7 @@ pub(super) fn write_file_transaction(writes: &[(PathBuf, Vec<u8>)]) -> Result<()
 }
 
 fn model_json_source_is_hierarchical(source: &Path) -> Result<bool> {
-    model_json_bytes_are_hierarchical(&fs::read(source)?)
+    model_json_bytes_are_hierarchical(&reach(source, |at| fs::read(at))?)
 }
 
 pub(super) fn model_json_bytes_are_hierarchical(bytes: &[u8]) -> Result<bool> {

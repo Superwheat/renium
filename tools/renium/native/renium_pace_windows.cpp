@@ -8,6 +8,7 @@
 #include <vector>
 #include "renium_pace_process.h"
 #include "renium_slot_windows.h"
+#include "renium_someone_windows.h"
 #pragma comment(lib, "synchronization.lib")
 #pragma comment(lib, "ws2_32.lib")
 
@@ -20,7 +21,6 @@ struct Parameters {
 static_assert(sizeof(Parameters) == 152);
 
 std::atomic<DWORD> window{0};
-constexpr DWORD kPresentMs = 60'000;
 std::atomic<HANDLE> others[16];
 wchar_t test[64];
 
@@ -186,54 +186,7 @@ int WSAAPI OnClose(SOCKET socket) {
     return realClose(socket);
 }
 
-bool AnyKeyPressed() {
-    bool pressed = false;
-    for (int key = 1; key < 255; ++key) pressed |= GetAsyncKeyState(key) != 0;
-    return pressed;
-}
-
-// When someone last used the keyboard or the mouse. Wine also says so of each
-// window that opens under a pointer at rest.
-DWORD LastUsed() {
-    static const bool wine = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr;
-    static DWORD said = 0, used = ::GetTickCount() - kPresentMs;
-    static POINT pointer{LONG_MIN, LONG_MIN};
-    LASTINPUTINFO input{sizeof(input)};
-    if (!GetLastInputInfo(&input) || input.dwTime == said) return used;
-    said = input.dwTime;
-    POINT now{};
-    GetCursorPos(&now);
-    const auto before = std::exchange(pointer, now);
-    const bool moved = before.x != LONG_MIN && (before.x != now.x || before.y != now.y);
-    if (!wine || AnyKeyPressed() || moved) used = said;
-    return used;
-}
-
-bool LooksFront() {
-    DWORD owner = 0;
-    GetWindowThreadProcessId(GetForegroundWindow(), &owner);
-    const bool present = ::GetTickCount() - LastUsed() < kPresentMs;
-    return present && owner && (owner == GetCurrentProcessId() || owner == window);
-}
-
-// Someone may play or look on while the window is in front and they are there. A
-// frame does not wait to learn that: in Wine all programs ask one server, which
-// can take longer than the frame. While nothing recent is known the test runs in
-// real time.
-bool IsFront() {
-    static std::atomic<std::int64_t> looked{0};
-    static std::atomic<bool> looks{false}, front{true};
-    const auto now = Now();
-    if (now - looked > second) front = true;
-    if (now - looked < second / 20 || looks.exchange(true)) return front;
-    looked = now;
-    const auto look = [](PTP_CALLBACK_INSTANCE, void*) {
-        front = LooksFront();
-        looks = false;
-    };
-    if (!TrySubmitThreadpoolCallback(look, nullptr, nullptr)) look(nullptr, nullptr);
-    return front;
-}
+bool IsFront() { return renium_someone::IsThere(window); }
 
 void Skipped() {
     Wake();

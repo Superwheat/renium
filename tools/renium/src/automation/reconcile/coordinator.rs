@@ -1191,8 +1191,9 @@ pub(crate) fn studio_beside_files(
         .cloned()
         .collect();
     super::replacement::stage_snapshot_paths(folder, &paths, &studio)?;
-    fs::create_dir_all(folder)?;
-    fs::copy(&config.path, folder.join(config.path.strip_prefix(root)?))?;
+    make_folder(folder)?;
+    let copy = folder.join(config.path.strip_prefix(root)?);
+    reach(&config.path, |at| fs::copy(at, &copy))?;
     Ok(Some(services))
 }
 
@@ -1992,19 +1993,24 @@ pub(super) fn deferred_fields(
 }
 
 /// What a push sent of `changed` where it made instances whose values its
-/// summary does not prove.
+/// summary does not prove. A folder itself and what is gone have no values.
 fn made_unproven(
     context: &BoundContext,
     summary: &Map<String, Value>,
-    changed: &HashSet<PathBuf>,
+    (changed, current): (&HashSet<PathBuf>, &ProjectSnapshot),
 ) -> HashSet<PathBuf> {
     let made = summary.get("instanceCreated").and_then(Value::as_f64);
     if made.is_none_or(|made| made == 0.0) {
         return HashSet::new();
     }
+    let is_file = |path: &&PathBuf| {
+        let entry = current.entries.get(*path);
+        matches!(entry, Some(SnapshotEntry::File(_)))
+    };
+    let files = changed.iter().filter(is_file).cloned().collect();
     let none = HashSet::new();
     super::push_flow::zero_capture_verification_paths(
-        context, summary, &none, changed, None, None, false, false,
+        context, summary, &none, &files, None, None, false, false,
     )
 }
 
@@ -4476,7 +4482,7 @@ impl Coordinator {
                 let generated_scopes = generated.entries.keys().cloned().collect::<Vec<_>>();
                 baseline.replace_scopes(root, key, &generated_scopes, &generated)?;
             }
-            let unproven = made_unproven(context, &summary, &changed);
+            let unproven = made_unproven(context, &summary, (&changed, current));
             let sent = (&changed, &unproven);
             let pair = (context, bridge, key);
             unkept::after_live_push(pair, (previous, current), sent, &mut summary);
@@ -5987,5 +5993,41 @@ mod conflict_cover_tests {
         assert!(!record.covered_by_paths(&script));
         let sentence = Conflict::legacy(store_conflict.to_string());
         assert!(sentence.covered_by_paths(&store));
+    }
+}
+
+#[cfg(test)]
+mod prepared_tests {
+    use super::*;
+
+    /// What only a float tells apart is no value to send.
+    #[test]
+    fn a_change_of_studio_holds_equal_values_as_the_files_do() -> Result<()> {
+        let store = |value: f64| {
+            let mut pad = crate::tests::support::settings_instance("pad", "Pad", "Part", Some(0));
+            pad.properties.insert("Transparency".into(), json!(value));
+            let root =
+                crate::tests::support::settings_instance("root", "Workspace", "Workspace", None);
+            crate::tests::support::settings_document(vec![root, pad])
+        };
+        let path = PathBuf::from("instances/Workspace.renium");
+        let held = SnapshotEntry::file(encode_settings_bytecode(&store(0.7))?);
+        let merged = ProjectSnapshot {
+            entries: [(path.clone(), held)].into_iter().collect(),
+        };
+        for is_changed in [true, false] {
+            let mut changes = MergeChanges::default();
+            changes.studio.extend(is_changed.then(|| path.clone()));
+            let there = store(f64::from(0.7f32));
+            changes.aligned_studio.insert(path.clone(), there);
+            let prepared =
+                prepared_studio_settings_changes(&merged, &mut changes, StoresRead::Whole)?;
+            assert_eq!(prepared.contains_key(&path), is_changed);
+            for change in prepared.values() {
+                let was = &change.previous.instances[1].properties["Transparency"];
+                assert_eq!(*was, json!(0.7));
+            }
+        }
+        Ok(())
     }
 }

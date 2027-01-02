@@ -110,8 +110,14 @@ fn changed_field_scan_knows_class_defaults_and_asset_spellings() {
         "Studio's own service state the project never carries"
     );
     let workspace = place.get_by_ref(place.root().children()[0]).unwrap();
-    for kept in ["Gravity", "CollisionGroupData"] {
-        assert!(workspace.properties.contains_key(&kept.into()));
+    for (name, kept) in [
+        ("Gravity", true),
+        ("CollisionGroupData", true),
+        ("SignalBehavior", false),
+        ("WorldPivotData", false),
+    ] {
+        let held = workspace.properties.contains_key(&name.into());
+        assert_eq!(held, kept, "{name}");
     }
     let groups = |base64: &str| {
         let value = json!({"_type": "BinaryString", "base64": base64});
@@ -174,6 +180,40 @@ fn changed_field_scan_knows_class_defaults_and_asset_spellings() {
         changed_fields_of(Some("Decal"), &url, &other, false).len(),
         1
     );
+}
+
+#[test]
+fn a_text_a_hull_and_a_turn_are_no_noise_of_a_save() {
+    let url = |id: &str| {
+        let text = format!("http://www.roblox.com/asset/?id={id}");
+        Map::from_iter([("Value".to_string(), json!(text))])
+    };
+    let uri = Map::from_iter([("Value".to_string(), json!("rbxassetid://5"))]);
+    assert_eq!(
+        changed_fields_of(Some("StringValue"), &url("5"), &uri, false).len(),
+        1,
+        "a text is no asset"
+    );
+    let hull = crate::settings::equivalence::reflection_default_settings_value(
+        rbx_reflection_database::get().unwrap(),
+        "MeshPart",
+        "PhysicalConfigData",
+    );
+    let mesh = Map::from_iter([("MeshId".to_string(), json!("rbxassetid://5"))]);
+    let mut cooked = mesh.clone();
+    cooked.extend(hull.map(|hull| ("PhysicalConfigData".to_string(), hull)));
+    assert_eq!(cooked.len(), 2);
+    let changed = changed_fields_of(Some("MeshPart"), &cooked, &mesh, false);
+    assert_eq!(changed.len(), 1, "a hull is none that is left out");
+    let placed = |at: usize, by: f64| {
+        let mut own = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        own[at] += by;
+        json!({"_type": "CFrame", "components": own})
+    };
+    for (at, by, noise) in [(0, 5e-4, true), (0, 2e-3, false), (4, 5e-4, false)] {
+        let same = field_noise(Some(&placed(at, 0.0)), Some(&placed(at, by)));
+        assert_eq!(same, noise, "{at} by {by}");
+    }
 }
 
 /// `compare` of DOMs at hand.
@@ -439,6 +479,20 @@ fn full_diff_skips_engine_managed_values_and_migration_markers() {
     )
     .unwrap();
     assert_eq!(off["changed"], 1, "a weld that is off: {off}");
+    for absent in ["oneSidedProperties", "notCapturedProjectProperties"] {
+        assert!(off.get(absent).is_none(), "{off}");
+    }
+    for (before, after) in [(true, false), (false, true)] {
+        let unified = compare(
+            lighting_fixture(1, 4, before, None),
+            lighting_fixture(1, 5, after, None),
+            &services,
+            &args(&[]),
+        )
+        .unwrap();
+        let managed = &unified["engineManagedProperties"]["Technology"];
+        assert_eq!(managed, 1, "{before} {after}: {unified}");
+    }
     let legacy = compare(
         lighting_fixture(1, 4, false, None),
         lighting_fixture(1, 5, false, None),
@@ -456,6 +510,28 @@ fn full_diff_skips_engine_managed_values_and_migration_markers() {
             .get("Technology")
             .is_none()
     );
+}
+
+#[test]
+fn a_comparison_of_named_properties_tells_no_attribute() {
+    let place = |seen: f32, wave: i32| {
+        let attributes = [("Wave".to_string(), Variant::Int32(wave))];
+        let part = InstanceBuilder::new("Part")
+            .with_property("Transparency", seen)
+            .with_property("Reflectance", seen)
+            .with_property("Attributes", Attributes::from_iter(attributes));
+        let workspace = InstanceBuilder::new("Workspace").with_child(part);
+        WeakDom::new(InstanceBuilder::new("DataModel").with_child(workspace))
+    };
+    let services = BTreeSet::from(["Workspace".to_string()]);
+    for (extra, told) in [
+        (&[][..], "Reflectance, Transparency, @Wave"),
+        (&["--props", "Transparency"], "Transparency"),
+    ] {
+        let result = compare(place(0.0, 1), place(0.5, 2), &services, &args(extra)).unwrap();
+        let expected = format!("changed Part Workspace.Part: {told}");
+        assert_eq!(result["differences"][0], expected, "{result}");
+    }
 }
 
 /// One store was written again since Studio knows a member, another was not.
@@ -1153,4 +1229,158 @@ fn differences_in_words_name_the_tags_and_the_number_that_changed() {
     let text = crate::project::place_diff_words::text(&result, &sides, None);
     assert!(text.contains("Size.y 12.34561 -> 12.34562"), "{text}");
     assert!(text.contains("tags -#Old +#New"), "{text}");
+}
+
+/// Rows of a place: the id, the name, the class, the row above and a value.
+type PlaceRow<'a> = (&'a str, &'a str, &'a str, usize, i32);
+
+/// The ids the rows of `after` have once what moved since `before` is paired.
+fn paired_ids(before: &[PlaceRow<'_>], after: &[PlaceRow<'_>]) -> Vec<String> {
+    paired_ids_beside(before, after, 0)
+}
+
+/// Those ids where each row holds so many values more, the same everywhere.
+fn paired_ids_beside(before: &[PlaceRow<'_>], after: &[PlaceRow<'_>], alike: usize) -> Vec<String> {
+    let [before, mut after] = [before, after].map(|rows| {
+        use crate::tests::support::{settings_document, settings_instance};
+        let root = settings_instance("root", "Workspace", "Workspace", None);
+        let rows = rows.iter().map(|(id, name, class, above, value)| {
+            let mut row = settings_instance(*id, *name, *class, Some(*above));
+            row.properties.insert("Value".into(), json!(value));
+            let alike = (0..alike).map(|at| (format!("Same{at}"), json!(at)));
+            row.properties.extend(alike);
+            row
+        });
+        settings_document(std::iter::once(root).chain(rows).collect())
+    });
+    moves::pair_moved(&before, &mut after);
+    let rows = after.instances.into_iter().skip(1);
+    rows.map(|row| row.settings_id).collect()
+}
+
+#[test]
+fn of_folders_alike_each_is_the_one_with_the_same_in_it() {
+    let before = [
+        ("a", "A", "Folder", 0, 0),
+        ("a1", "One", "Folder", 1, 1),
+        ("b", "B", "Folder", 0, 0),
+        ("b1", "One", "Folder", 3, 2),
+    ];
+    let after = [
+        ("x", "X", "Folder", 0, 0),
+        ("x1", "One", "Folder", 1, 2),
+        ("y", "Y", "Folder", 0, 0),
+        ("y1", "One", "Folder", 3, 1),
+    ];
+    assert_eq!(paired_ids(&before, &after), ["b", "b1", "a", "a1"]);
+}
+
+#[test]
+fn one_is_told_as_moved_only_where_most_of_it_and_what_holds_it_is_known() {
+    let renamed = |class| {
+        let [before, after] = [("a", "Old", class, 0, 1), ("x", "New", class, 0, 2)];
+        paired_ids_beside(&[before], &[after], 4)
+    };
+    assert_eq!(renamed("Folder"), ["a"]);
+    assert_eq!(renamed("ModuleScript"), ["x"], "scripts go by their texts");
+
+    let filled = |id: &'static str, name: &'static str, inside: [&'static str; 4], from: i32| {
+        let rows = inside.into_iter().zip(from..);
+        let rows = rows.map(|(name, value)| (name, name, "Folder", 1, value));
+        let mut all = vec![(id, name, "Folder", 0, 0)];
+        all.extend(rows);
+        all
+    };
+    let before = filled("a", "A", ["Lamp", "a1", "a2", "a3"], 1);
+    let after = filled("x", "X", ["Lamp", "x1", "x2", "x3"], 11);
+    let ids = |rows: &[PlaceRow<'_>]| {
+        let ids = rows.iter().map(|row| row.0.to_string());
+        ids.collect::<Vec<_>>()
+    };
+    let mut after_ids = after.clone();
+    after_ids[1].0 = "other";
+    let found = paired_ids_beside(&before, &after_ids, 4);
+    assert_eq!(
+        found,
+        ids(&after_ids),
+        "a folder with others in it is a new one"
+    );
+    assert_eq!(paired_ids(&before, &after_ids), ids(&after_ids));
+}
+
+#[test]
+fn many_renamed_folders_are_found_whatever_the_order_in_them() {
+    let side = |id: &str, flipped: bool| {
+        let rows = (0..60).flat_map(|folder| {
+            let above = folder as usize * 3 + 1;
+            let mut inside = [("One", folder), ("Two", folder + 100)];
+            if flipped {
+                inside.reverse();
+            }
+            let own = (format!("{id}{folder}"), format!("{id} {folder}"), 0, 0);
+            let inside = inside.map(|(name, value)| {
+                (
+                    format!("{id}{folder}{name}"),
+                    name.to_string(),
+                    above,
+                    value,
+                )
+            });
+            std::iter::once(own).chain(inside)
+        });
+        rows.collect::<Vec<_>>()
+    };
+    let [before, after] = [side("a", false), side("b", true)];
+    let [before, after] = [&before, &after].map(|rows| {
+        let rows = rows
+            .iter()
+            .map(|(id, name, above, value)| (id.as_str(), name.as_str(), "Folder", *above, *value));
+        rows.collect::<Vec<_>>()
+    });
+    let expected =
+        (0..60).flat_map(|at| [format!("a{at}"), format!("a{at}Two"), format!("a{at}One")]);
+    assert_eq!(paired_ids(&before, &after), expected.collect::<Vec<_>>());
+}
+
+#[test]
+fn a_folder_with_other_things_in_it_is_another_one() {
+    for (names, class) in [
+        (["V", "W", "X", "Y", "Z"], "Folder"),
+        (["A", "B", "C", "D", "E"], "Model"),
+    ] {
+        let inside = ["A", "B", "C", "D", "E"];
+        let mut before = vec![("old", "Old", "Folder", 0, 0)];
+        before.extend(inside.map(|name| (name, name, "Folder", 1, 7)));
+        let mut after = vec![("new", "New", "Folder", 0, 0)];
+        let ids = ["n1", "n2", "n3", "n4", "n5"];
+        after.extend(
+            ids.iter()
+                .zip(names)
+                .map(|(id, name)| (*id, name, class, 1, 7)),
+        );
+        assert_eq!(paired_ids(&before, &after)[0], "new", "{names:?} {class}");
+    }
+}
+
+#[test]
+fn an_instance_is_only_one_of_two_that_are_like_it() {
+    let before = [("a", "A", "Folder", 0, 1)];
+    let after = [("x", "X", "Folder", 0, 1), ("y", "Y", "Folder", 0, 1)];
+    assert_eq!(paired_ids(&before, &after), ["a", "y"]);
+    // So is one in a folder that was found.
+    let before = [("a", "A", "Folder", 0, 1), ("a1", "In", "Folder", 1, 2)];
+    let after = [
+        ("x", "X", "Folder", 0, 1),
+        ("x1", "In", "Folder", 1, 2),
+        ("x2", "In", "Folder", 1, 3),
+    ];
+    assert_eq!(paired_ids(&before, &after), ["a", "a1", "x2"]);
+    // And it stays that one where another like it stood elsewhere.
+    let before = [
+        ("a", "A", "Folder", 0, 1),
+        ("a1", "In", "Folder", 1, 2),
+        ("b", "In", "Folder", 0, 2),
+    ];
+    let after = [("x", "X", "Folder", 0, 1), ("x1", "In", "Folder", 1, 2)];
+    assert_eq!(paired_ids(&before, &after), ["a", "a1"]);
 }

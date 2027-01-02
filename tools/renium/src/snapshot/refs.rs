@@ -313,3 +313,26 @@ fn rewrite_record_reference_ids(
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reference_keeps_the_id_it_names_whatever_row_it_gives() {
+        let named = |reference: Value| {
+            let mut record = Map::from_iter([("Value".to_string(), reference)]);
+            rewrite_record_reference_ids(
+                &mut record,
+                Some(&["first", "second"]),
+                None,
+                false,
+                None,
+            );
+            record["Value"]["settingsId"].clone()
+        };
+        assert_eq!(named(json!({"_type": "Ref", "instanceIndex": 2})), "second");
+        let both = json!({"_type": "Ref", "instanceIndex": 2, "settingsId": "own"});
+        assert_eq!(named(both), "own");
+    }
+}

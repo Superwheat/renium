@@ -1612,6 +1612,14 @@ mod tests {
         serde_json::from_value(items).unwrap()
     }
 
+    #[test]
+    fn a_window_a_person_waits_for_does_not_stay_out_of_sight() {
+        let told = crate::tests::support::native_test("renium-opened-windows-test")
+            .output()
+            .expect("the native test runs");
+        assert!(told.status.success(), "{told:?}");
+    }
+
     fn drawn(
         widget: &str,
         size: [f64; 2],

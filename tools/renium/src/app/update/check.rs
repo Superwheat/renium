@@ -438,6 +438,7 @@ mod reservation_tests {
         assert!(!looks.exists(), "what is known is not looked up again");
 
         *github.lock().unwrap() = ("99.0.0", manifest("99.0.0"));
+        // An agent's command looks again once the answer is old.
         age();
         assert_eq!(cached_latest_version(), (Some(running.into()), false));
         crate::app::update::check_agent_update();
@@ -503,10 +504,10 @@ mod reservation_tests {
             .unwrap()
             .unwrap()
             .cancel();
-        assert!(
-            reserve_refresh_at(path, REFRESH_RESERVATION_MS + 101)
-                .unwrap()
-                .is_some()
-        );
+        // Each leaves its own time alone, also after the clock went back.
+        for now in [REFRESH_RESERVATION_MS + 101, 7, REFRESH_RESERVATION_MS + 7] {
+            drop(reserve_refresh_at(path.clone(), now).unwrap().unwrap());
+            assert_eq!(fs::read_to_string(&path).unwrap(), now.to_string());
+        }
     }
 }

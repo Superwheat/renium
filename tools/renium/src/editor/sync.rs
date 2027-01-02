@@ -411,7 +411,10 @@ pub(super) mod transaction_recovery_tests {
             plugin_session_id: Some("original-plugin-session".into()),
             active: true,
             package_mutation: true,
+            #[cfg(any(windows, target_os = "macos"))]
             package_dialog: None,
+            #[cfg(not(any(windows, target_os = "macos")))]
+            package_dialog: crate::studio::input::watch_package_changes_dialog(0).ok(),
             auto_desynced_packages: vec!["Workspace.Package".into()],
             auto_desynced_package_targets: vec![EditorPackageTarget {
                 path_segments: vec!["Workspace".into(), "Package".into()],
@@ -1725,6 +1728,7 @@ pub(super) mod transaction_recovery_tests {
             assert!(tx.rollback_response(json!({"state":state}), None).is_err());
             assert_eq!(tx.auto_desynced_package_targets.len(), 1);
             assert_eq!(tx.active, !matches!(state, "committed" | "notFound"));
+            assert!(tx.active || tx.package_dialog.is_none());
             tx.active = false;
         }
         let bridge = fixture();
@@ -11898,6 +11902,61 @@ fn log_change_set_composition(
 #[cfg(test)]
 pub(crate) mod sync_tests {
 
+    /// A store that changed during a push keeps what it has and gets those
+    /// scripts of the push that it lacks and whose files are still there.
+    #[test]
+    fn a_store_written_during_a_push_gets_the_scripts_that_are_still_there() {
+        use crate::tests::support::{settings_document, settings_instance};
+        let root = crate::tests::support::project_dir("stores-written-meanwhile");
+        let source = root.join("src/ServerStorage");
+        fs::create_dir_all(&source).unwrap();
+        let mut changes = EditorChangeSet::default();
+        for name in ["Kept", "Gone"] {
+            let file = source.join(format!("{name}.luau"));
+            if name == "Kept" {
+                fs::write(&file, "return 1").unwrap();
+            }
+            changes.history_entries.push(EditorHistoryEntry {
+                service: "ServerStorage".into(),
+                source_path: Some(file),
+                settings_id: Some(name.into()),
+                path_segments: ["ServerStorage", name].map(String::from).into(),
+                path_ordinals: vec![1, 1],
+                class_name: "ModuleScript".into(),
+                source_key: None,
+                settings_before: None,
+            });
+        }
+        let store = |names: &[&str]| {
+            let above = settings_instance("root", "ServerStorage", "ServerStorage", None);
+            let scripts =
+                (names.iter()).map(|name| settings_instance(*name, *name, "ModuleScript", Some(0)));
+            settings_document(std::iter::once(above).chain(scripts).collect())
+        };
+        let sent = Arc::new(store(&["Kept", "Gone"]));
+        let writes = ["lacks", "has"].map(|at| {
+            let path = root.join(format!("instances/{at}.renium"));
+            let held: &[&str] = if at == "has" {
+                &["Kept", "Own"]
+            } else {
+                &["Own"]
+            };
+            store(held).write_file(&path).unwrap();
+            EditorSettingsWrite::whole(path, None, Arc::clone(&sent))
+        });
+        let filled = with_sent_scripts(&changes, writes.into(), (&root, &root)).unwrap();
+        let [filled] = &filled[..] else {
+            panic!("{} stores", filled.len());
+        };
+        assert!(filled.path.ends_with("lacks.renium"));
+        let held =
+            crate::settings::bytecode::decode_settings_bytecode(filled.store_bytes().unwrap())
+                .unwrap();
+        let names = held.instances.iter().map(|row| row.name.as_str());
+        let names = names.collect::<Vec<_>>();
+        assert_eq!(names, ["ServerStorage", "Own", "Kept"]);
+    }
+
     #[test]
     fn a_large_transaction_goes_to_studio_in_parts_below_the_limit_of_a_message() {
         let source = "x".repeat(MAX_BRIDGE_CHUNK_BYTES / 3);
@@ -11918,7 +11977,8 @@ pub(crate) mod sync_tests {
                 "totalChunks": parts.len(), "rowCount": 8,
             })
         );
-        assert!(parts.len() > 2, "{}", parts.len());
+        // No more parts than it takes.
+        assert!(parts.iter().map(Vec::len).eq([2, 2, 2, 2]));
         for part in &parts {
             let length = serde_json::to_vec(part).unwrap().len();
             assert!(length <= MAX_BRIDGE_CHUNK_BYTES, "{length}");
@@ -11928,6 +11988,44 @@ pub(crate) mod sync_tests {
         assert!(order.eq((0..8).map(Some)));
         assert_eq!(rows[6]["kind"], "source");
         assert_eq!(rows[7]["kind"], "property");
+
+        let alone = "x".repeat(MAX_BRIDGE_CHUNK_BYTES);
+        let (_, parts) = EditorTransaction::chunk_parameters(json!({
+            "sourceChanges": [{ "source": alone }, { "source": "x" }],
+        }))
+        .unwrap();
+        assert!(parts.iter().map(Vec::len).eq([1, 1]));
+    }
+
+    /// A model that is placed takes the models in it along.
+    #[test]
+    fn the_places_of_imported_models_are_set_from_the_outside_in() {
+        let mut import = replacement_fixture();
+        import.groups[0].service = "Workspace".into();
+        import.groups[0].additive = false;
+        let placed = |path: &[&str]| {
+            let mut change = model_pivot(path);
+            (change.properties).insert("WorldPivot".into(), json!({ "at": path.len() }));
+            change
+        };
+        let changes = EditorChangeSet {
+            property_changes: vec![
+                placed(&["Workspace", "House", "Room", "Lamp"]),
+                placed(&["Workspace", "House"]),
+                placed(&["Workspace", "House", "Room"]),
+            ],
+            ..Default::default()
+        };
+        let services = vec!["Workspace".to_string()];
+        let sent = EditorTransaction::parameters(&changes, Some(&import), "id", services, None);
+        let places = sent["postCommitPropertyChanges"].as_array().unwrap();
+        let depths = places
+            .iter()
+            .map(|change| &change["properties"]["WorldPivot"]["at"]);
+        assert!(
+            depths.eq([2, 3, 4].map(|depth| json!(depth)).iter()),
+            "{sent}"
+        );
     }
 
     #[test]
@@ -13220,6 +13318,142 @@ pub(crate) mod sync_tests {
     }
 
     #[test]
+    fn a_package_may_be_moved_turned_and_hidden_where_it_stands() {
+        let classes = ["Model", "Part", "Frame", "ScreenGui"];
+        let own = [
+            "WorldPivot",
+            "CFrame",
+            "Position",
+            "Orientation",
+            "Rotation",
+            "Enabled",
+        ];
+        let allowed = |class: &str| {
+            let names = own.into_iter();
+            names
+                .filter(|name| package_root_property_is_override(class, name))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            classes.map(allowed),
+            [
+                &["WorldPivot"][..],
+                &["CFrame", "Position", "Orientation"],
+                &["Position", "Rotation"],
+                &["Enabled"],
+            ]
+        );
+        for class in ["ParticleEmitter", "Folder"] {
+            assert!(allowed(class).is_empty(), "{class}");
+        }
+    }
+
+    #[test]
+    fn a_named_folder_takes_the_mapped_ones_inside_it_along() {
+        use crate::cli::ProjectSourceArgs;
+
+        let root = crate::tests::support::temp_dir("named-folder-with-another");
+        let folders = ["src/shared", "src/inner"].map(|folder| root.join(folder));
+        for folder in &folders {
+            fs::create_dir_all(folder).unwrap();
+        }
+        fs::write(root.join("src/shared/Balance.luau"), "return 1\n").unwrap();
+        fs::write(root.join("src/inner/Hidden.luau"), "return 2\n").unwrap();
+        fs::write(
+            root.join("renium.project.jsonc"),
+            r#"{"schemaVersion":1,"tree":{"ReplicatedStorage":{"Shared":{"$path":"src/shared"}},"ServerStorage":{"Inner":{"$path":"src/inner"}}}}"#,
+        )
+        .unwrap();
+        let loaded = config::load_project(Some(&root.join("renium.project.jsonc")), None).unwrap();
+        let stage = config::stage_project(&loaded).unwrap();
+        let found = |named: &str| {
+            let named = [root.join(named)];
+            let found = named_push_folders(&loaded, &named, stage.root(), &HashSet::new()).unwrap();
+            (found.subtrees, found.services.len(), found.staged.len())
+        };
+        let (mut below, services, staged) = found("src");
+        below.sort_by_key(|folder| folders.iter().position(|one| one == folder));
+        assert_eq!((below, services, staged), (folders.to_vec(), 1, 2));
+        assert_eq!(found("src/shared/Balance.luau"), (Vec::new(), 0, 0));
+        assert_eq!(found("src/shared"), (folders[..1].to_vec(), 0, 1));
+        let inside = NamedPushFolders {
+            subtrees: vec![root.join("src/shared")],
+            services: vec![root.join("src"), root.join("src/shared/deep")],
+            ..Default::default()
+        };
+        for (file, covered) in [
+            ("shared/A", true),
+            ("other/A", false),
+            ("shared/deep/A", false),
+        ] {
+            assert_eq!(
+                inside.cover(&root.join("src").join(file)),
+                covered,
+                "{file}"
+            );
+        }
+        let mut args = PushEditorChangesArgs::new(
+            ProjectSourceArgs {
+                project_root: root.clone(),
+                src_root: PathBuf::from("src"),
+            },
+            BridgeConnectionArgs::local(0.1),
+        );
+        args.changed_paths.push(root.join("src"));
+        let (changes, _) = collect_project_editor_changes(&args).unwrap();
+        let sent = (changes.source_changes.iter())
+            .map(|change| change.path_segments.join("."))
+            .collect::<BTreeSet<_>>();
+        let scripts = [
+            "ReplicatedStorage.Shared.Balance",
+            "ServerStorage.Inner.Hidden",
+        ];
+        assert_eq!(sent, scripts.map(String::from).into());
+    }
+
+    #[test]
+    fn a_check_of_scripts_that_the_project_does_not_have_says_so() {
+        use crate::cli::ProjectSourceArgs;
+
+        let root = crate::tests::support::project_dir("check-without-scripts");
+        fs::create_dir_all(root.join("src/ReplicatedStorage")).unwrap();
+        fs::create_dir_all(root.join("other")).unwrap();
+        fs::write(root.join("other/Mine.luau"), "return 1\n").unwrap();
+        let args = |verify: bool, verify_sources: bool| {
+            let mut args = PushEditorChangesArgs::new(
+                ProjectSourceArgs {
+                    project_root: root.clone(),
+                    src_root: PathBuf::from("src"),
+                },
+                BridgeConnectionArgs::local(0.1),
+            );
+            args.changed_paths.push(root.join("other/Mine.luau"));
+            (args.verify, args.verify_sources) = (verify, verify_sources);
+            args
+        };
+        let changes = EditorChangeSet::default();
+        for (verify, sources, refused) in [
+            (true, false, true),
+            (false, true, true),
+            (false, false, false),
+        ] {
+            let checked = validate_source_verification_selection(&args(verify, sources), &changes);
+            assert_eq!(checked.is_err(), refused, "{verify} {sources}");
+        }
+        let bridge = crate::studio::bridge::routing_tests::fixture();
+        let refused = push_selected_editor_changes(args(true, false), &bridge).unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("None of the requested scripts matched"),
+            "{refused:#}"
+        );
+        let checked = verify_editor_sources_only(&bridge, &changes).unwrap();
+        assert_eq!(
+            (&checked["pushed"], &checked["sourceVerified"]),
+            (&json!(false), &json!(0))
+        );
+    }
+
+    #[test]
     fn a_named_file_that_is_no_script_pushes_only_the_instance_it_makes() {
         use crate::cli::ProjectSourceArgs;
 
@@ -13293,6 +13527,10 @@ pub(crate) mod sync_tests {
                 .iter()
                 .all(|change| change.mode == "upsertInstances" && !change.allow_deletes),
             "a metadata file does not reconcile its service"
+        );
+        assert!(
+            described.whole_instances.is_empty(),
+            "nor what stands below the instance it describes"
         );
         let paths = described
             .instance_changes
@@ -13637,6 +13875,16 @@ pub(crate) mod sync_tests {
         defer_imported_native_root_rows(&mut untouched, None);
         assert!(untouched.deferred_native_rows.is_empty());
         assert_eq!(untouched.property_changes.len(), 1);
+        let mut elsewhere = row(
+            &["Workspace", "Mesh"],
+            "MeshPart",
+            &[("MeshId", json!("rbxassetid://2"))],
+        );
+        elsewhere.service = "Workspace".into();
+        untouched.property_changes = vec![elsewhere];
+        defer_imported_native_root_rows(&mut untouched, Some(&import));
+        assert!(untouched.deferred_native_rows.is_empty());
+        assert_eq!(untouched.property_changes[0].properties.len(), 1);
 
         let target = json!({"_type": "Ref", "settingsId": "target"});
         let mut reference = row(
@@ -15637,5 +15885,28 @@ mod named_script_tests {
         let err = handle_bulk_fallback_capture(&summary, Some(&mut tx))
             .expect_err("rollback failure must propagate instead of being discarded");
         assert!(!err.to_string().is_empty());
+    }
+
+    /// The hold of a review is for everything but script files by name.
+    #[test]
+    fn a_push_is_of_named_scripts_where_it_names_nothing_else() {
+        let root = crate::tests::support::project_dir("push-named-alone");
+        for (named, beside, alone) in [
+            (&["A.luau", "b/C.lua"][..], false, true),
+            (&["A.luau"], true, false),
+            (&["A.luau", "instances/Workspace.renium"], false, false),
+            (&["src"], false, false),
+            (&[], false, false),
+        ] {
+            let project = ProjectSourceArgs {
+                project_root: root.clone(),
+                src_root: PathBuf::from("src"),
+            };
+            let mut args =
+                PushEditorChangesArgs::new(project, BridgeConnectionArgs::default_connection());
+            args.paths = named.iter().map(PathBuf::from).collect();
+            (args.target_settings_ids).extend(beside.then(|| "editor:1".to_string()));
+            assert_eq!(only_named_scripts(&args), alone, "{named:?}");
+        }
     }
 }

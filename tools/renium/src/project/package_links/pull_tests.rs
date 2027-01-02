@@ -6,7 +6,10 @@ use crate::snapshot::export::{
 
 const SERVICE: &str = "ReplicatedStorage";
 
-fn prepare_pull(root: &Path, services: &[&str]) -> ExportProjectStage {
+pub(in crate::project::package_links) fn prepare_pull(
+    root: &Path,
+    services: &[&str],
+) -> ExportProjectStage {
     let services = services
         .iter()
         .map(|service| (*service).to_string())
@@ -22,7 +25,7 @@ fn finish_pull(root: &Path, stage: ExportProjectStage) -> Result<PublishedProjec
     finish_export_publication(Some(stage), root, false, None, || Ok(()))
 }
 
-fn local_package_fixture(name: &str) -> PathBuf {
+pub(in crate::project::package_links) fn local_package_fixture(name: &str) -> PathBuf {
     let root = temp_dir(name);
     fs::write(
         root.join("renium.project.jsonc"),
@@ -217,6 +220,13 @@ fn a_pull_has_the_lock_of_the_links_beside_its_copy() {
 }
 
 #[test]
+fn only_an_empty_binary_string_is_no_part_of_a_package() {
+    let empty = |kind: &str| json!({"_type": kind, "base64": ""});
+    let ignored = |kind| fingerprint_ignored("Part", "Own", &empty(kind));
+    assert_eq!(["BinaryString", "SharedString"].map(ignored), [true, false]);
+}
+
+#[test]
 fn a_folder_made_for_a_restored_file_is_named_with_it() {
     use super::super::pull::{capture_restore_baseline, changed_restore_baseline};
 
@@ -260,7 +270,11 @@ fn pull_cannot_remove_an_identity_referenced_by_an_unpulled_service() {
     let error = finish_pull(&root, stage)
         .err()
         .expect("a dangling external reference must abort the pull");
-    assert!(format!("{error:#}").contains("referenc"), "{error:#}");
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("is still referenced by a store that is not loaded. "),
+        "{error}"
+    );
     assert_eq!(fs::read(store).unwrap(), before);
     let _ = fs::remove_dir_all(root);
 }

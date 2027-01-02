@@ -1581,3 +1581,51 @@ fn names_nothing(value: &Value) -> bool {
         is_reference_object(reference) && !selectors.any(|key| reference.contains_key(*key))
     })
 }
+
+#[cfg(test)]
+mod follow_tests {
+    use super::*;
+    use crate::tests::support::{settings_document, settings_instance};
+
+    #[test]
+    fn a_store_changes_only_where_a_reference_in_it_has_another_way_to_go() {
+        let workspace = |name: &str| {
+            settings_document(vec![
+                settings_instance("root", "Workspace", "Workspace", None),
+                settings_instance("door", name, "Part", Some(0)),
+                settings_instance("lamp", "Lamp", "Part", Some(0)),
+            ])
+        };
+        let before = workspace("Door");
+        let mut now = workspace("Gate");
+        (now.instances).push(settings_instance("new", "New", "Part", Some(0)));
+        let changed = |id: &str, name: &str| {
+            let mut holder = settings_instance("holder", "Holder", "ObjectValue", Some(0));
+            let value = json!({
+                "_type": "Ref", "settingsId": id, "pathSegments": ["Workspace", name],
+                "pathOrdinals": [1, 1],
+            });
+            holder.properties.insert("Value".into(), value);
+            let root = settings_instance("root", "Lighting", "Lighting", None);
+            let mut documents = BTreeMap::from([
+                ("Workspace".to_string(), now.clone()),
+                (
+                    "Lighting".to_string(),
+                    settings_document(vec![root, holder]),
+                ),
+            ]);
+            let followed = follow_edits_of_steps(
+                &BTreeMap::from([("Workspace".to_string(), &before)]),
+                &BTreeMap::new(),
+                &mut documents,
+                &PlacedStores::default(),
+            );
+            let value = &documents["Lighting"].instances[1].properties["Value"];
+            let leads_to = value["pathSegments"][1].as_str().unwrap().to_string();
+            (followed.changed.contains("Lighting"), leads_to)
+        };
+        assert_eq!(changed("lamp", "Lamp"), (false, "Lamp".to_string()));
+        assert_eq!(changed("new", "New"), (false, "New".to_string()));
+        assert_eq!(changed("door", "Door"), (true, "Gate".to_string()));
+    }
+}

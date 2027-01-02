@@ -33,6 +33,16 @@
 
 extern "C" __declspec(dllexport) const std::uint32_t ReniumSerializerAbiVersion = ReniumSerializerVersion;
 
+// The part of Renium that looks after Studio's windows keeps this event.
+static const bool kHearsOfPlay = (renium_history::somebodyPlays = [] {
+    wchar_t name[64]{};
+    std::swprintf(name, ARRAYSIZE(name), L"Local\\renium-plays-%lu", GetCurrentProcessId());
+    const HANDLE told = OpenEventW(SYNCHRONIZE, FALSE, name);
+    const bool plays = told && WaitForSingleObject(told, 0) == WAIT_OBJECT_0;
+    if (told) CloseHandle(told);
+    return plays;
+}, true);
+
 // Only a Studio without a window is asked for this here.
 static bool holdsForeground() { return false; }
 

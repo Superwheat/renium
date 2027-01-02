@@ -372,7 +372,7 @@ fn reuse_verified_full_push(
 
 /// Writes the record of the last sync again from what is `held` of it, where
 /// that is gone (`git clean`).
-fn write_lost_record(
+pub(super) fn write_lost_record(
     context: &BoundContext,
     bridge: &BridgeServer,
     held: &VerifiedFullPush,
@@ -395,7 +395,7 @@ fn write_lost_record(
     let same = MergeChanges::default();
     let (same, sides) = (Some((&paths[..], &same)), (&files, &files));
     let learned = super::open_place::learn_studio(context, bridge, sides, same)?;
-    remember_pushed(context, bridge, paths, &files)?;
+    remember_beside_edits(context, bridge, paths, &files)?;
     learned.keep(context, bridge)
 }
 
@@ -3932,7 +3932,6 @@ struct ChosenPush<'a> {
     /// The stores of which it sends a part.
     partly_sent: &'a [PathBuf],
     synced: &'a SyncedFiles,
-    services: &'a [String],
 }
 
 impl ChosenPush<'_> {
@@ -3974,8 +3973,7 @@ impl ChosenPush<'_> {
         let stores = synced.hashes.keys();
         for path in stores.filter(|path| crate::snapshot::export::is_store_path(path)) {
             let target = crate::project::storage::store_target(path).unwrap_or_default();
-            let service = (target.first()).filter(|service| self.services.contains(service));
-            if let Some(service) = service {
+            if let Some(service) = target.first() {
                 let parents = leased.as_ref().and_then(|leased| leased.reordered(path));
                 let held = found.reordered.entry(service.clone());
                 let held = held.or_insert_with(|| Some(Vec::new()));
@@ -4042,8 +4040,7 @@ fn push_named(
     args.written_stores = Some(Arc::clone(&written));
     let replaced = Arc::default();
     args.replaced = Some(Arc::clone(&replaced));
-    let services = services_for_snapshot_paths(context, &paths.iter().cloned().collect());
-    args.lost_stores = (lost_stores::lost_stores(context, bridge, &services)?.iter())
+    args.lost_stores = (lost_stores::lost_beside(context, &synced, &paths).iter())
         .map(|store| root.join(store))
         .collect();
     if !args.replace_studio {
@@ -4077,7 +4074,6 @@ fn push_named(
         sent: &sent,
         partly_sent: &partly_sent,
         synced: &synced,
-        services: &services,
     };
     let sending = crate::app::profile::span("push sent");
     let mut pushed = chosen.send(context, bridge, args.clone(), &mut leased);
@@ -4576,7 +4572,7 @@ fn push_chosen(
         && !args.edited_values.is_empty()
         && crate::snapshot::export::is_store_path(store)
         && let store = absolutize_under(root, store)
-        && let bytes = fs::read(&store)?
+        && let bytes = reach(&store, |at| fs::read(at))?
         && let edited = &args.edited_values
         && let held = leased.and_then(|leased| leased.store(store.strip_prefix(root).ok()?))
         && let Some((service, patches)) =
@@ -5432,7 +5428,7 @@ pub(super) fn stage_verified_import_readback<'a>(
                     roots.insert(dir.clone());
                 }
                 if vs.baseline.get(dir) != Some(&PublishEntryState::Directory) {
-                    fs::create_dir_all(stage.project_root.join(dir))?;
+                    make_folder(stage.project_root.join(dir))?;
                 }
                 staged_entries.insert(dir.clone(), PublishEntryState::Directory);
             }
@@ -5447,9 +5443,9 @@ pub(super) fn stage_verified_import_readback<'a>(
                     }
                     let full = stage.project_root.join(rel);
                     if let Some(parent) = full.parent() {
-                        fs::create_dir_all(parent)?;
+                        make_folder(parent)?;
                     }
-                    fs::write(&full, bytes)?;
+                    reach(&full, |at| fs::write(at, bytes))?;
                     Ok((rel.clone(), state, false))
                 },
             )
@@ -5657,11 +5653,12 @@ fn native_import_readback_publishes_once_and_protects_newer_files() -> Result<()
 
 /// A synchronous settlement whose publication cannot put back all it moved
 /// aside fails and names the stage that holds the files; one that files
-/// saved meanwhile stopped, and that put everything back, settles nothing.
+/// saved meanwhile stopped, and that put everything back, settles nothing. One
+/// that nothing stopped names its undo entry.
 #[test]
 fn a_synchronous_settlement_fails_on_an_incomplete_rollback() -> Result<()> {
     use crate::snapshot::export::{IncompleteRollback, PublicationStep, hook_publication_steps};
-    for incomplete in [false, true] {
+    for (meanwhile, incomplete) in [(false, false), (true, false), (true, true)] {
         let root = crate::tests::support::temp_dir("native-import-rollback");
         let first = Path::new("src/Workspace/A.luau");
         let second = Path::new("src/Workspace/B.luau");
@@ -5684,21 +5681,29 @@ fn a_synchronous_settlement_fails_on_an_incomplete_rollback() -> Result<()> {
             history::SyncHistory::begin(&root, &root.join("src"), &current, &HashSet::new())?;
         let (saved, moved_aside) = (root.join(second), container.join("previous").join(first));
         let hook = hook_publication_steps(move |step| {
-            if *step == PublicationStep::MoveAside(second.into()) {
+            if meanwhile && *step == PublicationStep::MoveAside(second.into()) {
                 fs::write(&saved, "saved meanwhile").unwrap();
                 if incomplete {
                     fs::remove_file(&moved_aside).unwrap();
                 }
             }
         });
+        let mut summary = Map::new();
         let settled = settle_native_import_files(
             stage,
             (&root, &paths),
             &mut history,
             &mut current,
-            &mut Map::new(),
+            &mut summary,
         );
         drop(hook);
+        if !meanwhile {
+            assert!(settled?.is_some());
+            assert_eq!(fs::read_to_string(root.join(second))?, "accepted");
+            let entry = summary["historyId"].as_str().context("no undo entry")?;
+            history::SyncHistory::of_id(&root, entry)?;
+            continue;
+        }
         assert_eq!(fs::read_to_string(root.join(second))?, "saved meanwhile");
         if !incomplete {
             assert!(settled?.is_none());

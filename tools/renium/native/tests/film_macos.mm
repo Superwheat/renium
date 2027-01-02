@@ -3,6 +3,8 @@
 #include "../renium_film_macos.mm"
 #include <cstdlib>
 
+extern "C" bool ReniumStudioIsActive() { return false; }
+
 #define CHECK(holds) \
     do { \
         if (!(holds)) { \
@@ -13,6 +15,7 @@
 
 namespace {
 constexpr unsigned WIDTH = 64, HEIGHT = 32;
+bool g_someone = false;
 constexpr std::uint32_t Color(unsigned red, unsigned green, unsigned blue) { return 0xFF000000u | red << 16 | green << 8 | blue; }
 
 struct Studio {
@@ -46,6 +49,8 @@ struct Studio {
         return room;
     }
     std::uint32_t Draws(double red, double blue) {
+        renium_someone::there = g_someone;
+        renium_someone::looked = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         @autoreleasepool {
             const auto room = Draw(red, blue);
             const auto commands = [queue commandBuffer];
@@ -87,8 +92,8 @@ struct Memory {
         shm_unlink(name.c_str());
     }
     FilmHeader* operator->() const { return header; }
-    void Start(FilmKind kind) const { ReniumFilm(name, 60, getpid(), kind); }
-    void End() const { ReniumFilm(name, 0, 0, 0); }
+    void Start(FilmKind kind, std::int32_t* limit = nullptr) const { ReniumFilm(name, 60, getpid(), kind, limit); }
+    void End() const { ReniumFilm(name, 0, 0, 0, nullptr); }
     std::uint32_t Taken() const {
         for (int i = 0; i < 2000; ++i, usleep(1000)) {
             const auto number = header->slot[0].number.load();
@@ -141,5 +146,31 @@ int main() {
     CHECK(studio.Draws(0, 1) == Color(0, 0, 255));
     CHECK(sized->active == 0);
     sized.End();
+    studio.Resize(WIDTH, HEIGHT);
+
+    // A film sets Studio's own limit. Studio has it back once the film ends, or
+    // with the next picture where Renium ended first.
+    for (const bool ends : {true, false}) {
+        std::int32_t limit = 0;
+        Memory film(studio);
+        film.Start(kFilm, &limit);
+        for (int n = 0; n < 10; ++n) studio.Draws(1, 0);
+        CHECK(limit >= 60 && limit % 60 == 0);
+        // Someone who comes to that window has the game at its own rate.
+        g_someone = true;
+        studio.Draws(1, 0);
+        CHECK(limit == 0);
+        g_someone = false;
+        for (int n = 0; n < 10; ++n) studio.Draws(1, 0);
+        CHECK(limit >= 60 && limit % 60 == 0);
+        if (ends) {
+            film.End();
+        } else {
+            film->active = 0;
+            studio.Draws(1, 0);
+        }
+        CHECK(limit == 0);
+        film.End();
+    }
     return 0;
 }

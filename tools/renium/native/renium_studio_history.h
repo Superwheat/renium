@@ -45,6 +45,9 @@ inline constexpr const char* kInitToken = "__ReniumInit";
 inline constexpr const char* kPauseToken = "__ReniumPause";
 inline constexpr const char* kResumeToken = "__ReniumResume";
 inline constexpr const char* kMarkPrefix = "__ReniumMark:";
+// Refused while somebody plays in this Studio.
+inline constexpr const char* kPlaysToken = "__ReniumPlays";
+inline bool (*somebodyPlays)() = nullptr;
 inline constexpr const char* kSyntheticPrefix = "__RTx:";
 inline constexpr const char* kEndReadPrefix = "__ReniumEndRead:";
 using Options = std::optional<std::shared_ptr<const void>>;
@@ -416,6 +419,10 @@ extern "C" RENIUM_HISTORY_EXPORT void ReniumHistoryFinish(void* history, std::st
         }
         if (*engineToken == kResumeToken) {
             SuppressExit(history);
+            return;
+        }
+        if (*engineToken == kPlaysToken) {
+            if (!somebodyPlays || somebodyPlays()) throw std::runtime_error("somebody plays");
             return;
         }
         if (engineToken->rfind(kMarkPrefix, 0) == 0) return UseMark(history, engineToken->substr(std::strlen(kMarkPrefix)));

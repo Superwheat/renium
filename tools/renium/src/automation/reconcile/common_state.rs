@@ -51,7 +51,7 @@ use crate::settings::equivalence::{
 use crate::settings::instance::{put_behind_parents, remove_instances_at_indices, rows_by_id};
 use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::export::{SettledFiles, is_store_path, publish_digest};
-use crate::system::files::{path_key, read_file_if_present, sha256_hex};
+use crate::system::files::{path_key, read_file_if_present, sanitized_name, sha256_hex};
 use ahash::AHashSet;
 use std::collections::VecDeque;
 use std::collections::btree_map::Entry;
@@ -645,7 +645,7 @@ impl StoreBefore {
         let before = edit.map(|edit| edit.before(root, &at)).transpose()?;
         let before = before.flatten();
         let in_file = before.is_some();
-        let bytes = before.map_or_else(|| fs::read(&at), Ok)?;
+        let bytes = before.map_or_else(|| reach(&at, |at| fs::read(at)), Ok)?;
         Ok(Self::beside(files.kept(path), bytes, in_file))
     }
 
@@ -1378,7 +1378,9 @@ pub(super) fn refer_to_moved(
             continue;
         }
         let file = root.join(path);
-        if unless_gone(contents::sha256(&file))?.is_some_and(|(now, _)| now == *digest) {
+        if reach(&file, |at| unless_gone(contents::sha256(at)))?
+            .is_some_and(|(now, _)| now == *digest)
+        {
             continue;
         }
         let held = files.kept(path);
@@ -1969,7 +1971,57 @@ pub(super) fn baseline_after(
             }
         }
     }
+    for folder in folders_gone_with_instances(root, &project, &sides)? {
+        project.entries.remove(&folder);
+    }
     Ok((project, sides))
+}
+
+/// The folders without a file in `project` that are gone from the disk along
+/// with their instances or those above, which a change of the stores removed or
+/// moved. Of another that is gone no push told yet.
+fn folders_gone_with_instances(
+    root: &Path,
+    project: &ProjectSnapshot,
+    sides: &StoreSides,
+) -> Result<Vec<PathBuf>> {
+    let is_folder = |entry: &SnapshotEntry| *entry == SnapshotEntry::Directory;
+    let mut gone = Vec::new();
+    for (store, folder) in script_folders(root, sides.keys()) {
+        let empty = project.entries.below(&folder).filter(|(path, entry)| {
+            is_folder(entry)
+                && project
+                    .entries
+                    .below(path)
+                    .all(|(_, entry)| is_folder(entry))
+                && !root.join(path).exists()
+        });
+        let empty = empty.map(|(path, _)| path).collect::<Vec<_>>();
+        if empty.is_empty() {
+            continue;
+        }
+        let names = empty.iter().flat_map(|path| path.iter());
+        let names = names
+            .filter_map(|name| name.to_str())
+            .collect::<HashSet<_>>();
+        let places = |store: &Store| {
+            let rows = store.rows()?;
+            let named = (rows.document.instances.iter())
+                .filter(|row| names.contains(&*sanitized_name(&row.name)));
+            let places = named.map(|row| {
+                let names = rows.names(&row.settings_id);
+                let names = names.into_iter().skip(1).map(sanitized_name);
+                names.fold(folder.clone(), |path, name| path.join(&*name))
+            });
+            anyhow::Ok(places.collect::<HashSet<_>>())
+        };
+        let [then, now] = &sides[store];
+        let (then, now) = (places(then)?, places(now)?);
+        let went = |path: &Path| then.contains(path) && !now.contains(path);
+        let empty = empty.into_iter().filter(|path| path.ancestors().any(went));
+        gone.extend(empty.cloned());
+    }
+    Ok(gone)
 }
 
 /// Stores of the files that changed, each as it was and as it is.
@@ -3940,6 +3992,39 @@ pub(crate) fn pulled_edits(
     if !open.is_empty() {
         return Ok(None);
     }
+    // Studio may have moved a script that nobody sent to where another one stands.
+    let moved = (changes.editor.iter()).filter(|path| {
+        is_source_path(path)
+            && ![&baseline, &files]
+                .iter()
+                .any(|side| side.entries.contains_key(*path))
+    });
+    let moved = moved.filter_map(|path| Some((path, project.entries.get(path)?)));
+    let mut moved = moved.collect::<Vec<_>>();
+    if !moved.is_empty() {
+        let new = (files.entries.iter())
+            .filter(|(path, entry)| project.entries.get(*path) != Some(*entry))
+            .map(|(_, entry)| entry)
+            .collect::<Vec<_>>();
+        moved.retain(|(_, text)| !new.contains(text));
+    }
+    // One that the last sync knows elsewhere went with what Studio removed.
+    if !moved.is_empty() {
+        let mut known = HashSet::new();
+        for (path, entry) in &baseline.entries {
+            if let SnapshotEntry::File(store) = entry
+                && is_store_path(path)
+            {
+                known.extend(Store::of(store.clone()).rows()?.at.keys().cloned());
+            }
+        }
+        let scripts = changes.editor_script_paths.values().flatten();
+        let known = scripts.filter(|(id, _)| known.contains(*id));
+        let known = known.map(|(_, path)| path).collect::<HashSet<_>>();
+        if moved.iter().any(|(path, _)| !known.contains(path)) {
+            return Ok(None);
+        }
+    }
     let conflicts = changes.settled;
     let kept = (project.entries.iter()).filter(|(path, _)| !changes.editor.contains(*path));
     let kept = kept.map(|(path, entry)| (path.clone(), entry.clone()));
@@ -4246,6 +4331,44 @@ mod tests {
             .collect::<Vec<_>>();
         places.sort();
         places
+    }
+
+    /// An empty folder leaves with its instance, and one that somebody removed
+    /// from the disk stays known until a push tells of it.
+    #[test]
+    fn an_empty_folder_leaves_the_baseline_with_its_instance() -> Result<()> {
+        let root = crate::tests::support::temp_dir("baseline-empty-folder");
+        let _cleanup = crate::system::files::OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        let service = PathBuf::from("src/Workspace");
+        fs::create_dir_all(root.join(&service).join("Here"))?;
+        let store = PathBuf::from("src/Workspace/__roblox_sync_settings.renium");
+        let here = ("here", "Here", 0);
+        let lost = ("lost", "Lost", 0);
+        let [was, now] = [
+            folders(&[("a", "A", 0), ("b", "B", 1), here, lost]),
+            folders(&[here, lost]),
+        ];
+        let synced = [&was, &now].map(|bytes| SyncedFiles {
+            hashes: Arc::new(PathMap::from([(store.clone(), sha256_hex(bytes))])),
+            ..Default::default()
+        });
+        let names = ["A", "A/B", "A/B/C", "Here", "Lost"];
+        let mut held = ProjectSnapshot::default();
+        let empty = names.map(|name| (service.join(name), SnapshotEntry::Directory));
+        held.entries.extend(empty);
+        held.entries.insert(store.clone(), SnapshotEntry::file(was));
+        let (after, _) = baseline_after(
+            held,
+            (&root, &["src".into()]),
+            [&synced[0], &synced[1]],
+            HashMap::from([(store, now)]),
+            |_| true,
+        )?;
+        let left = names.map(|name| after.entries.contains_key(service.join(name)));
+        assert_eq!(left, [false, false, false, true, true]);
+        Ok(())
     }
 
     #[test]

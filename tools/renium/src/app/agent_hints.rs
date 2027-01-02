@@ -343,6 +343,11 @@ mod tests {
         fs::write(home.path().join(".claude/CLAUDE.md"), unread)?;
         assert_eq!(install_in(home.path(), "1.0.0").0.len(), 1);
         assert_eq!(fs::read(home.path().join(".claude/CLAUDE.md"))?, unread);
+        // An agent may be there before the folder that its rules lie in.
+        fs::create_dir_all(home.path().join(".codeium/windsurf"))?;
+        let (changed, _) = install_in(home.path(), "1.0.0");
+        let rules = home.path().join(".codeium/windsurf/memories");
+        assert_eq!(changed, [rules.join("global_rules.md")]);
         Ok(())
     }
 
@@ -406,5 +411,7 @@ mod tests {
         assert!(!updated.contains("Renium 0.1 is installed"));
         assert_eq!(updated.matches(START).count(), 1);
         assert_eq!(strip_block(&text), "top\n\nbottom\n");
+        let first = format!("{}\nbottom\n", hint_block("0.1"));
+        assert_eq!(strip_block(&first), "bottom\n");
     }
 }

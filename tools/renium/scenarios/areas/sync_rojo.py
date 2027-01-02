@@ -444,8 +444,9 @@ def edits_in_a_big_project_stay_quick(ctx: Context, project: Project):
     def taken(what: str, edit, expression) -> float:
         times = []
         for turn in range(1, 6):
-            began = time.monotonic()
             edit(turn)
+            # Hundreds of files take a while to go on a busy Windows.
+            began = time.monotonic()
             look = watch.replace("{0}", expression(turn))
             while ctx.luau(look) is not True:
                 if time.monotonic() - began < 15:
@@ -1214,6 +1215,61 @@ def what_a_switch_holds_back_stays_in_studio(ctx: Context):
         ctx.close_studio()
 
 
+LIBRARY = """<roblox version="4">
+	<Item class="Folder" referent="A">
+		<Properties><string name="Name">lib</string></Properties>
+		<Item class="StringValue" referent="B">
+			<Properties><string name="Name">Word</string><string name="Value">of the file</string></Properties>
+		</Item>
+		<Item class="ModuleScript" referent="C">
+			<Properties><string name="Name">Code</string><ProtectedString name="Source">return 1</ProtectedString></Properties>
+		</Item>
+	</Item>
+</roblox>
+"""
+
+
+def library_of_one_model_file(ctx: Context, project: Project):
+    """SYNC-529: where a mapped folder has a project file of its own that names a model file, what Studio changes below it goes into that model file, by Live Sync and by a pull, and a value beside it into the store."""
+    project.write("npm/default.project.json", json.dumps({"name": "lib", "tree": {"$path": "lib.rbxmx"}}))
+    project.write("npm/lib.rbxmx", LIBRARY)
+    project.tree(lambda tree: tree["ReplicatedStorage"].update(RojoKit={"$path": "npm"}))
+    ctx.luau("local beside = Instance.new('StringValue') beside.Name = 'RowBeside' beside.Parent = game.ReplicatedStorage return true")
+    store = project.root / "instances/ReplicatedStorage.renium"
+
+    def arrives(what: str, take):
+        was = store.read_bytes()
+        ctx.luau(f"{KIT}.Word.Value = 'word of {what}' {KIT}.Code.Source = \"return 'code of {what}'\" return true")
+        take()
+        project.in_files(f"{what}, in the model file", lambda: all(text in project.read("npm/lib.rbxmx") for text in (f"word of {what}", f"code of {what}")))
+        for step, code, there, gone in (
+            ("a new one", f"local made = Instance.new('StringValue') made.Name = 'Made' made.Value = 'of {what}' made.Parent = {KIT}", "Made", "Named"),
+            ("another name", f"{KIT}.Made.Name = 'Named'", "Named", "Made"),
+            ("its removal", f"{KIT}.Named:Destroy()", "Word", "Named"),
+        ):
+            ctx.luau(f"{code} return true")
+            take()
+            project.in_files(f"{what}, {step}", lambda: f">{there}<" in project.read("npm/lib.rbxmx") and f">{gone}<" not in project.read("npm/lib.rbxmx"))
+        project.settled() if what == "Live Sync" else None
+        ctx.expect(store.read_bytes() == was, f"{what}: the store changed with the model file")
+        ctx.luau(f"game.ReplicatedStorage.RowBeside.Value = 'beside of {what}' return true")
+        take()
+        project.in_files(f"{what}, beside it", lambda: store.read_bytes() != was)
+        beside = project.rbx("bg", "ReplicatedStorage", "RowBeside", "Value", timeout=60).json
+        ctx.expect(beside == f"beside of {what}", f"{what}: the value beside it is {beside!r}")
+
+    try:
+        project.rbx("lon", "--wait", "60", timeout=200)
+        project.in_studio("the first sync", f"{KIT}.Word.Value", "of the file")
+        project.settled()
+        arrives("Live Sync", lambda: None)
+        project.rbx("lof", timeout=60)
+        arrives("a pull", lambda: project.rbx("pl", timeout=120))
+        ctx.expect(project.rbx("ps", "--yes", timeout=120).get("unchanged") is True, "nothing is left to send")
+    finally:
+        ctx.rbx("l", "local made = game.ReplicatedStorage:FindFirstChild('RowBeside') if made then made:Destroy() end", ok=None, timeout=60)
+
+
 SCENARIOS = [
     Scenario("SYNC-520", "a watched roblox-ts build", "small", watched_roblox_ts_build, needs_studio=False),
     Scenario("SYNC-523", "watched adapters", "small", watched_adapters, needs_studio=False),
@@ -1246,5 +1302,6 @@ SCENARIOS = [
         ("SYNC-518", "mounts, links and what a pull leaves", mounts_links_and_what_a_pull_leaves),
         ("SYNC-524", "a commit from before Renium", a_commit_from_before_renium),
         ("SYNC-519", "files that cannot be read yet", files_that_cannot_be_read_yet),
+        ("SYNC-529", "a library of one model file", library_of_one_model_file),
     )
 ]

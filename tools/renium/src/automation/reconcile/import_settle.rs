@@ -299,7 +299,7 @@ fn resolved(directory: &Path, pending: &[u8]) -> bool {
 /// A completed journal stays completed even when Windows temporarily refuses
 /// deletion. The marker names these exact bytes, never a later import.
 fn resolve_journal(directory: &Path) -> Result<()> {
-    let bytes = fs::read(directory.join("pending.rmp"))?;
+    let bytes = reach(directory.join("pending.rmp"), |at| fs::read(at))?;
     atomic_write_file(&directory.join("resolved.sha256"), &Sha256::digest(&bytes))?;
     if fs::remove_file(directory.join("pending.rmp")).is_ok() {
         let _ = fs::remove_dir_all(directory);

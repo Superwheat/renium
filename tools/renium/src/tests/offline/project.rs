@@ -546,6 +546,46 @@ fn a_test_script_prints_what_it_printed_in_studio() {
 }
 
 #[test]
+fn a_test_that_fails_stands_with_the_last_lines_that_were_printed() {
+    let fx = empty_folder("unit-tests-printed");
+    write_files(
+        &fx,
+        &[
+            ("renium.project.jsonc", r#"{"schemaVersion": 1}"#),
+            ("src/ServerStorage/Fails.test.luau", "error(\"broken\")\n"),
+            (
+                "src/ServerStorage/Loud.test.luau",
+                "for line = 1, 30 do print(\"line\", line) end\nreturn \"done\"\n",
+            ),
+            ("src/ServerStorage/Silent.test.luau", "assert(true)\n"),
+        ],
+    );
+    let project = fx.path("renium.project.jsonc");
+    let run = |words: &[&str]| {
+        fx.text(&[&["test", "--offline"], words, &["--project", &project]].concat())
+    };
+    let without = |answer: &Value, names: &[&str]| {
+        for name in names {
+            assert_eq!(answer.get(name), None, "{answer}");
+        }
+    };
+    let all = run(&[]).value;
+    assert_eq!(
+        [&all["passed"], &all["failed"]],
+        [&json!(2), &json!(1)],
+        "{all}"
+    );
+    let printed = (11..=30).map(|line| format!("line {line}"));
+    assert_eq!(all["printed"], json!(printed.collect::<Vec<_>>()));
+    without(&all, &["printedBefore", "returned"]);
+    let loud = run(&["src/ServerStorage/Loud.test.luau"]).ok();
+    assert_eq!(loud["printed"].as_array().unwrap().len(), 30);
+    without(&loud, &["printedBefore"]);
+    let silent = run(&["src/ServerStorage/Silent.test.luau"]).ok();
+    without(&silent, &["printed", "printedBefore", "notes"]);
+}
+
+#[test]
 fn test_scripts_run_without_studio_and_name_what_failed() {
     let fx = empty_folder("unit-tests");
     write_files(
@@ -1398,6 +1438,17 @@ fn a_build_tells_what_the_typescript_compiler_printed() {
         "{error}"
     );
     assert!(!fx.exists("Built.rbxl"));
+    // Setting up a folder that has a project compiles nothing.
+    let text = match cfg!(windows) {
+        true => "@echo done> compiled.txt\r\n",
+        false => "#!/bin/sh\necho done > compiled.txt\n",
+    };
+    write_files(&fx, &[(compiler.0, text)]);
+    fx.json(&["init", &fx.path("")]).ok();
+    assert!(!fx.exists("compiled.txt"));
+    fx.text(&["build", "--project", &project, "-o", &place])
+        .err();
+    assert!(fx.exists("compiled.txt"));
 }
 
 #[test]
@@ -1982,6 +2033,11 @@ fn init_maps_the_scripts_a_folder_holds() {
         let container = built_instance(&fx, "StarterPlayerScripts", "Name");
         assert_eq!(container["className"], json!("StarterPlayerScripts"));
     }
+    let game = empty_folder("init-game");
+    write_files(&game, &[("game/ServerStorage/A.luau", "return {}\n")]);
+    game.json(&["init", &game.path("")]).ok();
+    let project = fs::read_to_string(game.path("renium.project.jsonc")).unwrap();
+    assert!(project.contains(r#""sourceRoot": "game""#), "{project}");
     let models = empty_folder("init-models");
     write_files(&models, &[("Map.rbxl", ""), ("Gate.rbxm", "")]);
     let created = models.json(&["init", &models.path("")]).ok();
@@ -2388,7 +2444,7 @@ fn attributes_given_as_a_property_are_read_and_written() {
     let fx = empty_folder("rojo-attributes");
     let meta = |speed: u8| {
         format!(
-            r#"{{"properties": {{"Name": "Other", "Attributes": {{"Speed": {{"Float64": {speed}}}, "Kind": "a"}}}}}}"#
+            r#"{{"properties": {{"Name": "Other", "Attributes": {{"Speed": {{"Float64": {speed}}}, "Kind": "a", "Name": "n"}}}}}}"#
         )
     };
     let tree = r#"{"name": "a", "tree": {"$className": "DataModel", "ReplicatedStorage": {"Shared": {"$path": "src"}}}}"#;
@@ -2413,6 +2469,23 @@ fn attributes_given_as_a_property_are_read_and_written() {
         fs::read_to_string(fx.path("src/init.meta.json")).unwrap()
     };
     build();
+    let classes = |name: &str| {
+        let found = fx
+            .json(&["q", &place, "-n", name, "--props", "Archivable"])
+            .ok();
+        let found = found["matches"].as_array().unwrap().iter();
+        let mut classes = found
+            .map(|one| one["className"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        classes.sort();
+        classes
+    };
+    assert_eq!(classes("Shared"), ["Folder"]);
+    assert!(classes("Other").is_empty());
+    // A game in a folder has folders for its services.
+    assert_eq!(classes("ServerStorage"), ["Folder"]);
+    assert_eq!(classes("Lighting"), ["Folder", "Lighting"]);
+    assert_eq!(classes("Lib"), ["Folder", "ModuleScript"]);
     assert_eq!(take(), meta(5));
     write_files(&fx, &[("src/init.meta.json", &meta(7))]);
     build();
@@ -2420,6 +2493,7 @@ fn attributes_given_as_a_property_are_read_and_written() {
     let taken: Value = serde_json::from_str(&take()).unwrap();
     assert_eq!(taken["properties"], json!({"Name": "Other"}), "{taken}");
     assert_eq!(taken["attributes"]["Kind"], json!("a"), "{taken}");
+    assert_eq!(taken["attributes"]["Name"], json!("n"), "{taken}");
     assert!(
         taken["attributes"]["Speed"].to_string().contains('7'),
         "{taken}"
@@ -2563,6 +2637,9 @@ fn a_package_comes_with_its_models_texts_and_tags() {
             (&file("LICENSE.txt"), "Free for all\n"),
             (&file("src/init.luau"), "return 1\n"),
             (&file("src/Data.json"), r#"{"rounds": 3}"#),
+            (&file("src/Parts.luau/Inner.luau"), "return 3\n"),
+            (&file("src/Twin.luau"), "return 4\n"),
+            (&file("src/Twin/Under.luau"), "return 5\n"),
             (&plain("init.luau"), "return 2\n"),
         ],
     );
@@ -2579,6 +2656,56 @@ fn a_package_comes_with_its_models_texts_and_tags() {
     assert_eq!(model["props"]["Tags"], json!(["Made", "Whole"]));
     assert_eq!(told("Base", "Transparency")["props"]["Transparency"], 0.5);
     assert_eq!(told("plain", "Source")["props"]["Source"], "return 2\n");
+    assert_eq!(told("Inner", "Source")["props"]["Source"], "return 3\n");
+    // What stands beside a folder of its name holds nothing itself.
+    let kit = "src/ReplicatedStorage/Packages/_Index/a_kit@1.0.0/kit";
+    for file in [
+        "Data.luau",
+        "Twin.luau",
+        "Parts.luau/Inner.luau",
+        "Model/Setup.luau",
+    ] {
+        assert!(fx.exists(&format!("{kit}/{file}")), "{file}");
+    }
+    // The text of a script is in its file alone.
+    let store = fx.read_store("ReplicatedStorage");
+    let texts = (store.instances.iter()).filter_map(|one| one.properties.get("Source"));
+    let own = texts.filter(|text| text.as_str().is_some_and(|text| text.contains("return")));
+    assert_eq!(own.count(), 0);
+}
+
+/// Before the install, packages are refused where they go over something, and
+/// only there: a kind that the project does not have takes no place.
+#[test]
+fn packages_are_refused_before_the_install_where_they_go_over_something() {
+    for (own, is_refused) in [
+        ("src/ReplicatedStorage/Packages/Mine.luau", true),
+        ("src/ServerStorage/ServerPackages/Mine.luau", false),
+    ] {
+        let fx = empty_folder("wally-before");
+        fx.json(&["init", &fx.path("")]).ok();
+        write_files(
+            &fx,
+            &[
+                (
+                    "wally.toml",
+                    "[package]\nname = \"a/b\"\nversion = \"0.1.0\"\nregistry = \"r\"\nrealm = \"shared\"\n",
+                ),
+                (own, "return 'mine'\n"),
+            ],
+        );
+        let root = fx.path("");
+        let refused = fx
+            .json(&[
+                "wally",
+                "--project-root",
+                &root,
+                "--wally-path",
+                "no-such-wally",
+            ])
+            .err();
+        assert_eq!(refused.contains("Mine"), is_refused, "{refused}");
+    }
 }
 
 /// Packages go over nothing that Wally did not put there, and its install
@@ -2761,7 +2888,10 @@ fn a_project_can_be_used_with_rojo_and_with_renium() {
     );
 
     // One that drops Rojo gets the whole project into its own file.
+    fs::write(fx.path("RENIUM.md"), "old").unwrap();
     fx.json(&["ir", &root, "--apply"]).ok();
+    assert!(read("RENIUM.md").contains("<!-- renium-instructions: "));
+
     let own: Value = serde_json::from_str(&read("renium.project.jsonc")).unwrap();
     assert_eq!(own.get("rojoProject"), None);
     assert_eq!(own["servePlaceIds"], json!([12]));
@@ -3067,6 +3197,101 @@ fn a_rojo_project_builds_no_more_than_its_tree_names() {
             && !warning.contains("src/inner"),
         "{checked}"
     );
+}
+
+/// What the tree of a project leaves to Renium: the class of a container of the
+/// player, an instance of a metadata file alone, and that the folders of the
+/// services stand apart from a mapped `src`.
+#[test]
+fn a_build_makes_what_a_short_project_file_leaves_unsaid() {
+    let fx = empty_folder("left-unsaid");
+    let project = r#"{
+  "schemaVersion": 1,
+  "tree": {
+    "ReplicatedStorage": { "Code": { "$path": "src" } },
+    "StarterPlayer": { "StarterPlayerScripts": { "$path": "client" } }
+  },
+  "syncRules": [{ "pattern": "**/*.txt", "suffix": ".txt", "use": "txt" }]
+}"#;
+    write_files(
+        &fx,
+        &[
+            ("renium.project.jsonc", project),
+            ("src/ServerStorage/Once.luau", "return 1\n"),
+            ("client/Main.client.luau", "return 1\n"),
+            ("services/Notes.txt", "no service"),
+            (
+                "services/ServerStorage/Lone.meta.json",
+                r#"{"className": "Configuration"}"#,
+            ),
+        ],
+    );
+    let class = |name: &str| built_instance(&fx, name, "Name")["className"].clone();
+    assert_eq!(class("Once"), json!("ModuleScript"));
+    assert_eq!(class("StarterPlayerScripts"), json!("StarterPlayerScripts"));
+    assert_eq!(class("Lone"), json!("Configuration"));
+    // A script of the whole folder makes no other class of it.
+    write_files(&fx, &[("client/init.client.luau", "return 1\n")]);
+    assert_eq!(class("StarterPlayerScripts"), json!("StarterPlayerScripts"));
+    let place = fx.path("built.rbxl");
+    let found = fx.json(&["q", &place, "-n", "Notes"]).ok();
+    assert_eq!(found["matches"], json!([]), "{found}");
+    let (file, unnamed) = (fx.path("renium.project.jsonc"), fx.path("built"));
+    let refused = fx.text(&["build", "--project", &file, "-o", &unnamed]);
+    assert_eq!(refused.err(), "Cannot infer place format from <root>/built");
+}
+
+/// A project that two writable folders share, or whose file or folder is not
+/// there, is refused by that.
+#[test]
+fn a_project_is_refused_by_what_it_cannot_take() {
+    let fx = empty_folder("refused-projects");
+    for folder in ["lib/inner", "rojo"] {
+        fs::create_dir_all(fx.path(folder)).unwrap();
+    }
+    let library = r#"{"name": "lib", "tree": {"$className": "Folder", "Kit": {"$path": "gone"}}}"#;
+    write_files(&fx, &[("library/default.project.json", library)]);
+    let of_rojo =
+        |tree: &str| format!(r#"{{"name": "x", "tree": {{"$className": "DataModel", {tree}}}}}"#);
+    let (ours, rojos) = ("renium.project.jsonc", "rojo/default.project.json");
+    for (file, project, told) in [
+        (
+            ours,
+            r#"{"schemaVersion": 1, "mounts": [
+                {"source": "lib", "target": "ReplicatedStorage.Lib"},
+                {"source": "lib/inner", "target": "ServerStorage.Inner"}
+            ]}"#
+            .to_string(),
+            "overlapping writable source paths",
+        ),
+        (
+            ours,
+            r#"{"schemaVersion": 1, "tree": {"ServerStorage": {"Note": {"$path": "gone.txt"}}},
+                "syncRules": [{"pattern": "**/*.txt", "suffix": ".txt", "use": "txt"}]}"#
+                .to_string(),
+            "gone.txt does not exist; create it",
+        ),
+        (
+            rojos,
+            of_rojo(r#""ServerStorage": {"Workspace": {"$path": "gone"}}"#),
+            "gone does not exist",
+        ),
+        (
+            rojos,
+            of_rojo(r#""ServerStorage": {"Lib": {"$path": "../library"}}"#),
+            "gone does not exist",
+        ),
+    ] {
+        write_files(&fx, &[(file, &project)]);
+        let refused = fx.text(&["pv", "--project", &fx.path(file)]).err();
+        assert!(refused.contains(told), "{project}: {refused}");
+    }
+    // A service is there without its folder.
+    write_files(
+        &fx,
+        &[(rojos, &of_rojo(r#""ServerStorage": {"$path": "gone"}"#))],
+    );
+    fx.text(&["pv", "--project", &fx.path(rojos)]).ok();
 }
 
 /// The instances of a model that `rbx build` makes of a Rojo project with this
@@ -3738,6 +3963,14 @@ fn a_model_file_the_tree_names_goes_both_ways() {
     pull();
     assert_eq!(read("one.rbxmx"), model(&one));
     assert_eq!(read("npm/vendor/lib.rbxmx"), model(&one));
+    let built = fs::read_to_string(&place).unwrap();
+    let (before, vendored) = built.split_at(built.find(">Three<").unwrap());
+    let edited = vendored.replacen(">Twin<", ">Other<", 1);
+    fs::write(&place, format!("{before}{edited}")).unwrap();
+    pull();
+    let vendored = read("npm/vendor/lib.rbxmx");
+    let names = [">Other<", ">Twin<"].map(|name| vendored.matches(name).count());
+    assert_eq!(names, [1, 1], "{vendored}");
     let files = fs::read_dir(fx.path("npm/vendor")).unwrap();
     assert_eq!(files.count(), 2);
     let two = read("two.rbxmx");
@@ -3749,6 +3982,18 @@ fn a_model_file_the_tree_names_goes_both_ways() {
     let again = fs::read_to_string(&place).unwrap();
     assert_eq!(again.matches("<Ref name=\"Value\">").count(), 10, "{again}");
 
+    // Of two side by side one is left, with two below it.
+    let name = again.find(">Renamed<").unwrap();
+    let from = again[..name].rfind("<Item").unwrap();
+    let to = name + again[name..].find("</Item>").unwrap() + "</Item>".len();
+    fs::write(&place, [&again[..from], &again[to..]].concat()).unwrap();
+    let import = ["pi", &place, "-r", &root, "--replace-local"];
+    let refused = fx.json(&import).err().to_string();
+    assert!(
+        refused.contains("held 2 instances side by side and would hold 1"),
+        "{refused}"
+    );
+    assert_eq!(read("two.rbxmx"), two);
     let (before, package) = again.split_at(again.find(">Three<").unwrap());
     let changed = package.replacen(">Twin<", ">Changed<", 1);
     fs::write(&place, [before, &changed].concat()).unwrap();
@@ -3922,12 +4167,17 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
         &[
             ("game.project.json", r#"{"name": "game", "tree": {}}"#),
             ("lobby.project.json", r#"{"name": "lobby", "tree": {}}"#),
+            ("arena.project.json", r#"{"name": "arena", "tree": {}}"#),
+            ("zone.project.json", r#"{"name": "zone", "tree": {}}"#),
+            ("boss.project.json", r#"{"name": "boss", "tree": {}}"#),
             ("owned/A.luau", "return 1\n"),
         ],
     );
     let refused = several.text(&["init", &several.path("")]).err();
-    let choose = "game.project.json, lobby.project.json. Name the one to go by, as in `rbx init ";
-    assert!(refused.contains(choose), "{refused}");
+    let named = ["arena", "boss", "game", "lobby", "zone"];
+    let named = named.map(|name| format!("{name}.project.json")).join(", ");
+    let choose = format!("{named}. Name the one to go by, as in `rbx init ");
+    assert!(refused.contains(&choose), "{refused}");
     assert!(!several.exists("renium.project.jsonc"));
     let chosen = ["init", &several.path(""), "--rojo", "lobby.project.json"];
     let chosen = several.json(&chosen).ok();

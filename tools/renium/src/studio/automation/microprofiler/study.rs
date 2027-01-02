@@ -2877,6 +2877,13 @@ mod tests {
             ];
             (pets + renium, vec![main])
         };
+        let made_long = [(400, 0), (400, 10), (400, 900), (400, 10), (400, 2400)].map(frame);
+        let mut study = Study::new();
+        study.segment(sample(&timers, &["RBX Main"], &made_long), &question(None));
+        let told = study.summed().not_the_games().unwrap();
+        let longest = told.split_once("28 ms").unwrap();
+        assert!(longest.1.contains("13 ms"), "the longest first: {told}");
+
         let frames = [(400, 0), (400, 10), (900, 0), (400, 10), (400, 2400)].map(frame);
         let mut study = Study::new();
         study.segment(sample(&timers, &["RBX Main"], &frames), &question(None));
@@ -3264,6 +3271,201 @@ mod tests {
     }
 
     #[test]
+    fn a_moment_may_begin_with_the_recording_and_has_its_own_counters() {
+        use super::super::Moment;
+        let frames = [(None, 500, 0), (Some(0), 500, 0), (None, 500, 0)];
+        let frames = [&frames[..], &[(None, 500, 0); 2]].concat();
+        let told = |moment: &str| {
+            let moment = Moment::read(moment).unwrap();
+            let question = Question {
+                during: Some(&moment),
+                ..question(None)
+            };
+            let mut segment = segment_of(&["boom"], &frames);
+            segment.counters.push(Counter {
+                path: "memory/total".into(),
+                samples: (1..=5).map(|frame| (frame, f64::from(frame))).collect(),
+            });
+            let mut study = Study::new();
+            study.segment(segment, &question);
+            let counted = study.counters("memory/total", 1).unwrap();
+            let answer = study.summed().answer(&question, None).unwrap();
+            (
+                answer["frames"].clone(),
+                counted["counters"][0]["mean"].clone(),
+            )
+        };
+        // The first frame only shows which scopes were open.
+        assert_eq!(told("..0.025"), (json!(2), json!(2.0)));
+        assert_eq!(told("boom"), (json!(1), json!(2.0)));
+        assert_eq!(told("'boom'.."), (json!(4), json!(3.5)));
+    }
+
+    #[test]
+    fn a_single_frame_is_told_beside_some_of_the_others() {
+        let frames = [(None, 500, 0); BESIDE * 3];
+        let others = |frame| {
+            let question = Question {
+                frame: Some(frame),
+                ..question(None)
+            };
+            let study = frames_of(&[], &frames, &question).summed();
+            let answer = study.answer(&question, None).unwrap();
+            let others = answer["otherFrames"].as_str().unwrap();
+            others.split(" frames").next().unwrap().to_owned()
+        };
+        assert_eq!([others((7, 7)), others((7, 8))], ["1 in 3: 18", "57"]);
+    }
+
+    #[test]
+    fn what_is_drawn_is_told_by_pass_without_the_panels_of_roblox() {
+        use Did::{Enter, Leave, Says};
+        let timers = [
+            ("Render", "Scene"),
+            ("Render", "Id_Opaque"),
+            ("Render", "Scene2D"),
+            ("Render", "Id_Screen"),
+            ("Render", "Prepare"),
+        ];
+        let frame = || {
+            let main = vec![
+                Enter(0, 0),
+                Says("DrawCount 100 TriCount 2000"),
+                Enter(10, 1),
+                Says("DrawCount 40 TriCount 900 InstanceCount 7"),
+                Leave(50, 1),
+                Leave(100, 0),
+                Enter(100, 2),
+                Says("DrawCount 30 TriCount 60"),
+                Enter(110, 3),
+                Says("DrawCount 25 TriCount 50"),
+                Leave(120, 3),
+                Leave(150, 2),
+                Enter(150, 4),
+                Leave(200, 4),
+            ];
+            (200, vec![main])
+        };
+        let frames = [frame(), frame()];
+        let mut study = Study::new();
+        study.segment(sample(&timers, &["RBX Main"], &frames), &question(None));
+        let study = study.summed();
+        assert_eq!(
+            study.passes(5),
+            [
+                "Scene: 100 draw calls, 2000 triangles, 0 instances, CPU 1 ms",
+                "Id_Opaque: 40 draw calls, 900 triangles, 7 instances, CPU 0.4 ms",
+                "not the game's: 30 draw calls of Studio's and Roblox's own panels",
+            ]
+        );
+        let line = study.line(&Vec::from_iter(&study.rows), 16.7);
+        assert!(line.contains(", 70 draw calls, "), "{line}");
+        let without = frames_of(&[], &[(None, 500, 0); 2], &question(None)).summed();
+        assert_eq!(without.passes(5), [""; 0]);
+    }
+
+    #[test]
+    fn scopes_say_what_they_are_labelled_with_and_count_once_inside_themselves() {
+        use Did::{Enter, Leave, Says};
+        let timers = [
+            ("Script", "Script_Pets"),
+            ("LuaBridge", "$index"),
+            ("Physics", "worldStep"),
+            ("User", "step"),
+        ];
+        let frame = || {
+            let main = vec![
+                Enter(0, 0),
+                Enter(0, 1),
+                Says("Parent"),
+                Says("Part"),
+                Leave(100, 1),
+                Leave(200, 0),
+                Enter(200, 2),
+                Says("Contacts 12"),
+                Leave(500, 2),
+                Enter(500, 3),
+                Enter(600, 3),
+                Leave(700, 3),
+                Leave(800, 3),
+            ];
+            (1000, vec![main])
+        };
+        let told = |scope| {
+            let question = question(scope);
+            let mut study = Study::new();
+            let frames = [frame(), frame()];
+            study.segment(sample(&timers, &["RBX Main"], &frames), &question);
+            study.summed().answer(&question, None).unwrap()
+        };
+        let all = told(None);
+        for (told, label) in [
+            ("scopes", " [Contacts 12]"),
+            ("scripts", "[Part.Parent x1]"),
+        ] {
+            let told = all[told].to_string();
+            assert!(told.contains(label), "{told}");
+        }
+        assert!(all["everyFrame"][0].get("scopes").is_none(), "{all}");
+        let step = told(Some("'step'"));
+        let step = &step["everyFrame"][0]["scopes"]["'step'"];
+        assert_eq!(*step, json!({"ms": 3.0, "times": 1}));
+    }
+
+    #[test]
+    fn a_long_frame_names_each_script_and_one_step_of_the_engine_once() {
+        use Did::{Enter, Leave};
+        let timers = [
+            ("Script", "Script_Pets"),
+            ("Script", "Script_Toys"),
+            ("User", "walk"),
+            ("Physics", "worldStep"),
+        ];
+        // The step goes from a worker to the main thread in the long frame.
+        let frame = |(pets, toys, step, moves): (u64, u64, u64, bool)| {
+            let mut main = vec![
+                Enter(0, 0),
+                Enter(0, 2),
+                Leave(pets, 2),
+                Leave(pets, 0),
+                Enter(pets, 1),
+                Enter(pets, 2),
+                Leave(pets + toys, 2),
+                Leave(pets + toys, 1),
+            ];
+            let did = pets + toys;
+            let own = [Enter(did, 3), Leave(did + step, 3)];
+            let worker = match moves {
+                true => {
+                    main.extend(own);
+                    Vec::new()
+                }
+                false => Vec::from(own),
+            };
+            (did + step, vec![main, worker])
+        };
+        let usual = (100, 100, 300, false);
+        let frames = [usual, usual, usual, usual, (500, 400, 1000, true)].map(frame);
+        let mut study = Study::new();
+        let threads = ["RBX Main", "RBX Worker 1"];
+        study.segment(sample(&timers, &threads, &frames), &question(None));
+        let answer = study.summed().answer(&question(None), None).unwrap();
+        assert_eq!(
+            answer["slowestFrames"][0]["longer"],
+            json!([
+                "+5.25 main > Physics/worldStep (usually 4.75)",
+                "+3 main > Pets > 'walk' (usually 2)",
+                "+2.25 main > Toys > 'walk' (usually 1.75)",
+            ])
+        );
+    }
+
+    #[test]
+    fn how_often_something_ran_is_told_to_a_tenth_or_as_far_as_it_needs() {
+        assert_eq!([2.349, 0.0123, 0.1].map(often), [2.3, 0.012, 0.1]);
+    }
+
+    #[test]
     fn a_table_has_a_line_for_a_frame_a_time_or_a_label() {
         use super::super::Each;
         let marks = ["MARK_calm", "MARK_wave"];
@@ -3291,6 +3493,10 @@ mod tests {
             ])
         );
         assert_eq!(every[1]["scopes"]["Boom"], json!({"ms": 10.0, "times": 1}));
+        assert_eq!(
+            every[1]["scopes"]["Render/Scene"]["says"],
+            json!({"Batches": 640.0, "Triangles": 1_200_000.0})
+        );
         assert_eq!(
             table("MARK_*", None).0,
             json!([

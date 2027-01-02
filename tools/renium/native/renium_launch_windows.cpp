@@ -625,12 +625,31 @@ static void give()
 
 static double seconds() { return GetTickCount64() / 1000.0; }
 
+// The helper reads this event when a test ends.
+static void tell(bool plays)
+{
+    static const HANDLE told = [] {
+        wchar_t name[64]{};
+        std::swprintf(name, ARRAYSIZE(name), L"Local\\renium-plays-%lu", GetCurrentProcessId());
+        return CreateEventW(nullptr, TRUE, FALSE, name);
+    }();
+    plays ? SetEvent(told) : ResetEvent(told);
+}
+
+// A call for the mouse that was not passed on.
+static std::atomic<bool> asked{false};
+
 static LRESULT CALLBACK watchClicks(int code, WPARAM removed, LPARAM parameter)
 {
     const auto& message = *reinterpret_cast<const MSG*>(parameter);
+    if (code == HC_ACTION && asked.exchange(false))
+        attempt(onAsk);
     if (code == HC_ACTION && removed == PM_REMOVE)
         switch (message.message)
         {
+        case WM_KEYDOWN:
+            attempt(onKey);
+            break;
         case WM_LBUTTONDOWN:
         case WM_LBUTTONDBLCLK:
         case WM_RBUTTONDOWN:
@@ -710,14 +729,22 @@ struct OwnCalls
         return allowed ? focus(window) : nullptr;
     }
 
+    static bool isAskedInVain()
+    {
+        const bool withheld = renium_game_mouse::isWithheld();
+        if (withheld)
+            renium_game_mouse::asked = true;
+        return withheld;
+    }
+
     static BOOL WINAPI onHold(const RECT* area)
     {
-        return !holdsForeground() || (area && renium_game_mouse::isWithheld()) || hold(area);
+        return !holdsForeground() || (area && isAskedInVain()) || hold(area);
     }
 
     static BOOL WINAPI onPoint(int x, int y)
     {
-        return !holdsForeground() || renium_game_mouse::isWithheld() || point(x, y);
+        return !holdsForeground() || isAskedInVain() || point(x, y);
     }
 
     // A running game hides the pointer over its view.

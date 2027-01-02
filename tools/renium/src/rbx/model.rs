@@ -4377,6 +4377,23 @@ fn a_place_is_written_into_a_folder_that_is_not_there_yet() -> Result<()> {
     Ok(())
 }
 
+/// A folder that is called as the file of a script is no script.
+#[cfg(test)]
+#[test]
+fn a_folder_called_as_an_init_file_makes_no_script() -> Result<()> {
+    let root = crate::tests::support::temp_dir("init-folder");
+    fs::create_dir(root.join("init.server.luau"))?;
+    let naming = config::ProjectScriptNaming::default();
+    assert_eq!(
+        source_directory_instance(&root, "Workspace", &naming)?.0,
+        "Folder"
+    );
+    fs::write(root.join("init.luau"), "return 1")?;
+    let (class, _) = source_directory_instance(&root, "Workspace", &naming)?;
+    assert_eq!(class, "ModuleScript");
+    Ok(())
+}
+
 /// Git on Windows gives a script's file the line ends of Windows. Studio gets
 /// it as Rojo sends it, and the file stays.
 #[cfg(test)]
@@ -4407,6 +4424,33 @@ fn a_script_with_windows_line_ends_goes_to_studio_without_them() -> Result<()> {
         assert_eq!(text, "local a = 1\nreturn a\n");
     }
     assert_eq!(fs::read(&file)?, b"local a = 1\r\nreturn a\r\n");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn a_surface_appearance_keeps_its_slot_at_the_default() -> Result<()> {
+    let database = rbx_reflection_database::get()?;
+    let defaults = &database.classes["SurfaceAppearance"].default_properties;
+    let given = ["SurfaceSlot", "AlphaMode"].map(|name| {
+        let value = defaults.get(name).expect("a known default");
+        (name, value.clone())
+    });
+    let appearance = rbx_dom_weak::InstanceBuilder::new("SurfaceAppearance").with_properties(given);
+    let mut dom = RbxWeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel"));
+    let appearance = dom.insert(dom.root_ref(), appearance);
+    let root = crate::tests::support::temp_dir("surface-slot");
+    let place = root.join("place.rbxl");
+    RbxPlaceFormat::Binary.write(&place, &dom, &[appearance])?;
+    let read = RbxPlaceFormat::Binary.read_for_comparison(&place)?;
+    let read = read
+        .get_by_ref(read.root().children()[0])
+        .context("nothing was read")?;
+    let has = ["SurfaceSlot", "AlphaMode"].map(|name| {
+        read.properties
+            .contains_key(&rbx_dom_weak::Ustr::from(name))
+    });
+    assert_eq!(has, [true, false]);
     Ok(())
 }
 

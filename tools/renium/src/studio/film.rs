@@ -15,6 +15,9 @@ use super::input::{COVERED, Pixels, Place, StudioWindow};
 use super::native::serializer::FilmHook;
 
 pub(crate) const VERSION: u32 = 1;
+/// Studio's flag for how many pictures it draws a second at most.
+#[cfg(any(test, not(target_os = "linux")))]
+pub(crate) const FRAME_LIMIT: &str = "TaskSchedulerTargetFps";
 
 /// What Studio is asked for: a recording, one picture with all its colors, or
 /// that its window goes on showing the picture it has while others are taken.

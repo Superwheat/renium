@@ -149,7 +149,8 @@ def the_selection_follows_a_new_class(ctx: Context):
 
 def a_filter_holds_both_ways(ctx: Context):
     """SYNC-407: what a filter of the project names stays where it is: an instance by its tag, one attribute, one
-    property and a class with all that inherit from it. What no filter names goes as the files say."""
+    property and a class with all that inherit from it. What no filter names goes as the files say, and a pull of one
+    change in Studio brings that and nothing a filter names."""
     filters = [{"tag": "StudioOnly"}, {"attribute": "Held"}, {"property": "Transparency"}, {"isA": "Light", "direction": "files-to-studio"}, {"name": "Inbox", "direction": "studio-to-files"}]
     ctx.write("renium.project.jsonc", json.dumps({"schemaVersion": 1, "filters": filters}))
     ctx.open_studio()
@@ -161,6 +162,21 @@ Instance.new('Folder', props).Name = 'Inbox' return true""")
     ctx.expect("0.25" in files and "Given" in files and "Held" not in files and "Transparency" not in files, f"Box in the files: {files}")
     tree = ctx.rbx("tr", "Workspace", "--depth", "3", timeout=60).stdout
     ctx.expect("Sign" in tree and "Guarded" not in tree and "Inbox" not in tree, f"the tree of the files: {tree}")
+    made = "local part = Instance.new('Part') part.Name = 'NAME' part.Parent = workspace.Props"
+    for step, comes in (
+        ("workspace.Props.Sign.Value = 'alone'", "alone"),
+        ("workspace.Props.Box.Reflectance = 0.125", "0.125"),
+        (made.replace("NAME", "Came"), "Came"),
+        (made.replace("NAME", "Secret") + " part:AddTag('StudioOnly') workspace.Props.Sign.Value = 'beside'", "beside"),
+        ("workspace.Props.Guarded.Reflectance = 0.75 workspace.Props.Came.Name = 'Named'", "Named"),
+        ("workspace.Props.Named:AddTag('StudioOnly') workspace.Props.Sign.Value = 'last'", "last"),
+    ):
+        ctx.luau(step + " return true")
+        ctx.rbx("pl", timeout=120)
+        files = ctx.rbx("tr", "Workspace", "--depth", "3", timeout=60).stdout
+        for name in ("Box", "Sign"):
+            files += ctx.rbx("in", "Workspace", f"Props.{name}", "-F", "props,attrs", timeout=60).stdout
+        ctx.expect(comes in files and not any(held in files for held in ("Guarded", "Secret", "Inbox", "Held", "Transparency", "StudioOnly")), f"the files after {step}: {files}")
     ctx.rbx("bs", "-f", WORKSPACE, "Props.Box", "-p", "Reflectance=0.5", "-p", "@Given=files", timeout=60)
     ctx.rbx("ba", "-f", WORKSPACE, "-I", "Props.Box", "-n", "Lamp", "-c", "PointLight", timeout=60)
     ctx.luau("Instance.new('Folder', workspace.Props).Name = 'Plain' return true")
@@ -288,6 +304,20 @@ def an_older_store_keeps_its_values(ctx: Context):
     ctx.expect(not wrong, "\n".join(wrong))
 
 
+def what_an_older_store_cannot_tell(ctx: Context):
+    """SYNC-423: a value that the store does not hold, as an older Renium did not know it, stays in Studio with a push
+    that replaces Studio, and the next pull brings it."""
+    ctx.open_studio()
+    held = lambda: ctx.rbx("in", "StarterGui", "-F", "props", timeout=60).json["props"].get("InteractionMode")
+    ctx.luau("game.StarterGui.InteractionMode = Enum.UIInteractionMode.FocusSelection return true")
+    ctx.expect(not held(), "the store of the fixture holds the value")
+    ctx.rbx("ps", "--yes", "--replace-studio", timeout=240)
+    now = ctx.luau("return game.StarterGui.InteractionMode.Name")
+    ctx.expect(now == "FocusSelection", f"after the push Studio has {now}")
+    ctx.rbx("pl", timeout=120)
+    ctx.expect("FocusSelection" in str(held()), f"the files hold {held()}")
+
+
 def lists_name_what_a_push_takes(ctx: Context):
     """SYNC-418: a push takes the files and the instances that lists name and leaves the rest waiting for
     the next plain push."""
@@ -409,6 +439,7 @@ SCENARIOS = [
     Scenario("SYNC-409", "a push leaves the view and the undo of Studio", "small", a_push_leaves_the_view_and_the_undo_of_studio),
     Scenario("SYNC-419", "scripts whose names no file can have", "small", scripts_whose_names_no_file_can_have),
     Scenario("SYNC-421", "an older store keeps its values", "small", an_older_store_keeps_its_values),
+    Scenario("SYNC-423", "what an older store cannot tell", "small", what_an_older_store_cannot_tell),
     Scenario("SYNC-422", "Studio's ids come with the next pull", "small", studios_ids_come_with_the_next_pull),
     Scenario("SYNC-418", "lists name what a push takes", "small", lists_name_what_a_push_takes),
 ]

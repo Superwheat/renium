@@ -19,8 +19,7 @@ use crate::system::LockRecover;
 /// meaning.
 pub(crate) type Pixels = (u32, u32, Vec<u8>);
 
-pub(crate) const COVERED: &str =
-    "Studio shows no game view: another tab covers it. Select the viewport tab in Studio";
+pub(crate) const COVERED: &str = "Studio shows no 3D view: another tab covers it. Unless the user writes in that one, `rbx sp \"PLACE\"` with the name of the place shows the view, and the tab stays open";
 
 const CUT: &str = "Studio's window shows only a part of this screen, and all of it could not be taken. `rbx dev set DEVICE --scaling fit` fits a device into the window";
 

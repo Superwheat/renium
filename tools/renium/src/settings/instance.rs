@@ -720,4 +720,24 @@ mod tests {
                     && !object.contains_key("instanceId"))
         );
     }
+
+    #[test]
+    fn instances_put_in_another_order_keep_what_they_refer_to() {
+        use crate::tests::support::{settings_document, settings_instance};
+
+        let mut holder = settings_instance("holder", "Holder", "ObjectValue", Some(0));
+        let value = serde_json::json!({"_type": "Ref", "instanceIndex": 2});
+        holder.properties.insert("Value".into(), value);
+        let mut document = settings_document(vec![
+            settings_instance("root", "Workspace", "Workspace", None),
+            settings_instance("target", "Target", "Folder", Some(0)),
+            holder,
+        ]);
+        assert_eq!(arrange(&mut document, &[0, 1, 2]), None);
+        assert_eq!(arrange(&mut document, &[0, 2]), None);
+        assert_eq!(arrange(&mut document, &[0, 2, 1]), Some(vec![0, 2, 1]));
+        assert_eq!(document.instances[2].name, "Target");
+        let held = &document.instances[1].properties["Value"];
+        assert_eq!(held["instanceIndex"], 3, "{held}");
+    }
 }

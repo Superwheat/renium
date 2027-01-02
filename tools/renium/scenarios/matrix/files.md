@@ -111,6 +111,7 @@ Size small = baseplate fixture. All rows run on Windows, macOS and Linux.
 | FILM-111 | even motion | a bar that crosses the picture once a second, filmed for 4 s at 30 FPS | 40 pictures in a row 33.3 ms of the game apart; `re` without `uneven` |
 | PLAY-107 | film in the background | `rs --studio` in Edit and `rs -p 1` in a test at 30 FPS on Windows, Studio with a window that lost the focus and draws 15 frames a second since | 30 frames a second, at least 16 of 20 in a row different; no `throttled`, `captureFallback` or `resizedFrames`; focus and window as before |
 | FILM-112 | motion that jerks | small things that cross the picture among others that stand, filmed once as they go on and once as they jerk back for three frames every 50 | `jumps` names the jerk with its area in the second film and no motion in the first |
+| FILM-113 | the game sets the pace | a client filmed at 24 in a Studio with a window, its pictures a second counted before, in and after the film | three for each picture of the film in it, the rate of before after it |
 
 ## F. Tests and what is read from them (areas/sessions.py)
 

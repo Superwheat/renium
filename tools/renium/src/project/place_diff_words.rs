@@ -930,3 +930,28 @@ fn left_out(result: &Value) -> String {
     }
     shown.join(", ")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_instance_is_told_as_moved_by_what_became_of_it() {
+        let entry = |kind: &str, was: &str, is: &str| {
+            let [before, after] = [was, is].map(|path| {
+                let path = path.split('.').collect::<Vec<_>>();
+                json!({ "path": path })
+            });
+            json!({"kind": kind, "before": before, "after": after})
+        };
+        for (kind, was, is, told) in [
+            ("moved", "Workspace.A.Lamp", "Workspace.A[2].Lamp", true),
+            ("changed", "Workspace.A.Lamp", "Workspace.A[2].Lamp", false),
+            ("changed", "Workspace.A.Lamp", "Workspace.B.Lamp", true),
+            ("moved", "Workspace.A.Lamp", "Workspace.A.Lamp", false),
+        ] {
+            let renamed = is_renamed(&entry(kind, was, is), was, is);
+            assert_eq!(renamed, told, "{kind}: {was} {is}");
+        }
+    }
+}

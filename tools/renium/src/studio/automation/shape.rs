@@ -1283,6 +1283,22 @@ mod tests {
     }
 
     #[test]
+    fn a_place_is_told_by_two_sides_where_it_is_flat() {
+        let sides = |high: Vector| {
+            Region {
+                area: 1.,
+                places: 1,
+                out: [0., 0., 1.],
+                low: [0.; 3],
+                high,
+            }
+            .sides()
+        };
+        assert_eq!(sides([3., 0.01, 4.]), "4 x 3 studs");
+        assert_eq!(sides([3., 2., 4.]), "4 x 3 x 2 studs");
+    }
+
+    #[test]
     fn every_shape_of_a_part_is_closed_and_drawn_outside() {
         for kind in ["Block", "Wedge", "CornerWedge", "Cylinder", "Ball"] {
             let one = part("One", kind, [3., 4., 5.], [2., 2., 2.]);
@@ -1354,6 +1370,9 @@ mod tests {
             ..can()
         };
         assert_eq!(told(vec![both], &[cube(&[0])]), [""; 0]);
+        let post = part("Post", "Block", [0., 3., 0.], [1., 2., 1.]);
+        let beside = told(vec![post, can()], &[cube(&[0])]);
+        assert!(beside[0].starts_with("Can: from below"), "{beside:?}");
         let sheet = (
             [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]].to_vec(),
             vec![[0, 1, 2], [0, 2, 3]],
@@ -1389,6 +1408,15 @@ mod tests {
             "they look alike"
         );
         assert_eq!(told(vec![frame(), strap(0.05, 200.)], &[]).len(), 0);
+        let wall = |z: f64| Part {
+            near: true,
+            ..part("Wall", "Block", [0., 0., z], [50., 50., 1.])
+        };
+        assert_eq!(
+            told(vec![frame(), strap(0., 200.), wall(2.), wall(-2.)], &[]),
+            [""; 0],
+            "nobody can stand between it and the walls"
+        );
         let cover = |z: f64| part("Cover", "Block", [0., 0., z], [8., 8., 1.]);
         assert_eq!(
             told(vec![frame(), strap(0., 200.), cover(1.), cover(-1.)], &[]),

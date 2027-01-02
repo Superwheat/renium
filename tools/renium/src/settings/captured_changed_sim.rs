@@ -1,12 +1,20 @@
 use super::*;
 use crate::settings::equivalence::{
     PulledAlignment, SettingsAlignment, align_pulled_settings_documents_to_reference,
-    settings_documents_match,
+    settings_documents_match, stabilize_instance_references,
 };
 use crate::tests::support::run_seeds_and;
 
 /// The seeds beyond those of every run that once failed.
-const FAILED: [u64; 5] = [2_898, 4_814, 2_011_253, 7_006_254, 997_101_881];
+const FAILED: [u64; 7] = [
+    2_898,
+    4_814,
+    2_011_253,
+    7_006_254,
+    997_101_881,
+    2_800_000_386,
+    2_800_009_554,
+];
 
 /// A service's store with cameras, nested instances, same-named siblings,
 /// references, nested enum items and ids of the kinds a capture gives:
@@ -970,7 +978,15 @@ fn same_but_for_ids(left: &SettingsAlignment, right: &SettingsAlignment, file: &
         };
         decode_settings_bytecode(bytes).unwrap()
     });
-    let leaves = |document: SettingsBytecode| {
+    let leaves = |mut document: SettingsBytecode| {
+        // The saved camera refers to the same id, whichever instance has it.
+        let ids = (document.instances.iter()).map(|row| row.settings_id.clone());
+        let ids = ids.collect::<Vec<_>>();
+        for row in &mut document.instances {
+            if row.class_name == "Camera" {
+                stabilize_instance_references(row, &ids);
+            }
+        }
         let rows = document.instances.into_iter();
         let rows = rows.map(|mut row| {
             row.attributes.retain(|name, _| !name.starts_with("RBX_"));

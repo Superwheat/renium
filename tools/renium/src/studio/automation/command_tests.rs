@@ -141,6 +141,24 @@ fn input_waits_for_a_window_that_has_no_size_yet() {
     assert_eq!(asked_since(&asked), vec![json!([click]); 3]);
 }
 
+#[test]
+fn a_screen_that_just_got_its_size_has_time_to_lay_out() {
+    let (bridge, _windows) = running_test(|_, _, _| json!({ "ok": true }));
+    let asked = |refusals: &[&str]| {
+        let count = std::cell::Cell::new(0);
+        let bounds = once_laid_out(&bridge, || {
+            let refusal = refusals.get(count.replace(count.get() + 1));
+            Ok(json!({ "refusal": refusal }))
+        });
+        (count.get(), bounds.unwrap()["refusal"].take())
+    };
+    let covered = "GUI element Row.Go is covered by Chat.Bar";
+    assert_eq!(asked(&[covered, covered]), (3, Value::Null));
+    assert_eq!(asked(&[]), (1, Value::Null));
+    let disabled = "Row.Go is disabled";
+    assert_eq!(asked(&[disabled]), (1, json!(disabled)));
+}
+
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn text_goes_into_the_named_box_and_into_nothing_else() {
@@ -441,6 +459,31 @@ fn code_for_a_player_waits_until_they_have_joined() {
         let done = asks.join().unwrap().unwrap();
         assert_eq!(done["results"], json!(["client"]));
     });
+}
+
+#[test]
+fn the_name_of_a_player_is_waited_for_only_until_it_is_told() {
+    let bridge = fixture();
+    let info = play_info("client", "edit", BRIDGE_ROLE_PLAY_CLIENT, "Ann", 20);
+    let _ann = answering(std::process::id(), &bridge, info, |_, _| Value::Null);
+    let asked = Instant::now();
+    assert_eq!(
+        client_player_name(&bridge, "client").as_deref(),
+        Some("Ann")
+    );
+    assert!(asked.elapsed() < Duration::from_secs(4));
+}
+
+#[test]
+fn what_an_input_command_has_no_value_for_is_left_out_where_it_says_so() {
+    crate::daemon::TEST_DAEMON.set(Some(|_, _| json!({ "player": null, "at": [1, 2, 3] })));
+    let answer = |compact| {
+        let bridge = BridgeConnectionArgs::local(1.0);
+        input_command_result(op::GOTO, json!({}), &bridge, compact).unwrap()
+    };
+    assert_eq!(answer(true), json!({ "at": [1, 2, 3] }));
+    assert_eq!(answer(false), json!({ "player": null, "at": [1, 2, 3] }));
+    crate::daemon::TEST_DAEMON.set(None);
 }
 
 #[test]

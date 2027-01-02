@@ -3,7 +3,8 @@
 //! against the project. Any other program runs, with each `rbx` in it only
 //! checked this way.
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, File};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -34,6 +35,8 @@ use crate::system::tools::{child_command, which};
 const REHEARSAL: &str = "RENIUM_REHEARSAL";
 const COMMANDS: &str = "commands.txt";
 const ENDLESS: &str = "endless";
+/// The ending of what holds a file as it was before the rehearsal wrote to it.
+const BEFORE: &str = "before";
 /// So often the same command is no longer a wait that ends.
 const REPEATS: usize = 100;
 /// What reads the project's files alone, and so really runs in a rehearsal.
@@ -361,8 +364,9 @@ fn program(words: &[OsString], manner: &Manner) -> Result<()> {
     let folder = std::env::temp_dir().join(folder);
     fs::create_dir(&folder)?;
     let ended = program_in(&folder, words, manner);
+    let given = give_back(&folder);
     discard_directory(&folder);
-    ended
+    ended.and(given)
 }
 
 fn program_in(folder: &Path, words: &[OsString], manner: &Manner) -> Result<()> {
@@ -511,7 +515,7 @@ pub(crate) fn answer(folder: &Path, arguments: Vec<OsString>) -> Result<()> {
     match said {
         Some((_, answer)) => match written_to(&words) {
             Some(file) => {
-                fs::write(file, format!("{answer}\n"))?;
+                write(folder, file, &format!("{answer}\n"))?;
                 println!("{}", written_line(answer, file));
             }
             None => println!("{answer}"),
@@ -519,11 +523,40 @@ pub(crate) fn answer(folder: &Path, arguments: Vec<OsString>) -> Result<()> {
         None if reads => {}
         None if let Some(last) = last => {
             if let Some((file, body)) = last.file.filter(|(file, _)| !file.exists()) {
-                fs::write(file, format!("{body}\n"))?;
+                write(folder, &file, &format!("{body}\n"))?;
             }
             print!("{}", last.text);
         }
         None => print_json_output(&json!({ "ok": true, "rehearsed": true }), false)?,
+    }
+    Ok(())
+}
+
+/// Writes to a file what the script goes on with, until the rehearsal is over.
+fn write(folder: &Path, file: &Path, text: &str) -> Result<()> {
+    let file = std::path::absolute(file)?;
+    let mut hasher = DefaultHasher::new();
+    file.hash(&mut hasher);
+    let kept = folder.join(format!("{:x}.{BEFORE}", hasher.finish()));
+    if let Ok(mut kept) = File::create_new(kept) {
+        kept.write_all(&serde_json::to_vec(&(&file, fs::read(&file).ok()))?)?;
+    }
+    Ok(fs::write(file, text)?)
+}
+
+/// Leaves the files that `write` wrote to as they were before.
+fn give_back(folder: &Path) -> Result<()> {
+    for entry in fs::read_dir(folder)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ending| ending == BEFORE) {
+            let (file, before): (PathBuf, Option<Vec<u8>>) =
+                serde_json::from_slice(&fs::read(path)?)?;
+            match before {
+                Some(before) => fs::write(file, before)?,
+                None if file.exists() => fs::remove_file(file)?,
+                None => {}
+            }
+        }
     }
     Ok(())
 }

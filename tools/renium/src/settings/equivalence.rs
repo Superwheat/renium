@@ -28,9 +28,10 @@ use crate::app::output::log_global;
 use crate::app::timing::verbose_timing_logs;
 use crate::rbx::decode::{nonfinite_float_from_json, rbx_variant_to_settings_json};
 use crate::rbx::encode::{
-    content_uri_conflict, document_instance_path, json_to_rbx_color3, json_to_rbx_property_variant,
-    modern_content_uri_alias, other_content_uri_name, rbx_logical_property_name,
-    rbx_model_property_descriptor, rbx_property_descriptor, strip_enum_prefix,
+    content_uri_conflict, document_instance_path, enum_item_value_by_name, json_to_rbx_color3,
+    json_to_rbx_property_variant, modern_content_uri_alias, other_content_uri_name,
+    rbx_logical_property_name, rbx_model_property_descriptor, rbx_property_descriptor,
+    strip_enum_prefix,
 };
 use crate::rbx::model::{BytecodeModelExportRefs, BytecodeModelImportRefs};
 use crate::roblox::services::values_of_new_service;
@@ -638,7 +639,7 @@ pub(crate) fn compact_row(
     let mut reflexive = true;
     let has = |name: &str| instance.properties.contains_key(name);
     let mut may_gain_values =
-        lacks_mesh_volume(&instance.class_name, has) || lacks_lighting(&instance.class_name, has);
+        lacks_mesh_volume(&instance.class_name, has) || lacks_settings(&instance.class_name, has);
     let mut has_ref = false;
     let is_root = instance.parent_index.is_none();
     let mut kept_props = Map::new();
@@ -2209,6 +2210,40 @@ fn compact_final_documents_equivalent(
     Ok(true)
 }
 
+/// `positional_identity_preserved` of two stores read without their values.
+fn compact_positional_identity_preserved(
+    reference: &CompactDocument,
+    observed: &CompactDocument,
+    hydrate_ref: HydrateRowsFn<'_>,
+    hydrate_obs: HydrateRowsFn<'_>,
+) -> Result<bool> {
+    if !compact_persistent_identities_follow_mapping(
+        &reference.document,
+        &reference.unique_ids,
+        &observed.document,
+        &observed.unique_ids,
+        Some,
+    ) || !store_identities_follow_mapping(&reference.document, &observed.document, Some)
+    {
+        return Ok(false);
+    }
+    let Some(ambiguous) = below_namesakes(&reference.document, Placed::default()) else {
+        return Ok(false);
+    };
+    if !ambiguous.contains(&true) {
+        return Ok(true);
+    }
+    compact_positional_values_equivalent(
+        reference,
+        observed,
+        hydrate_ref,
+        hydrate_obs,
+        Some(&ambiguous),
+        true,
+        None,
+    )
+}
+
 pub(crate) enum StreamingAlignmentPlan {
     Equivalent {
         stored_as_observed: bool,
@@ -2280,7 +2315,7 @@ pub(crate) fn plan_captured_store_streaming(
         });
     }
 
-    let already_aligned = topology_matches && {
+    let (ids_match, mut already_aligned) = if topology_matches {
         let mut seen = AHashSet::with_capacity(observed.document.instances.len());
         let mut all_store_ids = true;
         let ids_match = reference.document.instances.len() == observed.document.instances.len()
@@ -2297,7 +2332,7 @@ pub(crate) fn plan_captured_store_streaming(
                 })
             && workspace_current_camera_index(&reference.document)
                 == workspace_current_camera_index(&observed.document);
-        if !ids_match {
+        let aligned = if !ids_match {
             false
         } else if all_store_ids {
             compact_persistent_identities_follow_mapping(
@@ -2318,7 +2353,7 @@ pub(crate) fn plan_captured_store_streaming(
                 .filter(|inst| inst.parent_index.is_none())
                 .count()
                 == 1;
-            let exact_ids = observed
+            observed
                 .document
                 .instances
                 .par_iter()
@@ -2339,62 +2374,20 @@ pub(crate) fn plan_captured_store_streaming(
                         },
                         |candidate| candidate == i,
                     )
-                });
-            if exact_ids {
-                true
-            } else if compact_persistent_identities_follow_mapping(
-                &reference.document,
-                &reference.unique_ids,
-                &observed.document,
-                &observed.unique_ids,
-                Some,
-            ) && store_identities_follow_mapping(
-                &reference.document,
-                &observed.document,
-                Some,
-            ) {
-                let mut first_by_key = AHashMap::with_capacity(reference.document.instances.len());
-                let mut ambiguous = vec![false; reference.document.instances.len()];
-                for (i, inst) in reference.document.instances.iter().enumerate() {
-                    let key = (
-                        inst.parent_index,
-                        inst.name.as_str(),
-                        inst.class_name.as_str(),
-                    );
-                    if let Some(first) = first_by_key.insert(key, i) {
-                        ambiguous[first] = true;
-                        ambiguous[i] = true;
-                    }
-                }
-                if !ambiguous.iter().any(|v| *v) {
-                    true
-                } else {
-                    let mut ordered = true;
-                    for (i, inst) in reference.document.instances.iter().enumerate() {
-                        if let Some(parent) = inst.parent_index {
-                            if parent >= i {
-                                ordered = false;
-                                break;
-                            }
-                            ambiguous[i] |= ambiguous[parent];
-                        }
-                    }
-                    ordered
-                        && compact_positional_values_equivalent(
-                            &reference,
-                            &observed,
-                            hydrate_ref,
-                            hydrate_obs,
-                            Some(&ambiguous),
-                            true,
-                            None,
-                        )?
-                }
-            } else {
-                false
-            }
-        }
+                })
+        };
+        (ids_match, aligned)
+    } else {
+        (false, false)
     };
+    // As `align_settings_ids_by_matching` begins.
+    let cameras =
+        [&reference, &observed].map(|side| workspace_current_camera_index(&side.document));
+    let by_place = topology_matches
+        && !already_aligned
+        && !matches!(cameras, [Some(one), Some(other)] if one != other)
+        && compact_positional_identity_preserved(&reference, &observed, hydrate_ref, hydrate_obs)?;
+    already_aligned |= by_place && ids_match;
     phases.end("identity check");
 
     let (aligned_ids, obs_remap, stored_as_observed_on_change, same_before_canon) =
@@ -2422,15 +2415,22 @@ pub(crate) fn plan_captured_store_streaming(
                 hydrate_ref,
                 hydrate_obs,
             };
-            let Some((ids, ..)) = match_settings_ids_with_compact(
-                &reference.document,
-                &observed.document,
-                false,
-                false,
-                Some(&compact),
-            )?
-            else {
-                bail!("duplicate instance identity is ambiguous after comparing references");
+            let ids = if by_place {
+                settings_ids(&reference.document)
+                    .map(str::to_owned)
+                    .collect()
+            } else {
+                let matched = match_settings_ids_with_compact(
+                    &reference.document,
+                    &observed.document,
+                    false,
+                    false,
+                    Some(&compact),
+                )?;
+                let Some((ids, ..)) = matched else {
+                    bail!("duplicate instance identity is ambiguous after comparing references");
+                };
+                ids
             };
             let mut remap = HashMap::new();
             let has_any_obs_ref = observed.meta.iter().any(|m| m.has_ref);
@@ -6547,15 +6547,33 @@ impl<'a> IdentityAssignment<'a> {
                 }
                 candidates.retain(|candidate| !self.is_reference_used(*candidate));
             }
+            let mut taken = vec![false; candidates.len()];
+            // Of twins that hold the same each goes with the one at its place:
+            // what stands beside them may have changed in one alone.
+            let open = (observed_group.as_slice().iter().copied())
+                .filter(|index| !self.is_assigned(*index))
+                .collect::<Vec<_>>();
+            if open.len() == candidates.len() {
+                for (position, (index, candidate)) in open.into_iter().zip(&candidates).enumerate()
+                {
+                    if shapes.1[index] == shapes.0[*candidate] {
+                        taken[position] = true;
+                        self.assign_and_unblock(index, *candidate, observed_tree);
+                        progressed = true;
+                    }
+                }
+            }
             let mut by_shape: AHashMap<u64, std::collections::VecDeque<usize>> =
                 AHashMap::with_capacity(candidates.len());
             for (position, candidate) in candidates.iter().enumerate() {
+                if taken[position] {
+                    continue;
+                }
                 by_shape
                     .entry(shapes.0[*candidate])
                     .or_default()
                     .push_back(position);
             }
-            let mut taken = vec![false; candidates.len()];
             let mut unpaired = Vec::new();
             for &index in observed_group.as_slice() {
                 if self.is_assigned(index) {
@@ -7995,10 +8013,24 @@ fn positional_identity_preserved(
     {
         return false;
     }
+    let Some(ambiguous) = below_namesakes(reference, placed) else {
+        return false;
+    };
+    // Unchanged duplicate subtrees may retain their positional identities even
+    // when an unrelated unique instance changed. Reference-bearing instances
+    // outside those subtrees must still agree, including incoming references.
+    !ambiguous.contains(&true)
+        || positional_values_equivalent(reference, observed, Some(&ambiguous), true, placed)
+}
+
+/// Which instances share their parent, name and class with another or stand
+/// below one that does. `None` where there are such and one stands ahead of its
+/// parent.
+fn below_namesakes(document: &SettingsBytecode, placed: Placed) -> Option<Vec<bool>> {
     let beside =
-        || (reference.instances.iter().enumerate()).filter(|(index, _)| !placed.passes(*index));
-    let mut first_by_key = AHashMap::with_capacity(reference.instances.len());
-    let mut ambiguous = vec![false; reference.instances.len()];
+        || (document.instances.iter().enumerate()).filter(|(index, _)| !placed.passes(*index));
+    let mut first_by_key = AHashMap::with_capacity(document.instances.len());
+    let mut ambiguous = vec![false; document.instances.len()];
     for (index, instance) in beside() {
         let key = (
             instance.parent_index,
@@ -8010,21 +8042,17 @@ fn positional_identity_preserved(
             ambiguous[index] = true;
         }
     }
-    if !ambiguous.iter().any(|value| *value) {
-        return true;
-    }
-    // Unchanged duplicate subtrees may retain their positional identities even
-    // when an unrelated unique instance changed. Reference-bearing instances
-    // outside those subtrees must still agree, including incoming references.
-    for (index, instance) in beside() {
-        if let Some(parent) = instance.parent_index {
-            if parent >= index {
-                return false;
+    if ambiguous.contains(&true) {
+        for (index, instance) in beside() {
+            if let Some(parent) = instance.parent_index {
+                if parent >= index {
+                    return None;
+                }
+                ambiguous[index] |= ambiguous[parent];
             }
-            ambiguous[index] |= ambiguous[parent];
         }
     }
-    positional_values_equivalent(reference, observed, Some(&ambiguous), true, placed)
+    Some(ambiguous)
 }
 
 fn positional_values_equivalent(
@@ -9416,8 +9444,9 @@ fn studio_recomputed_values_match(
     }
 }
 
-/// Values Studio rewrites while loading a place, so that the saved form and
-/// Studio's are one value: no edit can be told apart from the rewrite.
+/// Values Studio rewrites while loading a place, or that an older store spells
+/// otherwise, so that the saved form and Studio's are one value: no edit can be
+/// told apart from the rewrite.
 pub(crate) fn studio_rewritten_values_match(
     class_name: &str,
     name: &str,
@@ -9450,7 +9479,7 @@ pub(crate) fn studio_rewritten_values_match(
         ("HumanoidDescription", name) if name.ends_with("Accessory") => {
             accessory_lists_match(left, right)
         }
-        _ => false,
+        _ => numbered_items_match(class_name, name, left, right),
     }
 }
 
@@ -10487,15 +10516,15 @@ pub(crate) fn reconciliation_property_is_unreadable(
 // settings without a plugin API arrive only through a native capture, so they
 // compare when both records carry them and say nothing when one lacks them.
 /// Fields a Studio capture or a file may leave out without saying anything
-/// about them: Studio fills in `LATER_LIGHTING`, never captures Workspace's
+/// about them: Studio fills in `later_settings`, never captures Workspace's
 /// pivot, and reports a gui's InputSinkEnabled only on some builds. A push
 /// never resets them, and a missing capture value cannot verify them; explicit
 /// captured values still must match. The first pairing does not compare them
-/// one-sided, and a pull writes the lighting that a file lacks.
+/// one-sided, and a pull writes the later settings that a file lacks.
 pub(crate) fn capture_may_omit(class_name: &str, name: &str) -> bool {
     name == "InputSinkEnabled"
         || (class_name, name) == ("Workspace", "WorldPivot")
-        || class_name == "Lighting" && LATER_LIGHTING.contains(&name)
+        || later_settings(class_name).any(|later| later == name)
 }
 
 pub(crate) fn reconciliation_property_is_unknown_when_absent(
@@ -10663,6 +10692,36 @@ pub(crate) fn reconciliation_store_property_values_equal(
         }
         (None, None) => true,
     }
+}
+
+/// The number that stands for the name of an enum item in a store written
+/// before Renium knew the enum.
+fn item_number(value: &Value) -> Option<u32> {
+    let item = value.as_object()?;
+    let is_item = item.get("_type").and_then(Value::as_str) == Some("EnumItem");
+    let name = item.get("name").filter(|_| is_item)?;
+    name.as_str()?.parse().ok()
+}
+
+/// Whether one names the item of the property's enum that the other has the
+/// number of.
+fn numbered_items_match(class_name: &str, name: &str, left: &Value, right: &Value) -> bool {
+    let (number, named) = match (item_number(left), item_number(right)) {
+        (Some(number), None) => (number, right),
+        (None, Some(number)) => (number, left),
+        _ => return false,
+    };
+    let (Ok(database), Some(named)) = (
+        rbx_reflection_database::get(),
+        named.get("name").and_then(Value::as_str),
+    ) else {
+        return false;
+    };
+    let descriptor = rbx_model_property_descriptor(database, class_name, name);
+    let Some(RbxDataType::Enum(of)) = descriptor.map(|descriptor| &descriptor.data_type) else {
+        return false;
+    };
+    enum_item_value_by_name(database, of, named) == Some(number)
 }
 
 /// A color Studio keeps in bytes (a part's `Color` saves as `Color3uint8`):
@@ -11068,23 +11127,35 @@ fn instance_adds_values(
     };
     let class = &reference.class_name;
     let has = |name: &str| reference.properties.contains_key(name);
-    let lights = |name: &&str| {
-        let given = observed.properties.get(*name).filter(|_| !has(name));
+    let sets = |name: &str| {
+        let given = observed.properties.get(name).filter(|_| !has(name));
         given.is_some_and(|value| !reconciliation_property_value_is_default(class, name, value))
     };
     adds(&reference.properties, &observed.properties)
         || adds(&reference.attributes, &observed.attributes)
         || lacks_mesh_volume(class, has) && observed.properties.contains_key("UnscaledVolume")
-        || lacks_lighting(class, has) && LATER_LIGHTING.iter().any(lights)
+        || later_settings(class).any(sets)
 }
 
-/// What Studio fills in when it opens a place saved before Lighting had these.
-const LATER_LIGHTING: [&str; 2] = ["LightingStyle", "PrioritizeLightingQuality"];
+/// What a store of this service lacks when it was written before the service
+/// had it, or before Renium knew of it.
+fn later_settings(class_name: &str) -> impl Iterator<Item = &'static str> {
+    let known: &[&str] = match class_name {
+        "Lighting" => &["LightingStyle", "PrioritizeLightingQuality"],
+        "StarterGui" => &["InteractionMode"],
+        _ => &[],
+    };
+    let newer = rbx_reflection_database::additions()
+        .and_then(|newer| newer.database.classes.get(class_name))
+        .filter(|_| crate::rbx::model::is_service_class(class_name));
+    let newer = newer.into_iter().flat_map(|class| class.properties.keys());
+    known.iter().copied().chain(newer.map(|name| &**name))
+}
 
-/// Whether an instance that `has` these properties is a Lighting without all
-/// of `LATER_LIGHTING`.
-fn lacks_lighting(class_name: &str, has: impl Fn(&str) -> bool) -> bool {
-    class_name == "Lighting" && !LATER_LIGHTING.into_iter().all(has)
+/// Whether an instance that `has` these properties is a service without all of
+/// its `later_settings`.
+fn lacks_settings(class_name: &str, has: impl Fn(&str) -> bool) -> bool {
+    !later_settings(class_name).all(has)
 }
 
 /// What the engine works out of a mesh when it loads it, and keeps with the
@@ -11119,14 +11190,22 @@ pub(crate) fn pull_leaves_value(
 }
 
 /// Stores written before nested enum items kept their enum type hold only
-/// the item name; adopting such a reference value would discard the type the
-/// observed value carries, so the observed value wins there.
+/// the item name, and those from before Renium knew the enum its number;
+/// adopting such a reference value would discard what the observed value
+/// carries, so the observed value wins there.
 fn reference_loses_enum_types(reference: &Value, observed: &Value) -> bool {
     match (reference, observed) {
         (Value::Object(reference), Value::Object(observed)) => {
             if observed.get("_type").and_then(Value::as_str) == Some("EnumItem")
                 && reference.get("_type").and_then(Value::as_str) == Some("EnumItem")
             {
+                let is_numbered = |map: &Map<String, Value>| {
+                    let name = map.get("name").and_then(Value::as_str);
+                    name.is_some_and(|name| name.parse::<u32>().is_ok())
+                };
+                if is_numbered(reference) && !is_numbered(observed) {
+                    return true;
+                }
                 let has_type = |map: &Map<String, Value>| {
                     map.get("enumType")
                         .and_then(Value::as_str)
@@ -11180,6 +11259,64 @@ mod tests {
 
     use super::*;
     use crate::settings::bytecode::SETTINGS_BINARY_VERSION;
+
+    #[test]
+    fn only_a_solid_operation_is_a_box_while_its_hull_is_cooked() {
+        let of = |name: &str| json!({ "_type": "EnumItem", "name": name });
+        for (class, left, right, same) in [
+            ("UnionOperation", "Box", "Default", true),
+            ("UnionOperation", "Box", "Hull", false),
+            ("MeshPart", "Box", "Default", false),
+        ] {
+            let same_as = solid_fidelities_match(class, "CollisionFidelity", &of(left), &of(right));
+            assert_eq!(same_as, same, "{class} {left} {right}");
+        }
+    }
+
+    #[test]
+    fn what_the_engine_works_out_is_left_out_but_for_the_measures_of_a_shape() {
+        use crate::tests::support::{settings_document, settings_instance};
+        let mut part = settings_instance("part", "Part", "MeshPart", None);
+        for name in ["WorldPosition", "Transparency", "UnscaledVolume"] {
+            part.properties.insert(name.into(), json!(0.5));
+        }
+        let mut document = settings_document(vec![part]);
+        remove_reconciliation_derived_properties(&mut document);
+        let left = document.instances[0].properties.keys().collect::<Vec<_>>();
+        assert_eq!(left, ["Transparency", "UnscaledVolume"]);
+    }
+
+    #[test]
+    fn values_that_are_the_same_are_written_as_the_other_side_has_them() {
+        use crate::tests::support::{settings_document, settings_instance};
+        let document = |same: f64, other: f64| {
+            let mut part = settings_instance("part", "Part", "Part", None);
+            part.properties.insert("Transparency".into(), json!(same));
+            part.properties.insert("Reflectance".into(), json!(other));
+            settings_document(vec![part])
+        };
+        let mut studio = document(f64::from(0.1f32), 0.75);
+        align_equivalent_values(&document(0.1, 0.5), &mut studio);
+        let held = &studio.instances[0].properties;
+        assert_eq!(held["Transparency"], json!(0.1));
+        assert_eq!(held["Reflectance"], json!(0.75));
+    }
+
+    #[test]
+    fn only_a_camera_is_the_one_people_look_through() {
+        use crate::tests::support::{settings_document, settings_instance};
+        for (class, is_kept) in [("Camera", true), ("Part", false)] {
+            let mut root = settings_instance("root", "Workspace", "Workspace", None);
+            let view = json!({"_type": "Ref", "settingsId": "view"});
+            root.properties.insert("CurrentCamera".into(), view);
+            let view = settings_instance("view", "View", class, Some(0));
+            let document = settings_document(vec![root, view]);
+            assert_eq!(
+                is_reconciliation_protected_workspace_camera(&document, 1),
+                is_kept
+            );
+        }
+    }
 
     #[test]
     fn what_makes_two_values_alike_goes_by_their_property() {
@@ -11360,6 +11497,20 @@ mod tests {
     /// The files of a description whose emotes nobody set have none of them, and
     /// a curve without keys holds no bytes: where the other side has some, they
     /// differ.
+    /// What a collision shape of `Box` and one of `Default` are to the engine
+    /// is one thing for a union alone.
+    #[test]
+    fn only_a_union_collides_by_default_as_by_its_box() {
+        let [boxed, usual, hull] = ["Box", "Default", "Hull"].map(|name| {
+            json!({ "_type": "EnumItem", "enumType": "Enum.CollisionFidelity", "name": name })
+        });
+        for (class, alike) in [("UnionOperation", true), ("MeshPart", false)] {
+            let name = "CollisionFidelity";
+            assert_eq!(solid_fidelities_match(class, name, &boxed, &usual), alike);
+            assert!(!solid_fidelities_match(class, name, &boxed, &hull));
+        }
+    }
+
     #[test]
     fn values_that_only_functions_set_differ_from_none() {
         let database = rbx_reflection_database::get().unwrap();
@@ -11589,6 +11740,19 @@ mod tests {
             ),
             ("MeshPart", mesh, loaded),
             ("Lighting", lighting, opened),
+            (
+                "Lighting",
+                json!({ "LightAttenuationMode": { "_type": "EnumItem", "name": "0" } }),
+                json!({ "LightAttenuationMode": { "_type": "EnumItem", "name": "Legacy" } }),
+            ),
+            (
+                "StarterGui",
+                json!({ "ShowDevelopmentGui": true }),
+                json!({
+                    "ShowDevelopmentGui": true,
+                    "InteractionMode": { "_type": "EnumItem", "name": "FocusSelection" },
+                }),
+            ),
         ] {
             let [files, observed] = [files, studio.clone()].map(|side| store(class, side));
             let align = |files: &[u8], studio: &[u8]| {

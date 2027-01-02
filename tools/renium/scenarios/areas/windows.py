@@ -446,6 +446,85 @@ def _visit(ctx: Context, work: OwnWork, pid: int):
     work.held = 0
 
 
+def who_comes_to_a_game_is_in_it(ctx: Context):
+    """WIN-008: a game that leaves the mouse alone has the keys of who comes to an agent's test at once, by the
+    taskbar and with the click into it that brings Studio to the front."""
+    ctx.open_studio()
+    if HEADLESS:
+        return
+    if not POINTER:
+        raise ScenarioSkip("uses the system's own pointer: RENIUM_SCENARIO_POINTER=1")
+    ctx.rbx("play", "-s", timeout=300)
+    try:
+        ctx.rbx("lc", "game:GetService('UserInputService').InputBegan:Connect(function(input) if input.KeyCode == Enum.KeyCode.W then workspace:SetAttribute('Keys', (workspace:GetAttribute('Keys') or 0) + 1) end end) return true", "1", timeout=60)
+        with OwnWork(ctx) as work:
+            studio = work.studio(_edit(ctx))
+            left, top, width, height = work.place(studio)
+            game = (left + width * 2 // 5, top + height // 2)
+
+            def comes_by_the_taskbar():
+                _hand(work.user, -1, studio)
+
+            def comes_with_a_click():
+                for move in ((0, *game), (2,), (4,)):
+                    _hand(work.user, *move)
+                    time.sleep(0.05)
+
+            for comes in (comes_by_the_taskbar, comes_with_a_click):
+                _hand(work.user, -1, work.window)
+                ctx.expect(_poll(ctx, lambda: work.user.GetForegroundWindow() == work.window, 5, 0.05), "the own window is in front")
+                ctx.rbx("lc", "workspace:SetAttribute('Keys', 0) return true", "1", timeout=60)
+                comes()
+                ctx.expect(_poll(ctx, lambda: work.user.GetForegroundWindow() == studio, 5, 0.05), f"Studio is in front: {comes.__name__}")
+                time.sleep(0.5)
+                _hand(work.user, -3, 87)
+                time.sleep(0.1)
+                _hand(work.user, -3, 87 | 256)
+                keys = lambda: ctx.rbx("lc", "return workspace:GetAttribute('Keys')", "1", timeout=60).get("results")[0]
+                ctx.expect(_poll(ctx, lambda: keys() > 0, 3, 0.2), f"{comes.__name__}: the game gets no key")
+            _hand(work.user, -1, work.window)
+    finally:
+        ctx.rbx("play", "-x", ok=None, timeout=120)
+
+
+def a_window_out_of_sight_comes_back(ctx: Context):
+    """WIN-009: a dialog that opened after an agent's press stays out of sight of whoever works in Studio, and comes
+    with their next press once no agent used it for 10 s, also while agents go on elsewhere."""
+    ctx.open_studio()
+    if HEADLESS:
+        return
+    if not POINTER:
+        raise ScenarioSkip("uses the system's own pointer: RENIUM_SCENARIO_POINTER=1")
+    with OwnWork(ctx) as work:
+        pid = _edit(ctx)
+        studio = work.studio(pid)
+        dialog = lambda: [work.title(w) for w in work.stack() if work.pid(w) == pid and "Beta Features" in work.title(w)]
+
+        def presses():
+            _hand(work.user, -3, 37)
+            time.sleep(0.1)
+            _hand(work.user, -3, 37 | 256)
+            time.sleep(0.5)
+
+        _hand(work.user, -1, work.window)
+        ctx.expect(_poll(ctx, lambda: work.user.GetForegroundWindow() == work.window, 5, 0.05), "the own window is in front")
+        _hand(work.user, -1, studio)
+        ctx.expect(_poll(ctx, lambda: work.user.GetForegroundWindow() == studio, 5, 0.05), "Studio is in front")
+        try:
+            ctx.expect_in("Save [button]", json.dumps(ctx.rbx("sp", "Beta Features", timeout=60).json), "the dialog")
+            until = time.monotonic() + 11
+            presses()
+            ctx.expect(not dialog(), f"the dialog of an agent shows: {dialog()}")
+            while time.monotonic() < until:
+                ctx.rbx("sp", "Explorer", "click", "Workspace", timeout=60)
+                time.sleep(1)
+            presses()
+            ctx.expect(dialog(), "the dialog stays out of sight while an agent works elsewhere")
+        finally:
+            ctx.rbx("sp", "Cancel", ok=None, timeout=60)
+            _hand(work.user, -1, work.window)
+
+
 def _players_without_a_size(ctx: Context, work: OwnWork):
     """Players whose window was minimized before it ever had a size, so that the game has a screen of 1x1: each as its
     number and its process. Some windows get a size before they are minimized, and then a new test starts."""
@@ -490,6 +569,12 @@ button.Activated:Connect(function() workspace:SetAttribute('Pressed', true) end)
 half.Name, half.Text, half.Size = 'Half', 'Half', UDim2.fromScale(0.5, 0.1)
 button.Parent, box.Parent, half.Parent, gui.Parent = gui, gui, gui, game.Players.LocalPlayer.PlayerGui
 return true"""
+    # As the chat does, this leaves the button only a moment after the screen got its size.
+    late = """
+local cover, camera = Instance.new('TextButton'), workspace.CurrentCamera
+cover.Name, cover.Size, cover.ZIndex, cover.Parent = 'Late', UDim2.fromScale(1, 1), 9, game.Players.LocalPlayer.PlayerGui.Row
+camera:GetPropertyChangedSignal('ViewportSize'):Once(function() task.wait(0.5) cover:Destroy() end)
+return camera.ViewportSize.X <= 1"""
     asked = [
         (("ui",), None),
         (("inp", "click", "Row.Go"), [True, ""]),
@@ -501,6 +586,9 @@ return true"""
         try:
             for (words, came), (player, pid) in zip(asked, _players_without_a_size(ctx, work)):
                 ctx.rbx("lc", look, player, timeout=60)
+                if words[:2] != ("inp", "move"):
+                    placed = ctx.rbx("lc", late, player, timeout=60)
+                    ctx.expect(placed.get("results") == [True], f"{words}: the screen has no size yet: {placed.json}")
                 done = ctx.rbx(*words, "-p", player, timeout=60)
                 ctx.expect(came or any(item["p"] == "Row.Half" and item["w"] > 100 for item in done.get("items")), f"{words}: {done.json}")
                 got = ctx.rbx("lc", "return workspace:GetAttribute('Pressed') == true, game.Players.LocalPlayer.PlayerGui.Row.Box.Text", player, timeout=60)
@@ -564,5 +652,7 @@ SCENARIOS = [
     Scenario("WIN-005", "film of a window that grows", "small", film_of_a_window_that_grows, platforms=WINDOWS, exclusive=True),
     Scenario("WIN-006", "input goes to the window", "small", input_goes_to_the_window, platforms=WINDOWS, exclusive="hands"),
     Scenario("WIN-007", "a player without a size answers", "small", a_player_without_a_size_answers, platforms=WINDOWS, exclusive="hands"),
+    Scenario("WIN-009", "a window out of sight comes back", "small", a_window_out_of_sight_comes_back, platforms=WINDOWS, exclusive="hands"),
+    Scenario("WIN-008", "who comes to a game is in it", "small", who_comes_to_a_game_is_in_it, platforms=WINDOWS, exclusive="hands"),
     Scenario("PLAY-107", "film in the background", "small", film_in_the_background, platforms=WINDOWS, exclusive=True),
 ]

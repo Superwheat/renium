@@ -1,10 +1,11 @@
 #pragma once
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <utility>
+#include <cstdlib>
 
 // The memory a recording shares with Studio: this header, then the pictures in
 // NV12, or with all their colors, each at a place of its own. src/studio/film.rs
@@ -51,42 +52,113 @@ inline std::uint8_t* FilmPicture(FilmHeader* header, std::size_t slot) {
     return reinterpret_cast<std::uint8_t*>(header) + kFilmPictures + slot * header->slot_bytes;
 }
 
-// The game draws in step with a film, as with a screen of that rate: whatever is
-// ready before its moment waits for it. So the pictures of the film are equally
-// far apart in the game, not only in the file.
+// The game draws in step with a film, so that its pictures are equally far apart
+// in the game, not only in the file. Studio's own limit sets how many it draws a
+// second, a multiple of the film's. A game that waits for anything else answers
+// the mouse and the keys later, so a picture waits here only for the little that
+// the limit leaves uneven. Someone who is at that window has the game as it is
+// without a film.
 class FilmPace {
 public:
-    // For `a_second` ticks and a film of `fps`. The game answers its player as
-    // usual, so it draws several pictures for each of a slower film, and fewer
-    // where the computer is not ready in time for them.
-    FilmPace(double a_second, double fps)
-        : apart_(Apart(a_second, fps, 60)), slower_(Apart(a_second, fps, 30)) {}
+    // For `a_second` ticks and a film of `fps`. `limit` is where Studio keeps its
+    // own, where that was found.
+    FilmPace(double a_second, double fps, volatile std::int32_t* limit)
+        : second_(a_second), fps_(fps), interval_(static_cast<std::int64_t>(a_second / fps)), limit_(limit && *limit >= 0 && *limit <= 1000 ? limit : nullptr) {}
+    FilmPace(const FilmPace&) = delete;
+    ~FilmPace() { End(); }
 
     // When the picture goes out that is ready `now`.
-    std::int64_t Due(std::int64_t now) {
-        if (next_) late_ = std::max(0, late_ + (now > next_ ? 4 : -1));
-        if (late_ > kOften) apart_ = slower_;
-        if (now >= next_ + apart_) next_ = now;
-        return std::max(now, std::exchange(next_, next_ + apart_));
+    std::int64_t Due(std::int64_t now, bool someone) {
+        if (someone) {
+            GiveBack();
+            lost_ = seen_ = 0;
+            apart_ = 0;
+            return now;
+        }
+        if (seen_ < kFirst) {
+            ready_[seen_++] = now;
+            if (seen_ == kFirst) Settle();
+            return now;
+        }
+        next_ += std::llround(static_cast<double>(now - next_) / apart_) * apart_;
+        const bool off = std::abs(now - next_) > apart_ / 4;
+        lost_ = std::max(0, lost_ + (off ? 4 : -1));
+        if (lost_ > kOften) lost_ = seen_ = 0;
+        return off ? now : std::max(now, next_);
+    }
+
+    // Whether the film has a picture for this moment already: of the several that
+    // the game draws for each, it takes the one nearest to it.
+    bool Early(std::int64_t now) const { return take_ && now < take_ - (apart_ ? apart_ / 2 : interval_ / 4); }
+    void Taken(std::int64_t now) {
+        const auto off = now - take_;
+        if (!take_ || off >= interval_) take_ = now;
+        // The game's steps are not exactly as long as the film's.
+        else if (seen_ == kFirst) take_ += off / 8;
+        take_ += interval_;
+    }
+
+    // Studio gets its own limit back.
+    void End() {
+        GiveBack();
+        limit_ = nullptr;
     }
 
 private:
-    // Reached once more than every fifth picture is late for a while.
-    static constexpr int kOften = 20;
-    static std::int64_t Apart(double a_second, double fps, double least) {
-        return static_cast<std::int64_t>(a_second / (fps * std::ceil(least / fps)));
+    void GiveBack() {
+        if (limit_ && *limit_ == set_) *limit_ = before_;
+        set_ = -1;
     }
-    std::int64_t apart_, slower_, next_ = 0;
-    int late_ = 0;
+    static constexpr int kFirst = 10;
+    // Reached once more than every fifth picture is off the beat for a while.
+    static constexpr int kOften = 20;
+
+    // What the last pictures tell: first how many the game draws by itself, then
+    // whether it keeps up with the limit, and when it is ready in each step.
+    void Settle() {
+        // One that was late came long after the one before and soon before the next.
+        std::array<std::int64_t, kFirst - 1> steps;
+        for (int n = 0; n < kFirst - 1; ++n) steps[n] = ready_[n + 1] - ready_[n];
+        const auto [soon, longest] = std::ranges::minmax(steps);
+        const double took = std::max<double>(1, ready_[kFirst - 1] - ready_[0] - longest - soon) / (kFirst - 3);
+        const double times = second_ / took / fps_;
+        if (!apart_) return Draw(std::max(std::ceil(60 / fps_), std::min(std::round(times), std::floor(240 / fps_))));
+        const double least = std::ceil(30 / fps_);
+        if (took > apart_ * 13.0 / 12 && times_ > least) return Draw(std::max(least, std::floor(times * 1.05)));
+        const auto last = ready_[kFirst - 1];
+        for (auto& ready : ready_) ready -= std::llround(static_cast<double>(ready - last) / apart_) * apart_;
+        std::ranges::sort(ready_);
+        // Right after most of them were ready.
+        next_ = ready_[kFirst * 2 / 3] + apart_ / 12;
+    }
+    // So many pictures for each of the film.
+    void Draw(double times) {
+        times_ = times;
+        apart_ = static_cast<std::int64_t>(second_ / (fps_ * times));
+        seen_ = 0;
+        if (!limit_) return;
+        if (set_ < 0) before_ = *limit_;
+        *limit_ = set_ = static_cast<std::int32_t>(std::lround(fps_ * times));
+    }
+
+    double second_, fps_, times_ = 0;
+    std::int64_t interval_, take_ = 0;
+    volatile std::int32_t* limit_;
+    std::int32_t before_ = 0, set_ = -1;
+    std::array<std::int64_t, kFirst> ready_{};
+    int seen_ = 0, lost_ = 0;
+    std::int64_t apart_ = 0, next_ = 0;
 };
 
 struct FilmRequest {
     std::uint32_t size, version, start, host;
     double fps;
+    // Where Studio keeps its own limit of pictures a second, or nowhere.
+    std::uint64_t limit;
     std::uint32_t done, kind;
     wchar_t name[128];
     char error[256];
 };
 #ifdef _WIN32
-static_assert(sizeof(FilmRequest) == 544);
+static_assert(sizeof(FilmRequest) == 552);
 #endif

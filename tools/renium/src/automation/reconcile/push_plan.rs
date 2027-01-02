@@ -605,11 +605,11 @@ fn services_as_held(
     let lacked = stage.lacked_by(held)?;
     let new = new_since(stage, held, (&changed, services), &lacked);
     for (index, folder) in new.iter().enumerate() {
-        retry_denied(|| fs::rename(folder, aside.join(index.to_string())))?;
+        reach(folder, |at| fs::rename(at, aside.join(index.to_string())))?;
     }
     let documents = config::services_to_send(folders, services, &lacked);
     for (index, folder) in new.iter().enumerate() {
-        retry_denied(|| fs::rename(aside.join(index.to_string()), folder))?;
+        reach(aside.join(index.to_string()), |at| fs::rename(at, folder))?;
     }
     remove_path(&aside)?;
     apply_snapshot_paths(root, described, &sent)?;
@@ -2134,7 +2134,7 @@ fn parts_and_places(
 
 fn link_at(path: &Path) -> Result<SnapshotEntry> {
     Ok(SnapshotEntry::Symlink {
-        target: fs::read_link(path)?,
+        target: reach(path, |at| fs::read_link(at))?,
         directory: fs::metadata(path).is_ok_and(|target| target.is_dir()),
     })
 }

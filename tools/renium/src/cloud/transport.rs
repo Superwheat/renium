@@ -1437,6 +1437,19 @@ fn bad_request(message: String) -> Failure {
 
 #[cfg(test)]
 mod tests {
+    /// A key that `setx` put there after this program began is in no
+    /// environment of its own. Every user's variables hold `TEMP`.
+    #[cfg(windows)]
+    #[test]
+    fn a_key_is_also_read_from_the_variables_of_the_windows_user() {
+        let kept = super::user_environment_value("TEMP").unwrap_or_default();
+        assert!(kept.to_lowercase().ends_with("temp"), "{kept:?}");
+        assert!(!kept.contains(['%', '\0']), "{kept:?}");
+        for none in ["RENIUM_TEST_NO_SUCH_KEY", "TEMP\0"] {
+            assert_eq!(super::user_environment_value(none), None, "{none:?}");
+        }
+    }
+
     #[test]
     fn a_batch_that_names_no_key_is_sent_with_the_usual_one() {
         let batch = serde_json::from_value::<CloudBatch>(json!({ "requests": [] })).unwrap();
@@ -1460,6 +1473,37 @@ mod tests {
         CloudIdentity {
             place_id: Some(456),
             game_id: Some(123),
+        }
+    }
+
+    #[test]
+    fn a_form_is_sent_with_every_part_and_its_end() {
+        let folder = crate::tests::support::temp_dir("multipart");
+        let picture = folder.join("icon.png");
+        fs::write(&picture, "pixels").unwrap();
+        let none = Map::new();
+        let part = |name: &str, value: Value| Map::from_iter([(name.to_string(), value)]);
+        let (fields, values, files) = (
+            part("name", json!("Sword")),
+            part("price", json!({ "robux": 5 })),
+            part("image", json!(picture)),
+        );
+        let (boundary, body) = multipart_body(&fields, &values, &files, None).unwrap();
+        let body = String::from_utf8(body).unwrap().replace(&boundary, "B");
+        let parts = [
+            "--B\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nSword\r\n",
+            "--B\r\nContent-Disposition: form-data; name=\"price\"\r\nContent-Type: application/json\r\n\r\n{\"robux\":5}\r\n",
+            "--B\r\nContent-Disposition: form-data; name=\"image\"; filename=\"icon.png\"\r\nContent-Type: image/png\r\n\r\npixels\r\n",
+            "--B--\r\n",
+        ];
+        assert_eq!(body, parts.concat());
+        for (fields, values, files) in [
+            (&part("a\"b", json!("x")), &none, &none),
+            (&none, &part("a\r\nb", json!("x")), &none),
+            (&none, &none, &part("", json!(picture))),
+        ] {
+            let error = multipart_body(fields, values, files, None).unwrap_err();
+            assert!(error.starts_with("Invalid multipart field name"), "{error}");
         }
     }
 

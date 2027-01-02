@@ -35,7 +35,7 @@ fn aside_path(state: &Path) -> PathBuf {
 
 impl Aside {
     pub(crate) fn read(state: &Path) -> Result<Self> {
-        let bytes = unless_gone(fs::read(aside_path(state)))?;
+        let bytes = reach(aside_path(state), |at| unless_gone(fs::read(at)))?;
         Ok((bytes.and_then(|bytes| rmp_serde::from_slice(&bytes).ok())).unwrap_or_default())
     }
 
@@ -49,7 +49,7 @@ impl Aside {
     pub(crate) fn write(&self, state: &Path) -> Result<()> {
         let path = aside_path(state);
         if self.0.is_empty() {
-            return Ok(unless_gone(fs::remove_file(&path)).map(drop)?);
+            return reach(path, |at| unless_gone(fs::remove_file(at)).map(drop));
         }
         atomic_write_note(&path, &rmp_serde::to_vec(self)?)
     }

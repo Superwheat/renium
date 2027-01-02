@@ -110,6 +110,33 @@ fn answers_print_as_told() {
     );
 }
 
+/// `status` and `doctor` name a newer release once a look has found one.
+#[test]
+fn a_newer_release_stands_in_status_and_doctor() {
+    let name = "tests::offline::answers::a_newer_release_stands_in_status_and_doctor";
+    if !crate::tests::support::runs_for_a_new_user(name) {
+        return;
+    }
+    let _ = crate::daemon::TEST_DAEMON_OF_ALL.set(|_, _| json!({ "clients": [] }));
+    let fx = Fixture::new("newer-release");
+    std::env::set_current_dir(&fx.root).unwrap();
+    fs::write(fx.path("renium.project.jsonc"), r#"{"schemaVersion":1}"#).unwrap();
+    let state = crate::app::update::lifecycle_state_dir().unwrap();
+    fs::create_dir_all(&state).unwrap();
+    for (version, told) in [("99.0.0", json!("99.0.0")), ("0.1.0", Value::Null)] {
+        let found = json!({
+            "schemaVersion": 2,
+            "checkedAtUnixMs": crate::app::timing::current_millis() as u64,
+            "latestVersion": version,
+        });
+        fs::write(state.join("update-check.json"), found.to_string()).unwrap();
+        for command in ["status", "doctor"] {
+            let answer = fx.json(&[command]).value;
+            assert_eq!(answer["updateAvailable"], told, "{command}: {answer}");
+        }
+    }
+}
+
 /// A result past what is printed stays whole in a file, and the command that
 /// stands in its place goes on where the print stops.
 #[test]

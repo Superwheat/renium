@@ -269,6 +269,52 @@ mod tests {
     }
 
     #[test]
+    fn one_word_lets_a_new_project_reach_a_hidden_folder() {
+        use crate::tests::support::runs_for_a_new_user;
+        if !runs_for_a_new_user(concat!(
+            "project::config::reach::tests::",
+            "one_word_lets_a_new_project_reach_a_hidden_folder"
+        )) {
+            return;
+        }
+        let home = home_directory().unwrap();
+        let [games, hidden, temporary] = ["games", ".keys", ".tmp"].map(|name| home.join(name));
+        for folder in [&games, &hidden, &temporary] {
+            fs::create_dir(folder).unwrap();
+        }
+        for variable in ["TMPDIR", "TEMP", "TMP"] {
+            unsafe { std::env::set_var(variable, &temporary) };
+        }
+        let (game, other) = (games.join("game"), games.join("other"));
+        for project in [&game, &other] {
+            fs::create_dir_all(project.join("src")).unwrap();
+        }
+        let reach = |root: &Path, source: &Path| {
+            let reached = ensure_reachable(root, source, "src");
+            reached.map_err(|error| error.to_string())
+        };
+        for own in [game.join("PowerShell"), temporary.join("made")] {
+            assert_eq!(reach(&game, &own), Ok(()));
+        }
+        let asks_for = |root: &Path, all: &str| {
+            let told = reach(root, &hidden).unwrap_err();
+            let command = format!("`rbx cfg set trustedProjects \"{all}\"`");
+            assert!(told.contains(&command), "{told}");
+        };
+        let [is, also] = [&game, &other].map(|project| own_root(project).display().to_string());
+        asks_for(&game, &is);
+        let config = user_config_path().unwrap();
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let named = serde_json::json!({ SETTING: [is] }).to_string();
+        fs::write(config, named).unwrap();
+        assert_eq!(reach(&game, &hidden), Ok(()));
+        asks_for(&other, &format!("{is},{also}"));
+        // What was on this computer before Renium asked needs no word.
+        let old = if cfg!(windows) { "C:/Windows" } else { "/usr" };
+        assert_eq!(distrust(Path::new(old)), None);
+    }
+
+    #[test]
     fn a_note_changes_neither_git_nor_the_system() {
         let root = crate::tests::support::temp_dir("reach-note");
         let system = if cfg!(windows) {

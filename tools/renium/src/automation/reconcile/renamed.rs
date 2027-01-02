@@ -112,7 +112,9 @@ fn move_last_sync(root: &Path, was: &PairIdentity, now: &PairIdentity) -> Result
     let [old, new] = [was, now].map(PairIdentity::pair_key);
     super::common_state::wait_until_settled(&pull_state_path(root, &old));
     let of = |key: &str| -> Result<Vec<String>> {
-        let entries = unless_gone(fs::read_dir(&folder))?.into_iter().flatten();
+        let entries = reach(&folder, |at| unless_gone(fs::read_dir(at)))?
+            .into_iter()
+            .flatten();
         let names = entries.map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()));
         let own = |name: &String| name.split('.').next() == Some(key);
         names
@@ -127,10 +129,9 @@ fn move_last_sync(root: &Path, was: &PairIdentity, now: &PairIdentity) -> Result
         remove_path(&folder.join(name))?;
     }
     for name in kept {
-        fs::rename(
-            folder.join(&name),
-            folder.join(name.replacen(&old, &new, 1)),
-        )?;
+        reach(folder.join(&name), |at| {
+            fs::rename(at, folder.join(name.replacen(&old, &new, 1)))
+        })?;
     }
     let record = folder.join(format!("{new}.rmp"));
     if let Some(bytes) = read_file_if_present(&record)?

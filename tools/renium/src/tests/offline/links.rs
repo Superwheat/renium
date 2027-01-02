@@ -135,6 +135,25 @@ fn a_link_target_moves_with_what_the_lock_knows_of_it() {
     assert_eq!(ordinals(), json!([1, 3]));
 }
 
+#[test]
+fn what_was_packed_keeps_its_link_under_another_name() {
+    let fx = Fixture::new("link-packed-rename");
+    let root = fx.path("");
+    let edit = |command: &[&str]| fx.text(&[command, &["-r", &root]].concat()).ok();
+    let store = fx.store_arg("ReplicatedStorage");
+    fx.text(&["ba", "-f", &store, "-n", "Kit", "-c", "Folder"])
+        .ok();
+    let pack = ["lkp", "--link-folder", "links", "--id", "kit", "--path"];
+    edit(&[&pack[..], &["ReplicatedStorage.Kit"]].concat());
+    let own = "--override-packages";
+    edit(&["rn", "ReplicatedStorage.Kit", "Tools", own]);
+    edit(&["lk"]);
+    let links = json_file(&fx, "renium-link.json");
+    let target = &links["links"][0]["targets"][0]["path"];
+    assert_eq!(*target, json!(["ReplicatedStorage", "Tools"]), "{links}");
+    assert_eq!(links["broken"], json!([]));
+}
+
 /// One copy of a link comes off alone and stays as the project's own; with
 /// `--remove` the link forgets it too.
 #[test]
@@ -252,8 +271,13 @@ fn packages_of_every_realm_go_where_the_options_say() {
             .filter_map(|file| fs::read_to_string(file).ok())
             .any(|text| text == format!("return '{folder}'"))
     };
-    wally(&[&options[..], &["--realms", "shared,server"]].concat()).ok();
+    let first = wally(&[&options[..], &["--realms", "shared,server"]].concat()).ok();
+    assert_eq!(first["added"], "a/lib 1.0.0", "{first}");
+    for left_out in ["updated", "removed", "changedPaths"] {
+        assert_eq!(first.get(left_out), None, "{first}");
+    }
     assert_eq!(places.map(holds), [true, true, false]);
+    assert_eq!(first["processedPathCount"], 4, "{first}");
     wally(&options).ok();
     assert_eq!(places.map(holds), [true; 3]);
     for (service, name, _) in places {
@@ -272,9 +296,82 @@ fn packages_of_every_realm_go_where_the_options_say() {
     );
     let anew = wally(&[&options[..], &["--force"]].concat()).ok();
     assert_eq!(anew["appliedRealms"], 3, "{anew}");
+    // What the manifest says now counts, also where no package changed.
+    let manifest = fx.root.join("sub/wally.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    let place = "[place]\nshared-packages = \"game.ReplicatedStorage.Packages\"\n";
+    fs::write(&manifest, text + place).unwrap();
+    let anew = wally(&options).ok();
+    assert_eq!(anew["appliedRealms"], 3, "{anew}");
+    assert_eq!(anew.get("warning"), None, "{anew}");
+    let other = r#"return require(game.ReplicatedStorage.Packages._Index["a_lib@1.0.0"]["lib"])"#;
+    fs::write(fx.root.join("servers/Other.lua"), other).unwrap();
+    let warned = wally(&options).ok();
+    let warning = warned["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("game.ReplicatedFirst.Libs"), "{warned}");
     fs::remove_dir_all(fx.root.join("servers")).unwrap();
     wally(&options).ok();
     assert_eq!(places.map(holds), [true, false, true]);
+    for folder in ["ours", "developers"] {
+        let index = fx.root.join(folder).join("_Index");
+        fs::rename(index.join("a_lib@1.0.0"), index.join("a_lib@1.1.0")).unwrap();
+    }
+    let newer = wally(&options).ok();
+    assert_eq!(newer["updated"], "a/lib 1.0.0 -> 1.1.0", "{newer}");
+    assert_eq!(newer["added"], Value::Null, "{newer}");
+}
+
+/// Packages that look for others where these are not are told of, and none goes
+/// while something in another service refers into it.
+#[test]
+fn packages_stay_where_others_look_for_them() {
+    let fx = Fixture::new("wally-asked");
+    let place = "game.ReplicatedStorage.Packages";
+    let manifest = format!(
+        "[package]\nname = \"a/b\"\nversion = \"0.1.0\"\nregistry = \"r\"\nrealm = \"shared\"\n\n[place]\nshared-packages = \"{place}\"\n"
+    );
+    let asks = format!("return require({place}._Index[\"a_lib@1.0.0\"][\"lib\"])\n");
+    for (file, text) in [
+        ("wally.toml", &*manifest),
+        ("Packages/_Index/a_lib@1.0.0/lib/init.lua", "return 1\n"),
+        ("ServerPackages/Lib.lua", &*asks),
+    ] {
+        let file = fx.root.join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+    let root = fx.path("");
+    let wally = |more: &[&str]| {
+        fx.json(&[&["wally", "--project-root", &root, "--skip-install"], more].concat())
+    };
+    let elsewhere = wally(&["--target-name", "Libs"]).ok();
+    let warning = elsewhere["warning"].as_str().unwrap_or_default();
+    let (sought, held) = (place, "game.ReplicatedStorage.Libs");
+    assert!(
+        warning.contains(&format!(
+            "look for others in {sought}, and these are in {held}."
+        )),
+        "{elsewhere}"
+    );
+    let there = wally(&[]).ok();
+    assert_eq!(there["warning"], Value::Null, "{there}");
+
+    let packages = fx.read_store("ServerStorage");
+    let lib = packages.instances.iter().find(|row| row.name == "Lib");
+    let mut workspace = fx.read_store("Workspace");
+    let mut holder = workspace.instances[1].clone();
+    (holder.name, holder.settings_id) = ("Holder".into(), "holder".into());
+    (holder.class_name, holder.parent_index) = ("ObjectValue".into(), Some(0));
+    let target = json!({"_type": "Ref", "settingsId": lib.unwrap().settings_id});
+    holder.properties = [("Value".to_string(), target)].into_iter().collect();
+    workspace.instances.push(holder);
+    workspace.write_file(&fx.store("Workspace")).unwrap();
+    fs::remove_dir_all(fx.root.join("ServerPackages")).unwrap();
+    let refused = wally(&[]).err();
+    assert!(
+        refused.contains("which another store still references"),
+        "{refused}"
+    );
 }
 
 /// A package in a Git repository comes through the folder that an option

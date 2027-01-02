@@ -4,7 +4,7 @@
 use super::replacement::{instances_read, rows_as_whole, rows_read, sparse_document};
 use super::*;
 use crate::project::version_control::{
-    RowsBeside, StoreSide, rows_apart, rows_beside, rows_placed_apart,
+    RowsBeside, RowsOf, StoreSide, rows_apart, rows_beside, rows_placed_apart,
 };
 use crate::settings::bytecode::blocks::bulk_diff::ids_in_the_same_tree;
 use crate::settings::bytecode::blocks::{
@@ -774,6 +774,16 @@ pub(crate) fn instances_at(
 /// An instance with the id and the name of its parent.
 pub(super) type Placed = (SettingsBytecodeInstance, Option<[String; 2]>);
 
+/// `rows_apart`, without a look at the trees where both stores hold the same.
+pub(super) fn rows_unalike(files: &[u8], other: &[u8]) -> Result<Option<[RowsOf; 2]>> {
+    let Some(unlike) = values_unlike(files, other)? else {
+        return rows_apart(files, other);
+    };
+    let tree = SettingsBytecode::held_structure(files)?;
+    let rows = unlike.into_keys().collect::<Vec<_>>();
+    Ok(Some([(Arc::clone(&tree), rows.clone()), (tree, rows)]))
+}
+
 /// The instances the two hold another way, of the files' copy, which may
 /// lack the store, and of the other.
 pub(super) fn instances_apart(
@@ -787,16 +797,8 @@ pub(super) fn instances_apart(
         });
         parents.collect::<Vec<_>>()
     };
-    let apart = |files: &FileBytes, other: &FileBytes| {
-        let Some(unlike) = values_unlike(files, other)? else {
-            return rows_apart(files, other);
-        };
-        let tree = SettingsBytecode::held_structure(files)?;
-        let rows = unlike.into_keys().collect::<Vec<_>>();
-        anyhow::Ok(Some([(Arc::clone(&tree), rows.clone()), (tree, rows)]))
-    };
     if let (Some(SnapshotEntry::File(files)), SnapshotEntry::File(other)) = (files, other)
-        && let Some([of_files, of_other]) = apart(files, other)?
+        && let Some([of_files, of_other]) = rows_unalike(files, other)?
     {
         let read = |store, (structure, rows): (Arc<SettingsBytecode>, Vec<usize>)| {
             let read = decode_rows_with_structure(store, &structure.instances, &rows)?;

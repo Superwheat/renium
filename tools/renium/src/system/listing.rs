@@ -882,6 +882,7 @@ mod tests {
             .collect::<Vec<_>>();
         walked.sort();
         let listing = Listing::of(&root);
+        assert!(listing.followed.is_empty(), "no link stands there");
         assert_eq!(names(&listing, &root), walked);
         assert_eq!(names(&listing, &root.join("a")).len(), 2);
         assert!(names(&listing, &root.join("a/b/c.luau")).len() == 1);
@@ -891,6 +892,7 @@ mod tests {
         let new = Listing::of(&root);
         assert!(new.has(&root.join("new.luau")));
         put("._named so.luau");
+        fs::write(root.join("new.luau"), b"\0\x05\x16\x07 of its own").unwrap();
         fs::write(root.join("._new.luau"), b"\0\x05\x16\x07\0\x02\0\0Mac OS X").unwrap();
         assert_eq!(
             names(&Listing::of(&root), &root).len(),
@@ -1059,6 +1061,10 @@ mod tests {
         link(&elsewhere, "game/src/other");
         link(Path::new("gone"), "game/src/gone");
         link(&elsewhere, "game/named");
+        let mut followed = Listing::anew(&root.join("game/src")).followed();
+        followed.sort();
+        let links = ["file.luau", "lib"].map(|name| root.join("game/src").join(name));
+        assert_eq!(followed, links);
         let paths = ["game/src", "game/named"].map(PathBuf::from);
         let mut standing = standing_at(&root, &paths).unwrap();
         standing.sort_by(|(path, _), (other, _)| path.cmp(other));

@@ -3,7 +3,7 @@ use super::file_edits::is_lost_text;
 use super::kept_scripts::{with_kept_scripts, with_moved_scripts, with_synced_scripts};
 use super::lost_files::LostFiles;
 use super::lost_stores::are_script_and_folder;
-use super::moves_across::{MovedAcross, has_one_twice, studio_moved};
+use super::moves_across::{Misplaced, MovedAcross, holds_each_once, shares_ids, studio_moved};
 use super::unlike_rows::unlike_rows;
 use super::*;
 use crate::editor::twins::files_of_name;
@@ -167,58 +167,101 @@ fn merge_sides_across(
     decisions: ConflictDecisions,
     known_differences: Option<&HashSet<PathBuf>>,
 ) -> Result<(ProjectSnapshot, Vec<Conflict>, MergeChanges)> {
+    let merge = |(follows_studio, asks_circles): (bool, bool), decisions| {
+        let how = (follows_studio, asks_circles.then_some(&[][..]));
+        merge_moves_across(sides, how, decisions, known_differences)
+    };
+    let stands = |merged: &Result<(ProjectSnapshot, _, MergeChanges)>| match merged {
+        Ok((project, _, changes)) => {
+            let is_once = !changes.stands_twice || shares_ids(sides)?;
+            Ok(is_once && holds_each_once(sides, project)?)
+        }
+        Err(_) => anyhow::Ok(false),
+    };
     let studio_crossed = studio_moved(sides, false)?;
-    let merge = |follows_studio: bool| {
-        let merge = |circles, decisions| {
-            let how = (follows_studio, circles);
-            merge_moves_across(sides, how, decisions, known_differences)
-        };
-        let stands = |merged: &Result<(ProjectSnapshot, _, _)>| match merged {
-            Ok((project, ..)) => has_one_twice(project).map(|twice| !twice),
-            Err(_) => Ok(false),
-        };
-        // Only where the moves of both sides cannot all stand one of them is asked,
-        // along with what else is open.
-        let merged = merge(None, decisions.clone());
-        let is_open = merged.as_ref().is_ok_and(|(_, asked, _)| !asked.is_empty());
-        let settled = || {
-            let preference = ConflictPreference::Editor;
-            let by_id = decisions.by_id.clone();
-            stands(&merge(None, ConflictDecisions { preference, by_id }))
-        };
-        if merged.is_ok() && (!is_open || !studio_crossed || settled()?) {
+    let beside_a_removal = studio_moved(sides, true)?;
+    let first = (beside_a_removal, false);
+    if !studio_crossed && !beside_a_removal {
+        let merged = merge(first, decisions.clone());
+        if merged.is_ok() {
             return merged;
         }
-        let asked = merge(Some(&[]), decisions.clone());
-        let asks = asked.as_ref().is_ok_and(|(_, asked, _)| !asked.is_empty());
-        if asks || stands(&asked)? {
-            asked
+        let circled = merge((false, true), decisions);
+        let asks = (circled.as_ref()).is_ok_and(|(_, asked, _)| !asked.is_empty());
+        return if asks || stands(&circled)? {
+            circled
         } else {
             merged
+        };
+    }
+    let is_decided =
+        decisions.preference != ConflictPreference::None || !decisions.by_id.is_empty();
+    if is_decided {
+        let merged = merge(first, decisions.clone());
+        let is_settled = (merged.as_ref()).is_ok_and(|(_, asked, _)| asked.is_empty());
+        if is_settled && stands(&merged)? {
+            return merged;
         }
+    }
+    // What is asked must not depend on the decisions, which name it.
+    let ways = [(false, false), (false, true), (true, false), (true, true)];
+    let mut found = Vec::new();
+    for way in ways.into_iter().filter(|way| way.0 || !beside_a_removal) {
+        let merged = merge(way, ConflictPreference::None.into());
+        let Ok((_, asked, _)) = &merged else { continue };
+        let asks = asked.len();
+        if asks == 0 && !stands(&merged)? {
+            continue;
+        }
+        found.push((way, asks, merged));
+        if asks == 0 {
+            break;
+        }
+    }
+    found.sort_by_key(|(_, asks, _)| *asks);
+    // Best where either side can be decided for, or else the files.
+    let mut best = (0, 0);
+    for (at, (way, asks, _)) in found.iter().enumerate() {
+        let settled = |by: ConflictPreference| stands(&merge(*way, by.into()));
+        let count = match asks {
+            0 => 3,
+            _ => {
+                2 * usize::from(settled(ConflictPreference::Editor)?)
+                    + usize::from(settled(ConflictPreference::Studio)?)
+            }
+        };
+        if count > best.0 {
+            best = (count, at);
+        }
+        if count == 3 {
+            break;
+        }
+    }
+    let (way, found) = match found.into_iter().nth(best.1) {
+        Some((way, _, found)) => (way, Some(found)),
+        None => (first, None),
     };
-    let beside_a_removal = studio_moved(sides, true)?;
-    let merged = merge(beside_a_removal);
-    if beside_a_removal || !studio_crossed {
+    let asked = decisions.by_id.keys().cloned().collect::<Vec<_>>();
+    let merged = match found {
+        Some(found) if !is_decided => return found,
+        _ => merge(way, decisions),
+    };
+    let is_misplaced = match &merged {
+        Ok((_, asked, _)) => asked.is_empty() && !stands(&merged)?,
+        Err(error) => error.is::<Misplaced>(),
+    };
+    if !is_misplaced {
         return merged;
     }
-    // How much is asked, unless the merge fails or has an instance twice.
-    let asked = |merged: &Result<(ProjectSnapshot, Vec<Conflict>, _)>| match merged {
-        Ok((merged, asked, _)) if !has_one_twice(merged)? => anyhow::Ok(Some(asked.len())),
-        _ => Ok(None),
-    };
-    let asks = asked(&merged)?;
-    if asks == Some(0) {
-        return merged;
+    if asked.is_empty() {
+        return Err(Misplaced.into());
     }
-    let followed = merge(true);
-    // What Studio moved away counts as removed until it is followed.
-    let is_plainer = |count: usize| asks.is_none_or(|asks| count <= asks);
-    if asked(&followed)?.is_some_and(is_plainer) {
-        followed
-    } else {
-        merged
+    Err(RefusedDecisions {
+        reasons: Vec::new(),
+        unknown: asked,
+        open: Vec::new(),
     }
+    .into())
 }
 
 /// `circles` has what both sides moved into one another, where that is looked for.
@@ -564,21 +607,25 @@ fn with_lost_stores<'a>(sides: &SnapshotSides<'a>) -> Result<Option<WithLostStor
 /// the last sync, as those of a project that maps folders do, without these. One
 /// that holds something else stays, and so does one that is among the `folders`
 /// of `LostFiles`. A pull, which has a store `beside`, leaves them to the next
-/// push.
+/// push, but for those that Studio moved into another service.
 fn without_deleted_scripts<'a>(
     sides: &SnapshotSides<'a>,
     folders: Option<&HashSet<String>>,
 ) -> Result<Option<WithLostStores<'a>>> {
-    let Some(baseline) = sides.baseline.filter(|_| sides.beside.is_none()) else {
+    let Some(baseline) = sides.baseline else {
         return Ok(None);
     };
     let files = &sides.editor.entries;
-    let gone = (baseline.entries.iter())
+    let mut gone = (baseline.entries.iter())
         .filter(|(path, text)| {
             is_source_path(path) && !files.contains_key(*path) && !is_lost_text(text)
         })
         .map(|(path, _)| path)
         .collect::<HashSet<_>>();
+    if sides.beside.is_some() && !gone.is_empty() {
+        let crossed = scripts_moved_across(baseline, sides.studio, &gone)?;
+        gone.retain(|path| crossed.contains(*path));
+    }
     if gone.is_empty() {
         return Ok(None);
     }
@@ -602,6 +649,43 @@ fn without_deleted_scripts<'a>(
         found.given.insert(path.clone());
     }
     Ok(found)
+}
+
+/// Those of the files `gone` since the `last` sync whose scripts Studio has in
+/// another service now.
+fn scripts_moved_across(
+    last: &ProjectSnapshot,
+    studio: &ProjectSnapshot,
+    gone: &HashSet<&PathBuf>,
+) -> Result<HashSet<PathBuf>> {
+    let mut left = HashMap::new();
+    let mut ids = HashMap::new();
+    let stores = studio.entries.iter().filter(|(path, now)| {
+        is_store_path(path) && last.entries.get(*path).is_none_or(|was| was != *now)
+    });
+    let stores = stores.collect::<Vec<_>>();
+    if stores.len() < 2 {
+        return Ok(HashSet::new());
+    }
+    for (path, now) in stores {
+        let now = scripts_document(Some(now))?;
+        let now = now.instances.into_iter().map(|script| script.settings_id);
+        ids.insert(path, now.collect::<HashSet<_>>());
+        let Some(was) = last.entries.get(path) else {
+            continue;
+        };
+        let was = scripts_document(Some(was))?;
+        let files = source_paths_by_settings_index(&was, path)?;
+        for (script, file) in was.instances.into_iter().zip(files) {
+            if let Some(file) =
+                file.filter(|file| gone.contains(file) && !ids[path].contains(&script.settings_id))
+            {
+                left.insert(script.settings_id, file);
+            }
+        }
+    }
+    left.retain(|id, _| ids.values().any(|ids| ids.contains(id)));
+    Ok(left.into_values().collect())
 }
 
 /// The `store` at `path` without the scripts whose files are `gone`, where it

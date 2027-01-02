@@ -799,10 +799,7 @@ impl Stood {
                     break;
                 }
                 entries.remove(above);
-                fs::remove_dir(root.join(above)).or_else(|error| match error.kind() {
-                    io::ErrorKind::NotFound => Ok(()),
-                    _ => Err(error),
-                })?;
+                reach(root.join(above), |at| unless_gone(fs::remove_dir(at)))?;
             }
         }
         Ok(self.files.into_keys().collect())

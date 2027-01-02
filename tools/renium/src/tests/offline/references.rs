@@ -37,12 +37,29 @@ fn a_partial_place_build_names_a_reference_into_a_service_it_leaves_out() {
     // build of Workspace alone.
     let place = fx.path("partial.rbxl");
     let build = ["bep", "-r", &fx.path(""), "-s", "Workspace", "-o", &place];
-    assert_eq!(
-        fx.text(&build).ok()["warning"],
-        json!(
-            "Left empty, as the file does not hold what they refer to: Workspace.Target[2].Value (to ServerScriptService.Tools.Util)"
-        )
-    );
+    for names in ["settingsId", "instanceIndex"] {
+        let mut workspace = fx.read_store("Workspace");
+        let target = workspace.instances.last_mut().unwrap();
+        let held = target.properties["Value"].as_object_mut().unwrap();
+        for name in ["settingsId", "instanceIndex"] {
+            held.remove(name);
+        }
+        let given = [
+            ("settingsId", json!("editor:2")),
+            ("instanceIndex", json!(2)),
+        ];
+        held.extend(
+            (given.into_iter())
+                .filter_map(|(name, value)| (name == names).then(|| (name.to_string(), value))),
+        );
+        fx.write_store("Workspace", &workspace);
+        assert_eq!(
+            fx.text(&build).ok()["warning"],
+            json!(
+                "Left empty, as the file does not hold what they refer to: Workspace.Target[2].Value (to ServerScriptService.Tools.Util)"
+            )
+        );
+    }
 }
 
 #[test]
@@ -346,4 +363,44 @@ fn a_batch_checks_the_unresolved_references_its_copies_carry() {
         // As Studio saves it, and as an import brings it.
         fx.text(&["pi", &place, "-r", &fx.path("")]).ok();
     }
+}
+
+#[test]
+fn a_reference_follows_its_target_by_what_it_names_it_with() {
+    let fx = Fixture::new("follow-by-name");
+    let mut store = fx.read_store("ReplicatedStorage");
+    let by_names = json!({"_type": "Ref", "pathSegments": ["Workspace", "Lobby", "Door"]});
+    store.instances[3].properties["Value"] = by_names;
+    // The id counts where a place on the way has another name by now.
+    let mut older = store.instances[3].clone();
+    (older.settings_id, older.name) = ("older".into(), "Older".into());
+    let stale = outside_reference(&["Workspace", "Hall", "Door"], &[1, 1, 1], "door");
+    older.properties["Value"] = stale.clone();
+    store.instances.push(older);
+    fx.write_store("ReplicatedStorage", &store);
+    let value =
+        |row: usize| fx.read_store("ReplicatedStorage").instances[row].properties["Value"].clone();
+    let root = fx.path("");
+    let rename = |from: &str, to: &str| fx.text(&["rn", "Workspace", from, to, "-r", &root]).ok();
+    rename("Spawner", "Maker");
+    assert_eq!(value(4), stale);
+    rename("Lobby.Door", "Gate");
+    for row in [3, 4] {
+        let path = &value(row)["pathSegments"];
+        assert_eq!(path, &json!(["Workspace", "Lobby", "Gate"]), "{row}");
+    }
+}
+
+#[test]
+fn a_reference_to_what_a_batch_made_and_removed_again_goes() {
+    let fx = Fixture::new("short-lived");
+    let ops = json!([
+        {"parent": "Workspace", "name": "Spot", "class": "Part"},
+        {"op": "set", "path": "ReplicatedStorage.Link", "props": {"Value": "Workspace.Spot"}},
+        {"op": "remove", "path": "Workspace.Spot"},
+    ]);
+    run_batch(&fx, &ops.to_string()).unwrap();
+    let link = &fx.read_store("ReplicatedStorage").instances[3];
+    let value = link.properties.get("Value");
+    assert_eq!(value, Some(&json!({"_type": "Ref"})));
 }

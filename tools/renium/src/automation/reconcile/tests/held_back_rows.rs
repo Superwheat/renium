@@ -121,8 +121,10 @@ fn seeded_stores_are_held_back_by_rows_as_from_whole_stores() {
     let (read, held) = (AtomicUsize::new(0), AtomicUsize::new(0));
     run_seeds(4_000, |seed, _| simulate(seed, [&read, &held]));
     let (read, held) = (read.into_inner(), held.into_inner());
+    // A few chosen ones need not come by as many.
+    let chosen = ["RENIUM_SIM_SEED", "RENIUM_SIM_SEEDS"].map(std::env::var_os);
     assert!(
-        read > 6_000 && held > 3_000,
+        chosen.iter().any(Option::is_some) || read > 6_000 && held > 3_000,
         "{read} read, {held} held back"
     );
 }

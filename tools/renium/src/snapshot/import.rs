@@ -46,7 +46,8 @@ use crate::snapshot::types::{ExportedSnapshotParts, ServiceState, SnapshotInstan
 use crate::system::LockRecover;
 use crate::system::contents::read_own;
 use crate::system::files::{
-    OnDrop, path_key, sanitize_name, service_settings_path, write_bytes_if_changed_in_existing_dir,
+    OnDrop, make_folder, path_key, reach, sanitize_name, service_settings_path,
+    write_bytes_if_changed_in_existing_dir,
 };
 use crate::system::path_map::PathMap;
 use sha2::{Digest, Sha256};
@@ -491,8 +492,7 @@ impl DirectImportWorker {
         if verbose_timing_logs() {
             println!("[renium] {service}: direct import worker start");
         }
-        let result = fs::create_dir_all(&src_root)
-            .with_context(|| format!("Failed to create {}", src_root.display()))
+        let result = make_folder(&src_root)
             .and_then(|_| {
                 let unread_from = parts.unread_from(
                     &service,
@@ -1169,8 +1169,7 @@ fn expected_path_tracking_ms(expected_paths: &ImportPathSets) -> f64 {
 
 fn ensure_import_service_dir(service_dir: &Path) -> Result<bool> {
     if let Some(parent) = service_dir.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create {}", parent.display()))?;
+        make_folder(parent)?;
     }
     match fs::create_dir(service_dir) {
         Ok(()) => Ok(false),
@@ -1307,7 +1306,7 @@ fn write_service_settings_file(
     // Fresh scripts do not imply a fresh store or disposable instance IDs.
     let fresh_stage = fresh_stage && !settings_path.exists();
     if let Some(parent) = settings_path.parent() {
-        fs::create_dir_all(parent)?;
+        make_folder(parent)?;
     }
     track_expected_file(expected_paths, &settings_path);
     if !fresh_stage {
@@ -1854,9 +1853,7 @@ pub(crate) fn remove_stale_import_paths(
 
     for dir in &root_dirs {
         if dir.exists() {
-            fs::remove_dir_all(dir).with_context(|| {
-                format!("Failed to delete stale import directory {}", dir.display())
-            })?;
+            reach(dir, |at| fs::remove_dir_all(at))?;
         }
     }
 
@@ -1864,8 +1861,7 @@ pub(crate) fn remove_stale_import_paths(
         if root_dirs.iter().any(|root| file.starts_with(root)) || !file.exists() {
             continue;
         }
-        fs::remove_file(file)
-            .with_context(|| format!("Failed to delete stale import file {}", file.display()))?;
+        reach(file, |at| fs::remove_file(at))?;
     }
     Ok(())
 }
@@ -1920,8 +1916,7 @@ enum SourceOutput {
 impl SourceOutput {
     fn directory(&self, path: &Path, batch: &mut ExpectedPathBatch) -> Result<()> {
         match self {
-            Self::Files { .. } => fs::create_dir_all(path)
-                .with_context(|| format!("Failed to create {}", path.display())),
+            Self::Files { .. } => make_folder(path),
             Self::VirtualFiles { stage } => {
                 let rel = normalize_stage_relative(path.strip_prefix(&stage.stage_root)?);
                 let (effective_rel, existed) = if !stage.baseline_empty
@@ -1934,8 +1929,7 @@ impl SourceOutput {
                 };
                 if !existed {
                     let target = stage.stage_root.join(&effective_rel);
-                    fs::create_dir_all(&target)
-                        .with_context(|| format!("Failed to create {}", target.display()))?;
+                    make_folder(&target)?;
                 }
                 batch.virtual_entries.push((
                     effective_rel,
@@ -1991,8 +1985,7 @@ impl SourceOutput {
                     if !stage.baseline_empty
                         && let Some(parent) = target_path.parent()
                     {
-                        fs::create_dir_all(parent)
-                            .with_context(|| format!("Failed to create {}", parent.display()))?;
+                        make_folder(parent)?;
                     }
                     write_import_source_file(&target_path, b"", true)?;
                     batch
@@ -2012,8 +2005,7 @@ impl SourceOutput {
                 if !stage.baseline_empty
                     && let Some(parent) = target_path.parent()
                 {
-                    fs::create_dir_all(parent)
-                        .with_context(|| format!("Failed to create {}", parent.display()))?;
+                    make_folder(parent)?;
                 }
                 write_import_source_file(&target_path, bytes, true)?;
                 batch.virtual_entries.push((rel, state));
@@ -3032,5 +3024,38 @@ mod projection_tests {
         fs::write(&promise, "return nil")?;
         fs::write(&init, "return nil")?;
         Ok((promise, init))
+    }
+
+    #[test]
+    fn the_sourcemap_has_every_service_that_came_before_it_was_written() {
+        let root = crate::tests::support::temp_dir("sourcemap-writer");
+        let (open, gate) = mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        let ready: ImportReadyGate = Arc::new(move || Ok(gate.lock().unwrap().recv()?));
+        let services = ["Workspace", "ReplicatedStorage", "ServerStorage"];
+        let node = |name: &str| SourcemapNode {
+            name: name.into(),
+            class_name: name.into(),
+            file_paths: Vec::new(),
+            children: Vec::new(),
+        };
+        let writer = SourcemapWriter::start(root.clone(), false, Some(ready));
+        for service in services {
+            let message = SourcemapWriterMessage::Service(service.into(), node(service));
+            writer.sender().send(message).unwrap();
+        }
+        writer.request_finish();
+        open.send(()).unwrap();
+        writer.join().unwrap();
+        let written = load_existing_sourcemap_root(&root).unwrap().unwrap();
+        let mut names = (written.children.into_iter())
+            .map(|node| node.name)
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(names, ["ReplicatedStorage", "ServerStorage", "Workspace"]);
+        let mut nodes = HashMap::new();
+        let mut told =
+            |name: &str| update_sourcemap_service_node(&mut nodes, "Workspace".into(), node(name));
+        assert_eq!(["Map", "Map", "Other"].map(&mut told), [true, false, true]);
     }
 }

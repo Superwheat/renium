@@ -2492,12 +2492,10 @@ pub(crate) fn json_to_rbx_variant_for_type(
         RbxVariantType::Int64 => json_i64(typed_number(value)).map(RbxVariant::Int64),
         RbxVariantType::Float32 => json_f32(typed_number(value)).map(RbxVariant::Float32),
         RbxVariantType::Float64 => json_f64(typed_number(value)).map(RbxVariant::Float64),
-        RbxVariantType::String => {
-            json_string_or_wrapped(value, "String").map(|text| RbxVariant::String(text.to_string()))
-        }
+        RbxVariantType::String => text_or_its_bytes(value, "String").map(RbxVariant::String),
         RbxVariantType::BinaryString => json_binary_string(value).map(RbxVariant::BinaryString),
         RbxVariantType::ContentId => json_asset_uri(value)
-            .or_else(|| json_string_or_wrapped(value, "ContentId").map(str::to_string))
+            .or_else(|| text_or_its_bytes(value, "ContentId"))
             .map(|text| RbxVariant::ContentId(RbxContentId::from(text))),
         RbxVariantType::Content => match json_asset_uri(value) {
             Some(uri) => Some(RbxVariant::Content(RbxContent::from_uri(uri))),
@@ -3629,6 +3627,14 @@ fn json_string_or_wrapped<'a>(value: &'a Value, wrapper_name: &str) -> Option<&'
     })
 }
 
+/// A text, also one that was stored as bytes: a place keeps both alike, so a
+/// Renium that did not know the property yet could not tell which it is.
+fn text_or_its_bytes(value: &Value, wrapper_name: &str) -> Option<String> {
+    json_string_or_wrapped(value, wrapper_name)
+        .map(str::to_string)
+        .or_else(|| String::from_utf8(json_binary_payload(value, "BinaryString")?).ok())
+}
+
 pub(crate) fn json_f64(value: &Value) -> Option<f64> {
     value
         .as_f64()
@@ -4725,7 +4731,7 @@ fn enum_tail(value: &str) -> &str {
     value.split('.').next_back().unwrap_or(value)
 }
 
-fn enum_item_value_by_name(
+pub(crate) fn enum_item_value_by_name(
     database: &ReflectionDatabase<'_>,
     enum_name: &str,
     item_name: &str,
@@ -5603,6 +5609,16 @@ mod tests {
     }
 
     #[test]
+    fn a_number_and_the_text_of_one_are_stored_as_the_type_has_them() {
+        let text = |value: Value| ScalarType::String.stored(&value).unwrap();
+        assert_eq!(text(json!(5.0)), "5");
+        assert_eq!(text(json!(9_007_199_254_740_993_i64)), "9007199254740993");
+        assert_eq!(ScalarType::Int32.stored(&json!("12")), Some(json!(12)));
+        assert_eq!(ScalarType::Float.stored(&json!("0.5")), Some(json!(0.5)));
+        assert_eq!(ScalarType::Int32.stored(&json!("twelve")), None);
+    }
+
+    #[test]
     fn typed_numbers_convert_with_a_descriptor() {
         let database = rbx_reflection_database::get().unwrap();
         let refs = BytecodeModelExportRefs::default();
@@ -5618,6 +5634,37 @@ mod tests {
             json_to_rbx_property_variant(&value, descriptor, database, &refs),
             Some(RbxVariant::Int64(7))
         );
+    }
+
+    /// Renium 0.8.1 did not know the collision group of a prompt, and no place
+    /// with one could be built from its files any more.
+    #[test]
+    fn a_text_stored_before_its_property_was_known_is_built_into_a_place() {
+        use crate::tests::support::{settings_document, settings_instance};
+
+        let bytes = |held: &[u8]| json!({"_type": "BinaryString", "base64": base64::encode(held)});
+        let mut prompt = settings_instance("prompt", "Open", "ProximityPrompt", None);
+        (prompt.properties).insert("CollisionGroup".into(), bytes(b"Doors"));
+        let document = settings_document(vec![prompt]);
+        let built = crate::rbx::model::encode_settings_model(&document, true).unwrap();
+        let built = rbx_binary::from_reader(built.as_slice()).unwrap();
+        let prompt = built.get_by_ref(built.root().children()[0]).unwrap();
+        assert_eq!(
+            prompt
+                .properties
+                .get(&rbx_dom_weak::Ustr::from("CollisionGroup")),
+            Some(&RbxVariant::String("Doors".into()))
+        );
+
+        let database = rbx_reflection_database::get().unwrap();
+        let read = |held: &[u8], kind| {
+            json_to_rbx_variant_for_type(&bytes(held), kind, database, &Default::default())
+        };
+        assert_eq!(
+            read(b"rbxasset://sky.png", RbxVariantType::ContentId),
+            Some(RbxVariant::ContentId("rbxasset://sky.png".into()))
+        );
+        assert_eq!(read(b"\xff", RbxVariantType::String), None, "no text");
     }
 
     /// Beside the value of a store, a place built over one from Studio would
@@ -5737,7 +5784,47 @@ mod hull_fidelity_tests {
         );
         assert!(collision_fidelity_from_hull(&hull(b"CSGPHS\0\0\0\0BLOCK")).is_none());
         assert!(collision_fidelity_from_hull(&hull(b"CSGPHS\x08\0\0\0\x09\0x")).is_none());
-        assert!(collision_fidelity_from_hull(&hull(b"short")).is_none());
+        assert!(
+            collision_fidelity_from_hull(&hull(b"CSGPHS\x07\0\0\0\x01\0(hull bytes)")).is_none()
+        );
+        for short in [&b"short"[..], b"CSGPHS\x08\0\0\0"] {
+            assert!(collision_fidelity_from_hull(&hull(short)).is_none());
+        }
         assert!(collision_fidelity_from_hull(&serde_json::json!("not an object")).is_none());
+    }
+
+    #[test]
+    fn only_a_part_with_a_hull_of_its_own_needs_one() {
+        for (class, needs) in [
+            ("MeshPart", true),
+            ("UnionOperation", true),
+            ("Part", false),
+            ("Folder", false),
+        ] {
+            let dom = RbxWeakDom::new(rbx_dom_weak::InstanceBuilder::new(class));
+            assert_eq!(needs_box_hull(dom.root()), needs, "{class}");
+        }
+        for class in ["UnionOperation", "NegateOperation", "IntersectOperation"] {
+            assert!(is_solid_model_operation(class), "{class}");
+        }
+        assert!(!is_solid_model_operation("MeshPart"));
+    }
+
+    #[test]
+    fn a_row_number_names_no_target_in_another_service() {
+        let own = RbxRef::new();
+        let mut refs = BytecodeModelExportRefs {
+            service: Some("Workspace"),
+            ..Default::default()
+        };
+        refs.by_index.insert(1, own);
+        for (service, found) in [("Workspace", own), ("ServerStorage", RbxRef::none())] {
+            let reference = serde_json::json!({
+                "_type": "Ref", "instanceIndex": 2, "pathSegments": [service, "Gone"],
+            });
+            assert_eq!(json_to_rbx_ref(&reference, &refs), found, "{service}");
+            let strict = strict_model_export_ref(reference.as_object().unwrap(), &refs).unwrap();
+            assert_eq!(strict.unwrap_or_else(RbxRef::none), found, "{service}");
+        }
     }
 }

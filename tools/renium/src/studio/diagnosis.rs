@@ -2325,7 +2325,12 @@ mod tests {
         says("t,2.1 [FLog::PlaceManager] Start to open place\n");
         assert_eq!(super::studio_place_open_pending(pid, started), Some(2));
         assert!(!super::has_opened_its_place(pid));
+        says("t,2.5 [telemetryLog] State: OpenPlaceFailure\n");
+        says("t,2.5 [telemetryLog] ErrorMessage: it is gone\n");
+        let failure = super::studio_open_failure(pid, started);
+        assert_eq!(failure.as_deref(), Some("it is gone"));
         says(opened);
+        assert_eq!(super::studio_open_failure(pid, started), None);
         assert_eq!(super::studio_place_open_pending(pid, started), None);
         assert!(super::has_opened_its_place(pid));
         assert!(!super::studio_process_signed_out(pid));
@@ -2595,6 +2600,31 @@ Existing data has not been overwritten. New data is temporarily saved in 'C:/A.r
         );
         let recovered = format!("{failed}a,b,c,6 [telemetryLog] State: OpenPlaceSuccess\n");
         assert_eq!(open_failure_in_log(&recovered), None);
+        let later = "a,b,c,6 [telemetryLog] ErrorMessage: Something else.\n";
+        for log in [later, &(recovered + later)] {
+            assert_eq!(open_failure_in_log(log), None, "{log}");
+        }
+        let (silent, rest) = failed.split_at(failed.find("a,b,c,6 [telemetryLog] ErrorT").unwrap());
+        let success = "a,b,c,6 [telemetryLog] State: OpenPlaceSuccess\n";
+        let refused = "t,6.6 message:HttpError: ConnectFail url:{ \"https://apis.roblox.com/studio-open-place/v1/openplace?placeId=1\" }\n";
+        for (log, told) in [
+            (format!("{silent}{success}{later}"), None),
+            (
+                format!("{silent}{refused}{later}"),
+                Some("no connection to Roblox (HttpError: ConnectFail)"),
+            ),
+            (
+                format!("{silent}{rest}{later}"),
+                Some("User is not authorized to access Asset."),
+            ),
+        ] {
+            assert_eq!(open_failure_in_log(&log).as_deref(), told, "{log}");
+        }
+        // What an attempt before this one says late is not of this one.
+        let late = "a,b,c,6 [telemetryLog] State: OpenPlaceFailure\n\
+            a,b,c,6 [FLog::PlaceManager] Start to open place with traceId: 2\n\
+            a,b,c,6 [telemetryLog] ErrorMessage: User is not authorized to access Asset.\n";
+        assert_eq!(open_failure_in_log(late), None);
         let offline = "t,5.8,6498,6,Info [FLog::PlaceManager] PlaceManager::createAndShowIDEDoc with task EditPlace\n\
             t,6.6,6678,12 [DFLog::HttpTraceError] HttpResponse(#47 0x14dbb0169f8) time:0.4ms (net:0.4ms timeInRetryQueue:0.0ms) error:3 message:HttpError: ConnectFail url:{ \"https://apis.roblox.com/studio-open-place/v1/openplace?placeId=1\" } ip: external:0 numberOfTimesRetried:0\n\
             t,6.7,6498,6,Info [DFLog::StudioPerformanceMeasurementsSummary] StudioPerformanceMeasurements summary for StudioOpenPlace: 4ms\n";

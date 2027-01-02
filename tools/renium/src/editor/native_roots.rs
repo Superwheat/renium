@@ -1245,6 +1245,15 @@ mod tests {
         write.path_segments.push("Foreign".into());
         write.path_ordinals.push(1);
         assert!(write.text().is_err());
+        write.class_name = "Folder".into();
+        write.path_segments = vec!["ServerStorage".into(), "Folder".into()];
+        assert!(write.text().is_err(), "a folder has no such property");
+        write.class_name = "MaterialService".into();
+        write.path_segments = vec!["MaterialService".into()];
+        write.path_ordinals = vec![1];
+        write.name = "Use2022MaterialsXml".into();
+        let refused = write.text().unwrap_err().to_string();
+        assert!(refused.contains("Unsupported native root"), "{refused}");
         assert!(!is_property("MaterialService", "Use2022MaterialsXml"));
         assert!(!is_property("Folder", "Use2022Materials"));
     }

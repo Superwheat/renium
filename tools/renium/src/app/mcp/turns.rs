@@ -260,6 +260,10 @@ impl Turn {
 
     pub(super) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
+        let mut state = self.state.lock_recover();
+        // Its client hears no more of it, also not by its token.
+        (state.asked, state.token) = (None, None);
+        drop(state);
         self.settle();
     }
 
@@ -573,6 +577,33 @@ fn a_window_of_studio_ends_the_wait_of_a_client_once() {
     assert!(answers.ended.is_empty() && answers.turn.beside);
     let pushes = turns.arrive(&steps(&["sp Grant", "ps"]), "", later);
     assert_eq!(pushes.ended.len(), 1);
+}
+
+#[test]
+fn a_call_that_is_done_is_not_ended_and_soon_holds_nothing_back() {
+    let steps = [Queued {
+        number: 1,
+        args: vec!["ps".into()],
+        stdin: None,
+        cwd: PathBuf::from("."),
+    }];
+    let turns = Turns::default();
+    let now = Instant::now();
+    let later = now + Duration::from_secs(60);
+    let arrive = |began: Instant| turns.arrive(&steps, "", began);
+    let first = arrive(now).turn;
+    first.runs(&["ps".into()]);
+    first.state.lock_recover().let_go = Some(now);
+    drop(first.leaving());
+    assert!(first.unread_at(now) && !first.unread_at(later));
+    let second = arrive(later);
+    assert!(second.ended.is_empty() && !first.is_ended());
+
+    second.turn.runs(&["ps".into()]);
+    second.turn.state.lock_recover().let_go = Some(now);
+    assert!(second.turn.unread_at(later), "it still runs");
+    let third = arrive(later);
+    assert!(Arc::ptr_eq(&third.ended[0].0, &second.turn));
 }
 
 #[test]

@@ -141,7 +141,7 @@ impl PlaceState {
             return Ok(None);
         };
         let held = place_state_path(root, Path::new(place))?;
-        let known = unless_gone(fs::read(Self::known_path(&held)))?
+        let known = reach(Self::known_path(&held), |at| unless_gone(fs::read(at)))?
             .and_then(|bytes| rmp_serde::from_slice::<OpenPlace>(&bytes).ok());
         let file = SavedFile::of(place, known.as_ref().map(|open| &open.file))?;
         Ok(file.map(|file| Self {
@@ -1685,7 +1685,7 @@ fn leave_removed(
             return Ok(());
         }
     }
-    let had = fs::read(&store)?;
+    let had = reach(&store, |at| fs::read(at))?;
     if !same_structure_frame(&was, &had) {
         let had = ids_in(SettingsBytecode::decode_structure(&had)?);
         gone.retain(|id| had.contains(id));
@@ -2422,6 +2422,346 @@ mod tests {
         };
         assert_eq!(id("Price"), Some("3"));
         assert!(id("Deleted").is_some_and(|id| id.starts_with(OPENED_ID)));
+        Ok(())
+    }
+
+    fn rows_of(rows: &[(&str, &str, &str, Option<usize>)]) -> SettingsBytecode {
+        let rows = rows.iter().map(|(id, name, class, parent)| {
+            SettingsBytecodeInstance::new((*id).into(), (*name).into(), (*class).into(), *parent)
+        });
+        SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: rows.collect(),
+        }
+    }
+
+    fn row_of<'a>(store: &'a mut SettingsBytecode, id: &str) -> &'a mut SettingsBytecodeInstance {
+        let mut rows = store.instances.iter_mut();
+        rows.find(|row| row.settings_id == id).unwrap()
+    }
+
+    fn set(store: &mut SettingsBytecode, id: &str, name: &str, value: Value) {
+        row_of(store, id).properties.insert(name.into(), value);
+    }
+
+    /// An instance that refers to the one of `id` in its own store.
+    fn refer(store: &mut SettingsBytecode, from: &str, id: &str) {
+        let rows = store.instances.iter();
+        let at = rows.take_while(|row| row.settings_id != id).count() + 1;
+        let target = json!({"_type": "Ref", "settingsId": id, "instanceIndex": at});
+        set(store, from, "Value", target);
+    }
+
+    fn referred(store: &mut SettingsBytecode, from: &str, key: &str) -> Value {
+        row_of(store, from).properties["Value"][key].clone()
+    }
+
+    #[test]
+    fn what_goes_back_into_a_store_has_its_place_values_and_references() {
+        let (folder, value) = ("Folder", "ObjectValue");
+        let mut was = rows_of(&[
+            ("root", "ReplicatedStorage", "ReplicatedStorage", None),
+            ("box", "Box", folder, Some(0)),
+            ("tool", "Tool", value, Some(1)),
+            ("price", "Price", value, Some(2)),
+            ("kept", "Kept", value, Some(0)),
+            ("pointer", "Pointer", value, Some(0)),
+            ("other", "Other", value, Some(0)),
+        ]);
+        refer(&mut was, "price", "box");
+        refer(&mut was, "pointer", "tool");
+        refer(&mut was, "other", "box");
+        set(&mut was, "kept", "Level", json!(1));
+        row_of(&mut was, "kept")
+            .attributes
+            .insert("Mark".into(), json!(1));
+        let mut now = rows_of(&[
+            ("root", "ReplicatedStorage", "ReplicatedStorage", None),
+            ("new", "New", folder, Some(0)),
+            ("pointer", "Pointer", value, Some(0)),
+            ("other", "Other", value, Some(0)),
+            ("box", "Box", folder, Some(1)),
+            ("kept", "Kept", value, Some(4)),
+        ]);
+        set(&mut now, "kept", "Level", json!(2));
+        refer(&mut now, "other", "new");
+        let ids = ["tool", "price", "kept"].map(str::to_string).into();
+        put_back(&was, &mut now, &ids);
+        let places = now.instances.iter();
+        let places = places.map(|row| {
+            let above = row.parent_index.map(|row| &*now.instances[row].name);
+            (&*row.name, above.unwrap_or_default())
+        });
+        let wanted = [
+            ("ReplicatedStorage", ""),
+            ("New", "ReplicatedStorage"),
+            ("Pointer", "ReplicatedStorage"),
+            ("Other", "ReplicatedStorage"),
+            ("Box", "New"),
+            ("Kept", "Box"),
+            ("Tool", "Box"),
+            ("Price", "Tool"),
+        ];
+        assert_eq!(places.collect::<Vec<_>>(), wanted);
+        let kept = row_of(&mut now, "kept");
+        assert_eq!(kept.properties["Level"], json!(1));
+        assert_eq!(kept.attributes.get("Mark"), Some(&json!(1)));
+        // The one that never left keeps what it refers to now.
+        let to = ["price", "pointer", "other"];
+        let to = to.map(|from| referred(&mut now, from, "instanceIndex"));
+        assert_eq!(to, [json!(5), json!(7), json!(2)]);
+    }
+
+    #[test]
+    fn what_moved_since_a_save_has_the_values_that_only_studio_changed() -> Result<()> {
+        let services = ["ReplicatedStorage", "ServerStorage", "Workspace"];
+        let [from, into, beside] =
+            services.map(|service| PathBuf::from(format!("instances/{service}.renium")));
+        let store = |service: &str, values: Option<[i32; 3]>| {
+            let value = "ObjectValue";
+            let mut rows = vec![
+                ("root", service, service, None),
+                ("other", "Other", value, Some(0)),
+            ];
+            rows.extend(values.map(|_| ("tool", "Tool", value, Some(0))));
+            let mut store = rows_of(&rows);
+            let [own, kept, target] = values.unwrap_or_default();
+            set(&mut store, "other", "Own", json!(own));
+            if values.is_some() {
+                for (name, value) in [("Own", own), ("Kept", kept)] {
+                    set(&mut store, "tool", name, json!(value));
+                    let tool = row_of(&mut store, "tool");
+                    tool.attributes.insert(name.into(), json!(value));
+                }
+                let target = json!({"_type": "Ref", "settingsId": format!("{target}")});
+                set(&mut store, "tool", "Value", target);
+            }
+            encode_settings_bytecode(&store)
+        };
+        let root = crate::tests::support::project_dir("open-place-moved");
+        let mut last = SyncedFiles {
+            path: pull_state_path(&root, "pair"),
+            ..Default::default()
+        };
+        let mut synced = PathMap::new();
+        for (path, service) in [(&into, services[1]), (&beside, services[2])] {
+            let digest = last.keep(path, &store(service, Some([1, 5, 1]))?)?;
+            synced.insert(path.clone(), digest);
+        }
+        last.hashes = Arc::new(synced);
+        last.copy_to(&last.path)?;
+        let mut changed = Digests::new();
+        for (path, service, values) in [
+            (&into, services[1], [2, 5, 2]),
+            (&beside, services[2], [3, 5, 3]),
+        ] {
+            let digest = last.keep(path, &store(service, Some(values))?)?;
+            changed.insert(path.clone(), Some(digest));
+        }
+        let was = FileBytes::from(store(services[0], Some([1, 0, 1]))?);
+        let now = FileBytes::from(store(services[0], None)?);
+        changed.insert(from.clone(), Some(last.keep(&from, &now)?));
+        let gone = HashSet::from(["tool".to_string()]);
+        // Only where the sync compared both sides, a value is Studio's own.
+        for (compared, own) in [(vec![from.clone(), into.clone()], 2), (vec![from], 1)] {
+            let sides = [was.clone(), now.clone()];
+            let held = with_moved(sides, &gone, (&last, &changed), &compared)?;
+            let mut held = decode_settings_bytecode(&held)?;
+            let tool = row_of(&mut held, "tool");
+            for values in [&tool.properties, &tool.attributes] {
+                assert_eq!([&values["Own"], &values["Kept"]], [&json!(own), &json!(0)]);
+            }
+            assert_eq!(referred(&mut held, "tool", "settingsId"), json!("1"));
+            assert_eq!(row_of(&mut held, "other").properties["Own"], json!(0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn what_a_place_file_has_under_an_id_of_another_instance_gets_its_own() -> Result<()> {
+        let root = ("1", "ServerStorage", "ServerStorage", None);
+        let (folder, value) = ("Folder", "ObjectValue");
+        let known = rows_of(&[
+            root,
+            ("2", "Renamed", folder, Some(0)),
+            ("3", "Kept", folder, Some(0)),
+            ("4", "Gone", folder, Some(0)),
+            ("5", "ToOld", value, Some(0)),
+            ("6", "ToNew", value, Some(0)),
+            ("8", "ToPart", value, Some(0)),
+        ]);
+        let mut place = rows_of(&[
+            root,
+            ("2", "Old", folder, Some(0)),
+            ("7", "Part", "Part", Some(0)),
+            ("4", "Deleted", folder, Some(0)),
+            ("5", "ToOld", value, Some(0)),
+            ("6", "ToNew", value, Some(0)),
+            ("8", "ToPart", value, Some(0)),
+        ]);
+        refer(&mut place, "5", "2");
+        refer(&mut place, "6", "4");
+        refer(&mut place, "8", "7");
+        let place = encode_settings_bytecode(&place)?;
+        let now = ["1", "2", "7", "5", "6", "8"].map(str::to_string).into();
+        let mut opened = as_opened(&known, (&place, &now), Assumed::All)?.unwrap();
+        let id = |name: &str| {
+            let mut rows = opened.instances.iter();
+            let row = rows.find(|row| row.name == name);
+            row.unwrap().settings_id.clone()
+        };
+        let (part, deleted) = (id("Part"), id("Deleted"));
+        assert_eq!(id("Old"), "2");
+        for new in [&part, &deleted] {
+            assert!(new.starts_with(OPENED_ID), "{new}");
+        }
+        assert_eq!(referred(&mut opened, "5", "settingsId"), json!("2"));
+        assert_eq!(referred(&mut opened, "6", "settingsId"), json!(deleted));
+        assert_eq!(referred(&mut opened, "8", "settingsId"), json!(part));
+        Ok(())
+    }
+
+    #[test]
+    fn what_a_place_file_has_in_another_service_is_known_by_its_unique_id() {
+        let (here, there) = ("ReplicatedStorage", "ServerStorage");
+        let (folder, value) = ("Folder", "ObjectValue");
+        let store = |service, below: &[(&str, &str)]| {
+            let mut rows = vec![("root", service, service, None)];
+            rows.extend(below.iter().map(|(id, _)| (*id, *id, folder, Some(0))));
+            rows.push(("pointer", "Pointer", value, Some(0)));
+            let mut store = rows_of(&rows);
+            for (id, unique) in below {
+                let unique = json!({"_type": "UniqueId", "value": unique});
+                set(&mut store, id, "UniqueId", unique);
+            }
+            store
+        };
+        let known = [("moved", "a"), ("stays", "b"), ("went", "c")];
+        let left = store(here, &known[1..2]);
+        let mut came = store(
+            there,
+            &[("opened:0", "a"), ("opened:1", "b"), ("named", "c")],
+        );
+        refer(&mut came, "pointer", "opened:0");
+        let paths = [here, there].map(|service| format!("instances/{service}.renium"));
+        let mut stores = PathMap::new();
+        stores.insert(PathBuf::from(&paths[0]), (store(here, &known), left));
+        stores.insert(PathBuf::from(&paths[1]), (store(there, &[]), came));
+        name_moved(&mut stores, &[]);
+        let (_, came) = stores.get_mut(Path::new(&paths[1])).unwrap();
+        let ids = came.instances.iter().map(|row| &*row.settings_id);
+        let ids = ids.collect::<Vec<_>>();
+        assert_eq!(ids, ["root", "moved", "opened:1", "named", "pointer"]);
+        assert_eq!(referred(came, "pointer", "settingsId"), json!("moved"));
+    }
+
+    #[test]
+    fn a_reference_of_a_place_file_into_another_service_gets_the_id_known_there() -> Result<()> {
+        let root = crate::tests::support::project_dir("open-place-targets");
+        let services = ["ReplicatedStorage", "ServerStorage", "Workspace"];
+        let paths = services.map(|service| PathBuf::from(format!("instances/{service}.renium")));
+        let (folder, value) = ("Folder", "ObjectValue");
+        let store = |service| {
+            rows_of(&[
+                ("root", service, service, None),
+                ("other", "Other", folder, Some(0)),
+                (&*format!("{service}-tool"), "Tool", folder, Some(0)),
+            ])
+        };
+        let pointers = [
+            ("held", services[1], None),
+            ("opened", services[2], None),
+            ("named", services[1], Some("already")),
+            ("own", services[0], None),
+        ];
+        let mut first = store(services[0]);
+        for (id, service, named) in pointers {
+            let mut target = json!({
+                "_type": "Ref", "pathSegments": [service, "Tool"], "pathOrdinals": [1, 1],
+            });
+            if let Some(named) = named {
+                target["settingsId"] = json!(named);
+            }
+            let pointer = rows_of(&[(id, id, value, Some(0))]);
+            first.instances.extend(pointer.instances);
+            set(&mut first, id, "Value", target);
+        }
+        let mut held = SyncedFiles {
+            path: pull_state_path(&root, "pair"),
+            ..Default::default()
+        };
+        let kept = held.keep(&paths[1], &encode_settings_bytecode(&store(services[1]))?)?;
+        let script = PathBuf::from("src/ServerStorage/Main.luau");
+        let hashes = [(paths[1].clone(), kept), (script, String::new())];
+        held.hashes = Arc::new(hashes.into());
+        let mut opened = PathMap::new();
+        opened.insert(paths[0].clone(), (store(services[0]), first));
+        opened.insert(paths[2].clone(), (store(services[2]), store(services[2])));
+        name_targets(&root, &mut opened, &held)?;
+        let (_, first) = opened.get_mut(&paths[0]).unwrap();
+        let ids = pointers.map(|(id, ..)| referred(first, id, "settingsId"));
+        let wanted = [
+            json!("ServerStorage-tool"),
+            json!("Workspace-tool"),
+            json!("already"),
+            Value::Null,
+        ];
+        assert_eq!(ids, wanted);
+        Ok(())
+    }
+
+    /// The files have neither store any more, which an import would go by, and
+    /// the last sync had the reference empty.
+    #[test]
+    fn what_is_read_out_of_a_place_file_is_written_as_the_last_sync_has_it() -> Result<()> {
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+        let root = crate::tests::support::project_dir("open-place-read");
+        let [here, there] = ["ServerStorage", "ReplicatedStorage"];
+        let [own, other] = [here, there].map(|it| PathBuf::from(format!("instances/{it}.renium")));
+        let mut known = rows_of(&[
+            ("root", here, here, None),
+            ("lamp", "Lamp", "Part", Some(0)),
+            ("refer", "Refer", "ObjectValue", Some(0)),
+        ]);
+        set(&mut known, "lamp", "Transparency", json!(0.1));
+        let beside = rows_of(&[
+            ("root2", there, there, None),
+            ("tool", "Tool", "Folder", Some(0)),
+        ]);
+        let mut held = SyncedFiles {
+            path: pull_state_path(&root, "pair"),
+            ..Default::default()
+        };
+        fs::create_dir_all(root.join("src"))?;
+        let mut hashes = PathMap::new();
+        for (path, store) in [(&own, &known), (&other, &beside)] {
+            let store = encode_settings_bytecode(store)?;
+            hashes.insert(path.clone(), held.keep(path, &store)?);
+        }
+        held.hashes = Arc::new(hashes);
+
+        let tool = InstanceBuilder::new("Folder").with_name("Tool");
+        let value = rbx_dom_weak::types::Variant::Ref(tool.referent());
+        let lamp = InstanceBuilder::new("Part").with_name("Lamp");
+        let lamp = lamp.with_property("Transparency", 0.1_f32);
+        let refer = InstanceBuilder::new("ObjectValue").with_name("Refer");
+        let refer = refer.with_property("Value", value);
+        let services = [
+            InstanceBuilder::new(here).with_children([lamp, refer]),
+            InstanceBuilder::new(there).with_child(tool),
+        ];
+        let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_children(services));
+        let place = root.join("place.rbxl");
+        rbx_binary::to_writer(fs::File::create(&place)?, &dom, dom.root().children())?;
+        let state = PlaceState::of(&root, place.to_str())?.context("no place")?;
+        let assumed = [(own.clone(), Assumed::All)].into();
+        let rest = (&assumed, &BTreeSet::new(), &PathMap::new());
+        let (read, _) = state.read(&context_at(&root), (&held, None), rest)?;
+        let store = held.kept_as(&own, &read[&own]).context("no store")?;
+        let mut store = decode_settings_bytecode(&store)?;
+        let lamp = &row_of(&mut store, "lamp").properties["Transparency"];
+        assert_eq!(lamp, &json!(0.1));
+        assert_eq!(referred(&mut store, "refer", "settingsId"), json!("tool"));
         Ok(())
     }
 

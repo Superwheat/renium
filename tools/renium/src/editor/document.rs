@@ -839,6 +839,66 @@ mod tests {
         }
     }
 
+    /// A store that somebody wrote anew during a push gets the scripts it
+    /// lacks, with the context that their files cannot tell.
+    #[test]
+    fn a_store_takes_the_scripts_it_lacks_and_no_other() {
+        let context = editor_run_context_value("Client");
+        let mut script = settings_instance("main", "Main", "Script", Some(1));
+        (script.properties).insert("RunContext".to_string(), context.clone());
+        let root = settings_instance("root", "Workspace", "Workspace", None);
+        let folder = settings_instance("box", "Box", "Folder", Some(0));
+        let from = settings_document(vec![root.clone(), folder, script]);
+        let path = ["Workspace", "Box", "Main"].map(String::from);
+        let take = |document: &mut SettingsBytecode| {
+            take_scripts(document, &from, [("main", &path[..])].into_iter()).unwrap()
+        };
+        let mut lacks = settings_document(vec![root.clone()]);
+        assert!(take(&mut lacks));
+        let ids = |document: &SettingsBytecode| {
+            let rows = document.instances.iter();
+            rows.map(|row| row.settings_id.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&lacks), ["root", "box", "main"]);
+        assert_eq!(lacks.instances[2].properties["RunContext"], context);
+        assert!(!take(&mut lacks), "it has all of them");
+        let renamed = settings_instance("main", "Other", "Script", Some(0));
+        let mut renamed = settings_document(vec![root, renamed]);
+        assert!(!take(&mut renamed));
+        assert_eq!(ids(&renamed), ["root", "main"]);
+    }
+
+    /// The file of a script with the context Server is named as one with the
+    /// context Legacy.
+    #[test]
+    fn a_script_keeps_the_context_that_its_file_cannot_tell() {
+        for (held, of_file, left) in [
+            ("Server", "Legacy", "Server"),
+            ("Server", "Client", "Client"),
+            ("Client", "Legacy", "Legacy"),
+            ("client", "Client", "client"),
+        ] {
+            let mut script = settings_instance("main", "Main", "Script", Some(0));
+            (script.properties).insert("RunContext".into(), editor_run_context_value(held));
+            let root = settings_instance("root", "Workspace", "Workspace", None);
+            let mut document = settings_document(vec![root, script]);
+            let spec = EditorSourcePathSpec {
+                apart: None,
+                service: "Workspace".into(),
+                class_name: "Script".into(),
+                run_context: Some(of_file.into()),
+                is_init: false,
+                instance_name: "Main".into(),
+                instance_stem: "Main".into(),
+                parent_components: Vec::new(),
+                path_segments: vec!["Main".into()],
+            };
+            ensure_editor_source_target_in_bytecode(&mut document, &spec).unwrap();
+            let context = &document.instances[1].properties["RunContext"];
+            assert_eq!(run_context_name(context), Some(left), "{held} {of_file}");
+        }
+    }
+
     /// The ordinal among same-named siblings as it was counted over the
     /// whole document.
     fn scanned_name_ordinal(document: &SettingsBytecode, parent: usize, child: usize) -> usize {

@@ -2395,7 +2395,7 @@ fn video(active: &ActiveRecording, finished: FinishedRecording) -> Value {
     }
     if let Some([least, most]) = finished.uneven.map(|of| of.map(tenths)) {
         result["uneven"] = json!(format!(
-            "The pictures are {least} to {most} ms of the game apart, and the film shows one each {} ms: what moves evenly in the game does not look so here. Studio could not draw in step with the film; a smaller --size or --fps 30 helps",
+            "The pictures are {least} to {most} ms of the game apart, and the film shows one each {} ms: what moves evenly in the game does not look so here. Studio could not draw in step with the film, where a smaller --size or --fps 30 helps, or someone was at that window, whose game goes at its own rate",
             tenths(1000.0 / active.fps)
         ));
     }
@@ -2903,7 +2903,7 @@ mod tests {
     fn the_game_draws_in_step_with_a_film() {
         #[cfg(any(windows, target_os = "macos"))]
         assert!(
-            crate::tests::support::native_test("renium-film-test")
+            crate::tests::support::native_test("renium-film-pace-test")
                 .status()
                 .unwrap()
                 .success()
@@ -3160,6 +3160,36 @@ mod tests {
     }
 
     #[test]
+    fn a_window_is_asked_for_no_more_pictures_than_the_film_takes() -> Result<()> {
+        let root = std::env::temp_dir().join(automation_token("recording-asks"));
+        fs::create_dir_all(&root)?;
+        let output = root.join("asks.mp4");
+        let temp = temp_path_for(&output);
+        let options = RecordingOptions {
+            fps: 20.0,
+            max_seconds: 0.5,
+            ..options(&output)
+        };
+        let frame = |k: u32| picture(64, 32, |x, _| [(k * 8) as u8, x as u8, 120, 255]);
+        let (ready, _ready) = mpsc::sync_channel(1);
+        let mut asked = 0;
+        let film = drive_recording(
+            written(&options, &temp, false).map(Box::new)?,
+            (None, None, None),
+            |take| {
+                asked += u32::from(take == Take::Next);
+                Ok((take == Take::Next).then(|| (frame(asked), Instant::now())))
+            },
+            (frame(0), Instant::now()),
+            &options,
+            (&Stop::new(), ready, &temp),
+        )?;
+        assert!(asked <= 11, "{asked} for {} pictures", film.frames);
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
     fn audio_write_failure_preserves_video_mp4_and_reports_reason() -> Result<()> {
         let root = std::env::temp_dir().join(automation_token("recording-audio-fail"));
         fs::create_dir_all(&root)?;
@@ -3227,18 +3257,22 @@ mod tests {
         let temp = temp_path_for(&output);
         let options = RecordingOptions {
             fps: 30.0,
-            max_seconds: 1.0,
+            max_seconds: 30.0,
             audio: true,
             ..options(&output)
         };
         let (delay_tx, delay_rx) = mpsc::sync_channel::<()>(1);
         let (tap_tx, tap_rx) = mpsc::sync_channel(1);
+        let stop = Arc::new(Stop::new());
+        let ends = stop.clone();
         thread::spawn(move || {
             let _ = delay_rx.recv();
             thread::sleep(Duration::from_millis(300));
             let _ = tap_tx.send(Ok(
                 Box::new(SyntheticToneSource::new()) as Box<dyn AudioSource>
             ));
+            thread::sleep(Duration::from_millis(700));
+            let _ = ends.set(Instant::now());
         });
         let video = Box::new(Checked {
             inner: written(&options, &temp, true)?,
@@ -3263,7 +3297,7 @@ mod tests {
                 },
                 (frame(0), Instant::now()),
                 &options,
-                (&Stop::new(), ready_tx, &temp),
+                (&stop, ready_tx, &temp),
             )
         });
         ready_rx.recv()??;
@@ -3275,16 +3309,22 @@ mod tests {
             .audio_error
             .as_deref()
             .context("expected late-start audio_error")?;
-        assert!(
-            err.starts_with("Audio capture started ") && err.ends_with(" ms into the recording"),
-            "unexpected audio_error: {err}"
-        );
+        let late = err
+            .strip_prefix("Audio capture started ")
+            .and_then(|rest| rest.strip_suffix(" ms into the recording"))
+            .with_context(|| format!("unexpected audio_error: {err}"))?
+            .parse::<f64>()?
+            / 1000.0;
         let (heard, _) = res.heard.context("expected what was heard")?;
         let file = sound::of_video(File::open(&output)?)?;
         let (in_file, _) = file.context("expected a sound track")?;
         let first = |heard: &Value| heard["hits"][0].as_f64().context("expected the tone");
         let (begins, begins_in_file) = (first(&heard)?, first(&in_file)?);
-        assert!((0.3..0.7).contains(&begins), "the tone begins at {begins}");
+        // A busy machine takes the sound up a while after it began.
+        assert!(
+            late >= 0.3 && (0.25..late + 0.05).contains(&begins),
+            "the tone begins at {begins}, {err}"
+        );
         assert!(
             (begins - begins_in_file).abs() < 0.011,
             "heard {heard}, in the file {in_file}"

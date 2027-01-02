@@ -495,6 +495,18 @@ int main() {
             change(), change();
             return mark("prove").empty();
         };
+        const auto plays = [&] {
+            auto asked = std::string(renium_history::kPlaysToken);
+            try { renium_history::ReniumHistoryFinish(fakeHistory, &asked, 0, &options); }
+            catch (const std::exception&) { return true; }
+            return false;
+        };
+        static bool playing = false;
+        check(plays());
+        renium_history::somebodyPlays = [] { return playing; };
+        check(!plays());
+        playing = true;
+        check(plays());
         place[7] = 1;
         place[984] = 1;
         check(mark("keep") == "unknown" && !learns() && place[984] == 1 && mark("keep") == "unknown");

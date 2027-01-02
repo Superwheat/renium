@@ -3505,6 +3505,30 @@ mod tests {
     use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
     use serde_json::Map;
 
+    /// A command that compares a few stores again reads none of them twice.
+    #[test]
+    fn the_trees_of_the_stores_read_last_are_held() {
+        let name = "settings::bytecode::blocks::bulk_diff::tests::the_trees_of_the_stores_read_last_are_held";
+        if !crate::tests::support::runs_in_its_own_process(name) {
+            return;
+        }
+        let stores = ["A", "B"].map(|part| {
+            let root =
+                crate::tests::support::settings_instance("root", "Workspace", "Workspace", None);
+            let part = crate::tests::support::settings_instance(part, part, "Part", Some(0));
+            let document = crate::tests::support::settings_document(vec![root, part]);
+            crate::settings::bytecode::encode_settings_bytecode(&document).unwrap()
+        });
+        let stores = stores
+            .each_ref()
+            .map(|store| BlockStore::open(&store[..]).unwrap());
+        for store in &stores {
+            assert!(HeldTree::held(store).is_none());
+            HeldTree::of(store).unwrap();
+        }
+        assert!(stores.iter().all(|store| HeldTree::held(store).is_some()));
+    }
+
     fn patch_bulk_old_values_via_columns(
         base_bytes: &[u8],
         updates: &BTreeMap<String, Vec<(usize, Value)>>,

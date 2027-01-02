@@ -131,6 +131,14 @@ mod tests {
         let first = found["means"][0].as_str().unwrap();
         assert!(first.starts_with("Scene2D: "), "{found}");
         assert!(found["unknown"].as_str().unwrap().starts_with("myLabel"));
+        // The same name on two pages, and a word that is a name and a part of one.
+        let says = |name: &str| of(name).unwrap().split(' ').next().unwrap();
+        assert_eq!([says("GPU/Clear"), says("Render/Clear")], ["GPU", "Clears"]);
+        let found = find(&["uploadChunk".into()], 5);
+        let means = found["means"].as_array().unwrap().iter();
+        let names = means.map(|line| line.as_str().unwrap().split(": ").next().unwrap());
+        let names = Vec::from_iter(names.map(|name| name.rsplit('/').next().unwrap()));
+        assert_eq!(names, ["uploadChunk", "lightingUploadChunk"], "{found}");
         let entries = Vec::from_iter(entries());
         assert!(entries.len() > 1000);
         assert!(entries.iter().all(|(.., text)| !text.contains('\u{2014}')));

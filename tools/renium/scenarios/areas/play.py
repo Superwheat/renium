@@ -1051,11 +1051,12 @@ def what_waits_behind_an_edit_holder(ctx: Context):
 
 
 def _runs_beside(ctx: Context, holder, player: str):
-    """Another run on this client goes ahead of the end of the holder, which has run for a second."""
+    """Another run on this client goes ahead of the end of the holder, which has run for a second. The client's own
+    clock tells: without a window a wait of 40 s passes in a few."""
     ctx.expect(not holder.done(), f"the holder of client {player} ended before the next run: {holder.done() and holder.result().json}")
     beside = _clock(ctx, player)
     held = holder.result(timeout=120).get("results")[0]
-    ctx.expect(beside < held - 20, f"client {player} ran at {beside}, its holder until {held}")
+    ctx.expect(beside < held, f"client {player} ran at {beside}, its holder until {held}")
 
 
 def play_runtimes_gate_separately(ctx: Context):

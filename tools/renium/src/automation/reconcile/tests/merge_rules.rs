@@ -144,6 +144,48 @@ fn a_reused_identity_another_store_refers_to_keeps_its_id() {
     }
 }
 
+#[test]
+fn a_reused_identity_its_own_store_refers_to_is_given_up_with_the_reference() {
+    let path = PathBuf::from("src/Workspace/__roblox_sync_settings.renium");
+    let instance = reference_merge_instance;
+    let side = |name: &str, class: &str| {
+        let to_it = json!({
+            "_type": "Ref",
+            "settingsId": "2",
+            "pathSegments": ["Workspace", name],
+            "pathOrdinals": [1, 1],
+        });
+        let rows = vec![
+            instance("ws", "Workspace", "Workspace", None, None),
+            instance("2", name, class, Some(0), None),
+            instance("holder", "Holder", "ObjectValue", Some(0), Some(&to_it)),
+        ];
+        let entries = [(path.clone(), reference_merge_store(rows))];
+        ProjectSnapshot {
+            entries: entries.into_iter().collect(),
+        }
+    };
+    let (baseline, editor) = (side("Old", "Folder"), side("New", "Part"));
+    let (merged, conflicts) = merge_snapshots(
+        Some(&baseline),
+        &editor,
+        &baseline,
+        ConflictPreference::None,
+    )
+    .unwrap();
+    assert!(conflicts.is_empty(), "{conflicts:?}");
+    let merged = settings_document(merged.entries.get(&path)).unwrap();
+    let row = |name| (merged.instances.iter()).find(|row| row.name == name);
+    let (part, holder) = (row("New").unwrap(), row("Holder").unwrap());
+    assert!(row("Old").is_none());
+    assert_ne!(part.settings_id, "2");
+    assert!(
+        (holder.properties.values()).any(|value| value["settingsId"] == json!(part.settings_id)),
+        "{:?}",
+        holder.properties
+    );
+}
+
 fn addition(id: &str, name: &str, class_name: &str, unique: bool) -> SettingsBytecodeInstance {
     let mut instance = reference_merge_instance(id, name, class_name, Some(0), None);
     if unique {

@@ -106,4 +106,16 @@ mod tests {
         sample.pointers(&[other, 0, next, 0, name, 0, flag, 0]);
         assert_eq!(storage(&sample.image(), NAME).unwrap(), flag as usize);
     }
+
+    #[test]
+    fn the_limit_of_pictures_a_second_is_found_by_its_name() {
+        let name = crate::studio::film::FRAME_LIMIT;
+        let mut sample = Sample::new();
+        let [text, longer] = [name, "TaskSchedulerTargetFpsOther"].map(|text| sample.text(text));
+        let [limit, other] = [0x10, 0x10].map(|size| sample.data(size));
+        sample.pointers(&[longer, 27, other, 2]);
+        assert!(listed(&sample.image(), name).is_err());
+        sample.pointers(&[text, name.len() as u64, limit, 2]);
+        assert_eq!(listed(&sample.image(), name).unwrap(), limit as usize);
+    }
 }

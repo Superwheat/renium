@@ -64,9 +64,10 @@ use crate::studio::native::editor::{EditorBinaryExportFinishGuard, editor_binary
 use crate::system::LockRecover;
 use crate::system::contents::{self, FileBytes};
 use crate::system::files::{
-    EXPORT_STAGE_PREFIX, OnDrop, change_kept, copy_root, create_unique_directory, exact_path_key,
-    exchange, is_service_settings_file_name, read_file_if_present, resolve_existing_project_root,
-    retry_denied, sanitize_name, sha256_hex, unless_gone, write_bytes_if_changed, written_place,
+    EXPORT_STAGE_PREFIX, OnDrop, copy_root, create_unique_directory, exact_path_key, exchange,
+    is_service_settings_file_name, make_folder, reach, read_file_if_present,
+    resolve_existing_project_root, retry_denied, sanitize_name, sha256_hex, unless_gone,
+    write_bytes_if_changed, written_place,
 };
 use crate::system::listing::{Kind, Listing, list_again, standing_at};
 use crate::system::path_map::{PathMap, in_order};
@@ -522,8 +523,7 @@ impl ExportProjectStage {
             let _ = fs::remove_dir_all(&container);
         });
         let staged_root = staged_root(&container, project_root)?;
-        fs::create_dir_all(&staged_root)
-            .with_context(|| format!("Failed to create {}", staged_root.display()))?;
+        make_folder(&staged_root)?;
         let publish_baseline = match baseline {
             _ if stage_use != StageUse::Capture => PathMap::new(),
             Some(baseline) => baseline(&publish_paths)?,
@@ -610,8 +610,7 @@ impl ExportProjectStage {
                         && metadata.is_dir()
                         && captured_dir_set.contains(relative) =>
                 {
-                    fs::create_dir_all(&destination)
-                        .with_context(|| format!("Failed to create {}", destination.display()))?;
+                    make_folder(&destination)?;
                     let store = source.join(crate::system::files::SERVICE_SETTINGS_FILE_NAME);
                     if store.is_file() {
                         let staged = crate::system::files::SERVICE_SETTINGS_FILE_NAME;
@@ -620,7 +619,7 @@ impl ExportProjectStage {
                     for (path, state) in own.at_and_below(relative) {
                         let staged = staged_root.join(path);
                         if matches!(state, PublishEntryState::Directory) {
-                            fs::create_dir_all(staged)?;
+                            make_folder(staged)?;
                         } else {
                             copies.push((project_root.join(path), staged));
                         }
@@ -634,8 +633,7 @@ impl ExportProjectStage {
                         && metadata.is_dir()
                         && virtual_service_dir_set.contains(relative) =>
                 {
-                    fs::create_dir_all(&destination)
-                        .with_context(|| format!("Failed to create {}", destination.display()))?;
+                    make_folder(&destination)?;
                     for store_rel in publish_baseline.keys() {
                         if store_rel.starts_with(relative)
                             && store_rel
@@ -819,7 +817,7 @@ impl ExportProjectStage {
             match is_folder {
                 _ if is_own(path) || stays(path, *is_folder) => {}
                 true => remove_empty(&at)?,
-                false => change_kept(&at, |at| fs::remove_file(at))?,
+                false => reach(&at, |at| fs::remove_file(at))?,
             }
         }
         Ok(())
@@ -1315,10 +1313,10 @@ impl ExportProjectStage {
                 };
                 self.publish_baseline.extend(baseline);
                 if let Some(parent) = staged_path.parent() {
-                    fs::create_dir_all(parent)?;
+                    make_folder(parent)?;
                 }
                 if staged_path.is_file() {
-                    let held = SnapshotEntry::file(fs::read(&staged_path)?);
+                    let held = SnapshotEntry::file(reach(&staged_path, |at| fs::read(at))?);
                     studio.insert(relative.clone(), Some(held));
                 }
                 write_bytes_if_changed(&staged_path, &encode_settings_bytecode(&document)?)?;
@@ -1379,13 +1377,13 @@ impl ExportProjectStage {
                 true => &self.project_root,
                 false => project_root,
             };
-            SettingsBytecode::held_structure(&fs::read(root.join(store))?).map(Some)
+            SettingsBytecode::held_structure(&reach(root.join(store), |at| fs::read(at))?).map(Some)
         };
         for store in returned {
             let path = self.project_root.join(&store);
             let last = (self.last_sync.as_ref()).and_then(|last| last.kept(&store));
             let services = stores.keys().filter_map(|key| key.split('/').next());
-            let pulled = fs::read(&path)?;
+            let pulled = reach(&path, |at| fs::read(at))?;
             let named = crate::automation::reconcile::led_to_their_targets(
                 &pulled,
                 last.as_deref().map(Vec::as_slice),
@@ -1414,7 +1412,7 @@ impl ExportProjectStage {
         let mut referred = Vec::new();
         for store in stores {
             let staged = self.project_root.join(&store);
-            let was = fs::read(&staged)?;
+            let was = reach(&staged, |at| fs::read(at))?;
             let mut now = FileBytes::from(was);
             let was = now.clone();
             places.refer(&mut now)?;
@@ -1464,7 +1462,10 @@ impl ExportProjectStage {
         };
         for store in stores {
             let (path, file) = (self.project_root.join(store), project_root.join(store));
-            let (pulled, files) = (fs::read(&path)?, fs::read(file)?);
+            let (pulled, files) = (
+                reach(&path, |at| fs::read(at))?,
+                reach(file, |at| fs::read(at))?,
+            );
             let Some(now) = left.as_the_files_name(&pulled, &files)? else {
                 continue;
             };
@@ -1548,8 +1549,7 @@ impl ExportProjectStage {
         log_phase("current+staged hashes", phase);
         ensure_publish_entries_unchanged(&self.publish_baseline, &current, &self.publish_paths)?;
         let backup_root = copy_root(&self.container.join("previous"), project_root);
-        fs::create_dir_all(&backup_root)
-            .with_context(|| format!("Failed to create {}", backup_root.display()))?;
+        make_folder(&backup_root)?;
         let mut settings_candidates = current
             .keys()
             .filter(|path| {
@@ -1802,8 +1802,7 @@ impl ExportProjectStage {
                 let staged = self.project_root.join(relative);
                 let destination = destination_of(relative);
                 if let Some(parent) = destination.parent() {
-                    fs::create_dir_all(parent)
-                        .with_context(|| format!("Failed to create {}", parent.display()))?;
+                    make_folder(parent)?;
                 }
                 #[cfg(test)]
                 publication_step(PublicationStep::MoveAside(relative.clone()));
@@ -1817,7 +1816,7 @@ impl ExportProjectStage {
                 let backup = backup_root.join(relative);
                 if replaces {
                     if let Some(parent) = backup.parent() {
-                        fs::create_dir_all(parent)?;
+                        make_folder(parent)?;
                     }
                     self.active = false;
                 }
@@ -1836,7 +1835,7 @@ impl ExportProjectStage {
                 let mut placed = waits && exchange(&destination, &backup).is_ok();
                 if waits && !placed {
                     exchanges = false;
-                    retry_denied(|| fs::rename(&backup, &staged))?;
+                    reach(&backup, |at| fs::rename(at, &staged))?;
                 }
                 if replaces && !placed {
                     retry_denied(|| fs::rename(&destination, &backup))
@@ -2010,7 +2009,9 @@ impl ExportProjectStage {
             .map(|(file, _)| file.to_path_buf())
             .collect::<BTreeSet<_>>();
         for file in &files {
-            fs::copy(project_root.join(file), self.project_root.join(file))?;
+            reach(project_root.join(file), |at| {
+                fs::copy(at, self.project_root.join(file))
+            })?;
         }
         config::write_project_parts(
             &self.project_root,
@@ -2076,10 +2077,9 @@ impl ExportProjectStage {
         if stood.restructured
             && let Some(state) = current.get(sourcemap)
         {
-            fs::copy(
-                project_root.join(sourcemap),
-                self.project_root.join(sourcemap),
-            )?;
+            reach(project_root.join(sourcemap), |at| {
+                fs::copy(at, self.project_root.join(sourcemap))
+            })?;
             staged.insert(sourcemap.to_path_buf(), state.clone());
         }
         let states = (PublishEntryState::Directory, |bytes: &FileBytes| {
@@ -2127,16 +2127,16 @@ impl ExportProjectStage {
         };
         let mut merges = !conflicts.is_empty() || !lost.is_empty() || edits_other_form();
         let mut moved = Vec::new();
-        let mut removed = Vec::new();
         if !merges {
-            // Studio may have a script that the files removed at another place.
-            removed =
-                guard.gone_on_both_sides(project_root, &self.publish_paths, [current, staged]);
-            let edited = [&kept[..], &removed].concat();
-            moved = self.moved_beside(project_root, &edited, (current, staged), &naming)?;
+            moved = self.moved_beside(project_root, &kept, (current, staged), &naming)?;
             merges = !moved.is_empty();
         }
-        let mut elsewhere = BTreeSet::new();
+        // Studio may have a script that the files removed at another place.
+        let removed =
+            guard.gone_on_both_sides(project_root, &self.publish_paths, [current, staged]);
+        let mut elsewhere =
+            self.stores_of_moved(guard, project_root, &removed, (current, staged), &naming)?;
+        merges |= !elsewhere.is_empty();
         // One both sides took out of a store says nothing there of where it went.
         let edited = (current.iter())
             .filter(|(path, state)| is_store_path(path) && !guard.synced(path, Some(state)));
@@ -2149,7 +2149,7 @@ impl ExportProjectStage {
             let stores = stores.collect::<Vec<_>>();
             let sides = [project_root, &self.project_root];
             if stores.len() > 1 && kept.iter().any(|path| is_store_path(path)) {
-                elsewhere = stores_beside_put_back(files, sides, &stores)?;
+                elsewhere.extend(stores_beside_put_back(files, sides, &stores)?);
             }
             elsewhere.extend(stores_with_removed(files, sides, &edited, &stores)?);
             merges |= !elsewhere.is_empty();
@@ -2159,7 +2159,7 @@ impl ExportProjectStage {
         if let Some(files) = guard.last_sync.as_ref().filter(|_| merges) {
             let forms = scripts_in_another_form(&kept, current, staged, &naming);
             let studio = forms.iter().map(|(_, studio)| studio);
-            let edited = kept.iter().chain(studio).chain(lost).chain(&removed);
+            let edited = kept.iter().chain(studio).chain(lost);
             let edited = edited.chain(&elsewhere).cloned();
             let edited = edited.collect();
             let left = |store: &Path| {
@@ -2236,6 +2236,57 @@ impl ExportProjectStage {
         Ok(found)
     }
 
+    /// The stores that had the scripts `removed` at the last sync and those
+    /// that have them in Studio now.
+    fn stores_of_moved(
+        &self,
+        guard: &PullGuard,
+        project_root: &Path,
+        removed: &[PathBuf],
+        (current, staged): (&PathMap<PublishEntryState>, &PathMap<PublishEntryState>),
+        naming: &config::ProjectScriptNaming,
+    ) -> Result<BTreeSet<PathBuf>> {
+        use crate::automation::reconcile::{is_source_path, script_paths_in};
+        let mut found = BTreeSet::new();
+        let Some(files) = guard.last_sync.as_ref().filter(|_| !removed.is_empty()) else {
+            return Ok(found);
+        };
+        let removed = (removed.iter())
+            .filter_map(|path| script_instance(path, naming))
+            .collect::<HashSet<_>>();
+        let mut had = HashMap::new();
+        let mut has = Vec::new();
+        for (store, folder) in script_folders(project_root, staged.keys()) {
+            if current.get(store) == staged.get(store) {
+                continue;
+            }
+            let has_new = (staged.at_and_below(&folder))
+                .any(|(path, state)| is_source_path(path) && current.get(path) != Some(state));
+            if has_new {
+                has.push(store);
+            }
+            let holds = |(at, _): &(String, String)| {
+                Path::new(at).starts_with(folder.to_string_lossy().to_lowercase())
+            };
+            if let Some(held) = files.kept(store).filter(|_| removed.iter().any(holds)) {
+                let scripts = script_paths_in(held.to_vec(), project_root, store)?;
+                let scripts = scripts.into_iter().filter(|(_, path)| {
+                    script_instance(path, naming).is_some_and(|name| removed.contains(&name))
+                });
+                had.extend(scripts.map(|(id, _)| (id, store)));
+            }
+        }
+        for store in has.into_iter().filter(|_| !had.is_empty()) {
+            let held = fs::read(self.project_root.join(store))?;
+            for id in script_paths_in(held, project_root, store)?.keys() {
+                if let Some(from) = had.get(id) {
+                    found.extend([(*from).clone(), store.clone()]);
+                }
+            }
+        }
+        Ok(found)
+    }
+
     /// Has the stores that the pull writes name what the files have elsewhere
     /// than Studio, and keep there, by its place in the files. Both sides hold
     /// them as Studio does.
@@ -2279,7 +2330,7 @@ impl ExportProjectStage {
         let places = PlacesTaken::between(apart)?;
         for path in written.into_iter().filter(|_| !places.is_empty()) {
             let file = self.project_root.join(&path);
-            let was = fs::read(&file)?;
+            let was = reach(&file, |at| fs::read(at))?;
             let Some(now) = places.named_in_store(&was)? else {
                 continue;
             };
@@ -2337,7 +2388,10 @@ impl ExportProjectStage {
                 continue;
             }
             let [here, there] = [project_root, &self.project_root].map(|root| root.join(store));
-            let (here, there) = (fs::read(here)?, fs::read(there)?);
+            let (here, there) = (
+                reach(here, |at| fs::read(at))?,
+                reach(there, |at| fs::read(at))?,
+            );
             if hold_same_scripts(&here, &there) {
                 continue;
             }
@@ -2395,8 +2449,10 @@ impl ExportProjectStage {
             let Some(store) = store else {
                 return Ok([None, None]);
             };
-            let held = unless_gone(fs::read(project_root.join(store)))?;
-            let after = unless_gone(fs::read(self.project_root.join(store)))?;
+            let held = reach(project_root.join(store), |at| unless_gone(fs::read(at)))?;
+            let after = reach(self.project_root.join(store), |at| {
+                unless_gone(fs::read(at))
+            })?;
             Ok([held.clone(), after.or(held)].map(|store| store.map(Into::into)))
         };
         // A Studio that opened without them never had them deleted.
@@ -2569,8 +2625,8 @@ impl ExportProjectStage {
         };
         match crate::system::files::move_no_replace(backup, destination) {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                if fs::symlink_metadata(backup)?.is_dir()
-                    && fs::symlink_metadata(destination)?.is_dir()
+                if reach(backup, |at| fs::symlink_metadata(at))?.is_dir()
+                    && reach(destination, |at| fs::symlink_metadata(at))?.is_dir()
                 {
                     put_back_missing(backup, destination)?;
                 }
@@ -2608,7 +2664,9 @@ impl ExportProjectStage {
             if *state == PublishEntryState::Directory {
                 let _ = fs::remove_dir(&path);
             } else {
-                fs::remove_file(&path).or_else(|_| fs::remove_dir(&path))?;
+                reach(path, |at| {
+                    fs::remove_file(at).or_else(|_| fs::remove_dir(at))
+                })?;
             }
         }
         Ok(())
@@ -2747,7 +2805,7 @@ impl PulledStores<'_> {
                     return Ok(None);
                 };
                 let was = match file {
-                    Ok(file) => Some(fs::read(file)?.into()),
+                    Ok(file) => Some(reach(file, |at| fs::read(at))?.into()),
                     Err(_) if !is_said(store) => return Ok(None),
                     Err(last) => (*last).clone(),
                 };
@@ -3196,9 +3254,9 @@ fn bring_up_to_date(
         let at = staged_root.join(path);
         match (stamp, wanted.get(path)) {
             (None, Some(None)) => {}
-            (None, _) => change_kept(&at, |at| fs::remove_dir(at))?,
+            (None, _) => reach(&at, |at| fs::remove_dir(at))?,
             // One that is a file still is written over.
-            (Some(_), None | Some(None)) => change_kept(&at, |at| fs::remove_file(at))?,
+            (Some(_), None | Some(None)) => reach(&at, |at| fs::remove_file(at))?,
             _ => {}
         }
     }
@@ -3206,7 +3264,7 @@ fn bring_up_to_date(
         .filter(|(path, stamp)| !is_own(path) && held.get(*path) != Some(stamp))
         .collect::<Vec<_>>();
     for (path, _) in lacks.iter().filter(|(_, stamp)| stamp.is_none()) {
-        change_kept(&staged_root.join(path), |at| fs::create_dir(at))?;
+        reach(staged_root.join(path), |at| fs::create_dir(at))?;
     }
     let files = lacks.into_iter().filter(|(_, stamp)| stamp.is_some());
     let files = files.collect::<Vec<_>>().into_par_iter();
@@ -3231,7 +3289,7 @@ fn clear_notes(staged_root: &Path) -> Result<()> {
             .iter()
             .any(|own| name == *own)
         {
-            change_kept(&note.path(), remove_path)?;
+            reach(note.path(), remove_path)?;
         }
     }
     Ok(())
@@ -3239,7 +3297,7 @@ fn clear_notes(staged_root: &Path) -> Result<()> {
 
 /// Removes a folder that the project has not, unless something in it stays.
 fn remove_empty(folder: &Path) -> Result<()> {
-    change_kept(folder, |folder| match fs::remove_dir(folder) {
+    reach(folder, |folder| match fs::remove_dir(folder) {
         Err(error) if error.kind() != std::io::ErrorKind::DirectoryNotEmpty => Err(error),
         _ => Ok(()),
     })
@@ -3253,8 +3311,8 @@ fn stands_again(
 ) -> Result<bool> {
     let is_current = bring_up_to_date((project_root, staged_root), paths, tree_file)?;
     if !is_current {
-        change_kept(staged_root, |at| fs::remove_dir_all(at))?;
-        change_kept(staged_root, |at| fs::create_dir_all(at))?;
+        reach(staged_root, |at| fs::remove_dir_all(at))?;
+        make_folder(staged_root)?;
     }
     Ok(is_current)
 }
@@ -3874,7 +3932,7 @@ impl PullGuard {
             if !is_store_path(path) || !current.contains_key(path) {
                 continue;
             }
-            let read = |root: &Path| Ok(fs::read(root.join(path))?);
+            let read = |root: &Path| reach(root.join(path), |at| fs::read(at));
             if let Some(bytes) = known.stand_in(path, || read(project_root), || read(stage_root))? {
                 crate::system::files::atomic_write_file(&stage_root.join(path), &bytes)?;
                 left.push(path.clone());
@@ -3944,10 +4002,8 @@ impl SyncedFiles {
     /// What was noted at `path`. A note that a power cut left torn says
     /// nothing.
     pub(crate) fn read(path: PathBuf) -> Result<Option<Self>> {
-        let bytes = match contents::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
+        let Some(bytes) = reach(&path, |at| unless_gone(contents::read(at)))? else {
+            return Ok(None);
         };
         if let Some(hashes) = Notes::of(&bytes) {
             return Ok(Some(Self {
@@ -4152,7 +4208,7 @@ impl SyncedFiles {
         if !unnamed.keys().any(|name| held.contains(name)) {
             return Ok(());
         }
-        for entry in fs::read_dir(states)? {
+        for entry in reach(states, |at| fs::read_dir(at))? {
             let path = entry?.path();
             if path.to_string_lossy().ends_with(".pull.rmp")
                 && let Ok(Some(files)) = Self::read(path)
@@ -4283,11 +4339,11 @@ fn keep_synced_stores(state: &Path, stores: &[(PathBuf, String)]) -> Result<()> 
     };
     let directory = synced_stores(state);
     for (path, digest) in stores {
-        let (store, copy) = (root.join(path), directory.join(digest));
-        if copy.exists() || !store.is_file() {
-            continue;
-        }
-        if let Ok(bytes) = fs::read(&store) {
+        let copy = directory.join(digest);
+        if !copy.exists()
+            && let Ok(bytes) = contents::read(&root.join(path))
+            && bytes.sha256() == digest
+        {
             crate::system::files::atomic_write_note(&copy, &bytes)?;
         }
     }
@@ -4473,6 +4529,13 @@ fn the_last_synced_stores_stay_readable_until_no_state_names_them() -> Result<()
     write(b"fifth")?;
     sync("two.pull.rmp", b"fifth")?;
     assert!(states.join("stores").join(&begun).exists() && !written.exists());
+    // The files hold other work than what both sides held by now.
+    write(b"edited")?;
+    sync("two.pull.rmp", b"sixth")?;
+    assert!(!kept("two.pull.rmp", "edited")?);
+    write(b"sixth")?;
+    sync("two.pull.rmp", b"sixth")?;
+    assert!(kept("two.pull.rmp", "sixth")?);
     let older = (
         BTreeSet::from([PathBuf::new()]),
         BTreeMap::from([(&store, "digest")]),
@@ -4788,7 +4851,10 @@ impl PublishFiles {
                 Kind::Folder => Some(FoundFile::Folder),
                 Kind::Link => Some(FoundFile::Link),
                 Kind::File => {
-                    unless_gone(contents::Seen::at(&root.join(&relative)))?.map(FoundFile::File)
+                    let seen = reach(root.join(&relative), |at| {
+                        unless_gone(contents::Seen::at(at))
+                    });
+                    seen?.map(FoundFile::File)
                 }
             };
             anyhow::Ok(found.map(|found| (relative, found)))
@@ -4842,12 +4908,13 @@ impl PublishFiles {
             let path = root.join(&relative);
             let (state, stamp) = match found {
                 FoundFile::Folder => (PublishEntryState::Directory, None),
-                FoundFile::Link => match unless_gone(fs::read_link(path))? {
+                FoundFile::Link => match reach(path, |at| unless_gone(fs::read_link(at)))? {
                     Some(target) => (PublishEntryState::Symlink(target), None),
                     None => return Ok(None),
                 },
                 FoundFile::File(seen) => {
-                    let Some((sha256, length)) = unless_gone(seen.sha256(&path))? else {
+                    let read = reach(&path, |at| unless_gone(seen.sha256(at)))?;
+                    let Some((sha256, length)) = read else {
                         return Ok(None);
                     };
                     let stamp = stamped(seen.written(), length);
@@ -4947,7 +5014,7 @@ fn stamps_hold(
             Ok(match current.get(path) {
                 Some(PublishEntryState::Directory) => entry.file_type().is_dir(),
                 Some(PublishEntryState::File { .. }) if entry.file_type().is_file() => {
-                    let stamp = file_stamp(&fs::symlink_metadata(entry.path())?);
+                    let stamp = file_stamp(&reach(entry.path(), |at| fs::symlink_metadata(at))?);
                     stamp.is_some() && stamp.as_ref() == stamps.get(path)
                 }
                 Some(PublishEntryState::Symlink(target)) => {
@@ -5190,7 +5257,7 @@ fn publish_directory_can_move(
     #[cfg(unix)]
     let device = {
         use std::os::unix::fs::MetadataExt;
-        fs::symlink_metadata(staged_root)?.dev()
+        reach(staged_root, |at| fs::symlink_metadata(at))?.dev()
     };
     for root in [project_root, staged_root] {
         for ancestor in relative.ancestors() {
@@ -5243,13 +5310,13 @@ fn copy_isolated_path(source: &Path, destination: &Path) -> Result<()> {
     let kind = Kind::at(source, metadata.file_type());
     if kind == Some(Kind::Link) {
         if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent)?;
+            make_folder(parent)?;
         }
         return copy_symbolic_link(source, destination);
     }
     if kind == Some(Kind::File) {
         if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent)?;
+            make_folder(parent)?;
         }
         copy_isolated_file(source, destination)?;
         return Ok(());
@@ -5263,7 +5330,7 @@ fn copy_isolated_path(source: &Path, destination: &Path) -> Result<()> {
     let listing = Listing::anew(source);
     let place = |path: &Path| anyhow::Ok(destination.join(path.strip_prefix(source)?));
     for folder in listing.folders_under(source) {
-        fs::create_dir_all(place(folder)?)?;
+        make_folder(&place(folder)?)?;
     }
     for link in listing.links_under(source) {
         copy_symbolic_link(link, &place(link)?)?;
@@ -5291,7 +5358,7 @@ fn copy_isolated_file(source: &Path, destination: &Path) -> Result<()> {
     if clone_file(source, destination) {
         return Ok(());
     }
-    unless_gone(crate::system::files::copy_over(source, destination, true))
+    retry_denied(|| unless_gone(crate::system::files::copy_over(source, destination, true)))
         .map(drop)
         .with_context(|| format!("Failed to stage {}", source.display()))
 }
@@ -5346,16 +5413,19 @@ fn clone_file(source: &Path, destination: &Path) -> bool {
 
 #[cfg(unix)]
 fn copy_symbolic_link(source: &Path, destination: &Path) -> Result<()> {
-    std::os::unix::fs::symlink(fs::read_link(source)?, destination)
+    std::os::unix::fs::symlink(reach(source, |at| fs::read_link(at))?, destination)
         .with_context(|| format!("Failed to stage symbolic link {}", source.display()))
 }
 
 #[cfg(windows)]
 fn copy_symbolic_link(source: &Path, destination: &Path) -> Result<()> {
     use std::os::windows::fs::{FileTypeExt, symlink_dir, symlink_file};
-    let target = fs::read_link(source)?;
+    let target = reach(source, |at| fs::read_link(at))?;
     // Windows notes what a link leads to, which itself may be gone.
-    let made = match fs::symlink_metadata(source)?.file_type().is_symlink_dir() {
+    let made = match reach(source, |at| fs::symlink_metadata(at))?
+        .file_type()
+        .is_symlink_dir()
+    {
         true => symlink_dir(target, destination),
         false => symlink_file(target, destination),
     };
@@ -6707,7 +6777,7 @@ fn staged_project(
     }
     // A copy of this copy syncs the same parts of it.
     if (publish_paths.iter()).any(|path| config::project_part(path).is_some()) {
-        fs::create_dir_all(config::remembered_files(staged_root))?;
+        make_folder(config::remembered_files(staged_root))?;
     }
     if (sync_services().iter()).any(|service| !services.contains(service)) {
         config::note_some_services(staged_root, services)?;
@@ -7647,6 +7717,24 @@ mod publication_tests {
         );
     }
 
+    #[test]
+    fn a_restricted_stage_publishes_only_its_own_paths_and_knows_no_others() {
+        let mut fixture = Fixture::new();
+        let mut stage = fixture.stage.take().unwrap();
+        let own = PathBuf::from(SOURCE);
+        let other = own.with_file_name("Other.luau");
+        fs::write(fixture.root.join(&other), "return 0\n").unwrap();
+        stage.capture_publish_baseline(&fixture.root).unwrap();
+        let known = |stage: &ExportProjectStage| {
+            let files = [&own, &other].map(|path| stage.publish_baseline.contains_key(path));
+            (files, stage.publish_baseline.keys().count())
+        };
+        assert_eq!(known(&stage).0, [true; 2]);
+        stage.restrict_publish_paths(&HashSet::from([own.clone(), "outside.txt".into()]));
+        assert_eq!(stage.publish_paths(), std::slice::from_ref(&own));
+        assert_eq!(known(&stage), ([true, false], 1));
+    }
+
     /// Files and folders reach a folder of the project that lies on another
     /// volume, and nothing else stays there.
     #[cfg(target_os = "linux")]
@@ -8264,6 +8352,23 @@ mod publication_tests {
                 .any(|p| p.ends_with("foo.luau") || p.ends_with("Foo.luau")),
             "R4: unchanged case-only match on case-insensitive FS must not emit add+delete"
         );
+    }
+
+    #[test]
+    fn a_sourcemap_that_somebody_writes_meanwhile_holds_no_pull_back() {
+        let mut fixture = Fixture::new();
+        let stage = fixture.stage.take().unwrap();
+        let map = fixture.root.join("sourcemap.json");
+        let mut wrote = false;
+        let _hook = hook_publication_steps(Box::new(move |step: &PublicationStep| {
+            if *step == PublicationStep::BeforeConcurrencyCheck && !wrote {
+                wrote = true;
+                fs::write(&map, "{\"name\":\"Elsewhere\"}").unwrap();
+            }
+        }));
+        stage.publish(&fixture.root, false).unwrap();
+        let source = fs::read_to_string(fixture.root.join(SOURCE)).unwrap();
+        assert_eq!(source, "return 'captured'\n");
     }
 
     #[test]
@@ -8956,6 +9061,58 @@ mod publication_tests {
         Ok(())
     }
 
+    /// Studio left the store with the reference alone, so the pull has only the
+    /// other one.
+    #[test]
+    fn a_pull_beside_unsent_moves_renames_a_target_in_a_store_it_does_not_have() -> Result<()> {
+        use crate::tests::support::{settings_document, settings_instance};
+        let mut fixture = Fixture::new();
+        drop(fixture.stage.take());
+        let root = &fixture.root;
+        let [here, there] = ["ReplicatedStorage", "ServerStorage"];
+        let [pulled, beside] =
+            [here, there].map(|service| PathBuf::from(format!("instances/{service}.renium")));
+        let document = |target: &str, box_is_in: usize| {
+            settings_document(vec![
+                settings_instance("root", here, here, None),
+                settings_instance("thing", target, "Folder", Some(0)),
+                settings_instance("rest", "Rest", "Folder", Some(0)),
+                settings_instance("box", "Box", "Folder", Some(box_is_in)),
+            ])
+        };
+        fs::create_dir_all(root.join("instances"))?;
+        document("Thing", 0).write_file(&root.join(&pulled))?;
+        let mut refer = settings_instance("refer", "Refer", "ObjectValue", Some(0));
+        let target = json!({
+            "_type": "Ref", "settingsId": "thing",
+            "pathSegments": [here, "Thing"], "pathOrdinals": [1, 1],
+        });
+        refer.properties.insert("Value".into(), target);
+        settings_document(vec![settings_instance("root2", there, there, None), refer])
+            .write_file(&root.join(&beside))?;
+        let scopes = [pulled.clone(), beside.clone()];
+        let last_sync = SyncedFiles {
+            path: root.join(".renium/reconcile/pair.pull.rmp"),
+            ..Default::default()
+        };
+        let held = collect_publish_hashes(root, &scopes)?;
+        let last_sync = last_sync.remember(&scopes, &[], &held, SettledFiles::new())?;
+        document("Thing", 2).write_file(&root.join(&pulled))?;
+        let mut stage = ExportProjectStage::create(root, Path::new("src"), &[here.into()])?;
+        document("Named", 0).write_file(&stage.project_root.join(&pulled))?;
+        stage.pull_guard = Some(last_sync.guard().beside_moves(true));
+        let published = stage.publish(root, false)?;
+        assert!(published.conflicts.is_empty(), "{:?}", published.conflicts);
+        let files = SettingsBytecode::read_file(&root.join(&pulled))?;
+        let row = |name| files.instances.iter().find(|row| row.name == name);
+        assert!(row("Named").is_some());
+        assert_eq!(row("Box").and_then(|row| row.parent_index), Some(2));
+        let files = SettingsBytecode::read_file(&root.join(&beside))?;
+        let value = &files.instances[1].properties["Value"];
+        assert_eq!(value["pathSegments"], json!([here, "Named"]));
+        Ok(())
+    }
+
     #[test]
     fn a_pull_replaces_a_store_only_a_push_had_changed() -> Result<()> {
         use crate::editor::sync::settings_file_hash;
@@ -9301,6 +9458,7 @@ mod publication_tests {
 "#;
         let edited = PROJECT.replace("\"Range\": 1", "\"Reach\": 5");
         let beside = PROJECT.replace("\"Range\": 1", "\"Range\": 1, \"Reach\": 5");
+        let more = PROJECT.replace("\"Kit\"", "\"New\": { \"$path\": \"src/new\" }, \"Kit\"");
         let rows: &[(&str, Studio, Files, Files, Option<&str>)] = &[
             ("nothing", |_, _| {}, &[], &[], None),
             (
@@ -9527,6 +9685,21 @@ mod publication_tests {
                     ("src/kit/Other.luau", Some("return 4\n")),
                     ("src/kit/Extra.luau", Some("return 3\n")),
                     ("src/kit/Extra.spec.luau", Some("return 5\n")),
+                ],
+                None,
+            ),
+            (
+                "a folder mapped since",
+                |_, _| {},
+                &[
+                    ("renium.project.jsonc", Some(&more)),
+                    ("src/new/init.meta.json", Some(META)),
+                    ("src/new/Main.luau", Some("return 3")),
+                ],
+                &[
+                    ("renium.project.jsonc", Some("\"New\": { \"$path\"")),
+                    ("src/new/init.meta.json", Some(META)),
+                    ("src/new/Main.luau", Some("return 3")),
                 ],
                 None,
             ),
@@ -9760,19 +9933,25 @@ mod publication_tests {
         let services = std::slice::from_ref(&service);
         let source = Path::new("src");
         for own in [None, Some(3.0)] {
-            for ([before, after], kept) in [
-                ([r#"{"Brightness":1.5}"#, "{}"], None),
+            let both = r#"{"Brightness":1.5,"FogEnd":9}"#;
+            let (held, now) = (r#"{"Brightness":50}"#, r#"{"Brightness":51}"#);
+            let stored = r#"{"FogEnd":9,"Brightness":3}"#;
+            for ([before, after], studio, told) in [
                 (
-                    [r#"{"Brightness":1.5,"FogEnd":9}"#, r#"{"FogEnd":9}"#],
-                    None,
+                    [r#"{"Brightness":1.5}"#, "{}"],
+                    "{}",
+                    r#"{"Brightness":1.5}"#,
                 ),
-                (
-                    [r#"{"Brightness":1.5,"FogEnd":9}"#, r#"{"FogEnd":8}"#],
-                    None,
-                ),
-                ([r#"{"Brightness":50}"#, r#"{"Brightness":51}"#], Some(10)),
-                ([r#"{"Brightness":50}"#, r#"{"Brightness":51}"#], Some(11)),
+                ([both, r#"{"FogEnd":9}"#], "{}", both),
+                ([both, r#"{"FogEnd":8}"#], "{}", both),
+                ([held, now], r#"{"Brightness":10}"#, held),
+                ([held, now], r#"{"Brightness":11}"#, r#"{"Brightness":11}"#),
+                // What the file gives since then, the store had already.
+                ([r#"{"FogEnd":9}"#, stored], "{}", stored),
             ] {
+                if after == stored && own.is_none() {
+                    continue;
+                }
                 let mut fixture = Fixture::new();
                 drop(fixture.stage.take());
                 let root = &fixture.root;
@@ -9816,13 +9995,8 @@ mod publication_tests {
                 let copied = crate::system::files::service_settings_path(&copy);
                 let mut document = SettingsBytecode::read_file(&copied)?;
                 (document.instances[0].properties).insert("GlobalShadows".into(), json!(true));
-                let mut held: Value = serde_json::from_str(before)?;
-                if let Some(kept) = kept {
-                    (document.instances[0].properties).insert("Brightness".into(), json!(kept));
-                    if kept != 10 {
-                        held["Brightness"] = json!(kept);
-                    }
-                }
+                let studio: Map<String, Value> = serde_json::from_str(studio)?;
+                document.instances[0].properties.extend(studio);
                 document.write_file(&copied)?;
                 let known = json!([{
                     "pathSegments": [service], "className": service, "name": "Brightness",
@@ -9837,7 +10011,8 @@ mod publication_tests {
                 let part = Path::new("renium.project.jsonc").join(&service);
                 let part = config::ProjectParts::default().read(&stage.project_root, &part)?;
                 let part: Value = serde_json::from_slice(&part.context("No part")?)?;
-                assert_eq!(part, json!({ "$properties": held }), "{own:?} {after}");
+                let told: Value = serde_json::from_str(told)?;
+                assert_eq!(part, json!({ "$properties": told }), "{own:?} {after}");
                 let store = stage.project_root.join(store.strip_prefix(root)?);
                 let store = SettingsBytecode::read_file(&store)?;
                 let held = store.instances[0].properties.get("Brightness");

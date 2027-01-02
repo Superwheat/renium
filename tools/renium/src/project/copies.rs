@@ -195,8 +195,7 @@ impl Entry {
         if !mapped && fs::metadata(path).is_ok_and(|file| file.len() > OTHER_FILE) {
             return Ok(Some(left_out(mapped)));
         }
-        let bytes = read_file_if_present(path)
-            .with_context(|| format!("Could not read {}", path.display()))?;
+        let bytes = read_file_if_present(path)?;
         let Some(bytes) = bytes else { return Ok(None) };
         let content = content_of(path, bytes);
         if !mapped && matches!(content, Content::Binary(_)) {

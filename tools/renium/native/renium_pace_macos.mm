@@ -26,16 +26,15 @@
 #include <vector>
 #include "renium_imports_macos.h"
 #include "renium_pace_process.h"
+#include "renium_someone_macos.h"
 
 extern "C" int __ulock_wait(std::uint32_t operation, void* address, std::uint64_t value, std::uint32_t micros);
 extern "C" int __ulock_wake(std::uint32_t operation, void* address, std::uint64_t value);
-extern "C" bool ReniumStudioIsActive();
 
 namespace {
 constexpr std::uint32_t kCompare = 1, kCompareShared = 3, kCompare64 = 5, kOperation = 0xff, kWakeAll = 0x100, kNoErrno = 0x1000000;
 constexpr std::uint32_t kCondition = 0;
 constexpr std::int64_t kNanos = 1'000'000'000;
-constexpr double kPresentSeconds = 60;
 
 using RealTime = std::chrono::time_point<std::chrono::system_clock, std::chrono::nanoseconds>;
 mach_timebase_info_data_t timebase;
@@ -270,16 +269,7 @@ int OnClose(int file) {
     return realClose(file);
 }
 
-// Someone may play or look on while the window is in front and they are there.
-bool IsFront() {
-    static std::atomic<std::int64_t> looked{0};
-    static std::atomic<bool> front{false};
-    const auto now = Now();
-    if (now - looked < second / 20) return front;
-    looked = now;
-    return front = ReniumStudioIsActive()
-        && CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGAnyInputEventType) < kPresentSeconds;
-}
+bool IsFront() { return renium_someone::IsThere(); }
 
 tm* OnDate(const time_t* time, tm* date) {
     const std::int64_t asked = time ? *time : 0;

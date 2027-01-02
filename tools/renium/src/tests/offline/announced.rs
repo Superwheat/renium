@@ -450,6 +450,20 @@ fn a_script_is_read_where_its_service_has_no_store() {
     assert!(found.contains("src/Teams"), "{found}");
 }
 
+#[test]
+fn a_read_of_several_scripts_prints_those_it_finds_and_names_the_others() {
+    let fx = Fixture::new("some-scripts");
+    let project = fx.path("renium.project.jsonc");
+    for name in ["First", "Second"] {
+        let file = fx.root.join(format!("src/Workspace/{name}.luau"));
+        fs::write(file, format!("return \"{name} text\"\n")).unwrap();
+    }
+    let read = fx.text(&["sr", "First", "Nowhere", "Second", "--project", &project]);
+    for told in ["First text", "Nowhere", "Second text"] {
+        assert!(read.stdout.contains(told), "{told}: {}", read.stdout);
+    }
+}
+
 /// A link makes the store of a service that has none, tells every instance it
 /// made, writes nothing where nothing changed, and once it is taken off its
 /// copy is the project's own.

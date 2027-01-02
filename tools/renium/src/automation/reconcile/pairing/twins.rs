@@ -1260,4 +1260,42 @@ mod tests {
             assert!(proven.iter().all(|&value| !value));
         }
     }
+
+    #[test]
+    fn a_pair_that_stands_keeps_both_from_every_other() {
+        let document = crate::tests::support::settings_document(Vec::new());
+        let tree = Tree::new(&document);
+        let matcher = Matcher {
+            editor: &tree,
+            studio: &tree,
+            locked: &[None, Some(2)],
+            owners: &[None, None, Some(1)],
+        };
+        let pairs = [(1, 2), (1, 0), (0, 2), (0, 0)];
+        let allowed = pairs.map(|(studio, editor)| matcher.allowed(studio, editor));
+        assert_eq!(allowed, [true, false, false, true]);
+    }
+
+    /// Any number of siblings alike pair where they stand.
+    #[test]
+    fn siblings_alike_pair_in_their_order_however_many() {
+        use crate::tests::support::{settings_document, settings_instance};
+        let mut rows = vec![settings_instance("root", "Workspace", "Workspace", None)];
+        rows.extend((0..=GROUP_LIMIT).map(|at| {
+            let id = format!("twin-{at}");
+            settings_instance(&id, "Twin", "Folder", Some(0))
+        }));
+        let document = settings_document(rows);
+        let tree = Tree::new(&document);
+        let matcher = Matcher {
+            editor: &tree,
+            studio: &tree,
+            locked: &[],
+            owners: &[],
+        };
+        let twins = (1..document.instances.len()).collect::<Vec<_>>();
+        let pairs = matcher.group(&twins, &twins, &Some).unwrap();
+        assert!(pairs.iter().all(|(studio, editor)| studio == editor));
+        assert_eq!(pairs.len(), twins.len());
+    }
 }

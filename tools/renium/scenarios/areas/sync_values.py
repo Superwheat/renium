@@ -732,9 +732,21 @@ def a_model_that_gets_another_scale(ctx: Context):
 
 def a_folder_without_its_record(ctx: Context):
     """SYNC-528: a project folder without its `.renium`, as `git clone` gives it, knows after a push what both sides
-    hold, also in the services where that push changed nothing: the next edit of a file there goes to Studio."""
+    hold, also in the services where that push changed nothing: the next edit of a file there goes to Studio, and to
+    an instance that was renamed there since."""
     _offline(ctx)
+    store = ctx.root / WORKSPACE
+    older = store.read_bytes()
     _push(ctx)
+    _pull(ctx)
+    store.write_bytes(older)
+    shutil.rmtree(ctx.root / ".renium")
+    _push(ctx, "--replace-studio")
+    _pull(ctx)
+    ctx.luau("workspace.Props.Sign.Name = 'Board' return true")
+    ctx.rbx("bs", "Workspace", "Props.Sign", "-p", "Value", "--str", "528", "--push", timeout=60)
+    there = ctx.luau("local props = workspace.Props return { props:FindFirstChild('Sign') == nil, props:FindFirstChild('Board') and props.Board.Value }")
+    ctx.expect(there == [True, "528"], f"the edit of one that Studio renamed since: {there}")
     for gravity, (kind, restarted) in enumerate((("first", False), ("second", False), ("first", True), ("second", True)), 120):
         ctx.luau(f"game:GetService('Lighting').Brightness = {gravity / 100} return true")
         if restarted:

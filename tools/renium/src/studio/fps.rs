@@ -710,6 +710,8 @@ mod tests {
                 unlocked: self.unlocked,
                 hook_installed: self.hook_installed,
                 render_checks: self.calls.len() as u64,
+                throttle_count: i32::try_from(self.calls.len()).unwrap(),
+                unthrottled_frames: self.calls.len() as u64,
                 ..Status::default()
             })
         }
