@@ -1176,6 +1176,33 @@ fn compared_again_summary(compared: Result<Value>) -> String {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn a_second_comparison_is_told_by_what_it_left_open() {
+    for (compared, told) in [
+        (
+            Ok(
+                json!({ "ok": false, "error": "two differ", "daemon": { "resolutionRequired": true } }),
+            ),
+            "still waiting for a decision: two differ",
+        ),
+        (
+            Ok(json!({ "ok": false, "error": "no Studio" })),
+            "compared again and stopped: no Studio",
+        ),
+        (
+            Ok(json!({ "ok": true })),
+            "compared again; the review cleared and Live Sync resumed",
+        ),
+        (
+            Err(anyhow::anyhow!("no daemon")),
+            "could not compare again: no daemon; run rbx lon",
+        ),
+    ] {
+        assert_eq!(compared_again_summary(compared), told);
+    }
+}
+
 fn store_has_package_link(settings_file: &Path, settings_id: Option<&str>) -> Result<bool> {
     let document = SettingsBytecode::read_structure_file(settings_file)?;
     let Some(settings_id) = settings_id else {

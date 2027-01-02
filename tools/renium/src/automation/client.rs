@@ -443,6 +443,71 @@ fn an_unanswered_command_is_told_what_became_of_the_daemon() {
     );
 }
 
+/// What the daemon serves and says beside an answer reaches the command.
+#[test]
+fn a_daemon_tells_what_it_serves_and_what_fails_the_command() {
+    use std::io::BufRead as _;
+
+    if !crate::tests::support::runs_for_a_new_user(
+        "automation::client::a_daemon_tells_what_it_serves_and_what_fails_the_command",
+    ) {
+        return;
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let here = listener.local_addr().unwrap();
+    // SAFETY: the test has this process to itself, and no other thread runs yet.
+    unsafe { std::env::set_var("RENIUM_DAEMON", here.to_string()) };
+    super::authorization::Authority::initialize(here.port()).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = BufReader::new(stream.unwrap());
+            let mut line = String::new();
+            stream.read_line(&mut line).unwrap();
+            let asked: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let success = |result| super::Response::success(1, Instant::now(), result);
+            let said = match asked["op"] == op::CAP {
+                true => vec![success(json!({
+                    "active": [{ "op": "push", "seconds": 40 }], "uptimeSeconds": 100,
+                }))],
+                false => vec![
+                    super::Response::failing(1, "Two were left out"),
+                    success(json!("done")),
+                ],
+            };
+            for said in said {
+                writeln!(stream.get_mut(), "{}", json!(said)).unwrap();
+            }
+        }
+    });
+    let told = |waited, kind: io::ErrorKind| {
+        unanswered(
+            op::LUAU,
+            Duration::from_secs(waited),
+            io::Error::from(kind).into(),
+        )
+        .to_string()
+    };
+    let busy = told(5, io::ErrorKind::TimedOut);
+    assert!(busy.contains("It is busy with `ps` (40 s)"), "{busy}");
+    for (waited, became) in [
+        (5, "The Renium daemon runs, but"),
+        (200, "stopped or crashed"),
+    ] {
+        let cut = told(waited, io::ErrorKind::UnexpectedEof);
+        assert!(cut.contains(became), "{cut}");
+    }
+    let asked = json!({ "v": 1, "id": 1, "op": op::STUDIO_STATUS, "p": {} });
+    let asked = serde_json::from_value(asked).unwrap();
+    let answer = try_send_request(&asked).unwrap().unwrap();
+    assert_eq!(answer.r, Some(json!("done")));
+    assert!(crate::daemon::tell_last().is_err());
+    let forwarded = forward_proxy_request(&asked, &Default::default(), "", 0.0);
+    assert_eq!(forwarded.r, Some(json!("done")));
+    let lost = transport_failure(7, anyhow::anyhow!("gone"));
+    let error = lost.e.unwrap();
+    assert_eq!((lost.id, &*error.c, error.rt), (7, "bridge_off", 1));
+}
+
 fn forward_proxy_request(
     request: &super::Request,
     control: &super::stdio_proxy::RequestControl,

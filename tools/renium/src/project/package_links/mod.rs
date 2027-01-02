@@ -2142,56 +2142,6 @@ fn reference_may_enter(target_service: &Option<String>, service: Option<&str>) -
     }
 }
 
-fn referenced_settings_ids(document: &SettingsBytecode) -> HashSet<String> {
-    fn collect(value: &Value, output: &mut HashSet<String>) {
-        match value {
-            Value::Array(values) => {
-                for value in values {
-                    collect(value, output);
-                }
-            }
-            Value::Object(object) => {
-                if object.get("_type").and_then(Value::as_str) == Some("Ref") {
-                    for selector in ["settingsId", "instanceId"] {
-                        if let Some(value) = object.get(selector).and_then(Value::as_str) {
-                            output.insert(value.to_string());
-                        }
-                    }
-                    return;
-                }
-                if let Some(Value::Object(reference)) = object.get("Ref") {
-                    for selector in ["settingsId", "instanceId"] {
-                        if let Some(value) = reference.get(selector).and_then(Value::as_str) {
-                            output.insert(value.to_string());
-                        }
-                    }
-                }
-                for (key, value) in object {
-                    if key != "Ref" {
-                        collect(value, output);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let mut output = HashSet::new();
-    for instance in &document.instances {
-        for value in instance.properties.values() {
-            collect(value, &mut output);
-        }
-        for value in instance.attributes.values() {
-            collect(value, &mut output);
-        }
-    }
-    output
-}
-
-/// Settings IDs that other stores reference and do not define themselves:
-/// observation IDs such as `reconcile:24` repeat across stores, so a Ref that
-/// resolves inside its own store is not a reference into this one, and
-/// neither is one whose path leads into a third service.
 fn referenced_settings_ids_outside(
     documents: &HashMap<PathBuf, SettingsBytecode>,
     excluded: &Path,

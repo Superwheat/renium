@@ -97,3 +97,44 @@ pub(crate) fn merge(
         overruled: vec!["both changed the whole file".to_string()],
     }
 }
+
+#[cfg(test)]
+#[test]
+fn both_sides_of_a_store_are_kept_and_the_room_wins_what_both_gave() {
+    use crate::settings::bytecode::{decode_settings_bytecode, encode_settings_bytecode};
+    use crate::tests::support::{settings_document, settings_instance};
+    use serde_json::json;
+    let path = Path::new("instances/Workspace.renium");
+    let store = |values: [(&str, serde_json::Value); 2]| {
+        let mut door = settings_instance("door", "Door", "Part", Some(0));
+        let values = values.map(|(name, value)| (name.to_string(), value));
+        door.properties.extend(values);
+        let root = settings_instance("ws", "Workspace", "Workspace", None);
+        let bytes = encode_settings_bytecode(&settings_document(vec![root, door])).unwrap();
+        Content::from_bytes(path, bytes)
+    };
+    let labels = MergeLabels {
+        local: "mine",
+        remote: "room",
+        base: Base::Common,
+    };
+    let merged = |mine: [f64; 2], room: [f64; 2]| {
+        let side = |[seen, shiny]: [f64; 2]| {
+            store([("Transparency", json!(seen)), ("Reflectance", json!(shiny))])
+        };
+        let common = Some(side([0.0, 0.0]));
+        let merged = merge(
+            path,
+            Some(&common),
+            Some(&side(mine)),
+            Some(&side(room)),
+            &labels,
+        );
+        let store = decode_settings_bytecode(&merged.content.unwrap().bytes()).unwrap();
+        let door = &store.instances[1].properties;
+        let held = ["Transparency", "Reflectance"].map(|name| door[name].as_f64().unwrap());
+        (held, merged.overruled.len())
+    };
+    assert_eq!(merged([0.5, 0.0], [0.0, 0.25]), ([0.5, 0.25], 0));
+    assert_eq!(merged([0.5, 0.75], [0.25, 0.0]), ([0.25, 0.75], 1));
+}

@@ -657,39 +657,6 @@ pub(super) fn context_clients(clients: Vec<Value>, context: &BoundContext) -> Ve
         .collect()
 }
 
-fn bootstrap(state: &State, root: &Path) -> std::result::Result<Value, Failure> {
-    let project_root = canonical_path(root)
-        .map_err(|error| Failure::new("no_project", format!("{error:#}"), false, "project-init"))?;
-    if !project_root.is_dir() {
-        return Err(Failure::new(
-            "no_project",
-            "Bootstrap root must be an existing directory",
-            false,
-            "project-init",
-        ));
-    }
-    let project_path = project_root.join(config::PROJECT_FILE_NAME);
-    let fingerprint = fingerprint(&project_path, &project_root)
-        .map_err(|error| Failure::new("internal", format!("{error:#}"), false, "context"))?;
-    let context = state.insert_context(BoundContext {
-        id: 0,
-        initialized: false,
-        project: project_path.display().to_string(),
-        root: project_root.display().to_string(),
-        experience: project_root.display().to_string(),
-        source: project_root.join("src").display().to_string(),
-        resource_lease: None,
-        place_id: None,
-        game_id: None,
-        selector: String::new(),
-        runtime_id: None,
-        plugin_build: None,
-        fingerprint,
-    });
-    serde_json::to_value(context)
-        .map_err(|error| Failure::new("internal", error.to_string(), false, "bind"))
-}
-
 /// The place a project stores as its own: without a place in its manifest,
 /// the place last opened or closed; then Live Sync's place; with neither,
 /// its established pairing.
@@ -848,12 +815,6 @@ fn bind_with(
     } else {
         root.clone()
     };
-    let direct_project = explicit_project
-        .clone()
-        .unwrap_or_else(|| selected_root.join(config::PROJECT_FILE_NAME));
-    if object.get("bootstrap").and_then(Value::as_bool) == Some(true) && !direct_project.is_file() {
-        return bootstrap(state, &root);
-    }
     // A command never turns the folder it runs from into a project; `rbx init`
     // and `-r DIR` do that on purpose. Nested place folders carry their own
     // project file, so the nearest one is the right one.
@@ -1279,8 +1240,7 @@ mod tests {
         assert!(client_selector(&json!({"gameId":0, "placeId":0})).is_none());
     }
 
-    /// Several places without one chosen is another refusal than no project,
-    /// and only a command that makes projects gets along without one.
+    /// Several places without one chosen is another refusal than no project.
     #[test]
     fn a_folder_without_a_chosen_project_says_what_is_missing() {
         let root = crate::tests::support::temp_dir("bind-without-project");
@@ -1289,8 +1249,7 @@ mod tests {
             asked["root"] = json!(root);
             bind_offline(&State::default(), &asked).map_err(|failure| failure.0.c)
         };
-        let made = bound(json!({"bootstrap": true})).unwrap();
-        assert_eq!(made["initialized"], json!(false), "{made}");
+        assert_eq!(bound(json!({})).unwrap_err(), "no_project");
         assert!(!root.join(config::PROJECT_FILE_NAME).exists());
 
         for place in ["arena", "lobby"] {

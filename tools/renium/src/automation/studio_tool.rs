@@ -334,6 +334,23 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_that_takes_longer_is_asked_until_it_is_done() {
+        crate::daemon::TEST_DAEMON.set(Some(|operation, asked| {
+            assert_eq!(operation, op::STUDIO_TOOL);
+            match asked["job"].as_str() {
+                None => json!({ "jobId": "one" }),
+                Some("one") => json!({ "jobId": "two" }),
+                Some(job) => json!({ "done": job, "waited": asked["waitSeconds"] }),
+            }
+        }));
+        let begun = ask(None, json!({ "tool": "a" }), None).unwrap();
+        assert!(begun["next"].as_str().unwrap().starts_with("rbx js one"));
+        let told = run(None, "a", &json!({})).unwrap();
+        assert_eq!(told, json!({ "done": "two", "waited": 120.0 }));
+        crate::daemon::TEST_DAEMON.set(None);
+    }
+
+    #[test]
     fn a_description_gives_the_name() {
         assert_eq!(
             name_from("a mossy old brick wall, wet"),

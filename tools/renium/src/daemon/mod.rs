@@ -1939,7 +1939,8 @@ fn ask_daemon(
         TEST_APPROVED.set(approved);
         let answer = answer(operation, &parameters);
         if let Some(reason) = answer["daemonRefuses"].as_str() {
-            anyhow::bail!("{reason}");
+            let failure = automation::runtime::classify_failure(&anyhow::anyhow!("{reason}"));
+            return Err(automation::DaemonFailure::from(failure.0).into());
         }
         return Ok(Some(answer).filter(|answer| !answer.is_null()));
     }

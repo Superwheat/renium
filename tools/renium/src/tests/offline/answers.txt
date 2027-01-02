@@ -3,11 +3,11 @@ $ co --follow --interval-ms 25 -c --level print,error
 < console?{"sinceSeq":3,"clear":false} ! connection reset by peer
 < console?{"sinceSeq":3} {"ok":true,"epoch":"b","nextSeq":9,"entries":[{"seq":8,"type":"MessageOutput","message":"read again from the start"}]}
 < console?{"sinceSeq":0,"fromOldest":true} {"ok":true,"epoch":"b","nextSeq":2,"truncated":true,"hasMore":true,"entries":[{"seq":1,"type":"MessageError","message":"no coins"}]}
-< console?{"sinceSeq":2,"fromOldest":false} ! No player matched 2: connection refused
+< console?{"sinceSeq":2,"fromOldest":false} ! No player matched 2
   [print] first (x4)
   [error] no coins
 2 [renium] console history was truncated; continuing from the oldest retained line
-2 {"error":"No player matched 2: connection refused","ok":false}
+2 {"error":"No player matched 2","ok":false}
 $ l --edit 'print("hi") warn("careful") return 1, "two", {a=1,b={2,3}}'
 < luau {"context":"edit","ok":true,"output":[{"message":"hi","type":"print"},{"message":"careful","type":"warn"}],"results":[1,"two",{"a":1,"b":[2,3]}]}
   [print] hi

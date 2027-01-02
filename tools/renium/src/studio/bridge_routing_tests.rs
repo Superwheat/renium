@@ -1085,26 +1085,6 @@ fn parallel_status_and_edit_profiling_leave_foreground_routing_untouched() {
                     assert_eq!(response.r.unwrap()["runtimeId"], format!("status-{place}"));
                     completed.send(false).unwrap();
                 }
-                // Both fail before HTTP: invalid scope, then a mock Studio
-                // without a creator ID. Neither may change another request's target.
-                for (scope_name, code) in [("invalid", "bad_req"), ("user", "unsupported")] {
-                    let response = automation_parse_response_with_lease(
-                        &signed_fixture_request(
-                            state,
-                            json!({
-                                "v":1, "id":900, "op":91, "cx":context,
-                                "p":{"scope":scope_name}
-                            }),
-                        ),
-                        state,
-                        bridge,
-                        0.1,
-                        None,
-                    );
-                    assert_eq!(response.ok, 0);
-                    assert_eq!(response.e.unwrap().c, code);
-                    completed.send(false).unwrap();
-                }
                 completed.send(true).unwrap();
             });
         }

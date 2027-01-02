@@ -1741,19 +1741,6 @@ impl Manager {
         }
     }
 
-    pub(crate) fn baseline_files(
-        &self,
-        context: &BoundContext,
-        paths: &[PathBuf],
-    ) -> Result<Value> {
-        let key = self
-            .session_key(context.id)
-            .context("Live sync has no reconciliation context")?;
-        Ok(json!(
-            self.coordinator.baseline_files(context, &key, paths)?
-        ))
-    }
-
     pub(crate) fn wait_settled(&self, context_id: u64, asked: Instant, timeout: Duration) -> bool {
         self.control(context_id)
             .as_deref()
@@ -6363,6 +6350,126 @@ mod tests {
             "{told}"
         );
         assert_eq!(wrote(3600), None);
+    }
+
+    /// An editor tells which files it wrote: those to send, those to look at
+    /// and those that Studio has already.
+    #[test]
+    fn files_of_an_editor_go_to_studio_or_count_as_there() -> Result<()> {
+        let root = crate::tests::support::temp_dir("live-editor-files");
+        fs::create_dir_all(root.join("src"))?;
+        let [sent, changed, same] = ["Sent", "Changed", "Same"].map(|name| {
+            let path = root.join(format!("src/{name}.luau"));
+            fs::write(&path, "return 1").unwrap();
+            path
+        });
+        let project = project_at(&root);
+        let mut baseline = scan(&project)?;
+        fs::write(&changed, "return 22")?;
+        let live = Manager::default();
+        live.fixture_writing(7, &root, None);
+        let control = live.control(7).unwrap();
+        let (mut pending, mut blocked) = (BTreeSet::new(), PathMap::new());
+        let told = live.queue(7, [PathBuf::from("src/Sent.luau"), "../Other.luau".into()]);
+        assert!(told.to_string().contains("Sent.luau"), "{told}");
+        live.notify_files(7, [changed.clone(), "src/Same.luau".into()]);
+        let mut apply = || {
+            let (baseline, pending) = (&mut baseline, &mut pending);
+            let outcome =
+                apply_file_control_changes(&project, baseline, pending, &mut blocked, &control)?;
+            anyhow::Ok((outcome.push_ready, pending.clone(), baseline.clone()))
+        };
+        let (ready, pending, before) = apply()?;
+        assert_eq!(ready, Some(true));
+        assert_eq!(pending, BTreeSet::from([sent.clone(), changed.clone()]));
+        fs::write(&sent, "return 333")?;
+        fs::remove_file(&same)?;
+        live.settle(7, ["src/Sent.luau".into(), changed.clone(), same.clone()]);
+        let (ready, pending, held) = apply()?;
+        assert_eq!((ready, pending.len()), (Some(false), 0));
+        assert_eq!(held[&sent].length, 10);
+        assert!(before[&sent].length == 8 && !held.contains_key(&same));
+        Ok(())
+    }
+
+    #[test]
+    fn a_session_takes_the_switches_of_a_start_beside_the_holds_of_others() {
+        let control = Control::new("root".into(), false, false, PairMode::Reconcile, false);
+        control.set_pull_changes(false);
+        assert!(!control.retry_pull.load(Ordering::Acquire));
+        control.set_pull_changes(true);
+        assert!(control.retry_pull.load(Ordering::Acquire));
+        assert!(control.status.lock_recover().pull_changes);
+        let held = || {
+            let count = control.file_pause_count.load(Ordering::Acquire);
+            assert_eq!(control.status.lock_recover().paused, count > 0);
+            count
+        };
+        control.replace_pause(true);
+        control.replace_pause(true);
+        assert_eq!(held(), 1);
+        control.pause();
+        control.replace_pause(false);
+        assert_eq!(held(), 1);
+        control.release_pause();
+        control.replace_pause(false);
+        assert_eq!(held(), 0);
+    }
+
+    #[test]
+    fn what_a_command_sent_is_taken_over_before_the_session_goes_on() {
+        let live = Manager::default();
+        live.fixture_writing(7, Path::new("root"), None);
+        let control = live.control(7).unwrap();
+        for failure in [None, Some("The files do not read")] {
+            let captured = CapturedState {
+                full: false,
+                scopes: BTreeSet::new(),
+                entries: PathMap::new(),
+                left: BTreeSet::new(),
+            };
+            let told = thread::scope(|scope| {
+                let resumes = scope.spawn(|| {
+                    let limit = Instant::now() + Duration::from_secs(5);
+                    while Instant::now() < limit {
+                        if let Some((sequence, rebase)) = control.take_rebase() {
+                            control.complete_reset(sequence, failure.map(str::to_string));
+                            return rebase.resume;
+                        }
+                        thread::yield_now();
+                    }
+                    false
+                });
+                let told = live.rebase_then_resume(7, captured);
+                assert!(resumes.join().unwrap());
+                told
+            });
+            let error = told.err().map(|error| error.to_string());
+            assert_eq!(error.as_deref(), failure);
+        }
+    }
+
+    #[test]
+    fn a_start_that_came_to_nothing_leaves_no_session_but_its_reason() {
+        let root = crate::tests::support::temp_dir("live-undone");
+        let context = crate::tests::support::bound_to(&root);
+        let live = Manager::default();
+        live.fixture_writing(7, &root, None);
+        let started = |created| StartResult {
+            status: json!({}),
+            created,
+        };
+        live.rollback_start(&started(None));
+        let control = live.control(7).unwrap();
+        control.finish();
+        live.rollback_start(&started(live.session_alias(7)));
+        assert!(live.control(7).is_none());
+        assert_eq!(live.restore_failure(&context), None);
+        live.note_restore_failure(&context, "Studio is busy".into());
+        let reason = live.restore_failure(&context);
+        assert_eq!(reason.as_deref(), Some("Studio is busy"));
+        live.clear_restore_failure(&context);
+        assert_eq!(live.restore_failure(&context), None);
     }
 
     /// What a push took out of Studio while its file was away is sent again,
