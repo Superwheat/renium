@@ -1355,7 +1355,12 @@ mod tests {
         assert!(used() && is_used());
         change(root, |line| line.turn = None);
         assert!(used(), "one waits");
-        change(root, |line| line.place("world").unwrap().seen = ago(KEPT));
+        // Where the system started later than that, the place goes instead.
+        let before = Instant::now().checked_sub(KEPT);
+        change(root, |line| match before {
+            Some(before) => line.place("world").unwrap().seen = before,
+            None => line.waiting.clear(),
+        });
         assert!(!used());
     }
 

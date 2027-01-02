@@ -4072,6 +4072,5 @@ fn a_comparison_copies_scripts_only_where_their_files_change() -> Result<()> {
         let texts = sources.values().map(|source| &*source.text);
         assert_eq!(texts.collect::<Vec<_>>(), [now]);
     }
-    fs::remove_dir_all(root)?;
     Ok(())
 }
