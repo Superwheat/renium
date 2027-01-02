@@ -423,6 +423,26 @@ fn a_small_test_window_grows_to_a_desktop_view_on_its_monitor() {
     }
 }
 
+#[test]
+fn a_key_has_its_code_and_its_name_in_studio() {
+    for (given, code, mac, name, extended) in [
+        ("5", 0x35, 23, "Five", false),
+        ("0", 0x30, 29, "Zero", false),
+        (" e ", 0x45, 14, "E", false),
+        ("Delete", 0x2E, 117, "Delete", true),
+        ("return", 0x0D, 36, "Return", false),
+    ] {
+        let key = resolve_key(given).unwrap();
+        let on_mac = cfg!(target_os = "macos");
+        let wanted = if on_mac { mac } else { code };
+        assert_eq!((key.platform_code, key.name), (wanted, name));
+        assert_eq!(key.is_extended(), extended && !on_mac, "{given}");
+    }
+    let mut pixels = [1, 2, 3, 0, 4, 5, 6, 7];
+    swap_red_and_blue(&mut pixels);
+    assert_eq!(pixels, [3, 2, 1, 255, 6, 5, 4, 255]);
+}
+
 /// Whether Studio's own window shows the place. An engine of Renium Studio has
 /// neither its toolbars nor its dialogs.
 pub(crate) fn has_studio_window(pid: u32) -> bool {

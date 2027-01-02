@@ -20,6 +20,7 @@
 - **`rbx ck -- bash turn.sh` checks `--with`.** It refuses the folder or script that `rbx play --with` would refuse, and checks the syntax of the scripts it names.
 - **"updated 18 agent guides" in copies of a project.** `rbx test --offline` leaves the guides alone.
 - **Your mouse stays yours when you look at a test.** In a test that an agent started, a first-person game took the mouse to the middle of its view as soon as you switched to Studio. Now it takes the mouse only once you click into the game, and lets go when you leave. A test you start in Studio yourself behaves as before. Since 0.8.1 this happened more often, because tests with `--with` and `--random` run in the Studio you have open. Applies on Windows, macOS and Linux.
+- **Sound in time in films that start at an event.** In a film of `rbx rs --when`, the sound could come up to a quarter of a second late, where something had begun to sound just before the film.
 - **A Play you started is yours.** `rbx play -x`, `play -r` and `test --push` of an agent ended it. They leave it running now and say so; `--users-play` ends it where you asked for that.
 - **Studio goes on showing your view while an agent takes pictures.** `rbx sc` with `--look-at`, `--around`, `--size` or another view of its own showed that view in your window for some frames, and a part you dragged jumped with it. Applies on Windows, macOS and Linux.
 - **Pictures add nothing to your undo.** What `rbx sc` and previews change in Studio for a moment could stand among the steps of Ctrl+Z, above your own last one.

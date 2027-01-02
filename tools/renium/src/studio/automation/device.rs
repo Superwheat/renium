@@ -814,6 +814,79 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_device_answers_with_what_is_on_the_screen_now() {
+        let args = |args: &[&str]| StudioDeviceArgs::parse_from(["dev"].iter().chain(args));
+        let answer = json!({
+            "ok": true,
+            "action": "set",
+            "device": { "name": "iPhone 16 Pro", "id": "iphone_16_pro" },
+            "viewport": { "width": 749, "height": 381 },
+            "scalingMode": "fit",
+            "devices": ["a", "b"],
+        });
+        let told = |given: &[&str], answer: &Value| short(answer.clone(), &args(given));
+        let screen =
+            json!({ "device": "iPhone 16 Pro", "viewport": { "width": 749, "height": 381 } });
+        assert_eq!(told(&["set", "iPhone 16 Pro"], &answer), screen);
+        let scaled = told(&["set", "x", "--scaling", "fit"], &answer);
+        assert_eq!(scaled["scalingMode"], "fit");
+        assert_eq!(told(&["list"], &answer), json!(["a", "b"]));
+        for whole in [
+            &["status"][..],
+            &["set", "x", "--details"],
+            &["list", "--details"],
+        ] {
+            assert_eq!(told(whole, &answer), answer, "{whole:?}");
+        }
+        assert_eq!(
+            told(&["off"], &json!({ "ok": true })),
+            json!({ "device": "off" })
+        );
+        let failed = json!({ "ok": false, "error": "no", "clients": [{ "player": "Ann" }] });
+        let wanted = json!({ "ok": false, "error": "no", "clients": [{ "player": "Ann" }] });
+        assert_eq!(told(&["set", "x"], &failed), wanted);
+    }
+
+    #[test]
+    fn a_device_takes_a_density_above_zero_and_a_size_with_two_sides() {
+        let (bridge, calls) = studio(switched, &[]);
+        let set = |given: &[&str]| {
+            let args = ["dev", "set", "x"].iter().chain(given);
+            result(&StudioDeviceArgs::parse_from(args), &bridge).map_err(|error| error.to_string())
+        };
+        for given in ["0", "-1", "NaN"] {
+            let density = format!("--pixel-density={given}");
+            let refused = set(&[&density]).unwrap_err();
+            assert!(refused.contains("greater than zero"), "{given}: {refused}");
+        }
+        assert!(set(&["--resolution", "800"]).is_err());
+        assert!(calls.lock().unwrap().is_empty());
+        set(&["--resolution", "800x600", "--pixel-density", "320"]).unwrap();
+        let asked = calls.lock().unwrap().pop().unwrap();
+        assert_eq!(asked.0, "edit");
+        let asked = ["width", "height", "pixelDensity"].map(|key| asked.1[key].as_f64());
+        assert_eq!(asked, [Some(800.0), Some(600.0), Some(320.0)]);
+    }
+
+    #[test]
+    fn only_the_edit_window_of_the_same_studio_gives_its_device_back() {
+        let (bridge, calls) = studio(switched, &["Ann"]);
+        let before = json!({ "device": "iphone_16_pro" });
+        restore_after_play(&bridge, "ann", &before).unwrap();
+        let asked = calls.lock().unwrap().pop().unwrap();
+        let wanted = json!({ "action": "session", "restore": before });
+        assert_eq!(asked, ("edit".to_string(), wanted));
+        crate::studio::bridge::routing_tests::runs_in(&bridge, 0, "ann", 1);
+        restore_after_play(&bridge, "ann", &before).unwrap();
+        assert!(calls.lock().unwrap().is_empty(), "a window of its own");
+
+        let (bridge, calls) = studio(|_, _| json!({ "ok": true, "keepsBar": true }), &[]);
+        close_toolbar(&bridge, BridgeTarget::Edit, "edit").unwrap();
+        let asked = json!({ "action": "capture-status", "closed": false });
+        assert_eq!(*calls.lock().unwrap(), [("edit".to_string(), asked)]);
+    }
+
+    #[test]
     fn a_running_client_switches_once_edit_knows_what_to_restore() {
         let (bridge, calls) = studio(switched, &["Ann"]);
         let request = device_request("set", Some("iPhone 16 Pro"), None, None);

@@ -2497,6 +2497,50 @@ mod tests {
     }
 
     #[test]
+    fn a_recording_is_made_as_the_guide_says_when_nothing_is_asked() {
+        let asked: StartRequest = serde_json::from_value(json!({})).unwrap();
+        assert_eq!((asked.fps, asked.quality, asked.audio), (60.0, 80.0, true));
+        assert!(!asked.studio && !asked.client && !asked.play && asked.when.is_none());
+
+        let cost = CaptureCost::default();
+        assert_eq!(cost.mean_ms(), None);
+        for ago in [10, 30] {
+            cost.add(Instant::now() - Duration::from_millis(ago));
+        }
+        let mean = cost.mean_ms().unwrap();
+        assert!((20.0..200.0).contains(&mean), "{mean}");
+    }
+
+    #[test]
+    fn a_recording_waits_a_moment_for_its_sound_and_says_why_it_has_none() {
+        let mut options = options(Path::new("clip.mp4"));
+        assert!(matches!(start_audio_tap(&options), (None, None)));
+        options.audio = true;
+        let (tap, why) = start_audio_tap(&options);
+        assert!(tap.is_none() && why.is_some());
+
+        let (ready, tap) = mpsc::sync_channel(1);
+        options.audio_tap.set(Some(tap));
+        let later = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            let source = Box::new(SyntheticToneSource::new()) as Box<dyn AudioSource>;
+            ready.send(Ok(source)).unwrap();
+        });
+        let tap = attached(start_audio_tap(&options).0.unwrap());
+        assert!(matches!(tap.try_recv(), Ok(Ok(_))), "it is there at once");
+        later.join().unwrap();
+
+        let (gone, tap) = mpsc::sync_channel(1);
+        drop(gone);
+        let mut track = AudioTrack::start(Some(tap), true, None, None, Instant::now());
+        track.idle();
+        track.begin(Instant::now());
+        assert!(track.recorder.is_some());
+        let unheard = AudioTrack::start(None, false, None, Some("no AAC".into()), Instant::now());
+        assert_eq!(unheard.error.as_deref(), Some("no AAC"));
+    }
+
+    #[test]
     fn a_pipelined_recording_ends_with_its_capture_thread_when_it_is_stopped() {
         let run = Pipelined::new("recording-pipelined-stop");
         let finished = run
