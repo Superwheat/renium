@@ -304,7 +304,7 @@ impl Known {
         };
         let last_sync = self.path.with_extension("pull.rmp");
         let synced = std::cell::LazyCell::new(|| {
-            let bytes = SyncedFiles::read(last_sync).ok()??.kept(path)?;
+            let bytes = types::last_synced_files(&last_sync)?.kept(path)?;
             decoded_settings_document(Some(&SnapshotEntry::file(bytes))).ok()
         });
         let (files, studio) = (files()?, studio()?);
