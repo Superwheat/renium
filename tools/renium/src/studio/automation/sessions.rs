@@ -641,7 +641,14 @@ mod tests {
                 mode: SavesMode::Real,
                 block_http: false,
             };
-            began(Instant::now(), 7, window, PlayLaunchPlan::Play, saves, None);
+            began(
+                Instant::now(),
+                7,
+                window,
+                PlayLaunchPlan::Play,
+                saves,
+                Every::default(),
+            );
             tries(window, "--with ../new", "Shop.luau is another", false);
         });
         let hears = |agent: &str| by(agent, 2, "lc", || news(window, false));

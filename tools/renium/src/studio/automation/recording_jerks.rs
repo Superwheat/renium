@@ -398,9 +398,21 @@ impl Point {
 
     /// Where it is next if it goes on like this.
     fn next(&self) -> [f32; 2] {
-        let before = self.places[self.places.len().saturating_sub(2)];
+        let before = self.before(1);
         let at = self.at();
         [2.0 * at[0] - before[0], 2.0 * at[1] - before[1]]
+    }
+
+    /// Where it was so many pictures ago, or at first.
+    fn before(&self, pictures: usize) -> [f32; 2] {
+        self.places[self.places.len().saturating_sub(pictures + 1)]
+    }
+
+    /// Where else it may be in the next picture: back where it was, and where
+    /// it would be if it had not gone back in the last one.
+    fn jerked(&self) -> [[f32; 2]; 2] {
+        let (one, two) = (self.before(1), self.before(2));
+        [one, [0, 1].map(|axis| 3.0 * one[axis] - 2.0 * two[axis])]
     }
 
     fn go(&mut self, there: [f32; 2], ground: [f32; 2]) {
@@ -563,18 +575,39 @@ impl Search {
     }
 
     fn go_on(&mut self, last: &Levels, this: &Levels) {
-        let there = (self.points.iter())
+        let seek = |point: &Point, next: [f32; 2]| {
+            let from = point.at();
+            let (there, differs) = follow(last, this, from, next)?;
+            let near = [0, 1].map(|axis| there[axis] + from[axis] - next[axis]);
+            let (back, _) = follow(this, last, there, near)?;
+            (differs < 9.0 && apart(back, from) < 0.4).then_some(there)
+        };
+        let mut there = (self.points.iter())
             .map(|point| {
                 let from = point.at();
                 if rests(last, this, from) {
                     return Some(from);
                 }
-                let (there, differs) = follow(last, this, from, point.next())?;
-                let near = [0, 1].map(|axis| there[axis] + from[axis] - point.next()[axis]);
-                let (back, _) = follow(this, last, there, near)?;
-                (differs < 9.0 && apart(back, from) < 0.4).then_some(there)
+                seek(point, point.next())
             })
             .collect::<Vec<_>>();
+        // What jerks back fast is far from there, but all of it as far.
+        let jerked = (self.points.iter().enumerate())
+            .filter(|(index, point)| {
+                there[*index].is_none() && apart(point.before(1), point.at()) > REACH as f32
+            })
+            .filter_map(|(index, point)| {
+                let there = (point.jerked().into_iter()).find_map(|next| seek(point, next))?;
+                let next = point.next();
+                Some((index, there, [there[0] - next[0], there[1] - next[1]]))
+            })
+            .collect::<Vec<_>>();
+        for (index, place, by) in &jerked {
+            let alike = jerked.iter().filter(|other| apart(other.2, *by) < 1.0);
+            if alike.count() >= Way::Back.asks().1 as usize {
+                there[*index] = Some(*place);
+            }
+        }
         let pairs = (self.points.iter().zip(&there))
             .filter_map(|(point, there)| Some((point.at(), (*there)?)))
             .collect::<Vec<_>>();
@@ -890,6 +923,15 @@ mod tests {
     /// `dots` has them, over a ground with a pattern that has gone
     /// by `pan` pixels.
     fn film(pan: impl Fn(u32) -> f32, dots: impl Fn(u32) -> Dots) -> Vec<(u32, Kind)> {
+        film_over(1.0, pan, dots)
+    }
+
+    /// The same over a ground with a pattern that is so strong.
+    fn film_over(
+        depth: f32,
+        pan: impl Fn(u32) -> f32,
+        dots: impl Fn(u32) -> Dots,
+    ) -> Vec<(u32, Kind)> {
         let mut search = Search::default();
         for picture in 1..=90 {
             let gone = pan(picture);
@@ -898,7 +940,7 @@ mod tests {
                 let down = [0.31, 0.083].map(|wave| (y as f32 * wave).sin());
                 luma.extend((0..SIZE.0).map(|x| {
                     let along = [0.27, 0.071].map(|wave| ((x as f32 + gone) * wave).sin());
-                    (80.0 + along[0] * down[0] * 28.0 + along[1] * down[1] * 30.0) as u8
+                    (80.0 + depth * (along[0] * down[0] * 28.0 + along[1] * down[1] * 30.0)) as u8
                 }));
             }
             for [x, y] in dots(picture) {
@@ -977,6 +1019,20 @@ mod tests {
             assert!(
                 matches!(found[..], [(50, Kind::Back(50))]),
                 "{pan}: {found:?}"
+            );
+            // So fast that it is then far from where it would go on to.
+            let found = film_over(
+                0.2,
+                |at| pan * at as f32,
+                |picture| {
+                    let (slow, fast) = (picture.min(26) as f32, picture.max(26) - 26);
+                    let back = if picture == 50 { 13.0 } else { 0.0 };
+                    row(slow * slow / 8.0 + 6.5 * fast as f32 - back)
+                },
+            );
+            assert!(
+                matches!(found[..], [(50, Kind::Back(50))]),
+                "fast, {pan}: {found:?}"
             );
             let found = film(
                 |at| pan * at as f32,

@@ -3273,6 +3273,36 @@ mod result_tests {
         assert!(plan.unattended && plan.components.len() == 3);
     }
 
+    #[test]
+    fn the_end_of_an_older_update_goes_on_as_the_installed_program() {
+        if !crate::tests::support::runs_for_a_new_user(
+            "app::update::result_tests::the_end_of_an_older_update_goes_on_as_the_installed_program",
+        ) {
+            return;
+        }
+        let root = crate::tests::support::temp_dir("older-update");
+        let [target, plan, result] = ["renium", "plan.json", "result.json"].map(|n| root.join(n));
+        fs::write(&target, "").unwrap();
+        let text = json!({
+            "version": "0.7.10", "target": target, "stage": root.join("stage"),
+            "plugin": null, "extensionInstalls": [], "components": ["cli"],
+            "studioReopenTargets": [], "localStudiosLeftOpen": 0, "unattended": false,
+        });
+        fs::write(&plan, text.to_string()).unwrap();
+        // Nobody has reserved the place of a helper, so it ends there.
+        let ended = run_update_helper(UpdateHelperArgs {
+            parent_pid: 0,
+            plan,
+            fallback_result: result.clone(),
+            result,
+            transaction_id: "7-1".into(),
+        });
+        let ended = ended.unwrap_err().to_string();
+        assert!(ended.contains("reservation"), "{ended}");
+        let goes_on_as = resolved_current_executable().unwrap();
+        assert_eq!(goes_on_as, fs::canonicalize(target).unwrap());
+    }
+
     /// A script stands in for `curl`, which downloads whatever is asked for as
     /// the address itself.
     #[cfg(unix)]
