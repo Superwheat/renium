@@ -124,16 +124,22 @@ def what_the_files_leave_out_is_the_default(ctx: Context):
 
 def the_selection_follows_a_new_class(ctx: Context):
     """SYNC-406: what is selected in the Explorer stays selected through a push, also a script whose file took on
-    another form, which Studio holds as a new instance afterwards."""
+    another form, which Studio holds as a new instance afterwards, and beside a setting that no plugin may write."""
     ctx.open_studio()
-    ctx.luau("game:GetService('Selection'):Set({ game.ReplicatedStorage.Shared.Util, workspace.Props.Sign }) return true")
     shared = ctx.root / "src/ReplicatedStorage/Shared"
-    os.rename(shared / "Util.luau", shared / "Util.server.luau")
-    ctx.rbx("bs", "-f", WORKSPACE, "Props.Sign", "-p", "Value", "--str", "changed", timeout=60)
-    ctx.rbx("ps", "src", WORKSPACE, "--yes", timeout=120)
-    state = ctx.luau("local t = {} for _, one in game:GetService('Selection'):Get() do t[#t + 1] = one:GetFullName() .. ':' .. one.ClassName end table.sort(t) return table.concat(t, ' ')")
-    ctx.expect(state == "ReplicatedStorage.Shared.Util:Script Workspace.Props.Sign:StringValue", f"selected: {state}")
-    ctx.expect(ctx.luau("return workspace.Props.Sign.Value") == "changed", "the push went through")
+    for old, new, holds, sets in (
+        ("Util.luau", "Util.server.luau", "Script", ()),
+        ("Util.server.luau", "Util.luau", "ModuleScript", ("-p", "StreamingMinRadius=128")),
+    ):
+        ctx.luau("game:GetService('Selection'):Set({ game.ReplicatedStorage.Shared.Util, workspace.Props.Sign }) return true")
+        os.rename(shared / old, shared / new)
+        ctx.rbx("bs", "-f", WORKSPACE, "Props.Sign", "-p", "Value", "--str", holds, timeout=60)
+        if sets:
+            ctx.rbx("bs", "Workspace", *sets, timeout=60)
+        ctx.rbx("ps", "src", WORKSPACE, "--yes", timeout=120)
+        state = ctx.luau("local t = {} for _, one in game:GetService('Selection'):Get() do t[#t + 1] = one:GetFullName() .. ':' .. one.ClassName end table.sort(t) return table.concat(t, ' ')")
+        ctx.expect(state == f"ReplicatedStorage.Shared.Util:{holds} Workspace.Props.Sign:StringValue", f"selected after {new}: {state}")
+        ctx.expect(ctx.luau("return workspace.Props.Sign.Value") == holds, "the push went through")
 
 
 def a_filter_holds_both_ways(ctx: Context):
@@ -161,10 +167,17 @@ return table.concat({ tostring(props:FindFirstChild('Guarded') ~= nil), tostring
 
 def fields_no_script_can_set(ctx: Context):
     """SYNC-408: settings of the place that no plugin may write reach Studio with a push like any other value: a pull
-    right after it brings nothing else, twice with other values."""
+    right after it brings nothing else, twice with other values. One that Studio does not take is named and holds up no push."""
+    try:
+        _sets_what_no_script_can(ctx)
+    finally:
+        ctx.close_studio()  # no push turns the last one off again
+
+
+def _sets_what_no_script_can(ctx: Context):
     ctx.open_studio()
     fields = {
-        "Workspace": [("StreamingEnabled", "false", "true"), ("StreamingMinRadius", "128", "96"), ("StreamingTargetRadius", "512", "640"), ("PhysicsSteppingMethod", "Fixed", "Adaptive"), ("TouchesUseCollisionGroups", "true", "false")],
+        "Workspace": [("StreamingEnabled", "false", "true"), ("StreamingMinRadius", "128", "96"), ("StreamingTargetRadius", "512", "640"), ("PhysicsSteppingMethod", "Fixed", "Adaptive"), ("TouchesUseCollisionGroups", "true", "true")],
         "Lighting": [("LightingStyle", "Soft", "Realistic"), ("PrioritizeLightingQuality", "true", "false")],
     }
     ctx.rbx("pl", timeout=120)
@@ -173,7 +186,7 @@ def fields_no_script_can_set(ctx: Context):
             sets = [word for row in values for word in ("-p", f"{row[0]}={row[turn]}")]
             ctx.rbx("bs", service, *sets, timeout=60)
         pushed = ctx.rbx("ps", "--yes", timeout=240)
-        ctx.expect(pushed.get("ok") is True and not pushed.get("unverified"), f"push {turn}: {pushed.json}")
+        ctx.expect(pushed.get("ok") is True and not pushed.get("unverified") and not pushed.get("unsupportedProperties"), f"push {turn}: {pushed.json}")
         radius = ctx.luau("return `{workspace.StreamingMinRadius} {workspace.StreamingTargetRadius}`")
         ctx.expect(radius == ("128 512", "96 640")[turn - 1], f"radius in Studio: {radius}")
         ctx.luau("workspace.Gravity += 1 game.Lighting.Brightness += 1 return true")
@@ -181,6 +194,13 @@ def fields_no_script_can_set(ctx: Context):
         held = {row[0]: ctx.rbx("bg", service, row[0], timeout=60).stdout for service, values in fields.items() for row in values}
         lost = {row[0]: held[row[0]] for values in fields.values() for row in values if row[turn] not in held[row[0]]}
         ctx.expect(not lost, f"after push {turn} a pull brought other values: {lost}")
+    # Once it is on, Studio does not turn this one off.
+    ctx.rbx("bs", "Workspace", "-p", "TouchesUseCollisionGroups=false", timeout=60)
+    pushed = ctx.rbx("ps", "--yes", timeout=240)
+    ctx.rbx("pl", "--replace-local", timeout=120)
+    off = "false" in ctx.rbx("bg", "Workspace", "TouchesUseCollisionGroups", timeout=60).stdout
+    named = "TouchesUseCollisionGroups" in json.dumps(pushed.get("unsupportedProperties"))
+    ctx.expect(off != named and pushed.seconds < 10, f"off {off} after {pushed.seconds:.1f} s: {pushed.json}")
 
 
 def a_push_leaves_the_view_and_the_undo_of_studio(ctx: Context):
@@ -227,38 +247,34 @@ return tostring(sign and sign.Value) .. " " .. tostring(workspace:FindFirstChild
 
 
 def an_older_store_keeps_its_values(ctx: Context):
-    """SYNC-421: a project from before today's store format, as the fixture is, loses nothing when Studio gets, renames
-    and removes an instance with Live Sync on, before anything else has written its stores anew."""
-    ctx.open_studio()
-    store = ctx.root / WORKSPACE
-    for copy in (store, ctx.root / ".before.renium"):
-        shutil.copyfile(FIXTURES["small"] / WORKSPACE, copy)
-    ctx.rbx("lon", timeout=120)
-
-    def brings(step: str, where: str, name: str, comes: bool):
-        ctx.luau(step + " return true")
-        deadline = time.monotonic() + 30
-        while (name in ctx.rbx("tr", where, "--depth", "1", json_mode=False).stdout) != comes:
-            ctx.expect(time.monotonic() < deadline, f"Live Sync did not bring: {step}")
-            time.sleep(0.2)
-
+    """SYNC-421: a store from before today's format, as those of the fixture are, loses nothing when a pull takes in
+    only the instance that came to Studio, got another name or went."""
+    ctx.close_studio()
+    # A place with the UniqueIds of the files, so that the first pull finds them alike and leaves them as they are.
+    (ctx.root / ctx.place).unlink()
+    ctx.rbx("bep", "-o", ctx.place, timeout=120)
+    store, before = ctx.root / WORKSPACE, ctx.root / ".before.renium"
+    shutil.copyfile(FIXTURES["small"] / WORKSPACE, before)
+    wrong = []
     try:
-        # The first change of a session has its whole service read, the next ones name what changed.
-        brings("Instance.new('Folder', game.ServerStorage).Name = 'Ahead'", "ServerStorage", "Ahead", True)
-        shutil.copyfile(ctx.root / ".before.renium", store)
-        ctx.expect(store.read_bytes()[:8] == b"RBSSET\0\x0b", "the stores of the fixture are no longer of the older format")
-        time.sleep(1)
-        for step, name, comes in (
-            ("Instance.new('Folder', workspace).Name = 'Fresh'", "Fresh", True),
-            ("workspace.Fresh.Name = 'Named'", "Named", True),
-            ("workspace.Named:Destroy()", "Named", False),
+        for step, differs in (
+            ("Instance.new('Folder', workspace).Name = 'Fresh'", [1, 0, 0]),
+            ("workspace.Props.Sign.Name = 'Named'", [0, 0, 1]),
+            ("workspace.Props.Sign:Destroy()", [0, 1, 0]),
         ):
-            brings(step, "Workspace", name, comes)
-            told = ctx.rbx("cmp", ".before.renium", WORKSPACE, "--full", ok=None)
+            shutil.copyfile(before, store)
+            ctx.open_studio()
+            ctx.rbx("pl", timeout=120)
+            ctx.expect(store.read_bytes()[:8] == b"RBSSET\0\x0b", "the store is no longer one of the older format")
+            ctx.luau(step + " return true")
+            ctx.rbx("pl", timeout=120)
+            told = ctx.rbx("cmp", before.name, WORKSPACE, "--full", ok=None)
             counts = [told.get(key) for key in ("added", "removed", "changed")]
-            ctx.expect(counts == [int(comes), 0, 0], f"after {step}: {told.stdout[:2500]}")
+            wrong += [f"after {step}: {counts} {told.stdout[:1500]}"] * (counts != differs)
+            ctx.close_studio()
     finally:
-        ctx.rbx("lof", ok=None, timeout=60)
+        ctx.close_studio()  # the next row has the place of the fixture
+    ctx.expect(not wrong, "\n".join(wrong))
 
 
 def lists_name_what_a_push_takes(ctx: Context):
