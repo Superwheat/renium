@@ -48,7 +48,7 @@ function BridgePicture.create(chunking, context)
 			local shown = StudioService.ActiveScript
 			if shown then
 				error(
-					`Studio shows the script {shown.Name} in front, and its 3D view draws no world behind it. In Edit close it with \`rbx l 'game.ScriptEditorService:FindScriptDocument(game.StudioService.ActiveScript):CloseAsync()'\`, in Play run \`rbx play -r\`, then retry`,
+					`Studio shows the script {shown.Name} in front, and its 3D view draws no world behind it. In Play run \`rbx play -r\` and retry. In Edit the user may be writing in it: if they are not, \`rbx sp "{game.Name}"\` shows the 3D view, and \`rbx sp "{shown.Name}"\` then the script, which stays open`,
 					0
 				)
 			end

@@ -78,34 +78,6 @@ function BridgeStatus.view(state)
 		elseif mode == "disconnected" then ""
 		else "Waiting for sync"
 
-	local address = state.host .. "  " .. table.concat(state.ports, ", ")
-	local channelsText = `{readyChannels}/{#channels} channels ready, {openChannels} open, {connectingChannels} connecting`
-	local detailLines = {
-		("Renium %s build %s"):format(state.bridgeVersion, state.bridgeBuildUnix),
-		("Target %s | Runtime %s"):format(state.target, state.runtimeId),
-		("Codec %s"):format(state.codecVersion),
-		channelsText,
-		("Pending Studio edits %d"):format(pendingEditCount),
-		("Pending reviews %d"):format(state.pendingReviewCount),
-	}
-	local statsLines = {
-		("Editor requests %d | Last %.1f ms"):format(editor.requests, editor.lastMs),
-		("Source +%d ~%d -%d | Instances +%d ~%d -%d"):format(
-			editor.sourceCreated,
-			editor.sourceUpdated,
-			editor.sourceDeleted,
-			editor.instanceCreated,
-			editor.instanceReplaced,
-			editor.instanceDeleted
-		),
-		("Properties %d | Attributes %d | No-op %d | Errors %d"):format(
-			editor.propertyUpdated,
-			editor.attributeUpdated,
-			editor.noops,
-			editor.errors
-		),
-	}
-
 	return {
 		mode = mode,
 		syncFailed = syncFailed,
@@ -113,10 +85,6 @@ function BridgeStatus.view(state)
 		subtitle = subtitle,
 		connectionStatus = connectionStatus,
 		syncText = syncText,
-		address = address,
-		channelsText = channelsText,
-		detailText = table.concat(detailLines, "\n"),
-		statsText = table.concat(statsLines, "\n"),
 	}
 end
 

@@ -96,7 +96,8 @@ inline void* Widget(const std::string& id) {
 // it works.
 namespace focus {
 inline void *persons = nullptr, *agents = nullptr;
-inline bool lent = false;
+// Whether an agent works, and whether its person has clicked elsewhere since.
+inline bool lent = false, moved = false;
 
 inline void* In(const void* window) {
     return Qt<void*(const void*)>(
@@ -111,15 +112,16 @@ inline void Set(void* widget) {
 }
 
 inline void Lend() {
-    if (std::exchange(lent, true)) return;
+    if (std::exchange(lent, true) && !moved) return;
+    moved = false;
     persons = Qt<void*()>(RENIUM_QT("Widgets", "?focusWidget@QApplication@@SAPEAVQWidget@@XZ", "_ZN12QApplication11focusWidgetEv"));
     const auto windows = MainWindows();
     if (!persons && !windows.empty()) persons = In(windows[0]);
 }
 
-inline void GiveBack() {
-    lent = false;
-    if (!persons || !Lives(persons)) return;
+inline void GiveBack(bool isDone = true) {
+    if (isDone) lent = false;
+    if (!persons || moved || !Lives(persons)) return;
     const auto now = In(WindowOf(persons));
     if (now == persons) return;
     agents = now;
@@ -141,8 +143,9 @@ inline void KeepIn(void* widget) {
 
 // Far from the times of a person's input, for two clicks close together are a
 // double click.
+constexpr auto kOurs = static_cast<unsigned long>(sizeof(long) == 8 ? 1ull << 40 : 0xC0000000ull);
+
 inline unsigned long Now() {
-    constexpr auto kOurs = static_cast<unsigned long>(sizeof(long) == 8 ? 1ull << 40 : 0xC0000000ull);
     static const auto begun = Clock::now();
     return kOurs + static_cast<unsigned long>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - begun).count());
 }
@@ -235,9 +238,13 @@ namespace quiet {
 // What runtimes keep in front of the functions of a class.
 constexpr int kBefore = 2;
 constexpr std::chrono::seconds kOpensWithin{10};
+// A menu comes a quarter of a second after the click on it, or later where
+// Studio is busy.
+constexpr std::chrono::seconds kMenuOpensWithin{2};
 
 inline std::vector<void*> hidden;
-inline Clock::time_point ours, theirs;
+// When an agent did something last, and a person: what can open a window, or a letter.
+inline Clock::time_point ours, theirs, typed;
 alignas(16) inline void* filter[8];
 inline void* functions[kBefore + 16];
 inline void* inputFunctions[kDestructors + 1];
@@ -319,14 +326,67 @@ inline bool IsPersonHere() {
 #endif
 }
 
+// With Ctrl and the like a key is a command.
+enum class Press { None, Letter, Command, Button };
+inline Press pressed = Press::None;
+
+// A person's input is for what they see, also while an agent works.
+inline void MakeWay(Press press) {
+    const auto now = Clock::now(), acted = ours;
+    CloseMenus();
+    ours = acted;
+    (press == Press::Letter ? typed : theirs) = now;
+    // A click puts the focus where they want it now.
+    if (press == Press::Button) focus::moved = true;
+    else if (focus::lent) focus::GiveBack(false);
+    if (now - ours > kOpensWithin) ShowAll();
+}
+
+// What an editor shows beside the cursor, such as the words that fit, belongs to it.
+inline bool IsOfEditor(const void* window) {
+    if (KindOf(window) != ToolTip) return false;
+    const auto editor = focus::lent ? focus::persons : Qt<void*()>(
+        RENIUM_QT("Widgets", "?focusWidget@QApplication@@SAPEAVQWidget@@XZ", "_ZN12QApplication11focusWidgetEv"));
+    if (!editor || !Lives(editor)) return false;
+    const auto inside = Below(editor, nullptr, WidgetKind());
+    return std::find(inside.begin(), inside.end(), window) != inside.end();
+}
+
+// Whether an agent had this window open, and not the person beside it.
+inline bool IsAgents(const void* window, Clock::time_point now) {
+    if (ours <= theirs || now - ours >= (ours > typed ? kOpensWithin : kMenuOpensWithin)) return false;
+    return !IsOfEditor(window);
+}
+
+// When Qt was given the input that this event tells of.
+inline unsigned long GivenAt(const void* event) {
+#ifdef _WIN32
+    constexpr int kBehind = 28;
+#else
+    constexpr int kBehind = 24;
+#endif
+    return *reinterpret_cast<const unsigned long*>(static_cast<const char*>(event) + kBehind);
+}
+
 inline void See(void* object, void* event) {
     const auto kind = *reinterpret_cast<const std::uint16_t*>(static_cast<const char*>(event) + 16);
     const auto now = Clock::now();
     const auto held = std::find(hidden.begin(), hidden.end(), object);
     switch (kind) {
+    case 2: // MouseButtonPress
+    case 3: // MouseButtonRelease
+    case 4: // MouseButtonDblClick
+    case 6: // KeyPress
+    case 51: // ShortcutOverride, before a key
+        // Input waits in Qt, and what an agent did before it can have opened a menu
+        // since the system told of it.
+        if (!Is(object, "QWindow")) break;
+        if (GivenAt(event) >= kOurs) ours = now;
+        else if (kind != 3) MakeWay(kind == 6 || kind == 51 ? pressed : Press::Button);
+        break;
     case 17: // Show
-        if (held == hidden.end() && ours > theirs && now - ours < kOpensWithin && Is(object, "QWidget") &&
-            WindowOf(object) == object && !Is(object, "QMainWindow")) {
+        if (held == hidden.end() && Is(object, "QWidget") && WindowOf(object) == object &&
+            !Is(object, "QMainWindow") && IsAgents(object, now)) {
             hidden.push_back(object);
             Keep(object, true);
         }
@@ -351,6 +411,8 @@ inline void See(void* object, void* event) {
     }
     if (hidden.empty() && now - ours > kOpensWithin) {
         installed = false;
+        // An agent that was ended in its work has not done so.
+        if (focus::lent) focus::GiveBack();
         Qt<void(void*, void*)>(
             RENIUM_QT("Core", "?removeEventFilter@QObject@@QEAAXPEAV1@@Z", "_ZN7QObject17removeEventFilterEPS_"),
             Application(), filter);
@@ -367,18 +429,23 @@ inline bool Sees(void*, void* object, void* event) {
     return false;
 }
 
-enum class Press { None, Key, Button };
-
 inline Press PressOf(const void* message) {
 #ifdef _WIN32
-    switch (static_cast<const MSG*>(message)->message) {
-    case WM_KEYDOWN: case WM_SYSKEYDOWN: return Press::Key;
+    const auto& told = *static_cast<const MSG*>(message);
+    const auto isDown = [](int key) { return GetKeyState(key) < 0; };
+    switch (told.message) {
+    case WM_SYSKEYDOWN: return Press::Command;
+    case WM_KEYDOWN:
+        // AltGr, which some letters take, is both.
+        return isDown(VK_CONTROL) != isDown(VK_MENU) || (told.wParam >= VK_F1 && told.wParam <= VK_F24) ? Press::Command : Press::Letter;
     case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_NCLBUTTONDOWN: return Press::Button;
     default: return Press::None;
     }
 #else
-    switch ([(__bridge NSEvent*)message type]) {
-    case NSEventTypeKeyDown: return Press::Key;
+    const auto event = (__bridge NSEvent*)message;
+    constexpr auto kCommands = NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagFunction;
+    switch ([event type]) {
+    case NSEventTypeKeyDown: return [event modifierFlags] & kCommands ? Press::Command : Press::Letter;
     case NSEventTypeLeftMouseDown: case NSEventTypeRightMouseDown: case NSEventTypeOtherMouseDown: return Press::Button;
     default: return Press::None;
     }
@@ -394,13 +461,9 @@ inline bool SeesInput(void*, const void*, void* message, long*) {
 #endif
     const auto press = PressOf(message);
     if (press == Press::None) return false;
-    // A click puts the focus where they want it now.
-    if (press == Press::Button) focus::persons = nullptr;
-    theirs = Clock::now();
-    try {
-        CloseMenus();
-        if (theirs - ours > kOpensWithin) ShowAll();
-    } catch (...) {}
+    pressed = press;
+    try { MakeWay(press); }
+    catch (...) {}
     return false;
 }
 

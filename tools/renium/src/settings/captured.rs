@@ -3251,7 +3251,6 @@ fn instance_state_digest(
         name,
         class_name,
         properties,
-        source_key,
         parent_path,
         attributes,
         debug_id,
@@ -3271,7 +3270,6 @@ fn instance_state_digest(
     digest_text(&mut digest, name);
     digest_text(&mut digest, class_name.as_str());
     for text in [
-        source_key,
         parent_path,
         debug_id,
         parent_debug_id,

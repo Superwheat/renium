@@ -456,15 +456,30 @@ local function finishHistoryRecording(recording: any?, operation: any?)
 	ChangeHistoryService:FinishRecording(recording, finishOperation)
 end
 
+-- Gives back what a sync took out of the selection. What the user selected
+-- meanwhile stays, and a selection that lost nothing is left alone: setting it
+-- ends what they type in the Properties window and the drag they are in.
 local function restoreExplorerSelection(selected: { Instance }, replacements: { [Instance]: Instance }?)
-	local restored = {}
+	local restored, before = {}, {}
 	for _, instance in ipairs(selected) do
 		local candidate = if replacements ~= nil then replacements[instance] or instance else instance
 		if typeof(candidate) == "Instance" and (candidate.Parent ~= nil or candidate:IsDescendantOf(game)) then
 			restored[#restored + 1] = candidate
+			before[candidate] = true
 		end
+		before[instance] = true
 	end
-	Selection:Set(restored)
+	local now = Selection:Get()
+	local lost = #now < #restored
+	for index, instance in ipairs(now) do
+		if not before[instance] then
+			return
+		end
+		lost = lost or instance ~= restored[index]
+	end
+	if lost then
+		Selection:Set(restored)
+	end
 end
 
 local function cancelExpectedEvent(ctx: { [string]: any }?, token: any)
@@ -1393,12 +1408,6 @@ local function instanceSettingsIdKeys(
 			keys[instanceId] = true
 		end
 	end
-	if type(state.instanceIndexByInstance) == "table" then
-		local instanceIndex = state.instanceIndexByInstance[instance]
-		if type(instanceIndex) == "number" and instanceIndex >= 1 then
-			keys[string.format("%x", instanceIndex)] = true
-		end
-	end
 	local identityModule = ctx.identityModule
 	local index = identityModule.getCachedInstanceIndex(state, instance)
 	if type(index) == "number" and index >= 1 then
@@ -1452,17 +1461,6 @@ local function rememberReplacementIdentity(
 		if oldId ~= nil then
 			state.instanceIdByInstance[replacement] = oldId
 		end
-	end
-	if type(state.instanceIndexByInstance) == "table" then
-		local oldIndex = state.instanceIndexByInstance[oldInstance]
-		if oldIndex ~= nil then
-			state.instanceIndexByInstance[replacement] = oldIndex
-		elseif index then
-			state.instanceIndexByInstance[replacement] = index
-		end
-	end
-	if type(state.pathByInstance) == "table" then
-		state.pathByInstance[replacement] = nil
 	end
 	if type(state.pathSegmentsByInstance) == "table" then
 		state.pathSegmentsByInstance[replacement] = nil
@@ -3084,7 +3082,6 @@ local function removeUnknownInstances(
 )
 	local descendants = service:GetDescendants()
 	local unknown = {}
-	local removedCount = 0
 	local pathSnapshot = BridgeIdentity.newPathSnapshot()
 	for _, instance in descendants do
 		if ctx.yieldForBudget and ctx.yieldForBudget() then
@@ -3092,10 +3089,16 @@ local function removeUnknownInstances(
 		end
 		local pathSegments, pathOrdinals = BridgeIdentity.getRefPathParts(instance, pathSnapshot)
 		local key = if pathSegments then pathCacheKey(pathSegments, pathOrdinals) else ""
-		if
+		if preserveKeys[key] then
+			-- It stays with all that it stands in.
+			local above = instance.Parent
+			while above ~= nil and unknown[above] do
+				unknown[above] = nil
+				above = above.Parent
+			end
+		elseif
 			key ~= ""
 			and not instance:IsA("PackageLink")
-			and not preserveKeys[key]
 			and includeManagedInstance(ctx, serviceName, instance)
 			and not shouldKeepInstanceByDesiredEntry(
 				serviceName,
@@ -3111,7 +3114,6 @@ local function removeUnknownInstances(
 			and not isEngineManagedContainerInstance(serviceName, instance)
 		then
 			unknown[instance] = true
-			removedCount += 1
 		end
 	end
 	for instance in unknown do
@@ -3121,8 +3123,8 @@ local function removeUnknownInstances(
 		if not unknown[instance.Parent] then
 			removeInstanceForUndo(instance, ctx)
 		end
+		stats.instanceDeleted += 1
 	end
-	stats.instanceDeleted += removedCount
 end
 
 local function applyInstanceReconcile(
@@ -7103,9 +7105,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			filterCandidateSnapshots[retained[index].id] = nil
 		end
 	end
-	api.stats = ctx.stats
-	ctx.stats.cleanupFailures = cleanupFailures
-	ctx.stats.transactionRecoveries = {}
 
 	local function beginTrackedOperation(kind: string)
 		local now = os.clock()
@@ -7283,7 +7282,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		outcome.recovery = summary
 		recoveryDiagnostics[transactionId] = outcome
 		transactionRecoveries[transactionId] = nil
-		ctx.stats.transactionRecoveries[transactionId] = nil
 		-- A delayed callback may still own the session table after waiting for
 		-- the gate. Leave only scalar diagnostics, not its snapshot or closures.
 		for key, value in pairs(session) do
@@ -7342,16 +7340,13 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					end)
 				end
 			end
-			ctx.stats.transactionRecoveries[transactionId] = TransactionState.recoverySummary(session)
 		end
 		if recovery.outcome.state ~= "abandoned" and next(session.cleanupPending or {}) == nil and not session.expectationPending then
 			transactionRecoveries[transactionId] = nil
-			ctx.stats.transactionRecoveries[transactionId] = nil
 			return
 		end
 		if session.recoveryTicks >= MAX_RECOVERY_ATTEMPTS then
 			session.recoveryStopped = true
-			ctx.stats.transactionRecoveries[transactionId] = TransactionState.recoverySummary(session)
 			recordCleanupFailure("recovery retry limit", `Transaction {transactionId}: automatic recovery stopped after {MAX_RECOVERY_ATTEMPTS} attempts; session-only recovery data expires after 30 minutes`)
 			return
 		end
@@ -7451,7 +7446,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				recordCleanupFailure("transaction recovery ownership", detail)
 			end
 		elseif next(session.cleanupPending or {}) ~= nil or session.expectationPending then
-			ctx.stats.transactionRecoveries[transactionId] = TransactionState.recoverySummary(session)
 			task.delay(SESSION_TTL_SECONDS, function()
 				scheduleTransactionExpiry(session, function()
 					retryTransactionRecovery(transactionId, recovery)
@@ -7535,7 +7529,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			response.retirementReason = session.retirementReason
 			local recovery = publishTerminalTransaction(session, state, response)
 			recovery.outcome.recovery = TransactionState.recoverySummary(session)
-			ctx.stats.transactionRecoveries[transactionId] = recovery.outcome.recovery
 			return true
 		end)
 	end
@@ -9228,12 +9221,9 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		end
 		session.commitFence = true
 		session.historyRecording = nil
-		if session.nativeStats ~= nil then
-			ctx.stats.requests += session.nativeStats.requests
-			ctx.stats.lastMs = session.nativeStats.lastMs
+		if session.nativeInserted then
 			ctx.stats.lastAtUnix = os.time()
 			ctx.stats.lastOk = true
-			ctx.stats.instanceCreated += session.nativeStats.instanceCreated
 			ctx.updateStatus()
 		end
 		session.changeJournal = nil
@@ -9360,10 +9350,9 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		end
 		local exportId = tostring(params.exportId or "")
 		local partitioned = params.partitioned == true
-		local metadataOnly = params.metadataOnly == true
 		local nativeCapture = params.nativeCapture == true
-		if nativeCapture and (not partitioned or metadataOnly) then
-			error("Native capture requires a partitioned full export")
+		if nativeCapture and not partitioned then
+			error("Native capture requires a partitioned export")
 		end
 		if exportId == "" then
 			error("Invalid native export id")
@@ -9492,18 +9481,16 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		local captureIgnoredProperties = { archivable = not nativeCapture }
 		BridgeConnection.profileStep("export service selection and roots", profileStarted, { services = #serviceNames })
 		profileStarted = os.clock()
-		if not metadataOnly then
-			local guardedServices = table.create(#serviceNames)
-			for index, serviceName in ipairs(serviceNames) do
-				guardedServices[index] = {
-					serviceName = serviceName,
-					service = game:GetService(serviceName),
-				}
-			end
-			session.nativeGuard = ReferenceOverlay.beginNativeGuard(
-				guardedServices, true, captureIgnoredProperties, ctx.attributeObservation,
-				nativeCapture and params.nativeAttributeGuard == true)
+		local guardedServices = table.create(#serviceNames)
+		for index, serviceName in ipairs(serviceNames) do
+			guardedServices[index] = {
+				serviceName = serviceName,
+				service = game:GetService(serviceName),
+			}
 		end
+		session.nativeGuard = ReferenceOverlay.beginNativeGuard(
+			guardedServices, true, captureIgnoredProperties, ctx.attributeObservation,
+			nativeCapture and params.nativeAttributeGuard == true)
 		session.cleanupSnapshot = function()
 			if session.activeSerializations > 0 then
 				session.snapshotCleanupPending = true
@@ -9531,75 +9518,61 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		binaryExports[exportId] = session
 		armSessionExpiry(binaryExports, exportId, session)
 		local beginOk, beginResult = xpcall(function()
-			if not metadataOnly then
-				local documentsStarted = os.clock()
-				local scriptSourcesByInstance = {}
-				for _, entry in ipairs(ScriptDocumentState.capture(serviceNames)) do
-					scriptSourcesByInstance[entry.instance] = entry.source
-				end
-				BridgeConnection.profileStep("export open script documents", documentsStarted)
+			local serializerWorkerCount = if partitioned and not nativeCapture
+				then math.clamp(math.floor(tonumber(params.serializationWorkers) or #groups), 1, #groups)
+				else 0
+			if partitioned and not nativeCapture then
+				session.firstUnscheduledSerializationGroup = serializerWorkerCount + 1
+				session.serializerWorkerCount = serializerWorkerCount
+				NativeSerialization.startWorkers(session, serializerWorkerCount)
+			end
+			local pause = BridgeParallel.newWorkBudget(0.1)
+			for serviceIndex, serviceName in ipairs(serviceNames) do
 				assertSessionOwnership(operationCancellation)
-				local serializerWorkerCount = if partitioned and not nativeCapture
-					then math.clamp(math.floor(tonumber(params.serializationWorkers) or #groups), 1, #groups)
-					else 0
-				if partitioned and not nativeCapture then
-					session.firstUnscheduledSerializationGroup = serializerWorkerCount + 1
-					session.serializerWorkerCount = serializerWorkerCount
-					NativeSerialization.startWorkers(session, serializerWorkerCount)
+				local serviceStarted = os.clock()
+				local state = ctx.prepareNativeState(serviceName, if session.chosen then rootsByService[serviceName] else nil)
+				BridgeConnection.profileStep(`{serviceName}: enumerate native state`, serviceStarted, { instances = #state.instances })
+				serviceStarted = os.clock()
+				pause()
+				-- ItemChanged does not cover every attribute edit. Subscribe to
+				-- the already enumerated graph before its serializer can start.
+				ReferenceOverlay.watchNativeDescendantAttributes(session.nativeGuard, serviceName, state.instances)
+				session.nativeStates[serviceName] = state
+				session.nonArchivableByService[serviceName] = state.nonArchivableInstances
+				local group = groupByService[serviceName]
+				if not nativeCapture then
+					NativeSerialization.prepareRoots(session, group, rootsByService[serviceName], state, pause)
 				end
-				local pause = BridgeParallel.newWorkBudget(0.1)
-				for serviceIndex, serviceName in ipairs(serviceNames) do
-					assertSessionOwnership(operationCancellation)
-					local serviceStarted = os.clock()
-					local state = ctx.prepareNativeState(serviceName, scriptSourcesByInstance,
-						if session.chosen then rootsByService[serviceName] else nil)
-					BridgeConnection.profileStep(`{serviceName}: enumerate native state`, serviceStarted, { instances = #state.instances })
-					serviceStarted = os.clock()
-					pause()
-					-- ItemChanged does not cover every attribute edit. Subscribe to
-					-- the already enumerated graph before its serializer can start.
-					ReferenceOverlay.watchNativeDescendantAttributes(session.nativeGuard, serviceName, state.instances)
-					session.nativeStates[serviceName] = state
-					session.nonArchivableByService[serviceName] = state.nonArchivableInstances
-					local group = groupByService[serviceName]
-					if not nativeCapture then
-						NativeSerialization.prepareRoots(session, group, rootsByService[serviceName], state, pause)
-					end
-					local values = ctx.readRootProperties(serviceName, state)
-					if type(values) == "table" and next(values) then
-						group.rootProperties = values
-					end
-					if partitioned and serviceIndex <= serializerWorkerCount then
-						NativeSerialization.appendServiceJobs(session, serviceName, rootsByService[serviceName], #state.instances)
-					end
-					BridgeConnection.profileStep(`{serviceName}: attributes, identities and root properties`, serviceStarted)
+				local values = ctx.readRootProperties(serviceName, state)
+				if type(values) == "table" and next(values) then
+					group.rootProperties = values
 				end
-				if nativeCapture then
-					session.serializationScheduleReady = true
-					session.status = "ready"
+				if partitioned and serviceIndex <= serializerWorkerCount then
+					NativeSerialization.appendServiceJobs(session, serviceName, rootsByService[serviceName], #state.instances)
 				end
-				ReferenceOverlay.assertNativeGuard(session.nativeGuard)
-				if not partitioned then
-					table.clear(roots)
-					for _, serviceName in ipairs(serviceNames) do
-						for _, root in ipairs(rootsByService[serviceName]) do
-							roots[#roots + 1] = root
-						end
-					end
-					local job = {
-						roots = roots,
-						instanceCount = 0,
-						nonArchivableInstances = NativeSerialization.nonArchivableInstances(session, serviceNames),
-					}
-					for _, instance in ipairs(job.nonArchivableInstances) do
-						session.originalNonArchivableInstances[instance] = true
-					end
-					task.spawn(NativeSerialization.runJob, session, job)
-				end
-			else
-				session.pendingPayloads = 0
+				BridgeConnection.profileStep(`{serviceName}: attributes, identities and root properties`, serviceStarted)
+			end
+			if nativeCapture then
 				session.serializationScheduleReady = true
 				session.status = "ready"
+			end
+			ReferenceOverlay.assertNativeGuard(session.nativeGuard)
+			if not partitioned then
+				table.clear(roots)
+				for _, serviceName in ipairs(serviceNames) do
+					for _, root in ipairs(rootsByService[serviceName]) do
+						roots[#roots + 1] = root
+					end
+				end
+				local job = {
+					roots = roots,
+					instanceCount = 0,
+					nonArchivableInstances = NativeSerialization.nonArchivableInstances(session, serviceNames),
+				}
+				for _, instance in ipairs(job.nonArchivableInstances) do
+					session.originalNonArchivableInstances[instance] = true
+				end
+				task.spawn(NativeSerialization.runJob, session, job)
 			end
 			local propertySchemaByClass = {}
 			local schemaStarted = os.clock()
@@ -9607,24 +9580,12 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			for _, serviceName in ipairs(serviceNames) do
 				assertSessionOwnership(operationCancellation)
 				local state = session.nativeStates[serviceName]
-				if state == nil then
-					state = ctx.getState(serviceName)
-					session.nativeStates[serviceName] = state
-				end
 				state.originalNonArchivableInstances = session.originalNonArchivableInstances
-				local instances = state.instances or {}
 				local group = groupByService[serviceName]
-				if group.rootProperties == nil then
-					local values = ctx.readRootProperties(serviceName, state)
-					if type(values) == "table" and next(values) then
-						group.rootProperties = values
-					end
-				end
-				group.instanceCount = #instances
-				group.scriptCount = #(state.scriptObjects or {})
-				group.classNames = state.classNames or {}
-				group.nonArchivableIndices = state.nativeNonArchivableIndices or {}
-				for _, className in ipairs(state.classNames or {}) do
+				group.instanceCount = #state.instances
+				group.classNames = state.classNames
+				group.nonArchivableIndices = state.nativeNonArchivableIndices
+				for _, className in ipairs(state.classNames) do
 					if propertySchemaByClass[className] == nil then
 						local schema = ctx.getPropertySchema(className)
 						propertySchemaByClass[className] = schema
@@ -11042,9 +11003,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		end)
 		finishPhase("references")
 		transaction.state = "prepared"
-		transaction.nativeStats = {
-			requests = 1, instanceCreated = native.receivedCreated, lastMs = (os.clock() - native.started) * 1000,
-		}
+		transaction.nativeInserted = true
 		return { ok = true, requests = 1, instanceCreated = native.receivedCreated,
 			binaryBytes = session.totalBytes, nativeInserted = true, nativeCompleteTimings = timings }
 	end
@@ -11318,11 +11277,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				0,
 				session.instanceCount - retention.retainedDuplicateInstanceCount
 			)
-			transaction.nativeStats = {
-				requests = 1,
-				lastMs = elapsed,
-				instanceCreated = createdInstanceCount,
-			}
+			transaction.nativeInserted = true
 			local response = {
 				ok = true,
 				requests = 1,
@@ -11744,20 +11699,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		ctx.editorTransaction = previousEditorTransaction
 		ctx.assertEditorMutationActive = previousAssertEditorMutationActive
 		ctx.yieldForBudget = previousYieldForBudget
-		ctx.stats.requests += 1
-		ctx.stats.lastMs = stats.lastMs
 		ctx.stats.lastAtUnix = os.time()
 		ctx.stats.lastOk = stats.ok
-		ctx.stats.sourceCreated += stats.sourceCreated
-		ctx.stats.sourceUpdated += stats.sourceUpdated
-		ctx.stats.sourceDeleted += stats.sourceDeleted
-		ctx.stats.instanceCreated += stats.instanceCreated
-		ctx.stats.instanceReplaced += stats.instanceReplaced
-		ctx.stats.instanceDeleted += stats.instanceDeleted
-		ctx.stats.propertyUpdated += stats.propertyUpdated
-		ctx.stats.attributeUpdated += stats.attributeUpdated
-		ctx.stats.noops += stats.noops
-		ctx.stats.errors += stats.errors
 		if not aborted and outerTransaction.mutated then
 			outerTransaction.state = "prepared"
 		end
@@ -12928,13 +12871,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			stats.exactRetained = false
 		end
 		stats.lastMs = math.floor((os.clock() - started) * 1000 + 0.5)
-		ctx.stats.requests += 1
-		ctx.stats.lastMs = stats.lastMs
 		ctx.stats.lastAtUnix = os.time()
 		ctx.stats.lastOk = true
-		ctx.stats.propertyUpdated += stats.propertyUpdated
-		ctx.stats.attributeUpdated += stats.attributeUpdated
-		ctx.stats.noops += stats.noops
 		if session.mutated then
 			session.state = "prepared"
 		end

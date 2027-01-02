@@ -6465,7 +6465,6 @@ fn pull_service_from_studio(settings_file: &Path, loaded: &config::LoadedProject
         "srcDir": loaded.project.source_root,
         "services": service,
         "bridgeWaitSeconds": 0.0,
-        "exportAllProperties": false,
     });
     let pulled = crate::daemon::daemon_control_request(
         crate::automation::op::PULL,

@@ -1343,6 +1343,23 @@ do
 	assert(tracker.serviceGeneration("Workspace") > generation, "a proof from before the switch still holds")
 	w.relayChanged.fire(scored)
 	assert(dirtyServices() == 1)
+
+	-- A tag is an edit too on what lazy tracking has not connected yet.
+	w, tracker = harness()
+	local lava = part("Lava", w.roots.Workspace, "dbg-tag", {})
+	w.roots.Workspace.children[1] = lava
+	local collection, tags, tagAdded = w.game:GetService("CollectionService"), {}, nil
+	collection.TagAdded = { Connect = function(_, call)
+		tagAdded = call
+		return { Disconnect = function() end }
+	end }
+	collection.GetTags = function(_, instance) return if instance == lava then table.clone(tags) else {} end
+	collection.GetTagged = function(_, tag) return if table.find(tags, tag) then { lava } else {} end
+	relayed(w, tracker, "tag-guard", WS, LAZY_RELAY, { "lazyTracking" })
+	assert(dirtyServices() == 0)
+	table.insert(tags, "Burns")
+	tagAdded("Burns")
+	assert(dirtyServices() == 1, "a tag on it is an edit")
 	tracker.stop()
 
 	w, tracker = harness()

@@ -48,9 +48,6 @@ use crate::roblox::schema::{
 };
 use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
 use crate::snapshot::export::{log_chunk_fetch_metrics, merge_chunk_fetch_metrics};
-use crate::snapshot::import::{
-    fetch_script_sources, merge_script_sources, resolve_source_worker_count,
-};
 use crate::snapshot::types::{
     ExportedSnapshotParts, NativeConditionalOverlayFetch, NativeConditionalOverlayRequest,
     NativeOverlayFetch, NativeOverlayItem, NativeServiceFetch, NativeServiceFinishDependencies,
@@ -58,8 +55,7 @@ use crate::snapshot::types::{
     ServiceExportOutput, SnapshotInstance,
 };
 use crate::studio::bridge::{
-    BridgeChunk, BridgeServer, ChunkFetchMetrics, DEFAULT_EXPORT_CHUNK_SIZE,
-    MAX_BRIDGE_CHUNK_BYTES, SourcesByIndex, for_request, while_asking,
+    BridgeChunk, BridgeServer, ChunkFetchMetrics, MAX_BRIDGE_CHUNK_BYTES, for_request, while_asking,
 };
 use crate::system::files::sanitize_name;
 use crate::system::files::{OnDrop, fnv1a_hex};
@@ -206,7 +202,6 @@ pub(crate) fn begin_editor_binary_export(
         false,
         None,
         service_filter,
-        false,
         None,
         BinaryExportMode::Snapshot,
     )
@@ -217,15 +212,12 @@ fn begin_editor_binary_export_for_runtime(
     partitioned: bool,
     service_order: Option<&[String]>,
     service_filter: Option<&[String]>,
-    metadata_only: bool,
     runtime_id: Option<&str>,
     mode: BinaryExportMode<'_>,
 ) -> Result<EditorBinaryExport> {
     let export_id = format!("{}-{}", current_millis(), std::process::id());
-    let request_native_capture = cfg!(not(target_os = "macos"))
-        && partitioned
-        && !metadata_only
-        && mode == BinaryExportMode::NativeCapture;
+    let request_native_capture =
+        cfg!(not(target_os = "macos")) && partitioned && mode == BinaryExportMode::NativeCapture;
     #[cfg(not(target_os = "macos"))]
     let request_native_capture = request_native_capture
         && studio_pid_for_bridge(bridge).is_ok_and(serializer::native_capture_verified);
@@ -263,7 +255,6 @@ fn begin_editor_binary_export_for_runtime(
         "serviceOrder": service_order,
         "serviceFilter": service_filter,
         "serializationWorkers": partitioned.then_some(4),
-        "metadataOnly": metadata_only,
         "nativeCapture": request_native_capture,
         "nativeAttributeGuard": native_attribute_guard,
         "chosen": match mode {
@@ -315,7 +306,7 @@ fn begin_editor_binary_export_for_runtime(
             !native_capture || request_native_capture,
             "Studio returned an unrequested native capture"
         );
-        if !metadata_only && !native_capture {
+        if !native_capture {
             for piece in groups.iter().flat_map(native_export_pieces) {
                 native_identity_carrier_count(&piece)?;
             }
@@ -1015,7 +1006,6 @@ fn receive_editor_binary_export_for_runtime(
         false,
         None,
         None,
-        false,
         Some(runtime_id),
         BinaryExportMode::Snapshot,
     )?;
@@ -2218,7 +2208,6 @@ mod native_identity_tests {
             identity_carrier_prefix: "__ReniumNativeIdentity:Workspace:".to_string(),
             identity_carrier_slots: (1..=22).map(|index| format!("Slot{index}")).collect(),
             identity_carrier_count: carrier_count,
-            script_count: 0,
             class_names: vec!["Folder".to_string(), "Part".to_string()],
             non_archivable_indices: Vec::new(),
             root_properties: Map::new(),
@@ -2303,18 +2292,6 @@ mod native_identity_tests {
     }
 
     #[test]
-    fn script_sources_follow_identity_remapping() {
-        let mut sources = SourcesByIndex::default();
-        sources.insert(2, "first".to_string());
-        sources.insert(3, "second".to_string());
-
-        remap_script_source_indices(&mut sources, &[0, 2, 1]).unwrap();
-
-        assert_eq!(sources.get(&2).map(String::as_str), Some("second"));
-        assert_eq!(sources.get(&3).map(String::as_str), Some("first"));
-    }
-
-    #[test]
     fn identity_carriers_map_overlay_rows_to_native_order() {
         let group = EditorBinaryExportGroup {
             service: "Workspace".to_string(),
@@ -2325,7 +2302,6 @@ mod native_identity_tests {
             identity_carrier_prefix: "__ReniumNativeIdentity:test:Workspace:".to_string(),
             identity_carrier_slots: vec!["Chest".to_string(), "HeadBase".to_string()],
             identity_carrier_count: 1,
-            script_count: 0,
             class_names: vec!["Folder".to_string()],
             non_archivable_indices: Vec::new(),
             root_properties: Map::new(),
@@ -2477,7 +2453,6 @@ mod native_identity_tests {
 
 struct NativeServiceExportResult {
     output: ServiceExportOutput,
-    native_index_by_overlay_index: Vec<usize>,
     metrics: ChunkFetchMetrics,
     compact_expand_ms: f64,
 }
@@ -3163,26 +3138,6 @@ fn remap_native_overlay_items(
     Ok(())
 }
 
-fn remap_script_source_indices(
-    source_map: &mut SourcesByIndex,
-    native_index_by_overlay_index: &[usize],
-) -> Result<()> {
-    let by_overlay_index = std::mem::take(source_map);
-    source_map.reserve(by_overlay_index.len());
-    for (overlay_index, source) in by_overlay_index {
-        let native_index = overlay_index
-            .checked_sub(1)
-            .and_then(|index| native_index_by_overlay_index.get(index))
-            .copied()
-            .context("Script source instance index is out of range")?
-            + 1;
-        if source_map.insert(native_index, source).is_some() {
-            bail!("Script source identity map contains a duplicate index");
-        }
-    }
-    Ok(())
-}
-
 fn convert_native_service_output(
     dependencies: &NativeServiceFinishDependencies<'_, '_>,
     group: &EditorBinaryExportGroup,
@@ -3551,7 +3506,6 @@ fn editor_binary_export_parts_once<'a>(
         true,
         Some(requested_services),
         Some(requested_services),
-        false,
         None,
         mode,
     )?;
@@ -4103,7 +4057,7 @@ fn editor_binary_export_parts_once<'a>(
                                 })
                                 .transpose()?;
                             let group = captured_group.unwrap_or(group);
-                            let mut result = finish_native_service_export(
+                            finish_native_service_export(
                                 finish_dependencies,
                                 group,
                                 NativeServiceFinishInput {
@@ -4116,28 +4070,7 @@ fn editor_binary_export_parts_once<'a>(
                                     reference_request,
                                     export_started_ms,
                                 },
-                            )?;
-                            if group.script_count > 0 {
-                                let worker_count = resolve_source_worker_count(
-                                    bridge.channel_count(),
-                                    group.script_count,
-                                    group.instance_count,
-                                );
-                                let mut sources = fetch_script_sources(
-                                    bridge,
-                                    &group.service,
-                                    DEFAULT_EXPORT_CHUNK_SIZE,
-                                    group.script_count,
-                                    worker_count,
-                                    Some(export_id),
-                                )?;
-                                remap_script_source_indices(
-                                    &mut sources,
-                                    &result.native_index_by_overlay_index,
-                                )?;
-                                merge_script_sources(&mut result.output.parts.instances, &sources);
-                            }
-                            Ok(result)
+                            )
                         },
                     );
                     priority_release.run();
@@ -4615,7 +4548,7 @@ fn finish_native_service_export(
             export_started_ms,
         )
     };
-    let (output, native_index_by_overlay_index) = if has_reference_work {
+    let output = if has_reference_work {
         let fetch = || {
             if let Some(receiver) = reference_prefetch {
                 return receiver
@@ -4659,13 +4592,12 @@ fn finish_native_service_export(
             merge_chunk_fetch_metrics(&mut service_metrics, reference_overlay.metrics);
             service_compact_expand_ms += reference_overlay.compact_expand_ms;
         }
-        (output, native_index_by_overlay_index)
+        output
     } else {
-        convert()?
+        convert()?.0
     };
     Ok(NativeServiceExportResult {
         output,
-        native_index_by_overlay_index,
         metrics: service_metrics,
         compact_expand_ms: service_compact_expand_ms,
     })

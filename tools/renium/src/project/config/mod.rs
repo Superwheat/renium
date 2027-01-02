@@ -2154,7 +2154,17 @@ pub(crate) fn sources_elsewhere(loaded: &LoadedProject) -> Result<Vec<PathBuf>> 
 /// These sources, each with the project file that names it.
 type TakenElsewhere = Arc<[(PathBuf, PathBuf)]>;
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread worked out the places of a project, and what
+    /// projects in its folders take in from elsewhere. Both take longer the more
+    /// it maps.
+    pub(crate) static LOOKED_UP: [std::cell::Cell<usize>; 2] = const { [const { std::cell::Cell::new(0) }; 2] };
+}
+
 fn taken_elsewhere(loaded: &LoadedProject) -> Result<TakenElsewhere> {
+    #[cfg(test)]
+    LOOKED_UP.with(|[_, elsewhere]| elsewhere.update(|count| count + 1));
     if !maps_folder_projects(loaded)? {
         return Ok(Arc::default());
     }
@@ -2692,6 +2702,8 @@ impl<'a> StagedPlaces<'a> {
     }
 
     fn mounted(loaded: Cow<'a, LoadedProject>, mounted: bool) -> Result<Self> {
+        #[cfg(test)]
+        LOOKED_UP.with(|[places, _]| places.update(|count| count + 1));
         let mappings = project_target_source_mappings(&loaded, mounted)?.into_iter();
         let owners = mappings.map(|mapping| {
             let target = mapping.target.iter().collect();
@@ -6424,6 +6436,32 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn nothing_is_looked_up_elsewhere_for_a_folder_of_the_project() -> Result<()> {
+        let root = crate::tests::support::temp_dir("looked-up");
+        let shared = root.join("shared");
+        fs::create_dir(&shared)?;
+        let script = shared.join("A.luau");
+        fs::write(&script, "return 1")?;
+        let tree = r#"{"name":"x","tree":{"$className":"DataModel","ReplicatedStorage":{"Shared":{"$path":"shared"}}}}"#;
+        fs::write(root.join("default.project.json"), tree)?;
+        let loaded = load_project(None, Some(&root))?;
+        let looked_up = || LOOKED_UP.with(|counts| counts.each_ref().map(|count| count.take()));
+        looked_up();
+        scripts_of_folder::<()>(&loaded, &shared, Vec::new())?;
+        assert_eq!(looked_up(), [0, 0], "a folder without scripts");
+        let scripts = scripts_of_folder(&loaded, &shared, vec![(script.clone(), ())])?;
+        assert_eq!((scripts.len(), looked_up()), (1, [1, 0]), "a folder");
+        drop(stage_project_cached(&loaded, &[])?);
+        fs::write(&script, "return 2, 3")?;
+        looked_up();
+        let stage = stage_project_cached(&loaded, std::slice::from_ref(&script))?;
+        assert_eq!(looked_up()[1], 0, "a changed script");
+        let staged = stage.root().join("ReplicatedStorage/Shared/A.luau");
+        assert_eq!(fs::read_to_string(staged)?, "return 2, 3");
+        Ok(())
+    }
+
     /// With what it names in another service, which its files name by path.
     #[test]
     fn a_service_composed_alone_is_as_in_the_whole_project() -> Result<()> {
@@ -7367,6 +7405,65 @@ mod tests {
                     let stays = now.as_deref() == Some(*text) || now.is_none() && !is_synced;
                     assert!(stays, "{file} {now:?} in {case}");
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Studio edited one of two alike scripts and renamed the other, so neither the
+    /// last sync nor the text tells which is left.
+    #[test]
+    fn an_edit_beside_a_renamed_script_alike_reaches_its_own_file() -> Result<()> {
+        use crate::settings::bytecode::SettingsBytecode;
+        use crate::snapshot::export::SyncedFiles;
+        use crate::system::{files::sha256_hex, path_map::PathMap};
+        let shared = Path::new("src/shared");
+        let project = r#"{ "name": "T", "tree": { "$path": "main.luau" } }"#;
+        let files = [
+            ("T.luau", "return 'script'"),
+            ("T/main.luau", "return 'project'"),
+            ("T/default.project.json", project),
+        ];
+        // The row that Studio renamed, its staged file and that of the other.
+        for (row, renamed, left, edited) in [
+            (1, "T/init.luau", "T.luau", "T.luau"),
+            (2, "T.luau", "T/init.luau", "T/main.luau"),
+        ] {
+            let root = crate::tests::support::temp_dir("alike-renamed");
+            fs::create_dir_all(root.join(shared).join("T"))?;
+            let mut hashes = PathMap::new();
+            for (file, text) in files {
+                fs::write(root.join(shared).join(file), text)?;
+                hashes.insert(shared.join(file), sha256_hex(text.as_bytes()));
+            }
+            fs::write(
+                root.join("default.project.json"),
+                r#"{ "name": "x", "tree": { "$className": "DataModel", "ReplicatedStorage": { "$path": "src/shared" } } }"#,
+            )?;
+            let last = SyncedFiles {
+                path: root.join(".renium/last"),
+                hashes: Arc::new(hashes),
+                ..Default::default()
+            };
+            for (file, text) in files {
+                last.keep(&shared.join(file), text)?;
+            }
+            let loaded = load_project(None, Some(&root))?;
+            let stage = stage_project(&loaded)?.dated();
+            let service = stage.root().join("ReplicatedStorage");
+            let store = crate::system::files::service_settings_path(&service);
+            let mut document = SettingsBytecode::read_file(&store)?;
+            document.instances[row].name = "Moved".into();
+            document.write_file(&store)?;
+            fs::rename(service.join(renamed), service.join("Moved.luau"))?;
+            fs::write(service.join(left), "return 'edited'")?;
+            syncback_project_projection(&loaded, &stage, Some(&last), &mut Default::default())?;
+            let now = |file| fs::read_to_string(root.join(shared).join(file));
+            assert_eq!(now(edited)?, "return 'edited'");
+            if edited == "T.luau" {
+                assert_eq!(now("T/main.luau")?, "return 'project'");
+            } else {
+                assert_eq!(now("Moved.luau")?, "return 'script'");
             }
         }
         Ok(())

@@ -1,6 +1,7 @@
 local fs = require("@lune/fs")
 local luau = require("@lune/luau")
 local source = fs.readFile("tools/plugin_ws_bridge/BridgePluginRuntime.module.luau")
+local identity = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeIdentity.module.luau"))()
 
 local function slice(first: string, after: string): string
 	local start = assert(source:find(first, 1, true))
@@ -10,7 +11,7 @@ end
 -- "Open scripts externally" with the shipped handler, and a Studio that brings
 -- another open script to the front when one closes.
 local function studio()
-	local made = { open = {}, closed = {}, notices = {}, later = {} }
+	local made = { open = {}, closed = {}, notices = {}, later = {}, ids = {} }
 	local service = {}
 	local settings = { openScriptsExternally = true }
 	local stats = { liveSync = { running = true } }
@@ -51,9 +52,9 @@ local function studio()
 			ALLOWED_SERVICES = { ServerStorage = true },
 			IdentityModule = {
 				getRefPathParts = function(script) return { script.service, script.name }, { 1, 1 } end,
-				getCachedInstanceId = function() return nil end,
+				getCachedInstanceId = identity.getCachedInstanceId,
 			},
-			stateByService = {},
+			stateByService = { ServerStorage = { instanceIdByInstance = made.ids, debugIdByInstance = {} } },
 			requireChildModule = function(name)
 				assert(name == "BridgeScriptDocuments")
 				return documents
@@ -76,7 +77,7 @@ local function studio()
 		local names = {}
 		for _, action in actions() do
 			assert(action.type == "revealScript" and action.service == "ServerStorage")
-			names[#names + 1] = action.pathSegments[2]
+			names[#names + 1] = action.pathSegments[2] .. (if action.settingsId then ` {action.settingsId}` else "")
 		end
 		return table.concat(names, " ")
 	end
@@ -140,3 +141,11 @@ made.syncing = nil
 made.stats.liveSync.running = false
 made.opens(second)
 assert(made.asked() == "", "nor one while Live Sync is off")
+made.stats.liveSync.running = true
+made.opens(third)
+made.answer()
+local numbered, named = script("Numbered"), script("Named")
+made.ids[numbered], made.ids[named] = 26, "1f"
+made.opens(numbered)
+made.opens(named)
+assert(made.asked() == "Numbered 1a Named 1f", `what the store calls them goes with it: {made.asked()}`)
