@@ -165,7 +165,6 @@ mod tests {
         );
         let told = said(moved).unwrap();
         assert_eq!((told.len(), told[5].as_str()), (6, "+2 more"));
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
