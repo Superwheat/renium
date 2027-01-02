@@ -86,8 +86,8 @@ use projection::{
 pub use projection::{
     compiled_files_to_studio_filters, compiled_files_to_studio_ignore_unknown_targets, map_sources,
     nothing_to_build, project_requires_temporary_stage, project_structural_store,
-    project_structural_store_path, stage_one_service, stage_project, stage_project_cached,
-    staged_target_is_declarative, unbuilt_sources_note,
+    project_structural_store_path, stage_captured, stage_one_service, stage_project,
+    stage_project_cached, staged_target_is_declarative, unbuilt_sources_note,
 };
 #[cfg(test)]
 pub(crate) use syncback::parts_of_mapped;
@@ -7971,6 +7971,68 @@ mod tests {
         .unwrap();
         assert_eq!(value["url"], "https://example.com//x");
         assert_eq!(value["items"], json!([1, 2]));
+    }
+
+    /// What one instance changed in Studio goes into the store beside what
+    /// stands there only where no filter may keep some of it from the files.
+    #[test]
+    fn a_pull_of_one_instance_asks_the_filters_first() {
+        let root = crate::tests::support::temp_dir("filters-of-one");
+        let path = root.join("renium.project.jsonc");
+        for (filters, taken) in [
+            ("[]", true),
+            (
+                r#"[{"class": "Part", "direction": "files-to-studio"}]"#,
+                true,
+            ),
+            (r#"[{"class": "Part", "action": "include"}]"#, true),
+            (r#"[{"class": "Part"}]"#, false),
+            (
+                r#"[{"class": "Part", "direction": "studio-to-files"}]"#,
+                false,
+            ),
+        ] {
+            let project = format!(r#"{{"schemaVersion": 1, "filters": {filters}}}"#);
+            fs::write(&path, project).unwrap();
+            let own = OwnFiles::of(&load_project(None, Some(&root)).unwrap()).unwrap();
+            assert!(own.hold("Workspace"), "{filters}");
+            assert_eq!(own.take("Workspace"), taken, "{filters}");
+        }
+    }
+
+    /// A filter may have one condition alone, whichever it is, and none
+    /// without any.
+    #[test]
+    fn each_condition_of_a_filter_holds_alone() {
+        let of = |name: &str| BTreeSet::from([name.to_string()]);
+        let (tags, attributes, properties) = (of("Door"), of("Price"), of("Color"));
+        let candidate = FilterCandidate {
+            id: "editor:1",
+            path: "Workspace/Hall/Gate",
+            name: "Gate",
+            class: "Part",
+            tags: &tags,
+            attributes: &attributes,
+            properties: &properties,
+        };
+        let held = |rule: Value| {
+            let rule = serde_json::from_value::<FilterRule>(rule).unwrap();
+            filter_matches(&rule, &candidate, FilterScope::Any).unwrap()
+        };
+        for (condition, its, other) in [
+            ("glob", "Workspace/Hall/**", "Workspace/Yard/**"),
+            ("name", "Gate", "Hall"),
+            ("class", "Part", "BasePart"),
+            ("isA", "BasePart", "Model"),
+            ("tag", "Door", "Wall"),
+            ("attribute", "Price", "Cost"),
+            ("property", "Color", "Size"),
+            ("id", "editor:1", "editor:2"),
+        ] {
+            assert!(held(json!({condition: its})), "{condition}");
+            assert!(!held(json!({condition: other})), "{condition}");
+        }
+        assert!(!held(json!({})));
     }
 
     #[test]

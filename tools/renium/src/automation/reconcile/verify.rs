@@ -2150,6 +2150,56 @@ mod row_verify_tests {
     }
 
     #[test]
+    fn what_the_engine_moves_by_itself_is_no_lost_value() {
+        let retained = |class: &str, name: &str, wanted: &Value, held: Option<&Value>| {
+            verification_values_equal(true, class, name, Some(wanted), held)
+        };
+        let turned = |x: f64, row: f64| json!({"_type": "CFrame", "components": [x, 5.0, 0.0, row, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]});
+        // The weld of an assembly places its parts a little beside the files.
+        let at = turned(10.0, 1.0);
+        assert!(retained(
+            "Part",
+            "CFrame",
+            &at,
+            Some(&turned(10.0009, 1.000_09))
+        ));
+        assert!(!retained("Part", "CFrame", &at, Some(&turned(10.002, 1.0))));
+        assert!(!retained("Part", "CFrame", &at, Some(&turned(10.0, 0.999))));
+        assert!(!retained("Part", "CFrame", &at, None));
+        let speed = |x: f64| json!({"_type": "Vector3", "x": x, "y": 0.0, "z": 0.0});
+        for name in ["Velocity", "RotVelocity", "AssemblyLinearVelocity"] {
+            assert!(
+                retained("MeshPart", name, &speed(40.0), Some(&speed(0.0))),
+                "{name}"
+            );
+            assert!(
+                !retained("BodyVelocity", name, &speed(40.0), Some(&speed(0.0))),
+                "{name}"
+            );
+        }
+        let pack = |id: &str| json!(id);
+        for class in [
+            "SurfaceAppearance",
+            "Decal",
+            "MaterialVariant",
+            "TerrainDetail",
+        ] {
+            let held = |id: &str| {
+                retained(
+                    class,
+                    "TexturePack",
+                    &pack("rbxassetid://1"),
+                    Some(&pack(id)),
+                )
+            };
+            assert!(held("rbxassetid://2"), "{class}");
+            assert!(!held(""), "{class}");
+        }
+        let (one, two) = (pack("rbxassetid://1"), pack("rbxassetid://2"));
+        assert!(!retained("SurfaceAppearance", "ColorMap", &one, Some(&two)));
+    }
+
+    #[test]
     fn large_store_unhappy_paths_verify_by_rows_without_whole_fallback() {
         use crate::settings::bytecode::blocks::sim::in_blocks;
         let path = Path::new("instances/Workspace.renium");

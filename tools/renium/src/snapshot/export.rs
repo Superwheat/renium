@@ -44,7 +44,7 @@ use crate::project::structural::{
     rewrite_moved_references, store_paths,
 };
 use crate::settings::bytecode::blocks::same_structure_frame;
-use crate::settings::bytecode::captured::{UNIQUE_ID, keep_unique_ids};
+use crate::settings::bytecode::captured::{UNIQUE_ID, keep_unread};
 use crate::settings::bytecode::property_edit::root_values;
 use crate::settings::bytecode::{SettingsBytecode, encode_settings_bytecode, holds_any_string_set};
 use crate::settings::equivalence::{SettingsAlignment, align_settings_bytes_to_reference};
@@ -678,17 +678,7 @@ impl ExportProjectStage {
                 staged_project(folders, loaded, services, &publish_paths)
             })
             .transpose()?;
-        // One without the project's files has none to compose.
-        let composes = match &loaded {
-            Some(loaded) if stage_use != StageUse::Capture => {
-                !config::project_requires_temporary_stage(loaded)?
-            }
-            _ => true,
-        };
-        let projection = (staged_loaded.as_ref().filter(|_| composes))
-            .map(config::stage_project)
-            .transpose()?
-            .map(config::ProjectionStage::dated);
+        let projection = composed(stage_use, loaded.as_ref().zip(staged_loaded.as_ref()))?;
         let (import_project_root, import_src_dir) = match projection.as_ref() {
             Some(projection) if projection.is_temporary() => {
                 (projection.root().to_path_buf(), PathBuf::from("."))
@@ -4662,6 +4652,99 @@ fn what_a_capture_cannot_read_stays_as_the_last_sync_left_it() -> Result<()> {
     Ok(())
 }
 
+/// The keys of a curve and the emotes of a description stay in the files where
+/// the plugin alone captures, whatever the format of the store; what the native
+/// part read stands as it is.
+#[test]
+fn a_capture_of_the_plugin_alone_has_the_values_that_only_functions_read() -> Result<()> {
+    use crate::settings::bytecode::SettingsBytecodeInstance;
+
+    let keys = |text: &str| json!({"_type": "BinaryString", "base64": text});
+    let held = [
+        ("Walk", "FloatCurve", "ValuesAndTimes", keys("AAAB")),
+        ("Walk", "FloatCurve", "ValuesAndTimes", keys("AAAC")),
+        (
+            "Rig",
+            "HumanoidDescription",
+            "EmotesDataInternal",
+            json!("Wave^5^\\"),
+        ),
+        ("Was", "RotationCurve", "ValuesAndTimes", keys("AAAD")),
+    ];
+    let service = "ReplicatedStorage";
+    let mut document = SettingsBytecode {
+        version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
+        instances: vec![SettingsBytecodeInstance::new(
+            "root".into(),
+            service.into(),
+            service.into(),
+            None,
+        )],
+    };
+    for (index, (name, class, property, value)) in held.iter().enumerate() {
+        let id = format!("one{index}");
+        let mut one = SettingsBytecodeInstance::new(id, (*name).into(), (*class).into(), Some(0));
+        one.properties.insert((*property).into(), value.clone());
+        document.instances.push(one);
+    }
+    let root = crate::tests::support::temp_dir("unread-values");
+    let _cleanup = OnDrop::new(|| {
+        let _ = fs::remove_dir_all(&root);
+    });
+    fs::create_dir_all(&root)?;
+    let store = root.join("held.renium");
+    let now = [
+        ("Rig", "HumanoidDescription", "EmotesDataInternal"),
+        ("Walk", "FloatCurve", "ValuesAndTimes"),
+        ("New", "FloatCurve", "ValuesAndTimes"),
+        ("Was", "FloatCurve", "ValuesAndTimes"),
+        ("Walk", "FloatCurve", "ValuesAndTimes"),
+    ];
+    let captured = |native: bool| -> Result<Vec<Option<Value>>> {
+        let instance =
+            |index: usize, name: &str, class: &str| crate::snapshot::types::SnapshotInstance {
+                name: name.into(),
+                class_name: class.into(),
+                instance_index: Some(index + 1),
+                parent_index: (index > 0).then_some(1),
+                debug_id: Some(format!("0_{}", index + 90)),
+                ..Default::default()
+            };
+        let mut instances = vec![instance(0, service, service)];
+        let rows = now.iter().enumerate();
+        instances.extend(rows.map(|(index, (name, class, _))| instance(index + 1, name, class)));
+        let parts = ExportedSnapshotParts {
+            class_defaults: json!({}),
+            unread_root_fields: Vec::new(),
+            open_root_fields: Vec::new(),
+            native_properties_by_instance: native.then(|| vec![Vec::new(); instances.len()]),
+            instances,
+        };
+        let held = parts.unread_from(service, || Ok(None), &store)?;
+        let state = exported_parts_to_service_state(service, parts, held)?;
+        let rows = state.instances[1..].iter().zip(now);
+        Ok(rows
+            .map(|(row, (.., name))| row.properties.get(name).cloned())
+            .collect())
+    };
+    let kept = [
+        Some(held[2].3.clone()),
+        Some(held[0].3.clone()),
+        None,
+        None,
+        Some(held[1].3.clone()),
+    ];
+    for bytes in [
+        encode_settings_bytecode(&document)?,
+        crate::settings::bytecode::encode_settings_bytecode_v11(&document)?,
+    ] {
+        fs::write(&store, bytes)?;
+        assert_eq!(captured(false)?, kept);
+        assert_eq!(captured(true)?, [const { None }; 5]);
+    }
+    Ok(())
+}
+
 /// The publication baseline of a stage's publish paths.
 pub(crate) type PublishBaseline<'a> = &'a dyn Fn(&[PathBuf]) -> Result<PathMap<PublishEntryState>>;
 
@@ -6015,7 +6098,7 @@ pub(crate) fn exported_parts_to_service_state(
         state.native_properties_by_instance = Some(native_properties);
     }
     if let Some(store) = store {
-        keep_unique_ids(&mut state, &store)?;
+        keep_unread(&mut state, &store)?;
     }
     #[cfg(feature = "count-live-memory")]
     super::memory::measure(service, &state);
@@ -6582,6 +6665,26 @@ fn collect_configured_export_paths(
     Ok(())
 }
 
+/// What a stage for `stage_use` composes of its project, which is
+/// `loaded` and, in the stage, `staged`: nothing where that takes files of the
+/// project, which only a capture goes without.
+fn composed(
+    stage_use: StageUse,
+    project: Option<(&config::LoadedProject, &config::LoadedProject)>,
+) -> Result<Option<config::ProjectionStage>> {
+    let Some((loaded, staged)) = project else {
+        return Ok(None);
+    };
+    let projection = if stage_use == StageUse::Capture {
+        config::stage_captured(staged)?
+    } else if config::project_requires_temporary_stage(loaded)? {
+        return Ok(None);
+    } else {
+        config::stage_project(staged)?
+    };
+    Ok(Some(projection.dated()))
+}
+
 /// Writes the project file of a stage of `services`, whose configuration is
 /// `loaded`: the user's own is neither rewritten nor published.
 fn staged_project(
@@ -6805,6 +6908,78 @@ mod publication_tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:?}");
+        Ok(())
+    }
+
+    /// Filters hold for a pull also in a project that maps nothing, whose
+    /// stores take Studio's otherwise as they are.
+    #[test]
+    fn a_pull_leaves_what_filters_name_where_nothing_is_mapped() -> Result<()> {
+        use crate::tests::support::{settings_document, settings_instance};
+        let root = crate::tests::support::temp_dir("plain-filters");
+        let store = root.join("instances/Workspace.renium");
+        fs::create_dir_all(store.parent().unwrap())?;
+        fs::create_dir_all(root.join("src/Workspace"))?;
+        let services = ["Workspace".to_string()];
+        let crate_with = |clear: f64, held: &str, shown: &str| {
+            let mut row = settings_instance("crate", "Crate", "Part", Some(0));
+            row.properties.insert("Transparency".into(), json!(clear));
+            row.properties.insert("Reflectance".into(), json!(clear));
+            row.attributes.insert("Held".into(), json!(held));
+            row.attributes.insert("Shown".into(), json!(shown));
+            row
+        };
+        let workspace = || settings_instance("root", "Workspace", "Workspace", None);
+        let pulled = |filters: &str| -> Result<_> {
+            let project = format!(r#"{{"schemaVersion": 1, "filters": {filters}}}"#);
+            fs::write(root.join("renium.project.jsonc"), project)?;
+            settings_document(vec![workspace(), crate_with(0.25, "files", "files")])
+                .write_file(&store)?;
+            let mut stage = ExportProjectStage::create(&root, Path::new("src"), &services)?;
+            stage.last_sync = Some(SyncedFiles::default());
+            let folder = (stage.import_project_root)
+                .join(&stage.import_src_dir)
+                .join("Workspace");
+            settings_document(vec![
+                workspace(),
+                crate_with(0.5, "studio", "studio"),
+                settings_instance("lamp", "Lamp", "PointLight", Some(1)),
+                settings_instance("inbox", "Inbox", "Folder", Some(0)),
+                settings_instance("made", "Made", "ModuleScript", Some(3)),
+            ])
+            .write_file(&crate::system::files::service_settings_path(&folder))?;
+            fs::create_dir_all(folder.join("Inbox"))?;
+            fs::write(folder.join("Inbox/Made.luau"), "return 1\n")?;
+            stage.finish_projection(false)?;
+            let held = stage.project_root.join("instances/Workspace.renium");
+            let held = SettingsBytecode::read_file(&held)?.instances;
+            let names = held.iter().map(|row| row.name.clone()).collect::<Vec<_>>();
+            let taken = &held.iter().find(|row| row.name == "Crate").unwrap();
+            let script = stage.project_root.join("src/Workspace/Inbox/Made.luau");
+            Ok((
+                names.join(" "),
+                ["Transparency", "Reflectance"].map(|name| taken.properties[name].as_f64()),
+                ["Held", "Shown"].map(|name| taken.attributes[name].clone()),
+                script.exists(),
+            ))
+        };
+        let all = "Workspace Crate Lamp Inbox Made";
+        for filters in [
+            "[]",
+            r#"[{"class": "Part", "direction": "files-to-studio"}]"#,
+        ] {
+            let (names, numbers, texts, script) = pulled(filters)?;
+            assert_eq!(names, all, "{filters}");
+            assert_eq!((numbers, script), ([Some(0.5); 2], true), "{filters}");
+            assert_eq!(texts, ["studio", "studio"], "{filters}");
+        }
+        let (names, numbers, texts, script) = pulled(
+            r#"[{"isA": "Light"}, {"name": "Inbox", "direction": "studio-to-files"}, {"name": "Made"},
+                {"property": "Transparency"}, {"attribute": "Held"}]"#,
+        )?;
+        assert_eq!(names, "Workspace Crate");
+        assert_eq!((numbers, script), ([Some(0.25), Some(0.5)], false));
+        assert_eq!(texts, ["files", "studio"]);
         Ok(())
     }
 

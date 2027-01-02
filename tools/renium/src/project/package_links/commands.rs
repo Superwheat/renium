@@ -2839,8 +2839,46 @@ pub(crate) fn link_move_target(mut args: LinkMoveTargetArgs) -> Result<()> {
     let new_segments = link_target_segments(&new_target);
     let mut lock = read_link_lock(&project_root)?;
     let mut lock_changed = false;
+    let holds = |target: &LinkTargetRef| {
+        let (mut documents, mut outputs) = Default::default();
+        let (root, src) = (&project_root, &src_root);
+        prepare_link_target_document(root, src, target, &mut documents, &mut outputs)
+            .map(|found| found.is_some())
+    };
     for link_id in &moved_link_ids {
         if let Some(entry) = lock.entries.get_mut(link_id) {
+            let locked = ["package", "package-target"]
+                .map(|prefix| format!("{prefix}:{old_key}"))
+                .map(|key| entry.files.contains_key(&key).then_some(key));
+            if locked[0].is_some() && !holds(&new_target)? {
+                // `lk` writes a script anew, and takes the old file away. What
+                // was written into a package's copy since would be lost by that.
+                if holds(&old_target)? {
+                    let place = |target: &LinkTargetRef| {
+                        format!(
+                            "{}.{}",
+                            target.service,
+                            link_target_segments(target).join(".")
+                        )
+                    };
+                    let link = manifest.links.iter().find(|link| link.id == *link_id);
+                    let is_read_only = link.is_some_and(|link| link.read_only);
+                    bail!(
+                        "The copy of {link_id} still stands at {}. Move it with `{} mv{}` and the next `lk` follows it there; nothing changed.",
+                        place(&old_target),
+                        rbx_for(&project_root),
+                        if is_read_only {
+                            " --override-packages"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+                // With these `lk` would take it for a copy that somebody deleted.
+                for key in locked.iter().flatten() {
+                    lock_changed |= entry.files.remove(key).is_some();
+                }
+            }
             lock_changed |= migrate_link_target_lock(
                 entry,
                 &old_target.service,
