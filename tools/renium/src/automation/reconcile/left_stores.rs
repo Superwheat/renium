@@ -10,7 +10,7 @@ use crate::bytecode::edit::{path_ordinals_from_value, path_segments_from_value};
 use crate::bytecode::references::PlacedStores;
 use crate::project::structural::{NamedById, named_by_id};
 use crate::settings::bytecode::blocks::{
-    SoughtStrings, decode_rows_with_structure, reads_in_blocks, rows_led_out, same_structure_frame,
+    SoughtStrings, decode_rows_with_structure, rows_led_out, same_structure_frame,
 };
 use crate::settings::bytecode::{for_each_reference, for_each_reference_mut};
 use crate::settings::instance::rows_by_id;
@@ -88,9 +88,6 @@ impl LeftStores {
         pulled: &[u8],
         files: &[u8],
     ) -> Result<Option<Vec<u8>>> {
-        if !reads_in_blocks(pulled) || !reads_in_blocks(files) {
-            return Ok(None);
-        }
         let services = self.files.keys().filter_map(|key| key.split('/').next());
         let sought = SoughtStrings::of(services, std::iter::empty(), std::iter::empty());
         // What Studio and the files hold alike needs no other path.
@@ -186,10 +183,6 @@ pub(crate) fn led_to_their_targets<'s>(
     placed: &PlacedStores,
     mut target: impl FnMut(&str) -> Result<Option<Arc<SettingsBytecode>>>,
 ) -> Result<Option<Vec<u8>>> {
-    if !reads_in_blocks(pulled) {
-        return Ok(None);
-    }
-    let last = last.filter(|last| reads_in_blocks(last));
     let sought = SoughtStrings::of(services, std::iter::empty(), std::iter::empty());
     let rows = rows_led_out(pulled, last, &sought, |reference| {
         named_by_id(reference, placed).is_some()

@@ -2755,9 +2755,6 @@ pub(crate) fn held_unique_ids(
 ) -> Result<Vec<(usize, Box<str>)>> {
     use crate::settings::equivalence::{ByOrder, settings_ids_told_in_order};
 
-    if !blocks::reads_in_blocks(held) {
-        return Ok(Vec::new());
-    }
     let store = blocks::BlockStore::open(held)?;
     let mut reference = store.structure()?;
     let mut unique_ids = store.extract_unique_ids_and_root_camera(&mut reference.instances)?;

@@ -12,8 +12,8 @@ use super::unlike_rows::{UnlikeRows, under_ids_of, unlike_rows, with_values_at};
 use super::*;
 use crate::editor::paths::SOURCE_PATH_CONTEXT_PROPERTY;
 use crate::settings::bytecode::blocks::{
-    BlockStore, RowBatches, decode_rows_with_structure, instance_count, reads_in_blocks,
-    same_structure_frame, values_unlike,
+    BlockStore, RowBatches, decode_rows_with_structure, instance_count, same_structure_frame,
+    values_unlike,
 };
 use crate::settings::bytecode::{for_each_reference, reference_leads_out_of};
 use crate::settings::equivalence::{
@@ -356,11 +356,7 @@ impl HeldBack {
     /// where the last sync has them, by those with other values alone. `None`
     /// where it takes more to tell which instance is which.
     fn given_in_place(self, [synced, files, held]: &[FileBytes; 3]) -> Result<Option<Given>> {
-        if ![synced, files, held]
-            .iter()
-            .all(|side| reads_in_blocks(side))
-            || !same_structure_frame(synced, files)
-        {
+        if !same_structure_frame(synced, files) {
             return Ok(None);
         }
         let Some(unlike) = values_unlike(synced, held)? else {
@@ -1184,15 +1180,6 @@ fn with_rows<T>(
     store: &FileBytes,
     read: impl FnOnce(&RowBatches<'_>, &[(&str, &str)]) -> Result<T>,
 ) -> Result<T> {
-    let in_blocks;
-    let store = match reads_in_blocks(store) {
-        true => store,
-        false => {
-            let document = SettingsBytecode::decode_cached(store)?;
-            in_blocks = encode_settings_bytecode(&document)?.into();
-            &in_blocks
-        }
-    };
     let store = RowBatches::open_holding(store)?;
     let unique_ids = store.unique_ids()?;
     let told = store.structure().iter().zip(&unique_ids).map(|(row, id)| {

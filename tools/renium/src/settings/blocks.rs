@@ -220,11 +220,6 @@ fn is_older_store(bytes: &[u8]) -> bool {
             })
 }
 
-/// Whether a file is a store `BlockStore::open` gives the rows of.
-pub(crate) fn reads_in_blocks(bytes: &[u8]) -> bool {
-    is_block_store(bytes) || is_older_store(bytes)
-}
-
 /// How many bytes of older stores are held in blocks at once, but for one
 /// that is larger alone.
 const OLDER_STORES_HELD: usize = 32 << 20;
@@ -1569,7 +1564,7 @@ impl<'a> BlockStore<'a> {
             .read_u8()
             .context("Missing settings bytecode version")?;
         if !(12..=SETTINGS_BINARY_VERSION).contains(&version) {
-            bail!("Settings bytecode version {version} is no block store");
+            bail!("Unsupported settings bytecode version {version}");
         }
         let writer = [
             reader

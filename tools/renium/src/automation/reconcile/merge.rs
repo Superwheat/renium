@@ -890,17 +890,12 @@ pub(super) fn paths_as_held(
 }
 
 /// A store's instances with the values of its scripts alone, which is all
-/// their paths are read from, where it is a store in blocks.
+/// their paths are read from.
 pub(super) fn scripts_document(entry: Option<&SnapshotEntry>) -> Result<SettingsBytecode> {
-    use crate::settings::bytecode::blocks::{
-        BlockStore, decode_rows_with_structure, reads_in_blocks,
-    };
+    use crate::settings::bytecode::blocks::{BlockStore, decode_rows_with_structure};
     let Some(SnapshotEntry::File(bytes)) = entry else {
         return settings_document(entry);
     };
-    if !reads_in_blocks(bytes) {
-        return settings_document(entry);
-    }
     let structure = BlockStore::open(bytes.as_slice())?.held_structure()?;
     let scripts = (structure.instances.iter().enumerate())
         .filter(|(_, instance)| is_lua_source_class(&instance.class_name))
@@ -939,10 +934,10 @@ pub(crate) fn hold_same_scripts(left: &[u8], right: &[u8]) -> bool {
 /// structure, read in place: no instance is built where it does not hold
 /// the class's name.
 pub(crate) fn holds_package_link(entry: Option<&SnapshotEntry>) -> Result<bool> {
-    use crate::settings::bytecode::blocks::{BlockStore, reads_in_blocks};
+    use crate::settings::bytecode::blocks::BlockStore;
     const CLASS: &str = "PackageLink";
     let document = match entry {
-        Some(SnapshotEntry::File(bytes)) if reads_in_blocks(bytes) => {
+        Some(SnapshotEntry::File(bytes)) => {
             let store = BlockStore::open(bytes.as_slice())?;
             if !store.structure_holds(CLASS)? {
                 return Ok(false);

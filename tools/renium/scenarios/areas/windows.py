@@ -18,7 +18,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 
-from areas.films import _ended
+from areas.films import _ended, _middle, _red
 from areas.lifecycle import _scratch_home
 from areas.play import _own_test_windows, _play, _poll, _stop
 from run import HEADLESS, RBX, Context, Scenario, ScenarioSkip
@@ -350,6 +350,44 @@ def film_in_the_background(ctx: Context):
             _stop(ctx)
 
 
+def film_of_a_window_that_grows(ctx: Context):
+    """WIN-005: a film goes on in its own size while somebody makes Studio's window larger and smaller again, and shows
+    what Studio shows then."""
+    if HEADLESS:
+        raise ScenarioSkip("this Studio has no window")
+    pid = ctx.open_studio().get("pid")
+    ctx.rbx("l", "--edit", (
+        "local c, p = workspace.CurrentCamera, Instance.new('Part') p.Anchored, p.Size, p.Position, p.Material, p.Color, p.Parent = true, Vector3.new(400, 400, 2), Vector3.new(0, 904, 0), 'Neon', Color3.new(1, 0, 0), workspace "
+        "c.CameraType = Enum.CameraType.Scriptable c.CFrame = CFrame.lookAt(Vector3.new(0, 904, 25), Vector3.new(0, 904, 0)) return true"
+    ), timeout=60)
+    view = lambda: tuple(ctx.rbx("l", "--edit", "local v = workspace.CurrentCamera.ViewportSize return {v.X, v.Y}", timeout=60).get("results")[0])
+    with OwnWork(ctx) as work:
+        studio = work.studio(pid)
+
+        def sized(width: int, height: int, right) -> tuple:
+            # SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+            work.user.SetWindowPos(wintypes.HWND(studio), None, 0, 0, width, height, 0x4016)
+            ctx.expect(_poll(ctx, lambda: right(view()), 15, 0.2), f"a window of {width}x{height} has a view of {view()}")
+            return view()
+
+        if work.user.IsZoomed(studio):
+            work.user.ShowWindowAsync(studio, 4)  # SW_SHOWNOACTIVATE
+            ctx.expect(_poll(ctx, lambda: not work.user.IsZoomed(studio), 10, 0.1), "the window can be sized")
+        before, film = view(), ctx.root / "grows.mp4"
+        small = sized(1100, 760, lambda now: now != before)
+        ctx.rbx("rs", "--studio", "--fps", "30", "-o", str(film), timeout=120)
+        time.sleep(1)
+        large = sized(1700, 1100, lambda now: now[0] > small[0] and now[1] > small[1])
+        time.sleep(1.5)
+        sized(1100, 760, lambda now: now == small)
+        time.sleep(1)
+        ended = _ended(ctx, "--no-review")
+        ctx.expect(abs(ended.get("width") - small[0]) < 4 and abs(ended.get("height") - small[1]) < 4, f"a film of {small}: {ended.json}")
+        ctx.expect(ended.get("resizedFrames") > 20 and ended.get("durationMs") > 4000 and not any(ended.get(key) for key in ("captureFallback", "endedEarly")), f"through a view of {large}: {ended.json}")
+        for at in range(300, int(ended.get("durationMs")) - 200, 400):
+            ctx.expect(_red(_middle(ctx, film, "--at-ms", str(at))), f"the wall {at} ms after the begin of {ended.get('durationMs')}")
+
+
 def _hand(user, what: int, *to):
     """Somebody's hand: presses (2) or lets go (4) of the left button, moves (0) the pointer, brings (-1) a window to
     the front, or presses (-3) keys one after the other, where 256 more lets one go."""
@@ -414,5 +452,6 @@ SCENARIOS = [
     Scenario("WIN-002", "a minimized Studio answers", "small", a_minimized_studio_answers, platforms=WINDOWS, exclusive="hands"),
     Scenario("WIN-003", "a test waits for a click", "small", a_test_waits_for_a_click, platforms=WINDOWS, exclusive="hands"),
     Scenario("WIN-004", "a Studio somebody left draws on", "small", a_studio_somebody_left_draws_on, platforms=WINDOWS, exclusive=True),
+    Scenario("WIN-005", "film of a window that grows", "small", film_of_a_window_that_grows, platforms=WINDOWS, exclusive=True),
     Scenario("PLAY-107", "film in the background", "small", film_in_the_background, platforms=WINDOWS, exclusive=True),
 ]

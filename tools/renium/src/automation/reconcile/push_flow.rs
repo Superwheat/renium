@@ -547,16 +547,15 @@ pub(super) fn split_prepared_settings_for_push(
         let service = settings_service_name(&path, &change.current, &change.previous)?;
         let desired = Arc::new(change.current);
         prepared_documents.insert(service, Arc::clone(&desired));
-        let large_block_store = matches!(
+        let is_large = matches!(
             project.entries.get(&path),
-            Some(SnapshotEntry::File(bytes))
-                if crate::settings::bytecode::blocks::reads_in_blocks(bytes)
-                    && desired.instances.len() >= super::verify::rows::MIN_ROWS
+            Some(SnapshotEntry::File(_))
+                if desired.instances.len() >= super::verify::rows::MIN_ROWS
         );
         let both_sparse = crate::settings::equivalence::holds_unread_instances(&desired)
             && crate::settings::equivalence::holds_unread_instances(&change.previous);
         let small_previous = change.previous.instances.len() < super::verify::rows::MIN_ROWS;
-        if large_block_store && !both_sparse {
+        if is_large && !both_sparse {
             if small_previous {
                 prepared_verification.insert(
                     path,

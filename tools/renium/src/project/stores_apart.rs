@@ -14,11 +14,10 @@ use crate::automation::reconcile::{rows_as_whole, under_ids_of};
 use crate::editor::sync::is_lua_source_class;
 use crate::rbx::model::ServiceFolders;
 use crate::settings::bytecode::blocks::{
-    decode_rows_with_structure, external_reference_targets, reads_in_blocks, rows_referring,
+    decode_rows_with_structure, external_reference_targets, rows_referring,
 };
 use crate::settings::bytecode::{
-    SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance, decode_settings_bytecode,
-    for_each_reference,
+    SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance, for_each_reference,
 };
 use crate::settings::tree::DUPLICATE_REPAIR_GROUP_LIMIT;
 use crate::system::files::service_settings_path;
@@ -235,10 +234,6 @@ impl Named {
 
     /// Adds what a store refers to in others.
     fn add_store(&mut self, store: &[u8]) -> Result<()> {
-        if !reads_in_blocks(store) {
-            self.add_all(&decode_settings_bytecode(store)?.instances);
-            return Ok(());
-        }
         for target in external_reference_targets(store, None)?.1 {
             self.ids.extend(target.ids);
             self.add_path(target.path_segments.unwrap_or_default());

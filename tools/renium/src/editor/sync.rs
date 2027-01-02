@@ -4753,11 +4753,8 @@ pub(crate) fn document_of_targets(
     exact: bool,
     synced: impl FnOnce() -> Option<SettingsBytecode>,
 ) -> Result<Option<(SettingsBytecode, HashSet<String>)>> {
-    use crate::settings::bytecode::blocks::{RowReader, reads_in_blocks};
+    use crate::settings::bytecode::blocks::RowReader;
 
-    if !reads_in_blocks(bytes) {
-        return Ok(None);
-    }
     let (mut document, mut stored) = RowReader::decode(bytes)?;
     let count = document.instances.len();
     let mut read = (document.instances.par_iter().map(&chosen)).collect::<Vec<_>>();

@@ -2511,6 +2511,44 @@ mod tests {
         assert!((20.0..200.0).contains(&mean), "{mean}");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_capture_that_stands_still_or_is_blank_is_told_from_the_window() {
+        let scene = |moved: u32| {
+            let pixel = |at: u32| {
+                let bright = match (at % 128 + moved) / 16 % 2 {
+                    0 => 20,
+                    _ => 200,
+                };
+                [bright, bright, bright, 255]
+            };
+            (128, 72, (0..128 * 72).flat_map(pixel).collect::<Vec<_>>())
+        };
+        let (still, moved, black) = (scene(0), scene(16), (128, 72, vec![0; 128 * 72 * 4]));
+        let begun = Instant::now();
+        let after = |ms| begun + Duration::from_millis(ms);
+
+        let mut freshness = Freshness::new();
+        assert!(freshness.due(&still, begun), "the first one");
+        assert!(freshness.agrees([&still, &still, &still], begun));
+        assert!(!freshness.due(&still, after(3000)), "it just stands still");
+        assert!(!freshness.due(&still, after(3900)), "it was right once");
+        assert!(freshness.due(&still, after(4100)));
+        assert!(freshness.agrees([&still, &still, &still], after(4100)));
+        assert!(!freshness.due(&still, after(5000)) && !freshness.due(&still, after(12_000)));
+        assert!(freshness.due(&still, after(12_200)), "ever less often");
+        assert!(!freshness.due(&moved, after(12_300)), "it moves");
+        assert!(freshness.due(&moved, after(12_900)), "and stands again");
+
+        let mut agrees = |pictures| freshness.agrees(pictures, begun);
+        assert!(!agrees([&still, &moved, &still]), "a frozen picture");
+        assert!(!agrees([&black, &still, &black]), "a blank one");
+        assert!(agrees([&black, &black, &black]), "a window that is black");
+        assert!(agrees([&still, &moved, &moved]), "a view that moves");
+        let small = (64, 72, vec![0; 64 * 72 * 4]);
+        assert!(!agrees([&still, &small, &still]), "another size");
+    }
+
     #[test]
     fn a_recording_waits_a_moment_for_its_sound_and_says_why_it_has_none() {
         let mut options = options(Path::new("clip.mp4"));

@@ -4,7 +4,7 @@
 use super::unlike_rows::{Placed, held_structure, instances_apart};
 use super::*;
 use crate::rbx::encode::COLLISION_HULL_PROPERTY;
-use crate::settings::bytecode::blocks::{decode_rows_with_structure, reads_in_blocks};
+use crate::settings::bytecode::blocks::decode_rows_with_structure;
 use crate::settings::equivalence::{
     is_as_new, is_value_of_new_service, reconciliation_property_is_metadata,
     reconciliation_property_is_unknown_when_absent,
@@ -257,7 +257,7 @@ fn camera_of_view<'a>(
     document: &'a SettingsBytecode,
 ) -> Result<Option<&'a str>> {
     let service = match store {
-        SnapshotEntry::File(store) if reads_in_blocks(store) => {
+        SnapshotEntry::File(store) => {
             decode_rows_with_structure(store, &document.instances, &[0])?.pop()
         }
         _ => document.instances.first().cloned(),

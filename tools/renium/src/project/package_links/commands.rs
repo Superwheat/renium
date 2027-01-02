@@ -1540,16 +1540,10 @@ fn load_link_settings_documents(
             );
         } else {
             let bytes = fs::read(path).with_context(read_err)?;
-            if crate::settings::bytecode::blocks::reads_in_blocks(&bytes) {
-                let structure = crate::settings::bytecode::blocks::BlockStore::open(&bytes)
-                    .and_then(|store| store.structure())
-                    .with_context(read_err)?;
-                mirror_structures.insert(path.clone(), (bytes, structure));
-            } else {
-                let doc = crate::settings::bytecode::decode_settings_bytecode(&bytes)
-                    .with_context(read_err)?;
-                documents.insert(path.clone(), doc);
-            }
+            let structure = crate::settings::bytecode::blocks::BlockStore::open(&bytes)
+                .and_then(|store| store.structure())
+                .with_context(read_err)?;
+            mirror_structures.insert(path.clone(), (bytes, structure));
         }
     }
     let mut canonicalized_paths = Vec::new();

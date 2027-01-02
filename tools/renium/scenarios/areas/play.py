@@ -2253,7 +2253,9 @@ def audio_mute_and_unmute(ctx: Context):
         _play(ctx, "-p", "2")
         try:
             one = ctx.rbx("audio", "mute", "--player", "1", timeout=60)
-            ctx.expect((one.get("mutedSessions") or 0) >= 1, f"audio mute --player 1: {one.json}")
+            # A player who just joined may play nothing yet; the mute holds from its first sound on.
+            silent = _poll(ctx, lambda: (ctx.rbx("audio", "status", "--player", "1", timeout=60).get("mutedSessions") or 0) >= 1, 20, 0.5)
+            ctx.expect(one.get("mode") == "mute" and silent, f"audio mute --player 1: {one.json}")
             two = ctx.rbx("audio", "status", "--player", "2", timeout=60)
             ctx.expect(two.get("mutedSessions") == 0, f"audio status --player 2: {two.json}")
         finally:

@@ -2282,25 +2282,18 @@ fn referenced_settings_ids_outside_files(
         }
         let bytes =
             fs::read(&path).with_context(|| format!("Failed to read {}", path.display()))?;
-        if crate::settings::bytecode::blocks::reads_in_blocks(&bytes) {
-            let (_, refs) = crate::settings::bytecode::blocks::external_reference_targets(
-                &bytes,
-                excluded_service,
-            )?;
-            for item in refs {
-                record_item(
-                    &path,
-                    &item.ids,
-                    item.path_segments.as_deref(),
-                    item.path_ordinals.as_deref(),
-                    &mut output,
-                    &mut stale_ref_stores,
-                );
-            }
-        } else {
-            let doc = crate::settings::bytecode::decode_settings_bytecode(&bytes)
+        let (_, refs) =
+            crate::settings::bytecode::blocks::external_reference_targets(&bytes, excluded_service)
                 .with_context(|| format!("Failed to read {}", path.display()))?;
-            record_doc(&path, &doc, &mut output, &mut stale_ref_stores);
+        for item in refs {
+            record_item(
+                &path,
+                &item.ids,
+                item.path_segments.as_deref(),
+                item.path_ordinals.as_deref(),
+                &mut output,
+                &mut stale_ref_stores,
+            );
         }
     }
     Ok((output, stale_ref_stores))

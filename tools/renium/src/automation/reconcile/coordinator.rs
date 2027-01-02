@@ -7,9 +7,7 @@ use crate::automation::live::joined;
 use crate::editor::twins::init_files;
 use crate::editor::types::EditedValues;
 use crate::project::storage::store_target;
-use crate::settings::bytecode::blocks::{
-    instance_count, reads_in_blocks, same_structure_frame, values_unlike,
-};
+use crate::settings::bytecode::blocks::{instance_count, same_structure_frame, values_unlike};
 use crate::settings::bytecode::for_each_reference;
 use crate::snapshot::export::is_store_path;
 
@@ -228,7 +226,7 @@ impl HeldAtStart {
         let mut now = super::unlike_rows::with_the_files_ids(&own, &now, ids);
         for (path, there) in &mut studio {
             let sides = [&mut own, &mut now].map(|side| side.entries.get_mut(path));
-            if !take_ids_of(files.entries.get(path), sides)? {
+            if is_store_path(path) && !take_ids_of(files.entries.get(path), sides)? {
                 return Ok(None);
             }
             if let [
@@ -1519,7 +1517,7 @@ fn known_from_start(
     for (path, was) in &mut before {
         let there = held.studio.get_mut(path).and_then(Option::as_mut);
         let sides = [was.as_mut(), there];
-        if !take_ids_of(files.entries.get(path), sides)? {
+        if is_store_path(path) && !take_ids_of(files.entries.get(path), sides)? {
             let path = path.display();
             return Ok(Err(format!("nothing pairs the instances of {path}")));
         }
@@ -1596,9 +1594,7 @@ fn take_ids_of(
     let (Some(SnapshotEntry::File(files)), Some(SnapshotEntry::File(was))) = (files, was) else {
         return Ok(true);
     };
-    if ![files, &*was].iter().all(|store| reads_in_blocks(store))
-        || same_structure_frame(files, was)
-    {
+    if same_structure_frame(files, was) {
         return Ok(true);
     }
     let Some(ids) = ids_under(files, was)? else {

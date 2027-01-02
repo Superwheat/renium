@@ -38,8 +38,7 @@ use crate::rbx::encode::{
 };
 use crate::settings::bytecode::blocks::bulk_diff::changed_along;
 use crate::settings::bytecode::blocks::{
-    SoughtStrings, decode_rows_with_structure, reads_in_blocks, rows_led_out, same_structure_frame,
-    values_unlike,
+    SoughtStrings, decode_rows_with_structure, rows_led_out, same_structure_frame, values_unlike,
 };
 use crate::settings::bytecode::property_edit::decode_for_property_edit;
 use crate::settings::bytecode::{
@@ -2221,9 +2220,7 @@ fn store_after(
 pub(super) fn values_beside_own_changes(
     [was, now, held]: [&[u8]; 3],
 ) -> Result<Option<Option<Vec<u8>>>> {
-    if ![was, now, held].iter().all(|side| reads_in_blocks(side))
-        || !same_structure_frame(was, held)
-    {
+    if !same_structure_frame(was, held) {
         return Ok(None);
     }
     let Some(unlike) = values_unlike(was, now)? else {
@@ -2712,10 +2709,7 @@ pub(super) fn edited_between([before, after]: [&Arc<Store>; 2]) -> Result<AHashS
         return Ok(AHashSet::new());
     }
     let _span = crate::app::profile::span("edited instances found");
-    if reads_in_blocks(&before.bytes)
-        && reads_in_blocks(&after.bytes)
-        && let Some(sides) = rows_apart(&before.bytes, &after.bytes)?
-    {
+    if let Some(sides) = rows_apart(&before.bytes, &after.bytes)? {
         let ids = sides.iter().flat_map(|(held, rows)| {
             let rows = rows.iter().map(|row| &held.instances[*row]);
             rows.map(|row| row.settings_id.clone())

@@ -897,12 +897,7 @@ struct SentValues {
 /// Those of each instance that no other has the path of, where the push left
 /// all others of the store at `target` where they were.
 fn values_sent(target: &[String], [was, now]: [&FileBytes; 2]) -> Result<Vec<SentValues>> {
-    use crate::settings::bytecode::blocks::{
-        decode_rows_with_structure, reads_in_blocks, values_unlike,
-    };
-    if ![was, now].iter().all(|side| reads_in_blocks(side)) {
-        return Ok(Vec::new());
-    }
+    use crate::settings::bytecode::blocks::{decode_rows_with_structure, values_unlike};
     let Some(unlike) = values_unlike(was, now)? else {
         return Ok(Vec::new());
     };

@@ -1132,9 +1132,9 @@ fn with_what_was_sent(
     then: Option<&SnapshotEntry>,
     [now, files]: [Option<&SnapshotEntry>; 2],
 ) -> Result<Option<SnapshotEntry>> {
-    use crate::settings::bytecode::blocks::{reads_in_blocks, values_unlike};
+    use crate::settings::bytecode::blocks::values_unlike;
     let sides = [then, now, files].map(|side| match side {
-        Some(SnapshotEntry::File(store)) if reads_in_blocks(store) => Some(store),
+        Some(SnapshotEntry::File(store)) => Some(store),
         _ => None,
     });
     let [Some(then), Some(now), Some(files)] = sides else {

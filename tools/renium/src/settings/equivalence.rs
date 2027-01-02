@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use super::EXTERNAL_SOURCE_MARKER;
 use super::bytecode::blocks::bulk_diff::{Unlike, unlike_pairs};
-use super::bytecode::blocks::{BlockStore, decode_rows_with_structure, reads_in_blocks};
+use super::bytecode::blocks::{BlockStore, decode_rows_with_structure};
 use super::bytecode::property_edit::names_an_instance_by_id;
 use super::bytecode::{
     SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance, decode_settings_bytecode,
@@ -184,9 +184,6 @@ fn align_settings_bytes(
 /// other values alone; `None` where the whole documents have to say.
 fn aligned_in_place(reference: &[u8], observed: &[u8]) -> Result<Option<SettingsAlignment>> {
     use crate::settings::bytecode::blocks::{RowBatches, values_unlike};
-    if !reads_in_blocks(reference) || !reads_in_blocks(observed) {
-        return Ok(None);
-    }
     let held = BlockStore::open(reference)?.blocks_held_by(&BlockStore::open(observed)?)?;
     if held.iter().filter(|held| **held).count() * 2 < held.len() {
         return Ok(None);
@@ -2516,15 +2513,12 @@ pub(crate) fn match_opened_block_stores_compact(
 /// Aligns two v12 block stores using compact row metadata and on-demand row
 /// hydration without decoding whole documents into memory. Returns the aligned
 /// settings ids and reference-index mapping for each observed row, or `None`
-/// if either input is not a v12 block store or identity matching is ambiguous.
+/// if identity matching is ambiguous.
 #[allow(clippy::type_complexity)]
 pub(crate) fn match_block_stores_compact(
     desired_bytes: &[u8],
     observed_bytes: &[u8],
 ) -> Result<Option<(Vec<String>, Vec<Option<usize>>)>> {
-    if !reads_in_blocks(desired_bytes) || !reads_in_blocks(observed_bytes) {
-        return Ok(None);
-    }
     let (ref_store, obs_store) = (
         BlockStore::open(desired_bytes)?.holding(),
         BlockStore::open(observed_bytes)?.holding(),

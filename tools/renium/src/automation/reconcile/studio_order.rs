@@ -3,8 +3,6 @@
 //! have it, and puts what comes behind it, so the state it holds of Studio
 //! has to stand in that order and not in the files'.
 
-use std::borrow::Cow;
-
 use super::merge::{script_paths_of, scripts_document};
 use super::unlike_rows::{
     ids_of, ids_under, store_changed, under_ids_of, with_ids, with_the_files_ids, with_values_of,
@@ -13,7 +11,7 @@ use super::*;
 use crate::bytecode::edit::collect_settings_subtree_preorder;
 use crate::editor::paths::build_editor_instance_paths_for_indices;
 use crate::settings::bytecode::blocks::{
-    EditedStore, decode_rows_with_structure, is_marker, reads_in_blocks, same_structure_frame,
+    EditedStore, decode_rows_with_structure, is_marker, same_structure_frame,
 };
 use crate::settings::bytecode::{
     encode_service_settings_binary, for_each_reference, for_each_reference_mut,
@@ -232,7 +230,7 @@ impl Places {
     /// Has the references of `store` that lead to these places name the other
     /// ones, and answers whether it holds one.
     pub(crate) fn refer(&self, store: &mut FileBytes) -> Result<bool> {
-        if self.0.is_empty() || !reads_in_blocks(store) {
+        if self.0.is_empty() {
             return Ok(false);
         }
         let names = (self.0.keys())
@@ -554,11 +552,7 @@ pub(super) fn order_of_copies(files: &[u8], studio: &[u8]) -> Result<Option<InSt
     if alike && counts.contains(&paired) {
         return Ok(in_studios_order(&here, &there));
     }
-    let in_blocks = |store| match reads_in_blocks(store) {
-        true => Ok(Cow::Borrowed(store)),
-        false => encode_settings_bytecode(&decode_settings_bytecode(store)?).map(Cow::Owned),
-    };
-    let Some(ids) = ids_under(&in_blocks(files)?, &in_blocks(studio)?)? else {
+    let Some(ids) = ids_under(files, studio)? else {
         return Ok(None);
     };
     let mut there = SettingsBytecode::clone(&there);

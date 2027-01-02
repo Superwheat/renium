@@ -358,9 +358,6 @@ pub(crate) fn diff_v12_bulk_paired(
     paired: Option<&SettingsBytecode>,
     edited: &[EditedValues],
 ) -> Result<BulkDiffOutcome> {
-    if !reads_in_blocks(desired_bytes) || !reads_in_blocks(observed_bytes) {
-        return Ok(BulkDiffOutcome::Fallback);
-    }
     let (Ok(desired), Ok(observed)) = (
         BlockStore::open(desired_bytes),
         BlockStore::open(observed_bytes),
@@ -2782,9 +2779,6 @@ pub(crate) struct ExtractedTerrainVoxels {
 pub(crate) fn extract_v12_workspace_terrain_voxels(
     desired_bytes: &[u8],
 ) -> Result<Option<ExtractedTerrainVoxels>> {
-    if !reads_in_blocks(desired_bytes) {
-        return Ok(None);
-    }
     let Ok(store) = BlockStore::open(desired_bytes) else {
         return Ok(None);
     };
@@ -3145,10 +3139,7 @@ pub(crate) fn extract_v12_bulk_properties_for_classes(
     service: &str,
     class_props: &[(String, String)],
 ) -> Result<BulkExtractOutcome> {
-    let Some(store) = (reads_in_blocks(desired_bytes)
-        .then(|| BlockStore::open(desired_bytes).ok()))
-    .flatten()
-    .filter(|store| store.rows > 0) else {
+    let Some(store) = (BlockStore::open(desired_bytes).ok()).filter(|store| store.rows > 0) else {
         return Ok(BulkExtractOutcome::Fallback);
     };
     let tree = HeldTree::of(&store)?;

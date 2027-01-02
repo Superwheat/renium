@@ -8,8 +8,8 @@ use crate::project::version_control::{
 };
 use crate::settings::bytecode::blocks::bulk_diff::ids_in_the_same_tree;
 use crate::settings::bytecode::blocks::{
-    BlockStore, EditedStore, decode_rows_with_structure, instance_count, reads_in_blocks,
-    rows_referring, same_structure_frame, values_unlike,
+    BlockStore, EditedStore, decode_rows_with_structure, instance_count, rows_referring,
+    same_structure_frame, values_unlike,
 };
 use crate::settings::bytecode::{for_each_reference, reindex_store_reference_indices};
 use crate::settings::equivalence::{
@@ -70,11 +70,7 @@ pub(super) fn unlike_rows(
         _ => studio,
     };
     let mut studio_told = in_place(studio) || pair_off(base, studio);
-    if ![base, files, studio]
-        .iter()
-        .all(|bytes| reads_in_blocks(bytes))
-        || !files_in_place && reuses_an_id(base, files)?
-    {
+    if !files_in_place && reuses_an_id(base, files)? {
         return Ok(None);
     }
     let paired = paired.filter(|change| {
@@ -739,9 +735,6 @@ pub(super) fn with_the_files_ids(
 ) -> ProjectSnapshot {
     let _span = crate::app::profile::span("Studio's stores under the files' ids");
     let aligned = |(path, [files, held]): (&PathBuf, [&FileBytes; 2])| {
-        if !reads_in_blocks(held) || !reads_in_blocks(files) {
-            return None;
-        }
         let (store, theirs) = (
             BlockStore::open(&**held).ok()?,
             BlockStore::open(&**files).ok()?,
@@ -775,12 +768,7 @@ pub(crate) fn instances_at(
     instances: &[SettingsBytecodeInstance],
     rows: &[usize],
 ) -> Result<Vec<SettingsBytecodeInstance>> {
-    if reads_in_blocks(store) {
-        return decode_rows_with_structure(store, instances, rows);
-    }
-    let document = decode_settings_bytecode(store)?;
-    let rows = rows.iter().map(|row| document.instances[*row].clone());
-    Ok(rows.collect())
+    decode_rows_with_structure(store, instances, rows)
 }
 
 /// An instance with the id and the name of its parent.
@@ -808,7 +796,6 @@ pub(super) fn instances_apart(
         anyhow::Ok(Some([(Arc::clone(&tree), rows.clone()), (tree, rows)]))
     };
     if let (Some(SnapshotEntry::File(files)), SnapshotEntry::File(other)) = (files, other)
-        && [files, other].iter().all(|store| reads_in_blocks(store))
         && let Some([of_files, of_other]) = apart(files, other)?
     {
         let read = |store, (structure, rows): (Arc<SettingsBytecode>, Vec<usize>)| {
@@ -840,7 +827,7 @@ pub(super) fn rows_changed(
 /// `store` with what `synced` holds of each instance that both have, or `None`
 /// where that is what it holds.
 pub(super) fn with_values_of(synced: &[u8], store: &[u8]) -> Result<Option<Vec<u8>>> {
-    if synced == store || ![synced, store].iter().all(|store| reads_in_blocks(store)) {
+    if synced == store {
         return Ok(None);
     }
     if same_structure_frame(synced, store) {
@@ -947,11 +934,6 @@ pub(super) fn store_changed(
     rows: &[usize],
     change: impl FnOnce(&mut SettingsBytecode) -> Result<()>,
 ) -> Result<Vec<u8>> {
-    if !reads_in_blocks(store) {
-        let mut document = decode_settings_bytecode(store)?;
-        change(&mut document)?;
-        return encode_settings_bytecode(&document);
-    }
     let held = decode_rows_with_structure(store, &structure.instances, rows)?;
     let mut document = rows_read(structure.bare(), rows, held, false)?;
     change(&mut document)?;
