@@ -23,7 +23,7 @@ fn held(store: &SnapshotEntry) -> Result<Vec<Value>> {
     };
     let rows = decode_settings_bytecode(store)?.instances;
     Ok((rows.iter().skip(1))
-        .map(|row| row.properties["Transparency"].clone())
+        .filter_map(|row| row.properties.get("Transparency").cloned())
         .collect())
 }
 
@@ -335,5 +335,89 @@ fn live_sync_takes_a_preference_of_the_panel() -> Result<()> {
     assert_eq!(status["running"], true, "{status}");
     let written = fs::read(root.join(STORE))?;
     assert_eq!(held(&SnapshotEntry::file(written))?, [0.25]);
+    Ok(())
+}
+
+/// The place a running Live Sync writes is its project's until it stops.
+#[test]
+fn another_project_cannot_take_the_place_of_a_running_live_sync() -> Result<()> {
+    let store = parts([0.0])?;
+    let (mut fixture, last) = project(&store, &store, &store)?;
+    drop(pair(&fixture, &last)?);
+    let bridge = Arc::new(fixture.bridge.take().unwrap());
+    let context = fixture.context.clone();
+    let mut other = context.clone();
+    other.root = canonical_string(&crate::tests::support::temp_dir("another-project"))?;
+    let live = crate::automation::live::Manager::default();
+    live.ensure_target_available(&other, &bridge)?;
+    let told = (false, false);
+    let bridged = Arc::clone(&bridge);
+    live.start(
+        context.clone(),
+        bridged,
+        None,
+        told,
+        writing_pair(),
+        json!({}),
+    )?;
+    let refused = live.ensure_target_available(&other, &bridge);
+    let refused = refused.expect_err("the place was free").to_string();
+    assert!(refused.contains("another project folder"), "{refused}");
+    live.ensure_target_available(&context, &bridge)?;
+    live.stop(context.id);
+    live.ensure_target_available(&other, &bridge)
+}
+
+/// What Studio has of its own beside a pull is not what the last sync left in
+/// the files, unless a switch of the panel held it back.
+#[test]
+fn a_start_over_a_held_pull_takes_the_files_of_it_for_the_last_sync() -> Result<()> {
+    let store = parts([0.0])?;
+    let (fixture, last) = project(&store, &store, &store)?;
+    let (coordinator, mut setup) = pair(&fixture, &last)?;
+    let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+    let root = Path::new(&context.root);
+    let mut record = load_record(context, &setup.key)?.context("no record")?;
+    let mut older = last.clone();
+    (older.entries).insert(STORE.into(), SnapshotEntry::file(parts([0.5])?));
+    record.baseline = Some(StoredSnapshot::write(root, &setup.key, &older)?);
+    write_record(context, &setup.key, &record)?;
+    let stage = project_comparison_stage(context, &sync_services())?;
+    let paths = stage.publish_paths().to_vec();
+    let mut left = LeftAlone::default();
+    (left.files).insert(STORE.into(), Some(SnapshotEntry::file(parts([0.75])?)));
+    bridge.verified_full_pushes.lock_recover().insert(
+        "push-fixture".into(),
+        VerifiedFullPush {
+            connections: bridge.runtime_connection_signature("push-fixture"),
+            input: plain_push_input(&automation_push_args(context, &json!({}), false)?)?,
+            project: capture_snapshot(root, &paths)?,
+            paths,
+            proof: json!({"id": 1}),
+            expires: Instant::now() + Duration::from_secs(60),
+            sourcemap: Some(Box::default()),
+            pulled: None,
+            left,
+            held_back: None,
+            relay: None,
+        },
+    );
+    // In another service, as the push reads the stores of its own again.
+    let script = root.join("src/ServerStorage/New.luau");
+    crate::system::files::atomic_write_file(&script, b"return 1")?;
+    MUTATION.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(|_, _| {
+            Ok(StagedPushResult {
+                read: HashSet::new(),
+                generated: ProjectSnapshot::default(),
+                summary: summary(true),
+            })
+        }));
+    });
+    coordinator.reconcile_with_gate_held(context, bridge, &mut setup)?;
+    assert!(setup.error.is_none(), "{:?}", setup.error);
+    let sent = MUTATION.with(|slot| slot.borrow_mut().take()).is_none();
+    assert!(sent, "nothing was sent");
+    assert_eq!(baseline(&fixture, &setup)?, [0.0]);
     Ok(())
 }

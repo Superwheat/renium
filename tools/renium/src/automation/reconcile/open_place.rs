@@ -1659,8 +1659,8 @@ pub(crate) fn learn_pulled(
         false => Vec::new(),
     };
     compared.retain(|path| read(path));
-    let taken = (changed, compared, &pulled.conflicts[..]);
-    learn_taken(context, bridge, &identity, taken)
+    let kept = [&pulled.conflicts[..], &pulled.preserved];
+    learn_taken(context, bridge, &identity, (changed, compared, kept))
 }
 
 /// Takes the instances that the files had removed themselves before a pull out
@@ -1712,14 +1712,49 @@ fn leave_removed(
     Ok(())
 }
 
+/// The stores beside these `stores` where the `last` sync has one of the scripts
+/// `contested` that the files moved to them.
+fn stores_it_left(
+    root: &Path,
+    stores: &[PathBuf],
+    (contested, last): (&HashSet<PathBuf>, &SyncedFiles),
+) -> Result<Vec<PathBuf>> {
+    let mut moved = contested.iter();
+    if !moved.any(|path| is_source_path(path) && !last.hashes.contains_key(path)) {
+        return Ok(Vec::new());
+    }
+    let mut ids = HashSet::new();
+    for path in stores {
+        if let Some(store) = reach(root.join(path), |at| unless_gone(fs::read(at)))? {
+            let store = settings_document(Some(&SnapshotEntry::file(store)))?;
+            let scripts = script_paths_of(&store, path)?.into_iter();
+            ids.extend(
+                scripts.filter_map(|(id, script)| contested.contains(&script).then_some(id)),
+            );
+        }
+    }
+    let mut left = Vec::new();
+    for path in last.hashes.keys().filter(|path| is_store_path(path)) {
+        if !stores.contains(path)
+            && let Some(store) = last.kept(path)
+            && !ids.is_disjoint(&ids_in(SettingsBytecode::decode_structure(&store)?))
+        {
+            left.push(path.clone());
+        }
+    }
+    Ok(left)
+}
+
 /// Takes `changed`, what a sync took from Studio, for what the place file of
 /// `identity` holds. In a service with one of `conflicts` Studio has more that
 /// the files never had, and an unsaved one does not tell which of it is saved.
+/// A conflict goes by the file from before the pull, and what the pull `kept` of
+/// the files by the one from after it.
 pub(super) fn learn_taken(
     context: &BoundContext,
     bridge: &BridgeServer,
     identity: &PairIdentity,
-    (mut changed, mut compared, conflicts): (Digests, Vec<PathBuf>, &[PathBuf]),
+    (mut changed, mut compared, [conflicts, kept]): (Digests, Vec<PathBuf>, [&[PathBuf]; 2]),
 ) -> Result<()> {
     if changed.is_empty() && compared.is_empty() {
         return Ok(());
@@ -1739,13 +1774,23 @@ pub(super) fn learn_taken(
             .map(|(path, _)| path)
             .filter(|path| !Path::new(&context.root).join(path).exists());
         let conflicts = conflicts.iter().chain(in_studio).cloned().collect();
-        let stores = supporting_settings_scopes(context, &conflicts)?;
+        let mut stores = supporting_settings_scopes(context, &conflicts)?;
+        let last = last_synced(context, &identity.pair_key())?.unwrap_or_default();
+        stores.extend(stores_it_left(
+            Path::new(&context.root),
+            &stores,
+            (&conflicts, &last),
+        )?);
         let folders = script_folders(Path::new(&context.root), &stores).into_iter();
         let folders = folders.map(|(_, folder)| folder).collect::<Vec<_>>();
         let apart = ScopeSet::new(stores.iter().chain(&folders));
+        let kept = kept.iter().map(PathBuf::as_path).collect::<HashSet<_>>();
         // Of a script that the files took, the place file itself tells.
         let is_taken = |path: &Path, digest: &Option<String>| {
-            digest.is_some() && is_source_path(path) && !conflicts.contains(path)
+            digest.is_some()
+                && is_source_path(path)
+                && !conflicts.contains(path)
+                && !kept.contains(path)
         };
         changed.retain(|path, digest| is_taken(path, digest) || !apart.contains(path));
         compared.retain(|path| !apart.contains(path));

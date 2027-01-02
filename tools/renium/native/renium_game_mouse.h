@@ -36,9 +36,19 @@ static bool enters = false;
 // else since.
 static bool waits = false;
 static void* view = nullptr;
+// The focus was put where no key goes to, as a game was not to have it.
+static bool isAside = false;
 // Tests were started here, and somebody clicked into the game of the last one.
 static bool knows = false;
 static std::atomic<bool> clicked{false};
+
+static void keepFrom(void* game, void* before)
+{
+    view = game;
+    void* const other = instead(game, before);
+    isAside = isAside || other != before;
+    focus(other);
+}
 
 static void onFocus(void* before, void* now)
 {
@@ -54,7 +64,7 @@ static void onFocus(void* before, void* now)
         view = now;
         const bool isLet = (comes || enters) && !starts && !takes;
         if (!isLet)
-            focus(instead(now, waits ? nullptr : before));
+            keepFrom(now, waits ? nullptr : before);
     }
     // While Studio builds a test it hands the focus on from panel to panel.
     else if (void* const window = instead(now, nullptr); waits && now != window)
@@ -67,10 +77,20 @@ static void onAsk()
     if (!isWithheld() || !isGame(game))
         return;
     takes = waits = true;
-    focus(instead(game, nullptr));
+    keepFrom(game, nullptr);
 }
 
-static void onKey() { tell(isGame(focused())); }
+static void onKey()
+{
+    void* const now = focused();
+    // Who looked on until the test was over goes on in the view.
+    if (isAside && now && !isWithheld() && now == instead(now, nullptr) && isShown(view))
+    {
+        isAside = false;
+        focus(view);
+    }
+    tell(isGame(focused()));
+}
 
 static void onPress(double at)
 {
@@ -78,7 +98,7 @@ static void onPress(double at)
     tell(inGame);
     enters = false;
     if (!inGame)
-        waits = false;
+        waits = isAside = false;
     if (!inGame || starts || !isWithheld())
         return;
     // The click that brings Studio to the front gives a game no mouse.
@@ -102,7 +122,7 @@ static void onStart()
     void* const window = instead(now, nullptr);
     waits = isGame(now) || (waits && now == window);
     if (isGame(now))
-        focus(window);
+        keepFrom(now, nullptr);
 }
 
 static void onJoin()

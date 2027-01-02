@@ -6647,4 +6647,12 @@ mod tests {
             [mapped.clone(), script("Lighting"), script("Teams")]
         );
     }
+
+    /// A file that cannot be read ends with its error at once.
+    #[test]
+    fn a_file_that_is_gone_is_not_read_again_and_again() {
+        let root = crate::tests::support::temp_dir("digest-of-no-file");
+        let error = file_digest(&root.join("gone.luau")).expect_err("it has a digest");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
 }

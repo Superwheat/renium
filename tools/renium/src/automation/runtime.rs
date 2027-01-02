@@ -10012,6 +10012,100 @@ mod tests {
         assert_eq!(listed(of_all), ["hangs", "other"]);
     }
 
+    /// The output of the play server is not taken from Edit while none runs.
+    #[test]
+    fn the_console_of_a_server_needs_one() {
+        use crate::automation::authorization::signed_fixture_request;
+        if !runs_in_its_own_process("the_console_of_a_server_needs_one") {
+            return;
+        }
+        let studios = TwoStudios::open();
+        let request = json!({
+            "v": 1, "id": 81, "op": op::CONSOLE, "cx": studios.a, "p": { "server": true }
+        });
+        let request = signed_fixture_request(&studios.state, request);
+        let (state, bridge) = (&studios.state, &studios.bridge);
+        let answer = automation_parse_response_with_lease(&request, state, bridge, 0.1, None);
+        let failure = answer.e.expect("no server runs");
+        assert!(failure.m.contains("No play server"), "{}", failure.m);
+        let _ = std::fs::remove_dir_all(&studios.root);
+    }
+
+    /// A pull reads the Studio of its own project where others are open.
+    #[test]
+    fn a_pull_asks_its_own_studio_among_several() {
+        use crate::automation::authorization::signed_fixture_request;
+        use crate::studio::bridge::routing_tests::{connect, edit_info};
+        if !runs_in_its_own_process("a_pull_asks_its_own_studio_among_several") {
+            return;
+        }
+        let studios = TwoStudios::open();
+        let both = [(studios.a, "gate-a", 21), (studios.b, "gate-b", 22)];
+        for (_, window, place) in both {
+            let peer = connect(&studios.bridge, 1, edit_info(window, place));
+            let none = std::sync::mpsc::channel().0;
+            fixture_window(peer, window, Arc::clone(&studios.calls), none);
+        }
+        for (context, window, _) in both {
+            studios.calls.lock_recover().clear();
+            let request = json!({ "v": 1, "id": 80, "op": op::PULL, "cx": context, "p": {} });
+            let request = signed_fixture_request(&studios.state, request);
+            let (state, bridge) = (&studios.state, &studios.bridge);
+            let answer = automation_parse_response_with_lease(&request, state, bridge, 0.1, None);
+            let calls = studios.calls.lock_recover();
+            let asked = calls.iter().map(|(window, ..)| &**window);
+            let asked = asked.collect::<std::collections::BTreeSet<_>>();
+            let answer = serde_json::to_string(&answer).unwrap();
+            assert_eq!(asked, [window].into(), "{answer}");
+        }
+        let _ = std::fs::remove_dir_all(&studios.root);
+    }
+
+    /// What Live Sync does with the files is told without a Studio, how it stands
+    /// with Studio is not.
+    #[test]
+    fn a_status_of_the_files_alone_needs_no_studio() {
+        use crate::automation::authorization::signed_fixture_request;
+        let root = reopen_project("status-without-a-studio", None);
+        let state = automation::State::default();
+        let bridge = Arc::new(crate::studio::bridge::routing_tests::fixture());
+        let ask = |request: Value| {
+            let request = signed_fixture_request(&state, request);
+            automation_parse_response_with_lease(&request, &state, &bridge, 0.1, None)
+        };
+        let place = json!({ "root": root, "place": "10:20" });
+        let bound = ask(json!({ "v": 1, "id": 1, "op": op::BIND, "p": place }));
+        let context = bound.r.unwrap()["id"].as_u64().unwrap();
+        let status = |asked: Value| {
+            ask(json!({ "v": 1, "id": 2, "op": op::LIVE_STATUS, "cx": context, "p": asked }))
+        };
+        let files = status(json!({ "filesOnly": true }));
+        assert_eq!(files.ok, 1, "{}", serde_json::to_string(&files).unwrap());
+        let failure = status(json!({})).e.expect("no Studio is open");
+        assert_eq!(failure.c, "no_studio", "{}", failure.m);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let opening = (Arc::clone(&bridge), Arc::clone(&calls));
+        let opening = std::thread::spawn(move || {
+            use crate::studio::bridge::routing_tests::{connect, edit_info};
+            std::thread::sleep(Duration::from_millis(400));
+            let peer = connect(&opening.0, 0, edit_info("late", 20));
+            fixture_window(peer, "late", opening.1, std::sync::mpsc::channel().0);
+        });
+        let late = status(json!({}));
+        opening.join().unwrap();
+        let late = serde_json::to_string(&late).unwrap();
+        assert!(
+            !calls.lock_recover().is_empty(),
+            "it waits for Studio: {late}"
+        );
+        let decided = json!({ "reviewId": "long-gone", "approve": true });
+        let decided = ask(json!({
+            "v": 1, "id": 3, "op": op::REVIEW_APPLY, "cx": context, "p": decided
+        }));
+        let failure = decided.e.expect("no such review");
+        assert_eq!(failure.c, "rejected", "{}", failure.m);
+    }
+
     #[test]
     fn a_review_is_told_with_what_succeeds_and_does_not_tell_of_it() {
         let open = json!({ "resolutionRequired": true });

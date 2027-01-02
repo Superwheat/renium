@@ -91,8 +91,8 @@ int main()
 {
     // Somebody comes as by the taskbar, clicks on the view or a panel, and
     // leaves; Renium starts a test, which runs, and ends; they start a Play, or
-    // Renium itself starts anew.
-    constexpr char kSteps[] = {'c', 'v', 'p', 'l', 'T', 'R', 'E', 'P', 'D'};
+    // Renium itself starts anew; they press a key.
+    constexpr char kSteps[] = {'c', 'v', 'p', 'l', 'T', 'R', 'E', 'P', 'D', 'k'};
     constexpr int kChoices = sizeof(kSteps), kLength = 7;
     int orders = 1;
     for (int at = 0; at < kLength; ++at)
@@ -104,6 +104,7 @@ int main()
         renium_game_mouse::starts = false;
         renium_game_mouse::cameAt = 0;
         renium_game_mouse::takes = renium_game_mouse::enters = renium_game_mouse::waits = false;
+        renium_game_mouse::isAside = false;
         renium_game_mouse::knows = renium_game_mouse::clicked = false;
         renium_game_mouse::view = nullptr;
         std::string taken;
@@ -155,6 +156,10 @@ int main()
                     if (studio->renium)
                         renium_game_mouse::onJoin();
                     break;
+                case 'k':
+                    if (studio->renium && studio->front != None)
+                        renium_game_mouse::onKey();
+                    break;
                 }
                 studio->ask();
             }
@@ -175,10 +180,11 @@ int main()
                 : !turns && runs && step == 'c' && had == None && before == View && with.front != View ? "somebody is not back in a game that leaves the mouse alone"
                 : inView && started && with.front == Panel ? "a test hands the keys of somebody in the view to a panel"
                 : inView && !turns && runs && (step == 'R' || step == 'c') && with.front != None && with.front != View ? "somebody who was in the view is not in the game"
-                : (step == 'v' || step == 'p' || step == 'T') && with.told != (step == 'v') ? "what is told of who plays is wrong"
+                : ((step == 'v' || step == 'p' || step == 'T') && with.told != (step == 'v')) || (step == 'k' && with.front != None && with.told != (with.front == View)) ? "what is told of who plays is wrong"
                 : turns && runs && theirs && step == 'v' && !with.holds() ? "a click into the game does not give it the mouse"
                 : turns && own && step == 'P' && with.holds() != (with.front != None) ? "a Play of theirs does not get the mouse"
                 : own && (step == 'c' || step == 'v' || step == 'p') && with.holds() != without.holds() && with.last == without.last ? "a Play of theirs differs"
+                : step == 'k' && !started && with.front == Window ? "after a test the keys go to nothing"
                 : (step == 'T' || step == 'R') && had == Panel && !(runs && theirs) && with.front != Panel ? "a test takes the focus from a panel"
                 : nullptr;
             if (!wrong)

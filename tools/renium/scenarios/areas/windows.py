@@ -228,7 +228,8 @@ def a_minimized_studio_answers(ctx: Context):
 
 def a_test_waits_for_a_click(ctx: Context):
     """WIN-003: in a test of Renium's the game gets the pointer only once somebody clicks into it, each test anew and
-    from before its first script on, and nothing of that stays once it ends."""
+    from before its first script on, and nothing of that stays once it ends. Who only looked on then has the keys
+    of the 3D view again."""
     ctx.open_studio()
     if HEADLESS:
         return
@@ -255,6 +256,8 @@ def a_test_waits_for_a_click(ctx: Context):
                     _visit(ctx, work, edit)
                 ctx.rbx("play", "-x", timeout=120)
                 ctx.expect(_poll(ctx, lambda: _event(edit) is None, 5, 0.1), "the test is over")
+            if POINTER:
+                _look_on(ctx, work, edit)
         finally:
             ctx.rbx("play", "-x", ok=None, timeout=120)
 
@@ -444,6 +447,35 @@ def _visit(ctx: Context, work: OwnWork, pid: int):
     come(work.window)
     work.came.clear()
     work.held = 0
+
+
+def _look_on(ctx: Context, work: OwnWork, pid: int):
+    """Somebody is in the 3D view as a test begins, and clicks nowhere until it is over."""
+    studio = work.studio(pid)
+    left, top, width, height = work.place(studio)
+    ctx.rbx("l", "--edit", "workspace:SetAttribute('Keys', 0) game:GetService('UserInputService').InputBegan:Connect(function(input) if input.KeyCode == Enum.KeyCode.Q then workspace:SetAttribute('Keys', workspace:GetAttribute('Keys') + 1) end end) return true", timeout=60)
+
+    def keys() -> int:
+        for key in (81, 81 | 256):
+            _hand(work.user, -3, key)
+            time.sleep(0.1)
+        time.sleep(0.3)
+        return ctx.rbx("l", "--edit", "return workspace:GetAttribute('Keys')", timeout=60).get("results")[0]
+
+    _hand(work.user, -1, studio)
+    ctx.expect(_poll(ctx, lambda: work.user.GetForegroundWindow() == studio, 5, 0.05), "Studio is in front")
+    for move in ((0, left + width * 2 // 5, top + height // 2), (2,), (4,)):
+        _hand(work.user, *move)
+        time.sleep(0.05)
+    before = keys()
+    ctx.expect(before == 1, f"the 3D view gets {before} of one key")
+    ctx.rbx("play", "-s", timeout=300)
+    time.sleep(1)
+    ctx.expect(_event(pid) == "untouched", "nobody clicked into the game")
+    ctx.rbx("play", "-x", timeout=120)
+    time.sleep(1)
+    after = keys()
+    ctx.expect(after == 2, f"after the test the 3D view gets {after - before} of one key")
 
 
 def who_comes_to_a_game_is_in_it(ctx: Context):

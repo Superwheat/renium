@@ -2940,7 +2940,7 @@ impl Coordinator {
                 };
                 let taken = take_scopes(context, &setup.key, last_sync, (&paths, &written))?;
                 write_record(context, &setup.key, record)?;
-                let taken = (taken, Vec::new(), &[][..]);
+                let taken = (taken, Vec::new(), [&[][..]; 2]);
                 super::open_place::learn_taken(context, bridge, &setup.identity, taken)?;
                 studio_lease(context, bridge, record.baseline.as_ref(), (false, true)).map(Some)
             }
@@ -3708,7 +3708,7 @@ impl Coordinator {
         settle_aside(root, key, &scopes, false)?;
         if matches!(side, BaselineSide::Studio) {
             let changed = taken.keys().cloned().collect();
-            let taken = (taken, changed, &conflicts[..]);
+            let taken = (taken, changed, [&conflicts[..], &[]]);
             super::open_place::learn_taken(context, bridge, &record.identity, taken)?;
         }
         Ok((settled, left))

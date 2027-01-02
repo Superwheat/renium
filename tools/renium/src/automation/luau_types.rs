@@ -2287,4 +2287,35 @@ mod tests {
         assert_eq!(now.checks, ["kept:2: b"]);
         assert_eq!(now.unchecked, BTreeSet::from([1]));
     }
+
+    /// A kept check is looked at beside a script only where its Luau names it.
+    #[test]
+    fn a_kept_check_is_read_with_the_scripts_it_names() {
+        let root = crate::tests::support::temp_dir("checks-that-name-a-script");
+        let root = crate::system::files::canonical_path(&root).unwrap();
+        let write = |file: &str, text: &str| {
+            crate::system::files::atomic_write_file(&root.join(file), text.as_bytes()).unwrap();
+        };
+        write("renium.project.jsonc", "{}");
+        let steps = "l 'require(game.Shop).A()'\nl 'require(game.Shopping).B()'\n";
+        write("RENIUM/checks/buy.txt", steps);
+        let source = root.join("src");
+        for (script, named) in [("Shop", "A()"), ("Shopping/init", "B()"), ("Other", "")] {
+            let mut scripts = vec![Checked {
+                file: source.join(format!("{script}.luau")),
+                of_check: false,
+                name: script.into(),
+                text: String::new(),
+            }];
+            add_checks(&root, &source, &mut scripts);
+            let added = scripts[1..].iter().map(|check| check.text.trim());
+            let added = added.collect::<Vec<_>>();
+            assert_eq!(
+                added.len(),
+                usize::from(!named.is_empty()),
+                "{script}: {added:?}"
+            );
+            assert!(added.iter().all(|text| text.ends_with(named)), "{added:?}");
+        }
+    }
 }

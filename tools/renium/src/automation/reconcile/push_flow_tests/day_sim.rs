@@ -9608,6 +9608,63 @@ fn a_folder_without_its_script_stays_when_the_folder_of_what_holds_it_moves() ->
 }
 
 #[test]
+fn a_folder_stays_when_all_scripts_leave_the_renamed_folder_above_it() -> Result<()> {
+    for command in ["ps", "lon"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("value", "Value", "StringValue", "root"),
+                ("other", "Other", "ModuleScript", "value"),
+                ("folder", "Folder", "Folder", "value"),
+                ("part", "Part", "ModuleScript", "folder"),
+            ],
+        )?;
+        let scripts = day.root.join(&day.scopes["ReplicatedStorage"][1]);
+        let renamed = scripts.join("Renamed");
+        fs::rename(scripts.join("Value"), &renamed)?;
+        fs::rename(renamed.join("Folder/Part.luau"), scripts.join("Part.luau"))?;
+        fs::rename(renamed.join("Other.luau"), scripts.join("Other.luau"))?;
+        let answer = day.run(command)?;
+        let left = ["Value", "Value/Folder", "Part", "Other"];
+        let left = BTreeSet::from(left.map(|name| format!("ReplicatedStorage/{name}")));
+        assert_eq!(day.stand()?, [left.clone(), left], "{command}: {answer}");
+    }
+    Ok(())
+}
+
+/// A script that moved out of a folder does not say that the folder moved: it
+/// goes with the script above it, which was deleted.
+#[test]
+fn a_deleted_script_goes_with_the_folder_a_script_moved_out_of() -> Result<()> {
+    for command in ["ps", "lon"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("top", "Top", "Folder", "root"),
+                ("tool", "Tool", "ModuleScript", "top"),
+                ("box", "Box", "Folder", "tool"),
+                ("part", "Part", "ModuleScript", "box"),
+            ],
+        )?;
+        let scripts = day.root.join(&day.scopes["ReplicatedStorage"][1]);
+        fs::rename(
+            scripts.join("Top/Tool/Box/Part.luau"),
+            scripts.join("Part.luau"),
+        )?;
+        fs::remove_dir_all(scripts.join("Top/Tool"))?;
+        let answer = day.run(command)?;
+        let left = ["Top", "Part"].map(|name| format!("ReplicatedStorage/{name}"));
+        for side in day.stand()? {
+            assert_eq!(side, BTreeSet::from(left.clone()), "{command}: {answer}");
+        }
+        assert_eq!(day.studio.borrow().nodes["part"].name, "Part");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_renamed_script_stays_itself_with_all_its_scripts_edited_and_one_deleted() -> Result<()> {
     for command in ["ps", "lon"] {
         let fixture = day_fixture()?;
@@ -11138,6 +11195,106 @@ fn a_decision_for_the_files_stands_when_studio_opens_an_older_save() -> Result<(
     checks.run()
 }
 
+/// The pull tells of the conflict by the file in the folder's old name, and it
+/// writes the one in the new name. Where the files moved the script to another
+/// service it tells of it there, and Studio has it where it was.
+#[test]
+fn a_contested_script_in_a_folder_studio_renamed_stays_so_when_an_older_save_opens() -> Result<()> {
+    for (moved, command) in [
+        (false, "ps"),
+        (false, "ps src/ReplicatedStorage/Three/Tool.luau"),
+        (true, "ps"),
+        (true, "lon"),
+    ] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("two", "Two", "Folder", "root"),
+                ("tool", "Tool", "ModuleScript", "two"),
+                ("side", "Side", "ModuleScript", "two"),
+                ("hall", "Hall", "Folder", "root2"),
+            ],
+        )?;
+        day.pull(&[])?;
+        let source = |day: &Day<'_>, id: &str, text: &str| {
+            let mut studio = day.studio.borrow_mut();
+            studio.nodes.get_mut(id).unwrap().source = Some(text.into());
+        };
+        source(&day, "tool", "return 'Studio'\n");
+        let src = day.root.join("src");
+        let old = src.join("ReplicatedStorage/Two/Tool.luau");
+        let now = src.join("ReplicatedStorage/Three/Tool.luau");
+        (day.studio.borrow_mut().nodes.get_mut("two").unwrap()).name = "Three".into();
+        day.save()?;
+        source(&day, "side", "return 'later'\n");
+        fs::write(&old, "return 'files'\n")?;
+        day.run("pl")?;
+        assert_eq!(fs::read_to_string(&now)?, "return 'files'\n", "{command}");
+        if moved {
+            day.move_row("tool", ["ReplicatedStorage", "ServerStorage"], "root2")?;
+            day.run("pl")?;
+            (day.studio.borrow_mut().nodes.get_mut("side").unwrap()).name = "Other".into();
+            day.run("pl")?;
+        }
+        day.reopen()?;
+        let said = day.run(command);
+        let studio = day.studio.borrow().nodes["tool"].source.clone();
+        assert_eq!(
+            studio.as_deref(),
+            Some("return 'Studio'\n"),
+            "{command} moved {moved}: {said:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The conflict is told of in the service the files moved the instance to, and
+/// the place file has it in the other one.
+#[test]
+fn a_contested_attribute_of_what_the_files_moved_stays_so_when_an_older_save_opens() -> Result<()> {
+    for command in ["ps", "lon"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("box", "Box", "Folder", "root"),
+                ("side", "Side", "Folder", "root"),
+                ("hall", "Hall", "Folder", "root2"),
+            ],
+        )?;
+        day.pull(&[])?;
+        let set = |day: &Day<'_>, value: &str| {
+            let mut studio = day.studio.borrow_mut();
+            let attributes = &mut studio.nodes.get_mut("box").unwrap().attributes;
+            attributes.insert("Kind".into(), value.into());
+        };
+        set(&day, "Studio");
+        day.save()?;
+        let rename = |day: &Day<'_>, name: &str| {
+            let mut studio = day.studio.borrow_mut();
+            studio.nodes.get_mut("side").unwrap().name = name.into();
+        };
+        rename(&day, "Later");
+        day.edit_row(json!({
+            "op": "set", "service": "ReplicatedStorage", "path": "box",
+            "attrs": {"Kind": "files"},
+        }))?;
+        let answer = day.run("pl")?;
+        assert!(answer.contains("\"conflictCount\":1"), "{answer}");
+        day.move_row("box", ["ReplicatedStorage", "ServerStorage"], "root2")?;
+        day.run("pl")?;
+        rename(&day, "Latest");
+        let answer = day.run("pl")?;
+        assert!(answer.contains("\"conflictCount\":1"), "{answer}");
+        day.reopen()?;
+        let said = day.run(command);
+        let kind = day.studio.borrow().nodes["box"].attributes["Kind"].clone();
+        assert_eq!(kind, "Studio", "{command}: {said:?}");
+    }
+    Ok(())
+}
+
 /// A pull of one service cannot say whether Studio moved to another what it no
 /// longer has there. What the files had removed too did not move.
 #[test]
@@ -11783,13 +11940,14 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 42] = [
-        1800160134, 1800120159, 2600000757, 2600001010, 1910000050, 1910000131, 1690000017,
-        1680000304, 1680000104, 1670000153, 1640000007, 1630000314, 1610000621, 1610000213,
-        1542000210, 1570000274, 1580000279, 1610000307, 1610000338, 1610000437, 1610000521,
-        8700000556, 8700001562, 8700002282, 8700003568, 8700003634, 8700004094, 8700004153,
-        8900000087, 8900000282, 8900000303, 8900000786, 8900000914, 1800050096, 1800030355,
-        1800080137, 1800060212, 1800100201, 1800130016, 2900000427, 3100000350, 3100000860,
+    const FAILED: [u64; 43] = [
+        3100001318, 1800160134, 1800120159, 2600000757, 2600001010, 1910000050, 1910000131,
+        1690000017, 1680000304, 1680000104, 1670000153, 1640000007, 1630000314, 1610000621,
+        1610000213, 1542000210, 1570000274, 1580000279, 1610000307, 1610000338, 1610000437,
+        1610000521, 8700000556, 8700001562, 8700002282, 8700003568, 8700003634, 8700004094,
+        8700004153, 8900000087, 8900000282, 8900000303, 8900000786, 8900000914, 1800050096,
+        1800030355, 1800080137, 1800060212, 1800100201, 1800130016, 2900000427, 3100000350,
+        3100000860,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))

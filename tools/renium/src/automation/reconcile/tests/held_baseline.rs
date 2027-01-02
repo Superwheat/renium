@@ -136,3 +136,26 @@ fn what_stands_for_studios_files_brings_and_takes_its_folders() -> Result<()> {
     }
     Ok(())
 }
+
+/// Only a switch of the panel holds something back: what a push left alone is
+/// no reason to name the store.
+#[test]
+fn a_store_is_held_back_by_a_switch_alone() -> Result<()> {
+    let bridge = crate::studio::bridge::routing_tests::fixture();
+    let store = PathBuf::from("instances/Workspace.renium");
+    let services = ["Workspace".to_string()];
+    for switched in [false, true] {
+        let mut left = LeftAlone::default();
+        left.files.insert(store.clone(), held("1"));
+        let mut entry = baseline(ProjectSnapshot::default(), left);
+        entry.held_back = switched.then(|| HeldAtPull {
+            switches: HeldBack::told(&json!({"syncbackProperties": false})).unwrap(),
+            studio: HeldEntries::new(),
+        });
+        (bridge.verified_full_pushes.lock_recover()).insert("studio".into(), entry);
+        let named = stores_held_back(&bridge, "studio", &services);
+        assert_eq!(named, Vec::from_iter(switched.then(|| store.clone())));
+        assert!(stores_held_back(&bridge, "studio", &["Lighting".into()]).is_empty());
+    }
+    Ok(())
+}

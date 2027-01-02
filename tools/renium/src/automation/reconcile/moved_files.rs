@@ -2707,11 +2707,15 @@ impl Stores<'_> {
                     continue;
                 }
                 // The folder moved with the one above it, which stays for what
-                // it is itself.
+                // it is itself. Of a folder whose own script alone left it that
+                // tells nothing.
                 if let Some(above) = folder.parent().filter(|above| folders.contains(*above)) {
                     let above = names_of(above.strip_prefix(self.root)?);
+                    let own = names_of(folder.strip_prefix(self.root)?);
                     let mut moved = self.followed.iter().filter(|moved| moved.from != moved.to);
-                    if moved.any(|moved| stands_in(&moved.from, &above)) {
+                    if moved.any(|moved| {
+                        stands_in(&moved.from, &above) && !stands_in(&moved.from, &own)
+                    }) {
                         continue;
                     }
                 }

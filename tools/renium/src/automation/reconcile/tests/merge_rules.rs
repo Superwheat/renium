@@ -841,3 +841,38 @@ fn flat_script_beside_children_is_not_deleted_when_studio_comes_from_baseline() 
     );
     Ok(())
 }
+
+/// The files lost the store and have a script under the name Studio gave it, with
+/// its text but in its other form: they did not remove it.
+#[test]
+fn a_script_renamed_on_both_sides_is_found_in_its_other_form() -> Result<()> {
+    let folder = Path::new("src/ServerScriptService");
+    let store = |named: &str| {
+        let rows = vec![
+            settings_instance("sss", "ServerScriptService", "ServerScriptService", None),
+            settings_instance("main", named, "ModuleScript", Some(0)),
+        ];
+        let path = folder.join("__roblox_sync_settings.renium");
+        (path, reference_merge_store(rows))
+    };
+    let script = |file: &str, source: &str| (folder.join(file), text(source));
+    let [base, studio] =
+        [("Old", "return 1\n"), ("New", "return 2\n")].map(|(name, source)| ProjectSnapshot {
+            entries: PathMap::from([store(name), script(&format!("{name}.luau"), source)]),
+        });
+    let editor = ProjectSnapshot {
+        entries: PathMap::from([script("New/init.luau", "return 2\n")]),
+    };
+    let (_, conflicts, _) = merge_snapshots_with_changes(
+        Some(&base),
+        &editor,
+        &studio,
+        ConflictPreference::None,
+        None,
+    )?;
+    let [lost] = &conflicts[..] else {
+        panic!("more than the lost store: {conflicts:?}");
+    };
+    assert!(lost.detail.contains(".renium is missing"), "{lost:?}");
+    Ok(())
+}

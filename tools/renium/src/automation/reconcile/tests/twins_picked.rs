@@ -155,3 +155,42 @@ fn a_reference_to_either_of_two_equal_twins_is_no_difference() {
     assert!(conflicts.is_empty(), "{conflicts:?}");
     assert_eq!(studio.instances[3].properties["Value"]["settingsId"], "e1");
 }
+
+/// Twins that only a circle of references between two groups tells apart are
+/// resolved with the whole circle.
+#[test]
+fn a_circle_of_references_is_resolved_as_a_whole() {
+    let mut editor = twin_document();
+    let rows = [
+        ("A", Some(0), None),
+        ("A", None, Some(5)),
+        ("A", None, Some(6)),
+        ("A", Some(2), Some(5)),
+        ("B", None, Some(5)),
+        ("B", None, Some(4)),
+        ("B", Some(1), Some(4)),
+        ("B", None, Some(2)),
+    ];
+    for (name, mark, _) in rows {
+        let at = twin_add(&mut editor, 0, name, "ObjectValue", json!({}));
+        if let Some(mark) = mark {
+            (editor.instances[at].attributes).insert("Mark".into(), json!(mark));
+        }
+    }
+    for (at, (_, _, to)) in rows.into_iter().enumerate() {
+        if let Some(to) = to {
+            let reference = twin_ref(&editor, to);
+            (editor.instances[at + 1].properties).insert("Value".into(), reference);
+        }
+    }
+    let studio = twin_observation(&editor);
+    let resolved = pairing::twins::resolve(&editor, &studio);
+    for (row, instance) in studio.instances.iter().enumerate().skip(1) {
+        let partner = &editor.instances[resolved.partners[row].unwrap()];
+        assert_eq!(
+            instance.settings_id,
+            format!("studio-{}", partner.settings_id)
+        );
+        assert!(resolved.proven[row], "{}", partner.settings_id);
+    }
+}
