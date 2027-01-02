@@ -3363,6 +3363,43 @@ fn a_limited_value_stays_named_when_studio_changes_something_else() -> Result<()
     Ok(())
 }
 
+/// Studio limits each value the files give an instance, and what it holds
+/// instead is no edit of Studio's, whichever command sent the one before.
+#[test]
+fn a_limited_value_edited_again_is_no_conflict() -> Result<()> {
+    let mut wrong = Vec::new();
+    for commands in [["ps", "lon"], ["lon", "lon"], ["lon", "pl"], ["lon", "ps"]] {
+        let fixture = day_fixture()?;
+        let below = [
+            ("lamp", "Lamp", "Folder", "root"),
+            ("door", "Door", "Folder", "root"),
+        ];
+        let mut day = day_of(&fixture, &below)?;
+        for (command, value) in commands.into_iter().zip(["more", "over"]) {
+            day.edit_row(json!({
+                "op": "set", "service": "ReplicatedStorage", "path": "lamp",
+                "attrs": { LIMITED: value },
+            }))?;
+            let mut studio = day.studio.borrow_mut();
+            let door = studio.nodes.get_mut("door").context("no such instance")?;
+            door.attributes.insert("Other".into(), value.into());
+            drop(studio);
+            if let Err(error) = day.run(command) {
+                wrong.push(format!("{commands:?} {command}: {error:#}"));
+                break;
+            }
+            let held = ["Lamp", "Door"].map(|name| row_in_files(&day, "ReplicatedStorage", name));
+            let [lamp, door] = held.map(|row| row.map(|row| row.map(|(_, held, _)| held)));
+            let (lamp, door) = (lamp?.context("no lamp")?, door?.context("no door")?);
+            if lamp[LIMITED] != value || command != "ps" && door["Other"] != value {
+                wrong.push(format!("{commands:?} {command}: {lamp} {door}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
 #[test]
 fn a_script_edited_after_its_save_is_missed_when_the_place_opens_again() -> Result<()> {
     let fixture = day_fixture()?;

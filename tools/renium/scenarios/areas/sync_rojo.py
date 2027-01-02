@@ -1167,10 +1167,58 @@ def switches_of_the_panel(ctx: Context):
         ctx.close_studio()
 
 
+def what_a_switch_holds_back_stays_in_studio(ctx: Context):
+    """LINK-106: without "Syncback properties" the values that Studio gave a script and a part of a folder it moved
+    stay there after a push, also where the files get a new script beside them, and a value that Studio does not keep, while Live Sync takes the move."""
+    ctx.open_studio()
+    setting, tries = "Renium_syncbackProperties", 8
+    previous = ctx.luau(f"return plugin:GetSetting('{setting}')")
+    try:
+        ctx.luau(
+            "local function make(class, name, parent) local made = Instance.new(class) made.Name = name made.Parent = parent return made end "
+            f"plugin:SetSetting('{setting}', true) for number = 1, {tries} do local kit = make('Folder', `Kit{{number}}`, game.ReplicatedStorage) "
+            "local run = make('Script', 'Run', kit) run.RunContext = Enum.RunContext.Server run.Source = \"return 'run'\" "
+            "make('Part', 'Deco', kit).Transparency = 0.25 end make('IntConstrainedValue', 'Light', game.ReplicatedStorage) return true"
+        )
+        ctx.close_studio(save=True)
+        ctx.reopen_studio()
+        ctx.rbx("pl", "--replace-local", timeout=120)
+        ctx.luau(f"plugin:SetSetting('{setting}', false) return true")
+        ctx.close_studio(save=True)
+        ctx.reopen_studio()
+        ctx.rbx("lon", "--wait", "60", timeout=200)
+        for number in range(1, tries + 1):
+            ctx.luau(
+                f"local kit = game.ReplicatedStorage.Kit{number} kit.Run.RunContext = Enum.RunContext.Client kit.Deco.Transparency = 0.5 "
+                "kit.Parent = game.ServerScriptService return true"
+            )
+            time.sleep(0.05 * number - 0.05)
+            ctx.write(f"src/ServerScriptService/Fresh{number}.luau", "return 'fresh'\n")
+            ctx.rbx("bs", "ReplicatedStorage", "Light", "-p", f"Value={49 + number}", timeout=60)
+            sent = f"return game.ServerScriptService:FindFirstChild('Fresh{number}') ~= nil and game.ReplicatedStorage.Light.Value == 10"
+            _until(ctx, "the files' edits in Studio", lambda: ctx.luau(sent) is True)
+            _until(ctx, "the folder in the files", lambda: any((ctx.root / f"src/ServerScriptService/Kit{number}").glob("Run*")))
+            ctx.rbx("lst", "--wait", "60", ok=None, timeout=120)
+        ctx.rbx("lof", timeout=60)
+        for command in ((), ("pl",), ("ps", "--yes")):
+            if command:
+                ctx.rbx(*command, timeout=120)
+            held = ctx.luau(
+                f"local lost = {{}} for number = 1, {tries} do local kit = game.ServerScriptService[`Kit{{number}}`] "
+                "if kit.Run.RunContext ~= Enum.RunContext.Client or kit.Deco.Transparency ~= 0.5 then table.insert(lost, number) end end return table.concat(lost, ' ')"
+            )
+            ctx.expect(held == "", f"{' '.join(command) or 'Live Sync'} took Studio's values: {held}")
+    finally:
+        ctx.rbx("lof", ok=None, timeout=60)
+        _restore_settings(ctx, f"plugin:SetSetting('{setting}', {_luau_value(previous)}) return true")
+        ctx.close_studio()
+
+
 SCENARIOS = [
     Scenario("SYNC-520", "a watched roblox-ts build", "small", watched_roblox_ts_build, needs_studio=False),
     Scenario("SYNC-523", "watched adapters", "small", watched_adapters, needs_studio=False),
     Scenario("SYNC-521", "the panel's switches hold for Live Sync", "small", switches_of_the_panel, exclusive=True),
+    Scenario("LINK-106", "what a switch holds back stays in Studio", "small", what_a_switch_holds_back_stays_in_studio, exclusive=True),
 ] + [
     Scenario(id, title, "small", run)
     for id, title, run in (

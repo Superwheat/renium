@@ -163,6 +163,7 @@ Enumerated 2026-11-01 from the code, the guides (links.md, projects.md, plugins.
 | LINK-103 | an undo keeps the selection | Props.Crate selected | `ps` of a value; `rev --sync latest --apply-studio` | the value is back, Props.Crate is selected | Selection:Get | runner LINK-103 | small |
 | LINK-104 | Git under Live Sync | repository made with `vci`, `lon` | checkout of a branch, merge of two that changed one store, `stash -u`, an edit in Studio, `stash pop` | Studio and the files are what Git wrote each time and stay so; Studio's edit stays | both sides read until they agree | runner LINK-104 | small |
 | LINK-105 | a shared session with Studio | `lon`, `collab start --local`, a guest joined | the guest edits a script, a new script and a value; Studio edits a script and a value | the host's Studio has the guest's, the guest's files have Studio's | both sides read until they agree | runner LINK-105 | small |
+| LINK-106 | what a switch holds back stays in Studio | "Syncback properties" off, `lon`; eight folders with a script and a part | eight times: Studio changes a folder's values and moves it to another service, the files get a new script and another `IntConstrainedValue.Value` over its limit; then `lof`, `pl`, `ps` | no conflict, each move is in the files and each script in Studio; the values Studio gave stay there | Instance values | runner LINK-106 | small |
 
 ## Notes on rows without a located code path
 
