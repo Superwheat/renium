@@ -6436,7 +6436,6 @@ mod tests {
         Ok(())
     }
 
-    /// With what it names in another service, which its files name by path.
     #[test]
     fn nothing_is_looked_up_elsewhere_for_a_folder_of_the_project() -> Result<()> {
         let root = crate::tests::support::temp_dir("looked-up");
@@ -6463,6 +6462,7 @@ mod tests {
         Ok(())
     }
 
+    /// With what it names in another service, which its files name by path.
     #[test]
     fn a_service_composed_alone_is_as_in_the_whole_project() -> Result<()> {
         use crate::tests::support::{settings_document, settings_instance, temp_dir};
